@@ -280,6 +280,7 @@ fn native_ir_facets_export_checked_recursive_primitive_definitions() {
     let source = concat!(
         "module\nprelude\npublic import Init.Notation\n",
         "public import Init.Data.String.Bootstrap\n",
+        "public import Init.Data.Nat.Bitwise.Basic\n",
         "public inductive Lib.Choice where | first | second | third\n",
         "public inductive Lib.Single where | only\n",
         "public def Lib.structuralCount : Nat → Nat\n",
@@ -333,6 +334,44 @@ fn native_ir_facets_export_checked_recursive_primitive_definitions() {
         "public partial def Lib.identityBool (n : Nat) (b : Bool) : Nat :=\n",
         "  if n == 0 then 7 else Lib.identityBool (n - 1) (if b then true else b)\n",
         "public partial def Lib.spinBoth (a b : Nat) : Nat := Lib.spinBoth a b\n",
+        "public partial def Lib.divide (n value operand : Nat) : Nat :=\n",
+        "  if n == 0 then value else Lib.divide (n - 1) (value / operand) operand\n",
+        "public partial def Lib.remainder (n value operand : Nat) : Nat :=\n",
+        "  if n == 0 then value else Lib.remainder (n - 1) (value % operand) operand\n",
+        "public partial def Lib.mask (n value operand : Nat) : Nat :=\n",
+        "  if n == 0 then value else Lib.mask (n - 1) (value &&& operand) operand\n",
+        "public partial def Lib.bitsOr (n value operand : Nat) : Nat :=\n",
+        "  if n == 0 then value else Lib.bitsOr (n - 1) (value ||| operand) operand\n",
+        "public partial def Lib.bitsXor (n value operand : Nat) : Nat :=\n",
+        "  if n == 0 then value else Lib.bitsXor (n - 1) (value ^^^ operand) operand\n",
+        "public partial def Lib.shiftLeft (n value operand : Nat) : Nat :=\n",
+        "  if n == 0 then value else Lib.shiftLeft (n - 1) (value <<< operand) operand\n",
+        "public partial def Lib.shiftRight (n value operand : Nat) : Nat :=\n",
+        "  if n == 0 then value else Lib.shiftRight (n - 1) (value >>> operand) operand\n",
+        "public partial def Lib.divideIdentity (n ignored : Nat) : Nat :=\n",
+        "  if n == 0 then 7 else Lib.divideIdentity (n - 1) (ignored / 1)\n",
+        "public partial def Lib.divideZero (n ignored : Nat) : Nat :=\n",
+        "  if n == 0 then 7 else Lib.divideZero (n - 1) (ignored / 0)\n",
+        "public partial def Lib.divideWidePower (n ignored : Nat) : Nat :=\n",
+        "  if n == 0 then 7 else Lib.divideWidePower (n - 1) (ignored / 18446744073709551616)\n",
+        "public partial def Lib.divideWideOther (n ignored : Nat) : Nat :=\n",
+        "  if n == 0 then 7 else Lib.divideWideOther (n - 1) (ignored / 18446744073709551617)\n",
+        "public partial def Lib.moduloZero (n ignored : Nat) : Nat :=\n",
+        "  if n == 0 then 7 else Lib.moduloZero (n - 1) (ignored % 0)\n",
+        "public partial def Lib.moduloOne (n ignored : Nat) : Nat :=\n",
+        "  if n == 0 then 7 else Lib.moduloOne (n - 1) (ignored % 1)\n",
+        "public partial def Lib.maskZero (n ignored : Nat) : Nat :=\n",
+        "  if n == 0 then 7 else Lib.maskZero (n - 1) (ignored &&& 0)\n",
+        "public partial def Lib.orZero (n ignored : Nat) : Nat :=\n",
+        "  if n == 0 then 7 else Lib.orZero (n - 1) (ignored ||| 0)\n",
+        "public partial def Lib.xorZero (n ignored : Nat) : Nat :=\n",
+        "  if n == 0 then 7 else Lib.xorZero (n - 1) (ignored ^^^ 0)\n",
+        "public partial def Lib.leftZero (n ignored : Nat) : Nat :=\n",
+        "  if n == 0 then 7 else Lib.leftZero (n - 1) (ignored <<< 0)\n",
+        "public partial def Lib.rightZero (n ignored : Nat) : Nat :=\n",
+        "  if n == 0 then 7 else Lib.rightZero (n - 1) (ignored >>> 0)\n",
+        "public partial def Lib.foldShift127 (n ignored : Nat) : Nat :=\n",
+        "  if n == 0 then 7 else Lib.foldShift127 (n - 1) (Nat.shiftLeft 1 127)\n",
         "public partial def Lib.carryChoice (n : Nat) (value : Lib.Choice) : Lib.Choice :=\n",
         "  if n == 0 then value else Lib.carryChoice (n - 1) value\n",
         "public partial def Lib.resetChoice (n : Nat) (value : Lib.Choice) : Lib.Choice :=\n",
@@ -405,6 +444,25 @@ fn native_ir_facets_export_checked_recursive_primitive_definitions() {
         "Lib.branchFact",
         "Lib.identityBool",
         "Lib.spinBoth",
+        "Lib.divide",
+        "Lib.remainder",
+        "Lib.mask",
+        "Lib.bitsOr",
+        "Lib.bitsXor",
+        "Lib.shiftLeft",
+        "Lib.shiftRight",
+        "Lib.divideIdentity",
+        "Lib.divideZero",
+        "Lib.divideWidePower",
+        "Lib.divideWideOther",
+        "Lib.moduloZero",
+        "Lib.moduloOne",
+        "Lib.maskZero",
+        "Lib.orZero",
+        "Lib.xorZero",
+        "Lib.leftZero",
+        "Lib.rightZero",
+        "Lib.foldShift127",
         "Lib.carryChoice",
         "Lib.resetChoice",
         "Lib.dropChoice",
@@ -475,6 +533,25 @@ fn native_ir_facets_export_checked_recursive_primitive_definitions() {
         "Lib.branchFact",
         "Lib.identityBool",
         "Lib.spinBoth",
+        "Lib.divide",
+        "Lib.remainder",
+        "Lib.mask",
+        "Lib.bitsOr",
+        "Lib.bitsXor",
+        "Lib.shiftLeft",
+        "Lib.shiftRight",
+        "Lib.divideIdentity",
+        "Lib.divideZero",
+        "Lib.divideWidePower",
+        "Lib.divideWideOther",
+        "Lib.moduloZero",
+        "Lib.moduloOne",
+        "Lib.maskZero",
+        "Lib.orZero",
+        "Lib.xorZero",
+        "Lib.leftZero",
+        "Lib.rightZero",
+        "Lib.foldShift127",
         "Lib.carryChoice",
         "Lib.resetChoice",
         "Lib.dropChoice",
@@ -659,6 +736,50 @@ fn native_ir_facets_export_checked_recursive_primitive_definitions() {
         "0\n1\n2\n0\n1\n2\n0\n1\n2\n2\n2\n2\n7\n7\n7\n7\n"
     );
 
+    // Dynamic lookup forces execution of our physical IR, including borrowed
+    // native operands and bignum results. A closed #eval could conceal these
+    // paths through source-body inlining. Nat.div and Nat.mod intentionally
+    // differ at zero, and these operands cross two machine-word boundaries.
+    package.write("RuntimeArithmetic.lean", concat!(
+        "import Lean\n",
+        "unsafe def main : IO Unit := do\n",
+        "  Lean.enableInitializersExecution\n",
+        "  let env ← Lean.importModules #[{ module := `Lib.Top, isMeta := true }] {} (loadExts := true)\n",
+        "  let value : Nat := 340282366920938463463374607431768211498\n",
+        "  for (entry, operand) in [(`Lib.divide, 2), (`Lib.divide, 0), (`Lib.divide, 18446744073709551617), (`Lib.remainder, 0), (`Lib.remainder, 18446744073709551617), (`Lib.mask, 255), (`Lib.bitsOr, 5), (`Lib.bitsXor, 42), (`Lib.shiftLeft, 65), (`Lib.shiftRight, 65)] do\n",
+        "    match env.evalConst (Nat → Nat → Nat → Nat) {} entry (checkMeta := false) with\n",
+        "    | .ok run => IO.println (run 1 value operand)\n",
+        "    | .error message => throw (IO.userError message)\n",
+        "  for entry in #[`Lib.divideIdentity, `Lib.divideZero, `Lib.divideWidePower, `Lib.divideWideOther, `Lib.moduloZero, `Lib.moduloOne, `Lib.maskZero, `Lib.orZero, `Lib.xorZero, `Lib.leftZero, `Lib.rightZero, `Lib.foldShift127] do\n",
+        "    match env.evalConst (Nat → Nat → Nat) {} entry (checkMeta := false) with\n",
+        "    | .ok run => IO.println (run 3 value)\n",
+        "    | .error message => throw (IO.userError message)\n",
+        "  for entry in #[`Lib.divideIdentity._redArg, `Lib.maskZero._redArg, `Lib.orZero._redArg, `Lib.xorZero._redArg, `Lib.leftZero._redArg, `Lib.rightZero._redArg, `Lib.foldShift127._redArg] do\n",
+        "    match env.evalConst (Nat → Nat) {} entry (checkMeta := false) with\n",
+        "    | .ok run => IO.println (run 3)\n",
+        "    | .error message => throw (IO.userError message)\n",
+    ));
+    let arithmetic = Command::new(&reference)
+        .args(["--run", "RuntimeArithmetic.lean"])
+        .current_dir(&package.0)
+        .env("LEAN_PATH", &search)
+        .output()
+        .unwrap();
+    assert!(arithmetic.status.success(), "{arithmetic:?}");
+    assert!(arithmetic.stderr.is_empty(), "{arithmetic:?}");
+    assert_eq!(
+        std::str::from_utf8(&arithmetic.stdout).unwrap(),
+        concat!(
+            "170141183460469231731687303715884105749\n0\n18446744073709551615\n",
+            "340282366920938463463374607431768211498\n43\n42\n",
+            "340282366920938463463374607431768211503\n",
+            "340282366920938463463374607431768211456\n",
+            "12554203470773361527671578846415332833754237391119671361536\n9223372036854775808\n",
+            "7\n7\n7\n7\n7\n7\n7\n7\n7\n7\n7\n7\n",
+            "7\n7\n7\n7\n7\n7\n7\n",
+        )
+    );
+
     if let Some(partition) = emitted_ir_partition() {
         let run = |entry: &str, argument: u64, fuel: Option<u64>| {
             let mut command = Command::new(env!("CARGO_BIN_EXE_fln"));
@@ -756,7 +877,7 @@ fn native_ir_facets_export_checked_recursive_primitive_definitions() {
             "source export carrier",
         ),
         (
-            "public partial def Lib.unknownOperation (n ignored : Nat) : Nat := if n == 0 then 7 else Lib.unknownOperation (n - 1) (ignored % 2)\n",
+            "public partial def Lib.unknownOperation (n ignored : Nat) : Nat := if n == 0 then 7 else Lib.unknownOperation (n - 1) (Nat.pred ignored)\n",
             "recursive source operation",
         ),
         (

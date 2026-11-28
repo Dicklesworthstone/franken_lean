@@ -93,6 +93,9 @@ jobs:
           cargo test --locked -p fln-parse --no-fail-fast
           cargo test --locked -p fln --lib imported_macro_queries_ --no-fail-fast -- --nocapture
           cargo test --locked -p fln --lib imported_macros::registrations::tests::source::modules --no-fail-fast
+      - name: Check recursive source export and arithmetic ABI rules
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p fln --lib ir::recursion_tests:: --no-fail-fast -- --nocapture --test-threads=1
       - name: Check touched packages and every test target
         if: ${{ !cancelled() }}
         run: cargo clippy --locked -p fln-parse -p fln --all-targets -- -D warnings

@@ -40,6 +40,13 @@ fn primitive(name: &Name) -> Option<&'static str> {
         "Nat.add",
         "Nat.sub",
         "Nat.mul",
+        "Nat.div",
+        "Nat.mod",
+        "Nat.land",
+        "Nat.lor",
+        "Nat.xor",
+        "Nat.shiftLeft",
+        "Nat.shiftRight",
         "Nat.beq",
         "Nat.ble",
         "String.append",
@@ -166,6 +173,36 @@ impl Analysis<'_, '_> {
                             "Mul.mul",
                             "instHMul",
                             "instMulNat",
+                            "HDiv.hDiv",
+                            "Div.div",
+                            "instHDiv",
+                            "instDivNat",
+                            "Nat.instDiv",
+                            "HMod.hMod",
+                            "Mod.mod",
+                            "instHMod",
+                            "instModNat",
+                            "Nat.instMod",
+                            "HAnd.hAnd",
+                            "AndOp.and",
+                            "instHAndOfAndOp",
+                            "Nat.instAndOp",
+                            "HOr.hOr",
+                            "OrOp.or",
+                            "instHOrOfOrOp",
+                            "Nat.instOrOp",
+                            "HXor.hXor",
+                            "XorOp.xor",
+                            "instHXorOfXorOp",
+                            "Nat.instXorOp",
+                            "HShiftLeft.hShiftLeft",
+                            "ShiftLeft.shiftLeft",
+                            "instHShiftLeftOfShiftLeft",
+                            "Nat.instShiftLeft",
+                            "HShiftRight.hShiftRight",
+                            "ShiftRight.shiftRight",
+                            "instHShiftRightOfShiftRight",
+                            "Nat.instShiftRight",
                             "BEq.beq",
                             "instBEqOfDecidableEq",
                             "instDecidableEqNat",
@@ -337,20 +374,28 @@ impl Analysis<'_, '_> {
     }
 
     fn binary(&mut self, operation: &'static str, left: Expr, right: Expr) -> Result<Expr> {
+        // Reference: Lean/Compiler/LCNF/Simp/ConstantFold.lean,
+        // arithmeticFolders and Folder.divShift. These rewrites determine the
+        // subsequent ReduceArity/borrowed-parameter ABI, not just the value.
         let a = natural(&left);
         let b = natural(&right);
         let is =
             |number: Option<&NatLit>, expected| number.and_then(NatLit::to_u64) == Some(expected);
         match operation {
-            "Nat.add" if is(a, 0) => return Ok(right),
-            "Nat.add" | "Nat.sub" if is(b, 0) => return Ok(left),
+            "Nat.add" | "Nat.lor" | "Nat.xor" if is(a, 0) => return Ok(right),
+            "Nat.add" | "Nat.sub" | "Nat.lor" | "Nat.xor" | "Nat.shiftLeft" | "Nat.shiftRight"
+                if is(b, 0) =>
+            {
+                return Ok(left);
+            }
+            "Nat.div" if is(b, 1) => return Ok(left),
             "Nat.mul" if is(a, 1) => return Ok(right),
             "Nat.mul" if is(b, 1) => return Ok(left),
-            "Nat.sub" | "Nat.mul" if is(a, 0) => {
+            "Nat.sub" | "Nat.mul" | "Nat.land" if is(a, 0) => {
                 self.discard(&right)?;
                 return Ok(left);
             }
-            "Nat.mul" if is(b, 0) => {
+            "Nat.mul" | "Nat.land" if is(b, 0) => {
                 self.discard(&left)?;
                 return Ok(right);
             }
@@ -371,7 +416,12 @@ impl Analysis<'_, '_> {
             },
             _ => {}
         }
-        if let (Some(a), Some(b)) = (a, b) {
+        // Nat.mod has no ConstantFold folder at the pin. In particular x % 0
+        // is not an unchanged self-call argument for ReduceArity, even though
+        // its mathematical value is x. Preserve the call and both operands.
+        if operation != "Nat.mod"
+            && let (Some(a), Some(b)) = (a, b)
+        {
             // The pin folds Nat.decEq/decLe, but not direct Nat.beq/ble.
             // Dictionary elaboration can select the former even when the
             // native source seed selected the latter. Without that provenance
@@ -386,12 +436,61 @@ impl Analysis<'_, '_> {
                 "Nat.add" => u128::from(a) + u128::from(b),
                 "Nat.sub" => u128::from(a.saturating_sub(b)),
                 "Nat.mul" => u128::from(a) * u128::from(b),
+                "Nat.div" => u128::from(a.checked_div(b).unwrap_or(0)),
+                "Nat.land" => u128::from(a & b),
+                "Nat.lor" => u128::from(a | b),
+                "Nat.xor" => u128::from(a ^ b),
+                "Nat.shiftLeft" if a == 0 => 0,
+                "Nat.shiftLeft" => u32::try_from(b)
+                    .ok()
+                    .and_then(|shift| u128::from(a).checked_shl(shift))
+                    .filter(|value| b < 64 || value >> b == u128::from(a))
+                    .ok_or_else(|| unsupported("large recursive source constant arithmetic"))?,
+                "Nat.shiftRight" => u128::from(
+                    u32::try_from(b)
+                        .ok()
+                        .and_then(|shift| a.checked_shr(shift))
+                        .unwrap_or(0),
+                ),
                 _ => return Err(invariant("recursive scalar operation")),
             };
             return Ok(Expr::lit(Literal::Nat(NatLit::from_limbs_le(vec![
                 value as u64,
                 (value >> 64) as u64,
             ]))));
+        }
+        if operation == "Nat.div"
+            && let Some(divisor) = b
+        {
+            // Folder.divShift runs after literal folding and / 1. It requires
+            // an existing shiftRight declaration; validate that native model
+            // as well, so replaced implementations cannot hide behind / 2^k.
+            let shift = Name::from_components(["Nat", "shiftRight"]);
+            if self.checks.environment.contains(&shift) {
+                self.checks.meter.charge(divisor.limbs_le().len())?;
+                let mut exponent = None;
+                for (index, limb) in divisor.limbs_le().iter().copied().enumerate() {
+                    if limb == 0 {
+                        continue;
+                    }
+                    if exponent.is_some() || !limb.is_power_of_two() {
+                        exponent = None;
+                        break;
+                    }
+                    exponent = u64::try_from(index)
+                        .ok()
+                        .and_then(|index| index.checked_mul(64))
+                        .and_then(|bits| bits.checked_add(u64::from(limb.trailing_zeros())));
+                }
+                if let Some(exponent) = exponent {
+                    self.checks.native(&shift)?;
+                    return self.binary(
+                        "Nat.shiftRight",
+                        left,
+                        Expr::lit(Literal::Nat(NatLit::from_u64(exponent))),
+                    );
+                }
+            }
         }
         Ok(Expr::app(
             Expr::app(
