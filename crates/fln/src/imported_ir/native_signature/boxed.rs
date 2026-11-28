@@ -325,7 +325,7 @@ impl BoxedNative {
     }
 }
 
-fn boxed_type(ty: &IrType) -> &IrType {
+pub(in crate::imported_ir) fn boxed_type(ty: &IrType) -> &IrType {
     match ty {
         IrType::Erased | IrType::USize | IrType::UInt32 => &IrType::TObject,
         IrType::Void | IrType::UInt8 | IrType::UInt16 => &IrType::Tagged,

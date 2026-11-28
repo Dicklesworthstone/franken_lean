@@ -20,7 +20,7 @@ mod primitives;
 mod string_proofs;
 mod tasks;
 
-pub(super) use boxed::{BoxedNative, boxed_row};
+pub(super) use boxed::{BoxedNative, boxed_row, boxed_type};
 
 #[derive(Clone, Copy)]
 struct ErasedOperands {

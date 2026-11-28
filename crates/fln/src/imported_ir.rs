@@ -34,6 +34,7 @@ use fln_vm::interpreter::{CancellationProbe, ExecutionLimits, VmExit};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+mod boxed_library;
 mod captured_output;
 mod constructor_updates;
 mod globals;
@@ -508,11 +509,9 @@ fn authorize(
     }
 }
 
-// Compiler-generated reduced-arity bodies and closed values have no census
-// rows of their own. Inherit only through an exact erased-parameter library
-// forwarder. Closed values additionally require the pin's persistent return
-// increment (e.g. Init.Prelude's Array.empty). Select the owner too, so both
-// declarations receive ordinary structural/type validation.
+// Compiler-generated helpers have no census rows of their own. Require a
+// verified forwarding relation to an exact library-code owner and select it
+// too, so both declarations receive ordinary structural and type validation.
 fn library_forwarding_origin(
     partition: &VerifiedPartition,
     declarations: &BTreeMap<Name, &IrDecl>,
@@ -523,13 +522,14 @@ fn library_forwarding_origin(
     use fln_olean::ir::{IrArg, IrExpr};
     let origin = name.parent();
     let reduced = Name::str(origin.clone(), "_redArg") == *name;
+    let boxed = Name::str(origin.clone(), "_boxed") == *name;
     let closed = matches!(name.leaf_view(), LeafView::Str(component)
     if component.strip_prefix("_closed_").is_some_and(|index| {
         !index.is_empty()
             && (index == "0" || !index.starts_with('0'))
             && index.bytes().all(|byte| byte.is_ascii_digit())
     }));
-    if !(reduced || closed)
+    if !(reduced || closed || boxed)
         || partition.classify(&origin) != Some(GraphClass::LibraryCode)
         || native_row(&origin).is_some()
         || native_signature::boxed_row(&origin).is_some()
@@ -540,6 +540,7 @@ fn library_forwarding_origin(
     let IrDecl::Function {
         params,
         result,
+        body: helper_body,
         sorry_dep: None,
         ..
     } = *declarations.get(name)?
@@ -556,6 +557,18 @@ fn library_forwarding_origin(
     else {
         return None;
     };
+    if boxed {
+        return boxed_library::matches(
+            params,
+            result,
+            helper_body,
+            &origin,
+            original,
+            original_result,
+            limits,
+        )
+        .then_some(origin);
+    }
     if original.len() as u64 > limits.ir.max_work
         || params.len() > original.len()
         || (reduced && params.len() == original.len())

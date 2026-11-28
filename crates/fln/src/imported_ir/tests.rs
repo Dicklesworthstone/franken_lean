@@ -3,6 +3,7 @@
 use super::*;
 use fln_olean::ir::{IrArg, IrBody, IrExpr, IrLit, IrParam, IrTerminal};
 
+mod boxed_library;
 mod mixed_cases;
 mod names;
 
@@ -358,9 +359,13 @@ fn toolchain_api_unknown_names_and_wrappers_cannot_be_reclassified() {
             Err(IrExecutionError::UserOverridesCensus(_))
         ));
     }
+    // A suffix alone grants nothing: an entry without its defining owner
+    // cannot qualify even when that owner is classified as library code.
+    let mut detached = fixture();
+    detached.decls.retain(|d| d.name() != &name("Nat.blt"));
     assert!(matches!(
         compile(
-            &[fixture()],
+            &[detached],
             &name("Nat.blt._boxed"),
             &[nat(2), nat(3)],
             &policy,
