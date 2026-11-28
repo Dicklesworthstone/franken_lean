@@ -248,7 +248,7 @@ const USAGE: &str = concat!(
     "  fln olean verify-rebuild [--json] [--max-bytes BYTES] PATH\n",
     "  fln ilean inspect [--json] [--max-bytes BYTES] PATH\n",
     "  fln ir inspect [--json] [--declarations] [--max-bytes BYTES] PATH\n",
-    "  fln ir run (--entry NAME | --entry-key KEY) --partition PATH [--nat N | --string TEXT | --erased] [--user NAME | --user-key KEY] [--initialize-globals | --initialize-modules] [--capture-output BYTES] [--json] [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] IR_PATH...\n",
+    "  fln ir run (--entry NAME | --entry-key KEY) --partition PATH [--nat N | --string TEXT | --float64-bits HEX16 | --float32-bits HEX8 | --erased] [--user NAME | --user-key KEY] [--initialize-globals | --initialize-modules] [--capture-output BYTES] [--json] [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] IR_PATH...\n",
     "    Or replace IR_PATH... with --module NAME --search-path DIR (repeatable).\n",
     "  fln audit --tcb [--json] [--max-bytes BYTES] PATH\n",
     "  fln why-trusts [--json] [--max-bytes BYTES] [--max-nodes N] NAME PATH\n",

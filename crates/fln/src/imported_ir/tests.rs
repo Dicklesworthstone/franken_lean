@@ -3489,6 +3489,38 @@ fn pinned_compiler_float_calls_callbacks_and_packed_records_match_reference() {
         )
         .unwrap();
         assert_float_ir_bits(&compiled, &ty, expected);
+        let Outcome::Complete(exit) = compiled.execute(ExecutionLimits::default(), None).outcome
+        else {
+            panic!("boxed wrapper did not complete");
+        };
+        assert_eq!(compiled.closed_float_value(&exit).unwrap(), None);
+    }
+    for (entry, ty, bits) in [
+        ("float32Add", IrType::Float32, u64::from((-0.0f32).to_bits())),
+        ("float64Add", IrType::Float, (-0.0f64).to_bits()),
+        ("Float32.add", IrType::Float32, u64::from((-0.0f32).to_bits())),
+        ("Float.add", IrType::Float, (-0.0f64).to_bits()),
+    ] {
+        let arg = float_argument(&ty, bits);
+        let compiled = compile(
+            &modules,
+            &name(entry),
+            &[arg.clone(), arg],
+            &policy,
+            &users,
+            IrExecutionLimits::default(),
+        )
+        .unwrap();
+        let Outcome::Complete(exit) = compiled.execute(ExecutionLimits::default(), None).outcome
+        else {
+            panic!("{entry} did not complete");
+        };
+        let expected = if ty == IrType::Float32 {
+            crate::ClosedFloatValue::Float32(bits as u32)
+        } else {
+            crate::ClosedFloatValue::Float(bits)
+        };
+        assert_eq!(compiled.closed_float_value(&exit).unwrap(), Some(expected));
     }
     for (branch, expected) in [(0, 7.0f64), (1, 5.0f64)] {
         let compiled = compile(

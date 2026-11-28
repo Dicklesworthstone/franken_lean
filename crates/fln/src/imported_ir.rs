@@ -277,6 +277,7 @@ pub struct CompiledIr {
     native_externs: Vec<String>,
     output_byte_limit: Option<usize>,
     initialization: Option<globals::InitializationPlan>,
+    float_result: Option<crate::FloatWidth>,
     callable_entry: Option<(flbc::FunctionId, usize)>,
 }
 
@@ -398,6 +399,17 @@ pub struct IrExecution {
 }
 
 impl CompiledIr {
+    /// Read raw scalar bits only when the selected IR entry or reviewed native
+    /// signature declares a floating-point result. Generic boxes stay opaque.
+    pub fn closed_float_value(
+        &self,
+        exit: &VmExit,
+    ) -> Result<Option<crate::ClosedFloatValue>, crate::ClosedVmValueError> {
+        self.float_result
+            .map(|width| width.project(exit))
+            .transpose()
+    }
+
     pub fn reference_functions(&self) -> &[ReferenceFunction] {
         &self.reference_functions
     }

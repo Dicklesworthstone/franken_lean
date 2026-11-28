@@ -59,6 +59,24 @@ fn parse_nat(spelling: &str) -> Result<IrNat, UsageError> {
     Ok(IrNat::Big(value.limbs_le().to_vec()))
 }
 
+fn parse_float_bits(value: OsString, flag: &str) -> Result<EntryArgument, UsageError> {
+    let text = text(value, flag)?;
+    let digits = text.strip_prefix("0x").unwrap_or(&text);
+    let width = if flag == "--float32-bits" { 8 } else { 16 };
+    if digits.len() != width || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(UsageError(format!(
+            "{flag} requires {width} hexadecimal digits"
+        )));
+    }
+    let bits = u64::from_str_radix(digits, 16)
+        .map_err(|_| UsageError(format!("invalid hexadecimal value for {flag}")))?;
+    Ok(if width == 8 {
+        EntryArgument::Float32Bits(bits as u32)
+    } else {
+        EntryArgument::FloatBits(bits)
+    })
+}
+
 fn parse_name(value: OsString, option: &str) -> Result<fln::Name, UsageError> {
     let text = text(value, option)?;
     if text.is_empty() || text.split('.').any(str::is_empty) {
@@ -146,6 +164,9 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usag
             }
             "--search-path" => search_paths.push(PathBuf::from(value()?)),
             "--nat" => values.push(EntryArgument::Nat(parse_nat(&text(value()?, "--nat")?)?)),
+            "--float64-bits" | "--float32-bits" => {
+                values.push(parse_float_bits(value()?, &flag)?);
+            }
             "--string" => values.push(EntryArgument::String(text(value()?, "--string")?)),
             "--erased" => values.push(EntryArgument::Erased),
             "--max-bytes" => max_bytes = parse_byte_limit(&value()?)?,
@@ -560,7 +581,12 @@ fn run_uncaptured(arguments: Arguments) -> MultiplexerOutput {
                 // type or an interpretation of an IO.Result constructor tag.
                 value_kind = Some(vm_value_kind_name(fln::vm_value_kind(&done.value)));
             }
-            match closed_cli_value(exit) {
+            let projected = match compiled.closed_float_value(exit) {
+                Ok(Some(value)) => Ok(Some(SourceFinalValue::Float(value))),
+                Ok(None) => closed_cli_value(exit),
+                Err(error) => Err(error),
+            };
+            match projected {
                 Ok(value) => (
                     "complete",
                     value,
@@ -615,6 +641,15 @@ fn run_uncaptured(arguments: Arguments) -> MultiplexerOutput {
             None,
         ),
     };
+    let bits = match &value {
+        Some(SourceFinalValue::Float(fln::ClosedFloatValue::Float(bits))) => {
+            Some(format!("0x{bits:016x}"))
+        }
+        Some(SourceFinalValue::Float(fln::ClosedFloatValue::Float32(bits))) => {
+            Some(format!("0x{bits:08x}"))
+        }
+        _ => None,
+    };
     let report = if arguments.json {
         let names = |names: &[fln::Name]| {
             names
@@ -623,6 +658,9 @@ fn run_uncaptured(arguments: Arguments) -> MultiplexerOutput {
                 .collect::<Vec<_>>()
                 .join(",")
         };
+        let bits_field = bits.as_ref().map_or_else(String::new, |bits| {
+            format!(",\"valueBits\":{}", json_string(bits))
+        });
         let initialization_fields = if arguments.initialize_globals || arguments.initialize_modules
         {
             format!(
@@ -655,7 +693,7 @@ fn run_uncaptured(arguments: Arguments) -> MultiplexerOutput {
                 )
             });
         format!(
-            "{{\"schema\":\"fln.ir-run/1\",\"outcome\":{},\"authority\":false,\"engine\":\"golem\",\"entry\":{},\"value\":{},\"detail\":{},\"steps\":{},\"peakStackDepth\":{},\"linkedReferenceFunctions\":[{}],\"nativeExterns\":[{}],\"loadedModules\":[{}],\"missingIrModules\":[{}],\"artifactBytes\":{}{}{}}}\n",
+            "{{\"schema\":\"fln.ir-run/1\",\"outcome\":{},\"authority\":false,\"engine\":\"golem\",\"entry\":{},\"value\":{},\"detail\":{},\"steps\":{},\"peakStackDepth\":{},\"linkedReferenceFunctions\":[{}],\"nativeExterns\":[{}],\"loadedModules\":[{}],\"missingIrModules\":[{}],\"artifactBytes\":{}{}{}{}}}\n",
             json_string(outcome),
             json_string(&arguments.entry.to_display_string()),
             value
@@ -676,6 +714,7 @@ fn run_uncaptured(arguments: Arguments) -> MultiplexerOutput {
             names(&loaded_names),
             names(&missing_ir),
             bytes_read,
+            bits_field,
             initialization_fields,
             output_fields
         )
@@ -716,6 +755,9 @@ fn run_uncaptured(arguments: Arguments) -> MultiplexerOutput {
         }
         if let Some(value) = value {
             text.push_str(&format!("value: {value}\n"));
+        }
+        if let Some(bits) = bits {
+            text.push_str(&format!("value bits: {bits}\n"));
         }
         if let Some(kind) = value_kind {
             text.push_str(&format!("value kind: {kind}\n"));
@@ -891,6 +933,26 @@ mod tests {
         assert!(parse_nat(&"9".repeat(MAX_NAT_DECIMAL_DIGITS + 1)).is_err());
         let padded = format!("{}42", "0".repeat(MAX_NAT_DECIMAL_DIGITS + 1));
         assert_eq!(parse_nat(&padded).unwrap(), IrNat::Small(42));
+    }
+
+    #[test]
+    fn float_operands_accept_only_complete_ieee_bit_patterns() {
+        assert_eq!(
+            parse_float_bits("0x80000000".into(), "--float32-bits").unwrap(),
+            EntryArgument::Float32Bits((-0.0f32).to_bits())
+        );
+        assert_eq!(
+            parse_float_bits("7FF80000000000F1".into(), "--float64-bits").unwrap(),
+            EntryArgument::FloatBits(0x7ff8_0000_0000_00f1)
+        );
+        for (flag, bits) in [
+            ("--float32-bits", "fff"),
+            ("--float32-bits", "0x012345678"),
+            ("--float64-bits", "00000000000000_g"),
+            ("--float64-bits", "+000000000000000"),
+        ] {
+            assert!(parse_float_bits(bits.into(), flag).is_err());
+        }
     }
 
     #[test]

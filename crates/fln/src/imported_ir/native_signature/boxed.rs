@@ -33,8 +33,8 @@ pub(in crate::imported_ir) struct BoxedNative {
     erased_prefix: usize,
     erased_suffix: usize,
     world_suffix: bool,
-    parameters: &'static [IrType],
-    result: &'static IrType,
+    pub(in crate::imported_ir) parameters: &'static [IrType],
+    pub(in crate::imported_ir) result: &'static IrType,
     exact_borrowed: Option<&'static [bool]>,
 }
 

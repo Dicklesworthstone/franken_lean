@@ -29,6 +29,24 @@ pub(super) fn compile(
         Some(IrDecl::Function { params, .. }) => params,
         _ => &[],
     };
+    // Use only the reviewed native row when policy replaces a supplied body.
+    let native_entry = native_row(entry)
+        .map(native_signature::BoxedNative::from_row)
+        .transpose()?
+        .flatten();
+    for (index, argument) in arguments.iter().enumerate() {
+        let parameter = entry_parameters
+            .get(index)
+            .map(|param| &param.ty)
+            .or_else(|| native_entry.and_then(|native| native.parameters.get(index)));
+        if matches!(
+            (parameter, argument),
+            (Some(IrType::Float), EntryArgument::Float32Bits(_))
+                | (Some(IrType::Float32), EntryArgument::FloatBits(_))
+        ) {
+            return Err(unsupported(entry, "entry floating-point argument width"));
+        }
+    }
     if callable
         && (entry_parameters.is_empty()
             || entry_parameters
@@ -414,8 +432,18 @@ pub(super) fn compile(
     let checked = fir::validate(program, limits.fir).map_err(IrExecutionError::FirValidation)?;
     let program = fir::lower_to_flbc_with_ownership(&checked, limits.ownership)
         .map_err(IrExecutionError::Lowering)?;
+    let result_type = match declarations.get(entry) {
+        Some(IrDecl::Function { result, .. }) => Some(result),
+        _ => native_entry.map(|native| native.result),
+    };
+    let float_result = match (callable, result_type) {
+        (false, Some(IrType::Float)) => Some(crate::FloatWidth::Binary64),
+        (false, Some(IrType::Float32)) => Some(crate::FloatWidth::Binary32),
+        _ => None,
+    };
     Ok(CompiledIr {
         program,
+        float_result,
         reference_functions,
         output_byte_limit: None,
         callable_entry: callable.then_some((flbc::FunctionId::new(callable_entry.get()), expected)),

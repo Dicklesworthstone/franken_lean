@@ -398,28 +398,43 @@ pub fn closed_float_value(
     if !levels.is_empty() {
         return Ok(None);
     }
-    let source_type = if name == &Name::from_components(["Float"]) {
-        "Float"
+    let width = if name == &Name::from_components(["Float"]) {
+        FloatWidth::Binary64
     } else if name == &Name::from_components(["Float32"]) {
-        "Float32"
+        FloatWidth::Binary32
     } else {
         return Ok(None);
     };
-    let VmExit::Returned(returned) = exit else {
-        return Err(ClosedVmValueError::NonReturningExit);
-    };
-    let value = &returned.value;
-    let error = ClosedVmValueError::InvalidFloatRepresentation { source_type };
-    if value.is_scalar() || value.header().tag != 0 || value.header().other != 0 {
-        return Err(error);
+    width.project(exit).map(Some)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FloatWidth {
+    Binary32,
+    Binary64,
+}
+
+impl FloatWidth {
+    fn project(self, exit: &VmExit) -> Result<ClosedFloatValue, ClosedVmValueError> {
+        let VmExit::Returned(returned) = exit else {
+            return Err(ClosedVmValueError::NonReturningExit);
+        };
+        let value = &returned.value;
+        let error = ClosedVmValueError::InvalidFloatRepresentation {
+            source_type: match self {
+                Self::Binary32 => "Float32",
+                Self::Binary64 => "Float",
+            },
+        };
+        if value.is_scalar() || value.header().tag != 0 || value.header().other != 0 {
+            return Err(error);
+        }
+        match self {
+            Self::Binary32 => value.try_ctor_scalar_u32(0).map(ClosedFloatValue::Float32),
+            Self::Binary64 => value.try_ctor_scalar_u64(0).map(ClosedFloatValue::Float),
+        }
+        .ok_or(error)
     }
-    if source_type == "Float" {
-        value.try_ctor_scalar_u64(0).map(ClosedFloatValue::Float)
-    } else {
-        value.try_ctor_scalar_u32(0).map(ClosedFloatValue::Float32)
-    }
-    .map(Some)
-    .ok_or(error)
 }
 
 /// Copy one returned scalar, nonnegative mpz, or String out of Marrow's runtime

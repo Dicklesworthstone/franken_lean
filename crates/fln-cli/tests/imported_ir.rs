@@ -69,6 +69,55 @@ fn installed_command_executes_pinned_ir_and_reports_its_producer() {
 }
 
 #[test]
+fn installed_float_entries_report_exact_bits_for_both_precisions() {
+    let Some(policy) = partition() else {
+        return;
+    };
+    let fixture = fln_core::checked_workspace_root!()
+        .join("crates/fln-olean/fixtures/ir/FloatModule.ir");
+    let run = |entry: &str, flag: &str, bits: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fln"));
+        command
+            .args(["ir", "run", "--json", "--partition"])
+            .arg(&policy)
+            .args(["--entry", entry]);
+        if entry == "float32Add" || entry == "float64Add" {
+            command.args(["--user", entry]);
+        }
+        command
+            .args([flag, bits, flag, bits])
+            .arg(&fixture)
+            .output()
+            .unwrap()
+    };
+    // Negative zero remains negative when added to itself. Decimal display
+    // alone cannot establish that the native carrier's exact bits survived.
+    for (entry, flag, bits) in [
+        ("float64Add", "--float64-bits", "8000000000000000"),
+        ("float32Add", "--float32-bits", "80000000"),
+        ("Float.add", "--float64-bits", "8000000000000000"),
+        ("Float32.add", "--float32-bits", "80000000"),
+    ] {
+        let output = run(entry, flag, bits);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(report.contains("\"outcome\":\"complete\""), "{report}");
+        assert!(report.contains("\"value\":-0.000000"), "{report}");
+        assert!(
+            report.contains(&format!("\"valueBits\":\"0x{bits}\"")),
+            "{report}"
+        );
+    }
+    let wrong = run("float32Add", "--float64-bits", "3ff0000000000000");
+    assert_eq!(wrong.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("entry floating-point argument width"));
+}
+
+#[test]
 fn installed_execution_budget_is_inconclusive_and_cannot_publish_a_value() {
     let Some(policy) = partition() else {
         return;
