@@ -15,6 +15,8 @@
 //! Type-dependent runtime carriers remain unsupported. Acyclic control flow preserves
 //! reachable branches and their ownership cleanup; expansion is work/depth bounded.
 //! Type/proof slots retain their original source positions.
+//! Native unsigned-word and hash operations bridge their scalar ABI to boxed
+//! FIR values; logical UInt/BitVec/Fin records keep their checked adapters.
 //! Closed source exports may use private boxed data and dictionaries internally.
 //! Their object layouts receive private tags, preserving both tag and field-count
 //! tests even when unrelated records share a source tag. Checked public data
@@ -31,6 +33,7 @@ use fln_olean::ir::{
 use fln_olean::write::source::CompilerData;
 
 mod constructor_flow;
+mod native_scalars;
 mod recursive_signatures;
 
 #[derive(Debug, Clone, Copy)]
@@ -94,6 +97,8 @@ fn carrier(ty: fir::ValueType, internal_constructors: bool) -> Result<()> {
         | fir::ValueType::Bool
         | fir::ValueType::Nat
         | fir::ValueType::String
+        | fir::ValueType::UInt32
+        | fir::ValueType::UInt64
         | fir::ValueType::Closure(_) => Ok(()),
         fir::ValueType::Constructor if internal_constructors => Ok(()),
         _ => Err(unsupported("non-pure boxed carrier")),
@@ -104,7 +109,10 @@ fn operand_policy(ty: fir::ValueType, policy: flbc::ArgumentOwnership) -> Result
     match policy {
         flbc::ArgumentOwnership::Unique => Err(unsupported("uniqueness preconditions")),
         flbc::ArgumentOwnership::Scalar
-            if !matches!(ty, fir::ValueType::Unit | fir::ValueType::Bool) =>
+            if !matches!(
+                ty,
+                fir::ValueType::Unit | fir::ValueType::Bool | fir::ValueType::UInt32
+            ) =>
         {
             Err(unsupported("unproved scalar operand"))
         }
@@ -123,13 +131,14 @@ fn signature(
     meter.charge(types.len().saturating_add(1))?;
     carrier(result, internal_constructors)?;
     let valid_result = match result {
-        fir::ValueType::Unit | fir::ValueType::Bool => {
+        fir::ValueType::Unit | fir::ValueType::Bool | fir::ValueType::UInt32 => {
             result_ownership == flbc::CallableResultOwnership::Scalar
         }
         fir::ValueType::Nat => result_ownership == flbc::CallableResultOwnership::OwnedOrScalar,
-        fir::ValueType::String | fir::ValueType::Closure(_) | fir::ValueType::Constructor => {
-            result_ownership == flbc::CallableResultOwnership::Owned
-        }
+        fir::ValueType::String
+        | fir::ValueType::UInt64
+        | fir::ValueType::Closure(_)
+        | fir::ValueType::Constructor => result_ownership == flbc::CallableResultOwnership::Owned,
         _ => false,
     };
     if !valid_result {
@@ -143,7 +152,10 @@ fn signature(
         match ownership {
             flbc::ArgumentOwnership::Unique => return Err(unsupported("uniqueness preconditions")),
             flbc::ArgumentOwnership::Scalar
-                if !matches!(ty, fir::ValueType::Unit | fir::ValueType::Bool) =>
+                if !matches!(
+                    ty,
+                    fir::ValueType::Unit | fir::ValueType::Bool | fir::ValueType::UInt32
+                ) =>
             {
                 return Err(unsupported("unproved scalar parameter"));
             }
@@ -186,7 +198,9 @@ fn native_signature(row: &str) -> Result<(&'static [fir::ValueType], fir::ValueT
         }
         "extern:String.decEq" | "extern:String.Internal.isPrefixOf" => Ok((&[Text, Text], Bool)),
         "extern:String.Internal.isEmpty" => Ok((&[Text], Bool)),
-        _ => Err(unsupported("native intrinsic signature")),
+        _ => {
+            native_scalars::signature(row).ok_or_else(|| unsupported("native intrinsic signature"))
+        }
     }
 }
 
@@ -504,7 +518,7 @@ impl Function<'_> {
         args: &[flbc::Register],
         ownership: &[flbc::ArgumentOwnership],
     ) -> Result<Value> {
-        self.call_typed(function, args, ownership, IrType::TObject)
+        self.call_typed(function, args, ownership, IrType::TObject, None)
     }
     fn call_typed(
         &mut self,
@@ -512,6 +526,7 @@ impl Function<'_> {
         args: &[flbc::Register],
         ownership: &[flbc::ArgumentOwnership],
         result: IrType,
+        native_arguments: Option<&[fir::ValueType]>,
     ) -> Result<Value> {
         // Golem keeps each borrowed operand alive for the whole call. The
         // same register may also supply a consuming operand, whose callee
@@ -532,7 +547,21 @@ impl Function<'_> {
                 });
             }
         }
-        let args = self.args(args, ownership, false)?;
+        let mut args = self.args(args, ownership, false)?;
+        if let Some(types) = native_arguments {
+            if types.len() != args.len() {
+                return Err(invariant("native scalar argument arity"));
+            }
+            for (arg, ty) in args.iter_mut().zip(types) {
+                if let Some((scalar, _)) = native_scalars::representation(*ty) {
+                    let IrArg::Var(x) = arg else {
+                        return Err(invariant("native scalar argument"));
+                    };
+                    let value = self.bind(scalar, IrExpr::Unbox { x: *x })?;
+                    *arg = IrArg::Var(value.index);
+                }
+            }
+        }
         let constant = args.is_empty();
         let result = self.bind(result, IrExpr::Fap { function, args })?;
         // A nullary FAP loads a borrowed value from the interpreter's
@@ -936,13 +965,16 @@ fn compile_body(
                     argument_ownership,
                     ..
                 } => {
-                    let (_, result) = native_signature(row)?;
+                    let (arguments, result) = native_signature(row)?;
                     let function = native_name(row)?;
-                    let ty = match result {
-                        fir::ValueType::Nat => IrType::TObject,
-                        fir::ValueType::String => IrType::Object,
-                        fir::ValueType::Bool => IrType::UInt8,
-                        _ => return Err(invariant("native result carrier")),
+                    let ty = if let Some((scalar, _)) = native_scalars::representation(result) {
+                        scalar
+                    } else {
+                        match result {
+                            fir::ValueType::Nat => IrType::TObject,
+                            fir::ValueType::String => IrType::Object,
+                            _ => return Err(invariant("native result carrier")),
+                        }
                     };
                     let mut value = if native_consumes_borrowed_strings(row) {
                         // Each borrowed occurrence donates its own retained
@@ -952,13 +984,13 @@ fn compile_body(
                         let args = out.args(args, argument_ownership, true)?;
                         out.bind(ty, IrExpr::Fap { function, args })?
                     } else {
-                        out.call_typed(function, args, argument_ownership, ty)?
+                        out.call_typed(function, args, argument_ownership, ty, Some(arguments))?
                     };
-                    if result == fir::ValueType::Bool {
+                    if let Some((scalar, boxed)) = native_scalars::representation(result) {
                         value = out.bind(
-                            IrType::Tagged,
+                            boxed,
                             IrExpr::Box {
-                                ty: IrType::UInt8,
+                                ty: scalar,
                                 x: value.index,
                             },
                         )?;
@@ -3684,8 +3716,8 @@ mod tests {
 
     #[test]
     fn compiler_refuses_forged_native_intrinsic_contracts() {
-        use fir::ValueType::{Bool, Nat, String as Text};
-        use flbc::ArgumentOwnership::{Borrowed, Owned};
+        use fir::ValueType::{Bool, Nat, String as Text, UInt32, UInt64};
+        use flbc::ArgumentOwnership::{Borrowed, Owned, Scalar};
         use flbc::ResultOwnership;
         for (row, arguments, argument_ownership, result, result_ownership) in [
             (
@@ -3772,6 +3804,62 @@ mod tests {
                 Bool,
                 ResultOwnership::Owned,
             ),
+            (
+                "extern:String.hash",
+                vec![Text],
+                vec![Borrowed],
+                UInt64,
+                ResultOwnership::Scalar,
+            ),
+            (
+                "extern:UInt32.ofNat",
+                vec![Nat],
+                vec![Borrowed],
+                UInt32,
+                ResultOwnership::Scalar,
+            ),
+            (
+                "extern:UInt64.ofNat",
+                vec![Nat],
+                vec![Borrowed],
+                UInt64,
+                ResultOwnership::Scalar,
+            ),
+            (
+                "extern:UInt32.toNat",
+                vec![UInt32],
+                vec![Scalar],
+                Nat,
+                ResultOwnership::Owned,
+            ),
+            (
+                "extern:UInt64.toNat",
+                vec![UInt64],
+                vec![Scalar],
+                Nat,
+                ResultOwnership::Owned,
+            ),
+            (
+                "extern:UInt32.add",
+                vec![UInt32; 2],
+                vec![Scalar; 2],
+                UInt32,
+                ResultOwnership::Scalar,
+            ),
+            (
+                "extern:UInt64.add",
+                vec![UInt64; 2],
+                vec![Scalar; 2],
+                UInt64,
+                ResultOwnership::Scalar,
+            ),
+            (
+                "extern:mixHash",
+                vec![UInt64; 2],
+                vec![Scalar; 2],
+                UInt64,
+                ResultOwnership::Scalar,
+            ),
         ] {
             let valid = fir::IntrinsicDecl {
                 id: fir::IntrinsicId::new(0),
@@ -3814,7 +3902,7 @@ mod tests {
                 );
             }
         }
-        for row in ["extern:String.hash", "extern:String.Internal.toArray"] {
+        for row in ["extern:String.Internal.toArray", "extern:UInt64.ofNatLT"] {
             assert!(matches!(
                 native_signature(row),
                 Err(CompileError::Unsupported {

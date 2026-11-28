@@ -3,6 +3,8 @@
 
 #[path = "runtime_ir/aliases.rs"]
 mod aliases;
+#[path = "runtime_ir/words.rs"]
+mod words;
 
 use fln::ir::{self, CompileLimits};
 use fln::{Budget, Engine, EngineAdmissionLimits, EngineExecutionLimits, VmExit};
