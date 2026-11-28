@@ -1940,7 +1940,60 @@ impl SourceUses<'_, '_> {
         Ok(())
     }
 
+    /// Literal folding can erase operands of Nat.mul/sub/div/bitwise operations
+    /// before ReduceArity chooses the exported calling convention. Accept these
+    /// operators only when both arguments are distinct original source slots:
+    /// no literal, computed let, or synthesized constant can masquerade as a
+    /// parameter that the pinned compiler will later discard.
+    fn dynamic_parameters(
+        &mut self,
+        arguments: &[&fln_core::expr::Expr; 2],
+        locals: &[SourceUseBinding],
+    ) -> Result<()> {
+        use fln_core::expr::ExprNode;
+        let mut positions = [0_usize; 2];
+        for (i, argument) in arguments.iter().enumerate() {
+            let argument = source_without_metadata(argument, self.meter)?;
+            let ExprNode::BVar { idx } = argument.node() else {
+                return Err(unsupported("specializable source arithmetic"));
+            };
+            let offset = (*idx as usize)
+                .checked_add(1)
+                .ok_or(CompileError::Limit)?;
+            let index = locals
+                .len()
+                .checked_sub(offset)
+                .ok_or_else(|| unsupported("open source arithmetic"))?;
+            if !locals[index].parameter {
+                return Err(unsupported("specializable source arithmetic"));
+            }
+            positions[i] = index;
+        }
+        if positions[0] == positions[1] {
+            return Err(unsupported("specializable source arithmetic"));
+        }
+        Ok(())
+    }
+
     fn primitive(name: &Name) -> bool {
+        [
+            "Nat.add",
+            "Nat.sub",
+            "Nat.mul",
+            "Nat.div",
+            "Nat.mod",
+            "Nat.land",
+            "Nat.lor",
+            "Nat.xor",
+            "Nat.shiftLeft",
+            "Nat.shiftRight",
+            "String.append",
+        ]
+        .iter()
+        .any(|label| name == &Name::from_components(label.split('.')))
+    }
+
+    fn nonerasing_primitive(name: &Name) -> bool {
         name == &Name::from_components(["Nat", "add"])
             || name == &Name::from_components(["String", "append"])
     }
@@ -2071,6 +2124,7 @@ impl SourceUses<'_, '_> {
     fn binary_arguments<'e>(
         &mut self,
         expression: &'e fln_core::expr::Expr,
+        locals: &[SourceUseBinding],
     ) -> Result<Option<[&'e fln_core::expr::Expr; 2]>> {
         use fln_core::expr::{Expr, ExprNode, FVarId};
         if let Some((head, arguments)) = source_spine::<2>(expression, self.meter)?
@@ -2078,6 +2132,9 @@ impl SourceUses<'_, '_> {
             && levels.is_empty()
             && Self::primitive(name)
         {
+            if !Self::nonerasing_primitive(name) {
+                self.dynamic_parameters(&arguments, locals)?;
+            }
             self.native(name)?;
             return Ok(Some(arguments));
         }
@@ -2274,7 +2331,7 @@ impl SourceUses<'_, '_> {
                 Ok(used)
             }
             ExprNode::App { .. } => {
-                if let Some(arguments) = self.binary_arguments(expression)? {
+                if let Some(arguments) = self.binary_arguments(expression, locals)? {
                     let mut used = self.empty(true)?;
                     let mut discardable = true;
                     for argument in arguments {
