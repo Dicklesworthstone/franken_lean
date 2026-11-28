@@ -519,13 +519,14 @@ impl Context {
             .ok_or_else(|| error(TacticError::SubstitutionLocal))?;
         let selected_type = self.whnf(&selected.type_)?;
         let selected_is_eq = equality_target(&selected_type).is_some();
+        let selected_id = selected.id.clone();
         let candidates: Vec<_> = if selected_is_eq {
             vec![selected]
         } else {
+            // substVar uses findDeclM? in declaration order.
             goal.lctx
                 .decls()
                 .iter()
-                .rev()
                 .filter(|local| !self.is_matrix_hypothesis(local))
                 .cloned()
                 .collect()
@@ -537,8 +538,16 @@ impl Context {
             let Some((level, alpha, left, right)) = equality_target(&type_) else {
                 continue;
             };
-            let left_variable = self.substitution_endpoint(&left)?;
-            let right_variable = self.substitution_endpoint(&right)?;
+            // substEq normalizes endpoints of the named equality. substVar only
+            // instantiates metavariables when searching for an equation about x.
+            let (left_variable, right_variable) = if selected_is_eq {
+                (
+                    self.substitution_endpoint(&left)?,
+                    self.substitution_endpoint(&right)?,
+                )
+            } else {
+                (self.instantiate(&left)?, self.instantiate(&right)?)
+            };
             let orientations = [
                 (&left_variable, &right, true),
                 (&right_variable, &left, false),
@@ -558,12 +567,7 @@ impl Context {
                 let ExprNode::FVar { id } = candidate.node() else {
                     continue;
                 };
-                if !selected_is_eq
-                    && goal
-                        .lctx
-                        .find_by_user_name(name)
-                        .is_none_or(|local| local.id != *id)
-                {
+                if !selected_is_eq && *id != selected_id {
                     continue;
                 }
                 if let Some(removed) =
@@ -586,7 +590,15 @@ impl Context {
             }
         }
         let (witness, level, alpha, variable, replacement, reverse, removed) =
-            solution.ok_or_else(|| error(TacticError::SubstitutionLocal))?;
+            solution.ok_or_else(|| {
+                if selected_is_eq {
+                    error(TacticError::SubstitutionLocal)
+                } else {
+                    error(TacticError::SubstitutionNoEquation {
+                        local: name.clone(),
+                    })
+                }
+            })?;
         let reverted: Vec<_> = goal
             .lctx
             .decls()

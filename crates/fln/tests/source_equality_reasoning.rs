@@ -688,3 +688,27 @@ fn subst_named_equality_keeps_the_left_local_when_both_sides_are_variables() {
     // Naming the variable asks the pin to eliminate precisely that variable.
     check("def keepRight (x y : Nat) (h : x = y) : Nat := by subst x; exact y");
 }
+
+#[test]
+fn subst_variable_uses_first_eligible_witness_in_declaration_order() {
+    let header = "(x : Nat) (earlier : x = 0) (later : x = 1)";
+    check(&format!(
+        "theorem firstEq {header} : x = 0 := by subst x; rfl"
+    ));
+    refuse(&format!(
+        "theorem lastEq {header} : x = 1 := by subst x; rfl"
+    ));
+    check("theorem skipCycle (x : Nat) (h : x = Nat.succ x) (ok : x = 1) : x = 1 := by subst x; rfl");
+}
+
+#[test]
+fn subst_variable_matches_literal_endpoints_while_named_proofs_reduce_them() {
+    let prefix = "abbrev wrap (n : Nat) : Nat := n\n";
+    let header = "(x : Nat) (h : wrap x = 0) : x = 0";
+    refuse(&format!(
+        "{prefix}theorem hiddenEndpoint {header} := by subst x; rfl"
+    ));
+    check(&format!(
+        "{prefix}theorem namedWitness {header} := by subst h; rfl"
+    ));
+}
