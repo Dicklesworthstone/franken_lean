@@ -197,7 +197,7 @@ const MERGE_SORT_COMPANION_ONLY_UNSAFE_REC_RESIDUALS: [&str; 3] = [
 
 const USAGE: &str = concat!(
     "Usage:\n",
-    "  fln check-olean [--json] [--policy standard|release|paranoid|compat-bench] [--receipts PATH] [--continue [--provisional [--provisional-jobs N]] [--progress] [--jobs N]] [--max-bytes BYTES] [--max-steps N] PATH [ROOT...]\n",
+    "  fln check-olean [--json] [--policy standard|release|paranoid|compat-bench] [--receipts PATH] [--continue [--provisional [--provisional-jobs N]] [--progress]] [--jobs N] [--max-bytes BYTES] [--max-steps N] PATH [ROOT...]\n",
     "  fln check-source [--json] [--max-bytes BYTES] [--jobs N] [--import-posture P] [--imported-macros PARTITION.tsv [--macro-max-bytes BYTES] [--imported-syntax MODULE]...] PATH...\n",
     "    Check definitions and theorems without executing code. An import with no\n",
     "    source file under the entry's directory is read as an .olean from\n",
@@ -338,7 +338,7 @@ const USAGE: &str = concat!(
     "stream reads and other host I/O remain unavailable. Raw returned objects\n",
     "have value:null and a physical valueKind; no IO-result semantics are guessed.\n",
     "`check-olean` checks every declaration in one import-free pinned-format\n",
-    ".olean, or a directory containing a closed import set, through K1 and the\n",
+    ".olean, or directories containing one closed import set, through K1 and the\n",
     "independent checker, atomically. It reconstructs non-safe mutual definition\n",
     "blocks, the fixed quotient initializer, and bounded safe nonrecursive Type\n",
     "inductives, and derives dependency order. It does not reconstruct other\n",
@@ -351,17 +351,21 @@ const USAGE: &str = concat!(
     "forms and declarations exceeding K1's step floor), paranoid (requires K2 or\n",
     "an external witness; returns inconclusive exit 3 when unavailable), and\n",
     "compat-bench (sampled observation only; never attestable, authority=false).\n",
-    "With --receipts, a successful closed-module-set run (a directory root)\n",
+    "With --receipts, a successful closed-module-set run over the supplied roots\n",
     "also writes one hash-chained JSONL receipt set recording per-module\n",
     "verdict accounting and the independent-checker agreement grounds. Rows\n",
     "carry no clock values, so an identical set and byte content reproduce the\n",
     "file byte-for-byte. Receipts attest THIS run; they are not proof\n",
     "certificates and do not widen what the check itself establishes.\n",
-    "With --continue (a directory root only), modules are checked one by one in\n",
+    "--jobs N schedules the strict check over N workers and merges the resulting\n",
+    "declarations into one environment in serial order. --max-steps sets the\n",
+    "kernel step budget for single artifacts, closed sets and frontier checks.\n",
+    "With --continue (directory roots only), modules are checked individually in\n",
     "the same order and each gets a verdict row: accepted, failed, inconclusive,\n",
     "internal-fault, or blocked by a named import that has no accepted verdict.\n",
-    "A module is never checked against a failed import. It writes no receipts,\n",
-    "and exits 0 only when every module is accepted. --progress also streams\n",
+    "Exit 0 requires every module to be accepted. When all are unconditionally\n",
+    "accepted, --receipts records each module in its own import closure.\n",
+    "--progress also streams\n",
     "JSON lines to stderr: \"started\" as a module goes to the council, and\n",
     "\"decided\" with its row once every earlier row exists. --jobs N checks up to\n",
     "N modules at once, each against its own import closure, holding back new\n",
@@ -378,7 +382,7 @@ const USAGE: &str = concat!(
     "record separate decodeAttempts; a decoded artifact still needs council\n",
     "acceptance. Successfully decoded siblings remain in memory.\n",
     "Other resource stops are not retried. --progress reports \"retrying\"\n",
-    "before that isolated attempt. With --continue,\n",
+    "before that isolated attempt. In both strict and frontier modes,\n",
     "further ROOT directories join the module set, so a library checks together\n",
     "with the libraries it imports (a toolchain's lib/lean, a package's build);\n",
     "a module found under two roots is refused, and --max-bytes bounds the set.\n",
@@ -1372,15 +1376,6 @@ fn parse_check_olean(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usa
     else {
         return Ok(MultiplexerCommand::Help);
     };
-    match paths.as_slice() {
-        [_] => {}
-        [_, _, ..] if continue_on_failure => {}
-        _ => {
-            return Err(UsageError(
-                "check-olean accepts exactly one input path, or several module-set roots with --continue".to_owned(),
-            ));
-        }
-    }
     if provisional_jobs.is_some() && !provisional {
         return Err(UsageError(
             "--provisional-jobs requires --provisional".to_owned(),
@@ -1395,17 +1390,6 @@ fn parse_check_olean(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usa
     if progress && !continue_on_failure {
         return Err(UsageError(
             "--progress streams per-module rows, so it requires --continue".to_owned(),
-        ));
-    }
-    if jobs.is_some() && !continue_on_failure {
-        return Err(UsageError(
-            "--jobs schedules per-module checks, so it requires --continue".to_owned(),
-        ));
-    }
-    if max_steps.is_some() && !continue_on_failure {
-        return Err(UsageError(
-            "--max-steps overrides the frontier execution budget, so it requires --continue"
-                .to_owned(),
         ));
     }
     let jobs = jobs.unwrap_or(std::num::NonZeroUsize::MIN);
@@ -7567,8 +7551,7 @@ fn check_olean_bytes(bytes: Vec<u8>, max_bytes: usize, json: bool) -> Multiplexe
         bytes,
         None,
         None,
-        max_bytes,
-        fln::VerificationPolicy::Release,
+        check_olean_limits(max_bytes, None, fln::VerificationPolicy::Release),
         json,
     )
 }
@@ -7577,10 +7560,10 @@ fn check_olean_part_bytes(
     bytes: Vec<u8>,
     server_bytes: Option<Vec<u8>>,
     private_bytes: Option<Vec<u8>>,
-    max_bytes: usize,
-    policy: fln::VerificationPolicy,
+    limits: fln::OleanCheckLimits,
     json: bool,
 ) -> MultiplexerOutput {
+    let policy = limits.admission.policy;
     let total_bytes = [
         Some(bytes.len()),
         server_bytes.as_ref().map(Vec::len),
@@ -7599,11 +7582,7 @@ fn check_olean_part_bytes(
                 server_bytes.as_deref(),
                 private_bytes.as_deref(),
                 &fln::KVMap::new(),
-                fln::OleanCheckLimits::new(
-                    max_bytes,
-                    fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES),
-                )
-                .with_policy(policy),
+                limits,
             ) {
                 Ok(fln::Outcome::Complete(checked)) => {
                     render_check_olean_success(total_bytes, &checked, policy, json)
@@ -9726,6 +9705,9 @@ fn add_module_set_roots(
     roots: &[PathBuf],
     max_bytes: usize,
 ) -> Result<Vec<NamedOleanBytes>, (&'static str, String)> {
+    if roots.is_empty() {
+        return Ok(modules);
+    }
     let module_bytes = |module: &NamedOleanBytes| {
         module.bytes.len()
             + module.server_bytes.as_ref().map_or(0, Vec::len)
@@ -9879,15 +9861,8 @@ fn check_olean_module_frontier(
                     let _ = stderr.flush();
                 }
             };
-            let mut budget = fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES);
-            if let Some(steps) = max_steps {
-                budget.steps = steps;
-            }
-            let limits = fln::OleanCheckLimits::new(max_bytes, budget).with_policy(policy);
-            let frontier_jobs = fln::OleanFrontierJobs {
-                threads: jobs,
-                worker_stack_bytes: OLEAN_CHECK_KERNEL_STACK_BYTES,
-            };
+            let limits = check_olean_limits(max_bytes, max_steps, policy);
+            let frontier_jobs = check_olean_jobs(jobs);
             if let Some(cap) = provisional {
                 let mut phase2_stream = |completed: usize,
                                          total: usize,
@@ -10725,13 +10700,33 @@ fn render_check_olean_provisional_frontier<E>(
     }
 }
 
+fn check_olean_limits(
+    max_bytes: usize,
+    max_steps: Option<u64>,
+    policy: fln::VerificationPolicy,
+) -> fln::OleanCheckLimits {
+    let mut budget = fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES);
+    if let Some(steps) = max_steps {
+        budget.steps = steps;
+    }
+    fln::OleanCheckLimits::new(max_bytes, budget).with_policy(policy)
+}
+
+fn check_olean_jobs(threads: std::num::NonZeroUsize) -> fln::OleanFrontierJobs {
+    fln::OleanFrontierJobs {
+        threads,
+        worker_stack_bytes: OLEAN_CHECK_KERNEL_STACK_BYTES,
+    }
+}
+
 fn check_olean_module_bytes(
     modules: Vec<NamedOleanBytes>,
-    max_bytes: usize,
-    policy: fln::VerificationPolicy,
+    limits: fln::OleanCheckLimits,
+    jobs: fln::OleanFrontierJobs,
     json: bool,
     receipts_path: Option<PathBuf>,
 ) -> MultiplexerOutput {
+    let policy = limits.admission.policy;
     let total_bytes = modules.iter().fold(0_usize, |total, module| {
         [
             Some(module.bytes.len()),
@@ -10756,12 +10751,8 @@ fn check_olean_module_bytes(
                 })
                 .collect();
             let engine = fln::Engine::from_environment(fln::Environment::new());
-            let limits = fln::OleanCheckLimits::new(
-                max_bytes,
-                fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES),
-            )
-            .with_policy(policy);
-            match engine.check_olean_modules(&inputs, &fln::KVMap::new(), limits) {
+            match engine.check_olean_modules_scheduled(&inputs, &fln::KVMap::new(), limits, jobs, None)
+            {
                 Ok(fln::Outcome::Complete(checked)) => {
                     let written = match receipts_path {
                         Some(path) => match write_receipt_set(&path, &modules, &checked, limits) {
@@ -10888,6 +10879,16 @@ fn check_olean(
             1,
         );
     }
+    if !metadata.is_dir() && (!extra_roots.is_empty() || jobs.get() > 1) {
+        return check_olean_failure_with_policy(
+            "input",
+            "multiple roots or parallel jobs require directory inputs",
+            false,
+            Some(policy),
+            json,
+            1,
+        );
+    }
     if let Some(receipts) = receipts
         && !metadata.is_dir()
     {
@@ -10918,20 +10919,20 @@ fn check_olean(
                 );
             }
         };
+        let modules = match add_module_set_roots(modules, extra_roots, max_bytes) {
+            Ok(modules) => modules,
+            Err((class, detail)) => {
+                return check_olean_failure_with_policy(
+                    class,
+                    &detail,
+                    false,
+                    Some(policy),
+                    json,
+                    if class == "resource" { 3 } else { 1 },
+                );
+            }
+        };
         if continue_on_failure {
-            let modules = match add_module_set_roots(modules, extra_roots, max_bytes) {
-                Ok(modules) => modules,
-                Err((class, detail)) => {
-                    return check_olean_failure_with_policy(
-                        class,
-                        &detail,
-                        false,
-                        Some(policy),
-                        json,
-                        if class == "resource" { 3 } else { 1 },
-                    );
-                }
-            };
             return check_olean_module_frontier(
                 modules,
                 receipts.map(Path::to_path_buf),
@@ -10946,8 +10947,8 @@ fn check_olean(
         }
         return check_olean_module_bytes(
             modules,
-            max_bytes,
-            policy,
+            check_olean_limits(max_bytes, max_steps, policy),
+            check_olean_jobs(jobs),
             json,
             receipts.map(Path::to_path_buf),
         );
@@ -11031,7 +11032,13 @@ fn check_olean(
             );
         }
     };
-    check_olean_part_bytes(bytes, server_bytes, private_bytes, max_bytes, policy, json)
+    check_olean_part_bytes(
+        bytes,
+        server_bytes,
+        private_bytes,
+        check_olean_limits(max_bytes, max_steps, policy),
+        json,
+    )
 }
 
 // ---- trust surfaces: identity, audit --tcb, why-trusts, run receipts -----
@@ -18756,15 +18763,11 @@ mod tests {
         assert!(missing.stderr.contains("check-olean requires PATH"));
         let extra = run([
             OsString::from("check-olean"),
-            OsString::from("first.olean"),
+            repository_path("tribunal/fixtures/c3/Init.BinderNameHint.olean").into_os_string(),
             OsString::from("second.olean"),
         ]);
-        assert_eq!(extra.exit_code, 2);
-        assert!(
-            extra
-                .stderr
-                .contains("check-olean accepts exactly one input path")
-        );
+        assert_eq!(extra.exit_code, 1);
+        assert!(extra.stderr.contains("require directory inputs"));
     }
 
     #[test]
@@ -18794,8 +18797,8 @@ mod tests {
                     private_bytes: None,
                 },
             ],
-            total,
-            fln::VerificationPolicy::Release,
+            super::check_olean_limits(total, None, fln::VerificationPolicy::Release),
+            fln::OleanFrontierJobs::SERIAL,
             true,
             None,
         );
@@ -20952,8 +20955,8 @@ mod tests {
                     private_bytes: None,
                 },
             ],
-            total,
-            fln::VerificationPolicy::Release,
+            super::check_olean_limits(total, None, fln::VerificationPolicy::Release),
+            fln::OleanFrontierJobs::SERIAL,
             false,
             Some(receipts.clone()),
         );
@@ -21015,8 +21018,8 @@ mod tests {
                     private_bytes: None,
                 },
             ],
-            total,
-            fln::VerificationPolicy::Release,
+            super::check_olean_limits(total, None, fln::VerificationPolicy::Release),
+            fln::OleanFrontierJobs::SERIAL,
             true,
             Some(receipts),
         );

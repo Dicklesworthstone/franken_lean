@@ -324,11 +324,9 @@ fn check_olean_continue_refuses_single_files_and_repeated_options() {
         "{stderr}"
     );
 
-    // --jobs schedules frontier modules, so it too needs --continue, and it takes
-    // one positive count.
-    let (code, stderr) = run(&["--jobs".as_ref(), "2".as_ref(), crate_dir.as_os_str()]);
-    assert_eq!(code, Some(2), "{stderr}");
-    assert!(stderr.contains("it requires --continue"), "{stderr}");
+    let (code, stderr) = run(&["--jobs=2".as_ref(), manifest.as_os_str()]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("require directory inputs"), "{stderr}");
     for bad in ["0", "two", "-1"] {
         let (code, stderr) = run(&[
             "--continue".as_ref(),
@@ -379,11 +377,7 @@ fn check_olean_run(args: &[&std::ffi::OsStr]) -> (Option<i32>, String, String) {
     )
 }
 
-/// `check-olean --continue ROOT...`: further roots join the module set, so a
-/// library is checked together with the libraries it imports. Two paths are a
-/// usage error without --continue; a module found under two roots, or a root
-/// that is not a directory, is refused before anything is checked; and the
-/// modules of every root reach the frontier.
+/// Strict and frontier checks both reject ambiguous module names across roots.
 #[test]
 fn check_olean_continue_joins_module_set_roots() {
     let first = TempDir::new("roots-first");
@@ -393,9 +387,9 @@ fn check_olean_continue_joins_module_set_roots() {
         std::fs::write(root.join("Shared").join("Twice.olean"), b"not decoded").unwrap();
     }
     let (code, _, stderr) = check_olean_run(&[first.0.as_os_str(), second.0.as_os_str()]);
-    assert_eq!(code, Some(2), "{stderr}");
+    assert_eq!(code, Some(1), "{stderr}");
     assert!(
-        stderr.contains("several module-set roots with --continue"),
+        stderr.contains("module Shared.Twice is found under more than one root"),
         "{stderr}"
     );
     let (code, _, stderr) = check_olean_run(&[

@@ -530,3 +530,81 @@ fn receipt_rows_bind_the_structural_name_even_when_the_display_names_match() {
         );
     }
 }
+
+#[test]
+fn strict_check_merges_package_roots_and_reproduces_the_serial_receipt() {
+    let root = scratch_dir("strict-package-roots");
+    let library = root.join("library");
+    let package = root.join("package");
+    let prop = n(&["Lib", "P"]);
+    write_module(
+        &library,
+        &["Lib"],
+        &encode(&[], &[prop_axiom(prop.clone())]),
+    );
+    for leaf in ["Left", "Right"] {
+        let import = OleanModuleImport {
+            module: n(&["Lib"]),
+            import_all: false,
+            is_exported: false,
+            is_meta: false,
+        };
+        write_module(
+            &package,
+            &[leaf],
+            &encode(&[import], &[id_thm(n(&[leaf, "identity"]), &prop)]),
+        );
+    }
+    let check = |jobs: &str, first: &Path, second: &Path| {
+        let receipt = root.join(format!("strict-{jobs}.jsonl"));
+        let (code, stdout, stderr) = run_fln(&[
+            "check-olean",
+            "--json",
+            "--receipts",
+            receipt.to_str().unwrap(),
+            "--jobs",
+            jobs,
+            "--max-steps=1000000",
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+        ]);
+        assert_eq!(code, Some(0), "{stdout} {stderr}");
+        assert_eq!(extract_json_u64(&stdout, "importsResolved"), Some(2));
+        std::fs::read_to_string(receipt).unwrap()
+    };
+    let serial = check("1", &package, &library);
+    assert_eq!(serial, check("4", &library, &package));
+    let summary = serial.lines().last().unwrap();
+    assert_eq!(
+        extract_json_str(summary, "scope"),
+        Some("combined-environment")
+    );
+    assert_eq!(extract_json_u64(summary, "moduleRows"), Some(3));
+    assert_eq!(extract_json_u64(summary, "declarationsChecked"), Some(3));
+    assert_eq!(extract_json_u64(summary, "kernelSteps"), Some(1_000_000));
+
+    // Each module is valid in isolation, but the declarations cannot coexist.
+    let clash = ConstantInfo::Axiom(AxiomVal {
+        base: ConstantVal {
+            name: prop,
+            level_params: Vec::new(),
+            type_: Expr::sort(Level::one()),
+        },
+        is_unsafe: false,
+    });
+    write_module(&package, &["Clash"], &encode(&[], &[clash]));
+    for jobs in ["1", "4"] {
+        let receipt = root.join(format!("conflict-{jobs}.jsonl"));
+        let (code, stdout, stderr) = run_fln(&[
+            "check-olean",
+            "--jobs",
+            jobs,
+            "--receipts",
+            receipt.to_str().unwrap(),
+            library.to_str().unwrap(),
+            package.to_str().unwrap(),
+        ]);
+        assert_ne!(code, Some(0), "{stdout} {stderr}");
+        assert!(!receipt.exists());
+    }
+}
