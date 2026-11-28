@@ -3326,6 +3326,7 @@ impl<'a> InferenceEngine<'a> {
             self.control
                 .step(self.cancelled, InferencePhase::ProjectionField, step)
                 .map_err(LeafHalt::stop)?;
+            self.reduce_projection_telescope(&mut function)?;
             let rest = match Self::pi_parts(&function) {
                 Ok((_, rest)) => rest,
                 Err(_) => {
@@ -3387,6 +3388,7 @@ impl<'a> InferenceEngine<'a> {
             function.instantiations.push(instantiation);
         }
 
+        self.reduce_projection_telescope(&mut function)?;
         let domain = match Self::pi_parts(&function) {
             Ok((domain, _)) => domain,
             Err(_) => {
@@ -3412,6 +3414,21 @@ impl<'a> InferenceEngine<'a> {
             domains: domains.into_iter(),
             result,
         })))
+    }
+
+    /// The remaining constructor type can be an abbreviation both before the
+    /// first parameter and after a field has been applied (KR-112). Instantiate
+    /// its pending arguments before WHNF; a directly visible Pi needs neither.
+    fn reduce_projection_telescope(&mut self, function: &mut FunctionState) -> Result<(), LeafHalt> {
+        if !matches!(function.term.node(function.root), Some(ExprNode::Forall { .. })) {
+            let instantiated = self.materialize_function_subterm(
+                function,
+                function.root,
+                InferencePhase::ProjectionField,
+            )?;
+            *function = FunctionState::new(self.projection_whnf(&instantiated)?);
+        }
+        Ok(())
     }
 
     fn next_projection_domain(&mut self, mut checks: Box<ProjectionChecks>) -> Advance {

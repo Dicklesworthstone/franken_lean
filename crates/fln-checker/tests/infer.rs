@@ -4499,6 +4499,41 @@ fn kr112_prop_projections_refuse_data_and_dependent_leaks_but_retain_proof_field
 }
 
 #[test]
+fn kr112_projection_reduces_a_constructor_telescope_before_each_field() {
+    let constant = |name: &str| Expr::const_(primary_name(name), Vec::new());
+    let field = |body| Expr::forall_e(
+        primary_name("a"), constant("Nat"), body, BinderInfo::Default,
+    );
+    let safe = ConstantSafety::Safe;
+    let entries = vec![
+        header("Nat", vec![], sort(Level::one()), ConstantKind::Axiom, safe),
+        header("S", vec![], sort(Level::one()), ConstantKind::Inductive, safe),
+        definition_with_body(
+            "Rest", sort(Level::one()), decoded(&field(constant("S"))), safe, DefinitionSafety::Safe, 1,
+        ),
+        definition_with_body(
+            "Start", sort(Level::one()), decoded(&field(constant("Rest"))), safe, DefinitionSafety::Safe, 2,
+        ),
+        header("mk", vec![], decoded(&constant("Start")), ConstantKind::Constructor, safe),
+    ];
+    let context = projection_context(entries, vec![flat_rule()]);
+    for mode in let_modes() {
+        for index in [0, 1] {
+            let projected = decoded(&Expr::proj(primary_name("S"), index, scrutinee()));
+            let result = complete(infer(&projected, &context, mode, InferenceBudget::unlimited()));
+            assert_eq!(result.type_, decoded(&constant("Nat")));
+        }
+        let past_end = decoded(&Expr::proj(primary_name("S"), 2, scrutinee()));
+        assert!(matches!(
+            infer(&past_end, &context, mode, InferenceBudget::unlimited()),
+            InferenceOutcome::Refused {
+                refusal: InferenceRefusal::ProjectionArityExceeded { available: 2, .. }, ..
+            }
+        ));
+    }
+}
+
+#[test]
 fn kr112_a_later_field_type_carries_the_earlier_field_projection() {
     // `D : Sort 1`, `mk : (a : Nat) -> (b : P a) -> D`.
     // Field 1's type is `P a`, and `a` is field 0. A KR-112 that forgets to
