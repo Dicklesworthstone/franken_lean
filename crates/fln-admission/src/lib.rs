@@ -3700,97 +3700,13 @@ impl Admitted {
         options: &KVMap,
         limits: OleanCheckLimits,
     ) -> Result<Outcome<CheckedOleanSet>, OleanCheckError> {
-        self.check_olean_modules_with_cancel(modules, options, limits, None)
-    }
-
-    /// The serial council retains completed modules only in local successors.
-    /// Cancellation at a module boundary or before the final return discards
-    /// those successors; the caller receives no partially admitted import set.
-    fn check_olean_modules_with_cancel(
-        &self,
-        modules: &[OleanModuleInput<'_>],
-        options: &KVMap,
-        limits: OleanCheckLimits,
-        cancellation: Option<&dyn CancellationProbe>,
-    ) -> Result<Outcome<CheckedOleanSet>, OleanCheckError> {
-        if cancellation.is_some_and(CancellationProbe::is_cancelled) {
-            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
-                "olean-modules/before-decode",
-            )));
-        }
-        let ordered = self.decode_olean_module_set(
+        self.check_olean_modules_scheduled(
             modules,
+            options,
             limits,
-            CheckerReading::Read,
             OleanFrontierJobs::SERIAL,
-        )?;
-        let bound_base = (self.environment == Environment::new()
-            || self
-                .imported_environment
-                .as_ref()
-                .is_some_and(|snapshot| snapshot == &self.environment))
-            && modules
-                .iter()
-                .all(|module| !self.imported_modules.contains(module.name));
-        let base_logical_root = self.logical_root(options);
-        let mut engine = self.clone();
-        let mut checked_modules = Vec::new();
-        checked_modules
-            .try_reserve_exact(ordered.len())
-            .map_err(|_| OleanCheckError::AllocationFailure {
-                resource: ".olean checked module records",
-                requested: ordered.len(),
-            })?;
-        for (name, artifact) in ordered {
-            if cancellation.is_some_and(CancellationProbe::is_cancelled) {
-                return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
-                    "olean-modules/before-module",
-                )));
-            }
-            let checked = match engine.check_decoded_olean(artifact, options, limits)? {
-                Outcome::Complete(checked) => checked,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            };
-            engine = checked.engine;
-            checked_modules.push(CheckedOleanModule {
-                name,
-                decoded: checked.decoded,
-                base_logical_root: checked.base_logical_root,
-                result_logical_root: checked.result_logical_root,
-                declarations: checked.declarations,
-            });
-        }
-        let mut imported = (*engine.imported_modules).clone();
-        imported.extend(checked_modules.iter().map(|module| module.name.clone()));
-        engine.imported_modules = std::sync::Arc::new(imported);
-        let mut dependencies = (*self.imported_module_dependencies).clone();
-        for module in &checked_modules {
-            dependencies.insert(
-                module.name.clone(),
-                module
-                    .decoded
-                    .module
-                    .imports
-                    .iter()
-                    .map(|import| import.module.clone())
-                    .collect(),
-            );
-        }
-        engine.imported_module_dependencies = std::sync::Arc::new(dependencies);
-        engine.imported_environment = bound_base.then(|| engine.environment.clone());
-        let result_logical_root = engine.logical_root(options);
-        if cancellation.is_some_and(CancellationProbe::is_cancelled) {
-            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
-                "olean-modules/before-publication",
-            )));
-        }
-        Ok(Outcome::Complete(CheckedOleanSet {
-            engine,
-            base_logical_root,
-            result_logical_root,
-            modules: checked_modules,
-        }))
+            None,
+        )
     }
 
     /// Check a closed set of named `.olean` modules module by module, reporting a
@@ -4759,33 +4675,17 @@ impl Admitted {
         Ok(engine)
     }
 
-    /// [`Engine::check_olean_modules`] over `jobs.threads` modules at once, returning
-    /// what the serial door returns.
+    /// Check a closed module set against the caller's base and each module's
+    /// declared transitive imports. Workers can finish out of order. The first
+    /// failure in import-topological order determines the result; otherwise
+    /// publish one merged environment with cumulative logical roots and rows.
+    /// A sibling's repeated name is reconciled in those rows only after that
+    /// sibling has established its own copy in its own import environment.
     ///
-    /// The set is decoded, refused and ordered by the serial door's own planner, so
-    /// every whole-set refusal is the serial one. Each module then goes through the
-    /// frontier's per-module council ([`Engine::check_olean_frontier_scheduled`])
-    /// against exactly its own import closure, and the serial result is reassembled
-    /// in the serial order: one environment merged from what each module admitted,
-    /// each module's two logical roots over that cumulative environment, its checker
-    /// rows, and the retained checker projection of every admitted declaration. A
-    /// module that repeats a name which an earlier module outside its closure
-    /// declared is re-planned against the cumulative environment, so its rows split
-    /// as the serial planner splits them.
-    ///
-    /// The serial door stops at the first module of that order whose check does not
-    /// complete, and so does this one: it returns that module's error, non-answer or
-    /// fault. Once a module has stopped no later module is dispatched; earlier ones
-    /// still finish, since one of them may be the first to stop.
-    ///
-    /// One thread, or a base engine whose environment is not empty, takes the serial
-    /// door itself: over a nonempty base the serial projection also holds the base
-    /// constants each review covered, which the per-module projections do not
-    /// reproduce. `cancellation` is sampled at module boundaries; a running
-    /// council is not interrupted. The serial fallback also samples before
-    /// decoding and before publishing the completed set, returning no partial
-    /// successor on cancellation. Parallel work whose answer is already fixed
-    /// retains its existing completed-answer precedence.
+    /// One thread, or a nonempty base, checks synchronously on the calling thread.
+    /// Every schedule uses the same per-module import closure. The cumulative
+    /// environment is assembled only after every module has passed. Serial
+    /// cancellation is sampled before decode, between modules and before publication.
     pub fn check_olean_modules_scheduled(
         &self,
         modules: &[OleanModuleInput<'_>],
@@ -4794,8 +4694,16 @@ impl Admitted {
         jobs: OleanFrontierJobs,
         cancellation: Option<&dyn CancellationProbe>,
     ) -> Result<Outcome<CheckedOleanSet>, OleanCheckError> {
-        if jobs.threads.get() == 1 || !self.environment.is_empty() {
-            return self.check_olean_modules_with_cancel(modules, options, limits, cancellation);
+        let jobs = if self.environment.is_empty() {
+            jobs
+        } else {
+            OleanFrontierJobs::SERIAL
+        };
+        let serial = jobs.threads.get() == 1;
+        if serial && cancellation.is_some_and(CancellationProbe::is_cancelled) {
+            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                "olean-modules/before-decode",
+            )));
         }
         let ordered = self.decode_olean_module_set(modules, limits, CheckerReading::Read, jobs)?;
         let bound_base = (self.environment == Environment::new()
@@ -4807,14 +4715,27 @@ impl Admitted {
                 .iter()
                 .all(|module| !self.imported_modules.contains(module.name));
         let names: Vec<Name> = ordered.iter().map(|(name, _)| name.clone()).collect();
-        let scheduled =
-            match self.schedule_olean_module_set(ordered, options, limits, jobs, cancellation)? {
-                Outcome::Complete(scheduled) => scheduled,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            };
-        self.reassemble_olean_module_set(names, scheduled, bound_base, options, limits)
-            .map(Outcome::Complete)
+        let mut publication_base = self.clone();
+        let scheduled = match self.schedule_olean_module_set(
+            ordered,
+            options,
+            limits,
+            jobs,
+            cancellation,
+            &mut publication_base.checker_environment,
+        )? {
+            Outcome::Complete(scheduled) => scheduled,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let checked = publication_base
+            .reassemble_olean_module_set(names, scheduled, bound_base, options, limits)?;
+        if serial && cancellation.is_some_and(CancellationProbe::is_cancelled) {
+            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                "olean-modules/before-publication",
+            )));
+        }
+        Ok(Outcome::Complete(checked))
     }
 
     /// Check a decoded set, in the serial door's order, over `jobs.threads` workers,
@@ -4828,6 +4749,7 @@ impl Admitted {
         limits: OleanCheckLimits,
         jobs: OleanFrontierJobs,
         cancellation: Option<&dyn CancellationProbe>,
+        publication_projection: &mut Option<CheckerConstantEnvironment>,
     ) -> Result<Outcome<Vec<ScheduledOleanModule>>, OleanCheckError> {
         let count = ordered.len();
         let positions: BTreeMap<Name, usize> = ordered
@@ -4859,6 +4781,24 @@ impl Admitted {
             dependencies.push(imports);
         }
 
+        // A nonempty caller base can gain independent checker projections while
+        // a module is reviewed. Keep those for the published successor, without
+        // making any sibling's freshly admitted declarations visible to a check.
+        let mut unprojected_base = Vec::new();
+        if !self.environment.is_empty() {
+            unprojected_base.extend(
+                self.environment
+                    .constants()
+                    .filter_map(|(name, _)| {
+                        decode_checker_name(name, limits.admission.checker.decode).ok()
+                    })
+                    .filter(|name| {
+                        self.checker_environment
+                            .as_ref()
+                            .is_none_or(|env| env.find(name).is_none())
+                    }),
+            );
+        }
         let threads = jobs.threads.get();
         let mut accepted: Vec<Option<std::sync::Arc<FrontierAccepted>>> = vec![None; count];
         let mut engines = FrontierEngines::new(
@@ -4881,7 +4821,8 @@ impl Admitted {
             let (job_sender, job_receiver) = std::sync::mpsc::channel::<FrontierJob>();
             let (done_sender, done_receiver) = std::sync::mpsc::channel::<FrontierDone>();
             let job_receiver = std::sync::Arc::new(std::sync::Mutex::new(job_receiver));
-            for worker in 0..threads {
+            let workers = if threads > 1 { threads } else { 0 };
+            for worker in 0..workers {
                 let job_receiver = std::sync::Arc::clone(&job_receiver);
                 let done_sender = done_sender.clone();
                 let check = &check;
@@ -4907,12 +4848,24 @@ impl Admitted {
             drop(done_sender);
 
             let mut in_flight = 0_usize;
+            let mut next_serial = 0;
             loop {
-                cancelled = cancelled || cancellation.is_some_and(CancellationProbe::is_cancelled);
+                let mut synchronous = None;
+                if threads == 1 {
+                    if stop_at < count || next_serial == count {
+                        break;
+                    }
+                    if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+                        return Ok(());
+                    }
+                } else {
+                    cancelled =
+                        cancelled || cancellation.is_some_and(CancellationProbe::is_cancelled);
+                }
                 // Dispatch in serial order, never past the first stopped module: a
                 // module is ready once every import it names has been accepted.
                 if !cancelled {
-                    for index in 0..stop_at {
+                    for index in next_serial..stop_at {
                         if in_flight >= threads {
                             break;
                         }
@@ -4947,6 +4900,11 @@ impl Admitted {
                             closure,
                             retain: true,
                         };
+                        if threads == 1 {
+                            next_serial = index + 1;
+                            synchronous = Some(check(job));
+                            break;
+                        }
                         if job_sender.send(job).is_err() {
                             return Err(OleanCheckError::InternalInvariant {
                                 detail: "every module-set worker thread has stopped",
@@ -4963,11 +4921,14 @@ impl Admitted {
                     });
                 }
                 let done =
-                    done_receiver
-                        .recv()
-                        .map_err(|_| OleanCheckError::InternalInvariant {
-                            detail: "every module-set worker thread has stopped",
-                        })?;
+                    match synchronous {
+                        Some(done) => done,
+                        None => done_receiver.recv().map_err(|_| {
+                            OleanCheckError::InternalInvariant {
+                                detail: "every module-set worker thread has stopped",
+                            }
+                        })?,
+                    };
                 in_flight -= 1;
                 let FrontierDone {
                     index,
@@ -4982,6 +4943,34 @@ impl Admitted {
                 match (module, kept) {
                     (Some(module), Some(checked @ FrontierRetained::Checked { .. })) => {
                         accepted[index] = Some(std::sync::Arc::new(module));
+                        if !unprojected_base.is_empty()
+                            && let Some(projection) =
+                                engine.as_ref().and_then(|e| e.checker_environment.as_ref())
+                        {
+                            let mut newly_covered = Vec::new();
+                            unprojected_base.retain(|name| match projection.find(name) {
+                                None => true,
+                                Some(declaration) => {
+                                    newly_covered.push(CheckerConstantEntry::new(
+                                        name.clone(),
+                                        declaration.clone(),
+                                    ));
+                                    false
+                                }
+                            });
+                            for entry in newly_covered {
+                                let prior = publication_projection
+                                    .get_or_insert_with(CheckerConstantEnvironment::empty);
+                                let CheckerEnvironmentOutcome::Complete { environment, .. } =
+                                    prior.extend(entry, limits.admission.checker.environment)
+                                else {
+                                    return Err(OleanCheckError::InternalInvariant {
+                                        detail: "a checked caller-base projection could not be reassembled",
+                                    });
+                                };
+                                *prior = environment;
+                            }
+                        }
                         engines.keep(index, engine);
                         retained[index] = Some(checked);
                     }
@@ -5005,7 +4994,11 @@ impl Admitted {
         if !decided[..stop_at].iter().all(|done| *done) {
             // Cancelled before the answer was fixed.
             return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
-                "olean-modules/scheduled",
+                if threads == 1 {
+                    "olean-modules/before-module"
+                } else {
+                    "olean-modules/scheduled"
+                },
             )));
         }
         if let Some((verdict, kept)) = stopped {
