@@ -36,6 +36,7 @@ pub(super) fn signature(
         .or_else(|| string(row))
         .or_else(|| word(row))
         .or_else(|| signed_words::review(row))
+        .or_else(|| float_unsigned_conversion(row))
         .or_else(|| floating(row))
         .or_else(|| floating_math(row))
         .or_else(|| float_array(row))
@@ -322,6 +323,50 @@ fn float_array(row: &GeneratedExternRow) -> Option<Review> {
             result,
             exact_borrowed: None,
         },
+    })
+}
+
+/// The pinned float modules declare conversions in both namespaces. The raw
+/// carriers differ by width, including USize whose closure interface is TObject.
+fn float_unsigned_conversion(row: &GeneratedExternRow) -> Option<Review> {
+    macro_rules! conversion {
+        ($source:ident, $target:ident, $symbol:literal, $module:ident) => {
+            Review {
+                name: concat!(stringify!($source), ".to", stringify!($target)),
+                symbol: concat!("lean_", $symbol),
+                module: concat!("Init.Data.", stringify!($module)),
+                kind: "opaque",
+                ownership: "abi((a: value) -> value)",
+                signature: PrimitiveSignature {
+                    parameters: &[IrType::$source],
+                    result: &IrType::$target,
+                    exact_borrowed: None,
+                },
+            }
+        };
+    }
+    Some(match row.id {
+        "extern:Float.toUInt8" => conversion!(Float, UInt8, "float_to_uint8", Float),
+        "extern:UInt8.toFloat" => conversion!(UInt8, Float, "uint8_to_float", Float),
+        "extern:Float.toUInt16" => conversion!(Float, UInt16, "float_to_uint16", Float),
+        "extern:UInt16.toFloat" => conversion!(UInt16, Float, "uint16_to_float", Float),
+        "extern:Float.toUInt32" => conversion!(Float, UInt32, "float_to_uint32", Float),
+        "extern:UInt32.toFloat" => conversion!(UInt32, Float, "uint32_to_float", Float),
+        "extern:Float.toUInt64" => conversion!(Float, UInt64, "float_to_uint64", Float),
+        "extern:UInt64.toFloat" => conversion!(UInt64, Float, "uint64_to_float", Float),
+        "extern:Float.toUSize" => conversion!(Float, USize, "float_to_usize", Float),
+        "extern:USize.toFloat" => conversion!(USize, Float, "usize_to_float", Float),
+        "extern:Float32.toUInt8" => conversion!(Float32, UInt8, "float32_to_uint8", Float32),
+        "extern:UInt8.toFloat32" => conversion!(UInt8, Float32, "uint8_to_float32", Float32),
+        "extern:Float32.toUInt16" => conversion!(Float32, UInt16, "float32_to_uint16", Float32),
+        "extern:UInt16.toFloat32" => conversion!(UInt16, Float32, "uint16_to_float32", Float32),
+        "extern:Float32.toUInt32" => conversion!(Float32, UInt32, "float32_to_uint32", Float32),
+        "extern:UInt32.toFloat32" => conversion!(UInt32, Float32, "uint32_to_float32", Float32),
+        "extern:Float32.toUInt64" => conversion!(Float32, UInt64, "float32_to_uint64", Float32),
+        "extern:UInt64.toFloat32" => conversion!(UInt64, Float32, "uint64_to_float32", Float32),
+        "extern:Float32.toUSize" => conversion!(Float32, USize, "float32_to_usize", Float32),
+        "extern:USize.toFloat32" => conversion!(USize, Float32, "usize_to_float32", Float32),
+        _ => return None,
     })
 }
 
