@@ -641,3 +641,123 @@ fn the_pin_executes_multiargument_string_length_exports_and_preserves_heap_input
         .join()
         .unwrap();
 }
+
+#[test]
+fn the_pin_executes_binary_string_predicates_and_preserves_borrowed_aliases() {
+    let Some(lean) = reference_required() else {
+        return;
+    };
+    let library = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| lean.parent().unwrap().parent().unwrap().join("lib/lean"));
+    let stack = 64 * 1024 * 1024;
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || {
+            let base = imported_strings(&library, stack, "Init.Data.String.Length");
+            let options = KVMap::new();
+            let original_root = base.logical_root(&options);
+            for (label, native, expression, application, heap_call) in [
+                (
+                    "dec-equality",
+                    "String.decEq",
+                    "fun x y => String.decEq x y",
+                    "(compiled \"α\" \"α\", compiled \"α\" \"β\")",
+                    "compiled saved saved",
+                ),
+                (
+                    "prefix",
+                    "String.Internal.isPrefixOf",
+                    "fun x y => String.Internal.isPrefixOf x y",
+                    "(compiled \"α\" \"αβ\", compiled \"β\" \"αβ\")",
+                    "compiled saved (saved ++ \"β\")",
+                ),
+            ] {
+                let ty = "String -> String -> Bool";
+                let source = format!("def compiled : {ty} := {expression}");
+                let (declaration, checked) = checked_definition(&base, &source);
+                let mut limits = EngineExecutionLimits::new(Budget::for_stack_bytes(stack));
+                limits.vm.max_steps = 0;
+                let compiled = ir::compile_source_definition(
+                    &base, declaration, &options, limits, CompileLimits::default()
+                )
+                .unwrap_or_else(|error| panic!("{label}: {error:?}"))
+                .into_complete()
+                .unwrap();
+                assert_definition_admission(&base, &checked, &compiled, &options);
+                assert_eq!(base.logical_root(&options), original_root);
+                let IrDecl::Function { params, result, .. } = compiled
+                    .module.decls.iter()
+                    .find(|declaration| declaration.name() == &name("compiled"))
+                    .unwrap() else { panic!("public binary String predicate") };
+                assert_eq!(params.len(), 2);
+                assert!(params.iter().all(|p| p.ty == IrType::Object));
+                assert_eq!(*result, IrType::UInt8);
+                assert!(!compiled.module.decls.iter().any(|declaration| {
+                    declaration.name() == &name("compiled._redArg")
+                }));
+                assert!(compiled.module.decls.iter().any(|declaration| {
+                    let IrDecl::Function { body, .. } = declaration else { return false };
+                    body.bodies().iter().any(|body| body.stmts.iter().any(|stmt| {
+                        matches!(stmt, IrStmt::VDecl {
+                            expr: IrExpr::Fap { function, .. }, ..
+                        } if function == &name(native))
+                    }))
+                }), "{label}: native function must be emitted");
+                let dir = directory(label);
+                std::fs::write(
+                    dir.join("NativeIrCase.lean"),
+                    format!("module\npublic opaque compiled : {ty} := {expression}\n")
+                ).unwrap();
+                assert_probe(
+                    Command::new(&lean).current_dir(&dir)
+                        .args(["-j", "1", "-o", "NativeIrCase.olean", "NativeIrCase.lean"])
+                        .output().unwrap(),
+                    &dir, "compile", "",
+                );
+                let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
+                std::fs::write(dir.join("heap-input.txt"), "α").unwrap();
+                let probe = RuntimeProbe {
+                    ty,
+                    application,
+                    entry: "compiled",
+                    check_meta: false,
+                    higher_universe: false,
+                    heap_call: Some(heap_call),
+                };
+                let expected = "(true, false)\n(true, false)\n(true, \"α\")";
+                assert_probe(
+                    consume_word_ir(&lean, &dir, "original", &probe),
+                    &dir, "original", expected,
+                );
+                std::fs::write(
+                    dir.join("NativeIrCase.ir"),
+                    encode(&compiled.module, &original),
+                ).unwrap();
+                assert_probe(
+                    consume_word_ir(&lean, &dir, "native", &probe),
+                    &dir, "native", expected,
+                );
+                // Keep the logical definition and its companion constant:
+                // mutating the emitted native public entry must be visible.
+                let mut changed = compiled.module;
+                let IrDecl::Function { params, body, .. } = changed
+                    .decls.iter_mut()
+                    .find(|declaration| declaration.name() == &name("compiled"))
+                    .unwrap() else { panic!("public source entry") };
+                replace_boolean_result(params, body, IrType::UInt8, false);
+                std::fs::write(
+                    dir.join("NativeIrCase.ir"),
+                    encode(&changed, &original),
+                ).unwrap();
+                assert_probe(
+                    consume_word_ir(&lean, &dir, "mutated", &probe),
+                    &dir, "mutated",
+                    "(false, false)\n(false, false)\n(false, \"α\")",
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

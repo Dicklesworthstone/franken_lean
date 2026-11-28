@@ -2015,6 +2015,8 @@ impl SourceUses<'_, '_> {
             "Nat.beq",
             "Nat.ble",
             "String.append",
+            "String.decEq",
+            "String.Internal.isPrefixOf",
         ]
         .iter()
         .any(|label| name == &Name::from_components(label.split('.')))
