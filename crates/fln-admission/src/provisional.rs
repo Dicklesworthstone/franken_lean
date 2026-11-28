@@ -444,6 +444,49 @@ pub fn classify_blocked_eligibility(
     (eligible, ineligible, blocking_roots)
 }
 
+/// The scheduler needs only the eligibility partition. Carry a single summary
+/// per module so a long chain above many independent stops does not retain the
+/// entire set of root IDs again at every link. The ordering expresses union:
+/// any hard stop takes precedence, and an accepted import contributes no root.
+fn partition_blocked_modules(
+    order: &[usize],
+    dependencies: &[BTreeSet<usize>],
+    verdicts: &[&OleanModuleVerdict],
+) -> (Vec<usize>, Vec<usize>) {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Blockers {
+        None,
+        OnlyInconclusive,
+        HardStop,
+    }
+    let mut blockers = vec![Blockers::None; order.len()];
+    let mut eligible = Vec::new();
+    let mut ineligible = Vec::new();
+    for &index in order {
+        blockers[index] = match verdicts[index] {
+            OleanModuleVerdict::Accepted { .. } => Blockers::None,
+            OleanModuleVerdict::Inconclusive(_) => Blockers::OnlyInconclusive,
+            OleanModuleVerdict::Failed(_) | OleanModuleVerdict::InternalFault(_) => {
+                Blockers::HardStop
+            }
+            OleanModuleVerdict::Blocked { .. } => {
+                let cause = dependencies[index]
+                    .iter()
+                    .map(|&dep| blockers[dep])
+                    .max()
+                    .unwrap_or(Blockers::None);
+                if cause == Blockers::OnlyInconclusive {
+                    eligible.push(index);
+                } else {
+                    ineligible.push(index);
+                }
+                cause
+            }
+        };
+    }
+    (eligible, ineligible)
+}
+
 fn inconclusive_steps(reason: &Inconclusive) -> u64 {
     match &reason.cause {
         InconclusiveCause::ResourceExhausted { usage } => usage.observed,
@@ -1859,8 +1902,8 @@ impl Admitted {
             }
         }
 
-        let (eligible_indices, ineligible_indices, _blocking_roots) =
-            classify_blocked_eligibility(order, dependencies, &phase1_verdicts);
+        let (eligible_indices, ineligible_indices) =
+            partition_blocked_modules(order, dependencies, &phase1_verdicts);
         let (unlock_values, first_blocker_counts) = compute_root_dominators(
             order,
             dependencies,
@@ -2520,6 +2563,44 @@ impl Admitted {
 #[cfg(test)]
 mod dominator_tests {
     use super::*;
+
+    #[test]
+    fn scheduler_eligibility_matches_exact_roots_for_every_four_module_dag() {
+        let verdicts = [
+            OleanModuleVerdict::Accepted { declarations: 0 },
+            OleanModuleVerdict::Inconclusive(Inconclusive::dependency_unavailable("fixture")),
+            OleanModuleVerdict::Failed(OleanCheckError::EmptyModuleSet),
+            OleanModuleVerdict::InternalFault(InternalFault::new("fixture", "fault")),
+            OleanModuleVerdict::Blocked {
+                by: Name::anonymous(),
+            },
+        ];
+        let order = [2, 0, 3, 1];
+        for edges in 0..64 {
+            let mut deps = vec![BTreeSet::new(); 4];
+            let mut bit = 1;
+            for (position, &module) in order.iter().enumerate() {
+                for &dep in &order[..position] {
+                    if edges & bit != 0 {
+                        deps[module].insert(dep);
+                    }
+                    bit <<= 1;
+                }
+            }
+            for mut assignment in 0..verdicts.len().pow(4) {
+                let rows: [_; 4] = std::array::from_fn(|_| {
+                    let row = &verdicts[assignment % verdicts.len()];
+                    assignment /= verdicts.len();
+                    row
+                });
+                let (eligible, ineligible, _) = classify_blocked_eligibility(&order, &deps, &rows);
+                assert_eq!(
+                    partition_blocked_modules(&order, &deps, &rows),
+                    (eligible, ineligible)
+                );
+            }
+        }
+    }
 
     #[test]
     fn root_counts_match_explicit_paths_in_all_four_module_dags() {
