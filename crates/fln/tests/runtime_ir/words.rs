@@ -72,6 +72,13 @@ fn arithmetic_program(wide: bool, captured: bool) -> fir::ValidatedProgram {
         intrinsic: intrinsic(id),
         args: args.iter().copied().map(value).collect(),
     };
+    let maximum = || {
+        if wide {
+            Operation::NatBig(vec![u64::MAX])
+        } else {
+            Operation::Nat(u64::from(u32::MAX))
+        }
+    };
     let mut program = fir::Program::new(
         function(0),
         Vec::new(),
@@ -87,11 +94,7 @@ fn arithmetic_program(wide: bool, captured: bool) -> fir::ValidatedProgram {
                 blocks: vec![Block {
                     id: BlockId::new(0),
                     bindings: vec![
-                        binding(
-                            0,
-                            Nat,
-                            Operation::Nat(if wide { u64::MAX } else { u64::from(u32::MAX) }),
-                        ),
+                        binding(0, Nat, maximum()),
                         binding(1, word, call(1, &[0])),
                         binding(
                             2,
@@ -151,11 +154,7 @@ fn arithmetic_program(wide: bool, captured: bool) -> fir::ValidatedProgram {
         program.functions[1].parameter_ownership.push(Borrowed);
         program.functions[1].blocks[0].bindings.remove(0);
         program.functions[0].blocks[0].bindings = vec![
-            binding(
-                0,
-                Nat,
-                Operation::Nat(if wide { u64::MAX } else { u64::from(u32::MAX) }),
-            ),
+            binding(0, Nat, maximum()),
             binding(1, word, call(1, &[0])),
             binding(
                 2,
@@ -279,6 +278,24 @@ fn directory(label: &str) -> PathBuf {
     dir
 }
 
+fn consume_word_ir(
+    lean: &Path,
+    dir: &Path,
+    label: &str,
+    probe: &RuntimeProbe<'_>,
+) -> std::process::Output {
+    // These primitive signatures need only the environment/interpreter API.
+    // Keep the same typed dynamic lookup and original/native/mutant controls
+    // without loading Lean's full elaborator and tactic module closure.
+    consume_ir_with_imports(
+        lean,
+        dir,
+        label,
+        probe,
+        "import Lean.Environment\nimport Lean.ImportingFlag",
+    )
+}
+
 #[test]
 fn the_pin_executes_native_word_arithmetic_with_full_width_values() {
     let Some(lean) = reference_required() else {
@@ -319,14 +336,14 @@ fn the_pin_executes_native_word_arithmetic_with_full_width_values() {
         };
         let expected = format!("{expected}\n{expected}");
         assert_probe(
-            consume_ir(&lean, &dir, "original", &probe),
+            consume_word_ir(&lean, &dir, "original", &probe),
             &dir,
             "original",
             &expected,
         );
         std::fs::write(dir.join("NativeIrCase.ir"), encode(&compiled, &original)).unwrap();
         assert_probe(
-            consume_ir(&lean, &dir, "native", &probe),
+            consume_word_ir(&lean, &dir, "native", &probe),
             &dir,
             "native",
             &expected,
@@ -352,7 +369,7 @@ fn the_pin_executes_native_word_arithmetic_with_full_width_values() {
         };
         std::fs::write(dir.join("NativeIrCase.ir"), encode(&changed, &original)).unwrap();
         assert_probe(
-            consume_ir(&lean, &dir, "changed", &probe),
+            consume_word_ir(&lean, &dir, "changed", &probe),
             &dir,
             "changed",
             "99\n99",
@@ -412,11 +429,15 @@ fn boxed_native_word_replay_releases_every_temporary_and_capture() {
                 event.kind,
                 shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
             )));
-            assert!(
-                events
-                    .iter()
-                    .any(|event| event.kind == shadow::EventKind::Alloc)
-            );
+            if wide || captured {
+                // UInt32 arithmetic without a closure uses only immediates;
+                // native UInt64 boxes and captured closures must allocate.
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| event.kind == shadow::EventKind::Alloc)
+                );
+            }
         }
     }
 }
@@ -497,7 +518,7 @@ fn the_pin_executes_source_hash_exports_with_checked_word_adapters() {
             // native hash call observes the caller's still-live borrowed owner.
             std::fs::write(dir.join("heap-input.txt"), "FrankenLean").unwrap();
             let probe = RuntimeProbe { ty, application, entry: "compiled", check_meta: false, higher_universe: false, heap_call: (ty == "String -> Nat").then_some("compiled saved") };
-            let oracle = consume_ir(&lean, &dir, "original", &probe);
+            let oracle = consume_word_ir(&lean, &dir, "original", &probe);
             assert!(oracle.status.success(), "{label}: {} {}", String::from_utf8_lossy(&oracle.stdout), String::from_utf8_lossy(&oracle.stderr));
             let expected = String::from_utf8(oracle.stdout.clone()).unwrap().trim().to_owned();
             assert!(!expected.is_empty());
@@ -506,7 +527,7 @@ fn the_pin_executes_source_hash_exports_with_checked_word_adapters() {
             }
             assert_probe(oracle, &dir, "original", &expected);
             std::fs::write(dir.join("NativeIrCase.ir"), encode(&compiled.module, &original)).unwrap();
-            assert_probe(consume_ir(&lean, &dir, "native", &probe), &dir, "native", &expected);
+            assert_probe(consume_word_ir(&lean, &dir, "native", &probe), &dir, "native", &expected);
         }
     }).unwrap().join().unwrap();
 }

@@ -2871,6 +2871,16 @@ fn consume_ir(
     label: &str,
     probe: &RuntimeProbe<'_>,
 ) -> std::process::Output {
+    consume_ir_with_imports(lean, dir, label, probe, "import Lean")
+}
+
+fn consume_ir_with_imports(
+    lean: &Path,
+    dir: &Path,
+    label: &str,
+    probe: &RuntimeProbe<'_>,
+    imports: &str,
+) -> std::process::Output {
     // Import only Lean statically. Loading the target and retrieving its value
     // at runtime prevents compiler inlining of logical companion bodies from
     // making an IR-body mutation invisible. Types come from the checked source
@@ -2900,7 +2910,7 @@ fn consume_ir(
         )
     };
     let mut source = format!(
-        "import Lean\n{adapter}unsafe def main : IO Unit := do\n  Lean.enableInitializersExecution\n  let env ← Lean.importModules #[{{ module := `NativeIrCase, isMeta := true }}] {{}} (loadExts := true)\n  match {evaluation} with\n  | .error message => throw (IO.userError message)\n  | .ok compiled => do\n    IO.println (reprStr ({}))\n    IO.println (reprStr ({}))\n",
+        "{imports}\n{adapter}unsafe def main : IO Unit := do\n  Lean.enableInitializersExecution\n  let env ← Lean.importModules #[{{ module := `NativeIrCase, isMeta := true }}] {{}} (loadExts := true)\n  match {evaluation} with\n  | .error message => throw (IO.userError message)\n  | .ok compiled => do\n    IO.println (reprStr ({}))\n    IO.println (reprStr ({}))\n",
         probe.application, probe.application,
     );
     if let Some(call) = probe.heap_call {
