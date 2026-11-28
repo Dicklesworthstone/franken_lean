@@ -1101,6 +1101,33 @@ impl<K: PKey, V: Clone> PMap<K, V> {
         }
     }
 
+    /// Iterates over every `(key, value)` present in `self` and absent from `base`,
+    /// in the exact deterministic trie order of [`Self::iter`].
+    ///
+    /// Subtrees shared by construction (`Arc::ptr_eq`) are skipped in `O(1)`, so
+    /// diffing a descendant map after `Δ` persistent inserts visits only `O(Δ log N)`
+    /// trie nodes instead of scanning all `N` entries. Pointer equality is strictly
+    /// a sound equivalence short-circuit and never affects the yielded items or order.
+    pub fn added_since<'a>(&'a self, base: &'a Self) -> impl Iterator<Item = (&'a K, &'a V)> {
+        let mut stack = Vec::with_capacity(MAX_DEPTH);
+        match (&self.root, &base.root) {
+            (None, _) => {}
+            (Some(a), None) => stack.push(DiffFrame::Walk {
+                node: a.as_ref(),
+                idx: 0,
+                filter: false,
+            }),
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
+            (Some(a), Some(b)) => stack.push(diff_pair_frame(a, b)),
+        }
+        AddedSince {
+            base,
+            stack,
+            collision_stack: Vec::new(),
+            collision_filter: false,
+        }
+    }
+
     /// Total node count (branches + leaves); test-only sharing probe.
     #[cfg(test)]
     pub(crate) fn node_count(&self) -> usize {
@@ -1495,6 +1522,171 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
                     }
                 },
             }
+        }
+    }
+}
+
+enum DiffFrame<'a, K, V> {
+    Walk {
+        node: &'a Node<K, V>,
+        idx: usize,
+        filter: bool,
+    },
+    CompareBranches {
+        remaining_bits_a: u32,
+        pos_a: usize,
+        children_a: &'a [Arc<Node<K, V>>],
+        bm_b: u32,
+        children_b: &'a [Arc<Node<K, V>>],
+    },
+}
+
+fn diff_pair_frame<'a, K, V>(
+    a: &'a Arc<Node<K, V>>,
+    b: &'a Arc<Node<K, V>>,
+) -> DiffFrame<'a, K, V> {
+    match (a.as_ref(), b.as_ref()) {
+        (
+            Node::Branch {
+                bitmap: bm_a,
+                children: ch_a,
+            },
+            Node::Branch {
+                bitmap: bm_b,
+                children: ch_b,
+            },
+        ) => DiffFrame::CompareBranches {
+            remaining_bits_a: *bm_a,
+            pos_a: 0,
+            children_a: ch_a.as_slice(),
+            bm_b: *bm_b,
+            children_b: ch_b.as_slice(),
+        },
+        (Node::Leaf { hash: ha, .. }, Node::Leaf { hash: hb, .. }) if ha != hb => DiffFrame::Walk {
+            node: a.as_ref(),
+            idx: 0,
+            filter: false,
+        },
+        _ => DiffFrame::Walk {
+            node: a.as_ref(),
+            idx: 0,
+            filter: true,
+        },
+    }
+}
+
+struct AddedSince<'a, K: PKey, V: Clone> {
+    base: &'a PMap<K, V>,
+    stack: Vec<DiffFrame<'a, K, V>>,
+    collision_stack: Vec<&'a CollisionNode<K, V>>,
+    collision_filter: bool,
+}
+
+impl<'a, K: PKey, V: Clone> Iterator for AddedSince<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(node) = self.collision_stack.pop() {
+                let mut cursor = node.right.as_deref();
+                while let Some(next) = cursor {
+                    self.collision_stack.push(next);
+                    cursor = next.left.as_deref();
+                }
+                if !self.collision_filter || !self.base.contains_key(&node.entry.key) {
+                    return Some((&node.entry.key, &node.entry.value));
+                }
+                continue;
+            }
+            let next_push = match self.stack.last_mut()? {
+                DiffFrame::Walk { node, idx, filter } => {
+                    let current_node = *node;
+                    let current_idx = *idx;
+                    let current_filter = *filter;
+                    match current_node {
+                        Node::Leaf { bucket, .. } => match bucket {
+                            CollisionBucket::Inline(entries) => {
+                                if let Some(entry) = entries.get(current_idx) {
+                                    *idx += 1;
+                                    if !current_filter || !self.base.contains_key(&entry.key) {
+                                        return Some((&entry.key, &entry.value));
+                                    }
+                                    continue;
+                                }
+                                self.stack.pop();
+                                continue;
+                            }
+                            CollisionBucket::Tree { root, .. } => {
+                                if current_idx == 0 {
+                                    *idx = 1;
+                                    self.collision_filter = current_filter;
+                                    let mut cursor = Some(root.as_ref());
+                                    while let Some(next) = cursor {
+                                        self.collision_stack.push(next);
+                                        cursor = next.left.as_deref();
+                                    }
+                                } else {
+                                    self.stack.pop();
+                                }
+                                continue;
+                            }
+                        },
+                        Node::Branch { children, .. } => match children.get(current_idx) {
+                            Some(child) => {
+                                *idx += 1;
+                                DiffFrame::Walk {
+                                    node: child.as_ref(),
+                                    idx: 0,
+                                    filter: current_filter,
+                                }
+                            }
+                            None => {
+                                self.stack.pop();
+                                continue;
+                            }
+                        },
+                    }
+                }
+                DiffFrame::CompareBranches {
+                    remaining_bits_a,
+                    pos_a,
+                    children_a,
+                    bm_b,
+                    children_b,
+                } => {
+                    if *remaining_bits_a == 0 {
+                        self.stack.pop();
+                        continue;
+                    }
+                    let bit = *remaining_bits_a & remaining_bits_a.wrapping_neg();
+                    *remaining_bits_a ^= bit;
+                    let idx_a = *pos_a;
+                    *pos_a += 1;
+                    let Some(child_a) = children_a.get(idx_a) else {
+                        self.stack.pop();
+                        continue;
+                    };
+                    if *bm_b & bit == 0 {
+                        DiffFrame::Walk {
+                            node: child_a.as_ref(),
+                            idx: 0,
+                            filter: false,
+                        }
+                    } else {
+                        let idx_b = (*bm_b & (bit - 1)).count_ones() as usize;
+                        match children_b.get(idx_b) {
+                            Some(child_b) if Arc::ptr_eq(child_a, child_b) => continue,
+                            Some(child_b) => diff_pair_frame(child_a, child_b),
+                            None => DiffFrame::Walk {
+                                node: child_a.as_ref(),
+                                idx: 0,
+                                filter: true,
+                            },
+                        }
+                    }
+                }
+            };
+            self.stack.push(next_push);
         }
     }
 }
@@ -3812,5 +4004,79 @@ mod tests {
         assert_eq!(order_a.len(), 500);
         assert_eq!(forward, permuted);
         assert_ne!(forward, forward.remove(&HKey(0)));
+    }
+
+    #[test]
+    fn added_since_matches_filtered_iter_for_shared_disjoint_and_colliding_maps() {
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        struct FixedHashKey(u64);
+        impl PKey for FixedHashKey {
+            fn key_hash(&self) -> u64 {
+                0xCAFE_BABE_1234_5678
+            }
+        }
+
+        // 1. Shared descendant with additions, overwrites, and removals.
+        let mut base: PMap<HKey, u64> = PMap::new();
+        for i in 0..400u64 {
+            base = base.insert(HKey(i), i);
+        }
+        let mut next = base.clone();
+        for i in 0..40u64 {
+            next = next.insert(HKey(i * 7), 999);
+        }
+        for i in 400..475u64 {
+            next = next.insert(HKey(i), i * 3);
+        }
+        for i in [5u64, 19, 100, 399] {
+            next = next.remove(&HKey(i));
+        }
+        let expected: Vec<_> = next
+            .iter()
+            .filter(|(k, _)| !base.contains_key(k))
+            .map(|(k, v)| (k.0, *v))
+            .collect();
+        let actual: Vec<_> = next.added_since(&base).map(|(k, v)| (k.0, *v)).collect();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 75);
+        assert!(base.added_since(&base).next().is_none());
+
+        // 2. Independently built maps with zero shared Arc nodes.
+        let mut independent: PMap<HKey, u64> = PMap::new();
+        for i in (0..400u64).rev() {
+            independent = independent.insert(HKey(i), i);
+        }
+        for i in 400..475u64 {
+            independent = independent.insert(HKey(i), i * 3);
+        }
+        for i in [5u64, 19, 100, 399] {
+            independent = independent.remove(&HKey(i));
+        }
+        let indep_actual: Vec<_> = independent
+            .added_since(&base)
+            .map(|(k, v)| (k.0, *v))
+            .collect();
+        assert_eq!(indep_actual, expected);
+
+        // 3. Hash-colliding keys covering both inline and tree collision buckets.
+        let mut col_base: PMap<FixedHashKey, u64> = PMap::new();
+        for i in 0..24u64 {
+            col_base = col_base.insert(FixedHashKey(i), i);
+        }
+        let mut col_next = col_base.clone();
+        for i in 24..40u64 {
+            col_next = col_next.insert(FixedHashKey(i), i * 2);
+        }
+        let col_expected: Vec<_> = col_next
+            .iter()
+            .filter(|(k, _)| !col_base.contains_key(k))
+            .map(|(k, v)| (k.0, *v))
+            .collect();
+        let col_actual: Vec<_> = col_next
+            .added_since(&col_base)
+            .map(|(k, v)| (k.0, *v))
+            .collect();
+        assert_eq!(col_actual, col_expected);
+        assert_eq!(col_actual.len(), 16);
     }
 }

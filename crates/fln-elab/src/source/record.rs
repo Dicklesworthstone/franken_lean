@@ -838,7 +838,10 @@ fn elaborate_record_in_world(
     for param in &mut section {
         context.tick()?;
         param.type_ = context.instantiate(&param.type_)?;
-        context.require_resolved(std::slice::from_ref(&param.type_))?;
+        // Section variables such as `variable {R : Type _}` retain open universe holes
+        // until `generalize_declaration_universes(&header)` below; expression holes must
+        // already be resolved here.
+        context.require_resolved_terms(std::slice::from_ref(&param.type_))?;
         roots.push(param.type_.clone());
     }
     if section

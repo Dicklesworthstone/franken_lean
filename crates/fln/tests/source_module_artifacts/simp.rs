@@ -1554,14 +1554,14 @@ fn method_specs_simp_attribute_validates_targets_without_entering_default_simp()
             "Main",
             "module\nprelude\npublic import Init.Prelude\npublic section\n\
              @[method_specs_simp] theorem idN_simple (n : N) : Same (idN n) n := Same.refl\n\
-             @[simp 123] def idN_simp (n : N) : N := n\n",
+             @[expose, simp 123] abbrev idN_simp (n : N) : N := n\n",
         ),
         (
             "Init.Prelude",
             "module\nprelude\npublic section\n\
              inductive N : Type where | z : N | s : N -> N\n\
              inductive Same {α : Type} (a : α) : α -> Prop where | refl : Same a a\n\
-             def idN (n : N) : N := n\n",
+             @[expose] def idN (n : N) : N := n\n",
         ),
     ]);
     assert!(

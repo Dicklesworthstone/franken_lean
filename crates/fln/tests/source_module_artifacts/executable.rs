@@ -184,7 +184,7 @@ public section
 class CastBox (R : Type) where
   protected castBox : Nat → R
 @[coe, expose, reducible, match_pattern, inherit_doc CastBox]
-protected def castVal {R : Type} [CastBox R] : Nat → R :=
+protected def Nat.castVal {R : Type} [CastBox R] : Nat → R :=
   CastBox.castBox
 "#,
         ),
@@ -201,7 +201,7 @@ inductive Nat where
     ]);
     let tags = DelaboratorTags::read(built.checked.checked.engine.environment()).unwrap();
     assert_eq!(
-        tags.coercion(&name("castVal")),
+        tags.coercion(&name("Nat.castVal")),
         Some(&CoeFnInfo {
             num_args: 3,
             coercee: 2,

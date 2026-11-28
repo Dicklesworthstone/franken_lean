@@ -1116,8 +1116,36 @@ impl Context {
                     trial.txn.lctx = saved;
                     trial.equations.extend(suspended);
                     let value = trial.instantiate(&hole)?;
-                    if value.has_expr_mvar() || value.has_level_mvar() {
+                    if value.has_expr_mvar() {
                         return Ok(None);
+                    }
+                    // Polymorphic declarations with auto-bound universes (`instance [Monad m]
+                    // : Alternative (ReaderT ρ m)`) keep their header universe metavariables
+                    // until end-of-declaration generalization. Accept a solved parent instance
+                    // whose only level metavariables already appear in the enclosing context
+                    // or parent goal, while still rejecting any fresh unresolved level hole
+                    // introduced by instance search.
+                    if value.has_level_mvar() {
+                        let mut allowed_levels = HashSet::new();
+                        collect_expr_level_mvars(&trial.instantiate(&domain)?, &mut allowed_levels);
+                        let local_types: Vec<_> = trial
+                            .txn
+                            .lctx
+                            .decls()
+                            .iter()
+                            .map(|local| local.type_.clone())
+                            .collect();
+                        for local_type in &local_types {
+                            collect_expr_level_mvars(
+                                &trial.instantiate(local_type)?,
+                                &mut allowed_levels,
+                            );
+                        }
+                        let mut value_levels = HashSet::new();
+                        collect_expr_level_mvars(&value, &mut value_levels);
+                        if !value_levels.is_subset(&allowed_levels) {
+                            return Ok(None);
+                        }
                     }
                     let instance = Typed {
                         value,
@@ -1508,5 +1536,53 @@ impl Context {
             receiver = Typed { value, type_ };
         }
         Ok(receiver)
+    }
+}
+
+fn collect_expr_level_mvars(root: &Expr, out: &mut HashSet<fln_core::level::LMVarId>) {
+    use fln_core::level::LevelView;
+
+    if !root.has_level_mvar() {
+        return;
+    }
+    let mut pending = vec![root];
+    let mut seen_exprs = HashSet::new();
+    let mut seen_levels = HashSet::new();
+    while let Some(expr) = pending.pop() {
+        if !expr.has_level_mvar() || !seen_exprs.insert(expr.allocation_identity()) {
+            continue;
+        }
+        let mut levels = Vec::new();
+        match expr.node() {
+            ExprNode::Sort { level } => levels.push(level),
+            ExprNode::Const { levels: args, .. } => levels.extend(args.iter()),
+            ExprNode::App { f, a } => pending.extend([a, f]),
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => pending.extend([body, binder_type]),
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => pending.extend([body, value, type_]),
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
+            _ => {}
+        }
+        while let Some(level) = levels.pop() {
+            if !level.has_mvar() || !seen_levels.insert(std::ptr::from_ref(level)) {
+                continue;
+            }
+            match level.view() {
+                LevelView::MVar(id) => {
+                    out.insert(id.clone());
+                }
+                LevelView::Succ(inner) => levels.push(inner),
+                LevelView::Max(left, right) | LevelView::IMax(left, right) => {
+                    levels.extend([right, left]);
+                }
+                LevelView::Zero | LevelView::Param(_) => {}
+            }
+        }
     }
 }

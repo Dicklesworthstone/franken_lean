@@ -878,14 +878,26 @@ fn elaborate_inductive_core(
         annotations,
         mut inferred,
     } = bodies(&mut context, &parameters, &indices, &self_id, ctors, budget)?;
-    // An auto-bound implicit or a written `Type _` leaves a universe hole in the family's
-    // parameters or indices. Once the constructors have constrained it, it becomes a level
-    // parameter `u_1`, `u_2`, … in order of first occurrence (the pin's
-    // `levelMVarToParamAtInductives`): `inductive T (α : Type _)` is `T.{u_1} (α : Type u_1)
-    // : Type u_1`. A hole only a constructor mentions is not generalized at the pin (it is
-    // fitted to the family's universe, or defaulted), so it stays refused here.
-    let universe_roots: Vec<Expr> = parameters
+    // An auto-bound implicit or a written `Type _` (including in a referenced `variable`
+    // binder such as `variable {R : Type _}`) leaves a universe hole in the family's
+    // header. Once the constructors have constrained it, it becomes a level parameter
+    // `u_1`, `u_2`, … in order of first occurrence (the pin's `levelMVarToParamAtInductives`):
+    // `inductive T (α : Type _)` is `T.{u_1} (α : Type u_1) : Type u_1`. A hole only a
+    // constructor mentions is not generalized at the pin (it is fitted to the family's
+    // universe, or defaulted), so it stays refused here.
+    let mut section_roots: Vec<Expr> = parameters
         .iter()
+        .chain(&indices)
+        .map(|local| local.type_.clone())
+        .collect();
+    for ctor in &constructors {
+        section_roots.extend(ctor.fields.iter().map(|field| field.type_.clone()));
+        section_roots.extend(ctor.result_indices.iter().cloned());
+    }
+    let pre_section = context.section_parameters(&section_roots, false)?;
+    let universe_roots: Vec<Expr> = pre_section
+        .iter()
+        .chain(&parameters)
         .chain(&indices)
         .map(|local| local.type_.clone())
         .collect();

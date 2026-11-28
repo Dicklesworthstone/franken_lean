@@ -662,7 +662,10 @@ impl<'a> PublicWorld<'a> {
         next: &Engine,
         scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<()>, EngineExecutionError> {
-        for (name, _) in next.environment().constants() {
+        for (name, _) in next
+            .environment()
+            .constants_added_since(self.engine.environment())
+        {
             self.meter.work(1).map_err(execution_error)?;
             if self
                 .cancellation
@@ -672,12 +675,10 @@ impl<'a> PublicWorld<'a> {
                     "source-module/public-name",
                 )));
             }
-            if !self.engine.environment().contains(name) {
-                scope
-                    .check_public_name(name, private.environment())
-                    .map_err(DefinitionFrontendError::Elaborate)
-                    .map_err(EngineExecutionError::Frontend)?;
-            }
+            scope
+                .check_public_name(name, private.environment())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?;
         }
         Ok(Outcome::Complete(()))
     }

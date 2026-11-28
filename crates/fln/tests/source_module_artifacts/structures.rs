@@ -508,3 +508,67 @@ fn module_public_proof_projections_export_as_axioms_with_private_theorems() {
         true,
     );
 }
+
+#[test]
+fn public_prop_projection_inheritance_and_section_type_holes_work_in_module_mode() {
+    // 1. Extending a public Prop-field class in `module` mode (mirrors `Init/Data/Order/Classes.lean`).
+    // 2. Generalizing `variable {R : Type _}` for both `class` and `inductive` (`Init/Data/NeZero.lean`).
+    // 3. Synthesizing an imported parent class subobject when auto-bound universes are open (`Init/Control/Reader.lean`).
+    let built = compiled(&[
+        (
+            "Main",
+            r#"module
+prelude
+public import Base
+public section
+public class Pre (α : Type u) where
+  refl : ∀ a : α, Same a a
+public class Part (α : Type u) extends Pre α where
+  symm : ∀ a b : α, Same a b → Same b a
+public class LinPre (α : Type u) extends Pre α where
+  idem : ∀ a : α, Same a a
+public class LinOrd (α : Type u) extends Part α, LinPre α
+
+variable {R : Type _} [Tag R]
+class NonZeroLike (x : R) : Prop where
+  ok : Same x x
+inductive Wrapped (x : R) where
+  | mk : Wrapped x
+
+instance instBoxedSub [SubCls m] [BaseCls m] : SubCls (Boxed ρ m) where
+  extra := Boxed.extraImpl
+"#,
+        ),
+        (
+            "Base",
+            r#"module
+prelude
+public section
+inductive Same {α : Sort u} (a : α) : α → Prop where
+  | refl : Same a a
+class Tag (α : Type u) where
+  tag : α
+class BaseCls (m : Type u → Type v) where
+  base : ∀ {α : Type u}, α → m α
+class SubCls (m : Type u → Type v) extends BaseCls m where
+  extra : ∀ {α : Type u}, α → m α
+@[expose] def Boxed (ρ : Type u) (m : Type u → Type v) (α : Type u) : Type (max u v) :=
+  ρ → m α
+instance [BaseCls m] : BaseCls (Boxed ρ m) where
+  base a _ := BaseCls.base a
+@[expose] def Boxed.extraImpl [SubCls m] {α : Type u} (a : α) : Boxed ρ m α :=
+  fun _ => SubCls.extra a
+"#,
+        ),
+    ]);
+    let env = built.checked.checked.engine.environment();
+    for decl in [
+        "LinOrd.toPart",
+        "LinOrd.toLinPre",
+        "NonZeroLike.ok",
+        "Wrapped.mk",
+        "instBoxedSub",
+    ] {
+        assert!(env.contains(&name(decl)), "missing expected decl {decl}");
+    }
+}

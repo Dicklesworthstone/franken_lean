@@ -1661,6 +1661,10 @@ impl Context {
                 projection.base
             }
             Some(ConstantInfo::Thm(projection)) => projection.base,
+            // Module-system interfaces export public proof projections (e.g., `And.left`,
+            // `Subtype.property`, `Std.IsPreorder.le_refl`) as safe axioms while keeping
+            // their proof bodies in `.olean.private`.
+            Some(ConstantInfo::Axiom(projection)) if !projection.is_unsafe => projection.base,
             _ => return Err(error(RecordTermError::UnknownField(field.clone()))),
         };
         if projection.level_params.len() != levels.len() {

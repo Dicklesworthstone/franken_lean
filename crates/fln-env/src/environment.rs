@@ -1195,6 +1195,17 @@ impl Environment {
             .map(|(name, info)| (name, info.as_ref()))
     }
 
+    /// Borrow every constant present in `self` and absent from `base` in
+    /// deterministic persistent-map order, pruning unchanged shared subtrees.
+    pub fn constants_added_since<'a>(
+        &'a self,
+        base: &'a Environment,
+    ) -> impl Iterator<Item = (&'a Name, &'a ConstantInfo)> {
+        self.constants
+            .added_since(&base.constants)
+            .map(|(name, info)| (name, info.as_ref()))
+    }
+
     /// Borrow every registered extension in deterministic persistent-map order.
     pub fn extensions(&self) -> impl Iterator<Item = (&Name, &crate::extensions::ExtensionState)> {
         self.extensions

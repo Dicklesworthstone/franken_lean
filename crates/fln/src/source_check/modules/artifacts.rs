@@ -213,11 +213,9 @@ impl ArtifactData {
                 })?;
         meter.work(work)?;
         let mut constants = Vec::new();
-        for (name, constant) in checked.constants() {
+        for (_, constant) in checked.constants_added_since(base) {
             meter.work(1)?;
-            if !base.contains(name) {
-                constants.push(constant.clone());
-            }
+            constants.push(constant.clone());
         }
         // Lean.Elab.HeaderSyntax.imports adds two Init imports (ordinary and
         // meta) unless `prelude` is present. Graph planning inserts the first
