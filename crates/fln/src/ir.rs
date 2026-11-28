@@ -2004,6 +2004,44 @@ impl SourceUses<'_, '_> {
             "Add.add",
             "instHAdd",
             "instAddNat",
+            "HSub.hSub",
+            "Sub.sub",
+            "instHSub",
+            "instSubNat",
+            "HMul.hMul",
+            "Mul.mul",
+            "instHMul",
+            "instMulNat",
+            "HDiv.hDiv",
+            "Div.div",
+            "instHDiv",
+            "instDivNat",
+            "Nat.instDiv",
+            "HMod.hMod",
+            "Mod.mod",
+            "instHMod",
+            "instModNat",
+            "Nat.instMod",
+            "HAnd.hAnd",
+            "AndOp.and",
+            "instHAndOfAndOp",
+            "Nat.instAndOp",
+            "HOr.hOr",
+            "OrOp.or",
+            "instHOrOfOrOp",
+            "Nat.instOrOp",
+            "HXor.hXor",
+            "XorOp.xor",
+            "instHXorOfXorOp",
+            "Nat.instXorOp",
+            "HShiftLeft.hShiftLeft",
+            "ShiftLeft.shiftLeft",
+            "instHShiftLeftOfShiftLeft",
+            "Nat.instShiftLeft",
+            "HShiftRight.hShiftRight",
+            "ShiftRight.shiftRight",
+            "instHShiftRightOfShiftRight",
+            "Nat.instShiftRight",
             "HAppend.hAppend",
             "Append.append",
             "instHAppendOfAppend",
@@ -2146,17 +2184,31 @@ impl SourceUses<'_, '_> {
         let ExprNode::Const { name, levels } = head.node() else {
             return Ok(None);
         };
-        let primitive = if name == &Name::from_components(["HAdd", "hAdd"]) {
-            Name::from_components(["Nat", "add"])
-        } else if name == &Name::from_components(["HAppend", "hAppend"]) {
-            Name::from_components(["String", "append"])
-        } else {
+        let primitive = [
+            ("HAdd.hAdd", "Nat.add"),
+            ("HSub.hSub", "Nat.sub"),
+            ("HMul.hMul", "Nat.mul"),
+            ("HDiv.hDiv", "Nat.div"),
+            ("HMod.hMod", "Nat.mod"),
+            ("HAnd.hAnd", "Nat.land"),
+            ("HOr.hOr", "Nat.lor"),
+            ("HXor.hXor", "Nat.xor"),
+            ("HShiftLeft.hShiftLeft", "Nat.shiftLeft"),
+            ("HShiftRight.hShiftRight", "Nat.shiftRight"),
+            ("HAppend.hAppend", "String.append"),
+        ]
+        .into_iter()
+        .find_map(|(operator, implementation)| {
+            (name == &Name::from_components(operator.split('.')))
+                .then(|| Name::from_components(implementation.split('.')))
+        });
+        let Some(primitive) = primitive else {
             return Ok(None);
         };
-        let carrier = if primitive == Name::from_components(["Nat", "add"]) {
-            Name::from_components(["Nat"])
-        } else {
+        let carrier = if primitive == Name::from_components(["String", "append"]) {
             Name::from_components(["String"])
+        } else {
+            Name::from_components(["Nat"])
         };
         if levels.len() != 3
             || [a, b, result].iter().any(|ty| {
@@ -2186,6 +2238,9 @@ impl SourceUses<'_, '_> {
             || actual_right != &y
         {
             return Err(unsupported("source operator dictionary result"));
+        }
+        if !Self::nonerasing_primitive(&primitive) {
+            self.dynamic_parameters(&[left, right], locals)?;
         }
         self.native(&primitive)?;
         Ok(Some([left, right]))
