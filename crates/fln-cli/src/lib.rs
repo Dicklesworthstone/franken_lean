@@ -45,7 +45,7 @@ use fln_core::diag::{
 use fln_core::level::LevelView;
 use fln_core::mode::Mode;
 use fln_core::outcome::BoundedText;
-use fln_hash::canon::DecodeBudget;
+use fln_hash::canon::{Canonical, DecodeBudget};
 use fln_hash::cartridge::{
     CartridgeArchiveV1, CartridgeDecodeBudgetsV1, CartridgeIndexV1, CartridgeObjectKindV1,
     CartridgeTransportStateV1, ObjectRequirementV1, WarmDefeqCacheV1,
@@ -197,7 +197,7 @@ const MERGE_SORT_COMPANION_ONLY_UNSAFE_REC_RESIDUALS: [&str; 3] = [
 
 const USAGE: &str = concat!(
     "Usage:\n",
-    "  fln check-olean [--json] [--policy standard|release|paranoid|compat-bench] [--receipts PATH | --continue [--provisional [--provisional-jobs N]] [--progress] [--jobs N]] [--max-bytes BYTES] [--max-steps N] PATH [ROOT...]\n",
+    "  fln check-olean [--json] [--policy standard|release|paranoid|compat-bench] [--receipts PATH] [--continue [--provisional [--provisional-jobs N]] [--progress] [--jobs N]] [--max-bytes BYTES] [--max-steps N] PATH [ROOT...]\n",
     "  fln check-source [--json] [--max-bytes BYTES] [--jobs N] [--import-posture P] [--imported-macros PARTITION.tsv [--macro-max-bytes BYTES] [--imported-syntax MODULE]...] PATH...\n",
     "    Check definitions and theorems without executing code. An import with no\n",
     "    source file under the entry's directory is read as an .olean from\n",
@@ -2556,8 +2556,12 @@ fn vm_value_kind_name(kind: fln::VmValueKind) -> String {
 }
 
 fn root_hex(root: fln::ContentRoot) -> String {
-    let mut rendered = String::with_capacity(64);
-    for byte in root.bytes() {
+    bytes_hex(root.bytes().as_ref())
+}
+
+fn bytes_hex(bytes: &[u8]) -> String {
+    let mut rendered = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
         rendered.push(char::from_digit(u32::from(byte >> 4), 16).expect("nibble < 16"));
         rendered.push(char::from_digit(u32::from(byte & 0x0f), 16).expect("nibble < 16"));
     }
@@ -9792,6 +9796,7 @@ fn add_module_set_roots(
 #[allow(clippy::too_many_arguments)]
 fn check_olean_module_frontier(
     modules: Vec<NamedOleanBytes>,
+    receipts: Option<PathBuf>,
     max_bytes: usize,
     max_steps: Option<u64>,
     policy: fln::VerificationPolicy,
@@ -9922,7 +9927,22 @@ fn check_olean_module_frontier(
                     &mut stream,
                     Some(&mut phase2_stream),
                 ) {
-                    Ok(frontier) => render_check_olean_provisional_frontier(&frontier, json),
+                    Ok(frontier) => {
+                        if frontier.has_phase2_rows {
+                            return render_check_olean_provisional_frontier(&frontier, json, None);
+                        }
+                        with_frontier_receipts(
+                            receipts.as_deref(),
+                            &modules,
+                            limits,
+                            frontier.policy_summary,
+                            &frontier.phase1_rows,
+                            json,
+                            |written| {
+                                render_check_olean_provisional_frontier(&frontier, json, written)
+                            },
+                        )
+                    }
                     Err(error) => {
                         let (class, authority, exit_code) = check_olean_error_disposition(&error);
                         check_olean_failure_with_policy(
@@ -9943,7 +9963,15 @@ fn check_olean_module_frontier(
                     frontier_jobs,
                     &mut stream,
                 ) {
-                    Ok(frontier) => render_check_olean_frontier(&frontier, json),
+                    Ok(frontier) => with_frontier_receipts(
+                        receipts.as_deref(),
+                        &modules,
+                        limits,
+                        frontier.policy_summary,
+                        &frontier.rows,
+                        json,
+                        |written| render_check_olean_frontier(&frontier, json, written),
+                    ),
                     Err(error) => {
                         let (class, authority, exit_code) = check_olean_error_disposition(&error);
                         check_olean_failure_with_policy(
@@ -10153,6 +10181,7 @@ fn frontier_row_fields(row: &fln::OleanFrontierRow) -> FrontierRowFields {
 fn render_check_olean_frontier<E>(
     frontier: &fln::OleanFrontier<E>,
     json: bool,
+    written: Option<&WrittenReceiptSet>,
 ) -> MultiplexerOutput {
     let (mut accepted, mut failed, mut inconclusive, mut faulted, mut blocked) = (0, 0, 0, 0, 0);
     let mut declarations = 0_usize;
@@ -10287,12 +10316,15 @@ fn render_check_olean_frontier<E>(
         "council modules: {accepted}/{total} accepted, {declarations} declarations; {failed} failed, {inconclusive} inconclusive, {faulted} internal-fault, {blocked} blocked"
     );
     let output = if json {
+        let receipts = written.map_or_else(String::new, |set| {
+            format!(",\"receipts\":{}", set.summary_json())
+        });
         format!(
             concat!(
                 "{{\"schema\":{},\"outcome\":{},\"authority\":{},\"trust\":\"recheck\",",
                 "\"policy\":{},\"policySchema\":{},\"attestable\":{},\"g1Eligible\":{},\"checkerPolicy\":{},",
                 "\"modules\":{},\"accepted\":{},\"failed\":{},\"inconclusive\":{},\"internalFault\":{},",
-                "\"blocked\":{},\"acceptedDeclarations\":{},\"topMemoryRows\":[{}],\"rows\":[{}]}}\n"
+                "\"blocked\":{},\"acceptedDeclarations\":{},\"topMemoryRows\":[{}],\"rows\":[{}]{}}}\n"
             ),
             json_string(CHECK_OLEAN_FRONTIER_SCHEMA),
             json_string(if exit_code == 0 {
@@ -10315,12 +10347,14 @@ fn render_check_olean_frontier<E>(
             declarations,
             top_memory_json.join(","),
             rows.join(","),
+            receipts,
         )
     } else {
         format!(
-            "fln check-olean --continue: {summary}\n{}{}\n",
+            "fln check-olean --continue: {summary}\n{}{}\n{}",
             checker_policy_summary_human(policy_summary),
-            lines.join("\n")
+            lines.join("\n"),
+            written.map_or_else(String::new, WrittenReceiptSet::human_line),
         )
     };
     if exit_code == 0 {
@@ -10345,6 +10379,7 @@ fn json_name_array(names: &[fln::Name]) -> String {
 fn render_check_olean_provisional_frontier<E>(
     frontier: &fln::ProvisionalFrontier<E>,
     json: bool,
+    written: Option<&WrittenReceiptSet>,
 ) -> MultiplexerOutput {
     let counts = frontier.counts();
     let authority = frontier.is_authoritative();
@@ -10628,6 +10663,9 @@ fn render_check_olean_provisional_frontier<E>(
         authority,
     );
     let output = if json {
+        let receipts = written.map_or_else(String::new, |set| {
+            format!(",\"receipts\":{}", set.summary_json())
+        });
         format!(
             concat!(
                 "{{\"schema\":{},\"outcome\":{},\"provisional\":true,\"authority\":{},\"trust\":\"recheck\",",
@@ -10636,7 +10674,7 @@ fn render_check_olean_provisional_frontier<E>(
                 "\"inconclusive\":{},\"internalFault\":{},\"blocked\":{},",
                 "\"acceptedDeclarations\":{},\"acceptedUnderAssumptionsDeclarations\":{},",
                 "\"eligibleBlocked\":{},\"ineligibleBlocked\":{},\"eligibleModules\":{},\"ineligibleModules\":{},",
-                "\"topMemoryRows\":[{}],\"roots\":[{}],\"rows\":[{}]}}\n"
+                "\"topMemoryRows\":[{}],\"roots\":[{}],\"rows\":[{}]{}}}\n"
             ),
             json_string(CHECK_OLEAN_FRONTIER_SCHEMA),
             json_string(if exit_code == 0 {
@@ -10666,12 +10704,14 @@ fn render_check_olean_provisional_frontier<E>(
             top_memory_json.join(","),
             roots_json.join(","),
             rows_json.join(","),
+            receipts,
         )
     } else {
         format!(
-            "fln check-olean --continue --provisional: {summary}\n{}{}\n",
+            "fln check-olean --continue --provisional: {summary}\n{}{}\n{}",
             checker_policy_summary_human(policy_summary),
-            lines.join("\n")
+            lines.join("\n"),
+            written.map_or_else(String::new, WrittenReceiptSet::human_line),
         )
     };
     if exit_code == 0 {
@@ -10825,16 +10865,6 @@ fn check_olean(
             1,
         );
     };
-    if continue_on_failure && receipts.is_some() {
-        return check_olean_failure_with_policy(
-            "input",
-            "--continue reports a per-module frontier, which is not a complete checked set, so it writes no receipt set; drop --receipts",
-            false,
-            Some(policy),
-            json,
-            1,
-        );
-    }
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) => {
@@ -10904,6 +10934,7 @@ fn check_olean(
             };
             return check_olean_module_frontier(
                 modules,
+                receipts.map(Path::to_path_buf),
                 max_bytes,
                 max_steps,
                 policy,
@@ -11005,7 +11036,7 @@ fn check_olean(
 
 // ---- trust surfaces: identity, audit --tcb, why-trusts, run receipts -----
 
-const RECEIPT_SET_SCHEMA: &str = "fln.check-olean.run-receipt/2";
+const RECEIPT_SET_SCHEMA: &str = "fln.check-olean.run-receipt/3";
 const AUDIT_TCB_SCHEMA: &str = "fln.audit-tcb/1";
 const WHY_TRUSTS_SCHEMA: &str = "fln.why-trusts/1";
 const IDENTITY_SCHEMA: &str = "fln.identity/1";
@@ -12228,7 +12259,10 @@ fn receipt_executable_digest() -> Result<Digest, ReceiptWriteError> {
     }
 }
 
+const FRONTIER_RECEIPT_SCHEMA: &str = "fln.check-olean.frontier-receipt/1";
+
 struct WrittenReceiptSet {
+    schema: &'static str,
     path: PathBuf,
     policy: fln::VerificationPolicy,
     attestable: bool,
@@ -12240,8 +12274,9 @@ struct WrittenReceiptSet {
 impl WrittenReceiptSet {
     fn summary_json(&self) -> String {
         format!(
-            "{{\"path\":{},\"policy\":{},\"policySchema\":{},\"attestable\":{},\"g1Eligible\":{},\"moduleRows\":{},\"declarationsChecked\":{},\"chain\":{}}}",
+            "{{\"path\":{},\"schema\":{},\"policy\":{},\"policySchema\":{},\"attestable\":{},\"g1Eligible\":{},\"moduleRows\":{},\"declarationsChecked\":{},\"chain\":{}}}",
             json_string(&self.path.to_string_lossy()),
+            json_string(self.schema),
             json_string(self.policy.as_str()),
             json_string(fln::CHECKER_POLICY_SCHEMA),
             self.attestable,
@@ -12253,8 +12288,13 @@ impl WrittenReceiptSet {
     }
 
     fn human_line(&self) -> String {
+        let prefix = if self.schema == FRONTIER_RECEIPT_SCHEMA {
+            "per-module frontier "
+        } else {
+            ""
+        };
         format!(
-            "receipts: policy={} (attestable={}), {} module rows, {} declarations checked, chained to {}, written to {}\n",
+            "{prefix}receipts: policy={} (attestable={}), {} module rows, {} declarations checked, chained to {}, written to {}\n",
             self.policy.as_str(),
             if self.attestable { "yes" } else { "no" },
             self.module_rows,
@@ -12287,6 +12327,107 @@ fn write_receipt_set(
             detail: "refusing to write receipts from an assumption-bearing environment".to_owned(),
         });
     }
+    let rows = checked.modules.iter().map(|module| {
+        let mut grounds = BTreeMap::new();
+        for declaration in &module.declarations {
+            let label = match declaration.checker {
+                Some(agreement) => checker_ground_name(agreement.ground),
+                None => "policy-skipped",
+            };
+            *grounds.entry(label).or_insert(0) += 1;
+        }
+        (
+            &module.name,
+            ReceiptModule {
+                declarations: module.declarations.len(),
+                summary: module.policy_summary(policy),
+                grounds: Some(grounds),
+            },
+        )
+    });
+    write_receipt_rows(
+        path,
+        modules,
+        limits,
+        checked.policy_summary(policy),
+        rows.collect(),
+        RECEIPT_SET_SCHEMA,
+    )
+}
+
+struct ReceiptModule {
+    declarations: usize,
+    summary: fln::CheckerPolicySummary,
+    // The row-only frontier retains checker selection but drops per-declaration grounds.
+    grounds: Option<BTreeMap<&'static str, usize>>,
+}
+
+/// Retain only unconditional Phase-1 observations. A frontier can accept two
+/// independent modules that declare incompatible constants under the same name.
+/// Its receipt speaks only for each module checked in its own import closure.
+fn with_frontier_receipts(
+    path: Option<&Path>,
+    modules: &[NamedOleanBytes],
+    limits: fln::OleanCheckLimits,
+    summary: fln::CheckerPolicySummary,
+    phase1_rows: &[fln::OleanFrontierRow],
+    json: bool,
+    render: impl FnOnce(Option<&WrittenReceiptSet>) -> MultiplexerOutput,
+) -> MultiplexerOutput {
+    let Some(path) = path else {
+        return render(None);
+    };
+    let mut rows = BTreeMap::new();
+    for row in phase1_rows {
+        let fln::OleanModuleVerdict::Accepted { declarations } = &row.verdict else {
+            return render(None);
+        };
+        rows.insert(
+            &row.name,
+            ReceiptModule {
+                declarations: *declarations,
+                summary: row.policy_summary,
+                grounds: None,
+            },
+        );
+    }
+    match write_receipt_rows(
+        path,
+        modules,
+        limits,
+        summary,
+        rows,
+        FRONTIER_RECEIPT_SCHEMA,
+    ) {
+        Ok(written) => render(Some(&written)),
+        Err(error) => {
+            let (class, code) = error.disposition();
+            check_olean_failure_with_policy(
+                class,
+                &error.to_string(),
+                false,
+                Some(limits.admission.policy),
+                json,
+                code,
+            )
+        }
+    }
+}
+
+fn write_receipt_rows(
+    path: &Path,
+    modules: &[NamedOleanBytes],
+    limits: fln::OleanCheckLimits,
+    set_policy_summary: fln::CheckerPolicySummary,
+    mut rows: BTreeMap<&fln::Name, ReceiptModule>,
+    schema: &'static str,
+) -> Result<WrittenReceiptSet, ReceiptWriteError> {
+    let policy = limits.admission.policy;
+    if rows.len() != modules.len() {
+        return Err(ReceiptWriteError::Input {
+            detail: "input and completed receipt module counts differ".to_owned(),
+        });
+    }
     if path.exists() {
         return Err(ReceiptWriteError::Input {
             detail: format!(
@@ -12311,12 +12452,15 @@ fn write_receipt_set(
     let mut jsonl = String::new();
     let mut prev = [0u8; 32];
     let mut declarations_checked = 0_usize;
-    let set_policy_summary = checked.policy_summary(policy);
-    for module in modules {
-        let Some(checked_module) = checked
-            .modules
-            .iter()
-            .find(|checked| checked.name == module.name)
+    // Canonical name order makes root argument order and worker scheduling immaterial.
+    let mut ordered: Vec<_> = modules.iter().collect();
+    ordered.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    for module in ordered {
+        let Some(ReceiptModule {
+            declarations,
+            summary: module_policy_summary,
+            grounds,
+        }) = rows.remove(&module.name)
         else {
             return Err(ReceiptWriteError::Input {
                 detail: format!(
@@ -12325,34 +12469,28 @@ fn write_receipt_set(
                 ),
             });
         };
-        let module_policy_summary = checked_module.policy_summary(policy);
-        let mut grounds: BTreeMap<&'static str, usize> = BTreeMap::new();
-        for declaration in &checked_module.declarations {
-            let label = match declaration.checker {
-                Some(agreement) => checker_ground_name(agreement.ground),
-                None => "policy-skipped",
-            };
-            *grounds.entry(label).or_insert(0) += 1;
-        }
-        declarations_checked += checked_module.declarations.len();
-
+        declarations_checked += declarations;
         let artifact_root = receipt_artifact_root(module);
 
         let mut canon = Vec::new();
+        if schema == FRONTIER_RECEIPT_SCHEMA {
+            receipt_field(&mut canon, schema.as_bytes());
+        }
         receipt_u64(&mut canon, 1); // row kind: module
         receipt_field(&mut canon, prev.as_slice());
         receipt_field(&mut canon, policy.as_str().as_bytes());
         receipt_u64(&mut canon, u64::from(policy.is_attestable()));
-        receipt_field(&mut canon, module.name.to_display_string().as_bytes());
+        let canonical_name = module.name.to_canonical_bytes();
+        receipt_field(&mut canon, &canonical_name);
         receipt_field(&mut canon, artifact_root.to_hex().as_bytes());
-        receipt_u64(&mut canon, checked_module.declarations.len() as u64);
+        receipt_u64(&mut canon, declarations as u64);
         receipt_u64(&mut canon, module_policy_summary.checker_selected);
         receipt_u64(&mut canon, module_policy_summary.checker_skipped);
         receipt_field(
             &mut canon,
             module_policy_summary.selection_digest.to_hex().as_bytes(),
         );
-        for (ground, count) in &grounds {
+        for (ground, count) in grounds.iter().flatten() {
             receipt_field(&mut canon, ground.as_bytes());
             receipt_u64(&mut canon, *count as u64);
         }
@@ -12360,22 +12498,29 @@ fn write_receipt_set(
             .update(&canon)
             .finalize();
 
-        let grounds_json = grounds
-            .iter()
-            .map(|(ground, count)| format!("{}:{}", json_string(ground), count))
-            .collect::<Vec<_>>()
-            .join(",");
+        let grounds_json = grounds.map_or_else(
+            || "null".to_owned(),
+            |grounds| {
+                let items = grounds
+                    .iter()
+                    .map(|(ground, count)| format!("{}:{}", json_string(ground), count))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{{{items}}}")
+            },
+        );
         jsonl.push_str(&format!(
-            "{{\"schema\":{schema},\"kind\":\"module\",\"prev\":\"{prev}\",\"policy\":{policy},\"policySchema\":{policy_schema},\"attestable\":{attestable},\"g1Eligible\":{g1_eligible},\"module\":{module},\"artifactRoot\":\"{root}\",\"declarationsChecked\":{decls},\"checkerPolicy\":{checker_policy},\"agreementGrounds\":{{{grounds}}},\"rowHash\":\"{hash}\"}}\n",
-            schema = json_string(RECEIPT_SET_SCHEMA),
+            "{{\"schema\":{schema},\"kind\":\"module\",\"prev\":\"{prev}\",\"policy\":{policy},\"policySchema\":{policy_schema},\"attestable\":{attestable},\"g1Eligible\":{g1_eligible},\"module\":{module},\"moduleNameCanonicalHex\":\"{name_bytes}\",\"artifactRoot\":\"{root}\",\"declarationsChecked\":{decls},\"checkerPolicy\":{checker_policy},\"agreementGrounds\":{grounds},\"rowHash\":\"{hash}\"}}\n",
+            schema = json_string(schema),
             prev = Digest(prev).to_hex(),
             policy = json_string(policy.as_str()),
             policy_schema = json_string(fln::CHECKER_POLICY_SCHEMA),
             attestable = policy.is_attestable(),
             g1_eligible = policy.is_g1_eligible(),
             module = json_string(&module.name.to_display_string()),
+            name_bytes = bytes_hex(&canonical_name),
             root = artifact_root.to_hex(),
-            decls = checked_module.declarations.len(),
+            decls = declarations,
             checker_policy = checker_policy_summary_json(&module_policy_summary),
             grounds = grounds_json,
             hash = row_hash.to_hex(),
@@ -12386,7 +12531,7 @@ fn write_receipt_set(
     let executable = receipt_executable_digest()?;
     let kernel = limits.admission.kernel;
     let mut summary_canon = Vec::new();
-    receipt_field(&mut summary_canon, RECEIPT_SET_SCHEMA.as_bytes());
+    receipt_field(&mut summary_canon, schema.as_bytes());
     receipt_field(&mut summary_canon, fln::CHECKER_POLICY_SCHEMA.as_bytes());
     receipt_field(&mut summary_canon, &executable.0);
     receipt_u64(&mut summary_canon, kernel.steps);
@@ -12407,9 +12552,15 @@ fn write_receipt_set(
     let chain = DomainHasher::new(Domain::TransparencyLeaf)
         .update(&summary_canon)
         .finalize();
+    let scope = if schema == FRONTIER_RECEIPT_SCHEMA {
+        "per-module-import-closure"
+    } else {
+        "combined-environment"
+    };
     jsonl.push_str(&format!(
-        "{{\"schema\":{},\"kind\":\"summary\",\"executableDigest\":\"{}\",\"kernelSteps\":{},\"kernelDepth\":{},\"maxTotalBytes\":{},\"prev\":\"{}\",\"policy\":{},\"policySchema\":{},\"attestable\":{},\"g1Eligible\":{},\"moduleRows\":{},\"declarationsChecked\":{},\"checkerPolicy\":{},\"chain\":\"{}\"}}\n",
-        json_string(RECEIPT_SET_SCHEMA),
+        "{{\"schema\":{},\"kind\":\"summary\",\"scope\":{},\"executableDigest\":\"{}\",\"kernelSteps\":{},\"kernelDepth\":{},\"maxTotalBytes\":{},\"prev\":\"{}\",\"policy\":{},\"policySchema\":{},\"attestable\":{},\"g1Eligible\":{},\"moduleRows\":{},\"declarationsChecked\":{},\"checkerPolicy\":{},\"chain\":\"{}\"}}\n",
+        json_string(schema),
+        json_string(scope),
         executable.to_hex(),
         kernel.steps,
         kernel.depth,
@@ -12440,6 +12591,7 @@ fn write_receipt_set(
         }
     })?;
     Ok(WrittenReceiptSet {
+        schema,
         path: path.to_path_buf(),
         policy,
         attestable: policy.is_attestable(),
@@ -18346,7 +18498,7 @@ mod tests {
                 rows: vec![row(verdict)],
                 policy_summary: fln::CheckerPolicySummary::empty(fln::VerificationPolicy::Release),
             };
-            let output = super::render_check_olean_frontier(&frontier, true);
+            let output = super::render_check_olean_frontier(&frontier, true, None);
             assert_eq!(output.exit_code, expected_exit);
             assert!(output.stdout.contains("\"modules\":1"));
             assert!(output.stdout.contains(expected_count));
@@ -18358,7 +18510,7 @@ mod tests {
             assert!(output.stdout.contains("\"attempt\":2,\"isolated\":true"));
             assert!(output.stdout.contains("\"elapsedMs\":10"));
             assert!(output.stdout.contains("\"elapsedMs\":20"));
-            let human = super::render_check_olean_frontier(&frontier, false);
+            let human = super::render_check_olean_frontier(&frontier, false, None);
             assert_eq!(human.exit_code, expected_exit);
             assert!(
                 human
@@ -18448,7 +18600,7 @@ mod tests {
                 }],
                 policy_summary: fln::CheckerPolicySummary::empty(fln::VerificationPolicy::Release),
             };
-            let output = super::render_check_olean_frontier(&frontier, true);
+            let output = super::render_check_olean_frontier(&frontier, true, None);
             assert_eq!(output.exit_code, exit_code);
             assert!(output.stdout.contains("\"modules\":1"));
             assert!(output.stdout.contains(count_text));
@@ -18468,7 +18620,7 @@ mod tests {
             if exit_code != 0 {
                 assert!(output.stdout.contains("\"accepted\":0"));
             }
-            let human = super::render_check_olean_frontier(&frontier, false);
+            let human = super::render_check_olean_frontier(&frontier, false, None);
             assert_eq!(human.exit_code, exit_code);
             assert!(
                 human
@@ -18523,7 +18675,7 @@ mod tests {
             rows,
             policy_summary: fln::CheckerPolicySummary::empty(fln::VerificationPolicy::Release),
         };
-        let json_out = super::render_check_olean_frontier(&frontier, true);
+        let json_out = super::render_check_olean_frontier(&frontier, true, None);
         assert_eq!(json_out.exit_code, 3);
         assert!(json_out.stdout.contains("\"modules\":25"));
         assert!(json_out.stdout.contains("\"accepted\":24"));
@@ -18548,7 +18700,7 @@ mod tests {
         assert!(top_section.contains("\"module\":\"Mod05\""));
         assert!(!top_section.contains("\"module\":\"Mod04\""));
 
-        let human_out = super::render_check_olean_frontier(&frontier, false);
+        let human_out = super::render_check_olean_frontier(&frontier, false, None);
         assert_eq!(human_out.exit_code, 3);
         assert!(
             human_out
@@ -20909,7 +21061,7 @@ mod tests {
             row.detail.text()
         );
 
-        let rendered = super::render_check_olean_frontier(&frontier, true);
+        let rendered = super::render_check_olean_frontier(&frontier, true, None);
         assert_eq!(rendered.exit_code, 3, "{}", rendered.stdout);
         assert!(
             rendered.stdout.contains("\"failed\":0,\"inconclusive\":1,"),
