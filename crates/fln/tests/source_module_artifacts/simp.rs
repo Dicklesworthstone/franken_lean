@@ -1852,3 +1852,135 @@ fn named_simp_erase_does_not_remove_an_imported_modules_persistent_registration(
         "theorem reimported_rule (x : N) : Eq (f x) x := by simp only [method_specs_simp]",
     );
 }
+
+#[test]
+fn imported_simp_priority_changes_survive_native_and_reference_artifacts() {
+    with_pinned_simp(|fixture| {
+        let rules = r#"prelude
+import Init.SimpLemmas
+namespace Promoted
+axiom Carrier : Type
+axiom choose : Carrier -> Carrier
+axiom first : Carrier -> Carrier
+axiom second : Carrier -> Carrier
+axiom first_law (x : Carrier) : choose x = first x
+axiom second_law (x : Carrier) : choose x = second x
+@[simp 600, method_specs_simp 600]
+theorem pick_first (x : Carrier) : choose x = first x := first_law x
+@[simp 700, method_specs_simp 700]
+theorem pick_second (x : Carrier) : choose x = second x := second_law x
+private theorem hidden_rule (x : Carrier) : choose x = first x := first_law x
+end Promoted
+"#;
+        let adapter = "prelude\nimport Rules\n\
+                       attribute [simp 900, method_specs_simp 900] Promoted.pick_first\n";
+        let main = "prelude\nimport Adapter\nopen Promoted\n\
+                    theorem source_default (x : Carrier) : choose x = first x := by simp\n\
+                    theorem source_named (x : Carrier) : choose x = first x := by simp only [method_specs_simp]\n";
+        let built = build(
+            &fixture.engine,
+            &[("Main", main), ("Adapter", adapter), ("Rules", rules)],
+            OleanWriteBudget::default(),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+        let adapter_artifact = built
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.name == name("Adapter"))
+            .unwrap();
+        assert_eq!(adapter_artifact.report.constants, 0);
+        let decoded = metadata(&adapter_artifact.bytes);
+        for rows in [&decoded.simps, &decoded.method_specs_simps] {
+            let [entry] = rows.as_slice() else {
+                panic!("the adapter exports only its own fresh registration");
+            };
+            assert_eq!(entry.scope, None);
+            let SimpKind::Theorem(theorem) = &entry.kind else {
+                panic!("an imported equality remains a proof registration");
+            };
+            assert_eq!(theorem.origin, name("Promoted.pick_first"));
+            assert_eq!(
+                theorem.proof,
+                fln::Expr::const_(name("Promoted.pick_first"), vec![])
+            );
+            assert_eq!(theorem.priority, 900);
+            assert!(theorem.post);
+            assert!(!theorem.origin_reverse);
+            assert!(!theorem.reflexive);
+            assert!(!theorem.backward_reflexive);
+        }
+
+        let loaded = fixture.import(&built);
+        let default = simp::read(loaded.engine.environment()).unwrap();
+        assert_eq!(
+            default
+                .iter()
+                .find(|entry| entry.declaration == name("Promoted.pick_first"))
+                .unwrap()
+                .priority,
+            900
+        );
+        let named = simp::named::read(
+            loaded.engine.environment(),
+            &fln_elab::source::scope::SourceScope::default(),
+            &name("method_specs_simp"),
+        )
+        .unwrap();
+        assert_eq!(
+            named
+                .iter()
+                .find(|entry| entry.rule.declaration == name("Promoted.pick_first"))
+                .unwrap()
+                .rule
+                .priority,
+            900
+        );
+        for proof in [
+            "open Promoted\ntheorem imported_default (x : Carrier) : choose x = first x := by simp",
+            "open Promoted\ntheorem imported_named (x : Carrier) : choose x = first x := by simp only [method_specs_simp]",
+        ] {
+            accepted(&loaded.engine, proof);
+            aliases::reference_import(&built, &format!("prelude\nimport Main\n{proof}"), true);
+        }
+
+        // New registrations do not grant access to private names or to an
+        // ambient module omitted from the registering module's import closure.
+        let private = "prelude\nimport Rules\n\
+                       attribute [simp, method_specs_simp] Promoted.hidden_rule\n";
+        let error = build(
+            &fixture.engine,
+            &[("Main", private), ("Rules", rules)],
+            OleanWriteBudget::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            SourceModuleBuildError::Check(SourceModuleCheckError::Source { .. })
+        ));
+        aliases::reference_import(&built, private, false);
+
+        let detached = name("Detached");
+        let source = "prelude\nimport Init.SimpLemmas\n\
+                      attribute [simp, method_specs_simp] Promoted.pick_first\n";
+        let error = loaded
+            .engine
+            .compile_source_modules(
+                &[SourceModuleInput {
+                    name: &detached,
+                    source: source.as_bytes(),
+                }],
+                &detached,
+                &KVMap::new(),
+                limits(),
+                OleanWriteBudget::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SourceModuleBuildError::Check(SourceModuleCheckError::AmbientImport { .. })
+        ));
+        aliases::reference_import(&built, source, false);
+    });
+}

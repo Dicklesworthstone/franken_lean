@@ -21,9 +21,9 @@ pub struct Registrations {
     pub bytes_examined: usize,
 }
 
-/// Isolate only the default-simp slot. Keep the input's original constants:
-/// using the checked result as the module base would misclassify every new
-/// proof as an imported proof and lose the exporter's capability checks.
+/// Isolate only the default-simp slot, preserving each input's own constants
+/// and other metadata. The base remains the module's import snapshot; the
+/// result retains its newly checked declarations.
 fn projection(env: &Environment) -> Result<Environment, SimpSetError> {
     let expected = super::super::descriptor();
     let registered = match env.extension(&expected.name) {

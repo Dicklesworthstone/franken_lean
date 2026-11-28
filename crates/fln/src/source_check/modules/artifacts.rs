@@ -381,7 +381,7 @@ impl ArtifactData {
                     SourceModuleCheckError::Extension {
                         module: name.clone(),
                         extension: fln_elab::source::scope::simp::export::journal_name(),
-                        reason: "simp export requires supported equality proofs, checked equation theorems, or reducible definitions; unsupported equation generation and imported proof re-registration cannot be serialized",
+                        reason: "simp export requires registration-time metadata for supported equality proofs, checked equation theorems, or reducible definitions",
                     }
                 }
                 _ => SourceModuleCheckError::Extension {
@@ -409,7 +409,7 @@ impl ArtifactData {
                         SourceModuleCheckError::Extension {
                             module: name.clone(),
                             extension: fln_elab::source::scope::simp::named::journal_name(),
-                            reason: "named simp export requires supported equality proofs, checked equation theorems, or reducible definitions; imported proof re-registration cannot be serialized",
+                            reason: "named simp export requires registration-time metadata for supported equality proofs, checked equation theorems, or reducible definitions",
                         }
                     }
                     _ => SourceModuleCheckError::Extension {

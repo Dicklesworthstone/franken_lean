@@ -589,12 +589,10 @@ pub fn registrations(
                 kind
             }
         };
-        // The imported simp view does not retain every backward-defeq flag.
-        // Re-registering an imported proof needs those original flags; a
-        // guessed default would silently change the pin's simplifier.
-        if matches!(kind, Kind::Theorem(_)) && base.contains(selected) {
-            return Err(SimpSetError::UnsupportedDeclaration(selected.clone()));
-        }
+        // A fresh registration snapshots the current keys and both imported
+        // reflexivity tag sets. An inherited declaration needs no guessed
+        // flags; historical proof rows without that snapshot remain refused
+        // by the branch above.
         entries.push(kind);
     }
     Ok(Registrations {
@@ -926,6 +924,56 @@ mod tests {
                 .entries
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn imported_proof_reregistration_freezes_tags_keys_and_exact_budget() {
+        for (tag, strict, backward) in [(0, false, false), (1, false, true), (2, true, true)] {
+            let model = proof_model();
+            let tagged = match tag {
+                0 => model,
+                1 => super::super::defeq::register_backward(&model, &n("rule")).unwrap(),
+                _ => super::super::defeq::register_imported(&model, &n("rule")).unwrap(),
+            };
+            // Imported bare-proof rows are immutable inherited history. A
+            // later source registration must carry its own fresh snapshot.
+            let base = register_imported_proof(&tagged, &n("rule"), &n("rule"), 600).unwrap();
+            let registered = update(&base, &n("rule"), Some((1200, false))).unwrap();
+            let exported = registrations(&base, &registered, usize::MAX).unwrap();
+            let [Kind::Theorem(theorem)] = exported.entries.as_slice() else {
+                panic!("only the new registration belongs to this module");
+            };
+            assert_eq!(theorem.origin, n("rule"));
+            assert_eq!(theorem.proof, Expr::const_(n("rule"), vec![]));
+            assert_eq!(theorem.priority, 1200);
+            assert_eq!(theorem.reflexive, strict);
+            assert_eq!(theorem.backward_reflexive, backward);
+            assert_eq!(
+                theorem.keys,
+                [Key::Const(n("outer"), 1), Key::Const(n("value"), 0)]
+            );
+            let later = crate::reducibility::register(
+                &registered,
+                &n("hidden"),
+                crate::reducibility::Reducibility::Irreducible,
+            )
+            .unwrap();
+            assert_eq!(registrations(&base, &later, usize::MAX).unwrap(), exported);
+            assert_eq!(
+                registrations(&base, &registered, exported.work).unwrap(),
+                exported
+            );
+            assert_eq!(
+                registrations(&base, &registered, exported.work - 1),
+                Err(SimpSetError::Limit)
+            );
+            assert!(
+                registrations(&registered, &registered, 2)
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
