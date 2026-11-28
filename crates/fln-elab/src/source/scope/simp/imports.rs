@@ -9,6 +9,7 @@ pub enum ImportedSimpRule {
         origin: Name,
         proof: Name,
         priority: u32,
+        post: bool,
     },
     Unfold {
         declaration: Name,
@@ -39,7 +40,8 @@ impl ImportedSimpRule {
                 origin,
                 proof,
                 priority,
-            } => proof_payload(origin, proof, *priority).map(|bytes| bytes.len()),
+                post,
+            } => in_phase(proof_payload(origin, proof, *priority)?, *post).map(|bytes| bytes.len()),
             ImportedSimpRule::Unfold { declaration } => {
                 source_payload(declaration, Some((1000, false))).map(|bytes| bytes.len())
             }
@@ -68,9 +70,10 @@ impl ImportedSimpRule {
                 origin,
                 proof,
                 priority,
+                post,
             } => {
                 validate_proof(env, proof)?;
-                proof_payload(origin, proof, *priority)?
+                in_phase(proof_payload(origin, proof, *priority)?, *post)?
             }
             ImportedSimpRule::Unfold { declaration } => {
                 if !matches!(env.find(declaration), Some(ConstantInfo::Defn(definition)) if definition.safety == DefinitionSafety::Safe)
@@ -228,6 +231,7 @@ pub fn register_imported_proof(
             origin: origin.clone(),
             proof: proof.clone(),
             priority,
+            post: true,
         }],
     )
 }

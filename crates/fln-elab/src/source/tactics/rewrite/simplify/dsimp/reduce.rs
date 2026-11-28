@@ -87,8 +87,15 @@ impl Context {
                         remember(&mut done, term.clone(), scope, term);
                         continue;
                     }
+                    if set.rewrites.iter().any(|(rule, _)| !rule.post()) {
+                        let next = self.dsimp_rewrite(&term, set, false)?;
+                        if !self.rewrite_same(&term, &next)? {
+                            self.dsimp_resume(&mut work, &mut done, term, scope, next)?;
+                            continue;
+                        }
+                    }
                     if self.dsimp_literal(&term, set)? {
-                        let next = self.dsimp_rewrite(&term, set)?;
+                        let next = self.dsimp_rewrite(&term, set, true)?;
                         self.dsimp_resume(&mut work, &mut done, term, scope, next)?;
                         continue;
                     }
@@ -363,7 +370,7 @@ impl Context {
                 return Ok(next);
             }
         }
-        let rewritten = self.dsimp_rewrite(term, set)?;
+        let rewritten = self.dsimp_rewrite(term, set, true)?;
         if !self.rewrite_same(term, &rewritten)? {
             return Ok(rewritten);
         }

@@ -296,7 +296,7 @@ impl Context {
                         .cloned()
                         .collect();
                     let target = self.instantiate(&local.type_)?;
-                    let pre = self.simp_pre_rewrite(&active, |this, rule| {
+                    let pre = self.simp_pre_rewrite(&active, &target, |this, rule| {
                         this.simp_hypothesis_step(&local, rule, &active)
                     })?;
                     let transition = if pre.is_some() {
@@ -307,7 +307,7 @@ impl Context {
                             &active,
                             permute,
                             |this, rule| {
-                                Ok(!matches!(rule, SimpRule::Conditional { .. })
+                                Ok(rule.post()
                                     && this.simp_rule_admitted(
                                         rule,
                                         index.as_ref(),

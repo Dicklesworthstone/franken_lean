@@ -918,7 +918,7 @@ impl Engine {
             for spec_name in &specs.theorems {
                 let checked = match spec_batch.engine.apply_checked_source_simp(
                     spec_name,
-                    Some((1000, false)),
+                    Some((1000, false, true)),
                     true,
                     true,
                     options,

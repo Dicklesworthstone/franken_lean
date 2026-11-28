@@ -746,6 +746,8 @@ fn local_declaration(
 pub(super) struct RewriteRule<'a> {
     pub(super) syntax: &'a Syntax,
     pub(super) reverse: bool,
+    /// Simp's theorem phase; ordinary `rw` ignores this field.
+    pub(super) post: bool,
     /// The global declaration a bare identifier selects (`resolveSimpIdTheorem?`), for a simp
     /// rule whose call holds a permutation rule; it is then keyed as the pin's discrimination
     /// tree keys that theorem (`simp_rules_keyed`).

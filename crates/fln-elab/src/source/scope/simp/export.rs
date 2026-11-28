@@ -244,7 +244,7 @@ impl Snapshot {
                 origin: entry.declaration.clone(),
                 origin_reverse: false,
                 priority: entry.priority,
-                post: true,
+                post: entry.post,
                 permutation,
                 reflexive,
                 backward_reflexive,
@@ -254,24 +254,44 @@ impl Snapshot {
     }
 }
 
+/// Classify a checked lexical selection just as the persistent reader does.
+/// Proof-valued definitions select their evidence; data definitions belong to
+/// the shared unfolding set, which has no pre/post theorem phase.
+pub fn normalize_selection(env: &Environment, entry: &mut SimpEntry) -> Result<(), SimpSetError> {
+    if entry.proof.is_some() || !matches!(env.find(&entry.declaration), Some(ConstantInfo::Defn(_)))
+    {
+        return Ok(());
+    }
+    if matches!(Snapshot::capture(env, entry)?, Snapshot::Theorem { .. }) {
+        entry.proof = Some(entry.declaration.clone());
+    } else {
+        entry.post = true;
+    }
+    Ok(())
+}
+
 pub(super) fn snapshot_payload(
     env: &Environment,
     declaration: &Name,
     priority: u32,
     reverse: bool,
+    post: bool,
 ) -> Result<Vec<u8>, SimpSetError> {
     let entry = SimpEntry {
         declaration: declaration.clone(),
         proof: None,
         priority,
         reverse,
+        post,
         order: 0,
     };
-    encode_snapshot(
-        declaration,
-        priority,
-        reverse,
-        &Snapshot::capture(env, &entry)?,
+    let snapshot = Snapshot::capture(env, &entry)?;
+    // Definitions without equation theorems belong to the shared unfolding
+    // set at the pin; only theorem trees have a pre/post distinction.
+    let post = post || matches!(snapshot, Snapshot::Unfold);
+    in_phase(
+        encode_snapshot(declaration, priority, reverse, &snapshot)?,
+        post,
     )
 }
 
@@ -280,6 +300,7 @@ pub(super) fn proof_snapshot_payload(
     origin: &Name,
     proof: &Name,
     priority: u32,
+    post: bool,
 ) -> Result<Vec<u8>, SimpSetError> {
     if origin.is_anonymous() || proof.is_anonymous() {
         return Err(SimpSetError::Malformed);
@@ -289,6 +310,7 @@ pub(super) fn proof_snapshot_payload(
         proof: Some(proof.clone()),
         priority,
         reverse: false,
+        post,
         order: 0,
     };
     let snapshot = Snapshot::capture(env, &entry)?;
@@ -310,7 +332,7 @@ pub(super) fn proof_snapshot_payload(
         }
         Err(error) => return Err(error),
     }
-    Ok(payload)
+    in_phase(payload, post)
 }
 
 fn encode_snapshot(

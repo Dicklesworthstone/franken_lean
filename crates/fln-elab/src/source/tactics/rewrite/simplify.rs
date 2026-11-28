@@ -77,6 +77,15 @@ pub(in crate::source) enum SimpRule<'a> {
     AutoUnfold(Arc<AutoUnfold>),
 }
 impl SimpRule<'_> {
+    fn post(&self) -> bool {
+        match self {
+            Self::Explicit(rule) => rule.post,
+            Self::Global(rule) => rule.post,
+            Self::Conditional { .. } => false,
+            _ => true,
+        }
+    }
+
     fn reverse(&self) -> bool {
         match self {
             Self::Explicit(rule) => rule.reverse,
@@ -273,13 +282,8 @@ impl Context {
         let (entries, erased) =
             scope::simp::named::read_with_erased(&self.txn.env, &self.source_scope, &set)
                 .map_err(|e| failure(SourceInferenceError::SimpSet(e)))?;
-        for entry in &entries {
+        for _ in &entries {
             self.tick()?;
-            if !entry.post {
-                return Err(error(TacticError::SimpSetUnsupported(
-                    "pre-order rewrite rules",
-                )));
-            }
         }
         Ok(Some((
             entries.into_iter().map(|entry| entry.rule).collect(),
@@ -1177,18 +1181,43 @@ impl Context {
         // malformed registry therefore cannot silently become an empty success.
         let mut erased = HashSet::new();
         let mut defaults = if use_default {
-            let (mut rules, default_erased) = self.cached_default_simp_set()?;
+            let (mut rules, default_erased, mut suppressed) = self.cached_default_simp_set()?;
             erased.extend(default_erased);
+            let mut directions: BTreeSet<_> = rules
+                .iter()
+                .map(|rule| (rule.declaration.clone(), rule.reverse))
+                .collect();
             // The enclosing scope's `attribute [local simp]` rules, after the registered ones; a
             // rule already registered is not read twice.
             for local in &self.source_scope.local_simp {
-                if !rules
-                    .iter()
-                    .any(|rule| rule.declaration == local.declaration)
-                {
+                let converse = (local.declaration.clone(), !local.reverse);
+                if directions.remove(&converse) {
+                    suppressed.insert(converse);
+                }
+                directions.insert((local.declaration.clone(), local.reverse));
+                let mut replaced = false;
+                rules.retain_mut(|rule| {
+                    if rule.declaration != local.declaration {
+                        return true;
+                    }
+                    if rule.reverse != local.reverse {
+                        return false;
+                    }
+                    if rule.post != local.post {
+                        return true;
+                    }
+                    if replaced {
+                        return false;
+                    }
+                    *rule = local.clone();
+                    replaced = true;
+                    true
+                });
+                if !replaced {
                     rules.push(local.clone());
                 }
             }
+            rules.retain(|rule| !suppressed.contains(&(rule.declaration.clone(), rule.reverse)));
             rules.into_iter().map(SimpRule::Global).collect()
         } else if dsimp {
             Vec::new()
@@ -1208,6 +1237,7 @@ impl Context {
                         // `@[simp]`'s default priority.
                         priority: 1000,
                         reverse: false,
+                        post: true,
                         order: 0,
                     }));
                 }
@@ -1353,12 +1383,17 @@ impl Context {
                 extensions.extend(entries.into_iter().map(SimpRule::Global));
                 continue;
             }
-            expect_empty_null(&parts[0], "default post-order simp rule")?;
+            let mut post = scope::simp::post_phase(&parts[0])?;
             // A procedure's name adds the procedure, `post` and with any `←` unread
             // (`resolveSimpIdTheorem?`'s `.simproc`, then `.addSimproc declName post`).
             if let Syntax::Ident { val, .. } = &parts[2]
                 && let Some(procedure) = self.simp_procedure_argument(val)?
             {
+                if !post {
+                    return Err(error(TacticError::SimpSetUnsupported(
+                        "pre-order simproc selection",
+                    )));
+                }
                 procedures.insert(procedure);
                 continue;
             }
@@ -1377,6 +1412,15 @@ impl Context {
                 }
             }
             let origin = self.simp_rule_global(&parts[2])?;
+            // A definition selects the shared unfolding set, which has no
+            // theorem phase. `↓` and `↑` still apply to proof-valued terms.
+            if !post
+                && self
+                    .simp_unfold_selection_for_term(&parts[2], reverse)?
+                    .is_some()
+            {
+                post = true;
+            }
             if !matches!(parts[2], Syntax::Ident { .. }) {
                 self.check_simp_term_is_proposition(&parts[2])?;
             }
@@ -1386,16 +1430,21 @@ impl Context {
                 for _ in 0..rules.len().saturating_add(defaults.len()) {
                     self.tick()?;
                 }
-                rules.retain(|(previous, _)| previous.as_ref() != Some(name));
-                defaults.retain(
-                    |rule| !matches!(rule, SimpRule::Global(entry) if &entry.declaration == name),
-                );
+                rules.retain(|(previous, rule)| {
+                    previous.as_ref() != Some(name)
+                        || (rule.reverse() == reverse && rule.post() != post)
+                });
+                defaults.retain(|rule| {
+                    !matches!(rule, SimpRule::Global(entry) if &entry.declaration == name
+                        && (entry.reverse != reverse || entry.post == post))
+                });
             }
             rules.push((
                 origin.clone(),
                 SimpRule::Explicit(RewriteRule {
                     syntax: &parts[2],
                     reverse,
+                    post,
                     global: origin,
                 }),
             ));
@@ -1487,7 +1536,7 @@ impl Context {
     }
 
     /// Read the registered default simp set for the current environment, reusing
-    /// the decoded rows and erasure set from `SimpKeyCache` when the environment
+    /// the decoded rows, erasures and converse masks from `SimpKeyCache` when the environment
     /// is unchanged. Malformed registries are never cached.
     fn cached_default_simp_set(
         &mut self,
@@ -1495,6 +1544,7 @@ impl Context {
         (
             Vec<scope::simp::SimpEntry>,
             std::collections::BTreeSet<Name>,
+            BTreeSet<(Name, bool)>,
         ),
         NatDefinitionElabError,
     > {
@@ -1764,22 +1814,29 @@ impl Context {
         let (root, mut goal) = self.proof_goal(target.clone())?;
         let mut parents = Vec::new();
         let mut history = vec![target.clone()];
+        let permute = self.simp_rules_permute(rules)?;
         loop {
             self.tick()?;
             self.txn.lctx = goal.lctx.clone();
-            let mut advanced = false;
             let target = self.instantiate(&goal.target)?;
-            let index = self.simp_target_index(&target)?;
-            for rule in rules {
-                if !self.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Rewrite) {
-                    continue;
-                }
-                self.tick()?;
-                let original = self.rewrite_trial();
-                let Some(((next_goal, value), _)) = self.simp_step(&goal, rule, &[])? else {
-                    self.restore_simp_trial(original);
-                    continue;
-                };
+            let pre = self.simp_pre_rewrite(rules, &target, |this, rule| {
+                this.simp_step(&goal, rule, &[])
+            })?;
+            let transition = if pre.is_some() {
+                pre
+            } else {
+                let index = self.simp_target_index(&target)?;
+                self.simp_first_rewrite(
+                    rules,
+                    permute,
+                    |this, rule| {
+                        Ok(rule.post()
+                            && this.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Rewrite))
+                    },
+                    |this, rule| this.simp_step(&goal, rule, &[]),
+                )?
+            };
+            if let Some((_, (next_goal, value))) = transition {
                 if parents.len() >= MAX_SIMPLIFICATION_STEPS {
                     return Err(failure(SourceInferenceError::ResourceLimit));
                 }
@@ -1793,10 +1850,6 @@ impl Context {
                 history.push(next_target);
                 parents.push((goal, value));
                 goal = next_goal;
-                advanced = true;
-                break;
-            }
-            if advanced {
                 continue;
             }
             let value = match self.simp_selected_proof(&goal.target, rules)? {
@@ -1944,7 +1997,7 @@ impl Context {
         let permute = self.simp_rules_permute(rules)?;
         loop {
             self.tick()?;
-            let pre = self.simp_pre_rewrite(rules, |this, rule| {
+            let pre = self.simp_pre_rewrite(rules, &current, |this, rule| {
                 let Some((evidence, occurrence, reverse, place)) =
                     this.simp_rule_evidence(&current, rule, rules)?
                 else {
@@ -1964,7 +2017,7 @@ impl Context {
                     rules,
                     permute,
                     |this, rule| {
-                        Ok(!matches!(rule, SimpRule::Conditional { .. })
+                        Ok(rule.post()
                             && this.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Rewrite)
                             && !this.simp_definition_absent(rule, index.as_ref()))
                     },
@@ -2078,8 +2131,9 @@ impl Context {
             self.txn.lctx = goal.lctx.clone();
             let mut advanced = false;
             let target = self.instantiate(&goal.target)?;
-            let pre =
-                self.simp_pre_rewrite(rules, |this, rule| this.simp_step(&goal, rule, rules))?;
+            let pre = self.simp_pre_rewrite(rules, &target, |this, rule| {
+                this.simp_step(&goal, rule, rules)
+            })?;
             if let Some((_, (next_goal, value))) = pre {
                 if steps >= MAX_SIMPLIFICATION_STEPS {
                     return Err(failure(SourceInferenceError::ResourceLimit));
@@ -2119,7 +2173,7 @@ impl Context {
                 rules,
                 permute,
                 |this, rule| {
-                    Ok(!matches!(rule, SimpRule::Conditional { .. })
+                    Ok(rule.post()
                         && this.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Rewrite)
                         && !this.simp_definition_absent(rule, index.as_ref()))
                 },
@@ -2180,12 +2234,14 @@ fn simp_rule_entry<'r>(
         SimpRule::Explicit(RewriteRule {
             global: Some(declaration),
             reverse,
+            post,
             ..
         }) => Some(std::borrow::Cow::Owned(scope::simp::SimpEntry {
             declaration: declaration.clone(),
             proof: None,
             priority: 1000,
             reverse: *reverse,
+            post: *post,
             order: 0,
         })),
         _ => None,
@@ -2335,6 +2391,7 @@ struct SimpKeyMemo {
     defaults: Option<(
         Vec<scope::simp::SimpEntry>,
         std::collections::BTreeSet<Name>,
+        BTreeSet<(Name, bool)>,
     )>,
     rules: HashMap<(Name, Option<Name>, bool), [Option<SimpKey>; 2]>,
     /// Whether a registered theorem's statement is a permutation (`aclt.rs`).
@@ -3109,6 +3166,7 @@ mod tests {
                 proof: None,
                 priority: 1000,
                 reverse: false,
+                post: true,
                 order: 0,
             })
         };
@@ -3197,6 +3255,7 @@ mod tests {
             proof: None,
             priority: 1000,
             reverse: false,
+            post: true,
             order: 0,
         });
         let key = context.simp_rule_node_key(&rule).unwrap().unwrap();
@@ -3283,6 +3342,7 @@ mod tests {
                 proof: None,
                 priority: 1000,
                 reverse: false,
+                post: true,
                 order: 0,
             })
         };
@@ -3447,6 +3507,7 @@ mod tests {
                 proof: None,
                 priority: 1000,
                 reverse: false,
+                post: true,
                 order: 0,
             })
         };
@@ -3536,6 +3597,7 @@ mod tests {
             proof: None,
             priority: 1000,
             reverse: false,
+            post: true,
             order: 0,
         });
         let key = context.simp_rule_node_key(&rule).unwrap().unwrap();
@@ -3721,6 +3783,7 @@ mod tests {
             proof: None,
             priority: 1000,
             reverse: false,
+            post: true,
             order: 0,
         });
         let key = context.simp_rule_node_key(&rule).unwrap().unwrap();

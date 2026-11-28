@@ -52,7 +52,7 @@ impl Engine {
     pub(crate) fn apply_checked_source_simp(
         &self,
         name: &Name,
-        rule: Option<(u32, bool)>,
+        rule: Option<(u32, bool, bool)>,
         activate: bool,
         source_owned: bool,
         options: &KVMap,
@@ -70,7 +70,7 @@ impl Engine {
         };
         let mut equations = Vec::new();
         let mut pattern_equations = false;
-        if let Some((_, false)) = rule {
+        if let Some((_, false, _)) = rule {
             let preparation = if source_owned {
                 source_simp::equations::prepare_owned(
                     batch.engine.environment(),
@@ -195,15 +195,15 @@ impl Engine {
                 // side under a stuck recursor. Its unsupported export
                 // snapshot remains unchanged.
                 batch.engine.environment =
-                    source_simp::update(batch.engine.environment(), name, rule)
+                    source_simp::update_in_phase(batch.engine.environment(), name, rule)
                         .map_err(metadata_error)?;
             }
-            if let Some((priority, false)) = rule {
+            if let Some((priority, false, post)) = rule {
                 for equation in &equations {
-                    batch.engine.environment = source_simp::update(
+                    batch.engine.environment = source_simp::update_in_phase(
                         batch.engine.environment(),
                         equation,
-                        Some((priority, false)),
+                        Some((priority, false, post)),
                     )
                     .map_err(metadata_error)?;
                 }
@@ -220,7 +220,7 @@ impl Engine {
                 let mut registered_aux_proof = false;
                 if source_owned
                     && equations.is_empty()
-                    && let Some((priority, false)) = rule
+                    && let Some((priority, false, post)) = rule
                 {
                     let auxiliaries =
                         source_simp::export::prepare_auxiliaries(batch.engine.environment(), name)
@@ -263,11 +263,12 @@ impl Engine {
                                     return Ok(Outcome::InternalFault(fault));
                                 }
                             };
-                        batch.engine.environment = source_simp::register_proof(
+                        batch.engine.environment = source_simp::register_proof_in_phase(
                             batch.engine.environment(),
                             name,
                             &aux_name,
                             priority,
+                            post,
                         )
                         .map_err(metadata_error)?;
                         registered_aux_proof = true;
@@ -275,14 +276,15 @@ impl Engine {
                 }
                 if !registered_aux_proof {
                     batch.engine.environment =
-                        source_simp::update(batch.engine.environment(), name, rule)
+                        source_simp::update_in_phase(batch.engine.environment(), name, rule)
                             .map_err(metadata_error)?;
                 }
             }
         } else {
             // Validate the same requested rule without retaining its global
             // activation. The lexical scope driver owns the local SimpEntry.
-            source_simp::update(batch.engine.environment(), name, rule).map_err(metadata_error)?;
+            source_simp::update_in_phase(batch.engine.environment(), name, rule)
+                .map_err(metadata_error)?;
         }
         batch.result_logical_root = batch.engine.logical_root(options);
         Ok(Outcome::Complete(batch))
@@ -293,7 +295,7 @@ impl Engine {
     pub(crate) fn finish_source_simp_batch(
         &self,
         mut batch: DeclarationBatchAdmission,
-        registration: Option<(Name, u32, bool)>,
+        registration: Option<(Name, u32, bool, bool)>,
         named: &[source_simp::named::Registration],
         scope: &SourceScope,
         options: &KVMap,
@@ -311,7 +313,7 @@ impl Engine {
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
         }
-        if let Some((name, priority, reverse)) = registration {
+        if let Some((name, priority, reverse, post)) = registration {
             let name = if name.is_anonymous() {
                 // Anonymous instances have no source name to qualify. This
                 // batch still starts with the checked owner; auxiliary
@@ -336,7 +338,7 @@ impl Engine {
             };
             let checked = match batch.engine.apply_checked_source_simp(
                 &name,
-                Some((priority, reverse)),
+                Some((priority, reverse, post)),
                 true,
                 true,
                 options,
@@ -366,7 +368,11 @@ impl Engine {
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
         let mut checked = match self.apply_checked_source_simp(
             name,
-            Some((registration.priority, registration.reverse)),
+            Some((
+                registration.priority,
+                registration.reverse,
+                registration.post,
+            )),
             true,
             source_owned,
             options,
@@ -433,11 +439,12 @@ impl Engine {
                                 return Ok(Outcome::InternalFault(fault));
                             }
                         };
-                    checked.engine.environment = source_simp::register_proof(
+                    checked.engine.environment = source_simp::register_proof_in_phase(
                         checked.engine.environment(),
                         name,
                         &aux_name,
                         registration.priority,
+                        registration.post,
                     )
                     .map_err(metadata_error)?;
                 }
@@ -498,7 +505,7 @@ impl Engine {
     pub(crate) fn finish_source_simp_admission(
         &self,
         admitted: SourceDeclarationAdmission,
-        registration: Option<(Name, u32, bool)>,
+        registration: Option<(Name, u32, bool, bool)>,
         named: &[source_simp::named::Registration],
         scope: &SourceScope,
         options: &KVMap,

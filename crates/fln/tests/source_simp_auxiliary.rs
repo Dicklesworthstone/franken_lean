@@ -119,6 +119,53 @@ fn safe_definition_valued_evidence_is_not_an_unfolding_request() {
 }
 
 #[test]
+fn local_pre_selections_distinguish_data_from_direct_and_aliased_proof_definitions() {
+    let base = engine();
+    // Register the alias after the positive goals: its metadata is supported,
+    // but its raw proposition head is outside the structural pre-erasure profile.
+    let source = r#"
+def dataIdentity (n : Nat) : Nat := n
+def evidence (n : Nat) : f n = n := law_f n
+abbrev Relation (n : Nat) : Prop := g n = n
+def aliasedEvidence (n : Nat) : Relation n := law_g n
+theorem ordinaryEvidence (n : Nat) : f n = n := law_f n
+attribute [local simp ↓] dataIdentity evidence ordinaryEvidence
+theorem useData (n : Nat) : dataIdentity n = n := by simp
+theorem useEvidence (n : Nat) : f n = n := by simp
+attribute [local simp ↓] aliasedEvidence
+"#;
+    let checked = base
+        .check_source_files(
+            &[source.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        )
+        .unwrap_or_else(|error| panic!("{source}\n{error:?}"))
+        .into_complete()
+        .expect("both checkers admit the local selections and their uses");
+    let rows = &checked.scope.local_simp;
+    assert_eq!(rows.len(), 4);
+    let selected = |name: &str| {
+        rows.iter()
+            .find(|entry| entry.declaration == n(name))
+            .unwrap()
+    };
+    assert!(selected("dataIdentity").post);
+    assert!(selected("dataIdentity").proof.is_none());
+    for name in ["evidence", "aliasedEvidence"] {
+        assert!(!selected(name).post);
+        assert_eq!(selected(name).proof, Some(n(name)));
+    }
+    assert!(!selected("ordinaryEvidence").post);
+    assert!(selected("ordinaryEvidence").proof.is_none());
+    assert!(simp::read(checked.engine.environment()).unwrap().is_empty());
+    refused(
+        &checked.engine,
+        "theorem outsideLocalScope (n : Nat) : f n = n := by simp",
+    );
+}
+
+#[test]
 fn numeric_private_proofs_cannot_alias_source_string_components() {
     let numeric = Name::str(Name::num(n("_private.Aux"), 7), "proof");
     let textual = Name::from_components(["_private", "Aux", "7", "proof"]);
@@ -181,11 +228,13 @@ fn explicit_rules_and_mixed_batches_preserve_their_own_selection() {
                 origin: n("f"),
                 proof: n("law_f"),
                 priority: 500,
+                post: true,
             },
             ImportedSimpRule::Proof {
                 origin: n("f"),
                 proof: n("law_g"),
                 priority: 1000,
+                post: true,
             },
             ImportedSimpRule::Erase {
                 declaration: n("f"),
@@ -194,6 +243,7 @@ fn explicit_rules_and_mixed_batches_preserve_their_own_selection() {
                 origin: n("g"),
                 proof: n("law_g"),
                 priority: 1000,
+                post: true,
             },
         ],
     )

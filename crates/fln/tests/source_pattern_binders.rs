@@ -30,13 +30,14 @@ fn check(source: &str) -> Engine {
 fn reject(source: &str) {
     let base = engine();
     let before = base.logical_root(&KVMap::new());
-    let error = base
-        .check_source_files(
-            &[source.as_bytes()],
-            &KVMap::new(),
-            SourceCheckLimits::new(limits()),
-        )
-        .unwrap_err();
+    let error = match base.check_source_files(
+        &[source.as_bytes()],
+        &KVMap::new(),
+        SourceCheckLimits::new(limits()),
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("expected source rejection:\n{source}"),
+    };
     assert!(!error.disposition().1, "{source}\n{error:?}");
     assert_eq!(base.logical_root(&KVMap::new()), before);
 }
@@ -176,7 +177,8 @@ fn mixed_patterns_cannot_erase_bad_domains_bodies_or_coverage() {
         "def bad : Pair -> Nat := fun (Pair.mk a a) => a",
         "def bad : Pair -> Nat := fun (Pair.mk a b) => missing",
         "def bad : Option Nat -> Nat := fun (Option.some n) => n",
-        "def bad : Bool -> Nat := fun (true) => 0",
+        // The bounded seed does not run Prelude's `export Bool (false true)`.
+        "def bad : Bool -> Nat := fun (Bool.true) => 0",
         "def bad : Pair -> Nat := fun (Unknown.mk a b) => a",
         "def bad : Pair -> Nat := fun { first := x, missing := y } => x",
     ] {

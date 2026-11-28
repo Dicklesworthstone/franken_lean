@@ -595,6 +595,44 @@ fn registered_definition_unfolding_survives_physical_import() {
 }
 
 #[test]
+fn pre_theorem_phase_survives_physical_export_and_fresh_import() {
+    let source = format!(
+        "prelude\n{EQUALITY}\
+        axiom N : Type\n\
+        axiom keep : N → N → N\n\
+        axiom slow : N → N\n\
+        axiom eraseLaw (a b : N) : Eq (keep a b) b\n\
+        axiom innerLaw (n : N) : Eq (slow n) n\n\
+        @[simp ↓ 700] theorem erase (a b : N) : Eq (keep a b) b := eraseLaw a b\n\
+        @[simp 2000] theorem inner (n : N) : Eq (slow n) n := innerLaw n\n"
+    );
+    let built = compiled(&[("Main", &source)]);
+    let rows = metadata(&built.artifacts[0].bytes).simps;
+    assert!(rows.iter().any(|row| matches!(&row.kind, SimpKind::Theorem(theorem) if theorem.origin == name("erase") && !theorem.post && theorem.priority == 700)));
+    assert!(rows.iter().any(|row| matches!(&row.kind, SimpKind::Theorem(theorem) if theorem.origin == name("inner") && theorem.post)));
+    let receipt = imported(&built);
+    assert_eq!(receipt.modules[0].deferred_simps, 0);
+    let active = simp::read(receipt.engine.environment()).unwrap();
+    assert!(
+        active
+            .iter()
+            .any(|entry| entry.declaration == name("erase") && !entry.post)
+    );
+    let proof = "theorem downstream (n m : N) : Eq (keep (slow n) m) m := by simp";
+    accepted(&receipt.engine, proof);
+    let erased = format!("attribute [-simp] erase\n{proof}");
+    refused(&receipt.engine, &erased);
+    reference_simp_artifacts(
+        &built,
+        &[("Main", &source)],
+        &[
+            (&format!("prelude\nimport Main\n{proof}"), true),
+            (&format!("prelude\nimport Main\n{erased}"), false),
+        ],
+    );
+}
+
+#[test]
 fn inline_reducibility_precedes_simp_regardless_of_attribute_order() {
     for attributes in ["reducible, simp", "simp, reducible"] {
         let source = format!(

@@ -898,11 +898,12 @@ pub fn read_with_erased(
                 .filter(|(_, (phase, _, _))| phase.is_none_or(|phase| phase == post))
                 .map(|(order, (_, payload, validation))| (order, *payload, *validation)),
         )?;
-        for rule in state.rows {
+        for mut rule in state.rows {
             let (inverse, lemma) = directions
                 .get(&(post, rule.declaration.clone(), rule.proof.clone()))
                 .ok_or(SimpSetError::Malformed)?;
             if !*lemma || !origins.is_erased(&rule.declaration, *inverse) {
+                rule.post = post;
                 result.push(NamedSimpEntry { rule, post });
             }
         }

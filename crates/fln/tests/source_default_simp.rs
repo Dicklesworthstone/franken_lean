@@ -1,6 +1,7 @@
 //! Registered simp rules use immutable source snapshots and both checking engines.
 #![forbid(unsafe_code)]
 use fln::{Budget, Engine, EngineAdmissionLimits, KVMap, Name, Outcome, SourceCheckLimits};
+use fln_elab::source::TacticError;
 use fln_elab::source::scope::simp;
 
 fn limits() -> EngineAdmissionLimits {
@@ -32,8 +33,74 @@ fn refused(base: &Engine, source: &str) {
     assert!(!matches!(result, Ok(Outcome::Complete(_))), "{source}");
     assert_eq!(base.logical_root(&KVMap::new()), root);
 }
+fn refused_with_tactic(base: &Engine, source: &str, expected: TacticError) {
+    let root = base.logical_root(&KVMap::new());
+    let error = match base.check_source_files(
+        &[source.as_bytes()],
+        &KVMap::new(),
+        SourceCheckLimits::new(limits()),
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("expected {expected:?}: {source}"),
+    };
+    assert!(
+        matches!(&error, fln::SourceCheckError::Command { error, .. }
+            if matches!(error.as_ref(),
+                fln::EngineExecutionError::Frontend(fln::DefinitionFrontendError::Elaborate(
+                    fln_elab::NatDefinitionElabError::Inference(
+                        fln_elab::source::SourceInferenceError::Tactic(actual)
+                    )
+                )) if actual == &expected)),
+        "{source}\n{error}",
+    );
+    assert_eq!(base.logical_root(&KVMap::new()), root);
+}
 const WRAP: &str = "def wrap.{u} {A : Sort u} (x : A) : A := x\n\
     theorem unwrap.{u} {A : Sort u} (x : A) : wrap x = x := by rfl\n";
+
+#[test]
+fn phase_registration_suppresses_the_converse_across_both_trees() {
+    let base = checked(
+        &engine(),
+        &["axiom f : Nat → Nat\naxiom law (n : Nat) : n = f n"],
+    )
+    .engine;
+    let inverse = checked(
+        &base,
+        &[
+            "attribute [simp] law\nattribute [simp ↓ ←] law\ntheorem use (n : Nat) : f n = n := by simp",
+        ],
+    );
+    let rows = simp::read(inverse.engine.environment()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].reverse && !rows[0].post);
+    refused(
+        &inverse.engine,
+        "attribute [simp] law\ntheorem masked (n : Nat) : f n = n := by simp",
+    );
+    checked(
+        &inverse.engine,
+        &[
+            "attribute [simp] law\ntheorem explicitRestores (n : Nat) : f n = n := by simp only [← law]",
+        ],
+    );
+    checked(
+        &base,
+        &[
+            "attribute [simp] law\nattribute [local simp ↓ ←] law\ntheorem localInverse (n : Nat) : f n = n := by simp",
+        ],
+    );
+}
+
+#[test]
+fn explicit_arguments_can_keep_the_same_theorem_in_both_phases() {
+    checked(
+        &engine(),
+        &[
+            "axiom keep : Nat → Nat → Nat\naxiom slow : Nat → Nat\naxiom erase (a b : Nat) : keep a b = b\naxiom expansion (n : Nat) : slow n = slow (slow n)\ntheorem use (n : Nat) : keep (slow n) n = n := by simp only [expansion, ↓ erase, ↑ erase]",
+        ],
+    );
+}
 
 #[test]
 fn simp_abbreviations_publish_real_unfold_entries_without_equation_theorems() {
@@ -593,6 +660,87 @@ fn selected_reverse_direction_replaces_the_registered_direction() {
 }
 
 #[test]
+fn local_registrations_preserve_global_converse_masks_in_both_phases() {
+    let base = checked(
+        &engine(),
+        &["axiom f : Nat → Nat\n\
+        axiom backwards (n : Nat) : n = f n\n\
+        axiom forwards (n : Nat) : f n = n"],
+    )
+    .engine;
+    for (erasure, converse, local, explicit, reversed, post) in [
+        (
+            "attribute [simp ↓ ←] backwards",
+            "attribute [simp] backwards",
+            "attribute [local simp ↓ ←] backwards",
+            "↓ ← backwards",
+            false,
+            true,
+        ),
+        (
+            "attribute [simp] forwards",
+            "attribute [simp ↓ ←] forwards",
+            "attribute [local simp] forwards",
+            "forwards",
+            true,
+            false,
+        ),
+    ] {
+        let active = checked(&base, &[erasure]).engine;
+        checked(&active, &["theorem active (n : Nat) : f n = n := by simp"]);
+        let registered = checked(&active, &[converse]).engine;
+        let rows = simp::read(registered.environment()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].reverse, reversed);
+        assert_eq!(rows[0].post, post);
+        // The converse masks the original erasure. Re-adding that erasure
+        // locally removes the converse but cannot clear its existing mask.
+        refused_with_tactic(
+            &registered,
+            &format!("{local}\ntheorem masked (n : Nat) : f n = n := by simp"),
+            TacticError::SimplificationNoProgress,
+        );
+        // An explicit argument deliberately un-erases its origin. A local
+        // attribute must not acquire that independent behavior.
+        checked(
+            &registered,
+            &[&format!(
+                "{local}\ntheorem explicit (n : Nat) : f n = n := by simp only [{explicit}]"
+            )],
+        );
+        assert_eq!(simp::read(registered.environment()).unwrap(), rows);
+    }
+}
+
+#[test]
+fn local_reregistration_preserves_the_registered_tie_position() {
+    let base = checked(
+        &engine(),
+        &["axiom choose : Nat → Nat → Nat\n\
+        axiom first (a b : Nat) : choose a b = a\n\
+        axiom second (a b : Nat) : choose a b = b"],
+    )
+    .engine;
+    let proof = "theorem selected (a b : Nat) (P : Nat → Prop) (p : P a) : P (choose a b) := by simpa using p";
+    for phase in ["", " ↓"] {
+        checked(
+            &base,
+            &[&format!(
+                "attribute [simp{phase}] first second\nattribute [local simp{phase}] first\n{proof}"
+            )],
+        );
+        // Re-registering first cannot jump ahead of a distinct earlier rule.
+        refused_with_tactic(
+            &base,
+            &format!(
+                "attribute [simp{phase}] second first\nattribute [local simp{phase}] first\n{proof}"
+            ),
+            TacticError::NoMatchingAssumption,
+        );
+    }
+}
+
+#[test]
 fn erasures_preserve_hypothesis_transport_backtracking_and_failure_atomicity() {
     let base = checked(&engine(), &[WRAP, "attribute [simp] unwrap"]).engine;
     let before = simp::read(base.environment()).unwrap();
@@ -918,7 +1066,6 @@ fn attributes_the_elaborator_does_not_implement_are_refused_after_parsing() {
         "@[simp, inline] theorem t : (0 : Nat) = 0 := by rfl",
         "@[local simp] theorem t : (0 : Nat) = 0 := by rfl",
         "@[scoped simp] theorem t : (0 : Nat) = 0 := by rfl",
-        "@[simp ↓] theorem t : (0 : Nat) = 0 := by rfl",
         "@[grind =] theorem t : (0 : Nat) = 0 := by rfl",
         "@[simp 4294967296] theorem t : (0 : Nat) = 0 := by rfl",
         "@[simp 0xff] theorem t : (0 : Nat) = 0 := by rfl",
@@ -1151,9 +1298,7 @@ fn named_simp_sets_drive_checked_proofs_with_pinned_selection_semantics() {
         @[local method_specs_simp] theorem unwrap (n : Nat) : mystery n = n := law n\n";
     let base = engine();
     let original = base.logical_root(&KVMap::new());
-    // Native code 5 is the deliberately bounded pre-rule capability stop; the
-    // pin accepts it. It must not become either success via backtracking or a
-    // claim that the source is invalid.
+    // Named pre and post theorem trees preserve their registered phase.
     for (label, source, native_code, pin_accepts) in [
         (
             "selected",
@@ -1286,9 +1431,9 @@ fn named_simp_sets_drive_checked_proofs_with_pinned_selection_semantics() {
             0, true,
         ),
         (
-            "pre_rule_is_capability",
+            "pre_rule_is_selected",
             format!("{pre_rule}theorem use (n : Nat) : mystery n = n := by simp only [method_specs_simp]\n"),
-            5, true,
+            0, true,
         ),
         (
             "inverse_suppresses_stale_pre",
@@ -1306,9 +1451,9 @@ fn named_simp_sets_drive_checked_proofs_with_pinned_selection_semantics() {
             0, true,
         ),
         (
-            "pre_rule_cannot_backtrack",
+            "pre_rule_in_first_alternative",
             format!("{pre_rule}theorem use (n : Nat) : mystery n = n := by first | simp only [method_specs_simp] | exact law n\n"),
-            5, true,
+            0, true,
         ),
     ] {
         let result = base.check_source_files(
@@ -1322,11 +1467,8 @@ fn named_simp_sets_drive_checked_proofs_with_pinned_selection_semantics() {
                 .into_complete()
                 .expect("both native checkers finish the named-set proof");
         } else {
-            let error = result.expect_err("unselected rules and unsupported phases must refuse");
+            let error = result.expect_err("unselected or erased rules must refuse");
             assert_eq!(error.disposition().2, native_code, "{label}\n{source}\n{error:?}");
-            if native_code == 5 {
-                assert!(error.to_string().contains("pre-order rewrite rules"), "{error:?}");
-            }
         }
         assert_eq!(base.logical_root(&KVMap::new()), original, "{label}");
         if let Some(binary) = &reference {

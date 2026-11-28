@@ -533,7 +533,9 @@ pub(crate) fn apply_control_command(
                 let checked = match next
                     .apply_checked_source_simp(
                         &name,
-                        attribute.rule,
+                        attribute
+                            .rule
+                            .map(|(priority, reverse)| (priority, reverse, attribute.post)),
                         true,
                         !file_base.contains(&name),
                         options,
@@ -748,7 +750,7 @@ pub(crate) fn apply_module_control_command(
             let checked = match target
                 .apply_checked_source_simp(
                     &name,
-                    Some((priority, reverse)),
+                    Some((priority, reverse, attribute.post)),
                     false,
                     !file_base.contains(&name),
                     options,
@@ -760,6 +762,19 @@ pub(crate) fn apply_module_control_command(
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
+            let mut rule = fln_elab::source::scope::simp::SimpEntry {
+                declaration: name,
+                proof: None,
+                priority,
+                reverse,
+                post: attribute.post,
+                order: usize::MAX - scopes.current.local_simp.len() - rules.len(),
+            };
+            fln_elab::source::scope::simp::export::normalize_selection(
+                checked.engine.environment(),
+                &mut rule,
+            )
+            .map_err(|error| refuse(error.to_string()))?;
             if public_owner {
                 public_declarations.extend(
                     checked
@@ -772,13 +787,7 @@ pub(crate) fn apply_module_control_command(
                 next = checked.engine;
             }
             admissions.extend(checked.admissions);
-            rules.push(fln_elab::source::scope::simp::SimpEntry {
-                declaration: name,
-                proof: None,
-                priority,
-                reverse,
-                order: usize::MAX - scopes.current.local_simp.len() - rules.len(),
-            });
+            rules.push(rule);
         }
         if let (Some(public), Some(staged)) = (public.as_deref_mut(), public_next)
             && Some(staged.logical_root(options)) != public_base

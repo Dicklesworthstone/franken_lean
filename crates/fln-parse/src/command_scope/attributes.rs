@@ -960,7 +960,7 @@ pub fn parse(source: &[u8]) -> Result<Option<SimpAttribute>, DefinitionParseErro
     at += 1;
     let pre = is(at, "↓");
     let explicit_post = is(at, "↑");
-    if (pre || explicit_post) && (erase || !named) {
+    if (pre || explicit_post) && erase {
         return Err(bad(at));
     }
     at += usize::from(pre || explicit_post);
