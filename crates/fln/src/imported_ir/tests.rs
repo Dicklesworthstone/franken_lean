@@ -3099,6 +3099,59 @@ fn wide_ir_literals_and_entry_arguments_preserve_high_bits_and_wrap_large_natura
 }
 
 #[test]
+fn narrow_word_entries_wrap_naturals_before_boxing_and_refuse_other_carriers() {
+    for (ty, bits) in [
+        (IrType::UInt8, 8),
+        (IrType::UInt16, 16),
+        (IrType::UInt32, 32),
+    ] {
+        let identity = wide_ir_entry(
+            function(
+                "Word.entry",
+                1,
+                vec![binding(
+                    2,
+                    IrExpr::Box {
+                        ty: ty.clone(),
+                        x: 1,
+                    },
+                )],
+                IrArg::Var(2),
+            ),
+            &ty,
+        );
+        for (value, expected) in [
+            (IrNat::Small((1u64 << bits) - 1), (1u64 << bits) - 1),
+            (IrNat::Small(1u64 << bits), 0),
+            (IrNat::Big(vec![(1u64 << bits) + 3, 9]), 3),
+        ] {
+            let compiled = compile_users(
+                vec![identity.clone()],
+                "Word.entry",
+                &[EntryArgument::Nat(value)],
+                IrExecutionLimits::default(),
+            )
+            .unwrap();
+            assert_wide_ir_result(&compiled, expected);
+        }
+        let compiled = compile_users(
+            vec![identity],
+            "Word.entry",
+            &[EntryArgument::String("x".into())],
+            IrExecutionLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            compiled.execute(ExecutionLimits::default(), None).outcome,
+            Outcome::Complete(VmExit::Refused {
+                refusal: fln_vm::interpreter::VmRefusal::TypeMismatch { .. },
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
 fn boxed_wide_values_survive_constructor_join_and_captured_closure_boundaries() {
     use fln_olean::ir::IrCtorInfo;
 

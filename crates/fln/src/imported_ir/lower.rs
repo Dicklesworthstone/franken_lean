@@ -57,8 +57,8 @@ pub(super) fn compile(
         }
     }
     for param in entry_parameters {
-        if let Some(wide) = wide_scalar(&param.ty) {
-            insert_helper(&mut helper_natives, wide.of_nat)?;
+        if let Some(of_nat) = word_from_nat(&param.ty) {
+            insert_helper(&mut helper_natives, of_nat)?;
         } else if let Some(float) = floating_scalar(&param.ty) {
             insert_helper(&mut helper_natives, float.to_bits)?;
         }
@@ -95,7 +95,7 @@ pub(super) fn compile(
                                 insert_helper(&mut helper_natives, wide.of_nat)?;
                             } else if let Some(float) = floating_scalar(ty) {
                                 insert_helper(&mut helper_natives, float.to_bits)?;
-                            } else if let Some(name) = unbox_intrinsic(ty) {
+                            } else if let Some(name) = word_from_nat(ty) {
                                 insert_helper(&mut helper_natives, name)?;
                             }
                         }
@@ -286,13 +286,13 @@ pub(super) fn compile(
                 .enumerate()
                 .map(|(index, arg)| {
                     let value = wrapper.argument_literal(block, arg)?;
-                    if let Some(wide) = entry_parameters
+                    if let Some(of_nat) = entry_parameters
                         .get(index)
-                        .and_then(|param| wide_scalar(&param.ty))
+                        .and_then(|param| word_from_nat(&param.ty))
                     {
                         wrapper.native_call(
                             block,
-                            &Name::from_components(wide.of_nat.split('.')),
+                            &Name::from_components(of_nat.split('.')),
                             vec![value],
                         )
                     } else if let Some(float) = entry_parameters
@@ -435,12 +435,12 @@ fn insert_helper(natives: &mut BTreeMap<Name, Native>, text: &str) -> Result<()>
     Ok(())
 }
 
-fn unbox_intrinsic(ty: &IrType) -> Option<&'static str> {
+fn word_from_nat(ty: &IrType) -> Option<&'static str> {
     match ty {
         IrType::UInt8 => Some("UInt8.ofNat"),
         IrType::UInt16 => Some("UInt16.ofNat"),
         IrType::UInt32 => Some("UInt32.ofNat"),
-        _ => None,
+        _ => wide_scalar(ty).map(|wide| wide.of_nat),
     }
 }
 
@@ -1240,7 +1240,7 @@ impl<'a> Builder<'a> {
                 } else if let Some(float) = floating_scalar(ty) {
                     self.validate_float(block, float, value)?
                 } else {
-                    let helper = unbox_intrinsic(ty)
+                    let helper = word_from_nat(ty)
                         .ok_or_else(|| unsupported(self.name, "scalar unboxing representation"))?;
                     self.native_call(
                         block,
