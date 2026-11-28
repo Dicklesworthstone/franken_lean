@@ -36,6 +36,11 @@ pub mod macros;
 pub mod parsers;
 mod simp;
 pub use simp::{SimpEntry, SimpKind, SimpTheorem};
+
+/// `registerSimpAttr` uses its declaration reference as the persistent key,
+/// not the attribute spelling. At the pin, `Lean/Meta/MethodSpecs.lean`
+/// initializes this extension with the same scoped entry layout as `simp`.
+pub const METHOD_SPECS_SIMP_EXTENSION: &str = "Lean.Meta.methodSpecsSimpExtension";
 mod projections;
 pub use projections::ProjectionEntry;
 mod structures;
@@ -227,6 +232,9 @@ pub struct SourceExtensions {
     pub instances: Vec<InstanceEntry>,
     pub defaults: Vec<DefaultEntry>,
     pub simps: Vec<SimpEntry>,
+    /// Named method-specification rules, kept separate from the default set.
+    /// Decoding records metadata; it does not activate or admit these rules.
+    pub method_specs_simps: Vec<SimpEntry>,
     pub aliases: Vec<AliasEntry>,
     /// `protected` declarations (the pin's `protectedExt`): each entry names one
     /// declaration its own module tagged. A name tagged twice is refused.
@@ -805,6 +813,7 @@ fn decode_batch(
         name(format::NEVER_EXTRACT_EXTENSION),
         name(format::COMPUTED_FIELD_EXTENSION),
         name(format::PROJECTION_EXTENSION),
+        name(METHOD_SPECS_SIMP_EXTENSION),
     ];
     let mut seen = BTreeSet::new();
     let mut bytes_left = limits.max_bytes;
@@ -1033,7 +1042,8 @@ fn decode_batch(
                     previous_projection = Some(row.declaration.clone());
                     out.projections.push(row);
                 }
-                _ => unreachable!("thirty-three selected extension families"),
+                33 => out.method_specs_simps.push(reader.simp(&obj)?),
+                _ => unreachable!("thirty-four selected extension families"),
             }
         }
         if grind_deferred {

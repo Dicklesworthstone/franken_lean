@@ -46,12 +46,12 @@ impl Encoder {
         Ok(true)
     }
 
-    fn declaration_namespaces(
+    fn declaration_namespaces<'a>(
         &self,
         constants: &[ConstantInfo],
         namespaces: &[Name],
         instances: &[InstanceEntry],
-        simp: &[SimpEntry],
+        simp: impl IntoIterator<Item = &'a SimpEntry>,
         symms: &[SymmEntry],
     ) -> WResult<Vec<Name>> {
         let mut names = HashSet::new();
@@ -63,7 +63,7 @@ impl Encoder {
                     .iter()
                     .filter_map(|instance| instance.scope.clone()),
             )
-            .chain(simp.iter().filter_map(|entry| entry.scope.clone()))
+            .chain(simp.into_iter().filter_map(|entry| entry.scope.clone()))
             .chain(symms.iter().filter_map(|entry| entry.scope.clone()))
         {
             while !namespace.is_anonymous() {
@@ -110,7 +110,7 @@ pub(super) fn encode(
         input.constants,
         &metadata.namespaces,
         &metadata.instances,
-        &metadata.simp,
+        metadata.simp.iter().chain(&metadata.method_specs_simp),
         &metadata.symms,
     )?;
     if namespaces.is_empty() {
@@ -118,6 +118,7 @@ pub(super) fn encode(
             && metadata.instances.is_empty()
             && metadata.defaults.is_empty()
             && metadata.simp.is_empty()
+            && metadata.method_specs_simp.is_empty()
             && metadata.aliases.is_empty()
             && metadata.protected.is_empty()
             && metadata.aux_recursors.is_empty()

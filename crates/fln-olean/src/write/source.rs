@@ -44,6 +44,9 @@ pub struct SourceMetadata {
     /// Chronological default simp registrations, retaining proof orientation,
     /// scopes, priorities and the pin's discrimination-tree paths.
     pub simp: Vec<SimpEntry>,
+    /// Chronological named method-specification rules. Their separate extension
+    /// preserves scope, phase and ordering without adding them to default simp.
+    pub method_specs_simp: Vec<SimpEntry>,
     /// Chronological module-owned `export` aliases, including imported targets.
     pub aliases: Vec<AliasEntry>,
     /// The module's own `protected` declarations: the pin's `protectedExt`
@@ -188,7 +191,13 @@ impl Encoder {
             blocks.push(self.default_block(&metadata.defaults)?);
         }
         if !metadata.simp.is_empty() {
-            blocks.push(self.simp_block(&metadata.simp)?);
+            blocks.push(self.simp_block(layout::SIMP_EXTENSION, &metadata.simp)?);
+        }
+        if !metadata.method_specs_simp.is_empty() {
+            blocks.push(self.simp_block(
+                crate::source_extensions::METHOD_SPECS_SIMP_EXTENSION,
+                &metadata.method_specs_simp,
+            )?);
         }
         if !metadata.symms.is_empty() {
             blocks.push(self.symm_block(&metadata.symms)?);
