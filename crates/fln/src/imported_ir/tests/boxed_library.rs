@@ -189,3 +189,107 @@ fn structurally_matching_wrapper_must_still_have_unique_binders() {
             if matches!(error.kind, fln_olean::ir_validate::IrValidationErrorKind::DuplicateIndex { index } if index == shadow)
     ));
 }
+
+#[test]
+fn pin_reduced_recursor_callback_checks_both_forwarders() {
+    let mut library = fixture();
+    let owner = name("Nat.recCompiled");
+    let reduced = Name::str(owner.clone(), "_redArg");
+    let wrapper = Name::str(reduced.clone(), "_boxed");
+    let caller = function(
+        "User.recurse",
+        2,
+        vec![
+            binding(
+                3,
+                IrExpr::Pap {
+                    function: name("Nat.add"),
+                    args: vec![],
+                },
+            ),
+            binding(
+                4,
+                IrExpr::Pap {
+                    function: wrapper.clone(),
+                    args: vec![IrArg::Var(1), IrArg::Var(3)],
+                },
+            ),
+            binding(
+                5,
+                IrExpr::Ap {
+                    x: 4,
+                    args: vec![IrArg::Var(2)],
+                },
+            ),
+        ],
+        IrArg::Var(5),
+    );
+    let policy = bounded_partition(&[("Nat.recCompiled", "library-code")]);
+    let run = |library: &IrModule, iterations| {
+        compile(
+            &[library.clone(), module(vec![caller.clone()])],
+            caller.name(),
+            &[nat(10), nat(iterations)],
+            &policy,
+            &BTreeSet::from([caller.name().clone()]),
+            IrExecutionLimits::default(),
+        )
+    };
+    for (iterations, expected) in [(0, "10"), (4, "16")] {
+        let compiled = run(&library, iterations).unwrap();
+        assert_native_owned_result(&compiled, expected);
+        assert_eq!(
+            compiled
+                .reference_functions()
+                .iter()
+                .map(|f| f.name.clone())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                owner.clone(),
+                reduced.clone(),
+                wrapper.clone(),
+                caller.name().clone()
+            ]),
+        );
+    }
+    let modules = [library.clone(), module(vec![caller.clone()])];
+    let prepare = |policy: &VerifiedPartition, users: &BTreeSet<Name>| {
+        compile(
+            &modules,
+            caller.name(),
+            &[nat(10), nat(4)],
+            policy,
+            users,
+            IrExecutionLimits::default(),
+        )
+    };
+    for helper in [&reduced, &wrapper] {
+        let users = BTreeSet::from([caller.name().clone(), helper.clone()]);
+        assert!(matches!(prepare(&policy, &users),
+            Err(IrExecutionError::UserOverridesCensus(ref name)) if name == helper));
+    }
+
+    // User attribution only grants the explicitly listed functions. No IR
+    // adapter may inherit it from a user-specified parent or sibling.
+    let no_census = bounded_partition(&[]);
+    let mut users = BTreeSet::from([caller.name().clone(), owner.clone()]);
+    assert!(matches!(prepare(&no_census, &users),
+        Err(IrExecutionError::Unclassified(ref name)) if name == &wrapper));
+    users.insert(wrapper.clone());
+    assert!(matches!(prepare(&no_census, &users),
+        Err(IrExecutionError::Unclassified(ref name)) if name == &reduced));
+    users.insert(reduced.clone());
+    assert_native_owned_result(&prepare(&no_census, &users).unwrap(), "16");
+
+    // Even a perfect boxed wrapper cannot lend library authority to a
+    // similarly named _redArg when the classified owner does not delegate.
+    let Some(IrDecl::Function { body, .. }) = library.decls.iter_mut().find(|d| d.name() == &owner)
+    else {
+        panic!("missing pin-produced recursor")
+    };
+    body.stmts.clear();
+    body.terminal = Box::new(IrTerminal::Ret(IrArg::Var(2)));
+    assert!(
+        matches!(run(&library, 4), Err(IrExecutionError::Unclassified(ref n)) if n == &reduced)
+    );
+}

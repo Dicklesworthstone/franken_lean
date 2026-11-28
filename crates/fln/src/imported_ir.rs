@@ -529,8 +529,19 @@ fn library_forwarding_origin(
             && (index == "0" || !index.starts_with('0'))
             && index.bytes().all(|byte| byte.is_ascii_digit())
     }));
+    // A boxed reduced-arity helper has two forwarding edges. The callee
+    // returned here is still the immediate _redArg function: selecting it
+    // must independently verify the census owner's erased-parameter call.
+    let census_owner = if boxed
+        && matches!(origin.leaf_view(), LeafView::Str("_redArg"))
+        && partition.classify(&origin).is_none()
+    {
+        origin.parent()
+    } else {
+        origin.clone()
+    };
     if !(reduced || closed || boxed)
-        || partition.classify(&origin) != Some(GraphClass::LibraryCode)
+        || partition.classify(&census_owner) != Some(GraphClass::LibraryCode)
         || native_row(&origin).is_some()
         || native_signature::boxed_row(&origin).is_some()
         || fln_vm::macro_native::row_for_name(&origin).is_some()
