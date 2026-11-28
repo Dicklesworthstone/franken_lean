@@ -102,6 +102,55 @@ fn tuple_patterns_preserve_higher_order_expected_types() {
 }
 
 #[test]
+fn constructor_lambda_patterns_use_the_checked_match_pipeline() {
+    check(&format!(
+        "{PAIR}
+      def sum : Pair -> Nat := fun (Pair.mk a b) => a + b
+      theorem sumResult : sum ⟨2, 3⟩ = 5 := rfl
+      def relative : Pair -> Nat := fun (.mk a b) => a + b
+      theorem relativeResult : relative ⟨4, 5⟩ = 9 := rfl
+      def labels : Pair -> Nat := fun (Pair.mk (second := b) (first := a)) => a + b
+      theorem labelResult : labels ⟨8, 9⟩ = 17 := rfl
+      def record : Pair -> Nat := fun {{ first := a, second := b }} => a + b
+      theorem recordResult : record ⟨10, 11⟩ = 21 := rfl
+      open Pair in
+      def opened : Pair -> Nat := fun (mk a b) => a + b
+      theorem openedResult : opened ⟨12, 13⟩ = 25 := rfl
+      inductive Marker where | only
+      def marker : Marker -> Nat := fun (Marker.only) => 7
+      theorem markerResult : marker Marker.only = 7 := rfl
+      def apply {{A B : Type}} (f : A -> B) (value : A) : B := f value
+      def later : Nat := apply (fun (Pair.mk a b) => a + b) (Pair.mk 6 7)
+      theorem laterResult : later = 13 := rfl"
+    ));
+}
+
+#[test]
+fn dependent_constructor_lambda_patterns_keep_their_field_types() {
+    check(
+        "structure Package where\n  carrier : Type\n  value : carrier\n
+      def unpack : (package : Package) -> package.carrier :=
+        fun (Package.mk A value) => value
+      theorem unpackResult : unpack ⟨Nat, 17⟩ = 17 := rfl
+      structure Witness (p : Nat -> Prop) where\n  val : Nat\n  property : p val\n
+      def evidence (p : Nat -> Prop) : (w : Witness p) -> p w.val :=
+        fun (Witness.mk value proof) => proof",
+    );
+}
+
+#[test]
+fn grouped_lambda_names_consult_globals_without_capturing_outer_locals() {
+    check(
+        "def shadow (x : Nat) : Nat -> Nat := fun (x) => x
+      theorem shadowResult : shadow 99 7 = 7 := rfl
+      def grouped (n : Nat) : Nat -> Nat -> Nat := fun (n m) => n + m
+      theorem groupedResult : grouped 99 8 9 = 17 := rfl
+      def typed : Nat -> Nat := fun (Nat : Nat) => Nat
+      theorem typedResult : typed 10 = 10 := rfl",
+    );
+}
+
+#[test]
 fn later_pattern_bindings_shadow_earlier_patterns_but_not_the_telescope() {
     check(&format!(
         "{PAIR}
@@ -123,6 +172,13 @@ fn mixed_patterns_cannot_erase_bad_domains_bodies_or_coverage() {
         "def bad : Nat -> Pair -> Nat := fun (n : Nat) ⟨a, b⟩ : Nat => a",
         "def bad : Nat -> Option Nat -> Nat := fun (n : Nat) (Option.some x) => x",
         "def bad : Pair -> Nat := fun ⟨a, b⟩ => _",
+        "def bad : Nat -> Nat := fun (Pair.mk a b) => a",
+        "def bad : Pair -> Nat := fun (Pair.mk a a) => a",
+        "def bad : Pair -> Nat := fun (Pair.mk a b) => missing",
+        "def bad : Option Nat -> Nat := fun (Option.some n) => n",
+        "def bad : Bool -> Nat := fun (true) => 0",
+        "def bad : Pair -> Nat := fun (Unknown.mk a b) => a",
+        "def bad : Pair -> Nat := fun { first := x, missing := y } => x",
     ] {
         reject(&format!("{PAIR}{fragment}"));
     }
@@ -139,7 +195,9 @@ fn mixed_pattern_functions_execute_through_the_source_command_api() {
         "{PAIR}
       def total : Nat -> Pair -> Nat := fun (n : Nat) ⟨a, b⟩ => n + a + b
       #eval total 1 ⟨2, 3⟩
-      #eval total 4 ⟨5, 6⟩"
+      #eval total 4 ⟨5, 6⟩
+      def ctorTotal : Pair -> Nat := fun (Pair.mk a b) => a + b
+      #eval ctorTotal ⟨20, 22⟩"
     );
     let result = engine()
         .execute_source_commands_with_checks(
@@ -150,9 +208,9 @@ fn mixed_pattern_functions_execute_through_the_source_command_api() {
         .unwrap()
         .into_complete()
         .expect("checked VM result");
-    assert_eq!(result.command_count, 4);
-    assert_eq!(result.outputs.len(), 2);
-    for (event, expected) in result.outputs.iter().zip(["6", "15"]) {
+    assert_eq!(result.command_count, 6);
+    assert_eq!(result.outputs.len(), 3);
+    for (event, expected) in result.outputs.iter().zip(["6", "15", "42"]) {
         let SourceCommandOutput::Evaluation {
             execution_index, ..
         } = event

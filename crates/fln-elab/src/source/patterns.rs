@@ -572,11 +572,6 @@ fn expand_assumption(mut syntax: Syntax, pattern: bool) -> Syntax {
     )
 }
 
-/// Whether the lambda has destructuring binders requiring native expansion.
-fn fun_patterns(syntax: &Syntax) -> bool {
-    functions::needs_expansion(syntax)
-}
-
 /// A field defined by equations, `toString | true => "t" | false => "f"`, is the field
 /// `toString := fun | true => "t" | false => "f"`. The equations become the pattern lambda when
 /// their own node is rebuilt (and are compiled there, as any `fun | …`); the field holding a bare
@@ -1946,7 +1941,7 @@ impl Context {
                 || binders::is_binder_predicate(node)
                 || node.kind() == Some(&parser_kind(&["Term", "binderDefault"]))
                 || record_terms::is_field_notation(node)
-                || fun_patterns(node)
+                || self.fun_patterns(node)?
                 || node.kind() == Some(&Name::from_components(["term‹_›"]))
                 || node.kind() == Some(&Name::from_components(["termIfLet"]))
                 || let_pattern(node)

@@ -955,6 +955,23 @@ impl Context {
         &mut self,
         name: &Name,
     ) -> Result<Result<Option<Name>, Vec<Name>>, NatDefinitionElabError> {
+        self.resolve_source_candidates_with_locals(name, true)
+    }
+
+    /// Macro-time binder disambiguation uses `resolveGlobalName`, independently
+    /// of local variables and the declaration's temporary recursive binding.
+    pub(super) fn resolve_global_source_candidates(
+        &mut self,
+        name: &Name,
+    ) -> Result<Result<Option<Name>, Vec<Name>>, NatDefinitionElabError> {
+        self.resolve_source_candidates_with_locals(name, false)
+    }
+
+    fn resolve_source_candidates_with_locals(
+        &mut self,
+        name: &Name,
+        include_locals: bool,
+    ) -> Result<Result<Option<Name>, Vec<Name>>, NatDefinitionElabError> {
         // A name a notation's template supplies carries the expansion's macro scopes
         // (`Name.addMacroScope`). The pin's `resolveName` matches locals by the scoped name,
         // which no binder of the use site has (the template's own binders were matched exactly
@@ -1006,22 +1023,24 @@ impl Context {
         // exists here: `namespace A` / `def foo : Nat := foo` names `A.foo`, never a
         // root `foo`, and `open P` never makes `foo` mean `P.foo` there.
         let local = |candidate: &Name| {
-            (!hygienic
-                && self.txn.lctx.find_by_user_name(candidate).is_some()
-                && !held_back_recursion(candidate))
-                || self
-                    .recursion
-                    .as_ref()
-                    .is_some_and(|r| &r.name == candidate && !held_back_recursion(candidate))
-                || self.well_founded.as_ref().is_some_and(|r| {
-                    r.target(candidate).is_some() && !held_back_recursion(candidate)
-                })
-                || (self.defining.as_ref() == Some(candidate) && !held_back_recursion(candidate))
-                || self
-                    .partial
-                    .as_ref()
-                    .and_then(|state| state.group.as_ref())
-                    .is_some_and(|group| group.names.contains(candidate))
+            include_locals
+                && ((!hygienic
+                    && self.txn.lctx.find_by_user_name(candidate).is_some()
+                    && !held_back_recursion(candidate))
+                    || self
+                        .recursion
+                        .as_ref()
+                        .is_some_and(|r| &r.name == candidate && !held_back_recursion(candidate))
+                    || self.well_founded.as_ref().is_some_and(|r| {
+                        r.target(candidate).is_some() && !held_back_recursion(candidate)
+                    })
+                    || (self.defining.as_ref() == Some(candidate)
+                        && !held_back_recursion(candidate))
+                    || self
+                        .partial
+                        .as_ref()
+                        .and_then(|state| state.group.as_ref())
+                        .is_some_and(|group| group.names.contains(candidate)))
         };
         // Locals first: the pin's `resolveLocalName` runs before `resolveGlobalName`
         // (vendored `src/Lean/Elab/Term.lean`, `resolveName`), so a local, or the
