@@ -497,3 +497,82 @@ fn annotation_check_kernel_exhaustion_is_inconclusive_and_atomic() {
     assert_eq!(e.logical_root(&KVMap::new()), root);
     check("inductive Flag : Type where | off | on");
 }
+
+#[test]
+fn nested_size_of_instances_compute_container_sizes_when_specs_are_disabled() {
+    let initial = check(
+        r#"
+        inductive Children (α : Type) where
+          | none
+          | more (child : α) (rest : Children α)
+        inductive Rose where
+          | leaf
+          | branch (kids : Children Rose)
+        class SizeOf (α : Sort u) where
+          sizeOf : α → Nat
+    "#,
+    )
+    .engine;
+    let options = KVMap::new();
+    let limits = SourceCheckLimits::new(limits());
+    let error = initial
+        .check_source_files(&[b"deriving instance SizeOf for Rose"], &options, limits)
+        .expect_err("nested constructor specifications need induction");
+    assert!(error.to_string().contains("genSizeOfSpec false"), "{error}");
+    let collision = initial
+        .check_source_files(
+            &[b"def Rose._sizeOf_2 : Nat := 42
+deriving instance SizeOf for Rose"],
+            &options,
+            limits,
+        )
+        .expect_err("the required nested helper name is already occupied");
+    assert!(
+        collision.to_string().contains("Rose._sizeOf_2"),
+        "{collision}"
+    );
+    let checked = initial.check_source_files(&[br#"
+        set_option genSizeOfSpec false in
+        deriving instance SizeOf for Rose
+        inductive DefaultRose where
+          | branch (kids : Children DefaultRose)
+        set_option genSizeOfSpec false in
+        inductive AutoRose where
+          | branch (kids : Children AutoRose)
+        theorem autoSize : SizeOf.sizeOf (AutoRose.branch Children.none) = 2 := by rfl
+        theorem leafSize : SizeOf.sizeOf Rose.leaf = 1 := by rfl
+        theorem emptySize : SizeOf.sizeOf (Rose.branch (Children.none)) = 2 := by rfl
+        theorem childSize : SizeOf.sizeOf (Rose.branch (Children.more Rose.leaf Children.none)) = 4 := by rfl
+        theorem deepSize : SizeOf.sizeOf (Rose.branch (Children.more (Rose.branch Children.none) Children.none)) = 5 := by rfl
+    "#], &options, limits).unwrap().into_complete().unwrap();
+    let name = |components: &str| Name::from_components(components.split('.'));
+    for missing in [
+        "DefaultRose._sizeOf_1",
+        "DefaultRose._sizeOf_inst",
+        "AutoRose.branch.sizeOf_spec",
+    ] {
+        assert!(
+            !checked.engine.environment().contains(&name(missing)),
+            "{missing}"
+        );
+    }
+    for helper in ["Rose._sizeOf_1", "Rose._sizeOf_2", "Rose._sizeOf_inst"] {
+        assert!(
+            checked.engine.environment().contains(&name(helper)),
+            "{helper}"
+        );
+        assert!(!initial.environment().contains(&name(helper)), "{helper}");
+    }
+    assert!(
+        !checked
+            .engine
+            .environment()
+            .contains(&name("Rose.branch.sizeOf_spec"))
+    );
+    assert!(
+        !checked
+            .engine
+            .environment()
+            .contains(&name("Children._sizeOf_inst"))
+    );
+}

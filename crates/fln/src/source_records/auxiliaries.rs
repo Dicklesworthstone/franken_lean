@@ -810,6 +810,11 @@ impl Engine {
             ) {
                 return Err(EngineExecutionError::DuplicateName { name });
             }
+            if enabled("genSizeOfSpec") && block.iter().any(|member| member.num_nested != 0) {
+                return Err(EngineExecutionError::NotImplemented {
+                    feature: "nested SizeOf constructor specifications require induction; use set_option genSizeOfSpec false to derive the computing instance",
+                });
+            }
             vec![block]
         } else {
             batch
@@ -822,13 +827,12 @@ impl Engine {
                 .collect()
         };
         for block in &blocks {
-            let defs = match elaboration_outcome(
-                fln_elab::source::size_of::generate_inductive_size_of_defs(
-                    batch.engine.environment(),
-                    block,
-                    limits.kernel,
-                ),
-            )? {
+            let defs = match elaboration_outcome(fln_elab::source::size_of::generate_size_of_defs(
+                batch.engine.environment(),
+                block,
+                limits.kernel,
+                !enabled("genSizeOfSpec"),
+            ))? {
                 Outcome::Complete(Some(defs)) => defs,
                 Outcome::Complete(None) if target.is_some() => {
                     return Err(EngineExecutionError::NotImplemented {

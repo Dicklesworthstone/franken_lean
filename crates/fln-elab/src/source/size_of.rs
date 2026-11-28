@@ -65,18 +65,21 @@ fn is_prop_former(inductive: &InductiveVal) -> bool {
     }
 }
 
-fn eligible_block(env: &Environment, block: &[InductiveVal]) -> bool {
+fn eligible_block(env: &Environment, block: &[InductiveVal], allow_nested: bool) -> bool {
     if block.is_empty() || !has_required_prelude(env) {
         return false;
     }
     let Some(first) = block.first() else {
         return false;
     };
-    if first.num_nested > 0 {
+    if first.num_nested as usize > env.len().saturating_sub(block.len()) {
         return false;
     }
     for inductive in block {
-        if inductive.is_unsafe || inductive.num_nested > 0 || is_prop_former(inductive) {
+        if inductive.is_unsafe
+            || (!allow_nested && inductive.num_nested > 0)
+            || is_prop_former(inductive)
+        {
             return false;
         }
         let rec_name = Name::str(inductive.base.name.clone(), "rec");
@@ -149,6 +152,22 @@ fn size_of_spec_name(ctor_name: &Name) -> Name {
     Name::str(ctor_name.clone(), "sizeOf_spec")
 }
 
+/// The pin numbers all original block members first, then the auxiliary
+/// recursors of its first member. Each helper consumes one checked recursor.
+fn size_of_helpers<'a>(
+    first: &'a InductiveVal,
+    block: &'a [InductiveVal],
+) -> impl Iterator<Item = (Name, Name)> + 'a {
+    let count = first.num_nested;
+    let recursors = block
+        .iter()
+        .map(|ind| Name::str(ind.base.name.clone(), "rec"))
+        .chain((1..=count).map(|i| Name::str(first.base.name.clone(), format!("rec_{i}"))));
+    recursors
+        .zip(1usize..)
+        .map(|(recursor, index)| (recursor, size_of_fn_name(&first.base.name, index)))
+}
+
 /// The fixed declaration names an explicit request would add. Automatic
 /// generation can skip unavailable auxiliaries during bootstrap. An explicit
 /// command must instead report a collision in the ordinary source error class.
@@ -157,8 +176,9 @@ pub fn existing_generated_name(
     block: &[InductiveVal],
     include_specs: bool,
 ) -> Option<Name> {
-    let first = &block.first()?.base.name;
-    let functions = (1..=block.len()).map(|index| size_of_fn_name(first, index));
+    let functions = size_of_helpers(block.first()?, block)
+        .take(env.len())
+        .map(|(_, function)| function);
     let instances = block
         .iter()
         .map(|family| size_of_inst_name(&family.base.name));
@@ -427,14 +447,20 @@ impl Context {
     /// `mkSizeOfFn` (vendored `Lean/Meta/SizeOf.lean:126-160`).
     fn build_size_of_fn(
         &mut self,
-        inductive: &InductiveVal,
+        family: &InductiveVal,
+        rec_name: Name,
         decl_name: Name,
     ) -> Result<Option<DefinitionVal>, NatDefinitionElabError> {
-        let rec_name = Name::str(inductive.base.name.clone(), "rec");
         let Some(ConstantInfo::Rec(rec_info)) = self.txn.env.find(&rec_name).cloned() else {
             return Ok(None);
         };
-        let level_params = inductive.base.level_params.clone();
+        let Some((_, levels)) = rec_info.base.level_params.split_first() else {
+            return Ok(None);
+        };
+        if rec_info.is_unsafe || rec_info.all != family.all || levels != family.base.level_params {
+            return Ok(None);
+        }
+        let level_params = levels.to_vec();
         self.level_params = level_params.clone();
         self.explicit_levels = level_params.len();
         let saved = self.txn.lctx.clone();
@@ -775,31 +801,44 @@ pub fn generate_inductive_size_of_defs(
     block: &[InductiveVal],
     kernel: Budget,
 ) -> Result<Option<GeneratedSizeOfDefs>, NatDefinitionElabError> {
-    if !eligible_block(env, block) {
+    generate_size_of_defs(env, block, kernel, false)
+}
+
+/// When constructor specs are disabled the nested auxiliary recursors suffice:
+/// every nested container gets a size function, but only the original families
+/// get dictionaries. With specs enabled nested derivation additionally needs
+/// inductive proofs relating container size functions to their dictionaries.
+pub fn generate_size_of_defs(
+    env: &Environment,
+    block: &[InductiveVal],
+    kernel: Budget,
+    allow_nested: bool,
+) -> Result<Option<GeneratedSizeOfDefs>, NatDefinitionElabError> {
+    if !eligible_block(env, block, allow_nested) {
         return Ok(None);
     }
-    let first_name = &block[0].base.name;
-    let mut fn_names = Vec::with_capacity(block.len());
-    for (index, inductive) in block.iter().enumerate() {
-        let fn_name = size_of_fn_name(first_name, index + 1);
-        let inst_name = size_of_inst_name(&inductive.base.name);
-        if env.contains(&fn_name) || env.contains(&inst_name) {
-            return Ok(None);
-        }
-        fn_names.push(fn_name);
+    let first = &block[0];
+    if block
+        .iter()
+        .any(|ind| env.contains(&size_of_inst_name(&ind.base.name)))
+    {
+        return Ok(None);
     }
     let mut context = Context::new(env, kernel);
-    let mut declarations = Vec::with_capacity(block.len() * 2);
-    let mut functions = Vec::with_capacity(block.len());
+    let mut declarations = Vec::new();
+    let mut functions = Vec::new();
     let mut instances = Vec::with_capacity(block.len());
-    for (inductive, fn_name) in block.iter().zip(&fn_names) {
-        let Some(definition) = context.build_size_of_fn(inductive, fn_name.clone())? else {
+    for (recursor, fn_name) in size_of_helpers(first, block) {
+        if env.contains(&fn_name) {
+            return Ok(None);
+        }
+        let Some(definition) = context.build_size_of_fn(first, recursor, fn_name.clone())? else {
             return Ok(None);
         };
-        functions.push(fn_name.clone());
+        functions.push(fn_name);
         declarations.push(Declaration::Defn(definition));
     }
-    for (inductive, fn_name) in block.iter().zip(&fn_names) {
+    for (inductive, fn_name) in block.iter().zip(&functions) {
         let Some(instance) = context.build_size_of_inst(inductive, fn_name)? else {
             return Ok(None);
         };
@@ -823,7 +862,7 @@ pub fn generate_inductive_size_of_specs(
     block: &[InductiveVal],
     kernel: Budget,
 ) -> Result<Option<GeneratedSizeOfSpecs>, NatDefinitionElabError> {
-    if !eligible_block(env, block) {
+    if !eligible_block(env, block, false) {
         return Ok(None);
     }
     for inductive in block {
