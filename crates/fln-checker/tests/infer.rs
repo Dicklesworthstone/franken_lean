@@ -4398,6 +4398,106 @@ fn kr112_projection_infers_the_field_type_in_both_modes() {
     }
 }
 
+
+#[test]
+fn kr112_explicit_rules_cannot_supply_a_missing_or_noninductive_structure() {
+    for kind in [None, Some(ConstantKind::Axiom)] {
+        let mut entries = flat_structure_env();
+        entries.retain(|entry| entry.name() != &checker_name("S"));
+        if let Some(kind) = kind {
+            entries.push(header("S", vec![], sort(Level::one()), kind, ConstantSafety::Safe));
+        }
+        let context = projection_context(entries, vec![flat_rule()]);
+        let term = decoded(&Expr::proj(primary_name("S"), 0, scrutinee()));
+        let outcome = infer(&term, &context, InferenceMode::InferOnly, InferenceBudget::unlimited());
+        assert!(match (kind, outcome) {
+            (None, InferenceOutcome::Refused { refusal: InferenceRefusal::UnknownConstant { name }, .. }) =>
+                name == checker_name("S"),
+            (Some(_), InferenceOutcome::Refused { refusal: InferenceRefusal::ProjectionStructureKind { structure }, .. }) =>
+                structure == checker_name("S"),
+            _ => false,
+        });
+        // Structure identity still wins before header lookup: the term claims
+        // to project another structure from a scrutinee whose type is S.
+        let other = decoded(&Expr::proj(primary_name("Other"), 0, scrutinee()));
+        assert!(matches!(
+            infer(&other, &context, InferenceMode::InferOnly, InferenceBudget::unlimited()),
+            InferenceOutcome::Refused { refusal: InferenceRefusal::ProjectionStructureMismatch { .. }, .. }
+        ));
+    }
+}
+
+#[test]
+fn kr112_prop_projections_refuse_data_and_dependent_leaks_but_retain_proof_fields() {
+    use fln_checker::admit::{AdmissionBudget, AdmissionRejection, Verdict, admit};
+    use fln_checker::environment::{ConstructorDeclaration, InductiveDeclaration};
+
+    let constant = |name: &str| Expr::const_(primary_name(name), Vec::new());
+    let forall = |name: &str, domain, body| {
+        Expr::forall_e(primary_name(name), domain, body, BinderInfo::Default)
+    };
+    for dependent in [false, true] {
+        // S : Prop, mk : (a : Nat) -> (b : Q) -> S, or (b : P a) -> S.
+        let safe = ConstantSafety::Safe;
+        let proof = if dependent {
+            Expr::app(constant("P"), bvar(0))
+        } else {
+            constant("Q")
+        };
+        let constants = environment(vec![
+            header("Nat", vec![], sort(Level::one()), ConstantKind::Axiom, safe),
+            header("Q", vec![], sort(Level::zero()), ConstantKind::Axiom, safe),
+            header(
+                "P", vec![], decoded(&forall("a", constant("Nat"), Expr::sort(Level::zero()))),
+                ConstantKind::Axiom, safe,
+            ),
+            ConstantEntry::new(
+                checker_name("S"),
+                ConstantDeclaration::inductive(
+                    vec![], sort(Level::zero()), safe,
+                    InductiveDeclaration::new(0, 0, vec![checker_name("S")], vec![checker_name("mk")], 0, false, false),
+                ),
+            ),
+            ConstantEntry::new(
+                checker_name("mk"),
+                ConstantDeclaration::constructor(
+                    vec![], decoded(&forall("a", constant("Nat"), forall("b", proof, constant("S")))),
+                    safe, ConstructorDeclaration::new(checker_name("S"), 0, 0, 2),
+                ),
+            ),
+            header("s", vec![], decoded(&constant("S")), ConstantKind::Axiom, safe),
+        ]);
+        // Derive the projection rule from staged constructor metadata, as in admission.
+        let context = InferenceContext::new(vec![], vec![], constants.clone()).unwrap();
+        let proj = |index| decoded(&Expr::proj(primary_name("S"), index, constant("s")));
+        for mode in let_modes() {
+            for field in [0, 1] {
+                let outcome = infer(&proj(field), &context, mode, InferenceBudget::unlimited());
+                if field == 1 && !dependent {
+                    assert_eq!(complete(outcome).type_, decoded(&constant("Q")));
+                } else {
+                    assert!(matches!(
+                        outcome,
+                        InferenceOutcome::Refused {
+                            refusal: InferenceRefusal::ProjectionFromProp { field: 0, .. }, ..
+                        }
+                    ), "unexpected projection verdict: {outcome:?}");
+                }
+            }
+        }
+        // Through the declaration checker, a putative Nat-valued witness extractor
+        // must fail during body typing even though its claimed result type is Nat.
+        let candidate = definition_with_body(
+            "extract", decoded(&constant("Nat")), proj(0), safe, DefinitionSafety::Safe, 1,
+        );
+        assert!(matches!(
+            admit(&constants, &candidate, AdmissionBudget::unlimited()),
+            Verdict::Rejected(AdmissionRejection::BodyTypeRefused { refusal, .. })
+                if matches!(*refusal, InferenceRefusal::ProjectionFromProp { field: 0, .. })
+        ));
+    }
+}
+
 #[test]
 fn kr112_a_later_field_type_carries_the_earlier_field_projection() {
     // `D : Sort 1`, `mk : (a : Nat) -> (b : P a) -> D`.

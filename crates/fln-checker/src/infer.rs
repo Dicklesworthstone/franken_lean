@@ -632,6 +632,15 @@ pub enum InferenceRefusal {
     ProjectionConstructorKind {
         constructor: WireName,
     },
+    /// KR-112: a projection from Prop would extract a non-propositional field.
+    ProjectionFromProp {
+        structure: WireName,
+        field: usize,
+    },
+    /// A supplied rule named an existing constant that is not an inductive.
+    ProjectionStructureKind {
+        structure: WireName,
+    },
     /// KR-112: the rule's parameter_count exceeds the arguments the scrutinee's
     /// type actually supplies, or the constructor telescope is shorter than the
     /// parameters plus the requested field.
@@ -737,6 +746,7 @@ pub enum InferenceFault {
     RetainedSortExpected {
         position: usize,
     },
+    ProjectionUniverse(crate::universe::UniverseError),
     EmptyWorklist,
 }
 
@@ -1713,6 +1723,25 @@ struct ProjectionState {
     scrutinee: TermReference,
 }
 
+/// The checked structure and constructor telescope, ready to peel once the
+/// scrutinee type's sort determines whether Prop elimination is restricted.
+struct ProjectionTelescope {
+    state: ProjectionState,
+    constructor_type: WireExpr,
+    parameters: usize,
+    arguments: Vec<ExprId>,
+    reduced_reference: TermReference,
+}
+
+/// Sort queries for the fields used by a projection from a proposition. The
+/// requested field is last, after any earlier field needed by the telescope.
+struct ProjectionChecks {
+    structure: WireName,
+    enclosing_mode: InferenceMode,
+    domains: std::vec::IntoIter<(usize, TermReference)>,
+    result: WireExpr,
+}
+
 /// KR-109: the in-flight binder's materialized parts.
 struct LetPending {
     declared_type: Arc<WireExpr>,
@@ -1800,6 +1829,11 @@ enum Continuation {
     /// structure, its parameters, and therefore the field type.
     ProjectionScrutinee {
         state: Box<ProjectionState>,
+    },
+    ProjectionSort(Box<(ProjectionTelescope, InferenceMode)>),
+    ProjectionFieldSort {
+        checks: Box<ProjectionChecks>,
+        field: usize,
     },
 }
 
@@ -2393,7 +2427,9 @@ struct InferenceEngine<'a> {
     /// immutable and append-only, so a reference denotes one term for the whole
     /// run, and it is dispatched only inside the scope of the locals it names:
     /// a subterm shared in the input is inferred once, not once per occurrence.
-    inferred_types: crate::whnf::memo::FastHashMap<TermReference, WireExpr>,
+    // Projection sort queries use infer-only inside a checking run. A result
+    // that skipped argument or safety checks cannot discharge a checking query.
+    inferred_types: crate::whnf::memo::FastHashMap<(TermReference, bool), WireExpr>,
     /// Bounded positive conversion memo across `compare_domain` / `compare_let_value`
     /// queries of this run (eliminates repeated proof-conversion work on shared
     /// instance diamonds).
@@ -3126,7 +3162,7 @@ impl<'a> InferenceEngine<'a> {
         &mut self,
         state: ProjectionState,
         scrutinee_type: &WireExpr,
-    ) -> Result<WireExpr, LeafHalt> {
+    ) -> Result<Advance, LeafHalt> {
         let reduced = self.projection_whnf(scrutinee_type)?;
 
         let mut cursor = reduced.root();
@@ -3243,10 +3279,46 @@ impl<'a> InferenceEngine<'a> {
             }
         };
 
+        // The projection rule can be supplied by a low-level caller. It does
+        // not establish that its structure exists or that the structure is data.
+        let structure = self.context.constants().find(&state.structure_name).ok_or_else(|| {
+            LeafHalt::Refused(InferenceRefusal::UnknownConstant {
+                name: state.structure_name.clone(),
+            })
+        })?;
+        if structure.kind() != ConstantKind::Inductive {
+            return Err(LeafHalt::Refused(InferenceRefusal::ProjectionStructureKind {
+                structure: state.structure_name,
+            }));
+        }
+        let always_data = proof_conversion::inductive_result_sort_is_nonzero(structure);
         let reduced_reference = self.store_generated(Arc::new(reduced));
+        let telescope = ProjectionTelescope {
+            state,
+            constructor_type,
+            parameters,
+            arguments,
+            reduced_reference,
+        };
+        if always_data {
+            return self.finish_projection(telescope, false);
+        }
+        let enclosing_mode = std::mem::replace(&mut self.mode, InferenceMode::InferOnly);
+        self.continuations.push(Continuation::ProjectionSort(Box::new((telescope, enclosing_mode))));
+        Ok(Advance::Query(reduced_reference))
+    }
+
+    #[inline(never)]
+    fn finish_projection(
+        &mut self,
+        telescope: ProjectionTelescope,
+        from_prop: bool,
+    ) -> Result<Advance, LeafHalt> {
+        let ProjectionTelescope { state, constructor_type, parameters, arguments, reduced_reference } = telescope;
         let mut function = FunctionState::new(constructor_type);
         let requested = usize::try_from(state.index)
             .map_err(|_| LeafHalt::Fault(InferenceFault::EmptyWorklist))?;
+        let mut domains = Vec::new();
         let total = parameters
             .checked_add(requested)
             .ok_or(LeafHalt::Fault(InferenceFault::EmptyWorklist))?;
@@ -3266,6 +3338,29 @@ impl<'a> InferenceEngine<'a> {
                     ));
                 }
             };
+            if from_prop && step >= parameters {
+                // After opening the previous binders the remaining telescope is
+                // closed. Its Pi body can now have exactly one external binder,
+                // this field. Only a dependent body projects the earlier field.
+                let telescope = self.materialize_function_subterm(
+                    &function,
+                    function.root,
+                    InferencePhase::ProjectionField,
+                )?;
+                let Some(ExprNode::Forall { binder_type, body, .. }) = telescope.node(telescope.root())
+                else {
+                    return Err(LeafHalt::Fault(InferenceFault::EmptyWorklist));
+                };
+                let (domain, body) = (*binder_type, *body);
+                let reference = self.store_generated(Arc::new(telescope));
+                let facts = self.facts_of(reference.source)?;
+                let body_facts = facts.get(body.index()).ok_or(LeafHalt::Fault(
+                    InferenceFault::MissingExpression { index: body.index() },
+                ))?;
+                if body_facts.external_bound_span != 0 {
+                    domains.push((step - parameters, TermReference { root: domain, ..reference }));
+                }
+            }
             let instantiation = if step < parameters {
                 // `.get` rather than `[step]`: the index is derived from a
                 // CALLER-SUPPLIED parameter_count, so a direct index would be a
@@ -3304,7 +3399,39 @@ impl<'a> InferenceEngine<'a> {
                 ));
             }
         };
-        self.materialize_function_subterm(&function, domain, InferencePhase::ProjectionField)
+        let result =
+            self.materialize_function_subterm(&function, domain, InferencePhase::ProjectionField)?;
+        if !from_prop {
+            return Ok(Advance::Inferred(result));
+        }
+        domains.push((requested, self.store_generated(Arc::new(result.clone()))));
+        let enclosing_mode = std::mem::replace(&mut self.mode, InferenceMode::InferOnly);
+        Ok(self.next_projection_domain(Box::new(ProjectionChecks {
+            structure: state.structure_name,
+            enclosing_mode,
+            domains: domains.into_iter(),
+            result,
+        })))
+    }
+
+    fn next_projection_domain(&mut self, mut checks: Box<ProjectionChecks>) -> Advance {
+        if let Some((field, domain)) = checks.domains.next() {
+            self.continuations
+                .push(Continuation::ProjectionFieldSort { checks, field });
+            Advance::Query(domain)
+        } else {
+            self.mode = checks.enclosing_mode;
+            Advance::Inferred(checks.result)
+        }
+    }
+
+    fn is_projection_prop_sort(&mut self, sort: &WireExpr) -> Result<bool, LeafHalt> {
+        let sort = self.projection_whnf(sort)?;
+        let Some(ExprNode::Sort { level }) = sort.node(sort.root()) else {
+            return Ok(false);
+        };
+        crate::universe::level_roots_equal(sort.levels(), *level, &[LevelNode::Zero], LevelId::ZERO)
+            .map_err(|error| LeafHalt::Fault(InferenceFault::ProjectionUniverse(error)))
     }
 
     /// KR-112: build `<scrutinee>.<field>`, the term substituted for an earlier
@@ -4275,7 +4402,7 @@ impl<'a> InferenceEngine<'a> {
     #[inline(never)]
     fn begin(&mut self, reference: TermReference) -> Result<Advance, LeafHalt> {
         let canonical = self.canonical_origin(reference);
-        if let Some(type_) = self.inferred_types.get(&canonical) {
+        if let Some(type_) = self.inferred_types.get(&(canonical, self.mode.is_checking())) {
             return Ok(Advance::Inferred(type_.clone()));
         }
         self.continuations.push(Continuation::Record {
@@ -4350,7 +4477,8 @@ impl<'a> InferenceEngine<'a> {
     fn resume(&mut self, continuation: Continuation, value: WireExpr) -> Result<Advance, LeafHalt> {
         Ok(match continuation {
             Continuation::Record { reference } => {
-                self.inferred_types.insert(reference, value.clone());
+                self.inferred_types
+                    .insert((reference, self.mode.is_checking()), value.clone());
                 Advance::Inferred(value)
             }
             Continuation::ApplicationHead { arguments } => {
@@ -4434,7 +4562,22 @@ impl<'a> InferenceEngine<'a> {
             }
             Continuation::LetBody { state } => Advance::Inferred(self.complete_let(*state, value)?),
             Continuation::ProjectionScrutinee { state } => {
-                Advance::Inferred(self.complete_projection(*state, &value)?)
+                self.complete_projection(*state, &value)?
+            }
+            Continuation::ProjectionSort(pending) => {
+                let (telescope, enclosing_mode) = *pending;
+                self.mode = enclosing_mode;
+                let from_prop = self.is_projection_prop_sort(&value)?;
+                self.finish_projection(telescope, from_prop)?
+            }
+            Continuation::ProjectionFieldSort { checks, field } => {
+                if !self.is_projection_prop_sort(&value)? {
+                    return Err(LeafHalt::Refused(InferenceRefusal::ProjectionFromProp {
+                        structure: checks.structure,
+                        field,
+                    }));
+                }
+                self.next_projection_domain(checks)
             }
         })
     }

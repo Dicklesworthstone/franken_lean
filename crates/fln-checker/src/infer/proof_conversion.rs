@@ -2586,7 +2586,7 @@ fn level_is_always_nonzero(levels: &[LevelNode], root: crate::wire::LevelId) -> 
 /// Whether an inductive declaration's telescope terminates in a statically
 /// nonzero `Sort`, guaranteeing no term of that inductive (or partial
 /// application of its constructors) can ever inhabit `Prop`.
-fn inductive_result_sort_is_nonzero(inductive: &crate::environment::ConstantDeclaration) -> bool {
+pub(super) fn inductive_result_sort_is_nonzero(inductive: &crate::environment::ConstantDeclaration) -> bool {
     let ty = inductive.type_();
     let mut id = ty.root();
     let mut budget = ty.nodes().len().saturating_add(1);
