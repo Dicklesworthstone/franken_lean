@@ -2978,7 +2978,7 @@ fn execute_flbc_bytes(bytes: &[u8], max_bytes: usize, json: bool) -> Multiplexer
     )
 }
 
-fn read_current_toolchain_image() -> Result<Vec<u8>, BoundedReadFailure> {
+fn current_toolchain_image_path() -> Result<PathBuf, BoundedReadFailure> {
     // The v1 producer is registered only for Linux. `/proc/self/exe` keeps the
     // executing inode open even if the pathname returned by `current_exe` is
     // replaced concurrently, so the sidecar binds the producer that is actually
@@ -2990,7 +2990,15 @@ fn read_current_toolchain_image() -> Result<Vec<u8>, BoundedReadFailure> {
         subject: "current toolchain image",
         detail: error.to_string(),
     })?;
-    read_bounded(&path, TOOLCHAIN_IMAGE_MAX_BYTES, "current toolchain image")
+    Ok(path)
+}
+
+fn read_current_toolchain_image() -> Result<Vec<u8>, BoundedReadFailure> {
+    read_bounded(
+        &current_toolchain_image_path()?,
+        TOOLCHAIN_IMAGE_MAX_BYTES,
+        "current toolchain image",
+    )
 }
 
 fn run_flbc(
@@ -10708,18 +10716,15 @@ fn check_olean_module_bytes(
                 })
                 .collect();
             let engine = fln::Engine::from_environment(fln::Environment::new());
-            match engine.check_olean_modules(
-                &inputs,
-                &fln::KVMap::new(),
-                fln::OleanCheckLimits::new(
-                    max_bytes,
-                    fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES),
-                )
-                .with_policy(policy),
-            ) {
+            let limits = fln::OleanCheckLimits::new(
+                max_bytes,
+                fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES),
+            )
+            .with_policy(policy);
+            match engine.check_olean_modules(&inputs, &fln::KVMap::new(), limits) {
                 Ok(fln::Outcome::Complete(checked)) => {
                     let written = match receipts_path {
-                        Some(path) => match write_receipt_set(&path, &modules, &checked, policy) {
+                        Some(path) => match write_receipt_set(&path, &modules, &checked, limits) {
                             Ok(written) => Some(written),
                             Err(error) => {
                                 let (class, exit_code) = error.disposition();
@@ -11000,7 +11005,7 @@ fn check_olean(
 
 // ---- trust surfaces: identity, audit --tcb, why-trusts, run receipts -----
 
-const RECEIPT_SET_SCHEMA: &str = "fln.check-olean.run-receipt/1";
+const RECEIPT_SET_SCHEMA: &str = "fln.check-olean.run-receipt/2";
 const AUDIT_TCB_SCHEMA: &str = "fln.audit-tcb/1";
 const WHY_TRUSTS_SCHEMA: &str = "fln.why-trusts/1";
 const IDENTITY_SCHEMA: &str = "fln.identity/1";
@@ -12172,6 +12177,57 @@ fn receipt_u64(buffer: &mut Vec<u8>, value: u64) {
     buffer.extend_from_slice(&value.to_le_bytes());
 }
 
+/// Commit to the roles, presence, lengths, and bytes of all three module parts.
+/// Hash in place so a receipt does not allocate a second copy of a large artifact.
+fn receipt_artifact_root(module: &NamedOleanBytes) -> Digest {
+    let mut hasher = DomainHasher::new(Domain::ArtifactClosureComponent);
+    hasher.update(b"fln.check-olean.module-parts/1");
+    for part in [
+        Some(module.bytes.as_slice()),
+        module.server_bytes.as_deref(),
+        module.private_bytes.as_deref(),
+    ] {
+        match part {
+            Some(bytes) => {
+                hasher.update(&[1]);
+                hasher.update(&(bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+    }
+    hasher.finalize()
+}
+
+/// Stream the running executable into the artifact-product domain. Debug binaries
+/// can exceed the in-memory image budget used by the product sidecar producer.
+fn receipt_executable_digest() -> Result<Digest, ReceiptWriteError> {
+    let path = current_toolchain_image_path().map_err(|error| ReceiptWriteError::Input {
+        detail: error.to_string(),
+    })?;
+    let read_error = |error| ReceiptWriteError::Resource {
+        detail: format!(
+            "could not read the checking executable {}: {error}",
+            path.display()
+        ),
+    };
+    let mut image = std::fs::File::open(path.as_path()).map_err(read_error)?;
+    let mut hasher = DomainHasher::new(Domain::ArtifactProduct);
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        match image.read(&mut buffer) {
+            Ok(0) => return Ok(hasher.finalize()),
+            Ok(read) => {
+                hasher.update(&buffer[..read]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(read_error(error)),
+        }
+    }
+}
+
 struct WrittenReceiptSet {
     path: PathBuf,
     policy: fln::VerificationPolicy,
@@ -12217,13 +12273,15 @@ impl WrittenReceiptSet {
 /// receipt file byte-for-byte; wall-clock timing belongs to the caller's
 /// telemetry, not to a verifiable chain. Every row binds the active plan §8.3c
 /// verification policy and attestability into the hash chain. The set is
-/// published no-clobber via a sibling partial file and one rename.
+/// bound to the checking executable and the actual kernel and input limits, then
+/// atomically published without replacing any existing destination.
 fn write_receipt_set(
     path: &Path,
     modules: &[NamedOleanBytes],
     checked: &fln::CheckedOleanSet,
-    policy: fln::VerificationPolicy,
+    limits: fln::OleanCheckLimits,
 ) -> Result<WrittenReceiptSet, ReceiptWriteError> {
+    let policy = limits.admission.policy;
     if checked.engine.environment().has_assumptions() {
         return Err(ReceiptWriteError::Input {
             detail: "refusing to write receipts from an assumption-bearing environment".to_owned(),
@@ -12278,19 +12336,7 @@ fn write_receipt_set(
         }
         declarations_checked += checked_module.declarations.len();
 
-        let mut artifact_canon = Vec::new();
-        receipt_field(
-            &mut artifact_canon,
-            module.name.to_display_string().as_bytes(),
-        );
-        receipt_field(&mut artifact_canon, &module.bytes);
-        if let Some(server) = &module.server_bytes {
-            receipt_field(&mut artifact_canon, server);
-        }
-        if let Some(private) = &module.private_bytes {
-            receipt_field(&mut artifact_canon, private);
-        }
-        let artifact_root = domain_hash(Domain::ArtifactClosureComponent, &artifact_canon);
+        let artifact_root = receipt_artifact_root(module);
 
         let mut canon = Vec::new();
         receipt_u64(&mut canon, 1); // row kind: module
@@ -12337,7 +12383,15 @@ fn write_receipt_set(
         prev = row_hash.0;
     }
 
+    let executable = receipt_executable_digest()?;
+    let kernel = limits.admission.kernel;
     let mut summary_canon = Vec::new();
+    receipt_field(&mut summary_canon, RECEIPT_SET_SCHEMA.as_bytes());
+    receipt_field(&mut summary_canon, fln::CHECKER_POLICY_SCHEMA.as_bytes());
+    receipt_field(&mut summary_canon, &executable.0);
+    receipt_u64(&mut summary_canon, kernel.steps);
+    receipt_u64(&mut summary_canon, u64::from(kernel.depth));
+    receipt_u64(&mut summary_canon, limits.max_total_bytes as u64);
     receipt_u64(&mut summary_canon, 2); // row kind: summary
     receipt_field(&mut summary_canon, prev.as_slice());
     receipt_field(&mut summary_canon, policy.as_str().as_bytes());
@@ -12354,8 +12408,12 @@ fn write_receipt_set(
         .update(&summary_canon)
         .finalize();
     jsonl.push_str(&format!(
-        "{{\"schema\":{},\"kind\":\"summary\",\"prev\":\"{}\",\"policy\":{},\"policySchema\":{},\"attestable\":{},\"g1Eligible\":{},\"moduleRows\":{},\"declarationsChecked\":{},\"checkerPolicy\":{},\"chain\":\"{}\"}}\n",
+        "{{\"schema\":{},\"kind\":\"summary\",\"executableDigest\":\"{}\",\"kernelSteps\":{},\"kernelDepth\":{},\"maxTotalBytes\":{},\"prev\":\"{}\",\"policy\":{},\"policySchema\":{},\"attestable\":{},\"g1Eligible\":{},\"moduleRows\":{},\"declarationsChecked\":{},\"checkerPolicy\":{},\"chain\":\"{}\"}}\n",
         json_string(RECEIPT_SET_SCHEMA),
+        executable.to_hex(),
+        kernel.steps,
+        kernel.depth,
+        limits.max_total_bytes,
         Digest(prev).to_hex(),
         json_string(policy.as_str()),
         json_string(fln::CHECKER_POLICY_SCHEMA),
@@ -12367,16 +12425,20 @@ fn write_receipt_set(
         chain.to_hex(),
     ));
 
-    let partial = path.with_extension("fln-receipts-partial");
-    std::fs::write(&partial, jsonl).map_err(|error| ReceiptWriteError::Resource {
-        detail: format!("could not write {}: {error}", partial.display()),
+    fln::publish_file_atomic_new(jsonl.as_bytes(), path).map_err(|error| {
+        if error.primary_io_error_kind() == Some(std::io::ErrorKind::AlreadyExists) {
+            ReceiptWriteError::Input {
+                detail: format!(
+                    "refusing to overwrite existing receipt set {}",
+                    path.display()
+                ),
+            }
+        } else {
+            ReceiptWriteError::Resource {
+                detail: format!("could not publish {}: {error}", path.display()),
+            }
+        }
     })?;
-    if let Err(error) = std::fs::rename(&partial, path) {
-        let _ = std::fs::remove_file(&partial);
-        return Err(ReceiptWriteError::Resource {
-            detail: format!("could not publish {}: {error}", path.display()),
-        });
-    }
     Ok(WrittenReceiptSet {
         path: path.to_path_buf(),
         policy,
@@ -20693,6 +20755,23 @@ mod tests {
     }
 
     #[test]
+    fn receipt_artifact_roots_distinguish_companion_roles_and_absence() {
+        let mut module = NamedOleanBytes {
+            name: fln::Name::from_components(["Fixture"]),
+            bytes: vec![1],
+            server_bytes: Some(vec![2]),
+            private_bytes: None,
+        };
+        let server = super::receipt_artifact_root(&module);
+        module.private_bytes = module.server_bytes.take();
+        assert_ne!(server, super::receipt_artifact_root(&module));
+        module.private_bytes = None;
+        let absent = super::receipt_artifact_root(&module);
+        module.private_bytes = Some(Vec::new());
+        assert_ne!(absent, super::receipt_artifact_root(&module));
+    }
+
+    #[test]
     fn check_olean_receipts_chain_and_refuse_overwrite() {
         let base_name = fln::Name::from_components(["Fixture", "RcptBase"]);
         let child_name = fln::Name::from_components(["Fixture", "RcptChild"]);
@@ -20756,6 +20835,11 @@ mod tests {
             "row two must chain to row one"
         );
         assert!(lines[2].contains("\"kind\":\"summary\""));
+        assert!(lines[2].contains("\"executableDigest\":\""));
+        assert!(lines[2].contains(&format!("\"maxTotalBytes\":{total},")));
+        let budget = fln::Budget::for_stack_bytes(super::OLEAN_CHECK_KERNEL_STACK_BYTES);
+        assert!(lines[2].contains(&format!("\"kernelSteps\":{},", budget.steps)));
+        assert!(lines[2].contains(&format!("\"kernelDepth\":{},", budget.depth)));
         assert!(lines[2].contains(&format!("\"prev\":\"{}\"", row_hash(lines[1]))));
         assert!(lines.iter().all(|line| line.contains(RECEIPT_SET_SCHEMA)));
 
@@ -20882,7 +20966,7 @@ mod tests {
                 private_bytes: None,
             }],
             &checked,
-            fln::VerificationPolicy::Release,
+            limits,
         ) {
             Err(err) => err,
             Ok(_) => panic!("writer must refuse assumption-bearing environments"),
