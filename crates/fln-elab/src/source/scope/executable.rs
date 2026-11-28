@@ -499,6 +499,43 @@ pub fn apply(
     rows: &[Attribute],
     standalone: bool,
 ) -> Result<Environment, NatDefinitionElabError> {
+    apply_inner(environment, scope, declaration, rows, standalone, None)
+}
+
+/// The pin's `implemented_by` attribute resolves its target `withoutExporting`.
+/// The source world controls name visibility; the complete checked closure is
+/// used only to validate exported metadata that may name hidden implementations.
+pub struct PrivateImplementations<'a> {
+    pub source: &'a Environment,
+    pub complete: &'a Environment,
+    pub scope: &'a SourceScope,
+}
+
+pub fn apply_with_private_implementations(
+    environment: &Environment,
+    scope: &SourceScope,
+    declaration: &Name,
+    rows: &[Attribute],
+    implementations: PrivateImplementations<'_>,
+) -> Result<Environment, NatDefinitionElabError> {
+    apply_inner(
+        environment,
+        scope,
+        declaration,
+        rows,
+        false,
+        Some(implementations),
+    )
+}
+
+fn apply_inner(
+    environment: &Environment,
+    scope: &SourceScope,
+    declaration: &Name,
+    rows: &[Attribute],
+    standalone: bool,
+    implementations: Option<PrivateImplementations<'_>>,
+) -> Result<Environment, NatDefinitionElabError> {
     if standalone {
         let non_tag_count = rows.iter().filter(|row| !row.is_tag()).count();
         if non_tag_count > 0 {
@@ -542,15 +579,26 @@ pub fn apply(
     for row in rows {
         result = match row {
             Attribute::ImplementedBy(requested) => {
-                let target = resolve(&result, scope, requested)?.ok_or_else(|| {
+                let (lookup, target_scope) = implementations
+                    .as_ref()
+                    .map_or((&result, scope), |private| (private.source, private.scope));
+                let target = resolve(lookup, target_scope, requested)?.ok_or_else(|| {
                     failure(SourceInferenceError::ImplementedByJournal(
                         crate::implemented_by::ImplementedByError::UnknownDeclaration(
                             requested.clone(),
                         ),
                     ))
                 })?;
-                crate::implemented_by::register(&result, declaration, &target)
-                    .map_err(implemented_error)?
+                match &implementations {
+                    Some(private) => crate::implemented_by::register_projected(
+                        &result,
+                        private.complete,
+                        declaration,
+                        &target,
+                    ),
+                    None => crate::implemented_by::register(&result, declaration, &target),
+                }
+                .map_err(implemented_error)?
             }
             Attribute::Extern(entries) => {
                 crate::externs::register(&result, declaration, entries.clone())

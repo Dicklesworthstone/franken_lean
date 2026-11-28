@@ -1872,8 +1872,11 @@ theorem pick_second (x : Carrier) : choose x = second x := second_law x
 private theorem hidden_rule (x : Carrier) : choose x = first x := first_law x
 end Promoted
 "#;
+        // Standalone simp commands currently accept one attribute each. Keep
+        // the registrations ordered exactly as the equivalent inline list.
         let adapter = "prelude\nimport Rules\n\
-                       attribute [simp 900, method_specs_simp 900] Promoted.pick_first\n";
+                       attribute [simp 900] Promoted.pick_first\n\
+                       attribute [method_specs_simp 900] Promoted.pick_first\n";
         let main = "prelude\nimport Adapter\nopen Promoted\n\
                     theorem source_default (x : Carrier) : choose x = first x := by simp\n\
                     theorem source_named (x : Carrier) : choose x = first x := by simp only [method_specs_simp]\n";
@@ -1948,22 +1951,30 @@ end Promoted
         // New registrations do not grant access to private names or to an
         // ambient module omitted from the registering module's import closure.
         let private = "prelude\nimport Rules\n\
-                       attribute [simp, method_specs_simp] Promoted.hidden_rule\n";
+                       attribute [simp] Promoted.hidden_rule\n\
+                       attribute [method_specs_simp] Promoted.hidden_rule\n";
         let error = build(
             &fixture.engine,
             &[("Main", private), ("Rules", rules)],
             OleanWriteBudget::default(),
         )
         .unwrap_err();
-        assert!(matches!(
-            error,
-            SourceModuleBuildError::Check(SourceModuleCheckError::Source { .. })
-        ));
+        assert!(
+            matches!(
+                &error,
+                SourceModuleBuildError::Check(SourceModuleCheckError::Source {
+                    error: fln::source_check::SourceCheckError::Scope { message, .. },
+                    ..
+                }) if message == "unknown simp declaration `Promoted.hidden_rule`"
+            ),
+            "private registration must fail on name visibility: {error:?}"
+        );
         aliases::reference_import(&built, private, false);
 
         let detached = name("Detached");
         let source = "prelude\nimport Init.SimpLemmas\n\
-                      attribute [simp, method_specs_simp] Promoted.pick_first\n";
+                      attribute [simp] Promoted.pick_first\n\
+                      attribute [method_specs_simp] Promoted.pick_first\n";
         let error = loaded
             .engine
             .compile_source_modules(

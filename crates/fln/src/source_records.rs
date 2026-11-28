@@ -731,6 +731,7 @@ impl Engine {
                     options,
                     limits,
                     public_scope,
+                    private_scope,
                 );
             }
             if is_instance
@@ -993,6 +994,34 @@ impl Engine {
         limits: EngineAdmissionLimits,
         scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
+        self.admit_scoped_candidate_with_private_implementations(
+            syntax,
+            declaration,
+            irreducible,
+            equation_info,
+            inferred_noncomputable,
+            local_functions,
+            options,
+            limits,
+            scope,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_scoped_candidate_with_private_implementations(
+        &self,
+        syntax: &fln_syntax::tree::Syntax,
+        declaration: Declaration,
+        irreducible: bool,
+        equation_info: Option<fln_elab::source::equation_theorems::journal::Record>,
+        inferred_noncomputable: bool,
+        local_functions: Vec<Declaration>,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        scope: &fln_elab::source::scope::SourceScope,
+        private: Option<(&Engine, &fln_elab::source::scope::SourceScope)>,
+    ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
         let default_priorities = fln_elab::source::default_instance_registration(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
@@ -1175,7 +1204,32 @@ impl Engine {
                         });
                     };
                     batch.engine.environment =
-                        tag_executable(&batch.engine, &admitted.declaration, scope, &executable)?;
+                        match private {
+                            Some((private, private_scope))
+                                if executable.iter().any(|attribute| {
+                                    matches!(
+                                    attribute,
+                                    fln_elab::source::scope::executable::Attribute::ImplementedBy(_)
+                                )
+                                }) =>
+                            {
+                                tag_public_executable(
+                                    &batch.engine,
+                                    private,
+                                    &admitted.declaration,
+                                    scope,
+                                    private_scope,
+                                    &executable,
+                                    limits,
+                                )?
+                            }
+                            _ => tag_executable(
+                                &batch.engine,
+                                &admitted.declaration,
+                                scope,
+                                &executable,
+                            )?,
+                        };
                     batch.result_logical_root = batch.engine.logical_root(options);
                 }
                 if !symm.is_empty() {
@@ -2098,6 +2152,51 @@ pub(crate) fn tag_executable(
     fln_elab::source::scope::executable::apply(engine.environment(), scope, name, rows, false)
         .map_err(DefinitionFrontendError::Elaborate)
         .map_err(EngineExecutionError::Frontend)
+}
+
+/// Only compiler replacement targets use the non-exporting source scope. The
+/// public owner and every other attribute retain the ordinary public validator.
+#[allow(clippy::too_many_arguments)]
+fn tag_public_executable(
+    public: &Engine,
+    private: &Engine,
+    declaration: &Declaration,
+    scope: &fln_elab::source::scope::SourceScope,
+    private_scope: &fln_elab::source::scope::SourceScope,
+    rows: &[fln_elab::source::scope::executable::Attribute],
+    limits: EngineAdmissionLimits,
+) -> Result<Environment, EngineExecutionError> {
+    let name = declared_name(declaration).ok_or(EngineExecutionError::UnexpectedPublication {
+        detail: "public executable metadata requires one checked constant",
+    })?;
+    // A prior module's public metadata may name its hidden implementation. Bind
+    // the new exact prefix to the full checked runtime closure, not only this
+    // module's private logical map, so inherited validation remains available.
+    let mut ingress = IngressLimits::default();
+    ingress.max_nodes = ingress
+        .max_nodes
+        .min(usize::try_from(limits.kernel.steps).unwrap_or(usize::MAX));
+    let complete = private
+        .runtime_environment(ingress)
+        .map_err(|error| match error {
+            IngressError::UnsupportedNode { kind } => {
+                EngineExecutionError::NotImplemented { feature: kind }
+            }
+            error => EngineExecutionError::Ingress(error),
+        })?;
+    fln_elab::source::scope::executable::apply_with_private_implementations(
+        public.environment(),
+        scope,
+        name,
+        rows,
+        fln_elab::source::scope::executable::PrivateImplementations {
+            source: private.environment(),
+            complete: &complete.environment,
+            scope: private_scope,
+        },
+    )
+    .map_err(DefinitionFrontendError::Elaborate)
+    .map_err(EngineExecutionError::Frontend)
 }
 
 /// Compile metadata from the exact admitted type. Keep local registrations in

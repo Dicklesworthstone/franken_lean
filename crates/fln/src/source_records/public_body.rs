@@ -297,7 +297,15 @@ impl Engine {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        self.admit_hidden_public_candidate(public, syntax, candidate, options, limits, public_scope)
+        self.admit_hidden_public_candidate(
+            public,
+            syntax,
+            candidate,
+            options,
+            limits,
+            public_scope,
+            private_scope,
+        )
     }
 
     fn admit_hidden_public_partial(
@@ -342,6 +350,7 @@ impl Engine {
                 options,
                 limits,
                 worlds.public_scope,
+                worlds.private_scope,
             );
         }
         // Lifted local functions form ordinary dependency-ordered components.
@@ -425,6 +434,7 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
         public_scope: &fln_elab::source::scope::SourceScope,
+        private_scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<PublicSourceAdmission>, EngineExecutionError> {
         let auxiliaries = match self.admit_public_auxiliaries(
             public,
@@ -523,17 +533,21 @@ impl Engine {
         let private_implementation =
             prepend_auxiliaries(private_implementation, auxiliaries.private);
         Ok(
-            match auxiliaries.public.engine.admit_scoped_candidate(
-                syntax,
-                interface,
-                false,
-                None,
-                candidate.noncomputable,
-                Vec::new(),
-                options,
-                limits,
-                public_scope,
-            )? {
+            match auxiliaries
+                .public
+                .engine
+                .admit_scoped_candidate_with_private_implementations(
+                    syntax,
+                    interface,
+                    false,
+                    None,
+                    candidate.noncomputable,
+                    Vec::new(),
+                    options,
+                    limits,
+                    public_scope,
+                    Some((&private_implementation.engine, private_scope)),
+                )? {
                 Outcome::Complete(public) => Outcome::Complete(PublicSourceAdmission {
                     public: prepend_auxiliaries(public, auxiliaries.public),
                     private_implementation: Some(private_implementation),

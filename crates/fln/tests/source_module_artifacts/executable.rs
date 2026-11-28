@@ -648,6 +648,152 @@ run_cmd do
 }
 
 #[test]
+fn public_opaque_implemented_by_keeps_private_targets_and_imported_validation() {
+    let built = compiled(&[
+        (
+            "Main",
+            "module\n\
+             prelude\n\
+             public import Base\n\
+             public section\n\
+             namespace Second\n\
+             private unsafe def runtime.{u} (A : Sort u) (x y : A) : A := x\n\
+             @[implemented_by runtime] opaque logical.{u} (A : Sort u) (x y : A) : A := y\n\
+             end Second\n",
+        ),
+        (
+            "Base",
+            "module\n\
+             prelude\n\
+             public section\n\
+             namespace First\n\
+             private unsafe def runtime.{u} (A : Sort u) (x y : A) : A := y\n\
+             @[implemented_by runtime] opaque logical.{u} (A : Sort u) (x y : A) : A := x\n\
+             end First\n",
+        ),
+    ]);
+    let receipt = imported(&built);
+    let consumer = name("Consumer");
+    let projected = receipt
+        .check_source_modules(
+            &[SourceModuleInput {
+                name: &consumer,
+                source: b"module\nprelude\npublic import Main\n",
+            }],
+            &consumer,
+            &KVMap::new(),
+            limits(),
+            None,
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let environment = projected.checked.engine.environment();
+    let before = ImplementedByTable::read(built.checked.checked.engine.environment()).unwrap();
+    let after = ImplementedByTable::read(environment).unwrap();
+    for owner in ["First.logical", "Second.logical"] {
+        let target = before
+            .get(&name(owner))
+            .expect("private replacement retained");
+        assert_eq!(after.get(&name(owner)), Some(target));
+        assert!(fln_elab::source::scope::SourceScope::is_private_name(
+            target
+        ));
+        assert!(!environment.contains(target));
+        assert!(matches!(
+            environment.find(&name(owner)),
+            Some(fln_env::constants::ConstantInfo::Axiom(axiom)) if !axiom.is_unsafe
+        ));
+    }
+    for artifact in &built.artifacts {
+        assert_eq!(metadata(&artifact.bytes).implemented_by.len(), 1);
+        assert!(artifact.companions.is_some());
+    }
+
+    // Exact imported rows keep their private validation witness. Appending a
+    // byte-identical row is a new registration and must validate visibly again.
+    let journal = fln_elab::implemented_by::journal_name();
+    let copied = environment
+        .extension(&journal)
+        .unwrap()
+        .entries()
+        .last()
+        .unwrap();
+    let appended = environment
+        .push_extension_entry(&journal, std::sync::Arc::clone(&copied.payload))
+        .unwrap();
+    assert!(matches!(
+        ImplementedByTable::read(&appended),
+        Err(fln_elab::implemented_by::ImplementedByError::UnknownDeclaration(_))
+    ));
+}
+
+#[test]
+fn public_opaque_private_implementation_errors_preserve_visibility_and_atomicity() {
+    let engine = Engine::builder().build_empty();
+    let root = engine.logical_root(&KVMap::new());
+    for (index, body) in [
+        // Resolving the private implementation does not relax exact type checks.
+        "private unsafe def runtime (A : Type) (x : A) : A := x\n\
+         @[implemented_by runtime] opaque logical (A : Type) (x y : A) : A := x",
+        "private unsafe def runtime.{u,v} (A : Sort u) (B : Sort v) (x y : A) : A := y\n\
+         @[implemented_by runtime] opaque logical.{u} (A : Sort u) (B : Sort u) (x y : A) : A := x",
+        "@[implemented_by missing] opaque logical (A : Type) (x : A) : A := x",
+        "@[implemented_by logical] opaque logical (A : Type) (x : A) : A := x",
+        // The owner's type and ordinary definition bodies retain public visibility.
+        "private axiom Secret : Type\n\
+         private unsafe def runtime (x : Secret) : Secret := x\n\
+         @[implemented_by runtime] opaque logical (x : Secret) : Secret := x",
+        "private unsafe def runtime (A : Type) (x y : A) : A := y\n\
+         @[implemented_by runtime] opaque logical (A : Type) (x y : A) : A := x\n\
+         @[expose] unsafe def leak (A : Type) (x y : A) : A := runtime A x y",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!("module\nprelude\npublic section\n{body}\n");
+        let error = build(&engine, &[("Main", &source)], OleanWriteBudget::default()).unwrap_err();
+        assert_eq!(error.disposition().2, 1, "{source}: {error:?}");
+        if index < 2 {
+            assert!(
+                format!("{error:?}").contains("InvalidSignature"),
+                "{error:?}"
+            );
+        }
+        assert_eq!(engine.logical_root(&KVMap::new()), root);
+        assert!(engine.environment().is_empty());
+    }
+
+    let base = "module\nprelude\n\
+        unsafe def hidden (A : Type) (x y : A) : A := y\n\
+        public section\n\
+        @[implemented_by hidden] opaque original (A : Type) (x y : A) : A := x\n";
+    let main = "module\nprelude\nimport Base\npublic section\n\
+        @[implemented_by hidden] opaque other (A : Type) (x y : A) : A := x\n";
+    let error = build(
+        &engine,
+        &[("Main", main), ("Base", base)],
+        OleanWriteBudget::default(),
+    )
+    .unwrap_err();
+    assert_eq!(error.disposition().2, 1, "{error:?}");
+    assert_eq!(engine.logical_root(&KVMap::new()), root);
+
+    // withoutExporting permits a target present in the selected private source
+    // world; it does not make a normal import behave like import all.
+    let all = main.replace("import Base", "import all Base");
+    let built = compiled(&[("Main", &all), ("Base", base)]);
+    let receipt = imported(&built);
+    let table = ImplementedByTable::read(receipt.engine.environment()).unwrap();
+    let target = table.get(&name("original")).unwrap();
+    assert_eq!(table.get(&name("other")), Some(target),);
+    assert!(
+        fln_elab::source::scope::SourceScope::is_private_name(target),
+        "import all resolves the original private implementation identity",
+    );
+}
+
+#[test]
 fn invalid_executable_attributes_and_post_compilation_updates_are_refused_atomically() {
     let engine = Engine::builder().build_empty();
     let root = engine.logical_root(&KVMap::new());
