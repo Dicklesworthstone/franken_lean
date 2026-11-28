@@ -5,8 +5,8 @@ use fln_core::level::{LMVarId, Level};
 use fln_core::name::Name;
 use fln_olean::region::{OleanView, OpaqueExtensionBlock, WalkBudget};
 use fln_olean::source_extensions::{
-    DecodeError, DecodeLimits, DiscrTreeKey, METHOD_SPECS_SIMP_EXTENSION, SIMP_EXTENSION,
-    SimpEntry, SimpKind, SimpTheorem, decode,
+    DecodeError, DecodeLimits, DiscrTreeKey, SIMP_EXTENSION, SimpEntry, SimpKind, SimpTheorem,
+    decode, method_specs_simp_extension_name,
 };
 use fln_olean::write::source::{SourceMetadata, encode_module_with_source_metadata};
 use fln_olean::write::{
@@ -589,7 +589,11 @@ fn named_method_specs_roundtrip_separately_with_scopes_and_exact_budgets() {
             assert!(decoded.uninterpreted.is_empty());
             assert!(decoded.namespaces.contains(&n("Feature")));
             assert!(decoded.namespaces.contains(&n("Feature.Nested")));
-            assert!(blocks.iter().any(|block| block.name == n(METHOD_SPECS_SIMP_EXTENSION)));
+            assert!(
+                blocks
+                    .iter()
+                    .any(|block| block.name == method_specs_simp_extension_name())
+            );
             let exact = WriteBudget {
                 max_bytes: encoded.report.file_bytes,
                 max_objects: encoded.report.runtime_objects,
@@ -631,7 +635,7 @@ fn named_simp_decode_shares_limits_with_default_entries() {
     ));
     let mut blocks = block(&[group.clone_ref()]);
     let mut named = block(&[group]);
-    named[0].name = n(METHOD_SPECS_SIMP_EXTENSION);
+    named[0].name = method_specs_simp_extension_name();
     blocks.extend(named);
     let defaults = DecodeLimits::default();
     for limits in [
@@ -682,7 +686,7 @@ fn named_simp_malformed_entries_refuse_instead_of_becoming_unknown_metadata() {
     ] {
         let mut blocks = block(&[good.clone_ref()]);
         let mut named = block(&[bad]);
-        named[0].name = n(METHOD_SPECS_SIMP_EXTENSION);
+        named[0].name = method_specs_simp_extension_name();
         blocks.extend(named);
         assert!(matches!(
             decode(&blocks, DecodeLimits::default()),
@@ -704,22 +708,55 @@ fn unscoped_named_simp_survives_without_default_rules_or_namespaces() {
         kind: SimpKind::Unfold(n("function")),
     }];
     for &version in fln_olean::format::OLEAN_ACCEPTED_VERSIONS {
-        let encoded = write_simp_sets(
-            Vec::new(),
-            named.clone(),
-            version,
-            WriteBudget::default(),
-        )
-        .unwrap();
+        let encoded =
+            write_simp_sets(Vec::new(), named.clone(), version, WriteBudget::default()).unwrap();
         let blocks = OleanView::parse(&encoded.bytes)
             .unwrap()
             .extension_payloads(WalkBudget::default(), 1 << 20)
             .unwrap();
         assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0].name, n(METHOD_SPECS_SIMP_EXTENSION));
+        assert_eq!(blocks[0].name, method_specs_simp_extension_name());
         let decoded = decode(&blocks, DecodeLimits::default()).unwrap();
         assert!(decoded.simps.is_empty());
         assert!(decoded.namespaces.is_empty());
         assert_eq!(decoded.method_specs_simps, named);
+    }
+}
+
+#[test]
+fn named_simp_uses_the_pinned_private_numeric_extension_identity() {
+    // Independently follow the generated C registration initializer:
+    // initFn ...2970555752 closed__4 extends ...2332742545 closed__8.
+    // That prefix is _private.Lean.Meta.MethodSpecs, Name.num 0, then Lean.
+    // In particular `open Meta` in MethodSpecs.lean is not a namespace.
+    let expected = Name::str(
+        Name::str(Name::num(n("_private.Lean.Meta.MethodSpecs"), 0), "Lean"),
+        "methodSpecsSimpExtension",
+    );
+    assert_eq!(method_specs_simp_extension_name(), expected);
+
+    let entry = global(Obj::mk_ctor(1, vec![inject_name(&n("function"))], &[]));
+    let mut blocks = block(&[entry]);
+    blocks[0].name = expected.clone();
+    let decoded = decode(&blocks, DecodeLimits::default()).unwrap();
+    assert!(decoded.simps.is_empty());
+    assert_eq!(
+        decoded.method_specs_simps,
+        vec![SimpEntry {
+            scope: None,
+            kind: SimpKind::Unfold(n("function")),
+        }],
+    );
+    for lookalike in [
+        n("Lean.Meta.methodSpecsSimpExtension"),
+        n("Lean.methodSpecsSimpExtension"),
+        n("_private.Lean.Meta.MethodSpecs.0.Lean.methodSpecsSimpExtension"),
+    ] {
+        assert_ne!(lookalike, expected);
+        blocks[0].name = lookalike.clone();
+        let decoded = decode(&blocks, DecodeLimits::default()).unwrap();
+        assert!(decoded.simps.is_empty());
+        assert!(decoded.method_specs_simps.is_empty());
+        assert_eq!(decoded.uninterpreted, vec![lookalike]);
     }
 }

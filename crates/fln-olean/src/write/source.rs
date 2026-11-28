@@ -191,11 +191,14 @@ impl Encoder {
             blocks.push(self.default_block(&metadata.defaults)?);
         }
         if !metadata.simp.is_empty() {
-            blocks.push(self.simp_block(layout::SIMP_EXTENSION, &metadata.simp)?);
+            blocks.push(self.simp_block(
+                &Name::from_components(layout::SIMP_EXTENSION.split('.')),
+                &metadata.simp,
+            )?);
         }
         if !metadata.method_specs_simp.is_empty() {
             blocks.push(self.simp_block(
-                crate::source_extensions::METHOD_SPECS_SIMP_EXTENSION,
+                &crate::source_extensions::method_specs_simp_extension_name(),
                 &metadata.method_specs_simp,
             )?);
         }

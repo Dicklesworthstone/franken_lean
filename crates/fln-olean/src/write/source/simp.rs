@@ -59,7 +59,7 @@ impl Encoder {
         self.ctor(0, fields, &scalars)
     }
 
-    pub(super) fn simp_block(&mut self, extension: &str, simps: &[SimpEntry]) -> WResult<Obj> {
+    pub(super) fn simp_block(&mut self, extension: &Name, simps: &[SimpEntry]) -> WResult<Obj> {
         self.source_array_bound(simps.len())?;
         let mut entries = Vec::with_capacity(simps.len());
         for simp in simps {
@@ -109,7 +109,7 @@ impl Encoder {
             });
         }
         let entries = self.array(entries)?;
-        let name = self.name(&Name::from_components(extension.split('.')))?;
+        let name = self.name(extension)?;
         self.ctor(0, vec![name, entries], &[])
     }
 }

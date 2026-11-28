@@ -37,10 +37,18 @@ pub mod parsers;
 mod simp;
 pub use simp::{SimpEntry, SimpKind, SimpTheorem};
 
-/// `registerSimpAttr` uses its declaration reference as the persistent key,
-/// not the attribute spelling. At the pin, `Lean/Meta/MethodSpecs.lean`
-/// initializes this extension with the same scoped entry layout as `simp`.
-pub const METHOD_SPECS_SIMP_EXTENSION: &str = "Lean.Meta.methodSpecsSimpExtension";
+/// The pin's module-private simp-extension identity. The registration initializer
+/// in `stage0/stdlib/Lean/Meta/MethodSpecs.c` passes its `closed__4` name to
+/// `registerSimpAttr`: the private module prefix, a numeric zero, then
+/// `Lean.methodSpecsSimpExtension`. A dotted string would turn that zero into
+/// a string component and name a different extension.
+pub fn method_specs_simp_extension_name() -> Name {
+    Name::num(
+        Name::from_components(["_private", "Lean", "Meta", "MethodSpecs"]),
+        0,
+    )
+    .append_core(&Name::from_components(["Lean", "methodSpecsSimpExtension"]))
+}
 mod projections;
 pub use projections::ProjectionEntry;
 mod structures;
@@ -813,7 +821,7 @@ fn decode_batch(
         name(format::NEVER_EXTRACT_EXTENSION),
         name(format::COMPUTED_FIELD_EXTENSION),
         name(format::PROJECTION_EXTENSION),
-        name(METHOD_SPECS_SIMP_EXTENSION),
+        method_specs_simp_extension_name(),
     ];
     let mut seen = BTreeSet::new();
     let mut bytes_left = limits.max_bytes;
