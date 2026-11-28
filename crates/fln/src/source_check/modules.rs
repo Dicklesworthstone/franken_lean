@@ -29,29 +29,35 @@ pub use imported_macros::{
     SourceModuleDeferredMacroInputs, SourceModuleMacroInputs,
 };
 
-/// Public imports preserve their export visibility in the module graph.
-/// Refuse unsupported execution-phase modifiers at their original
-/// position before resolving or admitting the requested import.
+/// Keep import identities bound to their parsed visibility and phase modifiers.
+/// Planning may prepend the implicit Init dependency, but never alter explicit
+/// rows. The pin gives meta imports the same logical visibility as ordinary
+/// imports; their separate IR phase is retained by `contexts::source_imports`.
 pub fn validate_source_header(
     module: &Name,
     header: &SourceHeader,
 ) -> Result<(), SourceModuleCheckError> {
-    for import in &header.import_specs {
-        let unsupported = [(import.meta_at, "`meta import` execution phases")];
-        if let Some((at, feature)) = unsupported
-            .into_iter()
-            .find_map(|(at, feature)| at.map(|at| (at, feature)))
+    let implicit = header.imports.len().checked_sub(header.import_specs.len());
+    let explicit = match implicit {
+        Some(0) => Some(header.imports.as_slice()),
+        Some(1)
+            if !header.prelude
+                && header.imports.first() == Some(&Name::from_components(["Init"])) =>
         {
-            return Err(SourceModuleCheckError::Source {
-                module: module.clone(),
-                error: SourceCheckError::Command {
-                    file: 0,
-                    command: 0,
-                    offset: at.0,
-                    error: Box::new(EngineExecutionError::NotImplemented { feature }),
-                },
-            });
+            Some(&header.imports[1..])
         }
+        _ => None,
+    };
+    if !explicit.is_some_and(|imports| {
+        imports
+            .iter()
+            .zip(&header.import_specs)
+            .all(|(name, spec)| *name == spec.module)
+    }) {
+        return Err(SourceModuleCheckError::ImportContext {
+            module: module.clone(),
+            reason: "source import identities differ from their parsed modifier metadata",
+        });
     }
     Ok(())
 }

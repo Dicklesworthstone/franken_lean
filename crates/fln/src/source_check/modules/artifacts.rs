@@ -274,41 +274,8 @@ impl ArtifactData {
             meter.work(1)?;
             constants.push(constant.clone());
         }
-        // Lean.Elab.HeaderSyntax.imports adds two Init imports (ordinary and
-        // meta) unless `prelude` is present. Graph planning inserts the first
-        // name, and retains every explicit import row after it.
-        let mut imports = Vec::new();
-        for (index, module) in header.imports.iter().enumerate() {
-            let (is_exported, import_all) =
-                if header.module_system && (header.prelude || index != 0) {
-                    let explicit = index - usize::from(!header.prelude);
-                    let spec = header
-                        .import_specs
-                        .get(explicit)
-                        .filter(|spec| spec.module == *module)
-                        .ok_or_else(|| SourceModuleCheckError::ImportContext {
-                            module: name.clone(),
-                            reason: "module artifact imports differ from their checked header",
-                        })?;
-                    (spec.public_at.is_some(), spec.all_at.is_some())
-                } else {
-                    (true, false)
-                };
-            imports.push(OleanModuleImport {
-                module: module.clone(),
-                import_all,
-                is_exported,
-                is_meta: false,
-            });
-            if index == 0 && !header.prelude {
-                imports.push(OleanModuleImport {
-                    module: module.clone(),
-                    import_all: false,
-                    is_exported: true,
-                    is_meta: true,
-                });
-            }
-        }
+        validate_source_header(name, header)?;
+        let imports = contexts::source_imports(header);
         let remaining = meter.limits.max_work.saturating_sub(meter.work);
         let exported = fln_elab::instances::export::registrations(base, checked, remaining)
             .map_err(|error| match error {
