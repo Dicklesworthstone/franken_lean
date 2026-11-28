@@ -2459,6 +2459,32 @@ impl SourceUses<'_, '_> {
                     used.discardable = discardable;
                     return Ok(used);
                 }
+                if let Some([condition, no, yes]) =
+                    source_boolean_case(expression, self.environment, self.ingress, self.meter)?
+                {
+                    let no = source_without_metadata(no, self.meter)?;
+                    let yes = source_without_metadata(yes, self.meter)?;
+                    let literal = |part: &fln_core::expr::Expr| match part.node() {
+                        ExprNode::Lit { .. } => true,
+                        ExprNode::Const { name, levels } => {
+                            levels.is_empty()
+                                && (name == &Name::from_components(["Bool", "true"])
+                                    || name == &Name::from_components(["Bool", "false"]))
+                        }
+                        _ => false,
+                    };
+                    // Distinct closed literal arms cannot fold into one while
+                    // the scrutinee is dynamic. Other arms may be specialized
+                    // to the same result; their source ABI stays unproved.
+                    if no == yes || !literal(no) || !literal(yes) {
+                        return Err(unsupported("specializable source Boolean arms"));
+                    }
+                    let used = self.value(condition, locals, depth + 1)?;
+                    if !used.parameters.iter().any(|used| *used) {
+                        return Err(unsupported("specializable source Boolean discriminator"));
+                    }
+                    return Ok(used);
+                }
                 let mut head = expression;
                 let mut arguments = Vec::new();
                 while let ExprNode::App { f, a } = head.node() {
@@ -2636,7 +2662,9 @@ fn source_parameter_uses(
 ) -> Result<Vec<bool>> {
     match simple_source_parameter_uses(value, arity, environment, ingress, meter) {
         Err(CompileError::Unsupported {
-            what: "specializable source call" | "parameter-dependent source initializer",
+            what: "specializable source call"
+                | "parameter-dependent source initializer"
+                | "specializable Boolean source case",
         }) => SourceUses {
             environment,
             arity,

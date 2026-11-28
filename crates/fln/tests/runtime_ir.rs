@@ -2501,6 +2501,60 @@ fn native_call_export_cases() -> Vec<NativeCallExportCase> {
             reduced: None,
         },
         NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => if Nat.beq x y then 42 else 7",
+            application: "compiled 9 9",
+            partial: "let f := compiled 9; f 9",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => if Nat.beq x y then 42 else 7",
+            application: "compiled 9 10",
+            partial: "let f := compiled 9; f 10",
+            result_type: "Nat",
+            expected: "7",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => if Nat.ble x y then 42 else 7",
+            application: "compiled 9 10",
+            partial: "let f := compiled 9; f 10",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => if Nat.ble x y then 42 else 7",
+            application: "compiled 10 9",
+            partial: "let f := compiled 10; f 9",
+            result_type: "Nat",
+            expected: "7",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> String",
+            expression: "fun x y => if Nat.beq x y then \"yes\" else \"no\"",
+            application: "compiled 9 9",
+            partial: "let f := compiled 9; f 9",
+            result_type: "String",
+            expected: "\"yes\"",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat -> Nat",
+            expression: "fun x y _ => if Nat.beq x y then 42 else 7",
+            application: "compiled 9 9 55",
+            partial: "let f := compiled 9; f 9 55",
+            result_type: "Nat",
+            expected: "42",
+            reduced: Some(("Nat -> Nat -> Nat", "compiled 9 9")),
+        },
+        NativeCallExportCase {
             ty: "String -> String -> String",
             expression: "fun x y => String.append x y",
             application: "compiled \"left \" \"right\"",
@@ -2622,6 +2676,9 @@ fn source_exports_track_native_call_and_let_dependencies() {
         "def compiled (x y : Nat) : Nat := let exponent := 0; x ^ exponent + y",
         "def compiled (x y : Nat) : Nat := Nat.pred (Nat.mul x 0) + y",
         "def compiled (x y : Nat) : Nat := let z := Nat.add x 1; Nat.log2 z + y",
+        "def compiled (x y : Nat) : Nat := if Nat.beq x x then 42 else 7",
+        "def compiled (x y : Nat) : Nat := if Nat.beq x y then 42 else 42",
+        "def compiled (x y : Nat) : Nat := if Nat.beq x y then x else 7",
         "def compiled (f : Nat -> Nat) (x y : Nat) : Nat := let unused := Nat.add (f x) y; y",
         "def compiled (x y : Nat) : Nat := let f := fun _ : Nat => x; f y",
     ] {
@@ -4338,7 +4395,7 @@ fn the_pin_executes_multiargument_calls_and_reduced_let_exports() {
                             &expected,
                         );
                     }
-                    if index == 9 {
+                    if case.expression == "fun x y => String.append x y" {
                         std::fs::write(dir.join("heap-input.txt"), "fresh λ😀").unwrap();
                         let probe = RuntimeProbe {
                             ty: case.ty,
