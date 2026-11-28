@@ -39,10 +39,12 @@ fn installed_command_executes_pinned_ir_and_reports_its_producer() {
     let Some(policy) = partition() else {
         return;
     };
+    let large = "340282366920938463463374607431768211457";
     for (entry, args, expected) in [
-        ("Nat.min", ["--nat", "42", "--nat", "9"], 9),
-        ("Nat.max", ["--nat", "42", "--nat", "9"], 42),
-        ("Nat.blt", ["--nat", "2", "--nat", "3"], 1),
+        ("Nat.min", ["--nat", "42", "--nat", "9"], "9"),
+        ("Nat.max", ["--nat", "42", "--nat", "9"], "42"),
+        ("Nat.blt", ["--nat", "2", "--nat", "3"], "1"),
+        ("Nat.max", ["--nat", large, "--nat", "42"], large),
     ] {
         let output = command(entry, &args, &policy);
         assert!(
