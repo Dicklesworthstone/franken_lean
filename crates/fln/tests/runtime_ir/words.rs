@@ -686,6 +686,27 @@ fn the_pin_executes_binary_string_predicates_and_preserves_borrowed_aliases() {
                 .unwrap();
                 assert_definition_admission(&base, &checked, &compiled, &options);
                 assert_eq!(base.logical_root(&options), original_root);
+                for (left, right, expected) in [
+                    ("\"α\"", "\"α\"", true),
+                    ("\"α\"", "\"β\"", false),
+                    ("\"α\"", "\"αβ\"", label == "prefix"),
+                ] {
+                    let source = format!("def result : Bool := compiled {left} {right}");
+                    let executed = checked
+                        .execute_source_definitions(
+                            &[source.as_bytes()],
+                            &options,
+                            EngineExecutionLimits::new(Budget::for_stack_bytes(stack)),
+                        )
+                        .unwrap_or_else(|error| panic!("{label}: {source}: {error:?}"))
+                        .into_complete()
+                        .unwrap();
+                    let VmExit::Returned(result) = &executed.executions[0].exit else {
+                        panic!("{label}: source predicate application");
+                    };
+                    assert!(result.value.is_scalar());
+                    assert_eq!(result.value.unbox(), usize::from(expected));
+                }
                 let IrDecl::Function { params, result, .. } = compiled
                     .module.decls.iter()
                     .find(|declaration| declaration.name() == &name("compiled"))
@@ -755,6 +776,33 @@ fn the_pin_executes_binary_string_predicates_and_preserves_borrowed_aliases() {
                     &dir, "mutated",
                     "(false, false)\n(false, false)\n(false, \"α\")",
                 );
+
+            for source in [
+                "def compiled (x y : String) : Bool := String.decEq x x",
+                "def compiled (x y : String) : Bool := String.Internal.isPrefixOf x x",
+                "def compiled (x y : String) : Bool := String.Internal.isPrefixOf x \"\"",
+            ] {
+                let (declaration, _) = checked_definition(&base, source);
+                let refused = ir::compile_source_definition(
+                    &base,
+                    declaration,
+                    &options,
+                    EngineExecutionLimits::new(Budget::for_stack_bytes(stack)),
+                    CompileLimits::default(),
+                );
+                assert!(
+                    matches!(
+                        refused,
+                        Err(ir::DefinitionCompileError::Ir(
+                            ir::CompileError::Unsupported {
+                                what: "specializable source arithmetic"
+                            }
+                        ))
+                    ),
+                    "repeated or constant String operands must not claim a reduced ABI: {source}"
+                );
+                assert_eq!(base.logical_root(&options), original_root);
+            }
             }
         })
         .unwrap()
