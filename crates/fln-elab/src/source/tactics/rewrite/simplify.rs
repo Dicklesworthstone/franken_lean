@@ -28,12 +28,14 @@ pub(in crate::source) use config::SimpConfig;
 use fln_core::expr::BinderInfo;
 use fln_env::environment::Environment;
 use simproc::NatSimprocs;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use unfold::UnfoldResult;
 
 const MAX_SIMPLIFICATION_STEPS: usize = 256;
 const MAX_DISCHARGER_FRAMES: usize = 8;
+
+type NamedSimpSelection = (Vec<scope::simp::SimpEntry>, BTreeSet<Name>);
 
 /// Registered names are resolved once by the attribute command. They must not
 /// be reparsed or captured by a same-named local or a later namespace scope.
@@ -41,6 +43,10 @@ const MAX_DISCHARGER_FRAMES: usize = 8;
 pub(in crate::source) enum SimpRule<'a> {
     Explicit(RewriteRule<'a>),
     Global(scope::simp::SimpEntry),
+    /// The pin tries named theorem sets after the initial set, comparing priorities
+    /// only within each set. This is a boundary, never a rewrite candidate. Its
+    /// erasures also constrain automatic unfolding across all selected sets.
+    SetBoundary(Arc<BTreeSet<Name>>),
     /// A wildcard selects a proof by local identity, not its display spelling.
     /// Location simplification remaps this identity when replacing the local.
     Local(FVarId),
@@ -76,6 +82,7 @@ impl SimpRule<'_> {
             Self::Explicit(rule) => rule.reverse,
             Self::Global(rule) => rule.reverse,
             Self::Local(_)
+            | Self::SetBoundary(_)
             | Self::Discharger(_)
             | Self::Ac
             | Self::Arith
@@ -238,6 +245,48 @@ impl Context {
             .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(name.clone())))
     }
 
+    /// `resolveSimpIdTheorem?` (Lean/Elab/Tactic/Simp.lean) first resolves an
+    /// identifier as a term, then looks up its macro-scope-erased spelling as a
+    /// simp extension. Parenthesized terms and names captured by locals, globals,
+    /// namespaces or explicit quotation metadata must keep ordinary term meaning.
+    fn simp_named_set(
+        &mut self,
+        syntax: &Syntax,
+    ) -> Result<Option<NamedSimpSelection>, NatDefinitionElabError> {
+        let Syntax::Ident { val, .. } = syntax else {
+            return Ok(None);
+        };
+        let set = val.erase_macro_scopes();
+        if !scope::simp::named::is_set(&set) {
+            return Ok(None);
+        }
+        self.tick()?;
+        // The pin also falls back to the extension after ambiguous term lookup.
+        // Resource limits and unsupported captured references still propagate.
+        if self
+            .resolve_unambiguous_identifier_name(syntax)?
+            .0
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let (entries, erased) =
+            scope::simp::named::read_with_erased(&self.txn.env, &self.source_scope, &set)
+                .map_err(|e| failure(SourceInferenceError::SimpSet(e)))?;
+        for entry in &entries {
+            self.tick()?;
+            if !entry.post {
+                return Err(error(TacticError::SimpSetUnsupported(
+                    "pre-order rewrite rules",
+                )));
+            }
+        }
+        Ok(Some((
+            entries.into_iter().map(|entry| entry.rule).collect(),
+            erased,
+        )))
+    }
+
     /// Keep the origin of a bare global selection while assembling this call's
     /// rule set. Applied lemmas have their own expression origin: erasing the
     /// global does not erase an explicitly instantiated proof. Only a bare
@@ -342,7 +391,7 @@ impl Context {
         rule: &SimpRule<'_>,
         target: &Expr,
     ) -> Result<bool, NatDefinitionElabError> {
-        if matches!(rule, SimpRule::Discharger(_)) {
+        if matches!(rule, SimpRule::Discharger(_) | SimpRule::SetBoundary(_)) {
             return Ok(false);
         }
         let Some(type_) = self.registered_simp_type(rule)? else {
@@ -362,7 +411,7 @@ impl Context {
         rule: &SimpRule<'_>,
         target: &Expr,
     ) -> Result<bool, NatDefinitionElabError> {
-        if matches!(rule, SimpRule::Discharger(_)) {
+        if matches!(rule, SimpRule::Discharger(_) | SimpRule::SetBoundary(_)) {
             return Ok(false);
         }
         let SimpRule::Global(entry) = rule else {
@@ -441,7 +490,7 @@ impl Context {
         index: Option<&SimpTargetIndex>,
         side: SimpKeySide,
     ) -> bool {
-        if matches!(rule, SimpRule::Discharger(_)) {
+        if matches!(rule, SimpRule::Discharger(_) | SimpRule::SetBoundary(_)) {
             return false;
         }
         if matches!(
@@ -825,6 +874,7 @@ impl Context {
             // Arithmetic normalization, decision and the procedures have no single proof term
             // to select.
             SimpRule::Arith
+            | SimpRule::SetBoundary(_)
             | SimpRule::Discharger(_)
             | SimpRule::Ac
             | SimpRule::Decide
@@ -977,13 +1027,22 @@ impl Context {
             let location = location.ok_or_else(|| error(TacticError::MalformedScript))?;
             self.rewrite_locations(location)?;
         }
-        let (mut rules, erased) = self.simp_rule_selection(dsimp, only, arguments)?;
+        let (mut rules, mut erased) = self.simp_rule_selection(dsimp, only, arguments)?;
         if config.auto_unfold {
             // Attribute re-registration does not un-erase its origin in the pin. Retain
             // default tombstones, including the validated equation origins erased with a
             // definition. An explicit theorem argument can un-erase its own origin, but
             // selecting a definition must not bypass the auto branch's erasure fallback.
+            let mut named_set = false;
             rules.retain(|rule| {
+                if matches!(rule, SimpRule::SetBoundary(_)) {
+                    named_set = true;
+                }
+                // The initial set's erasures do not erase a named extension's
+                // active entries; each extension was filtered by its own journal.
+                if named_set {
+                    return true;
+                }
                 let Some(entry) = simp_rule_entry(rule) else {
                     return true;
                 };
@@ -994,6 +1053,16 @@ impl Context {
                             Some(fln_env::constants::ConstantInfo::Defn(_))
                         ))
             });
+            // `SimpTheoremsArray.isErased` checks every set before automatic
+            // unfolding, independently of each set's ordinary rewrite entries.
+            for rule in &rules {
+                if let SimpRule::SetBoundary(tombstones) = rule {
+                    for name in tombstones.iter() {
+                        self.tick()?;
+                        erased.insert(name.clone());
+                    }
+                }
+            }
             rules.insert(
                 0,
                 SimpRule::AutoUnfold(Arc::new(self.simp_auto_unfold(erased)?)),
@@ -1172,6 +1241,10 @@ impl Context {
         expect_atom(close, "]", "simp rule closer")?;
         let rows = expect_null_args(rows, "simp rules")?;
         let mut rules: Vec<(Option<Name>, SimpRule<'a>)> = Vec::new();
+        // `elabSimpArgs` appends extensions to the theorem array. Explicit
+        // arguments and erasures continue to edit only its initial set, even
+        // when they appear after a named set in the argument list.
+        let mut extensions = Vec::new();
         let mut wildcard_ids = std::collections::HashSet::new();
         for (index, row) in rows.iter().enumerate() {
             self.tick()?;
@@ -1245,12 +1318,42 @@ impl Context {
                 continue;
             }
             let parts = expect_node(row, &parser_kind(&["Tactic", "simpLemma"]), 3, "simp lemma")?;
-            expect_empty_null(&parts[0], "default post-order simp rule")?;
             let reverse = match expect_null_args(&parts[1], "simp direction")? {
                 [] => false,
                 [Syntax::Atom { val, .. }] if val == "←" || val == "<-" => true,
                 _ => return Err(error(TacticError::MalformedScript)),
             };
+            if let Some((entries, tombstones)) = self.simp_named_set(&parts[2])? {
+                // The pin ignores the argument's phase and direction on an
+                // extension: every stored entry keeps its registered metadata.
+                // Still validate the native syntax supplied by direct callers.
+                match expect_null_args(&parts[0], "named simp set phase")? {
+                    [] => {}
+                    [phase] => {
+                        let (kind, marker) = match phase.kind() {
+                            Some(kind) if kind == &parser_kind(&["Tactic", "simpPre"]) => {
+                                ("simpPre", "↓")
+                            }
+                            Some(kind) if kind == &parser_kind(&["Tactic", "simpPost"]) => {
+                                ("simpPost", "↑")
+                            }
+                            _ => return Err(error(TacticError::MalformedScript)),
+                        };
+                        let phase = expect_node(
+                            phase,
+                            &parser_kind(&["Tactic", kind]),
+                            1,
+                            "named simp set phase",
+                        )?;
+                        expect_atom(&phase[0], marker, "named simp set phase")?;
+                    }
+                    _ => return Err(error(TacticError::MalformedScript)),
+                }
+                extensions.push(SimpRule::SetBoundary(Arc::new(tombstones)));
+                extensions.extend(entries.into_iter().map(SimpRule::Global));
+                continue;
+            }
+            expect_empty_null(&parts[0], "default post-order simp rule")?;
             // A procedure's name adds the procedure, `post` and with any `←` unread
             // (`resolveSimpIdTheorem?`'s `.simproc`, then `.addSimproc declName post`).
             if let Syntax::Ident { val, .. } = &parts[2]
@@ -1297,12 +1400,13 @@ impl Context {
                 }),
             ));
         }
-        // Explicit arguments have precedence; registered rules follow in their
-        // stable priority/registration order. `only` leaves this tail empty.
+        // Explicit arguments and defaults form the initial theorem set. Named
+        // extensions follow as separate sets, in argument-list order.
         let rules = rules
             .into_iter()
             .map(|(_, rule)| rule)
             .chain(defaults)
+            .chain(extensions)
             .collect();
         Ok((self.simp_rules_with_procedures(rules, procedures), erased))
     }

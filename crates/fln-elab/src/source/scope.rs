@@ -104,6 +104,8 @@ pub struct SourceScope {
     /// `attribute [local simp] x`'s rules, in order: `simp`'s default set until this scope ends.
     /// They are never registered, as the pin keeps local attributes out of the `.olean`.
     pub local_simp: Vec<simp::SimpEntry>,
+    /// Named-set registration, namespace activation and erasure are lexical.
+    pub named_simp: simp::named::ActiveScopes,
     /// Local reducibility attributes affect elaboration until this scope ends.
     /// Their temporary tables never enter admission or module export journals.
     pub local_reducibility: crate::reducibility::LocalReducibility,
@@ -154,6 +156,7 @@ impl PartialEq for SourceScope {
             instance_scopes,
             symm_scopes,
             local_simp,
+            named_simp,
             local_reducibility,
             frontier_recursors,
             arithmetic,
@@ -179,6 +182,7 @@ impl PartialEq for SourceScope {
             && instance_scopes == &other.instance_scopes
             && symm_scopes == &other.symm_scopes
             && local_simp == &other.local_simp
+            && named_simp == &other.named_simp
             && local_reducibility == &other.local_reducibility
             && frontier_recursors == &other.frontier_recursors
             && arithmetic == &other.arithmetic
@@ -1456,6 +1460,7 @@ mod tests {
             instance_scopes: crate::instances::scoped::ActiveScopes::default(),
             symm_scopes: crate::symm::ActiveScopes::default(),
             local_simp: Vec::new(),
+            named_simp: simp::named::ActiveScopes::default(),
             local_reducibility: crate::reducibility::LocalReducibility::default(),
             frontier_recursors: false,
             arithmetic: None,
@@ -1659,6 +1664,7 @@ mod tests {
             instance_scopes: crate::instances::scoped::ActiveScopes::default(),
             symm_scopes: crate::symm::ActiveScopes::default(),
             local_simp: Vec::new(),
+            named_simp: simp::named::ActiveScopes::default(),
             local_reducibility: crate::reducibility::LocalReducibility::default(),
             frontier_recursors: false,
             arithmetic: None,
@@ -1744,6 +1750,7 @@ mod tests {
             instance_scopes: crate::instances::scoped::ActiveScopes::default(),
             symm_scopes: crate::symm::ActiveScopes::default(),
             local_simp: Vec::new(),
+            named_simp: simp::named::ActiveScopes::default(),
             local_reducibility: crate::reducibility::LocalReducibility::default(),
             frontier_recursors: false,
             arithmetic: None,

@@ -221,6 +221,8 @@ pub struct SourceMetadataReport {
     pub deprecations: usize,
     /// Unsupported scope, phase or proof forms; also named in `uninterpreted`.
     pub deferred_simps: usize,
+    /// Validated named method-specification entries, retaining dormant scopes.
+    pub method_specs_simps: usize,
     pub uninterpreted: Vec<Name>,
 }
 
@@ -1164,6 +1166,7 @@ fn prepare_source_metadata_view(
             Name::from_components(metadata::GRIND_EXTENSION.split('.')),
             Name::from_components(metadata::NEVER_EXTRACT_EXTENSION.split('.')),
             Name::from_components(metadata::COMPUTED_FIELD_EXTENSION.split('.')),
+            metadata::method_specs_simp_extension_name(),
         ])
         .collect();
     let mut blocks: Vec<_> = selected
@@ -1254,6 +1257,7 @@ fn prepare_source_metadata_view(
             simps: 0,
             activated_simps: 0,
             deferred_simps: 0,
+            method_specs_simps: 0,
             pp_anonymous_constructor: 0,
             pp_nodot: 0,
             app_unexpanders: 0,
@@ -1347,6 +1351,7 @@ fn prepare_source_metadata_view(
                     29 => report.grind_entries = entries.len(),
                     30 => report.never_extract = entries.len(),
                     31 => report.computed_fields = entries.len(),
+                    32 => report.method_specs_simps = entries.len(),
                     _ => {
                         return Err(SourceOleanImportError::Internal(
                             "unknown selected metadata kind",
@@ -1533,6 +1538,7 @@ impl Engine {
         let mut structure_scopes =
             structures::Scopes::new(&checked, &decoded.structures, limits.metadata.max_objects)?;
         let simp_rows = decoded.simps;
+        let named_simp_rows = decoded.method_specs_simps;
         let mut structure_rows = decoded.structures.into_iter();
         let mut classes = decoded.classes.into_iter();
         let mut instances = decoded.instances.into_iter();
@@ -2589,6 +2595,23 @@ impl Engine {
         })
         .activate(&engine.environment, simp_rows, &mut reports, &mut journals)?
         {
+            Outcome::Complete(environment) => environment,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        engine.environment = match (simp::Replay {
+            checked: &checked,
+            origin: &self.environment,
+            order: &order,
+            limits: &limits,
+            cancellation,
+        })
+        .activate_named(
+            &engine.environment,
+            named_simp_rows,
+            &mut reports,
+            &mut journals,
+        )? {
             Outcome::Complete(environment) => environment,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),

@@ -4,6 +4,8 @@
 use super::*;
 use fln_elab::source::scope::simp::{self as native, ImportedSimpRule, SimpSetError};
 
+mod named;
+
 pub(super) struct Replay<'a> {
     pub checked: &'a CheckedOleanSet,
     pub origin: &'a Environment,

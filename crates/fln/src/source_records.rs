@@ -421,6 +421,15 @@ impl Engine {
                 // `[macro_inline]` on a member of a recursive group (`isValidMacroInline`);
                 // refuse it on any member here rather than drop it.
                 for member in &members {
+                    if !fln_elab::source::scope::simp::named::registrations(member)
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)?
+                        .is_empty()
+                    {
+                        return Err(EngineExecutionError::NotImplemented {
+                            feature: "named simp registration on a member of a mutual declaration",
+                        });
+                    }
                     if !fln_elab::source::scope::symm::registrations(member)
                         .map_err(DefinitionFrontendError::Elaborate)
                         .map_err(EngineExecutionError::Frontend)?
@@ -495,6 +504,7 @@ impl Engine {
                                 admissions: Vec::new(),
                                 local_instance: None,
                                 local_symm: Vec::new(),
+                                local_named_simp: Vec::new(),
                             })
                         }
                         Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
@@ -999,6 +1009,9 @@ impl Engine {
         let simp = fln_elab::source::scope::simp::registration(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
+        let named_simp = fln_elab::source::scope::simp::named::registrations(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
         let reducibility = fln_elab::source::scope::simp::reducibility(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
@@ -1211,7 +1224,14 @@ impl Engine {
                     .for_declaration(syntax)
                     .map_err(DefinitionFrontendError::Elaborate)
                     .map_err(EngineExecutionError::Frontend)?;
-                return self.finish_source_simp_batch(batch, simp, &scope, options, limits);
+                return self.finish_source_simp_batch(
+                    batch,
+                    simp,
+                    &named_simp,
+                    &scope,
+                    options,
+                    limits,
+                );
             }
             Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
             Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
@@ -1421,6 +1441,19 @@ impl Engine {
         scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
         if fln_elab::source::partial::is_partial(parsed.syntax()) {
+            if !fln_elab::source::scope::simp::named::registrations(parsed.syntax())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?
+                .is_empty()
+            {
+                return Err(EngineExecutionError::Frontend(
+                    DefinitionFrontendError::Elaborate(
+                        fln_elab::NatDefinitionElabError::UnexpectedSyntax {
+                            expected: "a named simp attribute on a total definition or proof",
+                        },
+                    ),
+                ));
+            }
             if !fln_elab::source::scope::symm::registrations(parsed.syntax())
                 .map_err(DefinitionFrontendError::Elaborate)
                 .map_err(EngineExecutionError::Frontend)?
@@ -1502,6 +1535,14 @@ impl Engine {
                     .map_err(DefinitionFrontendError::Elaborate)
                     .map_err(EngineExecutionError::Frontend)?
                     .contains(&fln_elab::source::scope::symm::Kind::Local)
+                || fln_elab::source::scope::simp::named::registrations(parsed.syntax())
+                    .map_err(DefinitionFrontendError::Elaborate)
+                    .map_err(EngineExecutionError::Frontend)?
+                    .iter()
+                    .any(|registration| {
+                        registration.scope
+                            == fln_elab::source::scope::simp::named::AttributeScope::Local
+                    })
             {
                 let elaborated = match elaboration_outcome(
                     fln_elab::elaborate_definition_with_effects_in_scope_with_budget(
@@ -1602,6 +1643,7 @@ impl Engine {
                 admissions: Vec::new(),
                 local_instance: None,
                 local_symm: Vec::new(),
+                local_named_simp: Vec::new(),
             },
             (&request.handlers, &request.targets),
             names,

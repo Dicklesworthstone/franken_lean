@@ -2442,6 +2442,7 @@ impl Engine {
             admissions,
             local_instance: None,
             local_symm: Vec::new(),
+            local_named_simp: Vec::new(),
         }))
     }
 
@@ -2503,6 +2504,9 @@ impl Engine {
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
         let simp = fln_elab::source::scope::simp::registration(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let named_simp = fln_elab::source::scope::simp::named::registrations(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
         let reducibility = fln_elab::source::scope::simp::reducibility(syntax)
@@ -2708,8 +2712,14 @@ impl Engine {
                     .for_declaration(syntax)
                     .map_err(DefinitionFrontendError::Elaborate)
                     .map_err(EngineExecutionError::Frontend)?;
-                let result =
-                    self.finish_source_simp_admission(admitted, simp, &scope, options, limits)?;
+                let result = self.finish_source_simp_admission(
+                    admitted,
+                    simp,
+                    &named_simp,
+                    &scope,
+                    options,
+                    limits,
+                )?;
                 return Ok(result.map_complete(|mut admitted| {
                     // Owner-specific attributes and helpers are already complete.
                     // Retain every real predecessor receipt in dependency order.
@@ -3765,6 +3775,7 @@ impl Engine {
                                                     admissions,
                                                     local_instance: None,
                                                     local_symm: Vec::new(),
+                                                    local_named_simp: Vec::new(),
                                                 },
                                             },
                                         );
@@ -4369,6 +4380,15 @@ impl Engine {
                             at: Some(original_offset),
                         })?
                         .is_some()
+                        || !fln_elab::source::scope::simp::named::registrations(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?
+                            .is_empty()
                         || fln_elab::source::scope::simp::reducibility(parsed.syntax())
                             .map_err(DefinitionFrontendError::Elaborate)
                             .map_err(EngineExecutionError::Frontend)
@@ -5247,6 +5267,7 @@ impl Engine {
                     admission = match engine.finish_source_simp_batch(
                         admission,
                         None,
+                        &[],
                         &equation_scope,
                         options,
                         limits.admission(),
@@ -6490,6 +6511,10 @@ impl Engine {
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?
             .is_some()
+            || !fln_elab::source::scope::simp::named::registrations(parsed.syntax())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?
+                .is_empty()
             || fln_elab::source::scope::simp::reducibility(parsed.syntax())
                 .map_err(DefinitionFrontendError::Elaborate)
                 .map_err(EngineExecutionError::Frontend)?
@@ -8658,6 +8683,8 @@ pub struct DeclarationBatchAdmission {
     /// Symmetry lemmas whose local registrations begin only after this whole
     /// checked source batch succeeds. Never serialized into module metadata.
     pub local_symm: Vec<fln_elab::symm::SymmLemma>,
+    /// Checked named simp entries selected only until the enclosing scope ends.
+    pub local_named_simp: Vec<fln_elab::source::scope::simp::named::LocalRegistration>,
 }
 
 /// The authoritative outputs of one completed bounded engine run.

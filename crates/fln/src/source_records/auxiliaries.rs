@@ -483,6 +483,7 @@ impl Engine {
                 admissions: Vec::new(),
                 local_instance: None,
                 local_symm: Vec::new(),
+                local_named_simp: Vec::new(),
             },
             &mut metadata,
             std::slice::from_ref(inductive),

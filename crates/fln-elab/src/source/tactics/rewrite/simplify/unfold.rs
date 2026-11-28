@@ -46,7 +46,8 @@ impl Context {
             | SimpRule::Arith
             | SimpRule::Decide
             | SimpRule::Conditional { .. }
-            | SimpRule::Simprocs(_) => false,
+            | SimpRule::Simprocs(_)
+            | SimpRule::SetBoundary(_) => false,
             SimpRule::Global(rule) => {
                 rule.proof.is_none()
                     && match self.txn.env.find(&rule.declaration) {
@@ -75,7 +76,8 @@ impl Context {
             | SimpRule::Arith
             | SimpRule::Decide
             | SimpRule::Conditional { .. }
-            | SimpRule::Simprocs(_) => Ok(None),
+            | SimpRule::Simprocs(_)
+            | SimpRule::SetBoundary(_) => Ok(None),
             SimpRule::Global(rule) => {
                 self.tick()?;
                 if rule.proof.is_some() {

@@ -156,6 +156,7 @@ impl Engine {
             admissions,
             local_instance: None,
             local_symm: Vec::new(),
+            local_named_simp: Vec::new(),
         })))
     }
 }
@@ -173,6 +174,7 @@ pub(crate) fn push_command_admission(
             last.admission.admissions.extend(row.admission.admissions);
             last.admission.local_instance = row.admission.local_instance;
             last.admission.local_symm = row.admission.local_symm;
+            last.admission.local_named_simp = row.admission.local_named_simp;
         }
         _ => rows.push(row),
     }

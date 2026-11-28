@@ -38,6 +38,7 @@ impl Engine {
                 admissions: Vec::new(),
                 local_instance: None,
                 local_symm: Vec::new(),
+                local_named_simp: Vec::new(),
             }));
         }
         self.admit_declarations(declarations, options, limits)
@@ -199,6 +200,7 @@ impl Engine {
             admissions: public_admissions,
             local_instance: None,
             local_symm: Vec::new(),
+            local_named_simp: Vec::new(),
         };
         Ok(Outcome::Complete(PublicAuxiliaries { public, private }))
     }
@@ -483,6 +485,7 @@ impl Engine {
         let private_implementation = match self.finish_source_simp_batch(
             private_implementation,
             None,
+            &[],
             &equation_scope,
             options,
             limits,

@@ -370,8 +370,15 @@ fn single_declaration_admission_publishes_the_simp_extension_and_logical_root() 
         .into_complete()
         .unwrap();
     assert_eq!(
-        simp::read(absolute.engine.environment()).unwrap()[0].declaration,
-        Name::from_components(["absolute"]),
+        simp::read(absolute.engine.environment())
+            .unwrap()
+            .iter()
+            .map(|row| row.declaration.clone())
+            .collect::<Vec<_>>(),
+        [
+            Name::from_components(["absolute", "eq_1"]),
+            Name::from_components(["absolute"]),
+        ],
     );
     checked(
         &absolute.engine,
@@ -673,7 +680,15 @@ fn reverse_registration_and_priorities_are_retained_deterministically() {
     );
     let newer = checked(&base.engine, &["attribute [simp 900] unwrap"]);
     let rows = simp::read(newer.engine.environment()).unwrap();
-    assert_eq!(rows[0].declaration, Name::from_components(["unwrap"]));
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.declaration.clone(), row.priority, row.reverse))
+            .collect::<Vec<_>>(),
+        [
+            (Name::from_components(["backwards"]), 900, true),
+            (Name::from_components(["unwrap"]), 900, false),
+        ],
+    );
     let again = checked(&newer.engine, &["attribute [simp 900] unwrap"]);
     // The pin's Lean.Meta.addSimpTheorem calls ext.add on every registration;
     // ScopedEnvExtension.addEntryFn retains each global event for export.
@@ -711,22 +726,29 @@ fn reverse_registration_and_priorities_are_retained_deterministically() {
     // Re-registering an already active rule updates its priority/orientation in
     // place while preserving its initial discrimination slot (`869584b04`), and
     // still advances the underlying journal index by +1 for subsequent rules.
-    assert_eq!(again_rows[0].order, rows[0].order);
+    assert_eq!(
+        again_rows.iter().map(|row| row.order).collect::<Vec<_>>(),
+        rows.iter().map(|row| row.order).collect::<Vec<_>>(),
+    );
     let fresh_decl =
         "@[simp 900] theorem freshUnwrap.{u} {A : Sort u} (x : A) : wrap x = x := by rfl";
     let after_newer = checked(&newer.engine, &[fresh_decl]);
     let after_again = checked(&again.engine, &[fresh_decl]);
     let after_newer_rows = simp::read(after_newer.engine.environment()).unwrap();
     let after_again_rows = simp::read(after_again.engine.environment()).unwrap();
-    assert_eq!(
-        after_newer_rows[0].declaration,
-        Name::from_components(["freshUnwrap"])
-    );
-    assert_eq!(
-        after_again_rows[0].declaration,
-        Name::from_components(["freshUnwrap"])
-    );
-    assert_eq!(after_again_rows[0].order, after_newer_rows[0].order + 1);
+    for rows in [&after_newer_rows, &after_again_rows] {
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.declaration.clone(), row.priority, row.reverse))
+                .collect::<Vec<_>>(),
+            [
+                (Name::from_components(["backwards"]), 900, true),
+                (Name::from_components(["unwrap"]), 900, false),
+                (Name::from_components(["freshUnwrap"]), 900, false),
+            ],
+        );
+    }
+    assert_eq!(after_again_rows[2].order, after_newer_rows[2].order + 1);
     let same_predecessor = checked(&newer.engine, &["attribute [simp 900] unwrap"]);
     assert_eq!(
         again.result_logical_root,
@@ -1064,4 +1086,263 @@ fn default_rule_discrimination_preserves_occurrences_aliases_and_premises() {
             "theorem missing_fact (n : Nat) : guarded_wrap n = n := by simp\n",
         ),
     );
+}
+
+// The axiomatic head cannot disappear by definitional reduction. Every positive
+// control below needs the selected theorem and ordinary kernel-checked transport.
+const NAMED_SIMP_RULE: &str = "axiom mystery : Nat → Nat\n\
+    axiom law (n : Nat) : mystery n = n\n\
+    @[method_specs_simp] theorem unwrap (n : Nat) : mystery n = n := law n\n";
+
+#[test]
+fn named_simp_sets_drive_checked_proofs_with_pinned_selection_semantics() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    // resolveSimpIdTheorem?/elabSimpArgs in Lean/Elab/Tactic/Simp.lean:
+    // term lookup precedes extensions; extensions append separate theorem sets.
+    // rewritePost in Lean/Meta/Tactic/Simp/Rewrite.lean tries those sets in order.
+    let reference = std::env::var_os("FLN_REFERENCE_LEAN")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let lib = std::env::var_os("FLN_REFERENCE_LIB").map(PathBuf::from)?;
+            Some(lib.parent()?.parent()?.join("bin/lean"))
+        })
+        .filter(|path| path.is_file());
+    assert!(
+        reference.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "the pinned Reference is required for named simp selection controls",
+    );
+    if let Some(binary) = &reference {
+        let output = Command::new(binary).arg("--githash").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            "8c9756b28d64dab099da31a4c09229a9e6a2ef35",
+        );
+    } else {
+        eprintln!("SKIP: pinned Reference absent; native named simp controls still run");
+    }
+    let root = std::env::temp_dir().join(format!("fln-named-simp-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let both_rules = "axiom mystery : Nat → Nat\n\
+        axiom law (n : Nat) : mystery n = n\n\
+        @[simp, method_specs_simp] theorem unwrap (n : Nat) : mystery n = n := law n\n";
+    let group_rules = "axiom mystery : Nat → Nat\n\
+        axiom other : Nat → Nat\n\
+        axiom to_other (n : Nat) : mystery n = other n\n\
+        axiom to_self (n : Nat) : mystery n = n\n\
+        @[simp 1] theorem base_rule (n : Nat) : mystery n = other n := to_other n\n\
+        @[method_specs_simp 100] theorem named_low (n : Nat) : mystery n = other n := to_other n\n\
+        @[method_specs_simp 2000] theorem named_high (n : Nat) : mystery n = n := to_self n\n";
+    let pre_rule = "axiom mystery : Nat → Nat\n\
+        axiom law (n : Nat) : mystery n = n\n\
+        @[method_specs_simp ↓] theorem unwrap (n : Nat) : mystery n = n := law n\n";
+    let origin_rules = "axiom mystery : Nat → Nat\n\
+        axiom other : Nat → Nat\n\
+        axiom law (n : Nat) : mystery n = other n\n\
+        theorem rule (n : Nat) : mystery n = other n := law n\n";
+    let local_rule = "axiom mystery : Nat → Nat\n\
+        axiom law (n : Nat) : mystery n = n\n\
+        theorem unwrap (n : Nat) : mystery n = n := law n\n";
+    let local_declaration = "axiom mystery : Nat → Nat\n\
+        axiom law (n : Nat) : mystery n = n\n\
+        section\n\
+        @[local method_specs_simp] theorem unwrap (n : Nat) : mystery n = n := law n\n";
+    let base = engine();
+    let original = base.logical_root(&KVMap::new());
+    // Native code 5 is the deliberately bounded pre-rule capability stop; the
+    // pin accepts it. It must not become either success via backtracking or a
+    // claim that the source is invalid.
+    for (label, source, native_code, pin_accepts) in [
+        (
+            "selected",
+            format!("{NAMED_SIMP_RULE}theorem use (n : Nat) : mystery (mystery n) = n := by simp only [method_specs_simp]\n"),
+            0, true,
+        ),
+        (
+            "ordinary_simp",
+            format!("{NAMED_SIMP_RULE}theorem use (n : Nat) : mystery (mystery n) = n := by simp [method_specs_simp]\n"),
+            0, true,
+        ),
+        (
+            "dual_attribute_default",
+            format!("{both_rules}theorem use (n : Nat) : mystery (mystery n) = n := by simp\n"),
+            0, true,
+        ),
+        (
+            "dual_attribute_named",
+            format!("{both_rules}theorem use (n : Nat) : mystery (mystery n) = n := by simp only [method_specs_simp]\n"),
+            0, true,
+        ),
+        (
+            "simpa",
+            format!("{NAMED_SIMP_RULE}theorem use (n : Nat) : mystery (mystery n) = n := by simpa only [method_specs_simp]\n"),
+            0, true,
+        ),
+        (
+            "hypothesis",
+            format!("{NAMED_SIMP_RULE}theorem use (n : Nat) (h : mystery (mystery n) = 0) : n = 0 := by\n  simp only [method_specs_simp] at h\n  exact h\n"),
+            0, true,
+        ),
+        (
+            "unselected",
+            format!("{NAMED_SIMP_RULE}theorem use (n : Nat) : mystery (mystery n) = n := by simp\n"),
+            1, false,
+        ),
+        (
+            "empty_only",
+            format!("{NAMED_SIMP_RULE}theorem use (n : Nat) : mystery (mystery n) = n := by simp only []\n"),
+            1, false,
+        ),
+        (
+            "local_shadow",
+            format!("{NAMED_SIMP_RULE}theorem use (n : Nat) (method_specs_simp : 0 = 0) : mystery (mystery n) = n := by simp only [method_specs_simp]\n"),
+            1, false,
+        ),
+        (
+            "global_shadow",
+            format!("{NAMED_SIMP_RULE}namespace Shadow\naxiom method_specs_simp : 0 = 0\ntheorem use (n : Nat) : mystery (mystery n) = n := by simp only [method_specs_simp]\nend Shadow\n"),
+            1, false,
+        ),
+        (
+            "parenthesized_set",
+            format!("{NAMED_SIMP_RULE}theorem use (n : Nat) : mystery (mystery n) = n := by simp only [(method_specs_simp)]\n"),
+            1, false,
+        ),
+        (
+            "selection_modifiers",
+            format!("{NAMED_SIMP_RULE}theorem use (n : Nat) : mystery (mystery n) = n := by simp only [↓ ← method_specs_simp]\n"),
+            0, true,
+        ),
+        (
+            "registered_reverse",
+            "axiom mystery : Nat → Nat\naxiom law (n : Nat) : n = mystery n\n@[method_specs_simp ← 701] theorem unwrap (n : Nat) : n = mystery n := law n\ntheorem use (n : Nat) : mystery (mystery n) = n := by simp only [method_specs_simp]\n".to_owned(),
+            0, true,
+        ),
+        (
+            "namespace_rule",
+            "axiom mystery : Nat → Nat\naxiom law (n : Nat) : mystery n = n\nnamespace Rules\n@[method_specs_simp] theorem unwrap (n : Nat) : mystery n = n := law n\nend Rules\ntheorem use (n : Nat) : mystery (mystery n) = n := by simp only [method_specs_simp]\n".to_owned(),
+            0, true,
+        ),
+        (
+            "local_rules_inside_sections",
+            format!("{local_declaration}theorem inline_use (n : Nat) : mystery (mystery n) = n := by simp only [method_specs_simp]\nend\nsection\nattribute [local method_specs_simp] unwrap\ntheorem standalone_use (n : Nat) : mystery (mystery n) = n := by simp only [method_specs_simp]\nend\n"),
+            0, true,
+        ),
+        (
+            "local_declaration_ends",
+            format!("{local_declaration}end\ntheorem use (n : Nat) : mystery (mystery n) = n := by simp only [method_specs_simp]\n"),
+            1, false,
+        ),
+        (
+            "local_attribute_ends",
+            format!("{local_rule}section\nattribute [local method_specs_simp] unwrap\nend\ntheorem use (n : Nat) : mystery (mystery n) = n := by simp only [method_specs_simp]\n"),
+            1, false,
+        ),
+        (
+            "local_erasure_hides_global_rule",
+            format!("{NAMED_SIMP_RULE}section\nattribute [-method_specs_simp] unwrap\ntheorem use (n : Nat) : mystery (mystery n) = n := by simp only [method_specs_simp]\nend\n"),
+            1, false,
+        ),
+        (
+            "local_erasure_restores_global_rule",
+            format!("{NAMED_SIMP_RULE}section\nattribute [-method_specs_simp] unwrap\nend\ntheorem use (n : Nat) : mystery (mystery n) = n := by simp only [method_specs_simp]\n"),
+            0, true,
+        ),
+        (
+            "default_group_before_priority",
+            format!("{group_rules}theorem use (n : Nat) : mystery (mystery n) = other (other n) := by simp [method_specs_simp]\n"),
+            0, true,
+        ),
+        (
+            "simple_quantified_initial_group_precedence",
+            format!("{group_rules}theorem use (n : Nat) : mystery n = n := by simp [method_specs_simp]\n"),
+            1, false,
+        ),
+        (
+            "simple_nullary_initial_group_precedence",
+            "axiom mystery : Nat\naxiom other : Nat\naxiom to_other : mystery = other\naxiom to_zero : mystery = 0\n@[simp 1] theorem base_rule : mystery = other := to_other\n@[method_specs_simp 2000] theorem named_high : mystery = 0 := to_zero\ntheorem selected : mystery = 0 := by simp only [method_specs_simp]\ntheorem use : mystery = 0 := by simp [method_specs_simp]\n".to_owned(),
+            1, false,
+        ),
+        (
+            "explicit_group_before_priority",
+            format!("{group_rules}theorem use (n : Nat) : mystery (mystery n) = other (other n) := by simp only [method_specs_simp, base_rule]\n"),
+            0, true,
+        ),
+        (
+            "priority_inside_named_group",
+            format!("{group_rules}theorem use (n : Nat) : mystery (mystery n) = n := by simp only [method_specs_simp]\n"),
+            0, true,
+        ),
+        (
+            "erase_initial_entry",
+            format!("{group_rules}theorem use (n : Nat) : mystery (mystery n) = n := by simp [method_specs_simp, -base_rule]\n"),
+            0, true,
+        ),
+        (
+            "erasure_keeps_extension",
+            format!("{group_rules}theorem use (n : Nat) : mystery (mystery n) = n := by simp only [method_specs_simp, named_high, -named_high]\n"),
+            0, true,
+        ),
+        (
+            "pre_rule_is_capability",
+            format!("{pre_rule}theorem use (n : Nat) : mystery n = n := by simp only [method_specs_simp]\n"),
+            5, true,
+        ),
+        (
+            "inverse_suppresses_stale_pre",
+            format!("{origin_rules}attribute [method_specs_simp ↓] rule\nattribute [method_specs_simp ↑ ←] rule\ntheorem use (n : Nat) : other (other n) = mystery (mystery n) := by simp only [method_specs_simp]\n"),
+            0, true,
+        ),
+        (
+            "reregistration_keeps_origin_masks",
+            format!("{origin_rules}attribute [method_specs_simp] rule\nattribute [method_specs_simp ←] rule\nattribute [method_specs_simp] rule\ntheorem use (n : Nat) : mystery (mystery n) = other (other n) := by simp only [method_specs_simp]\n"),
+            1, false,
+        ),
+        (
+            "erase_before_first_registration",
+            format!("{origin_rules}attribute [-method_specs_simp] rule\nattribute [method_specs_simp] rule\ntheorem use (n : Nat) : mystery (mystery n) = other (other n) := by simp only [method_specs_simp]\n"),
+            0, true,
+        ),
+        (
+            "pre_rule_cannot_backtrack",
+            format!("{pre_rule}theorem use (n : Nat) : mystery n = n := by first | simp only [method_specs_simp] | exact law n\n"),
+            5, true,
+        ),
+    ] {
+        let result = base.check_source_files(
+            &[source.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        );
+        if native_code == 0 {
+            result
+                .unwrap_or_else(|error| panic!("{label}\n{source}\n{error:?}"))
+                .into_complete()
+                .expect("both native checkers finish the named-set proof");
+        } else {
+            let error = result.expect_err("unselected rules and unsupported phases must refuse");
+            assert_eq!(error.disposition().2, native_code, "{label}\n{source}\n{error:?}");
+            if native_code == 5 {
+                assert!(error.to_string().contains("pre-order rewrite rules"), "{error:?}");
+            }
+        }
+        assert_eq!(base.logical_root(&KVMap::new()), original, "{label}");
+        if let Some(binary) = &reference {
+            let path = root.join(format!("{label}.lean"));
+            std::fs::write(&path, &source).unwrap();
+            let output = Command::new(binary)
+                .arg("-j1")
+                .arg(&path)
+                .env_remove("LEAN_PATH")
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(if pin_accepts { 0 } else { 1 }),
+                "{label}\n{source}\n{output:?}",
+            );
+        }
+    }
 }

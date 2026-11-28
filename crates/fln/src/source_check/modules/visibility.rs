@@ -646,6 +646,7 @@ impl<'a> PublicWorld<'a> {
         checked.result_logical_root = engine.logical_root(options);
         checked.local_instance = staged.public.local_instance;
         checked.local_symm = staged.public.local_symm;
+        checked.local_named_simp = staged.public.local_named_simp;
         if !equations.admissions.is_empty() {
             equations.admissions.append(&mut checked.admissions);
             checked.admissions = equations.admissions;

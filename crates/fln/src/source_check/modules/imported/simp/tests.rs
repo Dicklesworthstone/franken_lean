@@ -289,6 +289,68 @@ fn missing_names_are_errors_not_deferred_rules() {
 }
 
 #[test]
+fn named_import_keeps_scope_phase_and_oriented_proof_out_of_default_simp() {
+    let env = model();
+    let mut row = theorem();
+    row.scope = Some(n("Rules"));
+    let metadata::SimpKind::Theorem(theorem) = &mut row.kind else {
+        unreachable!()
+    };
+    theorem.post = false;
+    theorem.origin_reverse = true;
+    let operation = super::named::operation(&env, &n("Module"), &row)
+        .unwrap()
+        .expect("generic named proof metadata is supported");
+    assert!(operation.origin_reverse);
+    assert!(!operation.post);
+    let active = native::named::import_rules(&env, &[operation]).unwrap();
+    assert!(native::read(&active).unwrap().is_empty());
+    let mut scope = fln_elab::source::scope::SourceScope::default();
+    assert!(
+        native::named::read(&active, &scope, &n("method_specs_simp"))
+            .unwrap()
+            .is_empty()
+    );
+    scope.named_simp.activate(&active, &n("Rules")).unwrap();
+    let rules = native::named::read(&active, &scope, &n("method_specs_simp")).unwrap();
+    assert_eq!(rules.len(), 1);
+    assert!(!rules[0].post);
+    assert!(
+        !rules[0].rule.reverse,
+        "the foreign proof is already oriented"
+    );
+    assert_eq!(rules[0].rule.proof, Some(n("proof")));
+    assert_eq!(rules[0].rule.declaration, n("origin"));
+    assert!(env.extension(&native::named::journal_name()).is_none());
+}
+
+#[test]
+fn named_import_does_not_misclassify_unsupported_proof_forms_as_valid_rules() {
+    let env = model();
+    let mut row = theorem();
+    let metadata::SimpKind::Theorem(theorem) = &mut row.kind else {
+        unreachable!()
+    };
+    theorem.level_params = vec![n("u")];
+    theorem.proof = Expr::const_(n("proof"), vec![Level::one()]);
+    assert!(
+        super::named::operation(&env, &n("Module"), &row)
+            .unwrap()
+            .is_none()
+    );
+    let metadata::SimpKind::Theorem(theorem) = &mut row.kind else {
+        unreachable!()
+    };
+    theorem.proof = Expr::const_(n("missing"), vec![]);
+    assert!(matches!(
+        super::named::operation(&env, &n("Module"), &row),
+        Err(SourceOleanImportError::Metadata { declaration, .. })
+            if declaration == n("missing")
+    ));
+    assert!(env.extension(&native::named::journal_name()).is_none());
+}
+
+#[test]
 fn malformed_existing_journals_cannot_be_hidden_by_per_rule_validation() {
     let env = model();
     let operation = select(&env, &n("Module"), &theorem()).unwrap().0.unwrap();

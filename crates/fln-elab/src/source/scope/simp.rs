@@ -18,6 +18,7 @@ pub mod defeq;
 pub mod equations;
 pub mod export;
 mod imports;
+pub mod named;
 pub use imports::{
     ImportedSimpRule, import_rules, register_imported_proof, register_unfold_theorems,
 };
@@ -1143,13 +1144,27 @@ fn read_state(env: &Environment) -> Result<SimpState, SimpSetError> {
         return Err(SimpSetError::Malformed);
     }
     check_journal_capacity(extension.len(), extension.payload_bytes())?;
+    read_entries(
+        env,
+        env.metadata_validation_entries(&expected.name)
+            .enumerate()
+            .map(|(order, (row, validation))| (order, row.payload.as_ref(), validation)),
+    )
+}
+
+/// Share validated replay, stable priority and equation-origin erasure between
+/// default and named sets while keeping their journals and selection separate.
+fn read_entries<'a>(
+    env: &Environment,
+    entries: impl IntoIterator<Item = (usize, &'a [u8], &'a Environment)>,
+) -> Result<SimpState, SimpSetError> {
     let mut active: BTreeMap<Name, BTreeMap<Option<Name>, SimpEntry>> = BTreeMap::new();
     let mut positions = BTreeMap::new();
     let mut unfold_theorems: BTreeMap<Name, Vec<Name>> = BTreeMap::new();
     let mut erased = std::collections::BTreeSet::new();
     let mut erase_work = MAX_JOURNAL_BYTES;
-    for (order, (row, validation)) in env.metadata_validation_entries(&expected.name).enumerate() {
-        match decode_entry(&row.payload, order)? {
+    for (order, payload, validation) in entries {
+        match decode_entry(payload, order)? {
             JournalEntry::Add {
                 mut entry,
                 snapshot,

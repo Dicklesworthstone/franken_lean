@@ -66,6 +66,7 @@ impl Engine {
             admissions: Vec::new(),
             local_instance: None,
             local_symm: Vec::new(),
+            local_named_simp: Vec::new(),
         };
         let mut equations = Vec::new();
         let mut pattern_equations = false;
@@ -293,6 +294,7 @@ impl Engine {
         &self,
         mut batch: DeclarationBatchAdmission,
         registration: Option<(Name, u32, bool)>,
+        named: &[source_simp::named::Registration],
         scope: &SourceScope,
         options: &KVMap,
         limits: EngineAdmissionLimits,
@@ -347,6 +349,81 @@ impl Engine {
             batch.engine = checked.engine;
             batch.admissions.extend(checked.admissions);
         }
+        self.finish_source_named_simp_batch(batch, named, scope, options, limits)
+    }
+
+    /// Named sets reuse checked equations and auxiliary proofs. Move only the
+    /// staged default-journal suffix; existing default rules remain unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_checked_source_named_simp(
+        &self,
+        name: &Name,
+        registration: &source_simp::named::Registration,
+        namespace: &Name,
+        source_owned: bool,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
+        let mut checked = match self.apply_checked_source_simp(
+            name,
+            Some((registration.priority, registration.reverse)),
+            true,
+            source_owned,
+            options,
+            limits,
+        )? {
+            Outcome::Complete(checked) => checked,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let (environment, local) = source_simp::named::capture(
+            self.environment(),
+            checked.engine.environment(),
+            registration,
+            namespace,
+        )
+        .map_err(metadata_error)?;
+        checked.engine.environment = environment;
+        checked.local_named_simp = local;
+        checked.result_logical_root = checked.engine.logical_root(options);
+        Ok(Outcome::Complete(checked))
+    }
+
+    fn finish_source_named_simp_batch(
+        &self,
+        mut batch: DeclarationBatchAdmission,
+        registrations: &[source_simp::named::Registration],
+        scope: &SourceScope,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
+        if !registrations.is_empty() {
+            let name = batch
+                .admissions
+                .first()
+                .and_then(|admitted| declared_name(&admitted.declaration))
+                .cloned()
+                .ok_or(EngineExecutionError::UnexpectedPublication {
+                    detail: "named simp registration requires a checked owner",
+                })?;
+            for registration in registrations {
+                let checked = match batch.engine.apply_checked_source_named_simp(
+                    &name,
+                    registration,
+                    &scope.namespace,
+                    true,
+                    options,
+                    limits,
+                )? {
+                    Outcome::Complete(checked) => checked,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+                batch.engine = checked.engine;
+                batch.admissions.extend(checked.admissions);
+                batch.local_named_simp.extend(checked.local_named_simp);
+            }
+        }
         batch.result_logical_root = batch.engine.logical_root(options);
         Ok(Outcome::Complete(batch))
     }
@@ -355,6 +432,7 @@ impl Engine {
         &self,
         admitted: SourceDeclarationAdmission,
         registration: Option<(Name, u32, bool)>,
+        named: &[source_simp::named::Registration],
         scope: &SourceScope,
         options: &KVMap,
         limits: EngineAdmissionLimits,
@@ -362,7 +440,14 @@ impl Engine {
         let declaration = admitted.declaration.clone();
         let checker = admitted.checker;
         Ok(self
-            .finish_source_simp_batch(admitted.into_batch(), registration, scope, options, limits)?
+            .finish_source_simp_batch(
+                admitted.into_batch(),
+                registration,
+                named,
+                scope,
+                options,
+                limits,
+            )?
             .map_complete(|batch| SourceDeclarationAdmission {
                 engine: batch.engine,
                 declaration,

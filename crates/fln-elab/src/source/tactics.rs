@@ -245,6 +245,9 @@ pub enum TacticError {
     /// order the pin's simplifier visits terms and selects rules, which is modeled here only
     /// for the named fragment. Never caught by `first`/`try`: the pin's tactic succeeds.
     SimpSuggestionUnsupported(&'static str),
+    /// A named simp set requires an execution phase this engine does not yet
+    /// reproduce. Never caught by `first`/`try`: the pin may succeed there.
+    SimpSetUnsupported(&'static str),
     /// A simplification procedure's case this engine does not reproduce (`Nat.reducePow`'s
     /// warning above `exponentiation.threshold`, a decision without a `Decidable` instance).
     /// Never caught by `first`/`try`: the pin does something else there.
@@ -257,6 +260,10 @@ impl std::fmt::Display for TacticError {
             Self::SimpSuggestionUnsupported(reason) => write!(
                 f,
                 "simp suggestion outside the fragment this engine reproduces: {reason}"
+            ),
+            Self::SimpSetUnsupported(reason) => write!(
+                f,
+                "named simp set outside what this engine reproduces: {reason}"
             ),
             Self::SimprocUnsupported(reason) => write!(
                 f,

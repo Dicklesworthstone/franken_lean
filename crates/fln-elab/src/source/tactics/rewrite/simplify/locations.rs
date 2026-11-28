@@ -56,6 +56,7 @@ impl Context {
                 | SimpRule::Conditional { .. }
                 | SimpRule::Simprocs(_)
                 | SimpRule::AutoUnfold(_)
+                | SimpRule::SetBoundary(_)
         ) {
             return Ok(false);
         }
@@ -126,6 +127,11 @@ impl Context {
                 selected.insert(id.clone());
             }
         }
+        // Context facts join the initial theorem set, before named extensions.
+        let mut local_position = rules
+            .iter()
+            .position(|rule| matches!(rule, SimpRule::SetBoundary(_)))
+            .unwrap_or(rules.len());
         for local in initial.lctx.decls() {
             self.tick()?;
             if self.is_matrix_hypothesis(local) {
@@ -143,7 +149,8 @@ impl Context {
                 continue;
             }
             if selected.insert(local.id.clone()) {
-                rules.push(SimpRule::Local(local.id.clone()));
+                rules.insert(local_position, SimpRule::Local(local.id.clone()));
+                local_position += 1;
             }
             // Shadowed and inaccessible locals may provide evidence by ID,
             // but must never redirect a source-visible simplification location.

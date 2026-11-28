@@ -53,7 +53,7 @@ impl ImportedSimpRule {
         }
     }
 
-    fn payload(&self, env: &Environment) -> Result<Vec<u8>, SimpSetError> {
+    pub(super) fn payload(&self, env: &Environment) -> Result<Vec<u8>, SimpSetError> {
         let origin = match self {
             ImportedSimpRule::Proof { origin, .. } => origin,
             ImportedSimpRule::Unfold { declaration }

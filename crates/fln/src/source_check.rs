@@ -6,6 +6,7 @@ mod grind_patterns;
 pub mod inspect;
 pub(crate) mod instance_attributes;
 pub mod modules;
+mod named_simp;
 mod reducibility;
 pub(crate) mod scopes;
 mod symm;
@@ -223,9 +224,10 @@ pub(crate) fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8)
                 }
             },
             SourceInferenceError::OwnedMacroSuspension { .. } => ("capability", false, 5),
-            SourceInferenceError::Tactic(fln_elab::source::TacticError::SimprocUnsupported(_)) => {
-                ("capability", false, 5)
-            }
+            SourceInferenceError::Tactic(
+                fln_elab::source::TacticError::SimprocUnsupported(_)
+                | fln_elab::source::TacticError::SimpSetUnsupported(_),
+            ) => ("capability", false, 5),
             SourceInferenceError::Tactic(fln_elab::source::TacticError::AuxLemmaUnsupported(_)) => {
                 ("capability", false, 5)
             }
@@ -499,6 +501,11 @@ pub(crate) fn apply_control_command(
             engine.environment = environment;
         }
         ScopeCommand::Simp(attribute) => {
+            if fln_elab::source::scope::simp::named::is_set(&attribute.set) {
+                return named_simp::apply(
+                    engine, scope, file_base, &attribute, limits, position, options,
+                );
+            }
             // Resolve in the lexical scope, but retain exact declaration
             // identities. Equation candidates receive ordinary admission in
             // the staged successor; a later failure discards their receipts
@@ -665,6 +672,20 @@ pub(crate) fn apply_module_control_command(
             engine,
             scopes,
             syntax,
+            limits,
+            position,
+            options,
+            public.as_deref_mut(),
+        );
+    }
+    if let ScopeCommand::Simp(attribute) = &control
+        && fln_elab::source::scope::simp::named::is_set(&attribute.set)
+    {
+        return named_simp::apply_module(
+            engine,
+            scopes,
+            file_base,
+            attribute,
             limits,
             position,
             options,

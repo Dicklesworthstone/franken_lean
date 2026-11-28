@@ -19,6 +19,11 @@ impl Context {
             unfold_partial_app: config.unfold_partial_app,
         };
         for rule in rules {
+            // Dsimp retains the sets' sequence while classifying their rules;
+            // the boundary itself carries no theorem or unfolding evidence.
+            if matches!(rule, SimpRule::SetBoundary(_)) {
+                continue;
+            }
             if let SimpRule::AutoUnfold(policy) = rule {
                 set.automatic = Some(policy);
                 continue;

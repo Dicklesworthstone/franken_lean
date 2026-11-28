@@ -26,6 +26,63 @@ fn artifact_discrimination_key(
     }
 }
 
+fn artifact_simp_entry(
+    row: fln_elab::source::scope::simp::export::Kind,
+    scope: Option<Name>,
+    meter: &mut Meter,
+) -> Result<fln_olean::source_extensions::SimpEntry, SourceModuleCheckError> {
+    use fln_elab::source::scope::simp::export::Kind;
+    use fln_olean::source_extensions::{DiscrTreeKey, SimpEntry, SimpKind, SimpTheorem};
+    meter.work(1)?;
+    let kind = match row {
+        Kind::Unfold(declaration) => SimpKind::Unfold(declaration),
+        Kind::UnfoldTheorems {
+            declaration,
+            theorems,
+        } => {
+            meter.work(theorems.len())?;
+            for theorem in &theorems {
+                meter.bytes(theorem.to_canonical_bytes().len())?;
+            }
+            SimpKind::UnfoldTheorems {
+                declaration,
+                theorems,
+            }
+        }
+        Kind::Theorem(theorem) => {
+            meter.work(
+                theorem
+                    .keys
+                    .len()
+                    .saturating_add(theorem.level_params.len()),
+            )?;
+            meter.bytes(
+                theorem
+                    .keys
+                    .len()
+                    .saturating_mul(std::mem::size_of::<DiscrTreeKey>()),
+            )?;
+            SimpKind::Theorem(SimpTheorem {
+                proof: theorem.proof,
+                level_params: theorem.level_params,
+                origin: theorem.origin,
+                origin_reverse: theorem.origin_reverse,
+                priority: theorem.priority,
+                post: theorem.post,
+                permutation: theorem.permutation,
+                reflexive: theorem.reflexive,
+                backward_reflexive: theorem.backward_reflexive,
+                keys: theorem
+                    .keys
+                    .into_iter()
+                    .map(artifact_discrimination_key)
+                    .collect(),
+            })
+        }
+    };
+    Ok(SimpEntry { scope, kind })
+}
+
 /// One module's checked `.olean` facet, containing only its own constants.
 #[derive(Debug)]
 pub struct SourceModuleArtifact {
@@ -336,56 +393,37 @@ impl ArtifactData {
         meter.work(simps.work)?;
         meter.bytes(simps.bytes_examined)?;
         for row in simps.entries {
-            use fln_elab::source::scope::simp::export::Kind;
-            use fln_olean::source_extensions::{DiscrTreeKey, SimpEntry, SimpKind, SimpTheorem};
-            meter.work(1)?;
-            let kind = match row {
-                Kind::Unfold(declaration) => SimpKind::Unfold(declaration),
-                Kind::UnfoldTheorems {
-                    declaration,
-                    theorems,
-                } => {
-                    meter.work(theorems.len())?;
-                    for theorem in &theorems {
-                        meter.bytes(theorem.to_canonical_bytes().len())?;
+            metadata.simp.push(artifact_simp_entry(row, None, meter)?);
+        }
+        let remaining = meter.limits.max_work.saturating_sub(meter.work);
+        let named_simps =
+            fln_elab::source::scope::simp::named::export::registrations(base, checked, remaining)
+                .map_err(|error| match error {
+                    fln_elab::source::scope::simp::SimpSetError::Limit => {
+                        SourceModuleCheckError::Limit {
+                            resource: "module work",
+                            limit: meter.limits.max_work,
+                        }
                     }
-                    SimpKind::UnfoldTheorems {
-                        declaration,
-                        theorems,
+                    fln_elab::source::scope::simp::SimpSetError::UnsupportedDeclaration(_) => {
+                        SourceModuleCheckError::Extension {
+                            module: name.clone(),
+                            extension: fln_elab::source::scope::simp::named::journal_name(),
+                            reason: "named simp export requires supported equality proofs, checked equation theorems, or reducible definitions; imported proof re-registration cannot be serialized",
+                        }
                     }
-                }
-                Kind::Theorem(theorem) => {
-                    meter.work(
-                        theorem
-                            .keys
-                            .len()
-                            .saturating_add(theorem.level_params.len()),
-                    )?;
-                    meter.bytes(
-                        theorem
-                            .keys
-                            .len()
-                            .saturating_mul(std::mem::size_of::<DiscrTreeKey>()),
-                    )?;
-                    SimpKind::Theorem(SimpTheorem {
-                        proof: theorem.proof,
-                        level_params: theorem.level_params,
-                        origin: theorem.origin,
-                        origin_reverse: theorem.origin_reverse,
-                        priority: theorem.priority,
-                        post: theorem.post,
-                        permutation: theorem.permutation,
-                        reflexive: theorem.reflexive,
-                        backward_reflexive: theorem.backward_reflexive,
-                        keys: theorem
-                            .keys
-                            .into_iter()
-                            .map(artifact_discrimination_key)
-                            .collect(),
-                    })
-                }
-            };
-            metadata.simp.push(SimpEntry { scope: None, kind });
+                    _ => SourceModuleCheckError::Extension {
+                        module: name.clone(),
+                        extension: fln_elab::source::scope::simp::named::journal_name(),
+                        reason: "invalid named simp metadata export",
+                    },
+                })?;
+        meter.work(named_simps.work)?;
+        meter.bytes(named_simps.bytes_examined)?;
+        for row in named_simps.entries {
+            metadata
+                .method_specs_simp
+                .push(artifact_simp_entry(row.kind, row.scope, meter)?);
         }
         let remaining = meter.limits.max_work.saturating_sub(meter.work);
         let defaults = fln_elab::instances::defaults::registrations(base, checked, remaining)
