@@ -78,7 +78,6 @@ use crate::string_reduce::{
 };
 use crate::term::{
     TermBudget, TermFault, TermLimit, TermOutcome, TermStop, copy_subterm_with, inspect_with,
-    substitute_bound_subterms_with,
 };
 use crate::universe::{UniverseError, level_roots_equal};
 use crate::wire::{
@@ -2508,13 +2507,13 @@ impl<'a, 'c> Reducer<'a, 'c> {
         Ok(Some(fields.into_iter().zip(arguments).collect()))
     }
 
-    /// Consume a peeled telescope from the inside out. Each replacement lives
-    /// outside all remaining slots, so lift its external indices before insertion.
-    /// Without that lift a later substitution rewrites the replacement's own
-    /// outer locals, silently changing the type used to decide K reduction.
+    /// Bind a peeled telescope simultaneously. Each argument keeps its own
+    /// environment, so outer variables in that argument cannot refer to other
+    /// telescope slots. Closing the resulting cursor visits only the arguments
+    /// actually used by the domain, including under nested binders.
     fn instantiate_k_slots(
         &mut self,
-        mut term: WireExpr,
+        term: WireExpr,
         arguments: &VecDeque<Cursor>,
         end: usize,
     ) -> Result<Option<WireExpr>, Halt> {
@@ -2530,58 +2529,17 @@ impl<'a, 'c> Reducer<'a, 'c> {
         if needed > end || end > arguments.len() {
             return Ok(None);
         }
-        for (position, replacement) in arguments.range(end - needed..end).rev().enumerate() {
-            self.control.step(term.root().index(), self.cancelled)?;
-            // Substituting an index that does not occur only renumbers the others,
-            // so any closed value gives the same term. The motive and minor
-            // premises before a structure's major are often large, and the
-            // major's type rarely mentions them.
-            if !loose_bound_occurs(&term, 0) {
-                term = self.control.term_halt(
-                    WhnfPhase::Iota,
-                    substitute_bound_subterms_with(
-                        &term,
-                        term.root(),
-                        0,
-                        &absent_value(),
-                        ExprId::ZERO,
-                        self.control.budget.materialization,
-                        &mut *self.cancelled,
-                    ),
-                )?;
-                continue;
-            }
-            let replacement = if replacement.env.is_empty() {
-                self.materialize_wire(&replacement.arena, replacement.root, WhnfPhase::Iota)?
-            } else {
-                self.close(replacement, WhnfPhase::Iota)?
-            };
-            // `needed` originated in a u32, and position is strictly below it.
-            let amount = u32::try_from(needed - position - 1).unwrap_or(u32::MAX);
-            let replacement = self.control.term_halt(
-                WhnfPhase::Iota,
-                crate::term::raise_external_bounds_with(
-                    &replacement,
-                    amount,
-                    0,
-                    self.control.budget.materialization,
-                    &mut *self.cancelled,
-                ),
-            )?;
-            term = self.control.term_halt(
-                WhnfPhase::Iota,
-                substitute_bound_subterms_with(
-                    &term,
-                    term.root(),
-                    0,
-                    &replacement,
-                    replacement.root(),
-                    self.control.budget.materialization,
-                    &mut *self.cancelled,
-                ),
-            )?;
+        if needed == 0 {
+            return Ok(Some(term));
         }
-        Ok(Some(term))
+        let root = term.root();
+        let mut env = Env::default();
+        for argument in arguments.range(end - needed..end) {
+            self.control.step(root.index(), self.cancelled)?;
+            env = env.push(argument.clone());
+        }
+        let cursor = Cursor::resolved(Arc::new(term), root, env);
+        self.close(&cursor, WhnfPhase::Iota).map(Some)
     }
 
     /// KR-317 (`to_cnstr_when_K`, inductive.h:31): a K-flagged recursor
@@ -5625,70 +5583,6 @@ pub(crate) fn whnf_core_at_with(
         DeltaMode::Disabled,
         NatReductionScope::WhnfHead,
         cancelled,
-    )
-}
-
-/// Whether the loose index `target` occurs in `term`, counting it at every
-/// binder depth.
-fn loose_bound_occurs(term: &WireExpr, target: u32) -> bool {
-    let mut seen = BTreeSet::new();
-    let mut stack = vec![(term.root(), 0u32)];
-    while let Some((id, depth)) = stack.pop() {
-        if !seen.insert((id, depth)) {
-            continue;
-        }
-        let Some(node) = term.node(id) else {
-            // A malformed arena is refused where it is read; say it may occur.
-            return true;
-        };
-        match node {
-            ExprNode::Bound { index } => {
-                if index.checked_sub(depth) == Some(target) {
-                    return true;
-                }
-            }
-            ExprNode::Apply { function, argument } => {
-                stack.push((*function, depth));
-                stack.push((*argument, depth));
-            }
-            ExprNode::Lambda {
-                binder_type, body, ..
-            }
-            | ExprNode::Forall {
-                binder_type, body, ..
-            } => {
-                stack.push((*binder_type, depth));
-                stack.push((*body, depth.saturating_add(1)));
-            }
-            ExprNode::Let {
-                type_, value, body, ..
-            } => {
-                stack.push((*type_, depth));
-                stack.push((*value, depth));
-                stack.push((*body, depth.saturating_add(1)));
-            }
-            ExprNode::Metadata { expression, .. } | ExprNode::Projection { expression, .. } => {
-                stack.push((*expression, depth));
-            }
-            ExprNode::Free { .. }
-            | ExprNode::Meta { .. }
-            | ExprNode::Sort { .. }
-            | ExprNode::Constant { .. }
-            | ExprNode::NatLiteral { .. }
-            | ExprNode::StringLiteral(_) => {}
-        }
-    }
-    false
-}
-
-/// A closed value for an index that does not occur.
-fn absent_value() -> WireExpr {
-    WireExpr::from_parts(
-        vec![ExprNode::Sort {
-            level: LevelId::ZERO,
-        }],
-        vec![LevelNode::Zero],
-        ExprId::ZERO,
     )
 }
 

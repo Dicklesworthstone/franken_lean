@@ -2422,6 +2422,33 @@ fn k_gate_compares_computed_endpoints_without_capturing_nested_binders() {
 }
 
 #[test]
+fn k_gate_shares_a_telescope_argument_used_by_both_endpoints() {
+    let context = definition_context(eqs_family_entries());
+    let endpoint = (0..96).fold(constant("point"), |arg, _| Expr::app(constant("f"), arg));
+    let bound = Expr::bvar(0).unwrap();
+    let call = decoded(&Expr::let_e(
+        primary_name("shared"),
+        constant("A"),
+        endpoint,
+        k_application(constant("A"), bound.clone(), bound),
+        false,
+    ));
+    // The input contains one endpoint and the recursor application. Its own
+    // arena size plus the small EqS telescope suffices for every intermediate.
+    let nodes = call.nodes().len() as u64 + 24;
+    let budget = WhnfBudget::new(
+        u64::MAX,
+        u64::MAX,
+        TermBudget::unlimited().with_max_arena_nodes(nodes),
+    );
+    let result = complete(whnf(&call, &context, budget));
+    assert_eq!(
+        root_constant_name(&result.term),
+        Some(&checker_name("KTestMinor")),
+    );
+}
+
+#[test]
 fn k_gate_does_not_unfold_unsafe_or_partial_endpoint_definitions() {
     for safety in [DefinitionSafety::Unsafe, DefinitionSafety::Partial] {
         let mut entries = eqs_family_entries();
