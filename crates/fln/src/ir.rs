@@ -1989,6 +1989,8 @@ impl SourceUses<'_, '_> {
             "Nat.xor",
             "Nat.shiftLeft",
             "Nat.shiftRight",
+            "Nat.beq",
+            "Nat.ble",
             "String.append",
         ]
         .iter()

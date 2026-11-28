@@ -2549,6 +2549,184 @@ fn source_exports_track_native_call_and_let_dependencies() {
     }
 }
 
+/// Boolean-producing native comparisons also need the exact source telescope:
+/// both operands must remain live after the pin's literal folding and ReduceArity.
+#[test]
+fn natural_comparison_exports_keep_both_source_arguments_and_execute_native_ir() {
+    let base = base();
+    let options = KVMap::new();
+    let original_root = base.logical_root(&options);
+    let lean = reference();
+    if lean.is_none() {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "pinned Reference is required for native comparison IR consumers"
+        );
+    }
+    for (operator, examples, displayed) in [
+        ("Nat.beq", [(42, 42, true), (42, 43, false)], "(true, false)"),
+        ("Nat.ble", [(42, 41, false), (42, 43, true)], "(false, true)"),
+    ] {
+        let source = format!(
+            "def compiled : Nat -> Nat -> Bool := fun x y => {operator} x y"
+        );
+        let (declaration, checked) = checked_definition(&base, &source);
+        let mut no_execution = limits();
+        no_execution.vm.max_steps = 0;
+        let compiled = ir::compile_source_definition(
+            &base,
+            declaration,
+            &options,
+            no_execution,
+            CompileLimits::default(),
+        )
+        .unwrap_or_else(|error| panic!("{source}: {error:?}"))
+        .into_complete()
+        .unwrap();
+        assert_definition_admission(&base, &checked, &compiled, &options);
+        let IrDecl::Function { params, result, .. } = compiled
+            .module
+            .decls
+            .iter()
+            .find(|declaration| declaration.name() == &name("compiled"))
+            .unwrap()
+        else {
+            panic!("source comparison export");
+        };
+        assert_eq!(params.len(), 2);
+        assert!(params.iter().all(|param| param.ty == IrType::TObject && !param.borrow));
+        assert_eq!(*result, IrType::UInt8);
+        assert!(!compiled.module.decls.iter().any(|decl| {
+            decl.name() == &name("compiled._redArg")
+        }));
+        assert!(compiled.module.decls.iter().any(|declaration| {
+            let IrDecl::Function { body, .. } = declaration else { return false };
+            body.bodies().iter().any(|body| body.stmts.iter().any(|stmt| {
+                matches!(stmt, IrStmt::VDecl {
+                    expr: IrExpr::Fap { function, .. }, ..
+                } if function == &name(operator))
+            }))
+        }));
+        for (left, right, expected) in examples {
+            let application = format!("def result : Bool := compiled {left} {right}");
+            let execution = checked
+                .execute_source_definitions(&[application.as_bytes()], &options, limits())
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            let VmExit::Returned(value) = &execution.executions[0].exit else {
+                panic!("comparison must execute");
+            };
+            assert!(value.value.is_scalar());
+            assert_eq!(value.value.unbox(), usize::from(expected));
+        }
+        assert_eq!(base.logical_root(&options), original_root);
+        let Some(lean) = &lean else {
+            continue;
+        };
+        let pin = include_str!("../../../SUITE.lock")
+            .lines()
+            .find(|line| line.starts_with("reference "))
+            .unwrap()
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("commit="))
+            .unwrap();
+        let identity = Command::new(lean).arg("--githash").output().unwrap();
+        assert!(identity.status.success());
+        assert_eq!(String::from_utf8(identity.stdout).unwrap().trim(), pin);
+        let root = std::env::var_os("FLN_IR_REFERENCE_ARTIFACTS")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = root.join(format!(
+            "native-comparison-ir-{}-{unique}-{}",
+            std::process::id(),
+            operator,
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("NativeIrCase.lean"),
+            format!("module\npublic opaque compiled : Nat -> Nat -> Bool := fun x y => {operator} x y\n"),
+        )
+        .unwrap();
+        assert_probe(
+            Command::new(lean)
+                .current_dir(&dir)
+                .args(["-j", "1", "-o", "NativeIrCase.olean", "NativeIrCase.lean"])
+                .output()
+                .unwrap(),
+            &dir,
+            "compile",
+            "",
+        );
+        let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
+        let application = format!(
+            "(compiled {} {}, compiled {} {})",
+            examples[0].0, examples[0].1, examples[1].0, examples[1].1,
+        );
+        let probe = RuntimeProbe {
+            ty: "Nat -> Nat -> Bool",
+            application: &application,
+            entry: "compiled",
+            check_meta: false,
+            higher_universe: false,
+            heap_call: None,
+        };
+        let expected = format!("{displayed}\n{displayed}");
+        let run = |label: &str| {
+            consume_ir_with_imports(
+                lean,
+                &dir,
+                label,
+                &probe,
+                "import Lean.Environment\nimport Lean.ImportingFlag",
+            )
+        };
+        assert_probe(run("original"), &dir, "original", &expected);
+        std::fs::write(dir.join("NativeIrCase.ir"), encode(&compiled.module, &original))
+            .unwrap();
+        assert_probe(run("native"), &dir, "native", &expected);
+        let mut mutant = compiled.module;
+        let IrDecl::Function { params, body, .. } = mutant
+            .decls
+            .iter_mut()
+            .find(|decl| decl.name() == &name("compiled"))
+            .unwrap()
+        else {
+            panic!("source comparison entry");
+        };
+        replace_boolean_result(params, body, IrType::UInt8, false);
+        std::fs::write(dir.join("NativeIrCase.ir"), encode(&mutant, &original)).unwrap();
+        assert_probe(
+            run("mutated"),
+            &dir,
+            "mutated",
+            "(false, false)\n(false, false)",
+        );
+    }
+    for source in [
+        "def compiled (x y : Nat) : Bool := Nat.beq x x",
+        "def compiled (x y : Nat) : Bool := Nat.ble 0 x",
+    ] {
+        let (declaration, _) = checked_definition(&base, source);
+        assert!(matches!(
+            ir::compile_source_definition(
+                &base,
+                declaration,
+                &options,
+                limits(),
+                CompileLimits::default()
+            ),
+            Err(ir::DefinitionCompileError::Ir(
+                ir::CompileError::Unsupported { what: "specializable source arithmetic" }
+            ))
+        ));
+    }
+}
+
 #[test]
 fn source_call_dependencies_do_not_trust_replaced_primitives_or_dictionaries() {
     use fln_elab::externs::{ExternEntry, register};
