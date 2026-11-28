@@ -659,3 +659,32 @@ fn heterogeneous_bridges_are_theorems_over_inductives_not_axioms() {
         assert!(!decl.value.has_loose_bvars());
     }
 }
+
+#[test]
+fn subst_list_transports_each_successor_context_and_rolls_back_on_failure() {
+    check(
+        "theorem chain (A : Type) (P : A -> Prop) (x y z : A) (h : x = y) (k : y = z) (p : P x) : P z := by\n  subst h k\n  exact p",
+    );
+    check(
+        "theorem rollback (x y : Nat) (h : x = y) : x = y := by\n  first | (subst h h; rfl) | exact h",
+    );
+    refuse("theorem missing (x y : Nat) (h : x = y) : x = y := by\n  subst h h\n  rfl");
+}
+
+#[test]
+fn subst_local_definition_reintroduces_dependent_types_and_let_values() {
+    check(
+        "theorem expandLet (A : Type) (P : A -> Prop) (x : A) (p : P x) : P x := by\n  let y := x\n  let z := y\n  have q : P z := p\n  subst y z\n  exact q",
+    );
+    check("def expandValue (x : Nat) : Nat := let y := x + 1; by subst y; exact x + 1");
+    refuse("def gone (x : Nat) : Nat := let y := x; by subst y; exact y");
+}
+
+#[test]
+fn subst_named_equality_keeps_the_left_local_when_both_sides_are_variables() {
+    check("def keepLeft (x y : Nat) (h : x = y) : Nat := by subst h; exact x");
+    check("def keepHEqLeft (x y : Nat) (h : HEq x y) : Nat := by subst h; exact x");
+    refuse("def removedRight (x y : Nat) (h : x = y) : Nat := by subst h; exact y");
+    // Naming the variable asks the pin to eliminate precisely that variable.
+    check("def keepRight (x y : Nat) (h : x = y) : Nat := by subst x; exact y");
+}
