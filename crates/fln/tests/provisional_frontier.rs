@@ -1439,6 +1439,66 @@ fn phase2_unread_artifact_blocks_descendants_without_inventing_assumptions() {
 }
 
 #[test]
+fn both_judge_paths_require_the_complete_declaration_inventory() {
+    use fln_admission::{PerDeclarationModuleOutcome, check_decoded_olean_per_declaration};
+    use fln_checker::policy::VerificationPolicy;
+    use fln_core::outcome::Outcome;
+
+    let limits = limits_with_steps(10_000);
+    let options = KVMap::new();
+    let env = Environment::new();
+    let engine = Engine::from_environment(env.clone());
+    let base = ProvisionalEnvironment::from_admitted(env);
+    let a = axiom("Inventory.A", Expr::sort(Level::zero()));
+    let b = axiom("Inventory.B", Expr::sort(Level::zero()));
+    let c = axiom("Inventory.C", Expr::sort(Level::zero()));
+    let bytes = encode_module(&[], &[a.clone(), b.clone()]);
+    let original = fln_admission::decode_olean_artifact(&bytes, limits.decode).unwrap();
+
+    for policy in [VerificationPolicy::Release, VerificationPolicy::Standard] {
+        let limits = limits.with_policy(policy);
+        let mut reordered = original.clone();
+        reordered.constants.reverse();
+        assert!(matches!(
+            engine.check_decoded_olean(reordered.clone(), &options, limits),
+            Ok(Outcome::Complete(_))
+        ));
+        assert!(matches!(
+            check_decoded_olean_per_declaration(&base, &reordered, limits, true)
+                .unwrap()
+                .verdict,
+            PerDeclarationModuleOutcome::AllAccepted
+        ));
+
+        // Keep the independent reading of the original bytes throughout.
+        // The empty primary used to succeed without consulting a single row.
+        for (primary, missing) in [
+            (vec![], n("Inventory.A")),
+            (vec![a.clone()], n("Inventory.B")),
+            (vec![a.clone(), c.clone()], n("Inventory.C")),
+            (vec![a.clone(), b.clone(), c.clone()], n("Inventory.C")),
+        ] {
+            let mut planted = original.clone();
+            planted.constants = primary;
+            assert!(matches!(
+                engine.check_decoded_olean(planted.clone(), &options, limits),
+                Err(OleanCheckError::IndependentReadingDiffers { name, .. }) if name == missing
+            ));
+            let stopped = check_decoded_olean_per_declaration(&base, &planted, limits, true)
+                .expect("inventory disagreement must have a terminal verdict");
+            assert!(matches!(stopped.verdict,
+                PerDeclarationModuleOutcome::Failed(OleanCheckError::IndependentReadingDiffers {
+                    name, ..
+                }) if name == missing
+            ));
+            assert!(stopped.final_env.is_none());
+            assert!(stopped.assumed_declaration_names.is_empty());
+            assert_eq!(stopped.accepted_declarations, 0);
+        }
+    }
+}
+
+#[test]
 fn repeated_declarations_preserve_independent_projection_nonanswers() {
     use fln_admission::{
         CheckerDecodeBudget, PerDeclarationModuleOutcome, check_decoded_olean_per_declaration,

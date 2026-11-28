@@ -231,6 +231,7 @@ pub struct ArtifactReadings(pub std::collections::HashMap<CheckerName, fln_hash:
 pub enum ArtifactReadingsError {
     Unavailable(String),
     AllocationFailure { requested: usize },
+    InventoryMismatch { name: Name, detail: &'static str },
 }
 
 impl fmt::Display for ArtifactReadingsError {
@@ -239,6 +240,9 @@ impl fmt::Display for ArtifactReadingsError {
             Self::Unavailable(reason) => formatter.write_str(reason),
             Self::AllocationFailure { requested } => {
                 write!(formatter, "could not reserve {requested} checker readings")
+            }
+            Self::InventoryMismatch { name, detail } => {
+                write!(formatter, "{}: {detail}", name.to_display_string())
             }
         }
     }
@@ -254,6 +258,12 @@ impl ArtifactReadingsError {
                 resource: ".olean independent checker readings",
                 requested,
             }),
+            Self::InventoryMismatch { name, detail } => {
+                Err(OleanCheckError::IndependentReadingDiffers {
+                    name,
+                    detail: detail.to_owned(),
+                })
+            }
         }
     }
 }
@@ -295,6 +305,56 @@ pub fn checker_name_text(name: &CheckerName) -> String {
 }
 
 impl ArtifactReadings {
+    /// Before checking any bodies, verify that the independent table covers exactly
+    /// the primary plan's (already unique) names. Walking just the planned units
+    /// cannot catch a declaration omitted by the primary, even under release policy.
+    pub fn for_module(
+        decoded: &DecodedOlean,
+        budget: CheckerDecodeBudget,
+    ) -> Result<Self, ArtifactReadingsError> {
+        let mut readings = Self::new(&decoded.independent)?;
+        let surplus = readings.0.len() > decoded.constants.len();
+        for info in &decoded.constants {
+            let name = decode_checker_name(info.name(), budget)
+                .map_err(ArtifactReadingsError::Unavailable)?;
+            // With a surplus the inventory already disagrees. Remove matches so
+            // we can report an actual omitted name without allocating another index.
+            let present = if surplus {
+                readings.0.remove(&name).is_some()
+            } else {
+                readings.0.contains_key(&name)
+            };
+            if !present {
+                return Err(ArtifactReadingsError::InventoryMismatch {
+                    name: info.name().clone(),
+                    detail: "declaration is absent from the independent reader's table",
+                });
+            }
+        }
+        if surplus && let Some(extra) = readings.0.keys().min() {
+            use fln_checker::wire::NamePart;
+            let name = extra
+                .parts()
+                .iter()
+                .fold(Name::anonymous(), |parent, part| match part {
+                    NamePart::Text(text) => Name::str(parent, text.as_str()),
+                    NamePart::Numeric {
+                        value,
+                        overflowed: false,
+                    } => Name::num(parent, *value),
+                    NamePart::Numeric {
+                        value,
+                        overflowed: true,
+                    } => Name::num_overflowing(parent, *value),
+                });
+            return Err(ArtifactReadingsError::InventoryMismatch {
+                name,
+                detail: "declaration is absent from the primary reader's table",
+            });
+        }
+        Ok(readings)
+    }
+
     /// Index a reading, or say why there is none to consult. An artifact the
     /// checker could not read, or that names one constant twice, gives it no
     /// independent answer about any of its declarations.
@@ -5585,7 +5645,8 @@ impl Admitted {
         // The checker seat judges each declaration against its own reading of the
         // artifact (bead `franken_lean-z8j.1.14`); without one it has no
         // independent answer about any of them.
-        let readings = match ArtifactReadings::new(&decoded.independent) {
+        let readings = match ArtifactReadings::for_module(&decoded, limits.admission.checker.decode)
+        {
             Ok(readings) => readings,
             Err(error) => return error.into_nonanswer(),
         };

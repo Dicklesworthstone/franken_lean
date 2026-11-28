@@ -703,32 +703,28 @@ pub fn check_decoded_olean_per_declaration(
     assume_inconclusive_units: bool,
 ) -> Result<PerDeclarationModuleCheck, OleanCheckError> {
     let plan = plan_olean_declarations(base.as_check_environment(), &decoded.constants, limits)?;
-    let readings = match ArtifactReadings::new(&decoded.independent) {
+    let readings = match ArtifactReadings::for_module(decoded, limits.admission.checker.decode) {
         Ok(readings) => readings,
         Err(error) => {
-            let reason = match error.into_nonanswer::<()>() {
-                Ok(Outcome::Inconclusive(reason)) => reason,
+            let verdict = match error.into_nonanswer::<()>() {
+                Ok(Outcome::Inconclusive(reason)) => {
+                    PerDeclarationModuleOutcome::PartialAssumed(reason)
+                }
                 Ok(Outcome::InternalFault(fault)) => {
-                    return Ok(PerDeclarationModuleCheck {
-                        verdict: PerDeclarationModuleOutcome::InternalFault(fault),
-                        entries: Vec::new(),
-                        final_env: None,
-                        accepted_declarations: 0,
-                        total_declarations: decoded.constants.len(),
-                        assumed_declaration_names: Vec::new(),
-                        k1_steps: 0,
-                        checker_bytes: 0,
-                        policy_summary: CheckerPolicySummary::empty(limits.admission.policy),
-                        unit_reports: Vec::new(),
-                    });
+                    PerDeclarationModuleOutcome::InternalFault(fault)
+                }
+                Err(err @ OleanCheckError::IndependentReadingDiffers { .. }) => {
+                    PerDeclarationModuleOutcome::Failed(err)
                 }
                 Err(err) => return Err(err),
-                Ok(Outcome::Complete(())) => Inconclusive::authority_incomplete(
-                    "independent artifact reading returned no answer",
-                ),
+                Ok(Outcome::Complete(())) => {
+                    return Err(OleanCheckError::InternalInvariant {
+                        detail: "an independent reading error completed without a refusal",
+                    });
+                }
             };
             return Ok(PerDeclarationModuleCheck {
-                verdict: PerDeclarationModuleOutcome::PartialAssumed(reason),
+                verdict,
                 entries: Vec::new(),
                 final_env: None,
                 accepted_declarations: 0,
