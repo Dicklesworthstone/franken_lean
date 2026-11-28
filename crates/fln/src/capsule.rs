@@ -114,10 +114,9 @@ impl CapsuleError {
                 OleanCheckError::Admission(error) => {
                     crate::source_check::classify(&error.clone().into())
                 }
-                OleanCheckError::Decode(error) | OleanCheckError::ModuleDecode { error, .. }
-                    if error.is_resource_exhaustion() =>
-                {
-                    ("resource", false, 3)
+                OleanCheckError::Decode(error) | OleanCheckError::ModuleDecode { error, .. } => {
+                    let (class, code) = error.disposition();
+                    (class, false, code)
                 }
                 OleanCheckError::ModuleLimit { .. }
                 | OleanCheckError::TotalBytesLimit { .. }
@@ -143,9 +142,6 @@ impl CapsuleError {
                 | OleanCheckError::ConflictingModuleDeclaration { .. }
                 | OleanCheckError::MissingConstants { .. }
                 | OleanCheckError::DependencyCycle { .. } => ("declaration-closure", false, 1),
-                OleanCheckError::Decode(_) | OleanCheckError::ModuleDecode { .. } => {
-                    ("decode", false, 1)
-                }
                 OleanCheckError::EmptyModuleSet | OleanCheckError::MissingCompanionParts { .. } => {
                     ("input", false, 1)
                 }

@@ -1197,7 +1197,16 @@ fn run_composed_councils(
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // The independent seat reads the original bytes itself only for
             // misses. A primary decode never stands in for that reading.
-            decoded.independent = independent_reading(&parts, limits.check.decode);
+            decoded.independent = super::checker_reading(
+                &parts,
+                &decoded.module,
+                limits.check.decode,
+                CheckerReading::Read,
+            )
+            .map_err(|error| OleanCheckError::ModuleDecode {
+                module: context.name.clone(),
+                error,
+            })?;
             council(&context.name, &context.engine, decoded)
         }))
         .unwrap_or_else(|payload| Err(frontier_unwound(payload)));
@@ -2637,6 +2646,69 @@ mod tests {
     use fln_hash::root::LogicalRootBuilder;
     use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn fresh_reuse_council_compares_the_preplanned_header_with_the_original_bytes() {
+        let bytes = crate::module_header_tests::encode(2, false, &[]);
+        let check = OleanCheckLimits::new(bytes.len(), fln_kernel::verdict::Budget::DEFAULT);
+        let name = Name::from_components(["Fresh"]);
+        let input = OleanModuleInput {
+            name: &name,
+            artifact: &bytes,
+            server_artifact: None,
+            private_artifact: None,
+        };
+        let mut decoded =
+            decode_olean_module_input_with(&input, check, CheckerReading::Skip).unwrap();
+        decoded.module.imports.push(fln_olean::region::ModuleImport {
+            module: Name::from_components(["NotInArtifact"]),
+            import_all: false,
+            is_exported: false,
+            is_meta: false,
+        });
+        let context = ComposedModuleContext {
+            index: 0,
+            name: name.clone(),
+            key: ImportClosureKey(Digest([0; 32])),
+            content_root: LogicalRoot(Digest([0; 32])),
+            engine: Admitted {
+                environment: Environment::new(),
+                checker_environment: None,
+                imported_modules: Default::default(),
+                imported_environment: None,
+                imported_module_dependencies: Default::default(),
+                executable_opaques: Default::default(),
+                runtime_initializers: Default::default(),
+                options: KVMap::new(),
+            },
+        };
+        let job = ComposedCouncilJob {
+            context,
+            decoded,
+            parts: vec![&bytes],
+        };
+        let limits = ImportCouncilLimits {
+            check,
+            max_roots: 1,
+            jobs: OleanFrontierJobs::SERIAL,
+            read_jobs: OleanFrontierJobs::SERIAL,
+        };
+        let results = run_composed_councils(vec![job], limits, &|_, _, _| {
+            panic!("a changed module header reached the council")
+        })
+        .unwrap();
+        assert!(matches!(
+            results.as_slice(),
+            [ComposedModuleDone {
+                result: Err(OleanCheckError::ModuleDecode {
+                    module,
+                    error: OleanDecodeError::ModuleImportsMismatch { part: None },
+                }),
+                reused: false,
+                ..
+            }] if *module == name
+        ));
+    }
 
     // Deliberately not Sync: callers need not make their probes thread-safe.
     struct Probe<F> {

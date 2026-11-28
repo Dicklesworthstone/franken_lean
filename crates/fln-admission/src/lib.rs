@@ -211,15 +211,19 @@ pub enum IndependentReading {
 /// `fln-rt` or `fln-kernel` function the linker keeps reachable from here.
 pub fn independent_reading(parts: &[&[u8]], limits: OleanDecodeLimits) -> IndependentReading {
     match fln_checker::olean::read_constants(parts, limits.declarations.max_objects) {
-        Ok(reading) => IndependentReading::Read(
-            reading
-                .constants
-                .iter()
-                .map(|constant| (constant.name().clone(), constant.reading_digest()))
-                .collect(),
-        ),
+        Ok(reading) => independent_constant_digests(reading),
         Err(error) => IndependentReading::Unread(error.to_string()),
     }
+}
+
+fn independent_constant_digests(reading: fln_checker::olean::OleanReading) -> IndependentReading {
+    IndependentReading::Read(
+        reading
+            .constants
+            .iter()
+            .map(|constant| (constant.name().clone(), constant.reading_digest()))
+            .collect(),
+    )
 }
 
 /// The checker's own reading of one artifact, by name, as its seat consults it.
@@ -499,6 +503,11 @@ pub enum OleanDecodeError {
         limit: usize,
     },
     UnexpectedCompanionParts,
+    /// The exported module kind or ordered import rows disagree with a
+    /// companion (Some), or with the independent reader (None).
+    ModuleImportsMismatch {
+        part: Option<OleanCompanionPart>,
+    },
     CompanionHeaderMismatch {
         part: OleanCompanionPart,
     },
@@ -541,6 +550,14 @@ impl fmt::Display for OleanDecodeError {
                 f,
                 "standalone .olean artifact must not have module-system companion parts"
             ),
+            Self::ModuleImportsMismatch { part: Some(part) } => write!(
+                f,
+                "{part} module kind or ordered imports differ from the exported .olean"
+            ),
+            Self::ModuleImportsMismatch { part: None } => write!(
+                f,
+                "independent .olean reader disagrees on the module kind or ordered imports"
+            ),
             Self::CompanionHeaderMismatch { part } => write!(
                 f,
                 "{part} identity fields do not match the exported .olean part"
@@ -568,6 +585,19 @@ impl fmt::Display for OleanDecodeError {
 impl std::error::Error for OleanDecodeError {}
 
 impl OleanDecodeError {
+    /// Product diagnostic class and exit code. A disagreement between decoders
+    /// leaves the input inconclusive. Conflicting headers in two actual parts
+    /// remain a malformed artifact.
+    pub const fn disposition(&self) -> (&'static str, u8) {
+        if matches!(self, Self::ModuleImportsMismatch { part: None }) {
+            ("inconclusive", 3)
+        } else if self.is_resource_exhaustion() {
+            ("resource", 3)
+        } else {
+            ("decode", 1)
+        }
+    }
+
     /// Whether this refusal is solely an explicit byte/object budget, or the host
     /// refusing a decode reservation, rather than malformed input or a
     /// companion-chain identity failure.
@@ -775,13 +805,67 @@ const CHECKER_READING_SKIPPED: &str =
 
 fn checker_reading(
     parts: &[&[u8]],
+    module: &OleanModuleData,
     limits: OleanDecodeLimits,
     mode: CheckerReading,
-) -> IndependentReading {
-    match mode {
-        CheckerReading::Read => independent_reading(parts, limits),
-        CheckerReading::Skip => IndependentReading::Unread(CHECKER_READING_SKIPPED.to_owned()),
+) -> Result<IndependentReading, OleanDecodeError> {
+    if mode == CheckerReading::Skip {
+        return Ok(IndependentReading::Unread(
+            CHECKER_READING_SKIPPED.to_owned(),
+        ));
     }
+    let independent =
+        match fln_checker::olean::read_constants(parts, limits.declarations.max_objects) {
+            Ok(reading) => reading,
+            Err(error) => return Ok(IndependentReading::Unread(error.to_string())),
+        };
+    if independent.is_module != module.is_module
+        || independent.imports.len() != module.imports.len()
+        || !module
+            .imports
+            .iter()
+            .zip(&independent.imports)
+            .all(|(a, b)| {
+                a.import_all == b.import_all
+                    && a.is_exported == b.is_exported
+                    && a.is_meta == b.is_meta
+                    && same_import_name(&a.module, &b.module)
+            })
+    {
+        return Err(OleanDecodeError::ModuleImportsMismatch { part: None });
+    }
+    Ok(independent_constant_digests(independent))
+}
+
+// Compare structural components: a numeric suffix and a text suffix
+// can have exactly the same displayed name.
+fn same_import_name(primary: &Name, independent: &CheckerName) -> bool {
+    use fln_checker::wire::NamePart;
+    use fln_core::name::LeafView;
+    let mut primary = primary.clone();
+    for part in independent.parts().iter().rev() {
+        match (primary.leaf_view(), part) {
+            (LeafView::Str(a), NamePart::Text(b)) if a == b => {}
+            (LeafView::Num(a), NamePart::Numeric { value, overflowed })
+                if a == *value && primary.component_overflowed() == *overflowed => {}
+            _ => return false,
+        }
+        primary = primary.parent();
+    }
+    primary.is_anonymous()
+}
+
+fn require_companion_imports(
+    exported: &OleanModuleData,
+    companion: OleanModuleData,
+    part: OleanCompanionPart,
+) -> Result<(), OleanDecodeError> {
+    // The pin's mkModuleData changes constants and extension entries at each
+    // visibility level, but copies env.header at every level.
+    if exported.is_module != companion.is_module || exported.imports != companion.imports {
+        return Err(OleanDecodeError::ModuleImportsMismatch { part: Some(part) });
+    }
+    Ok(())
 }
 
 fn decode_olean_artifact_with(
@@ -806,9 +890,9 @@ fn decode_olean_artifact_with(
     Ok(DecodedOlean {
         header: view.header.clone(),
         walk,
+        independent: checker_reading(&[artifact], &module, limits, reading)?,
         module,
         constants,
-        independent: checker_reading(&[artifact], limits, reading),
         companion_parts_loaded: false,
     })
 }
@@ -929,12 +1013,13 @@ fn decode_olean_module_artifacts_with(
             part: server_part,
             error,
         })?;
-    server_view
-        .module_data(limits.module)
-        .map_err(|error| OleanDecodeError::CompanionRegion {
+    let server_module = server_view.module_data(limits.module).map_err(|error| {
+        OleanDecodeError::CompanionRegion {
             part: server_part,
             error,
-        })?;
+        }
+    })?;
+    require_companion_imports(&module, server_module, server_part)?;
     // The pinned server part points its declaration arrays back into the
     // exported region. Reuse that completed decode only when both arrays name
     // the same immutable objects under an unambiguous dependency map. Equal
@@ -978,12 +1063,13 @@ fn decode_olean_module_artifacts_with(
                 part: private_part,
                 error,
             })?;
-    private_view
-        .module_data(limits.module)
-        .map_err(|error| OleanDecodeError::CompanionRegion {
+    let private_module = private_view.module_data(limits.module).map_err(|error| {
+        OleanDecodeError::CompanionRegion {
             part: private_part,
             error,
-        })?;
+        }
+    })?;
+    require_companion_imports(&module, private_module, private_part)?;
     let constants = DeclDecoder::new(&private_view, limits.declarations)
         .decode_module_constants()
         .map_err(|error| OleanDecodeError::CompanionDeclaration {
@@ -1008,13 +1094,14 @@ fn decode_olean_module_artifacts_with(
     Ok(DecodedOlean {
         header: public_view.header.clone(),
         walk,
-        module,
-        constants,
         independent: checker_reading(
             &[artifact, server_artifact, private_artifact],
+            &module,
             limits,
             reading,
-        ),
+        )?,
+        module,
+        constants,
         companion_parts_loaded: true,
     })
 }
@@ -1385,6 +1472,14 @@ pub fn frontier_error_verdict(error: OleanCheckError) -> OleanModuleVerdict {
                 "host memory: {error}"
             )))
         }
+        OleanCheckError::IndependentReadingDiffers { .. }
+        | OleanCheckError::Decode(OleanDecodeError::ModuleImportsMismatch { part: None })
+        | OleanCheckError::ModuleDecode {
+            error: OleanDecodeError::ModuleImportsMismatch { part: None },
+            ..
+        } => OleanModuleVerdict::Inconclusive(Inconclusive::dependency_unavailable(
+            error.to_string(),
+        )),
         // A decode stop is a non-answer when the decoder ran out of an explicit
         // allowance or the host refused it memory (fln-s97y). Malformed input and
         // identity failures stay `Failed`.
@@ -4901,7 +4996,6 @@ impl Admitted {
                             retain: true,
                         };
                         if threads == 1 {
-                            next_serial = index + 1;
                             synchronous = Some(check(job));
                             break;
                         }
@@ -4938,6 +5032,9 @@ impl Admitted {
                     retained: kept,
                     ..
                 } = done;
+                if threads == 1 {
+                    next_serial = index + 1;
+                }
                 running[index] = false;
                 decided[index] = true;
                 match (module, kept) {
@@ -8299,6 +8396,9 @@ impl std::error::Error for EngineAdmissionError {
         }
     }
 }
+
+#[cfg(test)]
+mod module_header_tests;
 
 #[cfg(test)]
 mod tests {

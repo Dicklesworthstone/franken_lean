@@ -1541,6 +1541,20 @@ fn module_parts_require_checked_private_bodies_and_public_imports() {
         verify_olean_parts(&[&imported_public, &server, &private], budget),
         Verdict::Malformed(CapsuleError::ModuleGraph(_))
     ));
+    let server_with_extra_import = encode_module_kind(&[], &["Absent"], 4, true);
+    let private_with_extra_import = encode_module_kind(&[], &["Absent"], 6, true);
+    let public_empty = encode_module_kind(&[], &[], 2, true);
+    let server_empty = encode_module_kind(&[], &[], 4, true);
+    let private_empty = encode_module_kind(&[], &[], 6, true);
+    for parts in [
+        [&public_empty, &server_with_extra_import, &private_empty],
+        [&public_empty, &server_empty, &private_with_extra_import],
+    ] {
+        assert!(matches!(
+            verify_olean_parts(&parts.map(Vec::as_slice), budget),
+            Verdict::Malformed(CapsuleError::ModuleGraph(_))
+        ));
+    }
     let mut wrong_pin_private = private.clone();
     wrong_pin_private[40] ^= 1;
     assert_eq!(

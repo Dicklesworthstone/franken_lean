@@ -790,8 +790,7 @@ impl OleanInspectFailure {
     const fn class(&self) -> &'static str {
         match self {
             Self::Read(error) => error.class(),
-            Self::Decode(error) if error.is_resource_exhaustion() => "resource",
-            Self::Decode(_) => "decode",
+            Self::Decode(error) => error.disposition().0,
         }
     }
 }
@@ -822,9 +821,8 @@ impl OleanDiffFailure {
     const fn class(&self) -> &'static str {
         match self {
             Self::Read(error) => error.class(),
-            Self::Decode { error, .. } if error.is_resource_exhaustion() => "resource",
+            Self::Decode { error, .. } => error.disposition().0,
             Self::Allocation { .. } => "resource",
-            Self::Decode { .. } => "decode",
         }
     }
 }
@@ -3346,7 +3344,8 @@ fn inspect_failure(error: OleanInspectFailure, json: bool) -> MultiplexerOutput 
     } else {
         format!("fln olean inspect: {detail}\n")
     };
-    MultiplexerOutput::failure(stderr, if class == "resource" { 3 } else { 1 })
+    let exit_code = if matches!(class, "resource" | "inconclusive") { 3 } else { 1 };
+    MultiplexerOutput::failure(stderr, exit_code)
 }
 
 fn inspect_olean(path: &Path, max_bytes: usize, json: bool, constants: bool) -> MultiplexerOutput {
@@ -4455,7 +4454,8 @@ fn olean_diff_failure(error: OleanDiffFailure, json: bool) -> MultiplexerOutput 
     } else {
         format!("fln olean diff: {class}: {}\n", detail.text())
     };
-    MultiplexerOutput::failure(stderr, if class == "resource" { 3 } else { 1 })
+    let exit_code = if matches!(class, "resource" | "inconclusive") { 3 } else { 1 };
+    MultiplexerOutput::failure(stderr, exit_code)
 }
 
 fn diff_olean_bytes(
@@ -5169,10 +5169,9 @@ fn admission_error_disposition(error: &fln::EngineAdmissionError) -> (&'static s
 
 fn check_olean_error_disposition(error: &fln::OleanCheckError) -> (&'static str, bool, u8) {
     match error {
-        fln::OleanCheckError::Decode(error) | fln::OleanCheckError::ModuleDecode { error, .. }
-            if error.is_resource_exhaustion() =>
-        {
-            ("resource", false, 3)
+        fln::OleanCheckError::Decode(error) | fln::OleanCheckError::ModuleDecode { error, .. } => {
+            let (class, code) = error.disposition();
+            (class, false, code)
         }
         fln::OleanCheckError::ModuleLimit { .. }
         | fln::OleanCheckError::TotalBytesLimit { .. }
@@ -5180,9 +5179,6 @@ fn check_olean_error_disposition(error: &fln::OleanCheckError) -> (&'static str,
         | fln::OleanCheckError::DependencyPresentationLimit { .. }
         | fln::OleanCheckError::AllocationFailure { .. }
         | fln::OleanCheckError::HostMemory { .. } => ("resource", false, 3),
-        fln::OleanCheckError::Decode(_) | fln::OleanCheckError::ModuleDecode { .. } => {
-            ("decode", false, 1)
-        }
         fln::OleanCheckError::EmptyModuleSet
         | fln::OleanCheckError::MissingCompanionParts { .. } => ("input", false, 1),
         fln::OleanCheckError::ImportsRequireResolver { .. } => ("unresolved-imports", false, 1),
@@ -11642,14 +11638,14 @@ impl TrustSurfaceError {
     const fn class(&self) -> &'static str {
         match self {
             Self::Read(error) => error.class(),
-            Self::Decode { error, .. } if error.is_resource_exhaustion() => "resource",
-            Self::Decode { .. } | Self::MissingImports { .. } => "decode",
+            Self::Decode { error, .. } => error.disposition().0,
+            Self::MissingImports { .. } => "decode",
             Self::DuplicateModule(_) | Self::EmptySet | Self::ConstantNotFound(_) => "input",
         }
     }
     fn exit_code(&self) -> u8 {
         match self.class() {
-            "resource" => 3,
+            "resource" | "inconclusive" => 3,
             _ => 1,
         }
     }
@@ -18348,6 +18344,47 @@ mod tests {
                 .stderr
                 .contains("olean diff accepts exactly two input paths")
         );
+    }
+
+    #[test]
+    fn independent_header_disagreement_is_inconclusive_across_olean_commands() {
+        use super::{
+            OleanDiffFailure, OleanInspectFailure, TrustSurfaceError, check_olean_error_disposition,
+            inspect_failure, olean_diff_failure,
+        };
+
+        for (part, class, code) in [
+            (None, "inconclusive", 3),
+            (Some(fln::OleanCompanionPart::Private), "decode", 1),
+        ] {
+            let raw = fln::OleanDecodeError::ModuleImportsMismatch { part };
+            let module = fln::Name::from_components(["Header"]);
+            for error in [
+                fln::OleanCheckError::Decode(raw.clone()),
+                fln::OleanCheckError::ModuleDecode {
+                    module,
+                    error: raw.clone(),
+                },
+            ] {
+                assert_eq!(check_olean_error_disposition(&error), (class, false, code));
+                assert_eq!(
+                    fln::capsule::CapsuleError::from(error).disposition(),
+                    (class, false, code)
+                );
+            }
+            let trust = TrustSurfaceError::Decode {
+                module: "Header".into(),
+                error: raw.clone(),
+            };
+            assert_eq!((trust.class(), trust.exit_code()), (class, code));
+            for out in [
+                inspect_failure(OleanInspectFailure::Decode(raw.clone()), true),
+                olean_diff_failure(OleanDiffFailure::Decode { side: "left", error: raw }, true),
+            ] {
+                assert_eq!(out.exit_code, code);
+                assert!(out.stderr.contains(&format!("\"class\":\"{class}\"")));
+            }
+        }
     }
 
     #[test]
