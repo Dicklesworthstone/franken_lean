@@ -1804,6 +1804,9 @@ struct SourceUse {
 
 struct SourceUseBinding {
     parameter: bool,
+    /// Exact original source parameter, propagated only through plain let
+    /// aliases. A computed expression is never promoted to a source slot.
+    origin: Option<usize>,
     value: SourceUse,
 }
 
@@ -1964,10 +1967,9 @@ impl SourceUses<'_, '_> {
                 .len()
                 .checked_sub(offset)
                 .ok_or_else(|| unsupported("open source arithmetic"))?;
-            if !locals[index].parameter {
-                return Err(unsupported("specializable source arithmetic"));
-            }
-            positions[i] = index;
+            positions[i] = locals[index]
+                .origin
+                .ok_or_else(|| unsupported("specializable source arithmetic"))?;
         }
         if positions[0] == positions[1] {
             return Err(unsupported("specializable source arithmetic"));
@@ -2482,6 +2484,7 @@ impl SourceUses<'_, '_> {
                     .map_err(|_| CompileError::Allocation)?;
                 locals.push(SourceUseBinding {
                     parameter: false,
+                    origin: None,
                     value,
                 });
                 let result = self.value(body, locals, depth + 1);
@@ -2501,6 +2504,21 @@ impl SourceUses<'_, '_> {
         locals: &mut Vec<SourceUseBinding>,
         depth: usize,
     ) -> Result<()> {
+        use fln_core::expr::ExprNode;
+        // Only a literal reference to a source parameter or another proven
+        // alias survives unchanged through ConstantFold. Do not infer an
+        // origin merely from a matching dependency bitset: x - x, for example,
+        // could become a constant before ReduceArity runs.
+        let alias = source_without_metadata(value, self.meter)?;
+        let origin = if let ExprNode::BVar { idx } = alias.node() {
+            (*idx as usize)
+                .checked_add(1)
+                .and_then(|offset| locals.len().checked_sub(offset))
+                .and_then(|index| locals.get(index))
+                .and_then(|binding| binding.origin)
+        } else {
+            None
+        };
         let value = self.value(value, locals, depth + 1)?;
         if !value.discardable && value.parameters.iter().any(|used| *used) {
             return Err(unsupported("parameter-dependent source initializer"));
@@ -2510,6 +2528,7 @@ impl SourceUses<'_, '_> {
             .map_err(|_| CompileError::Allocation)?;
         locals.push(SourceUseBinding {
             parameter: false,
+            origin,
             value,
         });
         Ok(())
@@ -2531,6 +2550,7 @@ impl SourceUses<'_, '_> {
                         .map_err(|_| CompileError::Allocation)?;
                     locals.push(SourceUseBinding {
                         parameter: true,
+                        origin: Some(count),
                         value,
                     });
                     count += 1;
