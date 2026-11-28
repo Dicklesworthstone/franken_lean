@@ -433,3 +433,97 @@ fn private_enum_helpers_cannot_be_republished_by_a_later_public_derivation() {
     assert!(format!("{error:?}").contains("ofNat"), "{error:?}");
     assert!(!base.environment().contains(&n("Tone.ofNat")));
 }
+
+#[test]
+fn derive_size_of_for_earlier_families_registers_computing_instances_and_specs() {
+    let base = checked(
+        &engine(),
+        r#"
+        inductive EarlyFlag where
+          | off | on
+        inductive EarlyOption (α : Type) where
+          | none | some (val : α)
+        class SizeOf (α : Sort u) where
+          sizeOf : α → Nat
+        namespace Measures
+        export _root_ (SizeOf)
+        end Measures
+    "#,
+    );
+    let result = checked(
+        &base,
+        r#"
+        deriving instance Measures.SizeOf for Bool, EarlyFlag, EarlyOption
+        theorem trueOne : SizeOf.sizeOf true = 1 := rfl
+        theorem flagOne : SizeOf.sizeOf EarlyFlag.on = 1 := rfl
+        theorem optionTwo : SizeOf.sizeOf (EarlyOption.some EarlyFlag.off) = 2 := rfl
+    "#,
+    );
+    for name in [
+        "Bool._sizeOf_inst",
+        "Bool.true.sizeOf_spec",
+        "EarlyFlag._sizeOf_1",
+        "EarlyFlag._sizeOf_inst",
+        "EarlyFlag.on.sizeOf_spec",
+        "EarlyOption._sizeOf_1",
+        "EarlyOption._sizeOf_inst",
+        "EarlyOption.some.sizeOf_spec",
+    ] {
+        assert!(result.environment().contains(&n(name)), "{name}");
+        assert!(!base.environment().contains(&n(name)), "{name}");
+    }
+    let duplicate = result
+        .admit_source_command(
+            b"deriving instance SizeOf for EarlyFlag",
+            &KVMap::new(),
+            limits(),
+        )
+        .expect_err("the generated helper already exists");
+    assert!(
+        matches!(duplicate, fln::EngineExecutionError::DuplicateName { name } if name == n("EarlyFlag._sizeOf_1"))
+    );
+}
+
+#[test]
+fn size_of_options_control_automatic_and_requested_generation() {
+    let result = checked(
+        &engine(),
+        r#"
+        class SizeOf (α : Sort u) where
+          sizeOf : α → Nat
+        set_option genSizeOf false in
+        inductive Later where
+          | val
+        set_option genSizeOfSpec false in
+        deriving instance SizeOf for Later
+        theorem valOne : SizeOf.sizeOf Later.val = 1 := rfl
+    "#,
+    );
+    assert!(result.environment().contains(&n("Later._sizeOf_inst")));
+    assert!(!result.environment().contains(&n("Later.val.sizeOf_spec")));
+}
+
+#[test]
+fn downstream_size_of_derivation_replays_with_scoped_options() {
+    let result = modules(
+        &engine(),
+        &[
+            (
+                "Main",
+                "module\nprelude\npublic import Measures\npublic theorem importedSize : SizeOf.sizeOf Old.on = 1 := by rfl",
+            ),
+            (
+                "Measures",
+                "module\nprelude\npublic import Early\npublic class SizeOf (α : Sort u) where\n  sizeOf : α → Nat\nset_option genSizeOfSpec false in\nderiving instance SizeOf for Old",
+            ),
+            (
+                "Early",
+                "module\nprelude\npublic inductive Old where\n  | off | on",
+            ),
+        ],
+    );
+    let env = result.checked.engine.environment();
+    assert!(env.contains(&n("Old._sizeOf_inst")));
+    assert!(env.contains(&n("importedSize")));
+    assert!(!env.contains(&n("Old.on.sizeOf_spec")));
+}

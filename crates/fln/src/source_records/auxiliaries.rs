@@ -306,11 +306,12 @@ impl Engine {
         // Vendored `Lean/Elab/MutualInductive.lean:1574-1575`:
         // `unless view0.isClass do mkSizeOfInstances view0.declName`.
         if !is_class {
-            batch = match self.finish_source_inductive_size_of(batch, options, limits)? {
-                Outcome::Complete(batch) => batch,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            };
+            batch =
+                match self.finish_source_inductive_size_of(batch, None, options, limits, scope)? {
+                    Outcome::Complete(batch) => batch,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
         }
         batch.result_logical_root = batch.engine.logical_root(options);
         Ok(Outcome::Complete(batch))
@@ -757,36 +758,85 @@ impl Engine {
     }
 
     /// Generate and admit `<first>._sizeOf_<k>`, `<I>._sizeOf_inst`, and
-    /// `<ctor>.sizeOf_spec` for newly admitted non-Prop safe inductive blocks
+    /// `<ctor>.sizeOf_spec` for new or explicitly requested non-Prop safe inductive blocks
     /// once `SizeOf` and arithmetic prelude constants exist in the environment
     /// (vendored `Lean/Meta/SizeOf.lean:492-530`).
-    fn finish_source_inductive_size_of(
+    pub(super) fn finish_source_inductive_size_of(
         &self,
         mut batch: DeclarationBatchAdmission,
+        target: Option<&Name>,
         options: &KVMap,
         limits: EngineAdmissionLimits,
+        scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
-        let blocks: Vec<_> = batch
-            .admissions
-            .iter()
-            .filter_map(|admission| match &admission.declaration {
-                Declaration::Inductive(block) => Some(block.types.clone()),
-                _ => None,
-            })
-            .collect();
-        for block in &blocks {
-            let defs = match fln_elab::source::size_of::generate_inductive_size_of_defs(
-                batch.engine.environment(),
-                block,
-                limits.kernel,
+        let enabled = |option| {
+            let option = Name::from_components([option]);
+            scope
+                .options
+                .get_bool(&option, options.get_bool(&option, true))
+        };
+        if !enabled("genSizeOf") {
+            return Ok(Outcome::Complete(batch));
+        }
+        let blocks = if let Some(target) = target {
+            let env = batch.engine.environment();
+            let Some(ConstantInfo::Induct(inductive)) = env.find(target) else {
+                return Err(EngineExecutionError::UnexpectedPublication {
+                    detail: "SizeOf deriving needs its checked inductive target",
+                });
+            };
+            let budget = fln_elab::records::RecordBudget::default();
+            if inductive.is_unsafe
+                || is_prop_former(inductive, budget.max_nodes)
+                    .map_err(|error| frontend(SourceInferenceError::Auxiliary(error)))?
+            {
+                return Ok(Outcome::Complete(batch));
+            }
+            // The admitted family owns mutual membership and recursor order.
+            let mut block = Vec::with_capacity(inductive.all.len());
+            for name in &inductive.all {
+                let Some(ConstantInfo::Induct(member)) = env.find(name) else {
+                    return Err(EngineExecutionError::UnexpectedPublication {
+                        detail: "missing member of the checked SizeOf mutual block",
+                    });
+                };
+                block.push(member.clone());
+            }
+            if let Some(name) = fln_elab::source::size_of::existing_generated_name(
+                env,
+                &block,
+                enabled("genSizeOfSpec"),
             ) {
-                Ok(Some(defs)) => defs,
-                Ok(None) => continue,
-                Err(error) => {
-                    return Err(EngineExecutionError::Frontend(
-                        DefinitionFrontendError::Elaborate(error),
-                    ));
+                return Err(EngineExecutionError::DuplicateName { name });
+            }
+            vec![block]
+        } else {
+            batch
+                .admissions
+                .iter()
+                .filter_map(|admission| match &admission.declaration {
+                    Declaration::Inductive(block) => Some(block.types.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        for block in &blocks {
+            let defs = match elaboration_outcome(
+                fln_elab::source::size_of::generate_inductive_size_of_defs(
+                    batch.engine.environment(),
+                    block,
+                    limits.kernel,
+                ),
+            )? {
+                Outcome::Complete(Some(defs)) => defs,
+                Outcome::Complete(None) if target.is_some() => {
+                    return Err(EngineExecutionError::NotImplemented {
+                        feature: "explicit SizeOf derivation requires a supported recursor and field sizes",
+                    });
                 }
+                Outcome::Complete(None) => continue,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
             if defs.declarations.is_empty() {
                 continue;
@@ -827,18 +877,25 @@ impl Engine {
             batch.admissions.extend(successor.admissions);
             batch.engine = successor.engine;
 
-            let specs = match fln_elab::source::size_of::generate_inductive_size_of_specs(
-                batch.engine.environment(),
-                block,
-                limits.kernel,
-            ) {
-                Ok(Some(specs)) => specs,
-                Ok(None) => continue,
-                Err(error) => {
-                    return Err(EngineExecutionError::Frontend(
-                        DefinitionFrontendError::Elaborate(error),
-                    ));
+            if !enabled("genSizeOfSpec") || block.iter().all(|family| family.ctors.is_empty()) {
+                continue;
+            }
+            let specs = match elaboration_outcome(
+                fln_elab::source::size_of::generate_inductive_size_of_specs(
+                    batch.engine.environment(),
+                    block,
+                    limits.kernel,
+                ),
+            )? {
+                Outcome::Complete(Some(specs)) => specs,
+                Outcome::Complete(None) if target.is_some() => {
+                    return Err(EngineExecutionError::NotImplemented {
+                        feature: "explicit SizeOf derivation requires checked specifications for all constructors",
+                    });
                 }
+                Outcome::Complete(None) => continue,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
             if specs.declarations.is_empty() {
                 continue;

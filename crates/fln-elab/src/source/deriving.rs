@@ -126,6 +126,20 @@ pub enum HandlerPublication {
     Proof,
 }
 
+/// SizeOf needs staged admission: its constructor proofs use the instance
+/// registered by the first stage. Dispatch on the resolved class identity.
+pub fn is_size_of_handler(
+    handler: &Name,
+    environment: &Environment,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<bool, NatDefinitionElabError> {
+    Ok(
+        Context::scoped(environment, kernel, scope)?.resolve_source_name(handler)?
+            == Some(named("SizeOf")),
+    )
+}
+
 /// Resolve aliases exactly as the handler dispatcher does before selecting
 /// which generated bodies need a checked private implementation. Hashable
 /// deliberately hides its auxiliary function even in an exposed section.

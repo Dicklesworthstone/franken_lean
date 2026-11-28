@@ -1630,7 +1630,33 @@ impl Engine {
         // target group. The caller publishes only this complete successor;
         // failure of any later helper, target, or handler drops the prefix.
         for handler in handlers {
+            let size_of =
+                match elaboration_outcome(fln_elab::source::deriving::is_size_of_handler(
+                    handler,
+                    batch.engine.environment(),
+                    limits.kernel,
+                    scope,
+                ))? {
+                    Outcome::Complete(size_of) => size_of,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
             for target in targets {
+                if size_of {
+                    batch = match self.finish_source_inductive_size_of(
+                        batch,
+                        Some(&target.name),
+                        options,
+                        limits,
+                        scope,
+                    )? {
+                        Outcome::Complete(batch) => batch,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    batch.result_logical_root = batch.engine.logical_root(options);
+                    continue;
+                }
                 let derived = match elaboration_outcome(
                     fln_elab::source::deriving::elaborate_handler_with_names(
                         handler,

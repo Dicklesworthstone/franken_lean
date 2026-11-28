@@ -149,6 +149,30 @@ fn size_of_spec_name(ctor_name: &Name) -> Name {
     Name::str(ctor_name.clone(), "sizeOf_spec")
 }
 
+/// The fixed declaration names an explicit request would add. Automatic
+/// generation can skip unavailable auxiliaries during bootstrap. An explicit
+/// command must instead report a collision in the ordinary source error class.
+pub fn existing_generated_name(
+    env: &Environment,
+    block: &[InductiveVal],
+    include_specs: bool,
+) -> Option<Name> {
+    let first = &block.first()?.base.name;
+    let functions = (1..=block.len()).map(|index| size_of_fn_name(first, index));
+    let instances = block
+        .iter()
+        .map(|family| size_of_inst_name(&family.base.name));
+    let specs = block
+        .iter()
+        .filter(|_| include_specs)
+        .flat_map(|family| &family.ctors)
+        .map(size_of_spec_name);
+    functions
+        .chain(instances)
+        .chain(specs)
+        .find(|name| env.contains(name))
+}
+
 fn params_with_inst_as_implicit(params: &[LocalDecl]) -> Vec<LocalDecl> {
     params
         .iter()
