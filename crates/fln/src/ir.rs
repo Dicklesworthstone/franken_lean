@@ -1810,10 +1810,11 @@ struct SourceUseBinding {
     value: SourceUse,
 }
 
-/// The pin folds addition/append constants and neutral elements, but neither
-/// operation can erase a dynamic operand. This smaller analysis follows that
-/// exact dependency law through lets. Other named calls retain their refusal:
-/// e.g. `Nat.mul x 0` may erase x before the pin chooses its `_redArg` entry.
+/// Addition and append preserve dependencies even when their literal operands
+/// fold. Other admitted native arithmetic and comparison operations require
+/// two independently proven original runtime parameters (including plain let
+/// aliases), so ConstantFold cannot silently erase an exported source slot.
+/// Specializable calls such as `Nat.mul x 0` continue to refuse.
 struct SourceUses<'a, 'b> {
     environment: &'a crate::Environment,
     arity: usize,
@@ -1984,6 +1985,8 @@ impl SourceUses<'_, '_> {
             "Nat.mul",
             "Nat.div",
             "Nat.mod",
+            "Nat.gcd",
+            "Nat.pow",
             "Nat.land",
             "Nat.lor",
             "Nat.xor",
@@ -2016,6 +2019,12 @@ impl SourceUses<'_, '_> {
             "Mul.mul",
             "instHMul",
             "instMulNat",
+            "HPow.hPow",
+            "Pow.pow",
+            "NatPow.pow",
+            "instHPow",
+            "instPowNat",
+            "instNatPowNat",
             "HDiv.hDiv",
             "Div.div",
             "instHDiv",
@@ -2192,6 +2201,7 @@ impl SourceUses<'_, '_> {
             ("HAdd.hAdd", "Nat.add"),
             ("HSub.hSub", "Nat.sub"),
             ("HMul.hMul", "Nat.mul"),
+            ("HPow.hPow", "Nat.pow"),
             ("HDiv.hDiv", "Nat.div"),
             ("HMod.hMod", "Nat.mod"),
             ("HAnd.hAnd", "Nat.land"),
