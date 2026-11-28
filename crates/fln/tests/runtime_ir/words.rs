@@ -531,3 +531,113 @@ fn the_pin_executes_source_hash_exports_with_checked_word_adapters() {
         }
     }).unwrap().join().unwrap();
 }
+
+#[test]
+fn the_pin_executes_multiargument_string_length_exports_and_preserves_heap_inputs() {
+    let Some(lean) = reference_required() else {
+        return;
+    };
+    let library = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| lean.parent().unwrap().parent().unwrap().join("lib/lean"));
+    let stack = 64 * 1024 * 1024;
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || {
+            // Use the actual checked String models and externally imported
+            // attributes, not handwritten approximations of their ABI.
+            let base = imported_strings(&library, stack, "Init.Data.String.Length");
+            let options = KVMap::new();
+            let original_root = base.logical_root(&options);
+            for (label, native, expression, application, heap_call, reduced) in [
+                (
+                    "scalar-length",
+                    "String.length",
+                    "fun s n => Nat.add (String.length s) n",
+                    "(compiled \"Hi\" 40, compiled \"λ🙂\" 40)",
+                    "compiled saved 40",
+                    false,
+                ),
+                (
+                    "byte-length",
+                    "String.utf8ByteSize",
+                    "fun s n => Nat.add (String.utf8ByteSize s) n",
+                    "(compiled \"Hi\" 40, compiled \"λ🙂\" 36)",
+                    "compiled saved 36",
+                    false,
+                ),
+                (
+                    "discarded-length",
+                    "String.length",
+                    "fun s n => let ignored := String.length s; n",
+                    "(compiled \"Hi\" 42, compiled \"λ🙂\" 42)",
+                    "compiled saved 42",
+                    true,
+                ),
+            ] {
+                let ty = "String -> Nat -> Nat";
+                let source = format!("def compiled : {ty} := {expression}");
+                let (declaration, checked) = checked_definition(&base, &source);
+                let mut no_execution = EngineExecutionLimits::new(Budget::for_stack_bytes(stack));
+                no_execution.vm.max_steps = 0;
+                let compiled = ir::compile_source_definition(
+                    &base, declaration, &options, no_execution, CompileLimits::default()
+                )
+                .unwrap_or_else(|error| panic!("{label}: {error:?}"))
+                .into_complete()
+                .unwrap();
+                assert_definition_admission(&base, &checked, &compiled, &options);
+                assert_eq!(base.logical_root(&options), original_root);
+                assert_eq!(
+                    compiled.module.decls.iter().any(|decl| {
+                        decl.name() == &name("compiled._redArg")
+                    }),
+                    reduced,
+                    "{label}: exact source ReduceArity"
+                );
+                if !reduced {
+                    assert!(compiled.module.decls.iter().any(|declaration| {
+                        let IrDecl::Function { body, .. } = declaration else { return false };
+                        body.bodies().iter().any(|body| body.stmts.iter().any(|stmt| {
+                            matches!(stmt, IrStmt::VDecl {
+                                expr: IrExpr::Fap { function, .. }, ..
+                            } if function == &name(native))
+                        }))
+                    }), "{label}: native length call must survive");
+                }
+                let dir = directory(label);
+                std::fs::write(
+                    dir.join("NativeIrCase.lean"),
+                    format!("module\npublic opaque compiled : {ty} := {expression}\n"),
+                ).unwrap();
+                assert_probe(
+                    Command::new(&lean).current_dir(&dir)
+                        .args(["-j", "1", "-o", "NativeIrCase.olean", "NativeIrCase.lean"])
+                        .output().unwrap(),
+                    &dir, "compile", ""
+                );
+                let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
+                std::fs::write(dir.join("heap-input.txt"), "λ🙂").unwrap();
+                let probe = RuntimeProbe {
+                    ty, application, entry: "compiled", check_meta: false,
+                    higher_universe: false, heap_call: Some(heap_call),
+                };
+                let expected = "(42, 42)\n(42, 42)\n(42, \"λ🙂\")";
+                assert_probe(
+                    consume_word_ir(&lean, &dir, "original", &probe),
+                    &dir, "original", expected
+                );
+                std::fs::write(
+                    dir.join("NativeIrCase.ir"),
+                    encode(&compiled.module, &original)
+                ).unwrap();
+                assert_probe(
+                    consume_word_ir(&lean, &dir, "native", &probe),
+                    &dir, "native", expected
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

@@ -1944,38 +1944,58 @@ impl SourceUses<'_, '_> {
         Ok(())
     }
 
-    /// Literal folding can erase operands of Nat.mul/sub/div/bitwise operations
-    /// before ReduceArity chooses the exported calling convention. Accept these
-    /// operators only when both arguments are distinct original source slots:
-    /// no literal, computed let, or synthesized constant can masquerade as a
-    /// parameter that the pinned compiler will later discard.
+    /// Resolve only syntactically unchanged source slots and their plain let
+    /// aliases. A matching dependency mask is not a proof that ConstantFold
+    /// leaves a value dynamic: x - x could become zero before ReduceArity.
+    fn original_parameter(
+        &mut self,
+        argument: &fln_core::expr::Expr,
+        locals: &[SourceUseBinding],
+    ) -> Result<usize> {
+        use fln_core::expr::ExprNode;
+        let argument = source_without_metadata(argument, self.meter)?;
+        let ExprNode::BVar { idx } = argument.node() else {
+            return Err(unsupported("specializable source arithmetic"));
+        };
+        let offset = (*idx as usize)
+            .checked_add(1)
+            .ok_or(CompileError::Limit)?;
+        let index = locals
+            .len()
+            .checked_sub(offset)
+            .ok_or_else(|| unsupported("open source arithmetic"))?;
+        locals[index]
+            .origin
+            .ok_or_else(|| unsupported("specializable source arithmetic"))
+    }
+
+    /// Folding-sensitive binary operators need two distinct runtime inputs.
+    /// A literal, computed local or repeated original slot cannot claim this
+    /// proof, even when its source syntax contains multiple BVars.
     fn dynamic_parameters(
         &mut self,
         arguments: &[&fln_core::expr::Expr; 2],
         locals: &[SourceUseBinding],
     ) -> Result<()> {
-        use fln_core::expr::ExprNode;
-        let mut positions = [0_usize; 2];
-        for (i, argument) in arguments.iter().enumerate() {
-            let argument = source_without_metadata(argument, self.meter)?;
-            let ExprNode::BVar { idx } = argument.node() else {
-                return Err(unsupported("specializable source arithmetic"));
-            };
-            let offset = (*idx as usize)
-                .checked_add(1)
-                .ok_or(CompileError::Limit)?;
-            let index = locals
-                .len()
-                .checked_sub(offset)
-                .ok_or_else(|| unsupported("open source arithmetic"))?;
-            positions[i] = locals[index]
-                .origin
-                .ok_or_else(|| unsupported("specializable source arithmetic"))?;
-        }
-        if positions[0] == positions[1] {
+        let left = self.original_parameter(arguments[0], locals)?;
+        let right = self.original_parameter(arguments[1], locals)?;
+        if left == right {
             return Err(unsupported("specializable source arithmetic"));
         }
         Ok(())
+    }
+
+    fn unary_primitive(name: &Name) -> bool {
+        [
+            "Nat.pred",
+            "Nat.log2",
+            "String.length",
+            "String.Internal.length",
+            "String.utf8ByteSize",
+            "String.Internal.isEmpty",
+        ]
+        .iter()
+        .any(|label| name == &Name::from_components(label.split('.')))
     }
 
     fn primitive(name: &Name) -> bool {
@@ -2170,6 +2190,28 @@ impl SourceUses<'_, '_> {
             };
             expression = arguments.into_iter().fold(next, Expr::app);
         }
+    }
+
+    fn unary_argument<'e>(
+        &mut self,
+        expression: &'e fln_core::expr::Expr,
+        locals: &[SourceUseBinding],
+    ) -> Result<Option<&'e fln_core::expr::Expr>> {
+        use fln_core::expr::ExprNode;
+        let Some((head, [argument])) = source_spine::<1>(expression, self.meter)? else {
+            return Ok(None);
+        };
+        let ExprNode::Const { name, levels } = head.node() else {
+            return Ok(None);
+        };
+        if !levels.is_empty() || !Self::unary_primitive(name) {
+            return Ok(None);
+        }
+        // All admitted unary rows are pure. Their pinned literal folders can
+        // remove a constant argument, never an unchanged dynamic source slot.
+        self.original_parameter(argument, locals)?;
+        self.native(name)?;
+        Ok(Some(argument))
     }
 
     fn binary_arguments<'e>(
@@ -2400,6 +2442,9 @@ impl SourceUses<'_, '_> {
                 Ok(used)
             }
             ExprNode::App { .. } => {
+                if let Some(argument) = self.unary_argument(expression, locals)? {
+                    return self.value(argument, locals, depth + 1);
+                }
                 if let Some(arguments) = self.binary_arguments(expression, locals)? {
                     let mut used = self.empty(true)?;
                     let mut discardable = true;
