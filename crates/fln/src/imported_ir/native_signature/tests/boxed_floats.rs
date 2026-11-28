@@ -369,6 +369,48 @@ fn boxed_float_unsigned_conversions_truncate_saturate_and_round_at_destination_w
 }
 
 #[test]
+fn boxed_float_signed_conversions_saturate_and_preserve_negative_carrier_bits() {
+    for (family, float) in [("Float", IrType::Float), ("Float32", IrType::Float32)] {
+        for (word, carrier, width) in [
+            ("Int8", IrType::UInt8, 8),
+            ("Int16", IrType::UInt16, 16),
+            ("Int32", IrType::UInt32, 32),
+            ("Int64", IrType::UInt64, 64),
+            ("ISize", IrType::USize, usize::BITS),
+        ] {
+            let minimum_bits = 1u64 << (width - 1);
+            let maximum = minimum_bits - 1;
+            let mask = maximum | minimum_bits;
+            let bound = minimum_bits as f64;
+            for (input, expected) in [
+                (-42.875, (-42i64 as u64) & mask),
+                (42.875, 42),
+                (-0.0, 0),
+                (-bound, minimum_bits),
+                (bound, maximum),
+                (f64::NEG_INFINITY, minimum_bits),
+                (f64::INFINITY, maximum),
+                (f64::NAN, 0),
+            ] {
+                let bits = if float == IrType::Float {
+                    input.to_bits()
+                } else {
+                    u64::from((input as f32).to_bits())
+                };
+                let compiled = compiled_closure(
+                    family,
+                    &format!("to{word}"),
+                    float.clone(),
+                    carrier.clone(),
+                    &[bits],
+                );
+                assert_bits(&compiled, &carrier, expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn boxed_float_math_preserves_owned_numerics_and_binary_argument_order() {
     for (family, ty) in [("Float", IrType::Float), ("Float32", IrType::Float32)] {
         let bits = |value: f64| {
@@ -557,6 +599,26 @@ fn float_closure_contracts_reject_changed_abi_and_unreviewed_operations() {
     }
 }
 
+fn float_prototypes(module: &str) -> BTreeSet<String> {
+    if let Some(family) = module.strip_prefix("SInt/") {
+        return ["Int8", "Int16", "Int32", "Int64", "ISize"]
+            .map(|word| format!("{family}.to{word}"))
+            .into_iter()
+            .collect();
+    }
+    let mut wanted: BTreeSet<_> = OPERATIONS
+        .map(|operation| format!("{module}.{operation}"))
+        .into_iter()
+        .collect();
+    for word in ["UInt8", "UInt16", "UInt32", "UInt64", "USize"] {
+        wanted.extend([format!("{module}.to{word}"), format!("{word}.to{module}")]);
+    }
+    if module == "Float32" {
+        wanted.extend(["Float.toFloat32".to_owned(), "Float32.toFloat".to_owned()]);
+    }
+    wanted
+}
+
 #[test]
 fn pinned_float_native_prototypes_match_boxed_and_unboxed_contracts() {
     let Some(library) = std::env::var_os("FLN_REFERENCE_LIB") else {
@@ -567,21 +629,12 @@ fn pinned_float_native_prototypes_match_boxed_and_unboxed_contracts() {
         eprintln!("SKIP: native float prototypes require FLN_REFERENCE_LIB");
         return;
     };
-    for family in ["Float", "Float32"] {
+    for family in ["Float", "Float32", "SInt/Float", "SInt/Float32"] {
         let path = std::path::Path::new(&library).join(format!("Init/Data/{family}.ir"));
         let bytes = std::fs::read(&path).unwrap();
         fln_olean::pin::check_pinned_header(&bytes).unwrap();
         let module = crate::decode_ir_artifact(&bytes, 32 * 1024 * 1024).unwrap();
-        let mut wanted: BTreeSet<_> = OPERATIONS
-            .map(|operation| format!("{family}.{operation}"))
-            .into_iter()
-            .collect();
-        for word in ["UInt8", "UInt16", "UInt32", "UInt64", "USize"] {
-            wanted.extend([format!("{family}.to{word}"), format!("{word}.to{family}")]);
-        }
-        if family == "Float32" {
-            wanted.extend(["Float.toFloat32".to_owned(), "Float32.toFloat".to_owned()]);
-        }
+        let wanted = float_prototypes(family);
         let mut raw = BTreeSet::new();
         let mut boxed = BTreeSet::new();
         for declaration in module.decls {

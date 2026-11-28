@@ -36,7 +36,7 @@ pub(super) fn signature(
         .or_else(|| string(row))
         .or_else(|| word(row))
         .or_else(|| signed_words::review(row))
-        .or_else(|| float_unsigned_conversion(row))
+        .or_else(|| float_word_conversion(row))
         .or_else(|| floating(row))
         .or_else(|| floating_math(row))
         .or_else(|| float_array(row))
@@ -326,20 +326,38 @@ fn float_array(row: &GeneratedExternRow) -> Option<Review> {
     })
 }
 
-/// The pinned float modules declare conversions in both namespaces. The raw
-/// carriers differ by width, including USize whose closure interface is TObject.
-fn float_unsigned_conversion(row: &GeneratedExternRow) -> Option<Review> {
+/// Float and SInt modules both publish conversions. Signed word results use
+/// the matching unsigned IR type to carry their two's-complement bits.
+fn float_word_conversion(row: &GeneratedExternRow) -> Option<Review> {
     macro_rules! conversion {
         ($source:ident, $target:ident, $symbol:literal, $module:ident) => {
+            conversion!(
+                $source,
+                $target,
+                $symbol,
+                $target,
+                concat!("Init.Data.", stringify!($module))
+            )
+        };
+        ($source:ident, $target:ident, $symbol:literal, signed $carrier:ident) => {
+            conversion!(
+                $source,
+                $target,
+                $symbol,
+                $carrier,
+                concat!("Init.Data.SInt.", stringify!($source))
+            )
+        };
+        ($source:ident, $target:ident, $symbol:literal, $carrier:ident, $module:expr) => {
             Review {
                 name: concat!(stringify!($source), ".to", stringify!($target)),
                 symbol: concat!("lean_", $symbol),
-                module: concat!("Init.Data.", stringify!($module)),
+                module: $module,
                 kind: "opaque",
                 ownership: "abi((a: value) -> value)",
                 signature: PrimitiveSignature {
                     parameters: &[IrType::$source],
-                    result: &IrType::$target,
+                    result: &IrType::$carrier,
                     exact_borrowed: None,
                 },
             }
@@ -366,6 +384,16 @@ fn float_unsigned_conversion(row: &GeneratedExternRow) -> Option<Review> {
         "extern:UInt64.toFloat32" => conversion!(UInt64, Float32, "uint64_to_float32", Float32),
         "extern:Float32.toUSize" => conversion!(Float32, USize, "float32_to_usize", Float32),
         "extern:USize.toFloat32" => conversion!(USize, Float32, "usize_to_float32", Float32),
+        "extern:Float.toInt8" => conversion!(Float, Int8, "float_to_int8", signed UInt8),
+        "extern:Float.toInt16" => conversion!(Float, Int16, "float_to_int16", signed UInt16),
+        "extern:Float.toInt32" => conversion!(Float, Int32, "float_to_int32", signed UInt32),
+        "extern:Float.toInt64" => conversion!(Float, Int64, "float_to_int64", signed UInt64),
+        "extern:Float.toISize" => conversion!(Float, ISize, "float_to_isize", signed USize),
+        "extern:Float32.toInt8" => conversion!(Float32, Int8, "float32_to_int8", signed UInt8),
+        "extern:Float32.toInt16" => conversion!(Float32, Int16, "float32_to_int16", signed UInt16),
+        "extern:Float32.toInt32" => conversion!(Float32, Int32, "float32_to_int32", signed UInt32),
+        "extern:Float32.toInt64" => conversion!(Float32, Int64, "float32_to_int64", signed UInt64),
+        "extern:Float32.toISize" => conversion!(Float32, ISize, "float32_to_isize", signed USize),
         _ => return None,
     })
 }
