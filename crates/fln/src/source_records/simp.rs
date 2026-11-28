@@ -376,6 +376,73 @@ impl Engine {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
+        if source_owned
+            && registration.reverse
+            && registration.scope != source_simp::named::AttributeScope::Local
+        {
+            let auxiliaries = source_simp::export::prepare_reversed_auxiliaries(
+                checked.engine.environment(),
+                name,
+            )
+            .map_err(metadata_error)?;
+            if !auxiliaries.is_empty() {
+                // The shared source path validated the inverse selection, but
+                // its original, unoriented proof cannot be exported. Replace
+                // only this staged suffix with ordinary admitted auxiliaries;
+                // the named wrapper below retains the inverse origin.
+                checked.engine.environment = checked
+                    .engine
+                    .environment()
+                    .reset_extension_from(self.environment(), &source_simp::export::journal_name())
+                    .map_err(|_| metadata_error(source_simp::SimpSetError::Malformed))?;
+                for auxiliary in auxiliaries {
+                    let Declaration::Thm(theorem) = &auxiliary.declaration else {
+                        return Err(EngineExecutionError::UnexpectedPublication {
+                            detail: "a reversed named simp auxiliary must be a theorem",
+                        });
+                    };
+                    let aux_name = theorem.base.name.clone();
+                    if !auxiliary.existing {
+                        let admitted = match checked.engine.admit_declaration(
+                            auxiliary.declaration,
+                            options,
+                            limits,
+                        )? {
+                            Outcome::Complete(admitted) => admitted,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        };
+                        checked.engine = admitted.engine.clone();
+                        checked.admissions.push(admitted);
+                    }
+                    checked.engine.environment =
+                        match elaboration_outcome(source_simp::defeq::infer_generated(
+                            checked.engine.environment(),
+                            &aux_name,
+                            limits.kernel,
+                        ))? {
+                            Outcome::Complete(environment) => environment,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        };
+                    checked.engine.environment = source_simp::register_proof(
+                        checked.engine.environment(),
+                        name,
+                        &aux_name,
+                        registration.priority,
+                    )
+                    .map_err(metadata_error)?;
+                }
+            }
+        }
         let (environment, local) = source_simp::named::capture(
             self.environment(),
             checked.engine.environment(),

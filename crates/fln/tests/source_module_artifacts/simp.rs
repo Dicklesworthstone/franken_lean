@@ -1636,9 +1636,11 @@ fn method_specs_simp_attribute_persists_without_entering_default_simp() {
 
 #[test]
 fn named_simp_rules_survive_source_imports_and_physical_artifacts_with_scope() {
+    // An opaque carrier keeps the proof non-reflexive without introducing
+    // Init-dependent derived SizeOf simp registrations into this fixture.
     let rules = format!(
         "prelude\n{EQUALITY}\
-         inductive N where | z | s : N -> N\n\
+         axiom N : Type\n\
          axiom f : N -> N\n\
          axiom g : N -> N\n\
          axiom f_law (x : N) : Eq (f x) x\n\
@@ -1738,10 +1740,95 @@ fn named_simp_rules_survive_source_imports_and_physical_artifacts_with_scope() {
 }
 
 #[test]
+fn named_simp_reversed_rules_survive_native_and_reference_artifacts() {
+    with_pinned_simp(|fixture| {
+        // Reversal must use the genuine checked Eq.symm. The small synthetic
+        // equality fixture intentionally provides no substitute for it.
+        let rules = "prelude\nimport Init.SimpLemmas\n\
+                     axiom N : Type\n\
+                     axiom h : N -> N\n\
+                     axiom h_law (x : N) : Eq x (h x)\n\
+                     @[method_specs_simp ← 850] theorem h_rule (x : N) : Eq x (h x) := h_law x\n\
+                     attribute [method_specs_simp ← 850] h_rule\n";
+        let main = "prelude\nimport Rules\n\
+                    theorem source_reverse_use (x : N) : Eq (h (h x)) x := by simp only [method_specs_simp]\n";
+        let built = build(
+            &fixture.engine,
+            &[("Main", main), ("Rules", rules)],
+            OleanWriteBudget::default(),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+        let rule_artifact = built
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.name == name("Rules"))
+            .unwrap();
+        let decoded = metadata(&rule_artifact.bytes);
+        assert!(decoded.simps.is_empty());
+        let [first, repeated] = decoded.method_specs_simps.as_slice() else {
+            panic!("both reversed named registration events must persist");
+        };
+        let proofs = [first, repeated].map(|entry| {
+            assert_eq!(entry.scope, None);
+            let SimpKind::Theorem(theorem) = &entry.kind else {
+                panic!("reversal must retain an admitted equality proof");
+            };
+            assert_eq!(theorem.origin, name("h_rule"));
+            assert_eq!(theorem.priority, 850);
+            assert!(theorem.origin_reverse);
+            assert!(theorem.post);
+            &theorem.proof
+        });
+        assert_eq!(
+            proofs[0], proofs[1],
+            "repeated registration must reuse the historical oriented proof"
+        );
+
+        let loaded = fixture.import(&built);
+        let active = simp::named::read(
+            loaded.engine.environment(),
+            &fln_elab::source::scope::SourceScope::default(),
+            &name("method_specs_simp"),
+        )
+        .unwrap();
+        let mut matching = active
+            .iter()
+            .filter(|entry| entry.rule.declaration == name("h_rule"));
+        let imported = matching.next().unwrap();
+        assert!(
+            matching.next().is_none(),
+            "repeated registration must retain exactly one active h_rule"
+        );
+        assert_eq!(imported.rule.priority, 850);
+        assert!(imported.post);
+        assert!(imported.rule.proof.is_some());
+        assert!(
+            !imported.rule.reverse,
+            "the imported proof is already oriented and must not be reversed twice"
+        );
+        accepted(
+            &loaded.engine,
+            "theorem imported_reverse_use (x : N) : Eq (h (h x)) x := by simp only [method_specs_simp]",
+        );
+        refused(
+            &loaded.engine,
+            "theorem no_reverse_default_leak (x : N) : Eq (h (h x)) x := by simp",
+        );
+        aliases::reference_import(
+            &built,
+            "prelude\nimport Main\ntheorem reference_reverse_use (x : N) : Eq (h (h x)) x := by simp only [method_specs_simp]",
+            true,
+        );
+    });
+}
+
+#[test]
 fn named_simp_erase_does_not_remove_an_imported_modules_persistent_registration() {
     let rules = format!(
         "prelude\n{EQUALITY}\
-         inductive N where | z | s : N -> N\n\
+         axiom N : Type\n\
          axiom f : N -> N\n\
          axiom f_law (x : N) : Eq (f x) x\n\
          @[method_specs_simp] theorem f_rule (x : N) : Eq (f x) x := f_law x\n"

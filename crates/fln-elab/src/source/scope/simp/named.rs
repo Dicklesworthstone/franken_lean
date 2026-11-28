@@ -590,6 +590,65 @@ fn validate_journal(env: &Environment) -> Result<(), SimpSetError> {
     Ok(())
 }
 
+/// Recover previously registered source auxiliary candidates even after their
+/// default-journal suffix has been captured by a named set. Historical scoped
+/// and pre/post rows all participate; imported proof references alone do not
+/// establish source ownership. The caller must still match each admitted
+/// theorem's full type and universe parameters to the requested auxiliary.
+pub(in crate::source::scope::simp) fn auxiliary_proofs(
+    env: &Environment,
+    origin: &Name,
+    mut work: impl FnMut(usize) -> Result<(), SimpSetError>,
+) -> Result<Vec<Name>, SimpSetError> {
+    let expected = descriptor();
+    let Some(state) = env.extension(&expected.name) else {
+        return Ok(Vec::new());
+    };
+    if state.descriptor != expected {
+        return Err(SimpSetError::Malformed);
+    }
+    check_journal_capacity(state.len(), state.payload_bytes())?;
+    // Charge all wrappers before decoding or validating any potentially large
+    // name/snapshot. Unrelated origins still consume the caller's scan budget.
+    for entry in state.entries() {
+        work(1)?;
+        work(entry.payload.len())?;
+    }
+    let records = records(env)?;
+    read_entries(
+        env,
+        records
+            .iter()
+            .enumerate()
+            .map(|(i, (row, validation))| (i, row.payload, *validation)),
+    )?;
+    let mut seen = BTreeSet::new();
+    let mut proofs = Vec::new();
+    for (index, (row, validation)) in records.into_iter().enumerate() {
+        if !row.payload.starts_with(PROOF_SNAPSHOT_MAGIC) {
+            continue;
+        }
+        let JournalEntry::Add {
+            entry,
+            snapshot: Some(_),
+        } = decode_entry(row.payload, index)?
+        else {
+            return Err(SimpSetError::Malformed);
+        };
+        if &entry.declaration != origin {
+            continue;
+        }
+        let proof = entry.proof.ok_or(SimpSetError::Malformed)?;
+        if matches!(validation.find(&proof), Some(ConstantInfo::Thm(_)))
+            && matches!(env.find(&proof), Some(ConstantInfo::Thm(_)))
+            && seen.insert(proof.clone())
+        {
+            proofs.push(proof);
+        }
+    }
+    Ok(proofs)
+}
+
 /// Namespace names remain visible to open-scoped resolution even when no
 /// declaration happens to use the same namespace.
 pub fn namespaces(env: &Environment) -> Result<BTreeSet<Name>, SimpSetError> {

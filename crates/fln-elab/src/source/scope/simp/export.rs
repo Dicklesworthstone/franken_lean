@@ -11,7 +11,7 @@ use std::sync::Arc;
 mod keys;
 mod preprocess;
 mod theorems;
-pub use preprocess::prepare_auxiliaries;
+pub use preprocess::{prepare_auxiliaries, prepare_reversed_auxiliaries};
 
 pub fn journal_name() -> Name {
     descriptor().name
