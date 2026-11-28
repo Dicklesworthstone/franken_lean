@@ -625,13 +625,20 @@ fn heterogeneous_type_indices_are_not_synthesized_by_reduction() {
 }
 
 #[test]
-fn singleton_data_is_not_treated_as_a_k_proposition() {
+fn singleton_data_reduces_on_a_typed_local_and_preserves_other_neutrals() {
     let mut txn = transaction();
     let declaration = inductive_declaration(
         &InductiveSpec {
             name: name("Datum"),
             level_params: Vec::new(),
-            parameters: Vec::new(),
+            parameters: vec![fln_elab::lctx::LocalDecl {
+                id: FVarId(name("n")),
+                user_name: name("n"),
+                type_: nat(),
+                value: None,
+                binder_info: BinderInfo::Default,
+                index: 0,
+            }],
             indices: Vec::new(),
             constructors: vec![ConstructorSpec {
                 name: name("only"),
@@ -644,17 +651,44 @@ fn singleton_data_is_not_treated_as_a_k_proposition() {
     )
     .unwrap();
     txn.env = publish(txn.env.clone(), declaration);
-    let p = local(&mut txn, "d", constant("Datum"));
-    let term = app(
-        Expr::const_(name("Datum.rec"), vec![Level::one()]),
-        [lam(constant("Datum"), nat()), number(31), p],
-    );
+    let datum_type = |index| Expr::app(constant("Datum"), number(index));
+    let eliminate = |major| {
+        app(
+            Expr::const_(name("Datum.rec"), vec![Level::one()]),
+            [number(7), lam(datum_type(7), nat()), number(31), major],
+        )
+    };
+    // Data uses structure eta, independently of the singleton-Prop K flag.
+    let Some(fln_env::constants::ConstantInfo::Rec(rec)) = txn.env.find(&name("Datum.rec")) else {
+        panic!("missing admitted recursor");
+    };
+    assert!(!rec.k);
+    let datum = local(&mut txn, "d", datum_type(7));
     let before = txn.clone();
-    assert!(matches!(
-        txn.unify(&term, &number(31), budget()),
-        Err(UnificationError::Deferred(_))
-    ));
+    txn.unify(&eliminate(datum), &number(31), budget()).unwrap();
     unchanged(&txn, &before);
+
+    let wrong = local(&mut txn, "n", nat());
+    let wrong_parameter = local(&mut txn, "other", datum_type(8));
+    let unknown = hole(
+        &mut txn,
+        "dHole",
+        datum_type(7),
+        MetavarKind::SyntheticOpaque,
+    );
+    for major in [
+        wrong,
+        wrong_parameter,
+        Expr::mvar(unknown.clone()),
+        Expr::fvar(FVarId(name("absent"))),
+    ] {
+        let before = txn.clone();
+        assert!(matches!(
+            txn.unify(&eliminate(major), &number(31), budget()),
+            Err(UnificationError::Deferred(_))
+        ));
+        unchanged(&txn, &before);
+    }
 }
 
 #[test]

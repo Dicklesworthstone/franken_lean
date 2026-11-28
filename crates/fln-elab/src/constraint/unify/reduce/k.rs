@@ -1,7 +1,9 @@
-//! Nullary singleton-Prop elimination without assigning the major proof.
+//! Guarded reductions for nullary singleton recursors.
 //!
-//! The admitted recursor's K flag is necessary, not a substitute for matching
-//! its indices. Reconstruct the actual major domain from its telescope and
+//! Singleton-Prop elimination requires the recursor's K flag and matching indices.
+//! A nonrecursive, index-free, zero-field data family can also eta-expand a
+//! typed local major to its sole constructor (the pin's `to_cnstr_when_structure`).
+//! Reconstruct the actual major domain from its telescope and
 //! compare it with the instantiated constructor result using the caller's
 //! reduction policy. This is a sufficient conversion rule, never an
 //! index-unification or proof-synthesis heuristic.
@@ -23,19 +25,21 @@ pub(super) struct Comparison {
 }
 
 impl Engine<'_> {
-    pub(super) fn k_candidate(
+    pub(super) fn nullary_candidate(
         &mut self,
         rec_head: &Expr,
         recursor: &RecursorVal,
         arguments: &[Expr],
+        locals: &LocalContext,
     ) -> Result<Option<Candidate>, UnificationError> {
         self.meter.node()?;
-        if !recursor.k
-            || recursor.is_unsafe
+        if recursor.is_unsafe
             || recursor.all.len() != 1
             || recursor.num_motives != 1
             || recursor.num_minors != 1
             || recursor.rules.len() != 1
+            || recursor.rules[0].nfields != 0
+            || (!recursor.k && recursor.num_indices != 0)
         {
             return Ok(None);
         }
@@ -68,19 +72,14 @@ impl Engine<'_> {
             || ctor.induct != family.base.name
             || ctor.num_params != family.num_params
             || ctor.num_fields != 0
-            || rule.nfields != 0
             || ctor.base.level_params != family.base.level_params
         {
             return Ok(None);
         }
-        // K is only available to a proposition, not arbitrary singleton data.
         let mut result_sort = &family.base.type_;
         while let ExprNode::ForallE { body, .. } = result_sort.node() {
             self.meter.node()?;
             result_sort = body;
-        }
-        if !matches!(result_sort.node(), ExprNode::Sort { level } if level.is_zero()) {
-            return Ok(None);
         }
         for _ in &family.base.level_params {
             self.meter.node()?;
@@ -95,6 +94,45 @@ impl Engine<'_> {
             &levels[1..]
         } else {
             return Ok(None);
+        };
+        let local_guard = if recursor.k {
+            if !matches!(result_sort.node(), ExprNode::Sort { level } if level.is_zero()) {
+                return Ok(None);
+            }
+            None
+        } else {
+            if family.is_rec
+                || family.is_reflexive
+                || family.base.name != recursor.all[0]
+                || ctor.base.name != rule.ctor
+                || ctor.cidx != 0
+            {
+                return Ok(None);
+            }
+            let ExprNode::FVar { id } = arguments[arguments.len() - major - 1].node() else {
+                return Ok(None);
+            };
+            let Some(local) = locals.find(id) else {
+                return Ok(None);
+            };
+            // Classify the *instantiated* sort: PUnit.{1} is data while
+            // PUnit.{0} is a proposition, and an unsolved level decides neither.
+            let sort = crate::universe::parameters::instantiate(
+                || self.meter.node(),
+                || UnificationError::ExpressionScope,
+                result_sort,
+                &family_parameters,
+                family_levels,
+            )?;
+            if !matches!(sort.node(), ExprNode::Sort { level } if level.is_never_zero()) {
+                return Ok(None);
+            }
+            let mut expected = Expr::const_(family.base.name.clone(), family_levels.to_vec());
+            for parameter in arguments.iter().rev().take(count(recursor.num_params)?) {
+                self.meter.node()?;
+                expected = Expr::app(expected, parameter.clone());
+            }
+            Some((expected, local.type_.clone()))
         };
         self.scan(&recursor.base.type_)?;
         let mut telescope = crate::universe::parameters::instantiate(
@@ -146,9 +184,14 @@ impl Engine<'_> {
             self.meter.node()?;
             result = Expr::app(result, argument.clone());
         }
-        Ok(Some(Candidate {
-            pending: vec![(major_domain, constructor_result)],
-            result,
-        }))
+        let mut pending = vec![(major_domain, constructor_result.clone())];
+        if let Some((expected, local_type)) = local_guard {
+            // Compare at the caller's transparency without assigning holes.
+            // Both the rule's constructor and the local must have this exact
+            // family (including its parameters and universe instantiation).
+            pending.push((constructor_result, expected.clone()));
+            pending.push((expected, self.instantiate(&local_type)?));
+        }
+        Ok(Some(Candidate { pending, result }))
     }
 }

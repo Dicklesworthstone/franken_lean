@@ -527,3 +527,34 @@ fn downstream_size_of_derivation_replays_with_scoped_options() {
     assert!(env.contains(&n("importedSize")));
     assert!(!env.contains(&n("Old.on.sizeOf_spec")));
 }
+
+#[test]
+fn nullary_structure_recursor_computes_on_a_local_in_term_reflexivity() {
+    let result = checked(
+        &engine(),
+        r#"
+        class SizeOf (α : Sort u) where
+          sizeOf : α → Nat
+        deriving instance SizeOf for PUnit, Bool
+        abbrev SmallUnit := PUnit.{1}
+        theorem unitSize (u : SmallUnit) : SizeOf.sizeOf u = 1 := (rfl)
+        def fixedResult : SmallUnit → Nat | .unit => 7
+        theorem fixedResult_eq (u : SmallUnit) : fixedResult u = 7 := rfl
+    "#,
+    );
+    for source in [
+        "theorem wrongSize (u : SmallUnit) : SizeOf.sizeOf u = 2 := rfl",
+        "theorem stuckEnum (b : Bool) : SizeOf.sizeOf b = 1 := rfl",
+    ] {
+        assert!(
+            result
+                .check_source_files(
+                    &[source.as_bytes()],
+                    &KVMap::new(),
+                    SourceCheckLimits::new(limits())
+                )
+                .is_err(),
+            "{source}"
+        );
+    }
+}
