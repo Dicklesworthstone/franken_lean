@@ -1623,6 +1623,7 @@ impl Engine {
                 .map_err(|error| defeq_error(&tag_module, &reflexivity::journal_name(), error))?;
         for (&index, report) in order.iter().zip(&mut reports) {
             let before = activation.environment().clone();
+            let mut module_instances = BTreeSet::new();
             if report.structures != 0 {
                 cancelled!("source-olean/structure");
                 let rows = match structures::module(
@@ -1704,6 +1705,7 @@ impl Engine {
                         },
                     )
                     .map_err(|error| registry_error(&report.module, &row.declaration, error))?;
+                module_instances.insert(row.declaration);
             }
             for _ in 0..report.defaults {
                 cancelled!("source-olean/default");
@@ -2165,14 +2167,18 @@ impl Engine {
                         reducibility::error(&report.module, &row.declaration, error)
                     })?;
             }
-            // Abbrev kernel hints do not imply a reducible attribute. Restore
-            // this module's absent-attribute defaults after explicit statuses
-            // and before header validators consult its transparency policy.
-            // Markers cannot override explicit core or extra entries.
+            // Restore the same absent-attribute defaults as source admission:
+            // ordinary non-partial definitions and Abbrev-hinted helpers need
+            // known semireducible defaults; data instances keep their separate
+            // implicit-reducibility effect. Abbrev hints alone do not imply a
+            // reducible attribute. Markers cannot override explicit core or
+            // extra entries already activated above.
             for constant in &checked.modules[index].decoded.constants {
                 cancelled!("source-olean/reducibility-default");
                 if let ConstantInfo::Defn(definition) = constant
-                    && definition.hints == fln_env::constants::ReducibilityHints::Abbrev
+                    && (definition.hints == fln_env::constants::ReducibilityHints::Abbrev
+                        || (definition.safety != DefinitionSafety::Partial
+                            && !module_instances.contains(&definition.base.name)))
                     && activation.environment().find(&definition.base.name) == Some(constant)
                 {
                     activation = activation

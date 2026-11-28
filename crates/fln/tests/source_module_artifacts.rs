@@ -1,6 +1,7 @@
 //! The Lake export consumes checked module deltas, never a seeded snapshot.
 #![forbid(unsafe_code)]
 
+use fln::source_check::modules::imported::SourceOleanImportLimits;
 use fln::source_check::modules::{
     SourceModuleBuild, SourceModuleBuildError, SourceModuleCheckError, SourceModuleCheckLimits,
 };
@@ -111,9 +112,53 @@ fn artifacts_are_separate_importable_deltas_rechecked_by_both_engines() {
     assert_eq!(loaded.engine.environment().len(), 2);
     assert!(loaded.engine.environment().contains(&name("identity")));
     assert!(loaded.engine.environment().contains(&name("use")));
+    for declaration in [name("identity"), name("use")] {
+        assert_eq!(
+            fln_elab::reducibility::known_status(loaded.engine.environment(), &declaration)
+                .unwrap(),
+            None,
+        );
+        assert_eq!(
+            fln::Environment::decl_content_digest(
+                loaded.engine.environment().find(&declaration).unwrap()
+            ),
+            fln::Environment::decl_content_digest(
+                result
+                    .checked
+                    .checked
+                    .engine
+                    .environment()
+                    .find(&declaration)
+                    .unwrap()
+            ),
+        );
+    }
+    // The council path above rechecks declarations. Source import additionally
+    // restores elaboration metadata, including absent-attribute reducibility
+    // defaults, before its full environment root can match source checking.
+    let imported = initial
+        .import_olean_modules_for_source(
+            &inputs,
+            &[name("Main")],
+            &KVMap::new(),
+            SourceOleanImportLimits::new(OleanCheckLimits::new(
+                1024 * 1024,
+                limits().source.admission.kernel,
+            )),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    for declaration in [name("identity"), name("use")] {
+        assert_eq!(
+            fln_elab::reducibility::known_status(imported.engine.environment(), &declaration)
+                .unwrap(),
+            Some(fln_elab::reducibility::Reducibility::Semireducible),
+        );
+    }
     assert_eq!(
-        loaded.engine.logical_root(&KVMap::new()),
-        result.checked.checked.result_logical_root
+        imported.engine.logical_root(&KVMap::new()),
+        result.checked.checked.result_logical_root,
     );
 }
 
