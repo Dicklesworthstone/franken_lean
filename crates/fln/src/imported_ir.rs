@@ -1115,16 +1115,10 @@ fn inspect_body(
                     } else {
                         check_type(name, ty)?;
                     }
-                    if matches!(ty, IrType::Float | IrType::Float32) {
-                        match expr {
-                            fln_olean::ir::IrExpr::Lit(fln_olean::ir::IrLit::Num(_)) => {
-                                return Err(unsupported(name, "floating numeric literal"));
-                            }
-                            fln_olean::ir::IrExpr::Ctor { .. } => {
-                                return Err(unsupported(name, "floating constructor"));
-                            }
-                            _ => {}
-                        }
+                    if matches!(ty, IrType::Float | IrType::Float32)
+                        && matches!(expr, fln_olean::ir::IrExpr::Ctor { .. })
+                    {
+                        return Err(unsupported(name, "floating constructor"));
                     }
                     if let fln_olean::ir::IrExpr::Box { ty, .. } = expr {
                         check_type(name, ty)?;

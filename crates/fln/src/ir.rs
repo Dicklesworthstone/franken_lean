@@ -6,7 +6,7 @@
 //! This is not the source declaration's unboxed/exported ABI, nor a certificate
 //! of kernel admission or faithful byte identity. Module publication must bind
 //! the entry and additional names to its own checked declaration/ABI contract.
-//! `compile_source_definition` additionally exports closed Nat/String/Bool,
+//! `compile_source_definition` additionally exports closed Nat/String/Bool/Float/Float32,
 //! fieldless enums and closed data with Nat/String/Bool or direct self fields, under
 //! their source names and the pin's object/scalar conventions. Boolean fields
 //! use the same packed-byte layout as their persisted compiler metadata.
@@ -1136,6 +1136,16 @@ fn compile_body(
     result
 }
 
+/// The source profile's native scalars and their pinned boxed carriers.
+/// Float32 owns an object just like Float; its narrow payload is not a tag.
+fn source_scalar_box(ty: &IrType) -> Option<IrType> {
+    match ty {
+        IrType::UInt8 => Some(IrType::Tagged),
+        IrType::Float | IrType::Float32 => Some(IrType::Object),
+        _ => None,
+    }
+}
+
 fn boxed_wrapper(declaration: &IrDecl, meter: &mut Budget) -> Result<IrDecl> {
     let IrDecl::Function {
         name,
@@ -1153,12 +1163,12 @@ fn boxed_wrapper(declaration: &IrDecl, meter: &mut Budget) -> Result<IrDecl> {
     for p in params {
         args.push(if p.ty == IrType::Erased {
             IrArg::Erased
-        } else if p.ty == IrType::UInt8 {
+        } else if source_scalar_box(&p.ty).is_some() {
             let x = next;
             next = next.checked_add(1).ok_or(CompileError::Limit)?;
             stmts.push(IrStmt::VDecl {
                 x,
-                ty: IrType::UInt8,
+                ty: p.ty.clone(),
                 expr: IrExpr::Unbox { x: p.x },
             });
             IrArg::Var(x)
@@ -1177,7 +1187,9 @@ fn boxed_wrapper(declaration: &IrDecl, meter: &mut Budget) -> Result<IrDecl> {
         },
     });
     for p in params {
-        if p.borrow {
+        // The boxed adapter owns float inputs, while its native scalar callee
+        // only reads their payloads. Release those owners after the call.
+        if p.borrow || source_scalar_box(&p.ty) == Some(IrType::Object) {
             stmts.push(IrStmt::Dec {
                 x: p.x,
                 n: 1,
@@ -1186,13 +1198,13 @@ fn boxed_wrapper(declaration: &IrDecl, meter: &mut Budget) -> Result<IrDecl> {
             });
         }
     }
-    let returned = if *result == IrType::UInt8 {
+    let returned = if let Some(boxed) = source_scalar_box(result) {
         meter.charge(1)?;
         stmts.push(IrStmt::VDecl {
             x: next,
-            ty: IrType::Tagged,
+            ty: boxed,
             expr: IrExpr::Box {
-                ty: IrType::UInt8,
+                ty: result.clone(),
                 x: called,
             },
         });
@@ -1208,19 +1220,13 @@ fn boxed_wrapper(declaration: &IrDecl, meter: &mut Budget) -> Result<IrDecl> {
                 borrow: false,
                 ty: if p.ty == IrType::Erased {
                     IrType::TObject
-                } else if p.ty == IrType::UInt8 {
-                    IrType::Tagged
                 } else {
-                    p.ty.clone()
+                    source_scalar_box(&p.ty).unwrap_or_else(|| p.ty.clone())
                 },
                 ..p.clone()
             })
             .collect(),
-        result: if *result == IrType::UInt8 {
-            IrType::Tagged
-        } else {
-            result.clone()
-        },
+        result: source_scalar_box(result).unwrap_or_else(|| result.clone()),
         body: IrBody {
             stmts,
             terminal: Box::new(IrTerminal::Ret(IrArg::Var(returned))),
@@ -1602,7 +1608,13 @@ fn source_boolean_case<'a>(
             return Err(unsupported("source Boolean case motive"));
         };
         let result = normalized_source_type(body, environment, ingress, meter)?;
-        source_carrier(&result, environment, &mut constructor_fields, meter)?;
+        source_carrier(
+            &result,
+            environment,
+            ingress,
+            &mut constructor_fields,
+            meter,
+        )?;
         return Ok(Some([condition, no, yes]));
     }
     let Some((head, [ty, proposition, decision, yes, no])) = source_spine::<5>(expression, meter)?
@@ -1615,7 +1627,13 @@ fn source_boolean_case<'a>(
         return Ok(None);
     }
     let result = normalized_source_type(ty, environment, ingress, meter)?;
-    source_carrier(&result, environment, &mut constructor_fields, meter)?;
+    source_carrier(
+        &result,
+        environment,
+        ingress,
+        &mut constructor_fields,
+        meter,
+    )?;
     let Some((equality, [boolean, condition, truth])) = source_spine::<3>(proposition, meter)?
     else {
         return Ok(None);
@@ -1828,6 +1846,7 @@ struct SourceUses<'a, 'b> {
     externs: Option<fln_elab::externs::ExternTable>,
     replacements: Option<fln_elab::implemented_by::ImplementedByTable>,
     natives: std::collections::BTreeSet<Name>,
+    float_model_checked: bool,
 }
 
 impl SourceUses<'_, '_> {
@@ -1943,7 +1962,27 @@ impl SourceUses<'_, '_> {
         );
         self.meter.charge(visited)?;
         if result.map_err(Self::ingress_error)?.is_none() {
-            return Err(unsupported("unproved source operation contract"));
+            if !Self::floating(name) {
+                return Err(unsupported("unproved source operation contract"));
+            }
+            if !self.float_model_checked {
+                let mut visited = 0;
+                limits.max_nodes = limits
+                    .max_nodes
+                    .min(usize::try_from(self.meter.0).unwrap_or(usize::MAX));
+                let matches = crate::source_intrinsics::float::matches(
+                    self.environment,
+                    &mut self.externs,
+                    &mut self.replacements,
+                    &mut visited,
+                    limits,
+                );
+                self.meter.charge(visited)?;
+                if !matches.map_err(Self::ingress_error)? {
+                    return Err(unsupported("unproved source operation contract"));
+                }
+                self.float_model_checked = true;
+            }
         }
         self.natives.insert(name.clone());
         Ok(())
@@ -1962,9 +2001,7 @@ impl SourceUses<'_, '_> {
         let ExprNode::BVar { idx } = argument.node() else {
             return Err(unsupported("specializable source arithmetic"));
         };
-        let offset = (*idx as usize)
-            .checked_add(1)
-            .ok_or(CompileError::Limit)?;
+        let offset = (*idx as usize).checked_add(1).ok_or(CompileError::Limit)?;
         let index = locals
             .len()
             .checked_sub(offset)
@@ -1990,6 +2027,11 @@ impl SourceUses<'_, '_> {
         Ok(())
     }
 
+    fn floating(name: &Name) -> bool {
+        let family = name.parent();
+        family == Name::from_components(["Float"]) || family == Name::from_components(["Float32"])
+    }
+
     fn unary_primitive(name: &Name) -> bool {
         [
             "Nat.pred",
@@ -1998,6 +2040,16 @@ impl SourceUses<'_, '_> {
             "String.Internal.length",
             "String.utf8ByteSize",
             "String.Internal.isEmpty",
+            "Float.neg",
+            "Float.toBits",
+            "Float.toUInt32",
+            "Float.toUInt64",
+            "Float.toFloat32",
+            "Float32.neg",
+            "Float32.toBits",
+            "Float32.toUInt32",
+            "Float32.toUInt64",
+            "Float32.toFloat",
         ]
         .iter()
         .any(|label| name == &Name::from_components(label.split('.')))
@@ -2022,6 +2074,16 @@ impl SourceUses<'_, '_> {
             "String.append",
             "String.decEq",
             "String.Internal.isPrefixOf",
+            "Float.add",
+            "Float.sub",
+            "Float.mul",
+            "Float.div",
+            "Float.beq",
+            "Float32.add",
+            "Float32.sub",
+            "Float32.mul",
+            "Float32.div",
+            "Float32.beq",
         ]
         .iter()
         .any(|label| name == &Name::from_components(label.split('.')))
@@ -2030,6 +2092,9 @@ impl SourceUses<'_, '_> {
     fn nonerasing_primitive(name: &Name) -> bool {
         name == &Name::from_components(["Nat", "add"])
             || name == &Name::from_components(["String", "append"])
+            // The pin has no Float folders. IEEE x - x and x * 0 must retain
+            // their operands, including NaNs, infinities and signed zeros.
+            || Self::floating(name)
     }
 
     fn dictionary_name(name: &Name) -> bool {
@@ -2086,6 +2151,14 @@ impl SourceUses<'_, '_> {
             "Append.append",
             "instHAppendOfAppend",
             "instAppendString",
+            "instAddFloat",
+            "instSubFloat",
+            "instMulFloat",
+            "instDivFloat",
+            "instAddFloat32",
+            "instSubFloat32",
+            "instMulFloat32",
+            "instDivFloat32",
         ]
         .iter()
         .any(|label| name == &Name::from_components(label.split('.')))
@@ -2214,9 +2287,11 @@ impl SourceUses<'_, '_> {
         if !levels.is_empty() || !Self::unary_primitive(name) {
             return Ok(None);
         }
-        // All admitted unary rows are pure. Their pinned literal folders can
-        // remove a constant argument, never an unchanged dynamic source slot.
-        self.original_parameter(argument, locals)?;
+        // The pin has no floating-point literal folders. The other admitted
+        // unary rows require an unchanged dynamic slot to survive folding.
+        if !Self::floating(name) {
+            self.original_parameter(argument, locals)?;
+        }
         self.native(name)?;
         Ok(Some(argument))
     }
@@ -2265,16 +2340,35 @@ impl SourceUses<'_, '_> {
             (name == &Name::from_components(operator.split('.')))
                 .then(|| Name::from_components(implementation.split('.')))
         });
-        let Some(primitive) = primitive else {
+        let Some(mut primitive) = primitive else {
             return Ok(None);
         };
-        let carrier = if primitive == Name::from_components(["String", "append"]) {
+        let normalized = [
+            normalized_source_type(a, self.environment, self.ingress, self.meter)?,
+            normalized_source_type(b, self.environment, self.ingress, self.meter)?,
+            normalized_source_type(result, self.environment, self.ingress, self.meter)?,
+        ];
+        let mut carrier = if primitive == Name::from_components(["String", "append"]) {
             Name::from_components(["String"])
         } else {
             Name::from_components(["Nat"])
         };
+        if let ExprNode::Const { name, levels } = normalized[0].node()
+            && levels.is_empty()
+            && (name == &Name::from_components(["Float"])
+                || name == &Name::from_components(["Float32"]))
+        {
+            let operation = ["add", "sub", "mul", "div"]
+                .into_iter()
+                .find(|operation| primitive == Name::from_components(["Nat", *operation]));
+            let Some(operation) = operation else {
+                return Err(unsupported("source floating-point operator"));
+            };
+            carrier = name.clone();
+            primitive = Name::str(carrier.clone(), operation);
+        }
         if levels.len() != 3
-            || [a, b, result].iter().any(|ty| {
+            || normalized.iter().any(|ty| {
                 !matches!(ty.node(), ExprNode::Const { name, levels }
                     if name == &carrier && levels.is_empty())
             })
@@ -2669,7 +2763,8 @@ fn source_parameter_uses(
 ) -> Result<Vec<bool>> {
     match simple_source_parameter_uses(value, arity, environment, ingress, meter) {
         Err(CompileError::Unsupported {
-            what: "specializable source call"
+            what:
+                "specializable source call"
                 | "parameter-dependent source initializer"
                 | "specializable Boolean source case",
         }) => SourceUses {
@@ -2680,6 +2775,7 @@ fn source_parameter_uses(
             externs: None,
             replacements: None,
             natives: std::collections::BTreeSet::new(),
+            float_model_checked: false,
         }
         .parameters(value),
         result => result,
@@ -2819,11 +2915,52 @@ fn source_data_default(
     )))
 }
 
+fn check_source_float(
+    name: &Name,
+    environment: &crate::Environment,
+    ingress: fln_comp::ingress::IngressLimits,
+    meter: &mut Budget,
+) -> Result<()> {
+    use fln_core::expr::ExprNode;
+    use fln_core::level::Level;
+    use fln_env::constants::ConstantInfo;
+
+    meter.charge(1)?;
+    // This is exactly the bounded seed's scalar type declaration. A record
+    // named Float cannot acquire a native ABI through its spelling alone.
+    if matches!(environment.find(name), Some(ConstantInfo::Axiom(value))
+        if !value.is_unsafe && value.base.level_params.is_empty()
+            && matches!(value.base.type_.node(), ExprNode::Sort { level }
+                if level == &Level::one()))
+    {
+        return Ok(());
+    }
+    let mut visited = 0;
+    let mut limits = ingress;
+    limits.max_nodes = limits
+        .max_nodes
+        .min(usize::try_from(meter.0).unwrap_or(usize::MAX));
+    let matches = crate::source_intrinsics::float::matches(
+        environment,
+        &mut None,
+        &mut None,
+        &mut visited,
+        limits,
+    );
+    meter.charge(visited)?;
+    match matches {
+        Ok(true) => Ok(()),
+        Err(error) if error.is_resource_exhaustion() => Err(CompileError::Limit),
+        _ => Err(unsupported("source floating-point model")),
+    }
+}
+
 // Walk source types before erasure. In particular, a proof/type argument must
 // not disappear and silently change the exported source calling convention.
 fn source_carrier(
     ty: &fln_core::expr::Expr,
     environment: &crate::Environment,
+    ingress: fln_comp::ingress::IngressLimits,
     constructor_fields: &mut Vec<SourceConstructor>,
     meter: &mut Budget,
 ) -> Result<IrType> {
@@ -2844,6 +2981,18 @@ fn source_carrier(
             }
             ExprNode::Const { name, levels } if levels.is_empty() && name == &boolean => {
                 IrType::UInt8
+            }
+            ExprNode::Const { name, levels }
+                if levels.is_empty()
+                    && (name == &Name::from_components(["Float"])
+                        || name == &Name::from_components(["Float32"])) =>
+            {
+                check_source_float(name, environment, ingress, meter)?;
+                if name == &Name::from_components(["Float32"]) {
+                    IrType::Float32
+                } else {
+                    IrType::Float
+                }
             }
             ExprNode::Const { name, levels } if levels.is_empty() => {
                 let layout = source_data_layout(name, environment, meter)?
@@ -2900,7 +3049,13 @@ fn source_signature(
                 let carrier = if erased {
                     IrType::Erased
                 } else {
-                    source_carrier(binder_type, environment, &mut constructor_fields, meter)?
+                    source_carrier(
+                        binder_type,
+                        environment,
+                        ingress,
+                        &mut constructor_fields,
+                        meter,
+                    )?
                 };
                 let borrow = if let Some(owned) =
                     recursive_parameters.and_then(|parameters| parameters.owned.as_ref())
@@ -2936,7 +3091,9 @@ fn source_signature(
                 ty = body;
             }
             ExprNode::MData { expr, .. } => ty = expr,
-            _ => break source_carrier(ty, environment, &mut constructor_fields, meter)?,
+            _ => {
+                break source_carrier(ty, environment, ingress, &mut constructor_fields, meter)?;
+            }
         }
     };
     if params.len() != erasures.len() {
@@ -2979,6 +3136,11 @@ fn source_signature(
                     args.push(ReducedArgument::Erased);
                 } else if function_parameters[index] {
                     return Err(unsupported("unused higher-order source parameter"));
+                } else if matches!(param.ty, IrType::Float | IrType::Float32) {
+                    args.push(ReducedArgument::Literal(
+                        IrLit::Num(IrNat::Small(0)),
+                        param.ty.clone(),
+                    ));
                 } else if let Some(default) =
                     source_data_default(parameter_types[index], environment, meter)?
                 {
@@ -3020,15 +3182,15 @@ fn source_signature(
 
 /// ExplicitBoxing.requiresBoxedVersion at the pin: scalar values, borrowed
 /// parameters and void slots need an owned object bridge, as do over-wide
-/// closures. The checked source path refuses extern implementations. UInt8 is
-/// the only scalar admitted by this source profile; Tagged is already boxed.
+/// closures. The checked source path refuses extern implementations. Float and
+/// Float32 require owned object boxes; UInt8 uses Tagged, which is already boxed.
 fn requires_source_boxed(params: &[IrParam], result: &IrType, inferred: bool) -> bool {
     (!params.is_empty()
         && (!inferred
-            || *result == IrType::UInt8
-            || params
-                .iter()
-                .any(|param| param.borrow || matches!(param.ty, IrType::UInt8 | IrType::Void))))
+            || source_scalar_box(result).is_some()
+            || params.iter().any(|param| {
+                param.borrow || source_scalar_box(&param.ty).is_some() || param.ty == IrType::Void
+            })))
         || params.len() > fln_rt::abi::CLOSURE_MAX_ARGS
 }
 
@@ -3061,8 +3223,8 @@ fn export_source(
         closure
     } else {
         // Closure application takes boxed operands, while the source-facing
-        // Boolean or enum entry takes UInt8. Keep that boundary explicit in both
-        // directions; the internal FIR program remains entirely boxed.
+        // scalar entry takes UInt8, Float or Float32. Keep that boundary explicit
+        // in both directions; the internal FIR program remains entirely boxed.
         let mut args = Vec::new();
         for p in &signature.params {
             if p.borrow {
@@ -3080,14 +3242,14 @@ fn export_source(
             }
             args.push(if p.ty == IrType::Erased {
                 IrArg::Erased
-            } else if p.ty == IrType::UInt8 {
+            } else if let Some(boxed) = source_scalar_box(&p.ty) {
                 let x = next;
                 next = next.checked_add(1).ok_or(CompileError::Limit)?;
                 stmts.push(IrStmt::VDecl {
                     x,
-                    ty: IrType::Tagged,
+                    ty: boxed,
                     expr: IrExpr::Box {
-                        ty: IrType::UInt8,
+                        ty: p.ty.clone(),
                         x: p.x,
                     },
                 });
@@ -3103,19 +3265,31 @@ fn export_source(
             ty: if signature.result == IrType::UInt8 {
                 IrType::TObject
             } else {
-                signature.result.clone()
+                source_scalar_box(&signature.result).unwrap_or_else(|| signature.result.clone())
             },
             expr: IrExpr::Ap { x: closure, args },
         });
         result
     };
-    let returned = if signature.result == IrType::UInt8 {
+    let returned = if let Some(boxed) = source_scalar_box(&signature.result) {
         meter.charge(1)?;
         stmts.push(IrStmt::VDecl {
             x: next,
-            ty: IrType::UInt8,
+            ty: signature.result.clone(),
             expr: IrExpr::Unbox { x: returned },
         });
+        if boxed == IrType::Object {
+            meter.charge(1)?;
+            // Application returns one owned box. A nullary value producer's
+            // borrowed cache result acquired that owner above. Neither owner
+            // survives after its scalar payload has been returned to the ABI.
+            stmts.push(IrStmt::Dec {
+                x: returned,
+                n: 1,
+                checked: true,
+                persistent: false,
+            });
+        }
         next
     } else {
         returned
@@ -3308,8 +3482,9 @@ pub fn compile_definition(
 }
 
 /// Export a checked definition under its source name and source argument count.
-/// Runtime types are closed arrows over Nat/String/Bool and checked closed data
-/// (including higher-order arguments), using the pin's object/scalar parameters.
+/// Runtime types are closed arrows over Nat/String/Bool/Float/Float32 and checked
+/// closed data (including higher-order arguments), using the pin's object/scalar
+/// parameters. Both floating widths own heap boxes at every boxed boundary.
 /// Transparent type aliases may expose those same carriers and telescopes;
 /// opaque types and unsupported normalized representations remain refused.
 /// Data has 1..=244 constructors with Nat/String/Bool or direct self fields and
@@ -3321,8 +3496,10 @@ pub fn compile_definition(
 /// A runtime carrier depending on a source type parameter remains unsupported.
 /// Source arrows require an explicit lambda telescope. Multiple arguments allow
 /// opaque calls through source parameters and checked Nat.add/String.append
-/// expressions, including their ordinary notation and dependency-preserving
-/// let bindings. Other specializable calls, ambiguous Boolean reductions and
+/// and floating-point arithmetic, including ordinary notation and
+/// dependency-preserving let bindings. Floating operations keep repeated and
+/// computed operands because the pin has no folders for them. Other
+/// specializable calls, ambiguous Boolean reductions and
 /// unused higher-order arguments refuse instead of guessing a `_redArg` ABI.
 /// The source signature is projected from the same declaration submitted
 /// unchanged to both checkers; success requires their admission and complete
@@ -3410,6 +3587,7 @@ fn recursive_source_wrapper(
     definition: &mut fln_env::constants::DefinitionVal,
     normalized_type: &fln_core::expr::Expr,
     environment: &crate::Environment,
+    ingress: fln_comp::ingress::IngressLimits,
     meter: &mut Budget,
 ) -> Result<usize> {
     use fln_core::expr::{Expr, ExprNode};
@@ -3424,7 +3602,13 @@ fn recursive_source_wrapper(
         // narrower fieldless boundary. Ordinary exports also support payloads;
         // the recursive dependency analysis does not yet support those fields.
         let mut constructor_fields = Vec::new();
-        source_carrier(expression, environment, &mut constructor_fields, meter)?;
+        source_carrier(
+            expression,
+            environment,
+            ingress,
+            &mut constructor_fields,
+            meter,
+        )?;
         meter.charge(constructor_fields.len())?;
         if constructor_fields
             .iter()
@@ -3623,7 +3807,8 @@ pub(crate) fn compile_checked_source_definition(
         let arity = recursive_source_wrapper(
             definition.to_mut(),
             &normalized_type,
-            engine.environment(),
+            &executable_environment,
+            engine_limits.ingress,
             &mut meter,
         )
         .map_err(DefinitionCompileError::Ir)?;
@@ -3655,12 +3840,18 @@ pub(crate) fn compile_checked_source_definition(
             DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error))
         })?;
     meter.charge(work).map_err(DefinitionCompileError::Ir)?;
+    // Imported public headers may hide the bodies that establish scalar and
+    // operator contracts. Inspect only the existing checked runtime overlay;
+    // source type normalization and erasure above stay in the logical world.
+    let signature_runtime = engine.runtime_environment(ingress).map_err(|error| {
+        DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error))
+    })?;
     let signature = source_signature(
         &definition,
         &normalized_type,
         &erasures,
         recursive_parameters.as_ref(),
-        engine.environment(),
+        &signature_runtime.environment,
         ingress,
         &mut meter,
     )
@@ -3746,13 +3937,19 @@ fn compile_definition_impl(
                     DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error))
                 })?;
             meter.charge(work).map_err(DefinitionCompileError::Ir)?;
+            // Contract checks need the same private implementations that
+            // executable preparation uses, without exposing them to admission
+            // or to the logical source type normalization above.
+            let signature_runtime = engine.runtime_environment(ingress).map_err(|error| {
+                DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error))
+            })?;
             Some(
                 source_signature(
                     definition,
                     &normalized_type,
                     &erasures,
                     None,
-                    engine.environment(),
+                    &signature_runtime.environment,
                     ingress,
                     &mut meter,
                 )
@@ -4189,7 +4386,13 @@ mod tests {
                                 Float
                             }
                         }
-                        1 => forged.result = if valid.result == Float { Float32 } else { Float },
+                        1 => {
+                            forged.result = if valid.result == Float {
+                                Float32
+                            } else {
+                                Float
+                            }
+                        }
                         2 => forged.argument_ownership[0] = Borrowed,
                         3 => forged.result_ownership = flbc::ResultOwnership::Owned,
                         4 => forged.effect = fir::EffectClass::Io,

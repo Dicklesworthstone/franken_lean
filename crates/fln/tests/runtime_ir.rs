@@ -3,6 +3,8 @@
 
 #[path = "runtime_ir/aliases.rs"]
 mod aliases;
+#[path = "runtime_ir/floats.rs"]
+mod floats;
 #[path = "runtime_ir/words.rs"]
 mod words;
 

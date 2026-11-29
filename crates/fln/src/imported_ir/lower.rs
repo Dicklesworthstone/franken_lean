@@ -128,6 +128,8 @@ pub(super) fn compile(
                         IrExpr::Lit(IrLit::Num(_)) | IrExpr::Ctor { .. } => {
                             if let Some(wide) = wide_scalar(ty) {
                                 insert_helper(&mut helper_natives, wide.of_nat)?;
+                            } else if *ty == IrType::Float {
+                                insert_helper(&mut helper_natives, "UInt64.ofNat")?;
                             }
                         }
                         _ => {}
@@ -269,6 +271,7 @@ pub(super) fn compile(
         capture_operands: 0,
         packed_operands: 0,
         packed_scalar_bytes: 0,
+        floating_literal_bytes: 0,
         global_slots,
         tag_independent_guards: normalization.tag_independent_guards.clone(),
     };
@@ -563,6 +566,7 @@ struct Tables {
     capture_operands: usize,
     packed_operands: usize,
     packed_scalar_bytes: usize,
+    floating_literal_bytes: usize,
     global_slots: BTreeMap<Name, usize>,
     tag_independent_guards: BTreeMap<Name, BTreeSet<u64>>,
 }
@@ -737,6 +741,46 @@ impl<'a> Builder<'a> {
             &Name::from_components(wide.of_nat.split('.')),
             vec![value],
         )
+    }
+
+    fn floating_literal(&mut self, block: BlockId, ty: &IrType, n: &IrNat) -> Result<ValueId> {
+        use fln_vm::scientific::{ScientificFloatWidth, scientific_float_bits};
+
+        let limbs = match n {
+            IrNat::Small(value) => std::slice::from_ref(value),
+            IrNat::Big(limbs) => limbs.as_slice(),
+        };
+        self.tables.scope_work(limbs.len().saturating_add(1))?;
+        self.tables.floating_literal_bytes = self
+            .tables
+            .floating_literal_bytes
+            .saturating_add(limbs.len().saturating_mul(std::mem::size_of::<u64>()));
+        let max_bytes = self.tables.limits.fir.max_literal_bytes;
+        if self.tables.floating_literal_bytes > max_bytes {
+            return Err(IrExecutionError::Limit("floating numeric literal bytes"));
+        }
+        let width = if *ty == IrType::Float32 {
+            ScientificFloatWidth::Float32
+        } else {
+            ScientificFloatWidth::Float
+        };
+        // The pinned IR interpreter calls Float[32].ofNat. That definition
+        // retains only the top 64 Nat bits before rounding and scaling; a
+        // direct host cast or decimal parse can therefore give another value.
+        let bits = scientific_float_bits(
+            limbs,
+            false,
+            &[],
+            width,
+            max_bytes / std::mem::size_of::<u64>(),
+        )
+        .map_err(|_| IrExecutionError::Limit("floating numeric literal conversion"))?;
+        let argument = if *ty == IrType::Float32 {
+            EntryArgument::Float32Bits(bits as u32)
+        } else {
+            EntryArgument::FloatBits(bits)
+        };
+        self.argument_literal(block, &argument)
     }
 
     fn canonicalize_wide(
@@ -1160,6 +1204,8 @@ impl<'a> Builder<'a> {
             IrExpr::Lit(IrLit::Num(n)) => {
                 if let Some(wide) = wide_scalar(ty) {
                     self.wide_literal(block, wide, n)?
+                } else if matches!(ty, IrType::Float | IrType::Float32) {
+                    self.floating_literal(block, ty, n)?
                 } else {
                     let mask = match ty {
                         IrType::UInt8 => Some(0xff),

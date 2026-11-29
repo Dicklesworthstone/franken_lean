@@ -900,6 +900,7 @@ pub(super) fn parameters(
             externs: None,
             replacements: None,
             natives: std::collections::BTreeSet::new(),
+            float_model_checked: false,
         },
         companion: &companion.base.name,
         logical,
