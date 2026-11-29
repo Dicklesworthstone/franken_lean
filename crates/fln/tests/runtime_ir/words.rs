@@ -1012,7 +1012,12 @@ fn floating_cases(wide: bool) -> [(&'static str, u64, u64, u64); 10] {
             ("identity", 1, 0, 1),
             ("identity", 0x7ff0_0000_0000_0000, 0, 0x7ff0_0000_0000_0000),
             ("identity", 0xfff0_0000_0000_0042, 0, 0x7ff8_0000_0000_0000),
-            ("add", 0x4340_0000_0000_0000, 0x3ff0_0000_0000_0000, 0x4340_0000_0000_0000),
+            (
+                "add",
+                0x4340_0000_0000_0000,
+                0x3ff0_0000_0000_0000,
+                0x4340_0000_0000_0000,
+            ),
         ]
     } else {
         [
@@ -1174,8 +1179,16 @@ fn checked_source_exports_compile_internal_float_arithmetic_without_execution() 
             "Float32.beq (Float.toFloat32 (Float32.toFloat 1.5)) 1.5",
             "true",
         ),
-        ("Bool", "if (1.5 : Float) < 2.25 then true else false", "true"),
-        ("Bool", "if (1.5 : Float32) <= 1.5 then true else false", "true"),
+        (
+            "Bool",
+            "if (1.5 : Float) < 2.25 then true else false",
+            "true",
+        ),
+        (
+            "Bool",
+            "if (1.5 : Float32) <= 1.5 then true else false",
+            "true",
+        ),
     ] {
         let source = format!("def compiled : {ty} := {expression}");
         let (declaration, checked) = checked_definition(&base, &source);

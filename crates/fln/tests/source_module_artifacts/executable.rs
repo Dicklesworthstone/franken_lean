@@ -1246,7 +1246,6 @@ attribute [implemented_by Nat.succ] late
     }).unwrap().join().unwrap();
 }
 
-
 fn executable_ir_limits() -> fln::source_check::modules::SourceModuleIrLimits {
     fln::source_check::modules::SourceModuleIrLimits::new(fln::EngineExecutionLimits::new(
         limits().source.admission.kernel,
@@ -1413,7 +1412,6 @@ fn private_unsafe_definitions_export_checked_ir_without_changing_logical_safety(
     assert_eq!(executable_companions(&built.artifacts[0]), published);
 }
 
-
 const REPLACEMENT_IR_SOURCE: &str = concat!(
     "module\nprelude\n",
     "public inductive Bridge.Value where | left | right\n",
@@ -1486,7 +1484,11 @@ fn executable_replacements_schedule_private_targets_and_preserve_logical_interfa
         panic!("implementation reduced-argument entry");
     };
     assert_eq!(params.len(), 1);
-    for entry in ["Bridge.result", "Bridge.opaqueResult", "Bridge.chainedResult"] {
+    for entry in [
+        "Bridge.result",
+        "Bridge.opaqueResult",
+        "Bridge.chainedResult",
+    ] {
         assert_eq!(
             execute_native_ir(&module, &name(entry), &[]),
             fln::ClosedVmValue::Scalar(1),
@@ -1588,7 +1590,6 @@ fn unsupported_replacement_exports_leave_all_companions_unchanged() {
     }
 }
 
-
 #[test]
 fn the_pin_compiles_consumers_of_private_native_replacement_ir() {
     use fln_olean::ir::{IrArg, IrBody, IrDecl, IrExpr, IrLit, IrNat, IrStmt, IrTerminal};
@@ -1612,10 +1613,8 @@ fn the_pin_compiles_consumers_of_private_native_replacement_ir() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let directory = std::env::temp_dir().join(format!(
-        "fln-replacement-ir-{}-{nonce}",
-        std::process::id()
-    ));
+    let directory =
+        std::env::temp_dir().join(format!("fln-replacement-ir-{}-{nonce}", std::process::id()));
     let compile = |directory: &Path, file: &str| {
         let output_name = file.replace(".lean", ".olean");
         let output = Command::new(&lean)
@@ -1667,7 +1666,7 @@ fn the_pin_compiles_consumers_of_private_native_replacement_ir() {
         "public def markedResult : Bridge.Value := Bridge.marked Bridge.Value.left Bridge.Value.right\n",
     );
     let driver = concat!(
-        "import Lean\nimport Consumer\n",
+        "import Lean.Environment\nimport Lean.ImportingFlag\nimport Consumer\n",
         "private unsafe def observe (value : Bridge.Value) : Nat := unsafeCast value\n",
         "private unsafe def fetch (A : Type) (env : Lean.Environment) (n : Lean.Name) : IO A :=\n",
         "  match env.evalConst A {} n (checkMeta := false) with\n",
@@ -1760,7 +1759,6 @@ fn the_pin_compiles_consumers_of_private_native_replacement_ir() {
     std::fs::write(native.join("Main.ir"), changed.bytes).unwrap();
     run(&native, "0\n0\n0\n0\n0\n");
 }
-
 
 #[test]
 fn imported_private_replacements_require_visible_chains_and_compiler_signatures() {
