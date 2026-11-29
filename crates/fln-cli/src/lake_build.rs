@@ -667,6 +667,92 @@ impl ModuleArtifacts {
     }
 }
 
+fn artifact_part_path(path: &Path, suffix: &str) -> PathBuf {
+    match suffix {
+        "olean" => path.to_path_buf(),
+        "olean.server" | "olean.private" => {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix.strip_prefix("olean").expect("olean companion"));
+            PathBuf::from(name)
+        }
+        _ => path.with_extension(suffix),
+    }
+}
+
+/// The Lean front door shares Lake's bounded, rollback-capable family writer.
+/// The requested file name never changes the checked module's logical name.
+pub(super) fn publish_lean_module(
+    mut artifact: fln::source_check::modules::SourceModuleArtifact,
+    path: &Path,
+) -> Result<(), MultiplexerOutput> {
+    let publish = || -> Result<(), Failure> {
+        let mut limits = fln::source_check::modules::SourceModuleIrLimits::new(
+            fln::EngineExecutionLimits::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
+        );
+        limits.writer.container.max_bytes = MAX_ARTIFACT_BYTES as u64;
+        let compiled = artifact.compile_ir(limits).map_err(|error| {
+            let (class, authority, _) = error.disposition();
+            Failure {
+                class,
+                authority,
+                detail: error.to_string(),
+            }
+        })?;
+        let ir = match compiled {
+            Outcome::Complete(encoded) => encoded.bytes,
+            Outcome::Inconclusive(reason) => {
+                return Err(Failure::new(
+                    "inconclusive",
+                    format!("module IR compilation exhausted its resources: {reason:?}"),
+                ));
+            }
+            Outcome::InternalFault(fault) => {
+                return Err(Failure::new(
+                    "internal-fault",
+                    format!("module IR compilation faulted: {fault:?}"),
+                ));
+            }
+        };
+        let family = ModuleArtifacts {
+            exported: artifact.bytes,
+            companions: artifact.companions.map(|parts| CompanionArtifacts {
+                server: parts.server,
+                private: parts.private,
+            }),
+            ir: Some(ir),
+            ilean: None,
+        };
+        let mut total = 0usize;
+        for (_, bytes) in family.parts() {
+            total = total
+                .checked_add(bytes.len())
+                .filter(|total| *total <= MAX_ARTIFACT_BYTES)
+                .ok_or_else(|| {
+                    Failure::new("resource", "aggregate module artifact bytes exceed 64 MiB")
+                })?;
+        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let root = std::fs::canonicalize(parent).map_err(|error| Failure::io(parent, error))?;
+        let file = path
+            .file_name()
+            .ok_or_else(|| Failure::input("output path has no file name"))?;
+        let destinations = BTreeMap::from([(
+            artifact.name.clone(),
+            (root.clone(), root.clone(), root.join(file)),
+        )]);
+        publish_artifact_paths_with(
+            &BTreeMap::from([(artifact.name, family)]),
+            &destinations,
+            fln::publish_file_atomic,
+        )?;
+        Ok(())
+    };
+    publish().map_err(|error| error.render_as(false, "fln.lean-compile/1", "lean"))
+}
+
 struct Compilation {
     artifacts: BTreeMap<Name, ModuleArtifacts>,
     elaborated_modules: usize,
@@ -1021,6 +1107,30 @@ fn publish_with(
 fn publish_locations_with(
     artifacts: &BTreeMap<Name, ModuleArtifacts>,
     destinations: &BTreeMap<Name, (PathBuf, PathBuf)>,
+    write: impl FnMut(&[u8], &Path) -> std::io::Result<()>,
+) -> Result<Vec<PathBuf>, Failure> {
+    let mut paths = BTreeMap::new();
+    for name in artifacts.keys() {
+        let (root, directory) = destinations.get(name).ok_or_else(|| {
+            Failure::new("internal-fault", "built module has no output destination")
+        })?;
+        paths.insert(
+            name.clone(),
+            (
+                root.clone(),
+                directory.clone(),
+                directory
+                    .join(source_import_relative_path(name)?)
+                    .with_extension("olean"),
+            ),
+        );
+    }
+    publish_artifact_paths_with(artifacts, &paths, write)
+}
+
+fn publish_artifact_paths_with(
+    artifacts: &BTreeMap<Name, ModuleArtifacts>,
+    destinations: &BTreeMap<Name, (PathBuf, PathBuf, PathBuf)>,
     mut write: impl FnMut(&[u8], &Path) -> std::io::Result<()>,
 ) -> Result<Vec<PathBuf>, Failure> {
     struct BuildLock {
@@ -1036,7 +1146,7 @@ fn publish_locations_with(
     }
     let mut directories = BTreeMap::new();
     for name in artifacts.keys() {
-        let (root, directory) = destinations.get(name).ok_or_else(|| {
+        let (root, directory, _) = destinations.get(name).ok_or_else(|| {
             Failure::new("internal-fault", "built module has no output destination")
         })?;
         check_path(root, directory, true)?;
@@ -1047,6 +1157,24 @@ fn publish_locations_with(
                 "multiple packages share build directory {}",
                 directory.display(),
             )));
+        }
+    }
+    // A caller-selected output must never replace a publisher's lock. Otherwise
+    // successful lock cleanup would remove the newly written public artifact.
+    for (name, family) in artifacts {
+        let (_, _, path) = destinations
+            .get(name)
+            .expect("every output destination was checked before locking");
+        for (suffix, _) in family.parts() {
+            let output = artifact_part_path(path, suffix);
+            if directories
+                .keys()
+                .any(|directory| output == directory.join(".fln-olean-build.lock"))
+            {
+                return Err(Failure::input(
+                    "module output conflicts with a publisher lock",
+                ));
+            }
         }
     }
     // Deterministic lock order also covers separate invocations whose root and
@@ -1072,19 +1200,16 @@ fn publish_locations_with(
     let mut previous_bytes = 0usize;
     // All source checks, encodings and output preflights precede publication.
     for (name, family) in artifacts {
-        let (root, directory) = destinations
+        let (root, _, path) = destinations
             .get(name)
             .expect("every output destination was checked before locking");
-        let mut relative = source_import_relative_path(name)?;
-        relative.set_extension("olean");
-        let path = directory.join(relative);
         // Never leave an old executable or implementation companion next to a
         // new public root. Every existing family member must be regenerated.
         for suffix in ["ir", "ilean", "olean.server", "olean.private"] {
             if family.parts().any(|(part, _)| part == suffix) {
                 continue;
             }
-            let existing = path.with_extension(suffix);
+            let existing = artifact_part_path(path, suffix);
             check_path(root, &existing, true)?;
             match std::fs::symlink_metadata(&existing) {
                 Ok(_) => {
@@ -1098,7 +1223,7 @@ fn publish_locations_with(
             }
         }
         for (suffix, bytes) in family.parts() {
-            let path = path.with_extension(suffix);
+            let path = artifact_part_path(path, suffix);
             if !output_paths.insert(path.clone()) {
                 return Err(Failure::input(format!(
                     "multiple modules publish the same artifact {}",

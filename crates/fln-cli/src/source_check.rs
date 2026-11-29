@@ -310,6 +310,35 @@ pub(super) fn capture_imported_lean(
     imports::execution::capture_lean(path, max_bytes, import_jobs, vm_limits, base_cache)
 }
 
+/// Emit the checked module family from the same execution as ordinary `lean`.
+pub(super) fn compile_imported_lean(
+    path: &Path,
+    output: PathBuf,
+    max_bytes: usize,
+    import_jobs: std::num::NonZeroUsize,
+    vm_limits: fln::VmExecutionLimits,
+) -> MultiplexerOutput {
+    imports::execution::run(
+        &[path.to_path_buf()],
+        max_bytes,
+        imports::execution::Presentation::Lean,
+        SourcePublication::LeanArtifacts { path: output },
+        import_jobs,
+        ImportPosture::ReuseVerified,
+        vm_limits,
+        None,
+    )
+    .unwrap_or_else(|| {
+        source_failure(
+            "internal-fault",
+            "the Lean compiler did not retain its import context",
+            false,
+            SourcePresentation::Lean,
+            4,
+        )
+    })
+}
+
 /// Execute a script in its ordinary Lean import world, then invoke its main.
 /// This route never falls back to the import-free synthetic source seed.
 pub(super) fn run_imported_lean_main(

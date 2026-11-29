@@ -439,7 +439,7 @@ const USAGE: &str = concat!(
 
 const LEAN_USAGE: &str = concat!(
     "Usage:\n",
-    "  lean [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] PATH\n",
+    "  lean [-o OUTPUT.olean] [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] PATH\n",
     "  lean --stdin [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N]\n",
     "  lean --src-deps [--max-bytes BYTES] PATH\n",
     "  lean --deps-json [--max-bytes BYTES] [PATH ... | --stdin]\n",
@@ -459,6 +459,11 @@ const LEAN_USAGE: &str = concat!(
     "compiler, canonical FLBC, and Golem path as `fln run`. Successful\n",
     "scalar and first-order function definitions are silent; unlike `fln run`,\n",
     "the final definition need not produce a closed scalar.\n",
+    "With -o/--olean, the same checked execution emits a module .olean, its\n",
+    "required server/private companions, and native .ir for the supported ABI.\n",
+    "Commands execute once; the complete artifact family is prepared before\n",
+    "publication. Unsupported executable signatures fail without replacing\n",
+    "existing outputs. Imported-macro output and --stdin output are unavailable.\n",
     "Import-free #check commands may appear anywhere among supported definitions\n",
     "and #eval commands. Each is inferred and admitted through\n",
     "K1 plus the independent checker in a discarded scratch successor, then\n",
@@ -676,8 +681,7 @@ enum MultiplexerCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum LeanCommand {
-    Help,
+enum LeanCommand {    Help,
     Version,
     ShortVersion,
     GitHash,
@@ -701,6 +705,13 @@ enum LeanCommand {
     },
     Source {
         path: PathBuf,
+        max_bytes: usize,
+        import_jobs: std::num::NonZeroUsize,
+        vm_limits: fln::VmExecutionLimits,
+    },
+    Compile {
+        path: PathBuf,
+        output: PathBuf,
         max_bytes: usize,
         import_jobs: std::num::NonZeroUsize,
         vm_limits: fln::VmExecutionLimits,
@@ -2172,6 +2183,7 @@ fn parse_lean_command(
     let mut stdin_source = false;
     let mut source_dependencies = false;
     let mut import_headers = false;
+    let mut olean_output = None;
     // Every ordinary Lean input imports Init. Keep the default admission
     // footprint to one council worker; -j/--threads opts into parallelism.
     let mut import_jobs = std::num::NonZeroUsize::MIN;
@@ -2184,7 +2196,7 @@ fn parse_lean_command(
             continue;
         }
         if options && (argument == "--run" || argument == "-r") {
-            if stdin_source || source_dependencies || import_headers || !paths.is_empty() {
+            if stdin_source || source_dependencies || import_headers || olean_output.is_some() || !paths.is_empty() {
                 return Err(UsageError(
                     "--run requires its own source path and cannot be combined with --stdin or --src-deps"
                         .to_owned(),
@@ -2206,6 +2218,28 @@ fn parse_lean_command(
         }
         if options && vm_options.take(&argument, &mut arguments)? {
             continue;
+        }
+        if options {
+            let output = if argument == "-o" || argument == "--olean" {
+                Some(arguments.next().ok_or_else(|| {
+                    UsageError("--olean requires a following output path".to_owned())
+                })?)
+            } else {
+                argument.to_str().and_then(|argument| {
+                    argument.strip_prefix("--olean=")
+                        .or_else(|| argument.strip_prefix("-o").filter(|value| !value.is_empty()))
+                        .map(OsString::from)
+                })
+            };
+            if let Some(output) = output {
+                if output.is_empty() {
+                    return Err(UsageError("--olean output path must not be empty".to_owned()));
+                }
+                if olean_output.replace(PathBuf::from(output)).is_some() {
+                    return Err(UsageError("--olean may be supplied at most once".to_owned()));
+                }
+                continue;
+            }
         }
         if options {
             let threads = if argument == "-j" || argument == "--threads" {
@@ -2332,6 +2366,12 @@ fn parse_lean_command(
         paths.push(PathBuf::from(argument));
     }
 
+    if olean_output.is_some() && (stdin_source || source_dependencies || import_headers) {
+        return Err(UsageError(
+            "--olean requires a source file and cannot be combined with dependency or stdin modes"
+                .to_owned(),
+        ));
+    }
     if import_headers {
         if vm_options.supplied() {
             return Err(UsageError(
@@ -2376,6 +2416,14 @@ fn parse_lean_command(
             ));
         }
         Ok(LeanCommand::SourceDependencies { path, max_bytes })
+    } else if let Some(output) = olean_output {
+        Ok(LeanCommand::Compile {
+            path,
+            output,
+            max_bytes,
+            import_jobs,
+            vm_limits: vm_options.limits,
+        })
     } else {
         Ok(LeanCommand::Source {
             path,
@@ -12617,8 +12665,10 @@ impl SourcePresentation {
 }
 
 #[derive(Debug)]
-enum SourcePublication {
-    None,
+enum SourcePublication {    None,
+    LeanArtifacts {
+        path: PathBuf,
+    },
     Flbc {
         path: PathBuf,
         sidecar: Option<SourceSidecarPublication>,
@@ -14061,6 +14111,12 @@ where
     }
     let (emit_flbc, emit_sidecar, emit_olean_snapshot) = match &publication {
         SourcePublication::None => (None, None, None),
+        SourcePublication::LeanArtifacts { .. } => {
+            return source_failure(
+                "internal-fault", "Lean module output requires its retained import context",
+                false, presentation, 4,
+            );
+        }
         SourcePublication::Flbc { path, sidecar } => (
             Some(path.as_path()),
             sidecar
@@ -16112,6 +16168,15 @@ fn run_lean_with_optional_input(
             import_jobs,
             vm_limits,
         }) => run_lean_source(path, max_bytes, import_jobs, vm_limits),
+        Ok(LeanCommand::Compile {
+            path,
+            output,
+            max_bytes,
+            import_jobs,
+            vm_limits,
+        }) => source_check::compile_imported_lean(
+            &path, output, max_bytes, import_jobs, vm_limits,
+        ),
         Ok(LeanCommand::Run {
             path,
             arguments,

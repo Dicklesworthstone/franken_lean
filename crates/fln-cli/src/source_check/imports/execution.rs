@@ -501,6 +501,8 @@ fn run_loaded(
                 load_package(names, sources, &root, max_bytes)
             } else if matches!(origin, EntryOrigin::StandardInput) {
                 load_lean_stdin(sources.remove(0), max_bytes)
+            } else if matches!(&publication, SourcePublication::LeanArtifacts { .. }) {
+                load_lean_output(&paths, sources, total, max_bytes)
             } else if ordinary_lean {
                 load_lean(&paths, sources, total, max_bytes)
             } else {
@@ -525,6 +527,80 @@ fn run_loaded(
             };
             if let Err(error) = preflight_publication(&publication) {
                 return Some(failure(error, presentation));
+            }
+            if let SourcePublication::LeanArtifacts { path } = &publication {
+                // The entry may be a symlink, and filesystem discovery may
+                // have loaded additional local sources. Protect every source
+                // actually used to prepare the module, including its real path.
+                let mut source_paths = paths.clone();
+                for input in &paths {
+                    match std::fs::canonicalize(input) {
+                        Ok(canonical) => source_paths.push(canonical),
+                        Err(error) => return Some(failure(Failure::io(input, error), presentation)),
+                    }
+                }
+                for name in names.iter().skip(1) {
+                    match module_path(&loaded.source_root, name) {
+                        Ok(input) => source_paths.push(input),
+                        Err(error) => return Some(failure(error, presentation)),
+                    }
+                }
+                let imports = match loaded.oleans() {
+                    Ok(imports) => imports,
+                    Err(error) => return Some(failure(error, presentation)),
+                };
+                let mut imported_paths = Vec::new();
+                for import in imports {
+                    let mut family = vec![import.artifact_path.clone()];
+                    for (part, suffix) in import.parts[1..]
+                        .iter()
+                        .zip(["olean.server", "olean.private"])
+                    {
+                        if !part.is_empty() {
+                            family.push(import.artifact_path.with_extension(suffix));
+                        }
+                    }
+                    // The selected provider's code companion must survive
+                    // alongside the exact logical parts used by this build.
+                    let ir = import.artifact_path.with_extension("ir");
+                    if ir.is_file() {
+                        family.push(ir);
+                    }
+                    for input in family {
+                        match std::fs::canonicalize(&input) {
+                            Ok(canonical) => imported_paths.push(canonical),
+                            Err(error) => return Some(failure(Failure::io(&input, error), presentation)),
+                        }
+                        imported_paths.push(input);
+                    }
+                }
+                for output in [path.clone(), path.with_extension("ir"), {
+                    let mut name = path.as_os_str().to_os_string();
+                    name.push(".server");
+                    PathBuf::from(name)
+                }, {
+                    let mut name = path.as_os_str().to_os_string();
+                    name.push(".private");
+                    PathBuf::from(name)
+                }] {
+                    if source_paths.iter().any(|input| output_paths_alias(input, &output)) {
+                        return Some(failure(Failure::input(
+                            "module output must not replace a source input",
+                        ), presentation));
+                    }
+                    if imported_paths.iter().any(|input| output_paths_alias(input, &output)) {
+                        return Some(failure(Failure::input(
+                            "module output must not replace an imported artifact",
+                        ), presentation));
+                    }
+                }
+                if macro_inputs.is_some() {
+                    return Some(failure(Failure::new(
+                        "capability",
+                        "Lean artifact output with imported macro execution is unavailable",
+                        false, CAPABILITY_NOT_IMPLEMENTED_EXIT,
+                    ), presentation));
+                }
             }
             let inputs: Vec<_> = names.iter().zip(sources).map(|(name, source)| {
                 SourceModuleInput { name, source }
@@ -613,6 +689,7 @@ fn run_loaded(
             }
             let evaluation_presentation = evaluation_presentation(presentation);
             let mut macro_report = None;
+            let mut compiled_artifacts = None;
             let sink = crate::WarningSink::Print { file: &display, source: &sources[0] };
             let mut observed_prefix = None;
             let mut observe = |module: &Name, observations: fln::SourceCommandObservation<'_>| {
@@ -687,19 +764,41 @@ fn run_loaded(
                         }
                     },
                 };
-                receipt.execute_lean_source_modules_with_observer_and_validation(
-                    &inputs, &names[0], &fln::KVMap::new(), limits, None, evaluation_presentation,
-                    &mut observe,
-                    &mut |module: &Name, commands: &fln::SourceCommandBatchExecution| {
-                        validate_lean_module(module, commands, (module == &names[0]).then_some(sink))
-                    },
-                )
-                .map_err(|error| match error {
+                let mut validate = |module: &Name, commands: &fln::SourceCommandBatchExecution| {
+                    validate_lean_module(module, commands, (module == &names[0]).then_some(sink))
+                };
+                let execution_failure = |error| match error {
                     fln::source_check::modules::execution::SourceProgramExecutionError::Source(error) => {
                         module_failure(error, presentation, &names[0], &sources[0], &display)
                     }
                     fln::source_check::modules::execution::SourceProgramExecutionError::Validation { error, .. } => error,
-                })
+                };
+                if matches!(&publication, SourcePublication::LeanArtifacts { .. }) {
+                    receipt.execute_lean_source_modules_with_artifacts(
+                        &inputs, &names[0], &fln::KVMap::new(), limits, None, evaluation_presentation,
+                        &mut observe, &mut validate,
+                        fln::OleanWriteBudget {
+                            max_bytes: 64 * 1024 * 1024,
+                            ..fln::OleanWriteBudget::default()
+                        },
+                    )
+                    .map(|outcome| outcome.map_complete(|built| {
+                        compiled_artifacts = Some(built.artifacts);
+                        built.execution
+                    }))
+                    .map_err(|error| match error {
+                        fln::source_check::modules::execution::SourceProgramArtifactError::Execution(error) => execution_failure(error),
+                        fln::source_check::modules::execution::SourceProgramArtifactError::Encode(error) => {
+                            let (class, authority, exit) = error.disposition();
+                            failure(Failure::new(class, &error.to_string(), authority, exit), presentation)
+                        }
+                    })
+                } else {
+                    receipt.execute_lean_source_modules_with_observer_and_validation(
+                        &inputs, &names[0], &fln::KVMap::new(), limits, None, evaluation_presentation,
+                        &mut observe, &mut validate,
+                    ).map_err(execution_failure)
+                }
             } else {
                 let receipt = match &base {
                     Some(base) => &base.receipt,
@@ -734,7 +833,7 @@ fn run_loaded(
                     },
                 ) {
                     Ok(output) => {
-                        let final_output = match main_arguments.as_ref() {
+                        let mut final_output = match main_arguments.as_ref() {
                             Some(arguments) => main_output(
                                 &completed,
                                 arguments,
@@ -743,6 +842,25 @@ fn run_loaded(
                             ),
                             None => output,
                         };
+                        if final_output.exit_code == 0
+                            && let SourcePublication::LeanArtifacts { path } = &publication
+                        {
+                            let artifact = compiled_artifacts.take().and_then(|artifacts| {
+                                artifacts.into_iter().find(|artifact| artifact.name == names[0])
+                            });
+                            match artifact {
+                                Some(artifact) => {
+                                    if let Err(mut failed) = crate::lake_build::publish_lean_module(artifact, path) {
+                                        failed.stdout.insert_str(0, &final_output.stdout);
+                                        failed.stderr.insert_str(0, &final_output.stderr);
+                                        final_output = failed;
+                                    }
+                                }
+                                None => return Some(failure(internal(
+                                    "Lean compilation lost its checked entry artifact",
+                                ), presentation)),
+                            }
+                        }
                         if capture_modules && final_output.exit_code == 0 {
                             let captured: Vec<crate::CapturedLeanModule> = completed
                                 .modules
@@ -802,6 +920,7 @@ fn run_loaded(
 fn preflight_publication(publication: &SourcePublication) -> Result<(), Failure> {
     let (product, sidecar) = match publication {
         SourcePublication::None => return Ok(()),
+        SourcePublication::LeanArtifacts { .. } => return Ok(()),
         SourcePublication::OleanSnapshot { .. } => {
             return Err(Failure::new(
                 "capability",
