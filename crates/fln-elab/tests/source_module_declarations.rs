@@ -297,9 +297,31 @@ fn public_data_bundle_names_include_the_family_constructors_and_recursor() {
 
 #[test]
 fn exposure_tags_combine_with_simp_without_dropping_other_attribute_effects() {
-    for source in [
-        "@[expose, simp] public def identity (a : Type) (x : a) : a := x",
-        "@[simp, expose] public def identity (a : Type) (x : a) : a := x",
+    for (source, post) in [
+        (
+            "@[expose, simp] public def identity (a : Type) (x : a) : a := x",
+            true,
+        ),
+        (
+            "@[simp, expose] public def identity (a : Type) (x : a) : a := x",
+            true,
+        ),
+        (
+            "@[expose, simp ↓] public def identity (a : Type) (x : a) : a := x",
+            false,
+        ),
+        (
+            "@[simp ↓, expose] public def identity (a : Type) (x : a) : a := x",
+            false,
+        ),
+        (
+            "@[expose, simp ↑] public def identity (a : Type) (x : a) : a := x",
+            true,
+        ),
+        (
+            "@[simp ↑, expose] public def identity (a : Type) (x : a) : a := x",
+            true,
+        ),
     ] {
         let parsed = fln_parse::parse_definition(source.as_bytes()).unwrap();
         assert!(
@@ -310,7 +332,7 @@ fn exposure_tags_combine_with_simp_without_dropping_other_attribute_effects() {
         );
         assert_eq!(
             scope::simp::registration(parsed.syntax()).unwrap(),
-            Some((n("identity"), 1000, false))
+            Some((n("identity"), 1000, false, post))
         );
     }
     // `macro_inline` beside `expose` is recorded with the declaration: the pinned `lean` v4.32.0
