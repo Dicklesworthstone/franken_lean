@@ -3079,6 +3079,7 @@ impl Engine {
             &[(source, None)],
             None,
             observe,
+            true,
         )
     }
 
@@ -3122,6 +3123,7 @@ impl Engine {
         source_files: &[(&[u8], Option<&Name>)],
         mut macros: Option<&mut imported_macros::source::FileSession<'_>>,
         mut observe: Option<&mut dyn FnMut(SourceCommandObservation<'_>)>,
+        retain_evaluation_candidates: bool,
     ) -> Result<Outcome<SourceCommandBatchExecution>, EngineExecutionError> {
         use imported_macros::source::ProgramCommandSyntax;
         if let Some(reason) = macros.as_deref().and_then(|session| session.cancelled()) {
@@ -5567,8 +5569,11 @@ impl Engine {
                 // Printer candidates retain their checked successor in the
                 // execution evidence, but never become source declarations.
                 // Raw evaluation and silent Unit actions keep their established
-                // transitions; mapped IO printers remain private as well.
-                if !matches!(
+                // transitions unless a module artifact is being captured.
+                // That path keeps every query candidate and its metadata only
+                // in execution evidence, preserving the source environment.
+                if (!is_evaluation || retain_evaluation_candidates)
+                    && !matches!(
                     evaluation_presentation,
                     Some(
                         EvaluationResultPresentation::Format { .. }
@@ -6491,6 +6496,7 @@ impl Engine {
                 )],
                 None,
                 None,
+                true,
             )? {
                 Outcome::Complete(completed) => completed,
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
@@ -7030,6 +7036,7 @@ impl Engine {
                     .collect::<Vec<_>>(),
                 None,
                 None,
+                true,
             )? {
                 Outcome::Complete(completed) => completed,
                 Outcome::Inconclusive(inconclusive) => {
@@ -7175,6 +7182,7 @@ impl Engine {
                 source_files,
                 None,
                 None,
+                true,
             )? {
                 // This door returns no per-command outputs, so nothing could judge a guard:
                 // refuse rather than run the guarded command unjudged.
