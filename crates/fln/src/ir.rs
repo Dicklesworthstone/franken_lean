@@ -15,8 +15,9 @@
 //! Type-dependent runtime carriers remain unsupported. Acyclic control flow preserves
 //! reachable branches and their ownership cleanup; expansion is work/depth bounded.
 //! Type/proof slots retain their original source positions.
-//! Native unsigned-word and hash operations bridge their scalar ABI to boxed
-//! FIR values; logical UInt/BitVec/Fin records keep their checked adapters.
+//! Native unsigned-word, floating-point and hash operations bridge their scalar
+//! ABI to boxed FIR values; logical UInt/BitVec/Fin records keep their checked
+//! adapters. Float and Float32 remain owned heap boxes at every FIR boundary.
 //! Closed source exports may use private boxed data and dictionaries internally.
 //! Their object layouts receive private tags, preserving both tag and field-count
 //! tests even when unrelated records share a source tag. Checked public data
@@ -97,6 +98,8 @@ fn carrier(ty: fir::ValueType, internal_constructors: bool) -> Result<()> {
         | fir::ValueType::Bool
         | fir::ValueType::Nat
         | fir::ValueType::String
+        | fir::ValueType::Float
+        | fir::ValueType::Float32
         | fir::ValueType::UInt32
         | fir::ValueType::UInt64
         | fir::ValueType::Closure(_) => Ok(()),
@@ -136,6 +139,8 @@ fn signature(
         }
         fir::ValueType::Nat => result_ownership == flbc::CallableResultOwnership::OwnedOrScalar,
         fir::ValueType::String
+        | fir::ValueType::Float
+        | fir::ValueType::Float32
         | fir::ValueType::UInt64
         | fir::ValueType::Closure(_)
         | fir::ValueType::Constructor => result_ownership == flbc::CallableResultOwnership::Owned,
@@ -4128,6 +4133,112 @@ mod tests {
             }
         }
         for row in ["extern:String.Internal.toArray", "extern:UInt64.ofNatLT"] {
+            assert!(matches!(
+                native_signature(row),
+                Err(CompileError::Unsupported {
+                    what: "native intrinsic signature"
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn compiler_checks_float_native_contracts_and_owned_callable_results() {
+        use fir::ValueType::{Bool, Float, Float32, UInt32, UInt64};
+        use flbc::ArgumentOwnership::{Borrowed, Scalar};
+        for (family, float, word) in [("Float", Float, UInt64), ("Float32", Float32, UInt32)] {
+            let mut contracts = vec![
+                (format!("{family}.add"), vec![float; 2], float),
+                (format!("{family}.sub"), vec![float; 2], float),
+                (format!("{family}.mul"), vec![float; 2], float),
+                (format!("{family}.div"), vec![float; 2], float),
+                (format!("{family}.neg"), vec![float], float),
+                (format!("{family}.beq"), vec![float; 2], Bool),
+                (format!("{family}.decLe"), vec![float; 2], Bool),
+                (format!("{family}.decLt"), vec![float; 2], Bool),
+                (format!("{family}.ofBits"), vec![word], float),
+                (format!("{family}.toBits"), vec![float], word),
+                (format!("{family}.toUInt32"), vec![float], UInt32),
+                (format!("{family}.toUInt64"), vec![float], UInt64),
+                (format!("UInt32.to{family}"), vec![UInt32], float),
+                (format!("UInt64.to{family}"), vec![UInt64], float),
+            ];
+            contracts.push(if float == Float {
+                ("Float.toFloat32".into(), vec![Float], Float32)
+            } else {
+                ("Float32.toFloat".into(), vec![Float32], Float)
+            });
+            for (row, arguments, result) in contracts {
+                let valid = fir::IntrinsicDecl {
+                    id: fir::IntrinsicId::new(0),
+                    row: format!("extern:{row}"),
+                    argument_ownership: vec![Scalar; arguments.len()],
+                    arguments,
+                    result,
+                    result_ownership: flbc::ResultOwnership::Scalar,
+                    effect: fir::EffectClass::Pure,
+                };
+                validate_native(&valid, &mut Budget(1_000)).unwrap();
+                for changed in 0..5 {
+                    let mut forged = valid.clone();
+                    match changed {
+                        0 => {
+                            forged.arguments[0] = if valid.arguments[0] == Float {
+                                Float32
+                            } else {
+                                Float
+                            }
+                        }
+                        1 => forged.result = if valid.result == Float { Float32 } else { Float },
+                        2 => forged.argument_ownership[0] = Borrowed,
+                        3 => forged.result_ownership = flbc::ResultOwnership::Owned,
+                        4 => forged.effect = fir::EffectClass::Io,
+                        _ => unreachable!(),
+                    }
+                    assert!(
+                        matches!(
+                            validate_native(&forged, &mut Budget(1_000)),
+                            Err(CompileError::Unsupported { .. })
+                        ),
+                        "{row}: mutation {changed}"
+                    );
+                }
+            }
+            signature(
+                &[float],
+                &[Borrowed],
+                float,
+                flbc::CallableResultOwnership::Owned,
+                false,
+                &mut Budget(1_000),
+            )
+            .unwrap();
+            assert!(
+                signature(
+                    &[float],
+                    &[Scalar],
+                    float,
+                    flbc::CallableResultOwnership::Owned,
+                    false,
+                    &mut Budget(1_000),
+                )
+                .is_err(),
+                "native value operands do not make boxed parameters scalar"
+            );
+            assert!(
+                signature(
+                    &[float],
+                    &[Borrowed],
+                    float,
+                    flbc::CallableResultOwnership::Scalar,
+                    false,
+                    &mut Budget(1_000),
+                )
+                .is_err(),
+                "even Float32 callable results own their heap boxes"
+            );
+        }
+        for row in ["extern:Float.sin", "extern:Float32.frExp"] {
             assert!(matches!(
                 native_signature(row),
                 Err(CompileError::Unsupported {

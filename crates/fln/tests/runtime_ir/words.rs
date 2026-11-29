@@ -809,3 +809,523 @@ fn the_pin_executes_binary_string_predicates_and_preserves_borrowed_aliases() {
         .join()
         .unwrap();
 }
+
+fn floating_program(
+    wide: bool,
+    captured: bool,
+    operation: &str,
+    left_bits: u64,
+    right_bits: u64,
+) -> fir::ValidatedProgram {
+    use fir::ValueType::{Float, Float32, Nat, UInt32, UInt64};
+    use fir::{Binding, Block, BlockId, FunctionId, IntrinsicId, Operation, Terminator, ValueId};
+    use flbc::ArgumentOwnership::{Borrowed, Scalar};
+
+    let (float, word, family, integer) = if wide {
+        (Float, UInt64, "Float", "UInt64")
+    } else {
+        (Float32, UInt32, "Float32", "UInt32")
+    };
+    let value = ValueId::new;
+    let function = FunctionId::new;
+    let intrinsic = IntrinsicId::new;
+    let mut intrinsics = Vec::new();
+    for (row, arguments, ownership, result, result_ownership) in [
+        (
+            format!("extern:{integer}.ofNat"),
+            vec![Nat],
+            vec![Borrowed],
+            word,
+            flbc::ResultOwnership::Scalar,
+        ),
+        (
+            format!("extern:{family}.ofBits"),
+            vec![word],
+            vec![Scalar],
+            float,
+            flbc::ResultOwnership::Scalar,
+        ),
+        (
+            format!(
+                "extern:{family}.{}",
+                if operation == "identity" {
+                    "add"
+                } else {
+                    operation
+                }
+            ),
+            vec![float; 2],
+            vec![Scalar; 2],
+            float,
+            flbc::ResultOwnership::Scalar,
+        ),
+        (
+            format!("extern:{family}.toBits"),
+            vec![float],
+            vec![Scalar],
+            word,
+            flbc::ResultOwnership::Scalar,
+        ),
+        (
+            format!("extern:{integer}.toNat"),
+            vec![word],
+            vec![Scalar],
+            Nat,
+            flbc::ResultOwnership::Owned,
+        ),
+    ] {
+        intrinsics.push(fir::IntrinsicDecl {
+            id: intrinsic(intrinsics.len() as u32),
+            row,
+            arguments,
+            argument_ownership: ownership,
+            result,
+            result_ownership,
+            effect: fir::EffectClass::Pure,
+        });
+    }
+    let binding = |id, ty, operation| Binding {
+        id: value(id),
+        ty,
+        operation,
+    };
+    let call = |id, args: &[u32]| Operation::Intrinsic {
+        intrinsic: intrinsic(id),
+        args: args.iter().copied().map(value).collect(),
+    };
+    let bits = |bits| {
+        if bits <= (usize::MAX >> 1) as u64 {
+            Operation::Nat(bits)
+        } else {
+            Operation::NatBig(vec![bits])
+        }
+    };
+    let mut entry = vec![
+        binding(0, Nat, bits(left_bits)),
+        binding(1, word, call(0, &[0])),
+        binding(2, float, call(1, &[1])),
+        binding(3, Nat, bits(right_bits)),
+        binding(4, word, call(0, &[3])),
+        binding(5, float, call(1, &[4])),
+    ];
+    let closure = fir::ClosureTypeId::new(0);
+    let result = if captured {
+        entry.push(binding(
+            6,
+            fir::ValueType::Closure(closure),
+            Operation::Closure {
+                closure_type: closure,
+                function: function(1),
+                captures: vec![value(2)],
+                capture_ownership: vec![Borrowed],
+            },
+        ));
+        entry.push(binding(
+            7,
+            float,
+            Operation::Apply {
+                closure: value(6),
+                args: vec![value(5)],
+                argument_ownership: vec![Borrowed],
+                result_ownership: flbc::CallableResultOwnership::Owned,
+            },
+        ));
+        7
+    } else {
+        entry.push(binding(
+            6,
+            float,
+            Operation::Call {
+                function: function(1),
+                args: vec![value(2), value(5)],
+            },
+        ));
+        6
+    };
+    entry.push(binding(result + 1, word, call(3, &[result])));
+    entry.push(binding(result + 2, Nat, call(4, &[result + 1])));
+    let mut program = fir::Program::new(
+        function(0),
+        Vec::new(),
+        Vec::new(),
+        intrinsics,
+        vec![
+            fir::Function {
+                id: function(0),
+                parameters: Vec::new(),
+                parameter_ownership: Vec::new(),
+                result: Nat,
+                result_ownership: flbc::CallableResultOwnership::OwnedOrScalar,
+                blocks: vec![Block {
+                    id: BlockId::new(0),
+                    bindings: entry,
+                    terminator: Terminator::Return {
+                        value: value(result + 2),
+                    },
+                }],
+            },
+            fir::Function {
+                id: function(1),
+                parameters: vec![float; 2],
+                parameter_ownership: vec![Borrowed; 2],
+                result: float,
+                result_ownership: flbc::CallableResultOwnership::Owned,
+                blocks: vec![Block {
+                    id: BlockId::new(0),
+                    bindings: if operation == "identity" {
+                        Vec::new()
+                    } else {
+                        vec![binding(2, float, call(2, &[0, 1]))]
+                    },
+                    terminator: Terminator::Return {
+                        value: value(if operation == "identity" { 0 } else { 2 }),
+                    },
+                }],
+            },
+        ],
+    );
+    if captured {
+        program.closure_types.push(fir::ClosureTypeDecl {
+            id: closure,
+            parameters: vec![float],
+            parameter_ownership: vec![Borrowed],
+            result: float,
+            result_ownership: flbc::CallableResultOwnership::Owned,
+        });
+    }
+    fir::validate(program, Default::default()).unwrap()
+}
+
+// Independent IEEE-754 bit patterns: arithmetic, signed zero, subnormal,
+// infinity, precision boundaries and the pin's public NaN normalization.
+fn floating_cases(wide: bool) -> [(&'static str, u64, u64, u64); 10] {
+    if wide {
+        let left = 0x3ff8_0000_0000_0000;
+        let right = 0x4002_0000_0000_0000;
+        [
+            ("add", left, right, 0x400e_0000_0000_0000),
+            ("sub", left, right, 0xbfe8_0000_0000_0000),
+            ("mul", left, right, 0x400b_0000_0000_0000),
+            ("div", left, right, 0x3fe5_5555_5555_5555),
+            ("div", 0, 0, 0x7ff8_0000_0000_0000),
+            ("identity", 0x8000_0000_0000_0000, 0, 0x8000_0000_0000_0000),
+            ("identity", 1, 0, 1),
+            ("identity", 0x7ff0_0000_0000_0000, 0, 0x7ff0_0000_0000_0000),
+            ("identity", 0xfff0_0000_0000_0042, 0, 0x7ff8_0000_0000_0000),
+            ("add", 0x4340_0000_0000_0000, 0x3ff0_0000_0000_0000, 0x4340_0000_0000_0000),
+        ]
+    } else {
+        [
+            ("add", 0x3fc0_0000, 0x4010_0000, 0x4070_0000),
+            ("sub", 0x3fc0_0000, 0x4010_0000, 0xbf40_0000),
+            ("mul", 0x3fc0_0000, 0x4010_0000, 0x4058_0000),
+            ("div", 0x3fc0_0000, 0x4010_0000, 0x3f2a_aaab),
+            ("div", 0, 0, 0x7fc0_0000),
+            ("identity", 0x8000_0000, 0, 0x8000_0000),
+            ("identity", 1, 0, 1),
+            ("identity", 0x7f80_0000, 0, 0x7f80_0000),
+            ("identity", 0xff80_0042, 0, 0x7fc0_0000),
+            ("add", 0x4b80_0000, 0x3f80_0000, 0x4b80_0000),
+        ]
+    }
+}
+
+#[test]
+fn native_float_calls_preserve_owned_heap_boxes_and_work_limits() {
+    for wide in [false, true] {
+        for captured in [false, true] {
+            for (operation, left, right, _) in floating_cases(wide) {
+                let program = floating_program(wide, captured, operation, left, right);
+                let compiled =
+                    ir::compile(&program, &name("compiled"), CompileLimits::default()).unwrap();
+                let scalar = if wide { IrType::Float } else { IrType::Float32 };
+                let mut boxes = 0;
+                let mut unboxes = 0;
+                for declaration in &compiled.decls {
+                    let IrDecl::Function { body, .. } = declaration else {
+                        continue;
+                    };
+                    for body in body.bodies() {
+                        for statement in &body.stmts {
+                            match statement {
+                                IrStmt::VDecl {
+                                    ty,
+                                    expr: IrExpr::Box { ty: input, .. },
+                                    ..
+                                } if input == &scalar => {
+                                    assert_eq!(ty, &IrType::Object);
+                                    boxes += 1;
+                                }
+                                IrStmt::VDecl {
+                                    ty,
+                                    expr: IrExpr::Unbox { .. },
+                                    ..
+                                } if ty == &scalar => unboxes += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                assert!(boxes >= 2 && unboxes > 0);
+                assert!(matches!(
+                    ir::compile(
+                        &program,
+                        &name("compiled"),
+                        CompileLimits {
+                            max_work: 8,
+                            ..CompileLimits::default()
+                        },
+                    ),
+                    Err(ir::CompileError::Limit)
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn boxed_float_replay_releases_arithmetic_results_and_borrowed_captures() {
+    const CHILD: &str = "FLN_FLOAT_IR_OWNERSHIP_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "words::boxed_float_replay_releases_arithmetic_results_and_borrowed_captures",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    use fln_rt::obj::shadow;
+    for wide in [false, true] {
+        for captured in [false, true] {
+            for (operation, left, right, expected) in floating_cases(wide) {
+                let program = floating_program(wide, captured, operation, left, right);
+                let lowered =
+                    fir::lower_to_flbc_with_ownership(&program, Default::default()).unwrap();
+                let expected = expected.to_string();
+                shadow::enable();
+                for _ in 0..4 {
+                    let result =
+                        fln_vm::interpreter::execute(lowered.program(), Default::default(), None)
+                            .into_complete()
+                            .unwrap();
+                    let VmExit::Returned(returned) = &result else {
+                        panic!("native float replay must return")
+                    };
+                    assert_eq!(
+                        fln_vm::interpreter::nat_decimal(&returned.value).as_deref(),
+                        Some(expected.as_str()),
+                        "{wide}/{captured}/{operation}"
+                    );
+                    drop(result);
+                }
+                let (events, live) = shadow::disable_and_drain();
+                assert_eq!(live, 0, "both float widths own heap boxes");
+                assert!(!events.iter().any(|event| matches!(
+                    event.kind,
+                    shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+                )));
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| event.kind == shadow::EventKind::Alloc)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_source_exports_compile_internal_float_arithmetic_without_execution() {
+    let base = base();
+    let options = KVMap::new();
+    let original = base.logical_root(&options);
+    let mut no_execution = limits();
+    no_execution.vm.max_steps = 0;
+    for (ty, expression, expected) in [
+        (
+            "Nat",
+            "UInt64.toNat (Float.toBits (Float.neg (Float.ofBits (UInt64.ofNat 0))))",
+            "9223372036854775808",
+        ),
+        (
+            "Nat",
+            "UInt32.toNat (Float32.toBits (Float32.neg (Float32.ofBits (UInt32.ofNat 0))))",
+            "2147483648",
+        ),
+        ("Nat", "UInt64.toNat (Float.toUInt64 (1.5 + 2.25))", "3"),
+        ("Nat", "UInt32.toNat (Float32.toUInt32 (1.5 + 2.25))", "3"),
+        (
+            "Bool",
+            "let x : Float := 1.5; let f := fun (y : Float) => x + y; Float.beq (f 2.25) 3.75",
+            "true",
+        ),
+        (
+            "Bool",
+            "Float32.beq (Float.toFloat32 (Float32.toFloat 1.5)) 1.5",
+            "true",
+        ),
+        ("Bool", "if (1.5 : Float) < 2.25 then true else false", "true"),
+        ("Bool", "if (1.5 : Float32) <= 1.5 then true else false", "true"),
+    ] {
+        let source = format!("def compiled : {ty} := {expression}");
+        let (declaration, checked) = checked_definition(&base, &source);
+        let compiled = ir::compile_source_definition(
+            &base,
+            declaration.clone(),
+            &options,
+            no_execution,
+            CompileLimits::default(),
+        )
+        .unwrap_or_else(|error| panic!("{source}: {error:?}"))
+        .into_complete()
+        .unwrap();
+        assert_definition_admission(&base, &checked, &compiled, &options);
+        assert!(
+            compiled.module.decls.iter().any(|declaration| {
+                let IrDecl::Function { body, .. } = declaration else {
+                    return false;
+                };
+                body.bodies().iter().any(|body| {
+                    body.stmts.iter().any(|statement| {
+                        matches!(
+                            statement,
+                            IrStmt::VDecl {
+                                expr: IrExpr::Box {
+                                    ty: IrType::Float | IrType::Float32,
+                                    ..
+                                },
+                                ..
+                            }
+                        )
+                    })
+                })
+            }),
+            "the source float computation must survive native lowering: {source}"
+        );
+        let result = format!("def result : {ty} := compiled");
+        let executed = checked
+            .execute_source_definitions(&[result.as_bytes()], &options, limits())
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let VmExit::Returned(value) = &executed.executions[0].exit else {
+            panic!("checked source float result")
+        };
+        if ty == "Nat" {
+            assert_eq!(
+                fln_vm::interpreter::nat_decimal(&value.value).as_deref(),
+                Some(expected)
+            );
+        } else {
+            assert!(value.value.is_scalar());
+            assert_eq!(value.value.unbox(), usize::from(expected == "true"));
+        }
+        assert!(matches!(
+            ir::compile_source_definition(
+                &base,
+                declaration,
+                &options,
+                no_execution,
+                CompileLimits {
+                    max_work: 0,
+                    ..CompileLimits::default()
+                },
+            ),
+            Err(ir::DefinitionCompileError::Ir(ir::CompileError::Limit))
+        ));
+        assert_eq!(base.logical_root(&options), original);
+    }
+}
+
+#[test]
+fn the_pin_executes_native_float_ir_and_observes_its_bit_results() {
+    let Some(lean) = reference_required() else {
+        return;
+    };
+    for wide in [false, true] {
+        for (index, (operation, left, right, expected)) in
+            floating_cases(wide).into_iter().enumerate()
+        {
+            // Alternate direct and captured calls across the independent
+            // arithmetic and exceptional-value cases at both precisions.
+            let program = floating_program(wide, index % 2 == 0, operation, left, right);
+            let compiled =
+                ir::compile(&program, &name("compiled"), CompileLimits::default()).unwrap();
+            let dir = directory(if wide { "float64" } else { "float32" });
+            std::fs::write(
+                dir.join("NativeIrCase.lean"),
+                format!("module\npublic opaque compiled : Nat := {expected}\n"),
+            )
+            .unwrap();
+            assert_probe(
+                Command::new(&lean)
+                    .current_dir(&dir)
+                    .args(["-j", "1", "-o", "NativeIrCase.olean", "NativeIrCase.lean"])
+                    .output()
+                    .unwrap(),
+                &dir,
+                "compile",
+                "",
+            );
+            let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
+            let probe = RuntimeProbe {
+                ty: "Nat",
+                application: "compiled",
+                entry: "compiled",
+                check_meta: false,
+                higher_universe: false,
+                heap_call: None,
+            };
+            let expected = format!("{expected}\n{expected}");
+            assert_probe(
+                consume_word_ir(&lean, &dir, "original", &probe),
+                &dir,
+                "original",
+                &expected,
+            );
+            std::fs::write(dir.join("NativeIrCase.ir"), encode(&compiled, &original)).unwrap();
+            assert_probe(
+                consume_word_ir(&lean, &dir, "native", &probe),
+                &dir,
+                "native",
+                &expected,
+            );
+            // The native entry, rather than its unchanged logical companion,
+            // must determine the result observed by the pinned consumer.
+            let mut changed = compiled;
+            let IrDecl::Function { body, .. } = changed
+                .decls
+                .iter_mut()
+                .find(|declaration| declaration.name() == &name("compiled"))
+                .unwrap()
+            else {
+                panic!("native float entry")
+            };
+            *body = IrBody {
+                stmts: vec![IrStmt::VDecl {
+                    x: 1,
+                    ty: IrType::TObject,
+                    expr: IrExpr::Lit(IrLit::Num(IrNat::Small(99))),
+                }],
+                terminal: Box::new(IrTerminal::Ret(IrArg::Var(1))),
+            };
+            std::fs::write(dir.join("NativeIrCase.ir"), encode(&changed, &original)).unwrap();
+            assert_probe(
+                consume_word_ir(&lean, &dir, "changed", &probe),
+                &dir,
+                "changed",
+                "99\n99",
+            );
+        }
+    }
+}
