@@ -1245,3 +1245,170 @@ attribute [implemented_by Nat.succ] late
         aliases::reference_import(&built, "import Main\n#eval blocked 4", false);
     }).unwrap().join().unwrap();
 }
+
+
+fn executable_ir_limits() -> fln::source_check::modules::SourceModuleIrLimits {
+    fln::source_check::modules::SourceModuleIrLimits::new(fln::EngineExecutionLimits::new(
+        limits().source.admission.kernel,
+    ))
+}
+
+fn decode_executable_ir(bytes: &[u8]) -> fln_olean::ir::IrModule {
+    let view = fln_olean::region::OleanView::parse(bytes).unwrap();
+    let blocks = view
+        .extension_payloads(fln::OleanWalkBudget::default(), 16 << 20)
+        .unwrap();
+    fln_olean::ir::decode_ir(&blocks, Default::default()).unwrap()
+}
+
+fn executable_companions(
+    artifact: &fln::source_check::modules::SourceModuleArtifact,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let companions = artifact.companions.as_ref().unwrap();
+    (
+        artifact.bytes.clone(),
+        companions.server.clone(),
+        companions.private.clone(),
+    )
+}
+
+fn execute_native_ir(
+    module: &fln_olean::ir::IrModule,
+    entry: &Name,
+    arguments: &[u64],
+) -> fln::ClosedVmValue {
+    let partition_path = std::env::var_os("FLN_BUILTIN_PARTITION")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            fln_core::checked_workspace_root!().join("contracts/builtin_partition.tsv")
+        });
+    let partition = fln::imported_ir::VerifiedPartition::from_pinned_tsv(
+        &std::fs::read_to_string(partition_path).unwrap(),
+    )
+    .unwrap();
+    let users = module
+        .decls
+        .iter()
+        .map(|declaration| declaration.name().clone())
+        .collect();
+    let arguments: Vec<_> = arguments
+        .iter()
+        .map(|value| fln::imported_ir::EntryArgument::Nat(fln::imported_ir::IrNat::Small(*value)))
+        .collect();
+    let executable = fln::imported_ir::compile(
+        std::slice::from_ref(module),
+        entry,
+        &arguments,
+        &partition,
+        &users,
+        Default::default(),
+    )
+    .unwrap();
+    let exit = executable
+        .execute(executable_ir_limits().execution.vm, None)
+        .outcome
+        .into_complete()
+        .unwrap();
+    fln::closed_vm_value(&exit).unwrap().unwrap()
+}
+
+#[test]
+fn private_unsafe_definitions_export_checked_ir_without_changing_logical_safety() {
+    use fln_env::constants::{ConstantInfo, DefinitionSafety};
+    use fln_olean::ir::{IrDecl, IrType};
+
+    let mut built = compiled(&[(
+        "Main",
+        "module\nprelude\n\
+         public inductive Value where | left | right\n\
+         private unsafe def runtime (_ignored : Value) (actual : Value) : Value := actual\n",
+    )]);
+    let original = built
+        .checked
+        .checked
+        .engine
+        .environment()
+        .constants()
+        .find_map(|(_, constant)| match constant {
+            ConstantInfo::Defn(definition) if definition.safety == DefinitionSafety::Unsafe => {
+                Some(constant.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let target = original.name().clone();
+    assert!(fln_elab::source::scope::SourceScope::is_private_name(
+        &target
+    ));
+    let mut compile_only = executable_ir_limits();
+    compile_only.execution.vm.max_steps = 0;
+    let encoded = built.artifacts[0]
+        .compile_ir(compile_only)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let module = decode_executable_ir(&encoded.bytes);
+    let IrDecl::Function { params, result, .. } = module
+        .decls
+        .iter()
+        .find(|declaration| declaration.name() == &target)
+        .unwrap()
+    else {
+        panic!("unsafe source definition has an executable entry");
+    };
+    assert_eq!(params.len(), 2);
+    assert!(params.iter().all(|parameter| parameter.ty == IrType::UInt8));
+    assert_eq!(*result, IrType::UInt8);
+    assert_eq!(
+        execute_native_ir(&module, &target, &[0, 1]),
+        fln::ClosedVmValue::Scalar(1)
+    );
+    assert_eq!(
+        execute_native_ir(&module, &Name::str(target.clone(), "_redArg"), &[1]),
+        fln::ClosedVmValue::Scalar(1)
+    );
+
+    let receipt = imported(&built);
+    let consumer = name("Consumer");
+    let projected = receipt
+        .check_source_modules(
+            &[SourceModuleInput {
+                name: &consumer,
+                source: b"module\nprelude\nimport Main\n",
+            }],
+            &consumer,
+            &KVMap::new(),
+            limits(),
+            None,
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert!(!projected.checked.engine.environment().contains(&target));
+    let complete = receipt
+        .check_source_modules(
+            &[SourceModuleInput {
+                name: &consumer,
+                source: b"module\nprelude\nimport all Main\n",
+            }],
+            &consumer,
+            &KVMap::new(),
+            limits(),
+            None,
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!(
+        complete.checked.engine.environment().find(&target),
+        Some(&original),
+        "physical reimport preserves the checked unsafe declaration"
+    );
+
+    let published = executable_companions(&built.artifacts[0]);
+    let mut exhausted = executable_ir_limits();
+    exhausted.compiler.max_work = 0;
+    let error = built.artifacts[0].compile_ir(exhausted).unwrap_err();
+    assert_eq!(error.disposition().0, "resource");
+    assert_eq!(executable_companions(&built.artifacts[0]), published);
+}

@@ -3471,10 +3471,12 @@ fn recursive_source_wrapper(
     Ok(arity)
 }
 
-/// Compile an exact definition or safe opaque body from a module's privately
-/// retained checked environment. The temporary admission is confined to a fresh
-/// private definition alias: neither that alias nor a successor environment is a
-/// module product, and an opaque source declaration stays logically opaque.
+/// Compile an exact safe or unsafe definition, or a safe opaque body, from a
+/// module's privately retained checked environment. The temporary admission is
+/// confined to a fresh private definition alias: neither that alias nor a
+/// successor environment is a module product, and an opaque source declaration
+/// stays logically opaque. Unsafe definitions retain their original safety
+/// through both checkers and the shared executable preparation.
 ///
 /// The source signature still belongs to the original declaration. In
 /// particular, naming an existing definition cannot replace its exported ABI
@@ -3526,9 +3528,13 @@ pub(crate) fn compile_checked_source_definition(
             )));
         }
     };
-    if definition.safety != DefinitionSafety::Safe {
+    // An unsafe definition is its own already checked executable body. Keep
+    // its safety on the private alias so ordinary admission and preparation
+    // use the unsafe successor; never turn it into a safe logical definition.
+    // Partial bodies still require their validated logical owner's ABI.
+    if definition.safety == DefinitionSafety::Partial {
         return Err(DefinitionCompileError::Ir(unsupported(
-            "unsafe or partial source export",
+            "standalone partial source export",
         )));
     }
     // Executable replacement and extern journals may change the body without
