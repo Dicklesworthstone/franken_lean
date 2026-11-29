@@ -18,13 +18,14 @@ use std::collections::BTreeSet;
 
 pub use format::{
     ALIAS_EXTENSION, APP_UNEXPANDER_EXTENSION, AUX_RECURSOR_EXTENSION, BACKWARD_DEFEQ_EXTENSION,
-    CLASS_EXTENSION, COE_EXTENSION, COMPUTED_FIELD_EXTENSION, DEFAULT_EXTENSION, DEFEQ_EXTENSION,
-    DEPRECATED_EXTENSION, ELAB_AS_ELIM_EXTENSION, EXTERN_EXTENSION, GRIND_DONT_CARE,
-    GRIND_EXTENSION, GRIND_GROUND_PATTERN_ANNOTATION, IMPLEMENTED_BY_EXTENSION, INLINE_EXTENSION,
-    INSTANCE_EXTENSION, MATCH_PATTERN_EXTENSION, NEVER_EXTRACT_EXTENSION, NONCOMPUTABLE_EXTENSION,
-    PP_ANONYMOUS_CONSTRUCTOR_EXTENSION, PP_NODOT_EXTENSION, PROJECTION_EXTENSION,
-    PROTECTED_EXTENSION, REDUCIBILITY_EXTENSION, REDUCIBILITY_EXTRA_EXTENSION, SIMP_EXTENSION,
-    STRUCTURE_EXTENSION, SYMM_EXTENSION, UNBOX_EXTENSION,
+    CLASS_EXTENSION, COE_DECL_EXTENSION, COE_EXTENSION, COMPUTED_FIELD_EXTENSION,
+    DEFAULT_EXTENSION, DEFEQ_EXTENSION, DEPRECATED_EXTENSION, ELAB_AS_ELIM_EXTENSION,
+    EXTERN_EXTENSION, GRIND_DONT_CARE, GRIND_EXTENSION, GRIND_GROUND_PATTERN_ANNOTATION,
+    IMPLEMENTED_BY_EXTENSION, INLINE_EXTENSION, INSTANCE_EXTENSION, MATCH_PATTERN_EXTENSION,
+    NEVER_EXTRACT_EXTENSION, NONCOMPUTABLE_EXTENSION, PP_ANONYMOUS_CONSTRUCTOR_EXTENSION,
+    PP_NODOT_EXTENSION, PROJECTION_EXTENSION, PROTECTED_EXTENSION, REDUCIBILITY_EXTENSION,
+    REDUCIBILITY_EXTRA_EXTENSION, SIMP_EXTENSION, STRUCTURE_EXTENSION, SYMM_EXTENSION,
+    UNBOX_EXTENSION,
 };
 mod deprecations;
 pub use deprecations::DeprecationEntry;
@@ -260,6 +261,8 @@ pub struct SourceExtensions {
     pub unbox: Vec<Name>,
     /// Owning-module tags preventing closed-call extraction and CSE.
     pub never_extract: Vec<Name>,
+    /// Owning-module coercion expansion tags, separate from coercion printer metadata.
+    pub coe_decls: Vec<Name>,
     /// Owning-module computed-field tags, awaiting checked definition validation.
     pub computed_fields: Vec<Name>,
     /// Definitions marked for pattern expansion, still awaiting checked ownership
@@ -822,6 +825,7 @@ fn decode_batch(
         name(format::COMPUTED_FIELD_EXTENSION),
         name(format::PROJECTION_EXTENSION),
         method_specs_simp_extension_name(),
+        name(format::COE_DECL_EXTENSION),
     ];
     let mut seen = BTreeSet::new();
     let mut bytes_left = limits.max_bytes;
@@ -835,6 +839,7 @@ fn decode_batch(
     let mut noncomputable = BTreeSet::new();
     let mut unbox = BTreeSet::new();
     let mut never_extract = BTreeSet::new();
+    let mut coe_decls = BTreeSet::new();
     let mut computed_fields = BTreeSet::new();
     let mut match_patterns = BTreeSet::new();
     let mut defeq = BTreeSet::new();
@@ -1051,7 +1056,16 @@ fn decode_batch(
                     out.projections.push(row);
                 }
                 33 => out.method_specs_simps.push(reader.simp(&obj)?),
-                _ => unreachable!("thirty-four selected extension families"),
+                34 => {
+                    let declaration = reader.name(&obj)?;
+                    if declaration.is_anonymous() || !coe_decls.insert(declaration.clone()) {
+                        return Err(shape(
+                            "anonymous or repeated coercion expansion declaration",
+                        ));
+                    }
+                    out.coe_decls.push(declaration);
+                }
+                _ => unreachable!("thirty-five selected extension families"),
             }
         }
         if grind_deferred {

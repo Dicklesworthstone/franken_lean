@@ -128,6 +128,7 @@ pub(super) fn encode(
             && metadata.computed_fields.is_empty()
             && metadata.unbox.is_empty()
             && metadata.never_extract.is_empty()
+            && metadata.coe_decls.is_empty()
             && metadata.match_patterns.is_empty()
             && metadata.symms.is_empty()
             && metadata.grind_patterns.is_empty()

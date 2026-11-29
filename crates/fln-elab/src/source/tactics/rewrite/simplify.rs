@@ -1540,14 +1540,7 @@ impl Context {
     /// is unchanged. Malformed registries are never cached.
     fn cached_default_simp_set(
         &mut self,
-    ) -> Result<
-        (
-            Vec<scope::simp::SimpEntry>,
-            std::collections::BTreeSet<Name>,
-            BTreeSet<(Name, bool)>,
-        ),
-        NatDefinitionElabError,
-    > {
+    ) -> Result<scope::simp::SimpSelection, NatDefinitionElabError> {
         self.tick()?;
         let environment = simp_key_environment(&self.txn.env);
         let cache = Arc::clone(&self.simp_key_cache.0);
@@ -2387,12 +2380,8 @@ pub(in crate::source) struct SimpKeyCache(Arc<Mutex<SimpKeyMemo>>);
 #[derive(Default)]
 struct SimpKeyMemo {
     environment: Option<SimpKeyEnvironment>,
-    /// Decoded default registered rules and erased names for `environment`.
-    defaults: Option<(
-        Vec<scope::simp::SimpEntry>,
-        std::collections::BTreeSet<Name>,
-        BTreeSet<(Name, bool)>,
-    )>,
+    /// Decoded default rules, erased names and converse masks for `environment`.
+    defaults: Option<scope::simp::SimpSelection>,
     rules: HashMap<(Name, Option<Name>, bool), [Option<SimpKey>; 2]>,
     /// Whether a registered theorem's statement is a permutation (`aclt.rs`).
     perms: HashMap<Name, bool>,

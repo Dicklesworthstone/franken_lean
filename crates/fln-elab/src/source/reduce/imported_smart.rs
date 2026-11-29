@@ -26,6 +26,23 @@ impl Context {
         levels: &[Level],
         arguments: &[Expr],
     ) -> Result<SmartUnfolding, NatDefinitionElabError> {
+        self.imported_smart_unfolding_at(
+            definition,
+            levels,
+            arguments,
+            UnificationTransparency::None,
+            false,
+        )
+    }
+
+    pub(super) fn imported_smart_unfolding_at(
+        &mut self,
+        definition: &DefinitionVal,
+        levels: &[Level],
+        arguments: &[Expr],
+        transparency: UnificationTransparency,
+        zeta_delta: bool,
+    ) -> Result<SmartUnfolding, NatDefinitionElabError> {
         let name = Name::str(definition.base.name.clone(), "_sunfold");
         let Some(ConstantInfo::Defn(companion)) = self.txn.env.find(&name).cloned() else {
             return Ok(SmartUnfolding::Plain);
@@ -51,7 +68,8 @@ impl Context {
         if consumed == 0 || arguments.is_empty() {
             return Ok(SmartUnfolding::Folded);
         }
-        let Some(candidate) = self.reduce_imported_smart_body(&body)? else {
+        let Some(candidate) = self.reduce_imported_smart_body(&body, transparency, zeta_delta)?
+        else {
             return Ok(SmartUnfolding::Folded);
         };
         let mut original = Expr::const_(definition.base.name.clone(), levels.to_vec());
@@ -86,6 +104,8 @@ impl Context {
     fn reduce_imported_smart_body(
         &mut self,
         root: &Expr,
+        transparency: UnificationTransparency,
+        zeta_delta: bool,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
         enum Task {
             Visit(Expr),
@@ -125,7 +145,11 @@ impl Context {
                     }
                     ExprNode::MData { data, expr } => {
                         if let Some(matcher) = annotation(&term, "sunfoldMatch") {
-                            match self.reduce_imported_smart_match(matcher)? {
+                            match self.reduce_imported_smart_match(
+                                matcher,
+                                transparency,
+                                zeta_delta,
+                            )? {
                                 Some(MatchReduction::Alternative(value)) => values.push(value),
                                 Some(MatchReduction::Reduced(value)) => {
                                     tasks.push(Task::Visit(value));
@@ -216,6 +240,8 @@ impl Context {
     fn reduce_imported_smart_match(
         &mut self,
         root: &Expr,
+        transparency: UnificationTransparency,
+        zeta_delta: bool,
     ) -> Result<Option<MatchReduction>, NatDefinitionElabError> {
         let mut head = root.clone();
         let mut arguments = Vec::new();
@@ -264,8 +290,8 @@ impl Context {
                         let position = arguments.len() - major - 1;
                         let mut major_head = self.reduce_source_head(
                             &arguments[position],
-                            UnificationTransparency::None,
-                            false,
+                            transparency,
+                            zeta_delta,
                         )?;
                         let mut major_arguments = Vec::new();
                         while let ExprNode::App { f, a } = major_head.node() {
@@ -489,6 +515,48 @@ mod tests {
                 .whnf_with_transparency(&unselected, UnificationTransparency::None, false)
                 .unwrap(),
             literal(7)
+        );
+    }
+
+    #[test]
+    fn coercion_smart_steps_expose_only_instances_transparent_majors() {
+        let (env, original) = environment(matching_body(7), DefinitionSafety::Safe);
+        let env = publish(
+            &env,
+            Declaration::Defn(definition("flag", c("Bool"), c("Bool.true"))),
+        );
+        let env = crate::reducibility::register(
+            &env,
+            &n("flag"),
+            crate::reducibility::Reducibility::ImplicitReducible,
+        )
+        .unwrap();
+        let call = Expr::app(c("choose"), c("flag"));
+        let mut context = Context::new(&env, budget());
+        assert_eq!(
+            context
+                .unfold_selected_definition(&call, &original)
+                .unwrap(),
+            call,
+            "the existing explicit-step policy still keeps general delta disabled"
+        );
+        assert_eq!(
+            context
+                .unfold_coercion_definition(&call, &original)
+                .unwrap(),
+            literal(7)
+        );
+        let env = crate::reducibility::register(
+            &env,
+            &n("flag"),
+            crate::reducibility::Reducibility::Semireducible,
+        )
+        .unwrap();
+        assert_eq!(
+            Context::new(&env, budget())
+                .unfold_coercion_definition(&call, &original)
+                .unwrap(),
+            call
         );
     }
 

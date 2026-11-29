@@ -731,6 +731,16 @@ impl ImportActivation {
         Ok(self)
     }
 
+    /// Retain the checked owning module's coercion expansion tag. Tagging alone
+    /// grants no reduction or admission authority to its declaration.
+    pub fn register_coe_decl(
+        mut self,
+        declaration: &Name,
+    ) -> Result<Self, crate::coe_decl::CoeDeclError> {
+        self.env = crate::coe_decl::register(&self.env, declaration)?;
+        Ok(self)
+    }
+
     /// Retain a checked owning module's logical computed-field tag. This does
     /// not create a cached representation or select a runtime implementation.
     pub fn register_computed_field(

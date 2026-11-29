@@ -7,6 +7,8 @@ use fln_olean::source_extensions::{self, ClassEntry, DecodeLimits};
 
 #[path = "aliases.rs"]
 mod aliases;
+#[path = "coe_decl.rs"]
+mod coe_decl;
 #[path = "defaults.rs"]
 mod defaults;
 #[path = "executable.rs"]

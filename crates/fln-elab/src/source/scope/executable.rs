@@ -16,6 +16,7 @@ pub enum Attribute {
     NeverExtract,
     AnonymousConstructor,
     Coe,
+    CoeDecl,
     MatchPattern,
     WeakSpecialize,
     NoSpecialize,
@@ -34,6 +35,7 @@ impl Attribute {
                 | Self::NeverExtract
                 | Self::AnonymousConstructor
                 | Self::Coe
+                | Self::CoeDecl
                 | Self::MatchPattern
                 | Self::WeakSpecialize
                 | Self::NoSpecialize
@@ -98,6 +100,18 @@ fn refused(expected: &'static str) -> NatDefinitionElabError {
     NatDefinitionElabError::UnexpectedSyntax { expected }
 }
 
+pub(in crate::source) fn coe_decl_error(
+    error: crate::coe_decl::CoeDeclError,
+) -> NatDefinitionElabError {
+    match error {
+        crate::coe_decl::CoeDeclError::Limit => failure(SourceInferenceError::ResourceLimit),
+        crate::coe_decl::CoeDeclError::UnknownDeclaration(_) => {
+            refused("coe_decl on an admitted declaration")
+        }
+        crate::coe_decl::CoeDeclError::Malformed => refused("a valid coe_decl journal"),
+    }
+}
+
 pub(in crate::source) fn match_pattern_error(
     error: crate::match_pattern::MatchPatternError,
 ) -> NatDefinitionElabError {
@@ -144,6 +158,9 @@ pub(in crate::source) fn attribute(
                 // `fln-parse` emits `Attr.simple("coe", [])` (as in `Init/Data/Cast.lean`).
                 expect_empty_null(argument, "coe without arguments")?;
                 Attribute::Coe
+            } else if val == &Name::from_components(["coe_decl"]) {
+                expect_empty_null(argument, "coe_decl without arguments")?;
+                Attribute::CoeDecl
             } else if val == &Name::from_components(["pp_using_anonymous_constructor"]) {
                 expect_empty_null(argument, "pp_using_anonymous_constructor without arguments")?;
                 Attribute::AnonymousConstructor
@@ -670,6 +687,9 @@ fn apply_inner(
                         _ => refused("a valid coercion delaborator journal"),
                     },
                 )?
+            }
+            Attribute::CoeDecl => {
+                crate::coe_decl::register(&result, declaration).map_err(coe_decl_error)?
             }
             Attribute::TaggedReturn
             | Attribute::WeakSpecialize

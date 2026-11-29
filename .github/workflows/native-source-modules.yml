@@ -20,6 +20,10 @@ on:
       - 'crates/fln/src/source_check/modules/**'
       - 'crates/fln/src/source_check/modules.rs'
       - 'crates/fln-elab/src/source.rs'
+      - 'crates/fln-elab/src/coe_decl.rs'
+      - 'crates/fln-elab/src/source/coercions/**'
+      - 'crates/fln-elab/src/source/reduce.rs'
+      - 'crates/fln-elab/src/source/reduce/**'
       - 'crates/fln-elab/src/source/binders.rs'
       - 'crates/fln-elab/src/source/patterns.rs'
       - 'crates/fln-elab/src/source/patterns/**'
@@ -27,6 +31,7 @@ on:
       - 'crates/fln-elab/src/source/codegen.rs'
       - 'crates/fln-elab/src/source/codegen/**'
       - 'crates/fln-elab/src/source/scope/options.rs'
+      - 'crates/fln-elab/src/source/scope/executable.rs'
       - 'crates/fln-elab/src/source/scope/simp.rs'
       - 'crates/fln-elab/src/source/scope/simp/**'
       - 'crates/fln-elab/src/source/tactics.rs'
@@ -45,6 +50,7 @@ on:
       - 'crates/fln/tests/source_simp_phases.rs'
       - 'crates/fln/tests/source_default_simp.rs'
       - 'crates/fln/tests/source_simp_auxiliary.rs'
+      - 'crates/fln/tests/source_coe_decl.rs'
       - 'crates/fln/tests/source_compiler_prerequisites.rs'
       - 'crates/fln/tests/source_set_option.rs'
       - 'crates/fln/tests/source_unsafe_axioms.rs'
@@ -204,7 +210,7 @@ jobs:
               ['cargo', 'test', '--locked', '-p', 'fln', '--lib', 'source_check::modules::persisted::tests', '--no-fail-fast'],
               ['cargo', 'test', '--locked', '-p', 'fln-cli', '--test', 'source_module_check', '--', '--nocapture'],
               ['cargo', 'test', '--locked', '-p', 'fln-cli', '--test', 'lake_module_build', '--test', 'lake_module_records', '--test', 'lake_lean_config', '--test', 'lake_local_dependencies', '--test', 'build_explain', '--test', 'source_module_visibility', '--test', 'lsp_proof_modules', '--no-fail-fast', '--', '--nocapture', '--test-threads=1'],
-              ['cargo', 'test', '--locked', '-p', 'fln', '--test', 'source_default_simp', '--test', 'source_simp_phases', '--test', 'source_simp_auxiliary', '--test', 'source_instances', '--test', 'source_pattern_binders', '--no-fail-fast'],
+              ['cargo', 'test', '--locked', '-p', 'fln', '--test', 'source_default_simp', '--test', 'source_simp_phases', '--test', 'source_simp_auxiliary', '--test', 'source_coe_decl', '--test', 'source_instances', '--test', 'source_pattern_binders', '--no-fail-fast'],
               ['cargo', 'test', '--locked', '-p', 'fln-cli', '--test', 'source_check'],
               ['cargo', 'clippy', '--locked', '-p', 'fln', '--all-targets', '--', '-D', 'warnings'],
               ['cargo', 'check', '--locked', '--workspace', '--all-targets'],

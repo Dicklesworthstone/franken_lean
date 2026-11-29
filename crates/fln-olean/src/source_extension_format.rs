@@ -48,6 +48,7 @@
 //! src/Lean/Compiler/NeverExtractAttr.lean: sha256 d8d3696924e8de7a22bef04fe1bda5d3e31a34e286f3144a500117b45b7034f7
 //! src/Lean/Elab/ComputedFields.lean: sha256 a4a9b6b03c1950d3f2a805cb8af786c2cf70faec3e3a46e26203244f32f6846a
 //! src/Lean/ProjFns.lean: sha256 d168495ed452a0360885935a1c9f951767009ade38f057a9601fbdbb27bb6c25
+//! src/Lean/Meta/Coe.lean: sha256 2641ac9fc8de7640d4e57fff5977cb72b3e2922ee91e69470d36adb4619359ff
 #![allow(dead_code)]
 
 pub const CLASS_NAME: usize = 0;
@@ -156,6 +157,7 @@ pub const DEFEQ_EXTENSION: &str = "Lean.defeqAttr";
 pub const BACKWARD_DEFEQ_EXTENSION: &str = "Lean.backwardDefeqAttr";
 pub const UNBOX_EXTENSION: &str = "Lean.IR.UnboxResult.unboxAttr";
 pub const NEVER_EXTRACT_EXTENSION: &str = "Lean.neverExtractAttr";
+pub const COE_DECL_EXTENSION: &str = "Lean.Meta.coeDeclAttr";
 pub const COMPUTED_FIELD_EXTENSION: &str = "Lean.Elab.ComputedFields.computedFieldAttr";
 pub const MATCH_PATTERN_EXTENSION: &str = "Lean.matchPatternAttr";
 pub const SYMM_EXTENSION: &str = "Lean.Meta.Symm.symmExt";

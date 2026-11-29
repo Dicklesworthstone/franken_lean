@@ -239,7 +239,7 @@ def ordinaryValue := ordinary a
     );
     let familiar_name = checked(
         &Engine::builder().build_empty(),
-        "prelude\ninductive A where | mk\ndef a : A := A.mk\ndef Nat.cast (x : A) : A := x\ndef familiarNameValue := Nat.cast a",
+        "inductive A where | mk\ndef a : A := A.mk\ndef Nat.cast (x : A) : A := x\ndef familiarNameValue := Nat.cast a",
     );
     assert_eq!(
         printed_definition(&familiar_name, "familiarNameValue", &[]),
@@ -303,14 +303,14 @@ fn invalid_coercion_attributes_leave_the_original_environment_unchanged() {
     let base = seed();
     let root = base.logical_root(&KVMap::new());
     for source in [
-        "prelude\n@[coe] axiom A : Type",
-        "prelude\naxiom A : Type\n@[coe] def noExplicit {X : Type} : Type := X",
-        "prelude\naxiom A : Type\nattribute [coe] A",
-        "prelude\n@[local coe] def f (A : Type) : Type := A",
-        "prelude\n@[scoped coe] def f (A : Type) : Type := A",
-        "prelude\ndef f (A : Type) : Type := A\nattribute [local coe] f",
-        "prelude\ndef f (A : Type) : Type := A\nattribute [scoped coe] f",
-        "prelude\ndef f (A : Type) : Type := A\nattribute [coe] f missing",
+        "@[coe] axiom A : Type",
+        "axiom A : Type\n@[coe] def noExplicit {X : Type} : Type := X",
+        "axiom A : Type\nattribute [coe] A",
+        "@[local coe] def f (A : Type) : Type := A",
+        "@[scoped coe] def f (A : Type) : Type := A",
+        "def f (A : Type) : Type := A\nattribute [local coe] f",
+        "def f (A : Type) : Type := A\nattribute [scoped coe] f",
+        "def f (A : Type) : Type := A\nattribute [coe] f missing",
     ] {
         assert!(
             base.check_source_files(&[source.as_bytes()], &KVMap::new(), limits())

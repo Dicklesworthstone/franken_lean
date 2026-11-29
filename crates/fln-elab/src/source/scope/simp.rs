@@ -832,6 +832,11 @@ pub struct SimpEntry {
     pub post: bool,
     pub order: usize,
 }
+
+/// Active rules, name-wide erasures, and suppressed `(origin, reverse)` directions.
+/// Directional masks stay separate so erasing one orientation preserves its converse.
+pub(in crate::source) type SimpSelection = (Vec<SimpEntry>, BTreeSet<Name>, BTreeSet<(Name, bool)>);
+
 fn descriptor() -> ExtensionDescriptor {
     ExtensionDescriptor {
         name: Name::from_components(["FrankenLean", "sourceSimp", "v1"]),
@@ -1174,7 +1179,7 @@ pub fn read(env: &Environment) -> Result<Vec<SimpEntry>, SimpSetError> {
 /// reactivate a globally suppressed origin or erase its surviving converse.
 pub(in crate::source) fn read_with_erased(
     env: &Environment,
-) -> Result<(Vec<SimpEntry>, BTreeSet<Name>, BTreeSet<(Name, bool)>), SimpSetError> {
+) -> Result<SimpSelection, SimpSetError> {
     let state = read_state(env)?;
     Ok((state.rows, state.erased, state.suppressed))
 }

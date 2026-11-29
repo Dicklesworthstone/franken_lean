@@ -398,6 +398,120 @@ fn never_extract_decode_refuses_anonymous_duplicate_and_non_name_rows() {
     assert!(!read(&repeated).unwrap_err().is_resource());
 }
 
+#[test]
+fn coe_decl_tags_roundtrip_sorted_and_separate_from_printer_metadata() {
+    use fln_olean::source_extensions::{COE_DECL_EXTENSION, CoeEntry, CoeFnKind};
+    use fln_olean::write::source::{SourceMetadata, encode_module_with_source_metadata};
+    use fln_olean::write::{ModuleWriteInput, OleanWriteHeader, WriteBudget, WriteError};
+
+    let names = vec![
+        n("Wrapper.expand"),
+        Name::num(n("Generated"), 7),
+        n("Other.expand"),
+    ];
+    let mut sorted = names.clone();
+    sorted.sort_by(Name::quick_cmp);
+    let input = ModuleWriteInput {
+        is_module: false,
+        imports: &[],
+        constants: &[],
+        extra_const_names: &[],
+    };
+    for version in fln_olean::format::OLEAN_ACCEPTED_VERSIONS {
+        let header = OleanWriteHeader {
+            version: *version,
+            flags: 1,
+            lean_version: fln_olean::format::PIN_TAG.strip_prefix('v').unwrap(),
+            githash: fln_olean::format::PIN_COMMIT,
+            base_addr: 2 * fln_olean::format::REGION_ALIGN as u64,
+        };
+        for printer in [false, true] {
+            let coercions: Vec<_> = printer
+                .then(|| CoeEntry {
+                    declaration: names[0].clone(),
+                    num_args: 1,
+                    coercee: 0,
+                    kind: CoeFnKind::Coe,
+                })
+                .into_iter()
+                .collect();
+            let encoded = encode_module_with_source_metadata(
+                input,
+                &SourceMetadata {
+                    coe_decls: names.clone(),
+                    coercions: coercions.clone(),
+                    ..SourceMetadata::default()
+                },
+                header,
+                WriteBudget::default(),
+            )
+            .unwrap();
+            let blocks = OleanView::parse(&encoded.bytes)
+                .unwrap()
+                .extension_payloads(WalkBudget::default(), 1 << 20)
+                .unwrap();
+            assert!(
+                blocks
+                    .iter()
+                    .any(|block| block.name == n(COE_DECL_EXTENSION))
+            );
+            let decoded = read(&blocks).unwrap();
+            assert_eq!(decoded.coe_decls, sorted);
+            assert_eq!(decoded.coercions, coercions);
+            assert!(decoded.uninterpreted.is_empty());
+        }
+        for invalid in [
+            vec![Name::anonymous()],
+            vec![names[0].clone(), names[0].clone()],
+        ] {
+            assert!(matches!(
+                encode_module_with_source_metadata(
+                    input,
+                    &SourceMetadata {
+                        coe_decls: invalid,
+                        ..SourceMetadata::default()
+                    },
+                    header,
+                    WriteBudget::default(),
+                ),
+                Err(WriteError::Contract { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn coe_decl_decode_refuses_anonymous_duplicate_non_name_and_exhausted_rows() {
+    use fln_olean::source_extensions::COE_DECL_EXTENSION;
+    let valid = one(COE_DECL_EXTENSION, &inject_name(&n("Coercion.expand")));
+    let decoded = read(&valid).unwrap();
+    assert_eq!(decoded.coe_decls, [n("Coercion.expand")]);
+    assert!(decoded.coercions.is_empty());
+    assert!(decoded.uninterpreted.is_empty());
+    for object in [inject_name(&Name::anonymous()), Obj::mk_nat(7)] {
+        assert!(
+            !read(&one(COE_DECL_EXTENSION, &object))
+                .unwrap_err()
+                .is_resource()
+        );
+    }
+    let mut repeated = valid.clone();
+    let duplicate = repeated[0].entries[0].clone();
+    repeated[0].entries.push(duplicate);
+    assert!(!read(&repeated).unwrap_err().is_resource());
+    assert!(
+        decode(
+            &valid,
+            DecodeLimits {
+                max_entries: 0,
+                ..DecodeLimits::default()
+            }
+        )
+        .unwrap_err()
+        .is_resource()
+    );
+}
+
 /// The Prelude's `reducibilityCore` entries (bead fln-gkhu), against what the
 /// pinned `lean` reports through `getReducibilityStatus` for the same names:
 /// instOfNatNat, Nat.add, instAddNat, instLTNat and Nat.decLt are
@@ -808,18 +922,27 @@ fn real_prelude_instance_keys_are_the_pins_paths() {
     let simp_keys: usize = decoded
         .simps
         .iter()
+        .chain(&decoded.method_specs_simps)
         .map(|entry| match &entry.kind {
             SimpKind::Theorem(theorem) => theorem.keys.len(),
             _ => 0,
         })
         .sum();
     let symm_keys: usize = decoded.symms.iter().map(|entry| entry.keys.len()).sum();
-    let total: usize = kinds.iter().sum::<usize>() + simp_keys + symm_keys;
+    // The same max_keys allowance covers named simp paths and each retained
+    // grind symbol, in addition to instance/default-simp/symmetry paths.
+    let grind_symbols: usize = decoded
+        .grind_patterns
+        .iter()
+        .flatten()
+        .map(|entry| entry.symbols.len())
+        .sum();
+    let total: usize = kinds.iter().sum::<usize>() + simp_keys + symm_keys + grind_symbols;
     let limits = |max_keys| DecodeLimits {
         max_keys,
         ..Default::default()
     };
-    assert!(decode(blocks(), limits(total)).is_ok());
+    decode(blocks(), limits(total)).expect("the exact aggregate key budget must suffice");
     assert!(matches!(
         decode(blocks(), limits(total - 1)),
         Err(DecodeError::Limit { .. })

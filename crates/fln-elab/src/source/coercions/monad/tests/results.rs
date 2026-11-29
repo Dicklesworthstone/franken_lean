@@ -69,6 +69,8 @@ fn result_environment(lifts: bool) -> Environment {
         vec![field],
         Level::max(Level::one(), Level::max(u, v).unwrap()).unwrap(),
     );
+    env = crate::reducibility::register_default(&env, &n("CoeT.coe")).unwrap();
+    env = crate::coe_decl::register(&env, &n("CoeT.coe")).unwrap();
 
     let mut locals = LocalContext::new();
     let mut m = parameter(&mut locals, "m", constructor_type(), BinderInfo::Default);
@@ -158,6 +160,7 @@ fn result_environment(lifts: bool) -> Environment {
             body,
         ),
     );
+    env = crate::coe_decl::register(&env, &n("Lean.Internal.coeM")).unwrap();
     if !lifts {
         return env;
     }
@@ -185,7 +188,7 @@ fn result_environment(lifts: bool) -> Environment {
             lifted,
         ],
     );
-    publish(
+    let env = publish(
         &env,
         declaration(
             "Lean.Internal.liftCoeM",
@@ -202,7 +205,8 @@ fn result_environment(lifts: bool) -> Environment {
             Expr::app(fv(&target), fv(&b)),
             body,
         ),
-    )
+    );
+    crate::coe_decl::register(&env, &n("Lean.Internal.liftCoeM")).unwrap()
 }
 
 fn checked_value(env: &Environment, source: &str) -> Expr {

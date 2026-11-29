@@ -786,6 +786,39 @@ impl ArtifactData {
                 metadata.never_extract.push(tagged);
             }
         }
+        let coe_decls = |env: &Environment, meter: &mut Meter| {
+            if let Some(journal) = env.extension(&fln_elab::coe_decl::journal_name()) {
+                for entry in journal.entries() {
+                    meter.work(1)?;
+                    meter.bytes(entry.payload.len())?;
+                }
+            }
+            fln_elab::coe_decl::read(env).map_err(|error| match error {
+                fln_elab::coe_decl::CoeDeclError::Limit => SourceModuleCheckError::Limit {
+                    resource: "native coe_decl tags",
+                    limit: fln_elab::coe_decl::MAX_ROWS,
+                },
+                _ => SourceModuleCheckError::Extension {
+                    module: name.clone(),
+                    extension: fln_elab::coe_decl::journal_name(),
+                    reason: "invalid coe_decl journal",
+                },
+            })
+        };
+        let inherited = coe_decls(base, meter)?;
+        for tagged in coe_decls(checked, meter)? {
+            meter.work(1)?;
+            if !inherited.contains(&tagged) {
+                if base.contains(&tagged) {
+                    return Err(SourceModuleCheckError::Extension {
+                        module: name.clone(),
+                        extension: fln_elab::coe_decl::journal_name(),
+                        reason: "a module cannot tag an imported coe_decl declaration",
+                    });
+                }
+                metadata.coe_decls.push(tagged);
+            }
+        }
         let inherited = computed::inert_tags(name, base, meter)?;
         for tagged in computed::inert_tags(name, checked, meter)? {
             meter.work(1)?;
@@ -1756,6 +1789,17 @@ pub fn extract_native_module_attributes(
         for name in current {
             if !inherited.contains(&name) {
                 tag(name, "never_extract".to_owned());
+            }
+        }
+    }
+
+    if let (Ok(inherited), Ok(current)) = (
+        fln_elab::coe_decl::read(base),
+        fln_elab::coe_decl::read(checked),
+    ) {
+        for name in current {
+            if !inherited.contains(&name) {
+                tag(name, "coe_decl".to_owned());
             }
         }
     }

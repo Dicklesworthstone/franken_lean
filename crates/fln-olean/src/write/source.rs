@@ -67,6 +67,9 @@ pub struct SourceMetadata {
     pub unbox: Vec<Name>,
     /// Owned closed-call extraction/CSE inhibition tags, sorted by Name.quickLt.
     pub never_extract: Vec<Name>,
+    /// Owned `[coe_decl]` elaboration tags, sorted by the pin's Name.quickLt.
+    /// These are independent of the coercion printer's scoped CoeFnInfo rows.
+    pub coe_decls: Vec<Name>,
     /// Owned logical computed-field definitions, sorted by the pin's Name.quickLt.
     pub computed_fields: Vec<Name>,
     /// Owned exposed definitions carrying `[match_pattern]`, sorted by `Name.quickLt`.
@@ -291,6 +294,13 @@ impl Encoder {
                 layout::NEVER_EXTRACT_EXTENSION,
                 &metadata.never_extract,
                 "anonymous or duplicate never-extract declaration",
+            )?);
+        }
+        if !metadata.coe_decls.is_empty() {
+            blocks.push(self.tagged_names_block(
+                layout::COE_DECL_EXTENSION,
+                &metadata.coe_decls,
+                "anonymous or duplicate coercion expansion declaration",
             )?);
         }
         if !metadata.computed_fields.is_empty() {

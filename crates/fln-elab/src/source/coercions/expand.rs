@@ -1,49 +1,18 @@
-//! Expansion of the coercion projections tagged by the pinned `Init/Coe.lean`.
+//! Expansion selected by the persistent `coe_decl` tag, as in `Lean.Meta.expandCoe`.
 //!
 //! The projection's admitted body, not its spelling, determines the reduction.
 //! Only the dictionary is reduced at instances transparency: reducing the whole
 //! application would also unfold an untagged user conversion such as `Nat.cast`
 //! and change the term produced by `Lean.Meta.expandCoe`.
 //!
-//! This covers the twelve builtin projections and the two monadic bridges.
-//! Importing arbitrary user `coe_decl` tags and recording extra-module uses
-//! remain separate work.
+//! Reducible helpers unfold one admitted body or checked smart alternative.
+//! This term API does not return the pin's applied-instance list or record
+//! extra-module uses; source module imports retain their explicit dependencies.
 mod monad;
 
 use super::*;
-use fln_core::name::LeafView;
 use fln_env::constants::ConstantInfo;
 use std::collections::HashMap;
-
-/// The `attribute [coe_decl]` projection rows in the pinned `Init/Coe.lean`.
-/// Compare structural names: an escaped dot or `User.Coe.coe` is not `Coe.coe`.
-fn builtin_projection(name: &Name) -> Option<Name> {
-    if !matches!(name.leaf_view(), LeafView::Str("coe")) {
-        return None;
-    }
-    let class = name.parent();
-    if !class.parent().is_anonymous() {
-        return None;
-    }
-    matches!(
-        class.leaf_view(),
-        LeafView::Str(
-            "Coe"
-                | "CoeTC"
-                | "CoeOut"
-                | "CoeOTC"
-                | "CoeHead"
-                | "CoeHTC"
-                | "CoeTail"
-                | "CoeHTCT"
-                | "CoeDep"
-                | "CoeT"
-                | "CoeFun"
-                | "CoeSort"
-        )
-    )
-    .then_some(class)
-}
 
 enum Work {
     Visit(Expr),
@@ -60,13 +29,30 @@ struct ApplicationSpine {
 }
 
 impl Context {
-    /// The builtin projection part of `expandCoe`, including its recursive
+    /// The tagged term transformation in `expandCoe`, including its recursive
     /// visit of newly exposed terms. Heap continuations and memoization retain
     /// DAG sharing; every visit, spine step and reduction spends heartbeats.
     pub(super) fn expand_coercions(
         &mut self,
         expression: &Expr,
     ) -> Result<Expr, NatDefinitionElabError> {
+        let env = self.txn.env.clone();
+        if let Some(journal) = env.extension(&crate::coe_decl::journal_name()) {
+            if journal.len() > crate::coe_decl::MAX_ROWS {
+                return Err(scope::executable::coe_decl_error(
+                    crate::coe_decl::CoeDeclError::Limit,
+                ));
+            }
+            // Decode once per traversal, charging both row count and payload
+            // size. The registry also bounds counts, individual rows and bytes.
+            for entry in journal.entries() {
+                self.tick()?;
+                for _ in 0..entry.payload.len().div_ceil(64) {
+                    self.tick()?;
+                }
+            }
+        }
+        let tags = crate::coe_decl::read(&env).map_err(scope::executable::coe_decl_error)?;
         let mut work = vec![Work::Visit(expression.clone())];
         let mut memo = HashMap::<_, Expr>::new();
         // Identity keys alone do not keep nodes alive. Retain each input whose
@@ -81,8 +67,9 @@ impl Context {
                         continue;
                     }
                     let spine = self.coercion_spine(&term)?;
-                    if let Some(expanded) =
-                        self.expand_coercion_projection(&spine.head, &spine.arguments)?
+                    if matches!(spine.head.node(), ExprNode::Const { name, .. } if tags.contains(name))
+                        && let Some(expanded) =
+                            self.expand_coercion_declaration(&term, &spine.head, &spine.arguments)?
                     {
                         work.push(Work::Expanded(term, expanded.clone()));
                         work.push(Work::Visit(expanded));
@@ -224,18 +211,13 @@ impl Context {
         })
     }
 
-    fn expand_coercion_projection(
+    fn expand_coercion_declaration(
         &mut self,
+        term: &Expr,
         head: &Expr,
         args: &[Expr],
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
         let ExprNode::Const { name, levels } = head.node() else {
-            return Ok(None);
-        };
-        if let Some(value) = self.expand_monadic_helper(name, levels, args)? {
-            return Ok(Some(value));
-        }
-        let Some(class) = builtin_projection(name) else {
             return Ok(None);
         };
         let Some(ConstantInfo::Defn(definition)) = self.txn.env.find(name).cloned() else {
@@ -244,55 +226,55 @@ impl Context {
         // Pinned unfoldProjInst? checks the projection at default transparency
         // before reducing its dictionary at instances transparency. Ordinary
         // semireducible class projections are eligible; irreducible ones are not.
-        let irreducible = crate::reducibility::table(&self.txn.env)
-            .map_err(|error| {
-                failure(SourceInferenceError::Unification(Box::new(
-                    UnificationError::Reducibility(error),
-                )))
-            })?
-            .status(name)
-            == crate::reducibility::Reducibility::Irreducible;
-        if irreducible
-            || definition.safety != DefinitionSafety::Safe
+        let statuses = crate::reducibility::table(&self.txn.env).map_err(|error| {
+            failure(SourceInferenceError::Unification(Box::new(
+                UnificationError::Reducibility(error),
+            )))
+        })?;
+        if definition.safety != DefinitionSafety::Safe
             || definition.base.level_params.len() != levels.len()
         {
             return Ok(None);
         }
-        let Some(ConstantInfo::Induct(family)) = self.txn.env.find(&class) else {
+        let unfold = statuses.get(name).map_or(
+            definition.hints == ReducibilityHints::Abbrev,
+            crate::reducibility::Reducibility::unfolds_at_instances,
+        );
+        if unfold {
+            let value = self.unfold_coercion_definition(term, &definition)?;
+            return if value.allocation_identity() == term.allocation_identity() {
+                Ok(None)
+            } else {
+                self.coercion_head_beta(value).map(Some)
+            };
+        }
+        if statuses.status(name) == crate::reducibility::Reducibility::Irreducible {
+            return Ok(None);
+        }
+        let env = self.txn.env.clone();
+        let Some(projection) =
+            crate::records::projection::class_projection(&env, &definition, || self.tick())?
+        else {
             return Ok(None);
         };
-        let parameters = usize::try_from(family.num_params)
-            .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
-        let prefix = parameters
+        let prefix = projection
+            .parameters
             .checked_add(1)
             .ok_or_else(|| failure(SourceInferenceError::ResourceLimit))?;
-        if args.len() < prefix {
+        if args.len() < prefix || !self.instance_registry()?.is_class(&projection.structure) {
             return Ok(None);
         }
-        // Verify the admitted definition really is this projection. An
-        // arbitrary safe definition named `Coe.coe` is not projection metadata.
-        let mut body = &definition.value;
-        for _ in 0..prefix {
-            self.tick()?;
-            let ExprNode::Lam { body: next, .. } = body.node() else {
-                return Ok(None);
-            };
-            body = next;
-        }
-        if !matches!(body.node(), ExprNode::Proj { struct_name, idx: 0, expr }
-            if struct_name == &class
-                && matches!(expr.node(), ExprNode::BVar { idx: 0 }))
-        {
-            return Ok(None);
-        }
-        let dictionary =
-            self.reduce_source_head(&args[parameters], UnificationTransparency::Instances, true)?;
+        let dictionary = self.reduce_source_head(
+            &args[projection.parameters],
+            UnificationTransparency::Instances,
+            true,
+        )?;
         let mut dictionary_spine = self.coercion_spine(&dictionary)?;
         dictionary_spine.arguments.reverse();
         let Some(mut value) = crate::records::constructor_field(
             &self.txn.env,
-            &class,
-            0,
+            &projection.structure,
+            projection.index,
             &dictionary_spine.head,
             &dictionary_spine.arguments,
         ) else {
@@ -305,26 +287,7 @@ impl Context {
             self.tick()?;
             value = Expr::app(value, arg.clone());
         }
-        let mut arguments = Vec::new();
-        loop {
-            self.tick()?;
-            match value.node() {
-                ExprNode::App { f, a } => {
-                    arguments.push(a.clone());
-                    value = f.clone();
-                }
-                ExprNode::Lam { body, .. } if !arguments.is_empty() => {
-                    let argument = arguments.pop().expect("guarded head beta");
-                    value = self.substitute(body, &argument)?;
-                }
-                _ => break,
-            }
-        }
-        for argument in arguments.into_iter().rev() {
-            self.tick()?;
-            value = Expr::app(value, argument);
-        }
-        Ok(Some(value))
+        self.coercion_head_beta(value).map(Some)
     }
 }
 
@@ -381,7 +344,7 @@ mod tests {
             index,
         }
     }
-    fn environment() -> Environment {
+    fn untagged_environment() -> Environment {
         let mut env = crate::seed::bootstrap_nat_environment(budget()).unwrap();
         let a = local("A", Expr::sort(Level::one()), 0);
         let b = local("B", Expr::sort(Level::one()), 1);
@@ -406,6 +369,8 @@ mod tests {
         for declaration in declarations {
             env = publish(&env, declaration);
         }
+        env = crate::instances::register_class(&env, &n("Coe")).unwrap();
+        env = crate::reducibility::register_default(&env, &n("Coe.coe")).unwrap();
         publish(
             &env,
             Declaration::Defn(DefinitionVal {
@@ -426,6 +391,9 @@ mod tests {
             }),
         )
     }
+    fn environment() -> Environment {
+        crate::coe_decl::register(&untagged_environment(), &n("Coe.coe")).unwrap()
+    }
     fn dictionary(function: Expr) -> Expr {
         app(c("Coe.mk"), [c("Nat"), c("Nat"), function])
     }
@@ -434,24 +402,163 @@ mod tests {
     }
 
     #[test]
-    fn builtin_names_are_exact_not_display_string_prefixes() {
-        for class in [
-            "Coe", "CoeTC", "CoeOut", "CoeOTC", "CoeHead", "CoeHTC", "CoeTail", "CoeHTCT",
-            "CoeDep", "CoeT", "CoeFun", "CoeSort",
+    fn a_builtin_name_and_projection_body_do_not_replace_the_tag() {
+        let env = untagged_environment();
+        let mut context = Context::new(&env, budget());
+        let original = coerce(dictionary(c("convert")), Expr::bvar(0).unwrap());
+        assert_eq!(
+            context
+                .expand_coercions(&original)
+                .unwrap()
+                .allocation_identity(),
+            original.allocation_identity()
+        );
+    }
+
+    #[test]
+    fn tagged_helpers_expand_one_step_and_respect_instances_transparency() {
+        let env = environment();
+        let helper = Declaration::Defn(DefinitionVal {
+            base: ConstantVal {
+                name: n("User.wrap"),
+                level_params: Vec::new(),
+                type_: Expr::forall_e(n("x"), c("Nat"), c("Nat"), BinderInfo::Default),
+            },
+            value: Expr::lam(
+                n("x"),
+                c("Nat"),
+                Expr::app(c("convert"), Expr::bvar(0).unwrap()),
+                BinderInfo::Default,
+            ),
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: vec![n("User.wrap")],
+        });
+        let env = publish(&env, helper);
+        let original = Expr::app(c("User.wrap"), c("Nat.zero"));
+        let expected = Expr::app(c("convert"), c("Nat.zero"));
+        assert_eq!(
+            Context::new(&env, budget())
+                .expand_coercions(&original)
+                .unwrap(),
+            original
+        );
+        let env = crate::coe_decl::register(&env, &n("User.wrap")).unwrap();
+        assert_eq!(
+            Context::new(&env, budget())
+                .expand_coercions(&original)
+                .unwrap(),
+            expected
+        );
+        use crate::reducibility::Reducibility::*;
+        for (status, unfolds) in [
+            (Reducible, true),
+            (ImplicitReducible, true),
+            (Semireducible, false),
+            (Irreducible, false),
         ] {
-            assert_eq!(
-                builtin_projection(&Name::str(n(class), "coe")),
-                Some(n(class))
-            );
+            let env = crate::reducibility::register(&env, &n("User.wrap"), status).unwrap();
+            let value = Context::new(&env, budget())
+                .expand_coercions(&original)
+                .unwrap();
+            assert_eq!(value, if unfolds { &expected } else { &original }.clone());
         }
-        for name in [
-            n("User.Coe.coe"),
-            n("Coe.cast"),
-            n("Coe.coe.extra"),
-            Name::str(Name::anonymous(), "Coe.coe"),
-        ] {
-            assert!(builtin_projection(&name).is_none());
+        let env = crate::coe_decl::register(&env, &n("convert")).unwrap();
+        assert_eq!(
+            Context::new(&env, budget())
+                .expand_coercions(&original)
+                .unwrap(),
+            c("Nat.zero"),
+            "a newly exposed tagged helper is revisited"
+        );
+        assert!(matches!(
+            fln_kernel::check_def_eq(&env, &[], &original, &expected, budget()),
+            Outcome::Complete(Verdict::Accepted { .. })
+        ));
+    }
+
+    #[test]
+    fn tagged_user_class_fields_select_the_actual_nonzero_projection() {
+        let mut env = environment();
+        for declaration in record_declarations(
+            &RecordSpec {
+                name: n("User.Cast"),
+                level_params: Vec::new(),
+                parameters: Vec::new(),
+                fields: vec![
+                    local("ignored", c("Nat"), 0),
+                    local(
+                        "run",
+                        Expr::forall_e(n("x"), c("Nat"), c("Nat"), BinderInfo::Default),
+                        1,
+                    ),
+                ],
+                result_level: Level::one(),
+                is_class: true,
+            },
+            RecordBudget::default(),
+        )
+        .unwrap()
+        {
+            env = publish(&env, declaration);
         }
+        env = crate::reducibility::register_default(&env, &n("User.Cast.run")).unwrap();
+        env = crate::coe_decl::register(&env, &n("User.Cast.run")).unwrap();
+        let dictionary = app(c("User.Cast.mk"), [c("Nat.zero"), c("convert")]);
+        let original = app(c("User.Cast.run"), [dictionary.clone(), c("Nat.zero")]);
+        assert_eq!(
+            Context::new(&env, budget())
+                .expand_coercions(&original)
+                .unwrap(),
+            original,
+            "the checked projection shape alone does not register a class"
+        );
+        env = crate::instances::register_class(&env, &n("User.Cast")).unwrap();
+        let expected = Expr::app(c("convert"), c("Nat.zero"));
+        assert_eq!(
+            Context::new(&env, budget())
+                .expand_coercions(&original)
+                .unwrap(),
+            expected
+        );
+        assert!(matches!(
+            fln_kernel::check_def_eq(&env, &[], &original, &expected, budget()),
+            Outcome::Complete(Verdict::Accepted { .. })
+        ));
+        let env = crate::reducibility::register(
+            &env,
+            &n("User.Cast.run"),
+            crate::reducibility::Reducibility::Reducible,
+        )
+        .unwrap();
+        let direct = Expr::app(Expr::proj(n("User.Cast"), 1, dictionary), c("Nat.zero"));
+        assert_eq!(
+            Context::new(&env, budget())
+                .expand_coercions(&original)
+                .unwrap(),
+            direct,
+            "at instances transparency reducible fields take ordinary delta-beta"
+        );
+    }
+
+    #[test]
+    fn admitted_nondefinitions_are_inert_but_malformed_tags_are_refused() {
+        let env = crate::coe_decl::register_many(&environment(), &[n("Nat"), n("Coe.mk")]).unwrap();
+        let original = c("Coe.mk");
+        assert_eq!(
+            Context::new(&env, budget())
+                .expand_coercions(&original)
+                .unwrap(),
+            original
+        );
+        let env = env
+            .push_extension_entry(&crate::coe_decl::journal_name(), b"invalid".to_vec())
+            .unwrap();
+        assert!(
+            Context::new(&env, budget())
+                .expand_coercions(&original)
+                .is_err()
+        );
     }
 
     #[test]

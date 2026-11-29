@@ -838,6 +838,7 @@ pub(super) fn parse_executable(
                         | "never_extract"
                         | "pp_using_anonymous_constructor"
                         | "coe"
+                        | "coe_decl"
                         | "match_pattern"
                         | "weak_specialize"
                         | "nospecialize"
@@ -1025,6 +1026,9 @@ mod tests {
             "attribute [unbox] Prod",
             "attribute [unbox] Prod Option Except",
             "attribute [local unbox] Prod",
+            "attribute [coe_decl] Coe.coe",
+            "attribute [coe_decl] first second",
+            "attribute [local coe_decl] first",
         ] {
             let Some(ScopeCommand::Executable(syntax)) =
                 super::super::parse(source.as_bytes()).unwrap()
