@@ -9,6 +9,9 @@ use fln_olean::ir::write::{IrWriteError, IrWriteInput, IrWriteLimits, encode_ir}
 #[derive(Debug)]
 pub(super) struct CompilerInput {
     pub engine: Engine,
+    /// The checked downstream interface, including its inherited journals.
+    /// Runtime-only validation witnesses do not make hidden edges visible here.
+    pub public_environment: Environment,
     pub options: KVMap,
     pub name: Name,
     pub is_module: bool,
@@ -383,7 +386,10 @@ impl SourceModuleArtifact {
     /// declaration-only constants, tagged auxiliary recursors and exactly
     /// reconstructed logical inductive auxiliaries need no standalone
     /// executable entries; explicit
-    /// `noncomputable` definitions are omitted as at the pin.
+    /// `noncomputable` definitions are omitted as at the pin. An `implemented_by`
+    /// owner has no executable entry: its owned implementation is compiled under
+    /// its own name and calling convention. The implementation's compiler
+    /// signatures may be exported without exposing its logical declaration.
     /// Ordinary `.olean` compilation does not require this facet.
     pub fn compile_ir(
         &mut self,
@@ -420,6 +426,61 @@ impl SourceModuleArtifact {
         if input.constants.len() > limits.writer.max_entries {
             return Err(limit("source declaration count"));
         }
+        // Replacement selection is part of scheduling, not a reason to
+        // compile the owner's logical body. Validate complete journals before
+        // omitting any owner, including overwritten registrations and cycles.
+        let mut metadata_work = 0_u64;
+        let mut charge_metadata = |work: usize| {
+            metadata_work = metadata_work
+                .checked_add(u64::try_from(work).unwrap_or(u64::MAX))
+                .filter(|work| *work <= limits.compiler.max_work)
+                .ok_or_else(|| limit("executable metadata work"))?;
+            Ok::<_, SourceModuleIrError>(())
+        };
+        let replacements = fln_elab::implemented_by::ImplementedByTable::read_metered(
+            input.engine.environment(),
+            &mut charge_metadata,
+        )
+        .map_err(|error| {
+            use fln_elab::implemented_by::{ImplementedByError, ImplementedByReadError};
+            match error {
+                ImplementedByReadError::Budget(error) => error,
+                ImplementedByReadError::Registry(ImplementedByError::Limit) => {
+                    limit("executable replacement metadata")
+                }
+                ImplementedByReadError::Registry(_) => {
+                    refuse(&input.name, "invalid executable replacement metadata")
+                }
+            }
+        })?;
+        let public_replacements = fln_elab::implemented_by::ImplementedByTable::read_metered(
+            &input.public_environment,
+            &mut charge_metadata,
+        )
+        .map_err(|error| {
+            use fln_elab::implemented_by::{ImplementedByError, ImplementedByReadError};
+            match error {
+                ImplementedByReadError::Budget(error) => error,
+                ImplementedByReadError::Registry(ImplementedByError::Limit) => {
+                    limit("public executable replacement metadata")
+                }
+                ImplementedByReadError::Registry(_) => {
+                    refuse(&input.name, "invalid public executable replacement metadata")
+                }
+            }
+        })?;
+        let externs = fln_elab::externs::ExternTable::read_metered(
+            input.engine.environment(),
+            &mut charge_metadata,
+        )
+        .map_err(|error| {
+            use fln_elab::externs::{ExternError, ExternReadError};
+            match error {
+                ExternReadError::Budget(error) => error,
+                ExternReadError::Registry(ExternError::Limit) => limit("extern metadata"),
+                ExternReadError::Registry(_) => refuse(&input.name, "invalid extern metadata"),
+            }
+        })?;
         let noncomputable =
             fln_elab::noncomputable::read(input.engine.environment()).map_err(|error| {
                 if matches!(error, fln_elab::noncomputable::NoncomputableError::Limit) {
@@ -440,26 +501,41 @@ impl SourceModuleArtifact {
         })?;
         let mut module = IrModule::default();
         let mut names = std::collections::BTreeSet::new();
-        let public_names: BTreeSet<_> = input
+        let mut public_names: BTreeSet<_> = input
             .public
             .constants
             .iter()
             .map(ConstantInfo::name)
             .collect();
         let local_names: BTreeSet<_> = input.constants.iter().map(ConstantInfo::name).collect();
+        charge_metadata(input.constants.len())?;
+        // The pin promotes local implementation signatures even for a private
+        // owner. This is compiler visibility only; ArtifactData encodes these
+        // names as extra constants without adding logical declarations.
+        for constant in &input.constants {
+            if let Some(target) = replacements.get(constant.name())
+                && local_names.contains(target)
+            {
+                public_names.insert(target);
+            }
+        }
         let mut public_signatures = Vec::new();
         for constant in &input.constants {
             let mut compiler_limits = limits.compiler;
+            compiler_limits.max_work = compiler_limits
+                .max_work
+                .checked_sub(metadata_work)
+                .ok_or_else(|| limit("executable metadata work"))?;
             // The pin's generated auxiliary recursors are logical definitions
             // unfolded into callers, not separately scheduled source exports.
             // Only validated generator/importer tags grant this exemption; a
             // user function named recOn or casesOn still requires executable IR.
-            if noncomputable.contains(constant.name())
-                || auxiliary_recursors.contains(constant.name())
-            {
+            if auxiliary_recursors.contains(constant.name()) {
                 continue;
             }
-            if matches!(constant, ConstantInfo::Defn(_) | ConstantInfo::Opaque(_)) {
+            if matches!(constant, ConstantInfo::Defn(_) | ConstantInfo::Opaque(_))
+                || replacements.get(constant.name()).is_some()
+            {
                 let mut ingress = limits.execution.ingress;
                 ingress.max_nodes = ingress
                     .max_nodes
@@ -488,6 +564,59 @@ impl SourceModuleArtifact {
                 if irrelevant {
                     continue;
                 }
+            }
+            if replacements.get(constant.name()).is_some() {
+                // LCNF gives externs precedence over implemented_by after
+                // omitting irrelevant declarations. Do not silently discard
+                // an executable extern until this facet can emit it.
+                if externs.get(constant.name()).is_some() {
+                    return Err(refuse(
+                        constant.name(),
+                        "source export with both an extern and an executable replacement",
+                    ));
+                }
+                // Resolve in the actual checked public world, including
+                // imports. A validation witness can authorize a hidden target
+                // without publishing an intermediate replacement edge. Such a
+                // chain would call omitted code downstream, even when its
+                // hidden intermediate belongs to a different module.
+                if input.public_environment.contains(constant.name()) {
+                    let implementation = replacements
+                        .implementation(constant.name())
+                        .ok_or_else(|| {
+                            refuse(constant.name(), "unresolved executable replacement")
+                        })?;
+                    if public_replacements.implementation(constant.name()) != Some(implementation) {
+                        return Err(refuse(
+                            constant.name(),
+                            "private intermediate executable replacement is not exported",
+                        ));
+                    }
+                    if matches!(
+                        input.engine.environment().find(implementation),
+                        Some(ConstantInfo::Defn(definition))
+                            if definition.safety == fln_env::constants::DefinitionSafety::Partial
+                    ) {
+                        return Err(refuse(
+                            implementation,
+                            "standalone partial executable replacement ABI",
+                        ));
+                    }
+                    if !local_names.contains(implementation)
+                        && !input.public_environment.contains(implementation)
+                    {
+                        return Err(refuse(
+                            implementation,
+                            "imported private executable replacement requires compiler signature provenance",
+                        ));
+                    }
+                }
+                // Owner attributes, including noncomputable, do not describe
+                // the selected implementation. It is scheduled independently.
+                continue;
+            }
+            if noncomputable.contains(constant.name()) {
+                continue;
             }
             if logical_inductive_auxiliary(input, constant, compiler_limits).map_err(|error| {
                 SourceModuleIrError::Compile {
@@ -572,8 +701,9 @@ impl SourceModuleArtifact {
                         "compiler helper collides with an admitted declaration",
                     ));
                 }
-                // Export the source-facing ABI and its own generated adapters,
-                // without publishing private source declarations as metadata.
+                // Export the source-facing ABI and its generated adapters.
+                // A replacement target's compiler signatures are public even
+                // when its source declaration remains private.
                 if public_names.contains(constant.name()) {
                     public_signatures.push(CompilerSignature::from_ir(&declaration, false));
                 }

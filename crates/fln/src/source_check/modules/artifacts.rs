@@ -1351,6 +1351,9 @@ impl PendingArtifact {
         meter: &mut Meter,
     ) -> Result<Self, SourceModuleCheckError> {
         let computed = computed::models(name, base, checked.environment(), meter)?;
+        let public_environment = public
+            .map(|(_, environment)| environment.clone())
+            .unwrap_or_else(|| checked.environment().clone());
         let (public, private) = match (header.module_system, public) {
             (false, None) => (
                 ArtifactData::capture(
@@ -1393,6 +1396,7 @@ impl PendingArtifact {
         let implementation = private.as_ref().unwrap_or(&public);
         let compiler = Arc::new(ir::CompilerInput {
             engine: checked.clone(),
+            public_environment,
             options: options.clone(),
             name: name.clone(),
             is_module: header.module_system,

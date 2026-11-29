@@ -1412,3 +1412,425 @@ fn private_unsafe_definitions_export_checked_ir_without_changing_logical_safety(
     assert_eq!(error.disposition().0, "resource");
     assert_eq!(executable_companions(&built.artifacts[0]), published);
 }
+
+
+const REPLACEMENT_IR_SOURCE: &str = concat!(
+    "module\nprelude\n",
+    "public inductive Bridge.Value where | left | right\n",
+    "namespace Bridge\n",
+    "private unsafe def runtime (_ignored : Value) (actual : Value) : Value := actual\n",
+    "public section\n",
+    "@[implemented_by runtime] def logical (x y : Value) : Value := x\n",
+    "@[implemented_by runtime] opaque logicalOpaque (x y : Value) : Value := x\n",
+    "@[implemented_by logical] def chained (x y : Value) : Value := x\n",
+    "@[implemented_by runtime] noncomputable def marked (x y : Value) : Value := x\n",
+    "def result : Value := logical Value.left Value.right\n",
+    "def opaqueResult : Value := logicalOpaque Value.left Value.right\n",
+    "def chainedResult : Value := chained Value.left Value.right\n",
+    "end\nend Bridge\n",
+);
+
+#[test]
+fn executable_replacements_schedule_private_targets_and_preserve_logical_interfaces() {
+    use fln_olean::ir::IrDecl;
+
+    let mut built = compiled(&[("Main", REPLACEMENT_IR_SOURCE)]);
+    let before = fln::decode_olean_artifact(
+        &built.artifacts[0].bytes,
+        fln::OleanDecodeLimits::new(4 << 20),
+    )
+    .unwrap()
+    .constants;
+    let registrations = metadata(&built.artifacts[0].bytes).implemented_by;
+    let target = ImplementedByTable::read(built.checked.checked.engine.environment())
+        .unwrap()
+        .implementation(&name("Bridge.logical"))
+        .unwrap()
+        .clone();
+    let encoded = built.artifacts[0]
+        .compile_ir(executable_ir_limits())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let module = decode_executable_ir(&encoded.bytes);
+    for owner in [
+        "Bridge.logical",
+        "Bridge.logicalOpaque",
+        "Bridge.chained",
+        "Bridge.marked",
+    ] {
+        for suffix in ["", "._boxed", "._redArg", "._redArg._boxed"] {
+            let omitted = name(&format!("{owner}{suffix}"));
+            assert!(
+                module.decls.iter().all(|entry| entry.name() != &omitted),
+                "a replaced logical owner has no executable entry: {omitted:?}"
+            );
+        }
+    }
+    assert_eq!(
+        module
+            .decls
+            .iter()
+            .filter(|entry| entry.name() == &target)
+            .count(),
+        1,
+        "shared implementation targets are compiled once"
+    );
+    let reduced = Name::str(target.clone(), "_redArg");
+    let IrDecl::Function { params, .. } = module
+        .decls
+        .iter()
+        .find(|entry| entry.name() == &reduced)
+        .unwrap()
+    else {
+        panic!("implementation reduced-argument entry");
+    };
+    assert_eq!(params.len(), 1);
+    for entry in ["Bridge.result", "Bridge.opaqueResult", "Bridge.chainedResult"] {
+        assert_eq!(
+            execute_native_ir(&module, &name(entry), &[]),
+            fln::ClosedVmValue::Scalar(1),
+            "{entry} must execute the replacement, not its different logical body"
+        );
+    }
+    assert_eq!(
+        execute_native_ir(&module, &target, &[0, 1]),
+        fln::ClosedVmValue::Scalar(1)
+    );
+    assert_eq!(
+        execute_native_ir(&module, &reduced, &[1]),
+        fln::ClosedVmValue::Scalar(1)
+    );
+    assert_eq!(
+        fln::decode_olean_artifact(
+            &built.artifacts[0].bytes,
+            fln::OleanDecodeLimits::new(4 << 20),
+        )
+        .unwrap()
+        .constants,
+        before
+    );
+    assert_eq!(
+        metadata(&built.artifacts[0].bytes).implemented_by,
+        registrations,
+        "code generation does not flatten or rewrite logical attributes"
+    );
+
+    let receipt = imported(&built);
+    let consumer = name("Consumer");
+    let projected = receipt
+        .check_source_modules(
+            &[SourceModuleInput {
+                name: &consumer,
+                source: b"module\nprelude\npublic import Main\n",
+            }],
+            &consumer,
+            &KVMap::new(),
+            limits(),
+            None,
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let environment = projected.checked.engine.environment();
+    assert!(!environment.contains(&target));
+    assert_eq!(
+        ImplementedByTable::read(environment)
+            .unwrap()
+            .implementation(&name("Bridge.chained")),
+        Some(&target)
+    );
+}
+
+#[test]
+fn unsupported_replacement_exports_leave_all_companions_unchanged() {
+    let cases = [
+        (
+            concat!(
+                "module\nprelude\n",
+                "public inductive Value where | left | right\n",
+                "private unsafe def runtime (x y : Value) : Value := y\n",
+                "@[implemented_by runtime] private unsafe def middle (x y : Value) : Value := x\n",
+                "@[implemented_by middle] public def logical (x y : Value) : Value := x\n",
+            )
+            .to_owned(),
+            "private intermediate executable replacement is not exported",
+        ),
+        (
+            concat!(
+                "module\nprelude\n",
+                "public inductive Value where | left | right\n",
+                "private unsafe def runtime (x y : Value) : Value := y\n",
+                "@[extern \"foreign_logical\", implemented_by runtime] ",
+                "public def logical (x y : Value) : Value := x\n",
+            )
+            .to_owned(),
+            "source export with both an extern and an executable replacement",
+        ),
+        (
+            format!(
+                "{REPLACEMENT_IR_SOURCE}\
+                 public def unsupported (_f : Bridge.Value -> Bridge.Value) \
+                 (x : Bridge.Value) : Bridge.Value := x\n"
+            ),
+            "unused higher-order source parameter",
+        ),
+    ];
+    for (source, expected) in cases {
+        let mut built = compiled(&[("Main", &source)]);
+        let before = executable_companions(&built.artifacts[0]);
+        let error = built.artifacts[0]
+            .compile_ir(executable_ir_limits())
+            .unwrap_err();
+        assert_eq!(error.disposition().0, "unsupported", "{error}");
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(executable_companions(&built.artifacts[0]), before);
+    }
+}
+
+
+#[test]
+fn the_pin_compiles_consumers_of_private_native_replacement_ir() {
+    use fln_olean::ir::{IrArg, IrBody, IrDecl, IrExpr, IrLit, IrNat, IrStmt, IrTerminal};
+    use std::path::Path;
+    use std::process::Command;
+
+    let Some(lean) =
+        std::env::var_os("FLN_REFERENCE_LEAN").or_else(|| std::env::var_os("FLN_REFERENCE_BIN"))
+    else {
+        assert_ne!(std::env::var("FLN_REQUIRE_REFERENCE").as_deref(), Ok("1"));
+        eprintln!("SKIP: executable replacement consumer requires the exact pin");
+        return;
+    };
+    let identity = Command::new(&lean).arg("--githash").output().unwrap();
+    assert!(identity.status.success(), "{identity:?}");
+    assert_eq!(
+        String::from_utf8(identity.stdout).unwrap().trim(),
+        fln::OLEAN_PIN_COMMIT
+    );
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "fln-replacement-ir-{}-{nonce}",
+        std::process::id()
+    ));
+    let compile = |directory: &Path, file: &str| {
+        let output_name = file.replace(".lean", ".olean");
+        let output = Command::new(&lean)
+            .current_dir(directory)
+            .env("LEAN_PATH", directory)
+            .args(["-j", "1", "-o", &output_name, file])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    };
+    let reference = directory.join("reference");
+    std::fs::create_dir_all(&reference).unwrap();
+    std::fs::write(reference.join("Main.lean"), REPLACEMENT_IR_SOURCE).unwrap();
+    compile(&reference, "Main.lean");
+
+    let mut built = compiled(&[("Main", REPLACEMENT_IR_SOURCE)]);
+    let target = ImplementedByTable::read(built.checked.checked.engine.environment())
+        .unwrap()
+        .implementation(&name("Bridge.logical"))
+        .unwrap()
+        .clone();
+    let encoded = built.artifacts[0]
+        .compile_ir(executable_ir_limits())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let native = directory.join("native");
+    std::fs::create_dir_all(&native).unwrap();
+    let artifact = &built.artifacts[0];
+    let companions = artifact.companions.as_ref().unwrap();
+    std::fs::write(native.join("Main.olean"), &artifact.bytes).unwrap();
+    std::fs::write(native.join("Main.olean.server"), &companions.server).unwrap();
+    std::fs::write(native.join("Main.olean.private"), &companions.private).unwrap();
+    std::fs::write(native.join("Main.ir"), &encoded.bytes).unwrap();
+
+    // Compile a genuinely new downstream module. Its full and partial calls
+    // require the private target's public compiler signatures; no source body
+    // for Main is available in the native directory.
+    let consumer = concat!(
+        "module\npublic import Main\n",
+        "public def direct : Bridge.Value := Bridge.logical Bridge.Value.left Bridge.Value.right\n",
+        "@[noinline] public def applyValue (f : Bridge.Value -> Bridge.Value) ",
+        "(x : Bridge.Value) : Bridge.Value := f x\n",
+        "public def partialResult : Bridge.Value := ",
+        "applyValue (Bridge.logical Bridge.Value.left) Bridge.Value.right\n",
+        "public def chainResult : Bridge.Value := Bridge.chained Bridge.Value.left Bridge.Value.right\n",
+        "public def opaqueResult : Bridge.Value := Bridge.logicalOpaque Bridge.Value.left Bridge.Value.right\n",
+        "public def markedResult : Bridge.Value := Bridge.marked Bridge.Value.left Bridge.Value.right\n",
+    );
+    let driver = concat!(
+        "import Lean\nimport Consumer\n",
+        "private unsafe def observe (value : Bridge.Value) : Nat := unsafeCast value\n",
+        "private unsafe def fetch (A : Type) (env : Lean.Environment) (n : Lean.Name) : IO A :=\n",
+        "  match env.evalConst A {} n (checkMeta := false) with\n",
+        "  | .error message => throw (IO.userError message)\n",
+        "  | .ok value => pure value\n",
+        "unsafe def main : IO Unit := do\n",
+        "  Lean.enableInitializersExecution\n",
+        "  let env ← Lean.importModules #[{ module := `Consumer, isMeta := true }] {} (loadExts := true)\n",
+        "  for n in [`direct, `partialResult, `chainResult, `opaqueResult, `markedResult] do\n",
+        "    let value ← fetch Bridge.Value env n\n",
+        "    IO.println (observe value)\n",
+    );
+    let run = |directory: &Path, expected: &str| {
+        std::fs::write(directory.join("Consumer.lean"), consumer).unwrap();
+        compile(directory, "Consumer.lean");
+        std::fs::write(directory.join("Driver.lean"), driver).unwrap();
+        let output = Command::new(&lean)
+            .current_dir(directory)
+            .env("LEAN_PATH", directory)
+            .args(["-j", "1", "--run", "Driver.lean"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    };
+    run(&reference, "1\n1\n1\n1\n1\n");
+    run(&native, "1\n1\n1\n1\n1\n");
+
+    // Change only the implementation's executable entries. A fresh compiler
+    // and loader must observe this mutation through every logical owner.
+    let mut mutant = decode_executable_ir(&encoded.bytes);
+    let reduced = Name::str(target.clone(), "_redArg");
+    let mut changed = 0;
+    for declaration in &mut mutant.decls {
+        if declaration.name() != &target && declaration.name() != &reduced {
+            continue;
+        }
+        let IrDecl::Function {
+            params,
+            result,
+            body,
+            ..
+        } = declaration
+        else {
+            panic!("replacement executable entry");
+        };
+        let value = params.iter().map(|parameter| parameter.x).max().unwrap() + 1;
+        *body = IrBody {
+            stmts: vec![IrStmt::VDecl {
+                x: value,
+                ty: result.clone(),
+                expr: IrExpr::Lit(IrLit::Num(IrNat::Small(0))),
+            }],
+            terminal: Box::new(IrTerminal::Ret(IrArg::Var(value))),
+        };
+        changed += 1;
+    }
+    assert_eq!(changed, 2);
+    let names: Vec<_> = mutant
+        .decls
+        .iter()
+        .map(|declaration| declaration.name().clone())
+        .collect();
+    let view = fln_olean::region::OleanView::parse(&encoded.bytes).unwrap();
+    let changed = fln_olean::ir::write::encode_ir(
+        fln_olean::ir::write::IrWriteInput {
+            module: fln::OleanModuleWriteInput {
+                is_module: true,
+                imports: &[],
+                constants: &[],
+                extra_const_names: &names,
+            },
+            declarations: &mutant.decls,
+            initializers: &[],
+            additional_extensions: &[],
+        },
+        fln::OleanWriteHeader {
+            version: fln::OLEAN_ACCEPTED_VERSIONS[0],
+            flags: 1,
+            lean_version: fln::OLEAN_PIN_TAG
+                .strip_prefix('v')
+                .unwrap_or(fln::OLEAN_PIN_TAG),
+            githash: fln::OLEAN_PIN_COMMIT,
+            base_addr: view.header.base_addr,
+        },
+        Default::default(),
+    )
+    .unwrap();
+    std::fs::write(native.join("Main.ir"), changed.bytes).unwrap();
+    run(&native, "0\n0\n0\n0\n0\n");
+}
+
+
+#[test]
+fn imported_private_replacements_require_visible_chains_and_compiler_signatures() {
+    for (target, expected) in [
+        (
+            "middle",
+            "private intermediate executable replacement is not exported",
+        ),
+        (
+            "runtime",
+            "imported private executable replacement requires compiler signature provenance",
+        ),
+    ] {
+        let main = format!(
+            "module\nprelude\npublic import all Base\n\
+             @[implemented_by {target}] public def logical (x y : Value) : Value := x\n"
+        );
+        let mut built = compiled(&[
+            ("Main", &main),
+            (
+                "Base",
+                "module\nprelude\n\
+                 public inductive Value where | left | right\n\
+                 private unsafe def runtime (x y : Value) : Value := y\n\
+                 @[implemented_by runtime] private unsafe def middle (x y : Value) : Value := x\n",
+            ),
+        ]);
+        let artifact = built
+            .artifacts
+            .iter_mut()
+            .find(|artifact| artifact.name == name("Main"))
+            .unwrap();
+        let before = executable_companions(artifact);
+        let error = artifact.compile_ir(executable_ir_limits()).unwrap_err();
+        assert_eq!(error.disposition().0, "unsupported");
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(executable_companions(artifact), before);
+    }
+}
+
+#[test]
+fn imported_public_implementations_keep_their_original_module_ownership() {
+    let mut built = compiled(&[
+        (
+            "Main",
+            "module\nprelude\npublic import Base\n\
+             @[implemented_by runtime] public def logical (x y : Value) : Value := x\n",
+        ),
+        (
+            "Base",
+            "module\nprelude\n\
+             public inductive Value where | left | right\n\
+             public unsafe def runtime (_ignored : Value) (actual : Value) : Value := actual\n",
+        ),
+    ]);
+    for artifact in &mut built.artifacts {
+        let encoded = artifact
+            .compile_ir(executable_ir_limits())
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let module = decode_executable_ir(&encoded.bytes);
+        if artifact.name == name("Base") {
+            assert_eq!(
+                execute_native_ir(&module, &name("runtime"), &[0, 1]),
+                fln::ClosedVmValue::Scalar(1)
+            );
+        } else {
+            assert_eq!(artifact.name, name("Main"));
+            assert!(module.decls.is_empty());
+        }
+    }
+}
