@@ -27,8 +27,8 @@ use crate::term::{
     TermBudget, TermFacts, TermFault, TermInput, TermLimit, TermOutcome, TermStop,
     abstract_free_telescope_with, copy_compact_subterm_with,
     copy_compact_subterm_with_closed_origins, copy_subterm_with, inspect_nodes_with, inspect_with,
-    open_bound_telescope_with, open_bound_telescope_with_closed_origins,
-    substitute_bound_subterms_with, substitute_free_with,
+    instantiate_bound_telescope_with, open_bound_telescope_with,
+    open_bound_telescope_with_closed_origins, substitute_bound_subterms_with, substitute_free_with,
 };
 use crate::whnf::{
     FreeBinding, ProjectionRule, WhnfBudget, WhnfContext, WhnfFault, WhnfOutcome, WhnfRefusal,
@@ -3281,15 +3281,21 @@ impl<'a> InferenceEngine<'a> {
 
         // The projection rule can be supplied by a low-level caller. It does
         // not establish that its structure exists or that the structure is data.
-        let structure = self.context.constants().find(&state.structure_name).ok_or_else(|| {
-            LeafHalt::Refused(InferenceRefusal::UnknownConstant {
-                name: state.structure_name.clone(),
-            })
-        })?;
+        let structure = self
+            .context
+            .constants()
+            .find(&state.structure_name)
+            .ok_or_else(|| {
+                LeafHalt::Refused(InferenceRefusal::UnknownConstant {
+                    name: state.structure_name.clone(),
+                })
+            })?;
         if structure.kind() != ConstantKind::Inductive {
-            return Err(LeafHalt::Refused(InferenceRefusal::ProjectionStructureKind {
-                structure: state.structure_name,
-            }));
+            return Err(LeafHalt::Refused(
+                InferenceRefusal::ProjectionStructureKind {
+                    structure: state.structure_name,
+                },
+            ));
         }
         let always_data = proof_conversion::inductive_result_sort_is_nonzero(structure);
         let reduced_reference = self.store_generated(Arc::new(reduced));
@@ -3304,7 +3310,11 @@ impl<'a> InferenceEngine<'a> {
             return self.finish_projection(telescope, false);
         }
         let enclosing_mode = std::mem::replace(&mut self.mode, InferenceMode::InferOnly);
-        self.continuations.push(Continuation::ProjectionSort(Box::new((telescope, enclosing_mode))));
+        self.continuations
+            .push(Continuation::ProjectionSort(Box::new((
+                telescope,
+                enclosing_mode,
+            ))));
         Ok(Advance::Query(reduced_reference))
     }
 
@@ -3314,7 +3324,13 @@ impl<'a> InferenceEngine<'a> {
         telescope: ProjectionTelescope,
         from_prop: bool,
     ) -> Result<Advance, LeafHalt> {
-        let ProjectionTelescope { state, constructor_type, parameters, arguments, reduced_reference } = telescope;
+        let ProjectionTelescope {
+            state,
+            constructor_type,
+            parameters,
+            arguments,
+            reduced_reference,
+        } = telescope;
         let mut function = FunctionState::new(constructor_type);
         let requested = usize::try_from(state.index)
             .map_err(|_| LeafHalt::Fault(InferenceFault::EmptyWorklist))?;
@@ -3348,7 +3364,9 @@ impl<'a> InferenceEngine<'a> {
                     function.root,
                     InferencePhase::ProjectionField,
                 )?;
-                let Some(ExprNode::Forall { binder_type, body, .. }) = telescope.node(telescope.root())
+                let Some(ExprNode::Forall {
+                    binder_type, body, ..
+                }) = telescope.node(telescope.root())
                 else {
                     return Err(LeafHalt::Fault(InferenceFault::EmptyWorklist));
                 };
@@ -3356,10 +3374,18 @@ impl<'a> InferenceEngine<'a> {
                 let reference = self.store_generated(Arc::new(telescope));
                 let facts = self.facts_of(reference.source)?;
                 let body_facts = facts.get(body.index()).ok_or(LeafHalt::Fault(
-                    InferenceFault::MissingExpression { index: body.index() },
+                    InferenceFault::MissingExpression {
+                        index: body.index(),
+                    },
                 ))?;
                 if body_facts.external_bound_span != 0 {
-                    domains.push((step - parameters, TermReference { root: domain, ..reference }));
+                    domains.push((
+                        step - parameters,
+                        TermReference {
+                            root: domain,
+                            ..reference
+                        },
+                    ));
                 }
             }
             let instantiation = if step < parameters {
@@ -3419,8 +3445,14 @@ impl<'a> InferenceEngine<'a> {
     /// The remaining constructor type can be an abbreviation both before the
     /// first parameter and after a field has been applied (KR-112). Instantiate
     /// its pending arguments before WHNF; a directly visible Pi needs neither.
-    fn reduce_projection_telescope(&mut self, function: &mut FunctionState) -> Result<(), LeafHalt> {
-        if !matches!(function.term.node(function.root), Some(ExprNode::Forall { .. })) {
+    fn reduce_projection_telescope(
+        &mut self,
+        function: &mut FunctionState,
+    ) -> Result<(), LeafHalt> {
+        if !matches!(
+            function.term.node(function.root),
+            Some(ExprNode::Forall { .. })
+        ) {
             let instantiated = self.materialize_function_subterm(
                 function,
                 function.root,
@@ -3989,7 +4021,6 @@ impl<'a> InferenceEngine<'a> {
             if names.len() == needed {
                 // Exactly the same outer-to-inner free locals as binder
                 // materialization: open the active suffix in one traversal.
-                // Arbitrary concrete arguments retain the ordinary path below.
                 return map_materialization(
                     open_bound_telescope_with(
                         &result,
@@ -4001,6 +4032,29 @@ impl<'a> InferenceEngine<'a> {
                     self.control.progress,
                 );
             }
+            let mut arguments = Vec::with_capacity(needed);
+            for replacement in &function.instantiations[first..] {
+                self.control
+                    .poll(self.cancelled, phase, root.index())
+                    .map_err(LeafHalt::stop)?;
+                let term = inference_arena(self.input, &self.generated, replacement.source)?;
+                arguments.push((term, replacement.root));
+            }
+            // Inference opens enclosing binders as free locals before reaching
+            // an application. Its arguments are therefore in the caller's
+            // context, outside this function's telescope. Substitute concrete
+            // and mixed arguments together instead of recopying the growing
+            // result once per consumed parameter.
+            return map_materialization(
+                instantiate_bound_telescope_with(
+                    &result,
+                    &arguments,
+                    self.control.budget.materialization,
+                    self.cancelled,
+                ),
+                phase,
+                self.control.progress,
+            );
         }
         for replacement in function.instantiations[first..].iter().rev() {
             let replacement_term =
@@ -4419,7 +4473,10 @@ impl<'a> InferenceEngine<'a> {
     #[inline(never)]
     fn begin(&mut self, reference: TermReference) -> Result<Advance, LeafHalt> {
         let canonical = self.canonical_origin(reference);
-        if let Some(type_) = self.inferred_types.get(&(canonical, self.mode.is_checking())) {
+        if let Some(type_) = self
+            .inferred_types
+            .get(&(canonical, self.mode.is_checking()))
+        {
             return Ok(Advance::Inferred(type_.clone()));
         }
         self.continuations.push(Continuation::Record {

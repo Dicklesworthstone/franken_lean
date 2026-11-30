@@ -463,6 +463,9 @@ enum Operation<'a> {
     OpenMany {
         names: &'a [&'a WireName],
     },
+    InstantiateMany {
+        terms: &'a [(&'a WireExpr, ExprId)],
+    },
     Free {
         name: &'a WireName,
     },
@@ -507,10 +510,29 @@ enum Frame {
     },
 }
 
+/// Arena identity belongs to the transform's private memo, not to public
+/// faults. Keeping argument ordinals out of TermInput preserves the size of
+/// by-value inference and conversion results on the 64 KiB checker stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum TransformInput {
+    Subject,
+    Replacement,
+    Argument(u32),
+}
+
+impl TransformInput {
+    fn diagnostic(self) -> TermInput {
+        match self {
+            Self::Subject => TermInput::Subject,
+            Self::Replacement | Self::Argument(_) => TermInput::Replacement,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Task {
     Visit {
-        input: TermInput,
+        input: TransformInput,
         id: ExprId,
         mode: Mode,
     },
@@ -521,7 +543,7 @@ enum Task {
 
 /// What a visit's output depends on besides the fixed operation and
 /// replacement: which arena, which node, and the binder context it is met in.
-type VisitKey = (TermInput, ExprId, Mode);
+type VisitKey = (TransformInput, ExprId, Mode);
 
 /// A deterministic multiplicative hasher for the transform memo, which is only
 /// ever looked up, never iterated. `std`'s keyed default costs more than the
@@ -597,7 +619,7 @@ impl RewriteScope {
 }
 
 type ScopeMemo = std::collections::HashMap<
-    (TermInput, ExprId),
+    (TransformInput, ExprId),
     RewriteScope,
     std::hash::BuildHasherDefault<KeyHasher>,
 >;
@@ -671,6 +693,50 @@ impl Visited {
     }
 }
 
+/// Keep the existing one-substitution storage inline. Only a telescope needs
+/// additional source maps, so ordinary copying does not gain allocations.
+struct InputMaps<T> {
+    fixed: [T; 2],
+    arguments: Vec<T>,
+}
+
+impl<T: Default> Default for InputMaps<T> {
+    fn default() -> Self {
+        Self {
+            fixed: [T::default(), T::default()],
+            arguments: Vec::new(),
+        }
+    }
+}
+
+impl<T> InputMaps<T> {
+    fn push(&mut self, value: T) {
+        self.arguments.push(value);
+    }
+}
+
+impl<T> std::ops::Index<usize> for InputMaps<T> {
+    type Output = T;
+
+    fn index(&self, index: usize) -> &T {
+        if index < 2 {
+            &self.fixed[index]
+        } else {
+            &self.arguments[index - 2]
+        }
+    }
+}
+
+impl<T> std::ops::IndexMut<usize> for InputMaps<T> {
+    fn index_mut(&mut self, index: usize) -> &mut T {
+        if index < 2 {
+            &mut self.fixed[index]
+        } else {
+            &mut self.arguments[index - 2]
+        }
+    }
+}
+
 struct Transformer<'a, 'c> {
     subject: &'a WireExpr,
     subject_root: ExprId,
@@ -679,8 +745,11 @@ struct Transformer<'a, 'c> {
     control: Control<'c>,
     nodes: Vec<ExprNode>,
     levels: Vec<LevelNode>,
-    level_maps: [Option<Vec<LevelId>>; 2],
-    compact_level_maps: [CompactLevelMap; 2],
+    level_maps: InputMaps<Option<Vec<LevelId>>>,
+    compact_level_maps: InputMaps<CompactLevelMap>,
+    /// Arguments from the same input arena share both expression and level
+    /// mappings. Root IDs may differ; arena identity alone chooses this key.
+    argument_inputs: Vec<TransformInput>,
     compact_levels: bool,
     values: Vec<ExprId>,
     tasks: Vec<Task>,
@@ -697,8 +766,15 @@ struct Transformer<'a, 'c> {
 }
 
 impl<'a, 'c> Transformer<'a, 'c> {
-    fn canonical_input(&self, input: TermInput) -> TermInput {
-        if input == TermInput::Replacement
+    fn canonical_input(&self, input: TransformInput) -> TransformInput {
+        if let TransformInput::Argument(index) = input {
+            return self
+                .argument_inputs
+                .get(index as usize)
+                .copied()
+                .unwrap_or(input);
+        }
+        if input == TransformInput::Replacement
             && self
                 .replacement
                 .is_some_and(|(term, _)| std::ptr::eq(term, self.subject))
@@ -706,13 +782,13 @@ impl<'a, 'c> Transformer<'a, 'c> {
             // A beta/zeta replacement is often a cursor into the subject's
             // own arena. Equal arena addresses, not equal hashes, establish
             // that copying the same raw node can reuse the same output.
-            TermInput::Subject
+            TransformInput::Subject
         } else {
             input
         }
     }
 
-    fn canonical_mode(&self, input: TermInput, id: ExprId, mode: Mode) -> Mode {
+    fn canonical_mode(&self, input: TransformInput, id: ExprId, mode: Mode) -> Mode {
         match mode {
             Mode::Copy | Mode::Raise { amount: 0, .. } => return Mode::Copy,
             Mode::Rewrite { .. }
@@ -724,6 +800,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
                             ..
                         }
                         | Operation::OpenMany { names: [] }
+                        | Operation::InstantiateMany { terms: [] }
                 ) =>
             {
                 return Mode::Copy;
@@ -745,13 +822,15 @@ impl<'a, 'c> Transformer<'a, 'c> {
                 Operation::Close { .. } | Operation::CloseMany { .. } => {
                     !scope.free && scope.external <= depth
                 }
-                Operation::OpenMany { .. } => scope.external <= depth,
+                Operation::OpenMany { .. } | Operation::InstantiateMany { .. } => {
+                    scope.external <= depth
+                }
             },
         };
         if unchanged { Mode::Copy } else { mode }
     }
 
-    fn remember_scope(&mut self, input: TermInput, id: ExprId) -> Result<(), Halt> {
+    fn remember_scope(&mut self, input: TransformInput, id: ExprId) -> Result<(), Halt> {
         let Some(scopes) = self.scopes.as_ref() else {
             return Ok(());
         };
@@ -763,7 +842,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
                 .get(&(input, id))
                 .copied()
                 .ok_or(Halt::Fault(TermFault::MissingExpression {
-                    input,
+                    input: input.diagnostic(),
                     index: id.index(),
                 }))
         };
@@ -803,44 +882,64 @@ impl<'a, 'c> Transformer<'a, 'c> {
         Ok(())
     }
 
-    fn input(&self, input: TermInput) -> Result<&'a WireExpr, Halt> {
+    fn input(&self, input: TransformInput) -> Result<&'a WireExpr, Halt> {
         match input {
-            TermInput::Subject => Ok(self.subject),
-            TermInput::Replacement => self.replacement.map(|(term, _)| term).ok_or(Halt::Fault(
-                TermFault::MissingExpression { input, index: 0 },
-            )),
+            TransformInput::Subject => Ok(self.subject),
+            TransformInput::Replacement => self.replacement.map(|(term, _)| term).ok_or(
+                Halt::Fault(TermFault::MissingExpression {
+                    input: input.diagnostic(),
+                    index: 0,
+                }),
+            ),
+            TransformInput::Argument(index) => self.argument(index).map(|(term, _)| term),
         }
     }
 
-    fn root(&self, input: TermInput) -> Result<ExprId, Halt> {
+    fn root(&self, input: TransformInput) -> Result<ExprId, Halt> {
         match input {
-            TermInput::Subject => Ok(self.subject_root),
-            TermInput::Replacement => self.replacement.map(|(_, root)| root).ok_or(Halt::Fault(
-                TermFault::MissingExpression { input, index: 0 },
-            )),
+            TransformInput::Subject => Ok(self.subject_root),
+            TransformInput::Replacement => self.replacement.map(|(_, root)| root).ok_or(
+                Halt::Fault(TermFault::MissingExpression {
+                    input: input.diagnostic(),
+                    index: 0,
+                }),
+            ),
+            TransformInput::Argument(index) => self.argument(index).map(|(_, root)| root),
         }
     }
 
-    fn map_index(input: TermInput) -> usize {
+    fn argument(&self, index: u32) -> Result<(&'a WireExpr, ExprId), Halt> {
+        match self.operation {
+            Operation::InstantiateMany { terms } => terms.get(index as usize).copied(),
+            _ => None,
+        }
+        .ok_or(Halt::Fault(TermFault::MissingExpression {
+            input: TermInput::Replacement,
+            index: 0,
+        }))
+    }
+
+    fn map_index(input: TransformInput) -> usize {
         match input {
-            TermInput::Subject => 0,
-            TermInput::Replacement => 1,
+            TransformInput::Subject => 0,
+            TransformInput::Replacement => 1,
+            TransformInput::Argument(index) => index as usize + 2,
         }
     }
 
-    fn expression(&self, input: TermInput, id: ExprId) -> Result<&'a ExprNode, Halt> {
+    fn expression(&self, input: TransformInput, id: ExprId) -> Result<&'a ExprNode, Halt> {
         self.input(input)?
             .node(id)
             .ok_or(Halt::Fault(TermFault::MissingExpression {
-                input,
+                input: input.diagnostic(),
                 index: id.index(),
             }))
     }
 
-    fn validate_child(input: TermInput, parent: ExprId, child: ExprId) -> Result<(), Halt> {
+    fn validate_child(input: TransformInput, parent: ExprId, child: ExprId) -> Result<(), Halt> {
         if child.index() >= parent.index() {
             return Err(Halt::Fault(TermFault::NonBackwardExpressionReference {
-                input,
+                input: input.diagnostic(),
                 parent: parent.index(),
                 child: child.index(),
             }));
@@ -848,7 +947,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
         Ok(())
     }
 
-    fn validate_expression(input: TermInput, id: ExprId, node: &ExprNode) -> Result<(), Halt> {
+    fn validate_expression(input: TransformInput, id: ExprId, node: &ExprNode) -> Result<(), Halt> {
         match node {
             ExprNode::Apply { function, argument } => {
                 Self::validate_child(input, id, *function)?;
@@ -903,7 +1002,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
         Ok(())
     }
 
-    fn mapped_level(&mut self, input: TermInput, id: LevelId) -> Result<LevelId, Halt> {
+    fn mapped_level(&mut self, input: TransformInput, id: LevelId) -> Result<LevelId, Halt> {
         if self.compact_levels {
             return self.ensure_compact_level(input, id);
         }
@@ -913,12 +1012,12 @@ impl<'a, 'c> Transformer<'a, 'c> {
             .and_then(|mapping| mapping.get(id.index()))
             .copied()
             .ok_or(Halt::Fault(TermFault::MissingLevel {
-                input,
+                input: input.diagnostic(),
                 index: id.index(),
             }))
     }
 
-    fn ensure_levels(&mut self, input: TermInput) -> Result<(), Halt> {
+    fn ensure_levels(&mut self, input: TransformInput) -> Result<(), Halt> {
         let map_index = Self::map_index(input);
         if self.level_maps[map_index].is_some() {
             return Ok(());
@@ -931,7 +1030,10 @@ impl<'a, 'c> Transformer<'a, 'c> {
                 .input(input)?
                 .levels()
                 .get(index)
-                .ok_or(Halt::Fault(TermFault::MissingLevel { input, index }))?
+                .ok_or(Halt::Fault(TermFault::MissingLevel {
+                    input: input.diagnostic(),
+                    index,
+                }))?
                 .clone();
             self.control.output(level_owned_units(&node), index)?;
             let mapped = match node {
@@ -961,14 +1063,18 @@ impl<'a, 'c> Transformer<'a, 'c> {
         Ok(())
     }
 
-    fn ensure_compact_level(&mut self, input: TermInput, root: LevelId) -> Result<LevelId, Halt> {
+    fn ensure_compact_level(
+        &mut self,
+        input: TransformInput,
+        root: LevelId,
+    ) -> Result<LevelId, Halt> {
         let map_index = Self::map_index(input);
         if let Some(mapped) = self.compact_level_maps[map_index].get(root.index()) {
             return Ok(mapped);
         }
         if self.input(input)?.level(root).is_none() {
             return Err(Halt::Fault(TermFault::MissingLevel {
-                input,
+                input: input.diagnostic(),
                 index: root.index(),
             }));
         }
@@ -982,7 +1088,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
                 .input(input)?
                 .level(id)
                 .ok_or(Halt::Fault(TermFault::MissingLevel {
-                    input,
+                    input: input.diagnostic(),
                     index: id.index(),
                 }))?
                 .clone();
@@ -996,14 +1102,14 @@ impl<'a, 'c> Transformer<'a, 'c> {
             for child in children.into_iter().flatten() {
                 if child.index() >= id.index() {
                     return Err(Halt::Fault(TermFault::NonBackwardLevelReference {
-                        input,
+                        input: input.diagnostic(),
                         parent: id.index(),
                         child: child.index(),
                     }));
                 }
                 if self.input(input)?.level(child).is_none() {
                     return Err(Halt::Fault(TermFault::MissingLevel {
-                        input,
+                        input: input.diagnostic(),
                         index: child.index(),
                     }));
                 }
@@ -1070,20 +1176,20 @@ impl<'a, 'c> Transformer<'a, 'c> {
         self.compact_level_maps[map_index]
             .get(root.index())
             .ok_or(Halt::Fault(TermFault::MissingLevel {
-                input,
+                input: input.diagnostic(),
                 index: root.index(),
             }))
     }
 
     fn mapped_prior_level(
         mapping: &[LevelId],
-        input: TermInput,
+        input: TransformInput,
         parent: usize,
         child: LevelId,
     ) -> Result<LevelId, Halt> {
         if child.index() >= parent {
             return Err(Halt::Fault(TermFault::NonBackwardLevelReference {
-                input,
+                input: input.diagnostic(),
                 parent,
                 child: child.index(),
             }));
@@ -1092,20 +1198,20 @@ impl<'a, 'c> Transformer<'a, 'c> {
             .get(child.index())
             .copied()
             .ok_or(Halt::Fault(TermFault::MissingLevel {
-                input,
+                input: input.diagnostic(),
                 index: child.index(),
             }))
     }
 
     fn mapped_compact_level(
         mapping: &CompactLevelMap,
-        input: TermInput,
+        input: TransformInput,
         parent: usize,
         child: LevelId,
     ) -> Result<LevelId, Halt> {
         if child.index() >= parent {
             return Err(Halt::Fault(TermFault::NonBackwardLevelReference {
-                input,
+                input: input.diagnostic(),
                 parent,
                 child: child.index(),
             }));
@@ -1113,7 +1219,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
         mapping
             .get(child.index())
             .ok_or(Halt::Fault(TermFault::MissingLevel {
-                input,
+                input: input.diagnostic(),
                 index: child.index(),
             }))
     }
@@ -1149,8 +1255,8 @@ impl<'a, 'c> Transformer<'a, 'c> {
                     match u64::from(index).cmp(&sought) {
                         std::cmp::Ordering::Equal => {
                             self.tasks.push(Task::Visit {
-                                input: TermInput::Replacement,
-                                id: self.root(TermInput::Replacement)?,
+                                input: TransformInput::Replacement,
+                                id: self.root(TransformInput::Replacement)?,
                                 mode: Mode::Raise {
                                     amount: scope,
                                     cutoff: 0,
@@ -1206,6 +1312,31 @@ impl<'a, 'c> Transformer<'a, 'c> {
                         )
                     }
                 }
+                Operation::InstantiateMany { terms } => {
+                    let Some(external) = u64::from(index).checked_sub(scope) else {
+                        return self.emit(ExprNode::Bound { index }, at);
+                    };
+                    let count = usize_units(terms.len());
+                    if external < count {
+                        let ordinal = terms.len() - 1 - external as usize;
+                        self.tasks.push(Task::Visit {
+                            input: TransformInput::Argument(ordinal as u32),
+                            id: terms[ordinal].1,
+                            mode: Mode::Raise {
+                                amount: scope,
+                                cutoff: 0,
+                            },
+                        });
+                        Ok(())
+                    } else {
+                        self.emit(
+                            ExprNode::Bound {
+                                index: (u64::from(index) - count) as u32,
+                            },
+                            at,
+                        )
+                    }
+                }
                 Operation::Free { .. } => self.emit(ExprNode::Bound { index }, at),
             },
         }
@@ -1230,7 +1361,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
         }
     }
 
-    fn visit(&mut self, input: TermInput, id: ExprId, mode: Mode) -> Result<(), Halt> {
+    fn visit(&mut self, input: TransformInput, id: ExprId, mode: Mode) -> Result<(), Halt> {
         self.control.step(id.index())?;
         let free_action = {
             let node = self.expression(input, id)?;
@@ -1264,6 +1395,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
                         | Operation::Bound { .. }
                         | Operation::Close { .. }
                         | Operation::OpenMany { .. }
+                        | Operation::InstantiateMany { .. }
                         | Operation::Free { .. } => FreeAction::Retain,
                     },
                 }),
@@ -1288,7 +1420,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
                     self.control.output(output_units, id.index())?;
                     let ExprNode::Free { name } = self.expression(input, id)? else {
                         return Err(Halt::Fault(TermFault::MissingExpression {
-                            input,
+                            input: input.diagnostic(),
                             index: id.index(),
                         }));
                     };
@@ -1307,8 +1439,8 @@ impl<'a, 'c> Transformer<'a, 'c> {
                 }
                 FreeAction::Replace { scope } => {
                     self.tasks.push(Task::Visit {
-                        input: TermInput::Replacement,
-                        id: self.root(TermInput::Replacement)?,
+                        input: TransformInput::Replacement,
+                        id: self.root(TransformInput::Replacement)?,
                         mode: Mode::Raise {
                             amount: scope,
                             cutoff: 0,
@@ -1551,9 +1683,38 @@ impl<'a, 'c> Transformer<'a, 'c> {
         Ok(())
     }
 
+    // Keep telescope-only setup out of the ordinary transform's stack frame.
+    // Conversion also calls this transformer on a bounded 64 KiB thread.
+    #[inline(never)]
+    fn prepare_arguments(&mut self, terms: &[(&WireExpr, ExprId)]) -> Result<(), Halt> {
+        let mut inputs = BTreeMap::new();
+        inputs.insert(std::ptr::from_ref(self.subject), TransformInput::Subject);
+        if let Some((replacement, _)) = self.replacement {
+            inputs
+                .entry(std::ptr::from_ref(replacement))
+                .or_insert(TransformInput::Replacement);
+        }
+        for (index, (term, _)) in terms.iter().enumerate() {
+            self.control.step(index)?;
+            if usize_units(index) > u64::from(MAX_BVAR_INDEX) {
+                return Err(self.control.bound_index(usize_units(index), index));
+            }
+            let input = *inputs
+                .entry(std::ptr::from_ref(*term))
+                .or_insert(TransformInput::Argument(index as u32));
+            self.argument_inputs.push(input);
+            self.level_maps.push(None);
+            self.compact_level_maps.push(CompactLevelMap::default());
+        }
+        Ok(())
+    }
+
     fn run(mut self, root_mode: Mode) -> Result<(WireExpr, Option<ClosedOrigins>), Halt> {
+        if let Operation::InstantiateMany { terms } = self.operation {
+            self.prepare_arguments(terms)?;
+        }
         self.tasks.push(Task::Visit {
-            input: TermInput::Subject,
+            input: TransformInput::Subject,
             id: self.subject_root,
             mode: root_mode,
         });
@@ -1580,7 +1741,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
                     if self.canonical_mode(key.0, key.1, key.2) == Mode::Copy {
                         self.memo.insert((key.0, key.1, Mode::Copy), done);
                     }
-                    if key.0 == TermInput::Subject
+                    if key.0 == TransformInput::Subject
                         && self
                             .scopes
                             .as_ref()
@@ -1678,8 +1839,9 @@ fn transform_subterms_with(
         control: Control::new(budget, cancelled),
         nodes: Vec::new(),
         levels: Vec::new(),
-        level_maps: [None, None],
-        compact_level_maps: [CompactLevelMap::default(), CompactLevelMap::default()],
+        level_maps: InputMaps::default(),
+        compact_level_maps: InputMaps::default(),
+        argument_inputs: Vec::new(),
         compact_levels: plan.compact_levels,
         values: Vec::new(),
         tasks: Vec::new(),
@@ -1709,8 +1871,9 @@ fn transform_subterms_with_closed_origins(
         control: Control::new(budget, cancelled),
         nodes: Vec::new(),
         levels: Vec::new(),
-        level_maps: [None, None],
-        compact_level_maps: [CompactLevelMap::default(), CompactLevelMap::default()],
+        level_maps: InputMaps::default(),
+        compact_level_maps: InputMaps::default(),
+        argument_inputs: Vec::new(),
         compact_levels: plan.compact_levels,
         values: Vec::new(),
         tasks: Vec::new(),
@@ -1886,6 +2049,30 @@ pub(crate) fn open_bound_telescope_with(
         term,
         None,
         Operation::OpenMany { names },
+        Mode::Rewrite { scope: 0 },
+        budget,
+        cancelled,
+    )
+}
+
+/// Instantiate an outer-to-inner telescope simultaneously, in one traversal.
+///
+/// Bound zero selects the last argument. Bound variables belonging to retained
+/// binders remain local, inserted arguments are lifted beneath those binders,
+/// and surviving external indices decrease by the telescope length. Arguments
+/// are expressions in the caller's context, not in the consumed telescope:
+/// they are never substituted into one another. For bound-closed arguments
+/// this is exactly repeated substitution at zero, in reverse argument order.
+pub(crate) fn instantiate_bound_telescope_with(
+    term: &WireExpr,
+    arguments: &[(&WireExpr, ExprId)],
+    budget: TermBudget,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> TermOutcome<WireExpr> {
+    transform_with(
+        term,
+        None,
+        Operation::InstantiateMany { terms: arguments },
         Mode::Rewrite { scope: 0 },
         budget,
         cancelled,
