@@ -101,7 +101,7 @@ fn conditional(term: &Expr) -> Option<Conditional> {
 impl Context {
     /// Run pre theorems and the conditional pre-step before normalization.
     /// Compare their shared preorder positions; at one node theorems precede
-    /// the conditional procedure. Supported erasure candidates do not discharge
+    /// the conditional procedure. Supported unconditional candidates do not discharge
     /// premises; a candidate in a discarded branch cannot commit ahead of the
     /// enclosing conditional, even with a higher theorem priority.
     pub(super) fn simp_pre_rewrite<T>(

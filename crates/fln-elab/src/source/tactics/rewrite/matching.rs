@@ -15,7 +15,7 @@ enum Occurrences<'a> {
     Every,
     /// The target itself only (dsimp's per-node lookup).
     Root,
-    /// A pre-erasure rule at one dsimp node, with no deferred premises.
+    /// An unconditional pre rule at one dsimp node, with no deferred premises.
     PreRoot,
     /// Every subterm whose own key the rule's key admits (simp's per-node retrieval).
     Admitted(&'a super::simplify::SimpKey),
@@ -622,7 +622,7 @@ impl Context {
         node_key: Option<&super::simplify::SimpKey>,
     ) -> Result<Option<RewriteMatch>, NatDefinitionElabError> {
         if !post {
-            self.require_pre_erasure_rule(&rule.type_, reverse)?;
+            self.require_unconditional_pre_rule(&rule.type_, reverse)?;
         }
         self.instantiate_rewrite_rule_with_scope(
             rule,
@@ -638,22 +638,22 @@ impl Context {
         )
     }
 
-    /// The native preorder consumer currently supports unconditional erasure
-    /// rules, including `binderNameHint.eq_1`: a constant applied to every
-    /// telescope variable exactly once, rewritten to one of those variables.
-    /// At that constant head, its arguments need no child rewrite before
-    /// matching, and no omitted premise is available to discharge in an
-    /// argument that will be discarded.
-    /// More general pre rules need a fully interleaved pre/children/post engine;
-    /// preserve their metadata, but refuse their use as a typed capability limit.
-    pub(super) fn require_pre_erasure_rule(
+    /// A constant applied to every telescope variable exactly once matches
+    /// independently of its children's normal forms. Its checked replacement
+    /// may erase, duplicate or rebuild those arguments: the pin revisits that
+    /// result before descending (`Simp/Main.lean`, `simpLoop`'s `.visit` branch).
+    /// Matching supplies every parameter, so no premise search can run in an
+    /// argument that the replacement discards.
+    /// A structured or nonlinear pattern can start matching only after child
+    /// simplification; it still needs interleaved pre/children/post traversal.
+    pub(super) fn require_unconditional_pre_rule(
         &mut self,
         statement: &Expr,
         reverse: bool,
     ) -> Result<(), NatDefinitionElabError> {
         let unsupported = || {
             error(TacticError::SimpSetUnsupported(
-                "pre-order theorem outside the unconditional erasure profile",
+                "pre-order theorem outside the unconditional linear-pattern profile",
             ))
         };
         let mut body = statement;
@@ -670,17 +670,7 @@ impl Context {
             }
         }
         let (_, _, left, right) = equality_target(body).ok_or_else(unsupported)?;
-        let (pattern, replacement) = if reverse {
-            (right, left)
-        } else {
-            (left, right)
-        };
-        let ExprNode::BVar { idx } = replacement.node() else {
-            return Err(unsupported());
-        };
-        if *idx >= binders {
-            return Err(unsupported());
-        }
+        let pattern = if reverse { right } else { left };
         let mut head = &pattern;
         let mut variables = HashSet::new();
         loop {
@@ -1109,7 +1099,7 @@ impl Context {
                 if !matched {
                     return Ok(None);
                 }
-                // The erasure profile uses every parameter in its pattern.
+                // The unconditional profile uses every parameter in its pattern.
                 // If unification nevertheless leaves one open (including an
                 // assignment containing another metavariable), do not search
                 // for evidence in an argument this rule is about to discard.
@@ -1117,7 +1107,7 @@ impl Context {
                     for id in &holes {
                         if trial.instantiate(&Expr::mvar(id.clone()))?.has_expr_mvar() {
                             return Err(error(TacticError::SimpSetUnsupported(
-                                "pre-order erasure left unresolved rule parameters",
+                                "pre-order theorem left unresolved rule parameters",
                             )));
                         }
                     }
@@ -1131,7 +1121,7 @@ impl Context {
                         )
                     {
                         return Err(error(TacticError::SimpSetUnsupported(
-                            "pre-order erasure requires assigned instance rechecking",
+                            "pre-order theorem requires assigned instance rechecking",
                         )));
                     }
                 }

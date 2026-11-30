@@ -251,7 +251,7 @@ impl Context {
                 let mut trial = self.rewrite_trial();
                 let permitted = (|| {
                     let term = trial.selected_simp_term(rule)?;
-                    trial.require_pre_erasure_rule(&term.type_, rule.reverse())
+                    trial.require_unconditional_pre_rule(&term.type_, rule.reverse())
                 })();
                 self.charge_rewrite_trial(&trial);
                 permitted?;

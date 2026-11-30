@@ -1,4 +1,4 @@
-//! Pre erasure rules retain checked evidence; broader pre rules stop with a capability limit.
+//! Unconditional pre rules retain checked evidence and run before their arguments.
 #![forbid(unsafe_code)]
 
 use fln::{Budget, Engine, EngineAdmissionLimits, KVMap, Name, Outcome, SourceCheckLimits};
@@ -38,7 +38,7 @@ fn refused(base: &Engine, source: &str) {
 }
 
 fn unsupported(base: &Engine, source: &str) {
-    capability_limit(base, source, "unconditional erasure profile");
+    capability_limit(base, source, "unconditional linear-pattern profile");
 }
 
 fn capability_limit(base: &Engine, source: &str, detail: &str) {
@@ -86,6 +86,121 @@ fn explicit_pre_erasure_does_not_simplify_the_discarded_argument() {
     checked(
         &base,
         "theorem underBinder : (fun n : Nat => keep (slow n) n) = (fun n : Nat => n) := by simp only [expansion, ↓ erase]",
+    );
+}
+
+#[test]
+fn pre_rewrites_rebuild_results_before_visiting_discarded_arguments() {
+    let base = checked(
+        &engine(),
+        "axiom wrap : Nat → Nat → Nat\n\
+         axiom slow : Nat → Nat\n\
+         axiom rebuild (a b : Nat) : wrap a b = Nat.succ b\n\
+         axiom expansion (n : Nat) : slow n = slow (slow n)",
+    )
+    .engine;
+    for tactic in [
+        "simp only [expansion, ↓ rebuild]",
+        "simpa only [expansion, ↓ rebuild]",
+        "conv => lhs; simp only [expansion, ↓ rebuild]",
+    ] {
+        checked(
+            &base,
+            &format!("theorem use (n : Nat) : wrap (slow n) n = Nat.succ n := by\n  {tactic}"),
+        );
+    }
+    // This cycles if the discarded argument is simplified before the rewrite.
+    refused(
+        &base,
+        "theorem postOnly (n : Nat) : wrap (slow n) n = Nat.succ n := by simp only [expansion, ↑ rebuild]",
+    );
+    checked(
+        &base,
+        "theorem underBinder : (fun n : Nat => wrap (slow n) n) = (fun n : Nat => Nat.succ n) := by simp only [expansion, ↓ rebuild]",
+    );
+    checked(
+        &base,
+        "theorem atHypothesis (n : Nat) (P : Nat → Prop) (proof : P (wrap (slow n) n)) : P (Nat.succ n) := by simp only [expansion, ↓ rebuild] at proof; exact proof",
+    );
+    refused(
+        &base,
+        "theorem wrongResult (n : Nat) : wrap (slow n) n = n := by simp only [expansion, ↓ rebuild]",
+    );
+}
+
+#[test]
+fn pre_rewrites_revisit_new_heads_and_duplicate_matched_arguments() {
+    let base = checked(
+        &engine(),
+        "axiom start : Nat → Nat\n\
+         axiom twice : Nat → Nat\n\
+         axiom finish : Nat → Nat → Nat\n\
+         axiom next (n : Nat) : start n = twice n\n\
+         axiom duplicate (n : Nat) : twice n = finish n n\n\
+         axiom backwards (n : Nat) : finish n n = twice n",
+    )
+    .engine;
+    for tactic in [
+        "simp only [↓ next, ↓ duplicate]",
+        "simp only [↓ next, ↓ ← backwards]",
+    ] {
+        checked(
+            &base,
+            &format!("theorem use (n : Nat) : start n = finish n n := by {tactic}"),
+        );
+    }
+    for registration in [
+        "attribute [simp ↓] next duplicate",
+        "attribute [local simp ↓] next duplicate",
+        "attribute [method_specs_simp ↓] next duplicate",
+    ] {
+        let tactic = if registration.contains("method_specs_simp") {
+            "simp only [method_specs_simp]"
+        } else {
+            "simp"
+        };
+        checked(
+            &base,
+            &format!("{registration}\ntheorem use (n : Nat) : start n = finish n n := by {tactic}"),
+        );
+    }
+    refused(
+        &base,
+        "section\nattribute [local simp ↓] next duplicate\nend\ntheorem escaped (n : Nat) : start n = finish n n := by simp",
+    );
+}
+
+#[test]
+fn pre_permutation_rules_keep_ordered_rewriting() {
+    let base = checked(
+        &engine(),
+        "axiom combine : Nat → Nat → Nat\naxiom commute (a b : Nat) : combine a b = combine b a",
+    )
+    .engine;
+    checked(
+        &base,
+        "theorem use (a b : Nat) : combine a b = combine b a := by simp only [↓ commute]",
+    );
+    refused(
+        &base,
+        "theorem wrong (a b : Nat) : combine a b = combine a a := by simp only [↓ commute]",
+    );
+}
+
+#[test]
+fn pre_rewrites_handle_constant_results_and_polymorphic_telescopes() {
+    checked(
+        &engine(),
+        "axiom c : Nat\n\
+         axiom ground : c = 7\n\
+         axiom f : Nat → Nat\n\
+         axiom toZero (n : Nat) : f n = 0\n\
+         theorem constantResult (n : Nat) : f n = 0 := by simp only [↓ toZero]\n\
+         theorem groundResult : c = 7 := by simp only [↓ ground]\n\
+         axiom polyF {A : Type} : A → A\n\
+         axiom polyG {A : Type} : A → A\n\
+         axiom polyLaw {A : Type} (x : A) : polyF x = polyG x\n\
+         theorem polymorphic (A : Type) (x : A) : polyF x = polyG x := by simp only [↓ polyLaw]",
     );
 }
 
@@ -150,6 +265,23 @@ fn dsimp_pre_theorems_erase_an_argument_before_a_post_rule_can_expand_it() {
     checked(
         &engine(),
         "def discard (a b : Nat) : Nat := b\ndef slow (n : Nat) : Nat := n\ndef spin (n : Nat) : Nat := n\ntheorem discardRule (a b : Nat) : discard a b = b := rfl\ntheorem expansion (n : Nat) : slow n = slow (spin n) := rfl\nattribute [irreducible] discard slow spin\ntheorem use (n : Nat) : discard (slow n) n = n := by dsimp only [expansion, ↓ discardRule]",
+    );
+}
+
+#[test]
+fn dsimp_pre_theorems_rebuild_results_with_checked_reflexivity() {
+    let base = checked(
+        &engine(),
+        "def rebuildDiscard (a b : Nat) : Nat := Nat.succ b\ndef slow (n : Nat) : Nat := n\ndef spin (n : Nat) : Nat := n\ntheorem discardRule (a b : Nat) : rebuildDiscard a b = Nat.succ b := rfl\ntheorem expansion (n : Nat) : slow n = slow (spin n) := rfl\nattribute [irreducible] rebuildDiscard slow spin",
+    )
+    .engine;
+    checked(
+        &base,
+        "theorem use (n : Nat) : rebuildDiscard (slow n) n = Nat.succ n := by dsimp only [expansion, ↓ discardRule]",
+    );
+    refused(
+        &base,
+        "axiom forged (a b : Nat) : rebuildDiscard a b = b\ntheorem wrong (n : Nat) : rebuildDiscard (slow n) n = n := by dsimp only [↓ forged]",
     );
 }
 
