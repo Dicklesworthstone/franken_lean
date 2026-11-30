@@ -514,3 +514,11 @@ pub const MACRO_RESOLVE_NAMESPACE_RESULT: &str = "obj";
 pub const MACRO_RESOLVE_GLOBAL_NAME_BORROWED: &[bool] = &[false, true, false];
 pub const MACRO_RESOLVE_GLOBAL_NAME_PARAMETERS: &[&str] = &["tobj", "obj", "obj"];
 pub const MACRO_RESOLVE_GLOBAL_NAME_RESULT: &str = "obj";
+
+pub const NAME_HASH_BORROWED: &[bool] = &[true];
+pub const NAME_HASH_PARAMETERS: &[&str] = &["tobj"];
+pub const NAME_HASH_RESULT: &str = "u64";
+
+pub const NAME_HASH_BOXED_BORROWED: &[bool] = &[false];
+pub const NAME_HASH_BOXED_PARAMETERS: &[&str] = &["tobj"];
+pub const NAME_HASH_BOXED_RESULT: &str = "obj";

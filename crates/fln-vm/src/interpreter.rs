@@ -4917,6 +4917,7 @@ fn finish_intrinsic_result(
                 | "extern:ByteArray.usize"
                 | "extern:Array.usize"
                 | "extern:Lean.Expr.data"
+                | "mirror:Lean.Name.hash._override"
         );
     let scalar_kind_matches = if let Some(intrinsic) = floats::Intrinsic::for_row(row) {
         intrinsic.result_kind_matches(&value)
