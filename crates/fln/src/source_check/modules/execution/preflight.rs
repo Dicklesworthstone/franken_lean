@@ -235,7 +235,7 @@ pub(super) fn check_command(
             continue;
         }
         if grammar
-            .declare(source, |_| Resolution::Unchecked)
+            .declare(source, |_| Resolution::Unchecked, |_| false)
             .map_err(|error| {
                 source_error(
                     module,

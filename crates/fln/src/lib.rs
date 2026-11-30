@@ -3823,6 +3823,7 @@ impl Engine {
                     .declare(
                         command_source,
                         source_check::grammar::resolver(engine.environment(), &scopes.current),
+                        |name| engine.environment().contains(name),
                     )
                     .map_err(|error| EngineExecutionError::BatchCommand {
                         index: command_index,

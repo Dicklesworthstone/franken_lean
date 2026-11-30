@@ -2,11 +2,12 @@
 //! them must preserve checked bodies, source naming, and bounded admission.
 #![forbid(unsafe_code)]
 
+use fln::source_check::modules::SourceModuleCheckLimits;
 use fln::source_check::modules::imported::SourceOleanImportLimits;
 use fln::{
     Budget, DefinitionSafety, Engine, EngineAdmissionLimits, EngineExecutionError,
     EngineExecutionLimits, Expr, KVMap, Name, OleanCheckLimits, OleanModuleInput, Outcome,
-    ReducibilityHints, SourceCheckLimits,
+    ReducibilityHints, SourceCheckLimits, SourceModuleInput,
 };
 use fln_elab::inductive::auxiliaries::{AuxiliaryError, no_confusion_declarations};
 use fln_elab::records::RecordBudget;
@@ -356,6 +357,139 @@ end SourceParsers
 }
 
 #[test]
+fn anonymous_syntax_and_notation_publish_fresh_checked_parser_definitions() {
+    on_stack(|| {
+        let base = imported_prelude();
+        let before = base.logical_root(&KVMap::new());
+        let result = checked(
+            &base,
+            r#"
+namespace GeneratedParsers
+def termGeneratedMarker : Nat := 7
+def termGeneratedMarker_2 : Nat := 9
+syntax:37 "generatedMarker" : term
+syntax:38 "generatedMarker" : term
+syntax:61 term:62 " <generated> " term:63 : term
+scoped syntax:40 "scopedGeneratedMarker" : term
+notation "notationGeneratedMarker" => (1 : Nat)
+infixl:66 " <generatedAdd> " => Nat.add
+macro "macroGeneratedMarker" : term => `(2)
+notation (name := explicitNotationParser) "namedGeneratedMarker" => (4 : Nat)
+infixl:65 (name := explicitOperatorParser) " <namedGenerated> " => Nat.add
+macro (name := explicitMacroParser) "namedMacroGenerated" : term => `(5)
+def saved : Lean.ParserDescr := termGeneratedMarker_1
+theorem parser_shape : termGeneratedMarker_1 =
+    Lean.ParserDescr.node
+      (Lean.Name.str (Lean.Name.str Lean.Name.anonymous "GeneratedParsers") "termGeneratedMarker_1")
+      37 (Lean.ParserDescr.symbol "generatedMarker") := by rfl
+theorem notation_value : notationGeneratedMarker = 1 := by rfl
+theorem macro_value : macroGeneratedMarker = 2 := by rfl
+theorem operator_value : 3 <generatedAdd> 4 = 7 := by rfl
+theorem named_forms : namedGeneratedMarker <namedGenerated> namedMacroGenerated = 9 := by rfl
+end GeneratedParsers
+"#,
+        );
+        for (leaf, type_name) in [
+            ("termGeneratedMarker_1", "Lean.ParserDescr"),
+            ("termGeneratedMarker_3", "Lean.ParserDescr"),
+            ("term_<generated>_", "Lean.TrailingParserDescr"),
+            ("termScopedGeneratedMarker", "Lean.ParserDescr"),
+            ("termNotationGeneratedMarker", "Lean.ParserDescr"),
+            ("term_<generatedAdd>_", "Lean.TrailingParserDescr"),
+            ("termMacroGeneratedMarker", "Lean.ParserDescr"),
+            ("explicitNotationParser", "Lean.ParserDescr"),
+            ("explicitOperatorParser", "Lean.TrailingParserDescr"),
+            ("explicitMacroParser", "Lean.ParserDescr"),
+        ] {
+            let constant = Name::str(name("GeneratedParsers"), leaf);
+            let Some(ConstantInfo::Defn(definition)) = result.environment().find(&constant) else {
+                panic!("missing checked generated parser {constant:?}");
+            };
+            assert_eq!(
+                definition.base.type_,
+                Expr::const_(name(type_name), Vec::new())
+            );
+            assert_eq!(definition.safety, DefinitionSafety::Safe);
+            assert!(!base.environment().contains(&constant));
+        }
+        for theorem in [
+            "parser_shape",
+            "notation_value",
+            "macro_value",
+            "operator_value",
+            "named_forms",
+        ] {
+            assert!(matches!(
+                result
+                    .environment()
+                    .find(&name(&format!("GeneratedParsers.{theorem}"))),
+                Some(ConstantInfo::Thm(_))
+            ));
+        }
+        // A used generated name has the same ordinary collision semantics as
+        // an explicitly named syntax declaration; failure leaks no successor.
+        assert!(
+            result
+                .check_source_files(
+                    &[b"def GeneratedParsers.termGeneratedMarker_1 : Nat := 0"],
+                    &KVMap::new(),
+                    SourceCheckLimits::new(limits()),
+                )
+                .is_err()
+        );
+        assert_eq!(base.logical_root(&KVMap::new()), before);
+    });
+}
+
+#[test]
+fn anonymous_parser_names_avoid_private_constants_of_the_current_source_module() {
+    on_stack(|| {
+        let base = imported_prelude();
+        let options = KVMap::new();
+        let before = base.logical_root(&options);
+        let module = name("GeneratedParserModule");
+        let source = br#"prelude
+namespace PrivateParsers
+private def termPrivateMarker : Nat := 0
+syntax:37 "privateMarker" : term
+def parserCopy : Lean.ParserDescr := termPrivateMarker_1
+end PrivateParsers
+"#;
+        let inputs = [SourceModuleInput {
+            name: &module,
+            source,
+        }];
+        let result = base
+            .check_source_modules(
+                &inputs,
+                &module,
+                &options,
+                SourceModuleCheckLimits::new(SourceCheckLimits::new(limits())),
+            )
+            .expect("a private constant reserves its current-module generated spelling")
+            .into_complete()
+            .expect("both checking seats complete");
+        let environment = result.checked.engine.environment();
+        let private = Name::num(name("_private.GeneratedParserModule"), 0)
+            .append_core(&name("PrivateParsers.termPrivateMarker"));
+        assert!(environment.contains(&private));
+        assert!(!environment.contains(&name("PrivateParsers.termPrivateMarker")));
+        for constant in ["termPrivateMarker_1", "parserCopy"] {
+            let Some(ConstantInfo::Defn(definition)) =
+                environment.find(&name(&format!("PrivateParsers.{constant}")))
+            else {
+                panic!("missing {constant}");
+            };
+            assert_eq!(
+                definition.base.type_,
+                Expr::const_(name("Lean.ParserDescr"), Vec::new())
+            );
+        }
+        assert_eq!(base.logical_root(&options), before);
+    });
+}
+
+#[test]
 fn mixed_source_checks_observe_parser_declarations_without_fabricated_executions() {
     on_stack(|| {
         let base = imported_prelude();
@@ -405,6 +539,47 @@ end ExecutedParsers
             assert!(!base.environment().contains(&constant));
         }
         assert_eq!(base.logical_root(&KVMap::new()), before);
+    });
+}
+
+#[test]
+fn mixed_source_execution_retains_unnamed_parser_definitions_and_exact_names() {
+    on_stack(|| {
+        let base = imported_prelude();
+        let result = base
+            .execute_source_commands_with_checks(
+                br#"
+namespace ExecutedAnonymousParsers
+def termExecutionMarker : Nat := 0
+syntax "executionMarker" : term
+#check termExecutionMarker_1
+notation "executionNotation" => (3 : Nat)
+#check termExecutionNotation
+end ExecutedAnonymousParsers
+"#,
+                &KVMap::new(),
+                EngineExecutionLimits::new(limits().kernel),
+            )
+            .expect("the executable source door admits generated parser declarations")
+            .into_complete()
+            .expect("both checking seats complete");
+        assert_eq!(result.checks.len(), 2);
+        for check in &result.checks {
+            assert_eq!(
+                check.checked_type,
+                Expr::const_(name("Lean.ParserDescr"), Vec::new())
+            );
+        }
+        for leaf in ["termExecutionMarker_1", "termExecutionNotation"] {
+            let constant = name(&format!("ExecutedAnonymousParsers.{leaf}"));
+            assert!(
+                result
+                    .newly_admitted_constants()
+                    .iter()
+                    .any(|declaration| declaration.name() == &constant),
+                "the ordinary admission journal must retain {constant:?}"
+            );
+        }
     });
 }
 

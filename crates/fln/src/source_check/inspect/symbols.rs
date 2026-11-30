@@ -271,7 +271,7 @@ impl SourceModuleSession {
             // admission is performed here. The checked pass already resolved
             // and validated these templates in their exact definition worlds.
             if grammar
-                .declare(command, |_| Resolution::Unchecked)
+                .declare(command, |_| Resolution::Unchecked, |_| false)
                 .map_err(|error| source_error(entry, index, base, error.to_string()))?
             {
                 index += 1;

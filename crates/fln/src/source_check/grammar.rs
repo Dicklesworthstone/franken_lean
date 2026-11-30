@@ -405,6 +405,7 @@ impl SourceGrammar {
         &mut self,
         command: &[u8],
         resolve: impl Fn(&Name) -> Resolution,
+        is_declared: impl Fn(&Name) -> bool,
     ) -> Result<bool, EngineExecutionError> {
         self.macro_warnings.clear();
         self.declared_command = None;
@@ -432,13 +433,19 @@ impl SourceGrammar {
         }
         let declaration = self
             .file
-            .try_declare_with_macro_pure(syntax, &|name| match resolve(name) {
-                Resolution::Global(resolved) => resolved == Name::from_components(["Pure", "pure"]),
-                Resolution::Unchecked => ["pure", "Pure.pure", "_root_.Pure.pure"]
-                    .into_iter()
-                    .any(|candidate| *name == Name::from_components(candidate.split('.'))),
-                _ => false,
-            })
+            .try_declare_with_macro_pure(
+                syntax,
+                &|name| match resolve(name) {
+                    Resolution::Global(resolved) => {
+                        resolved == Name::from_components(["Pure", "pure"])
+                    }
+                    Resolution::Unchecked => ["pure", "Pure.pure", "_root_.Pure.pure"]
+                        .into_iter()
+                        .any(|candidate| *name == Name::from_components(candidate.split('.'))),
+                    _ => false,
+                },
+                &is_declared,
+            )
             .map_err(|error| match error {
                 GrammarDeclarationError::DuplicateCategory(name) => {
                     EngineExecutionError::ScopeTransition {
@@ -446,6 +453,12 @@ impl SourceGrammar {
                             "parser category `{}` has already been defined",
                             name.to_display_string()
                         ),
+                    }
+                }
+                GrammarDeclarationError::NameSearchLimit { limit } => {
+                    EngineExecutionError::SourceScopeLimit {
+                        resource: "syntax declaration name search",
+                        limit,
                     }
                 }
                 GrammarDeclarationError::Unsupported(feature) => {
@@ -496,28 +509,18 @@ impl SourceGrammar {
             self.rule_sources.insert(kind, Arc::clone(&source));
         }
         self.declared_syntax = true;
-        // Unnamed syntax still needs environment-aware fresh-name selection;
-        // local syntax also needs private source aliases. Do not publish a
-        // logical declaration with an approximate name on either old path.
-        let named_syntax = matches!(syntax, Syntax::Node { kind, args, .. }
-            if *kind == Name::from_components(["Lean", "Parser", "Command", "syntax"])
-                && matches!(args.get(5), Some(Syntax::Node { kind, args, .. })
-                    if *kind == Name::from_components(["null"]) && !args.is_empty()));
-        let abbreviation = syntax.kind()
-            == Some(&Name::from_components([
-                "Lean",
-                "Parser",
-                "Command",
-                "syntaxAbbrev",
-            ]));
-        if abbreviation || (named_syntax && !Self::is_local_declaration(syntax)) {
+        // Notation, mixfix and macro commands also create an ordinary syntax
+        // declaration before installing their expansion. Its fresh name was
+        // chosen against this exact declaration world. Local syntax still
+        // needs private source aliases before it can publish logical names.
+        if !Self::is_local_declaration(syntax) {
             self.declared_parser = declaration;
         }
         self.declared_command = Some(parsed);
         Ok(true)
     }
 
-    /// Produce the checked logical definition behind explicitly named syntax.
+    /// Produce the checked logical definition behind a source syntax declaration.
     /// Seed worlds without the parser algebra keep their native grammar path.
     /// Module-system meta visibility and physical grammar export retain their
     /// existing refusal until the generated code and phase metadata are wired.
@@ -548,7 +551,9 @@ impl SourceGrammar {
                 detail: "a generated parser must come from a syntax command",
             });
         };
-        if *kind == Name::from_components(["Lean", "Parser", "Command", "syntax"])
+        let abbreviation =
+            *kind == Name::from_components(["Lean", "Parser", "Command", "syntaxAbbrev"]);
+        if !abbreviation
             && !matches!(args.get(1), Some(Syntax::Node { kind, args, .. })
                 if *kind == Name::from_components(["null"]) && args.is_empty())
         {
@@ -556,7 +561,7 @@ impl SourceGrammar {
                 feature: "attributes on generated source parser declarations",
             });
         }
-        if *kind == Name::from_components(["Lean", "Parser", "Command", "syntaxAbbrev"])
+        if abbreviation
             && matches!(args.get(1), Some(Syntax::Node { args, .. })
                 if args.iter().any(|value| value.kind()
                     == Some(&Name::from_components(["Lean", "Parser", "Command", "private"]))))
@@ -565,7 +570,7 @@ impl SourceGrammar {
                 feature: "private source parser abbreviations require private declaration aliases",
             });
         }
-        let written = if *kind == Name::from_components(["Lean", "Parser", "Command", "syntax"]) {
+        let written = if !abbreviation {
             match args.get(5) {
                 Some(Syntax::Node { args, .. }) => match args.as_slice() {
                     [Syntax::Node { args, .. }] => args.get(3),
@@ -576,16 +581,25 @@ impl SourceGrammar {
         } else {
             args.get(3)
         };
-        let Some(Syntax::Ident { val: written, .. }) = written else {
-            return Err(EngineExecutionError::UnexpectedPublication {
-                detail: "a generated parser must retain its explicit source name",
-            });
+        let written = match written {
+            Some(Syntax::Ident { val, .. }) => val.clone(),
+            None if !abbreviation => {
+                // `elabSyntax` makes this generated identifier canonical.
+                // Preserve its already-qualified namespace while applying the
+                // same declaration and equation-name policy as a written name.
+                Name::from_components(["_root_"]).append_core(&declaration.decl)
+            }
+            _ => {
+                return Err(EngineExecutionError::UnexpectedPublication {
+                    detail: "a generated parser must retain its source name",
+                });
+            }
         };
         let mut public_scope = scope.clone();
         public_scope.public_declarations = true;
         let resolved = match crate::source_records::elaboration_outcome(
             fln_elab::source::scope::generated_definition_name(
-                written,
+                &written,
                 engine.environment(),
                 limits.kernel,
                 &public_scope,

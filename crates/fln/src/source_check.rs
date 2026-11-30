@@ -1535,6 +1535,7 @@ impl Engine {
                     .declare(
                         command,
                         grammar::resolver(engine.environment(), &scopes.current),
+                        |name| engine.environment().contains(name),
                     )
                     .map_err(|error| command_error(file, count, start, error))?
                 {
@@ -1905,7 +1906,7 @@ pub fn preflight_source_files(sources: &[&[u8]]) -> Result<(), SourceCheckError>
                         // A syntax declaration is registered, not parsed as a declaration;
                         // with no environment yet, its precheck is the checked path's.
                         let declared = grammar
-                            .declare(command, |_| grammar::Resolution::Unchecked)
+                            .declare(command, |_| grammar::Resolution::Unchecked, |_| false)
                             .map_err(|error| command_error(file, count, start, error))?;
                         if !declared {
                             grammar

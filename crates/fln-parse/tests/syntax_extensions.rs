@@ -11,7 +11,8 @@
 use fln_core::name::Name;
 use fln_parse::command_scope::{self, ScopeCommand};
 use fln_parse::extensions::{
-    Descr, ExtensionCensus, FileGrammar, extension_census, rendered_name, with_grammar,
+    Descr, ExtensionCensus, FileGrammar, GrammarDeclarationError, extension_census, rendered_name,
+    with_grammar,
 };
 use fln_parse::parse_source_command;
 use fln_parse::reference_tokens::GRAMMAR_CENSUS;
@@ -384,6 +385,71 @@ fn infix_notation_names_and_precedences_follow_the_pin() {
         .expect("a description")
     );
     assert_eq!(declared[2].decl, name("Test.«term_~__1»"));
+}
+
+#[test]
+fn anonymous_syntax_names_check_exact_public_and_private_environment_names() {
+    let mut grammar = grammar_after(&[], &["namespace Host"]);
+    let taken = [
+        name("Host.termGeneratedMarker"),
+        name("_private.Test.Extensions.0.Host.termGeneratedMarker_1"),
+        name("Unrelated.termGeneratedMarker_2"),
+    ];
+    for suffix in [2, 3] {
+        let parsed = with_grammar(&grammar.grammar(), || {
+            parse_source_command(b"syntax \"generatedMarker\" : term")
+        })
+        .unwrap();
+        let declaration = grammar
+            .try_declare_with_macro_pure(parsed.syntax(), &|_| false, &|candidate| {
+                taken.contains(candidate)
+            })
+            .unwrap()
+            .unwrap();
+        let expected = name(&format!("Host.termGeneratedMarker_{suffix}"));
+        assert_eq!(declaration.decl, expected);
+        assert!(matches!(declaration.descr, Descr::Node { ref kind, .. } if *kind == expected));
+    }
+    // The callback is a constant-existence query, not name resolution. A
+    // reservation in Host cannot rename the same spelling in another namespace.
+    grammar.apply(&ScopeCommand::End(Some(name("Host"))));
+    grammar.apply(&ScopeCommand::Namespace(name("Independent")));
+    let parsed = with_grammar(&grammar.grammar(), || {
+        parse_source_command(b"syntax \"generatedMarker\" : term")
+    })
+    .unwrap();
+    let declaration = grammar
+        .try_declare_with_macro_pure(parsed.syntax(), &|_| false, &|candidate| {
+            taken.contains(candidate)
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(declaration.decl, name("Independent.termGeneratedMarker"));
+}
+
+#[test]
+fn exhausting_anonymous_syntax_names_is_bounded_and_publishes_no_parser() {
+    let mut grammar = grammar_after(&[], &[]);
+    let before = grammar.grammar();
+    let parsed = parse_source_command(b"syntax \"boundedGeneratedMarker\" : term").unwrap();
+    let attempts = std::cell::Cell::new(0);
+    let error = grammar
+        .try_declare_with_macro_pure(parsed.syntax(), &|_| false, &|_| {
+            attempts.set(attempts.get() + 1);
+            true
+        })
+        .unwrap_err();
+    let GrammarDeclarationError::NameSearchLimit { limit } = error else {
+        panic!("name exhaustion must be a typed resource result: {error:?}");
+    };
+    assert_eq!(attempts.get(), limit);
+    assert!(grammar.declared().is_empty());
+    assert!(std::rc::Rc::ptr_eq(&before, &grammar.grammar()));
+    let declaration = grammar
+        .try_declare_with_macro_pure(parsed.syntax(), &|_| false, &|_| false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(declaration.decl, name("termBoundedGeneratedMarker"));
 }
 
 #[test]

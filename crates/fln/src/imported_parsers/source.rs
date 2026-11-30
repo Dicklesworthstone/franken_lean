@@ -79,6 +79,10 @@ pub(crate) fn check_parser_description_prerequisites(
     for (alias, target) in parsers::PARSER_TYPE_ALIASES {
         allowed.extend([name(alias), name(target)]);
     }
+    // The pin retains default-argument annotations in ParserDescr constructor
+    // telescopes. Reduce optParam through its actual admitted safe body, just
+    // like a type alias; never erase the wrapper by its spelling alone.
+    allowed.insert(name("optParam"));
     let mut reader = data::Reader::new(
         environment,
         &allowed,

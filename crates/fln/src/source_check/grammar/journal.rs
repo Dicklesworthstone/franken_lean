@@ -666,9 +666,11 @@ mod tests {
             SourceGrammar::for_header(Some(&Name::from_components(["Lib"])), false, false, &[]);
         assert!(
             library
-                .declare("notation \"quoted\" =>\r\n  α".as_bytes(), |_| {
-                    Resolution::Unchecked
-                })
+                .declare(
+                    "notation \"quoted\" =>\r\n  α".as_bytes(),
+                    |_| Resolution::Unchecked,
+                    |_| false,
+                )
                 .unwrap()
         );
         let expected: Vec<_> = library
@@ -702,7 +704,7 @@ mod tests {
             } else {
                 assert!(
                     library
-                        .declare(command.as_bytes(), |_| Resolution::Unchecked)
+                        .declare(command.as_bytes(), |_| Resolution::Unchecked, |_| false)
                         .unwrap()
                 );
             }
