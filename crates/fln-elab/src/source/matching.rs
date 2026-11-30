@@ -588,6 +588,26 @@ impl Context {
         Ok(motive)
     }
 
+    /// The pin waits for an unavailable discriminant type before elaborating
+    /// its patterns (`Lean/Elab/Match.lean`, `tryPostponeIfDiscrTypeIsMVar`).
+    /// Keep constructor-family inference available when a named constructor
+    /// already determines the type; anonymous and relative patterns must wait
+    /// for the containing application's later arguments instead.
+    pub(super) fn unavailable_match_discriminant(
+        &mut self,
+        parts: &MatchParts<'_>,
+        type_: &Expr,
+    ) -> Result<Option<MVarId>, NatDefinitionElabError> {
+        if parts.motive.is_some()
+            || parts.is_conditional()
+            || self.application_type_unavailable(type_)?.is_none()
+        {
+            return Ok(None);
+        }
+        self.infer_match_family(parts, type_)?;
+        self.application_type_unavailable(type_)
+    }
+
     pub(super) fn start_match<'a>(
         &mut self,
         parts: MatchParts<'a>,

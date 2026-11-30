@@ -4504,6 +4504,18 @@ impl Context {
                                         matching::MatchError::ExpectedInductive,
                                     )));
                                 }
+                                if let Some(blocker) =
+                                    self.unavailable_match_discriminant(&parts, &major.type_)?
+                                    && match_receiver_is_owned(self, &attempts, &blocker)?
+                                {
+                                    // Replay the entire owning argument, before its
+                                    // lambda locals opened. A placeholder scoped to
+                                    // this match would escape when the lambda closes.
+                                    blocked_application = Some(blocker);
+                                    return Err(failure(SourceInferenceError::Match(
+                                        matching::MatchError::ExpectedInductive,
+                                    )));
+                                }
                                 tasks.push(
                                     match self.start_match(
                                         parts,

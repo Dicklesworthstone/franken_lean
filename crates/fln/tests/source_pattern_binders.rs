@@ -140,6 +140,70 @@ fn dependent_constructor_lambda_patterns_keep_their_field_types() {
 }
 
 #[test]
+fn anonymous_and_relative_lambda_patterns_wait_for_later_arguments() {
+    check(&format!(
+        "{PAIR}
+      def apply {{A B : Type}} (f : A -> B) (value : A) : B := f value
+      def anonymous : Nat := apply (fun ⟨a, b⟩ => a + b) (Pair.mk 6 7)
+      theorem anonymousResult : anonymous = 13 := rfl
+      def relative : Nat := apply (fun (.mk a b) => a + b) (Pair.mk 8 9)
+      theorem relativeResult : relative = 17 := rfl
+      def applyWith {{A B : Type}} (f : Nat -> A -> B) (value : A) : B := f 3 value
+      def nested : Nat := applyWith (fun (n : Nat) ⟨a, b⟩ => n + a + b) (Pair.mk 4 5)
+      theorem nestedResult : nested = 12 := rfl
+      def partiallyApplied := apply (fun (Pair.mk a b) => a + b)
+      theorem partialResult : partiallyApplied (Pair.mk 10 11) = 21 := rfl"
+    ));
+}
+
+#[test]
+fn delayed_subtype_patterns_preserve_dependent_evidence_under_map() {
+    // ReaderT's MonadAttach maps this dependent destructuring function before
+    // its later argument supplies the Subtype domain (Init/Control/Reader.lean).
+    check(
+        r#"structure Subtype {A : Type} (p : A -> Prop) where
+  val : A
+  property : p val
+inductive SomeWitness {A : Type} (p : A -> Prop) : Prop where
+  | intro (w : A) (proof : p w) : SomeWitness p
+class Mapper (m : Type -> Type) where
+  map {A B : Type} : (A -> B) -> m A -> m B
+structure Cell (A : Type) where
+  value : A
+instance : Mapper Cell where
+  map f x := ⟨f x.value⟩
+def readerAttach (m : Type -> Type) [Mapper m] (p : Nat -> Nat -> Prop)
+    (r : Nat) (x : m (Subtype (p r))) :
+    m (Subtype (fun a => SomeWitness (fun s => p s a))) :=
+  Mapper.map (fun ⟨a, h⟩ => ⟨a, r, h⟩) x
+def supplied : Cell (Subtype (fun n : Nat => n = 7)) := ⟨⟨7, rfl⟩⟩
+def attached := readerAttach Cell (fun (_ : Nat) (a : Nat) => a = 7) 11 supplied
+theorem attachedValue : attached.value.val = 7 := rfl
+"#,
+    );
+}
+
+#[test]
+fn delayed_pattern_arguments_cannot_discard_errors_or_unresolved_domains() {
+    let prefix = format!(
+        "{PAIR}
+      structure Witness (p : Nat -> Prop) where\n  val : Nat\n  property : p val
+      def apply {{A B : Type}} (f : A -> B) (value : A) : B := f value\n"
+    );
+    for fragment in [
+        "def bad : Nat := apply (fun ⟨a, b⟩ => missing) (Pair.mk 1 2)",
+        "def bad : Nat := apply (fun ⟨a, a⟩ => a) (Pair.mk 1 2)",
+        "def bad : Nat := apply (fun ⟨a, b⟩ => let unused := (1 : String); a) (Pair.mk 1 2)",
+        "def bad (p : Nat -> Prop) (x : Witness p) : Witness p := apply (fun ⟨a, h⟩ => ⟨a, 7⟩) x",
+        "def bad : Nat := apply (fun (.some a) => a) (Option.some 7)",
+        "def bad : Nat := apply (fun ⟨a, b⟩ => a) 7",
+        "def bad := apply (fun ⟨a, b⟩ => a)",
+    ] {
+        reject(&format!("{prefix}{fragment}"));
+    }
+}
+
+#[test]
 fn grouped_lambda_names_consult_globals_without_capturing_outer_locals() {
     check(
         "def shadow (x : Nat) : Nat -> Nat := fun (x) => x
