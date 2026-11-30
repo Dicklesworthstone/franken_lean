@@ -191,7 +191,8 @@ pub(super) fn proof_limit(
     by: usize,
     end: usize,
 ) -> usize {
-    let Some(keyword) = pending_value(frames).or_else(|| term_do::proof_value_keyword(frames)) else {
+    let Some(keyword) = pending_value(frames).or_else(|| term_do::proof_value_keyword(frames))
+    else {
         return end;
     };
     proof_value_limit(view, tokens, keyword, by, end)

@@ -407,6 +407,39 @@ fn local_proofs_and_decreasing_clauses_use_their_enclosing_position() {
     );
 }
 
+#[test]
+fn where_values_and_command_lists_keep_their_saved_columns() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let helper = "def f (n : Nat) : Nat := n\ndef g : Nat := helper where\n  helper : Nat := ";
+    let variable = "\ndef addBoth : Nat := x + y\n";
+    let namespace = "namespace Numbers\ndef three : Nat := 3\nend Numbers\nopen\n";
+    let rewrite =
+        "theorem rewriteHyp (n m : Nat) (h : n = m) (hn : n = 0) : m = 0 := by\n  rw [h] at\n";
+    judge(
+        &lib,
+        &workspace(),
+        &[
+            &format!("{helper}f\n  2\n"),
+            &format!("variable (x : Nat)\n(y : Nat){variable}"),
+            &format!("{namespace}Numbers\nexample : three = 3 := rfl\n"),
+            &format!("{rewrite}         hn\n  exact hn\n"),
+        ],
+        &[
+            (&format!("{helper}f\n   2\n"), ""),
+            (&format!("{helper}(f\n  2)\n"), ""),
+            (&format!("{helper}1\n  + 1\n"), ""),
+            (&format!("variable (x : Nat)\n (y : Nat){variable}"), ""),
+            (
+                &format!("{namespace} Numbers\nexample : three = 3 := rfl\n"),
+                "",
+            ),
+            (&format!("{rewrite}          hn\n  exact hn\n"), ""),
+        ],
+    );
+}
+
 fn judge(lib: &Path, root: &Path, refused: &[&str], accepted: &[(&str, &str)]) {
     for (index, program) in refused.iter().enumerate() {
         let entry = root.join(format!("Refused{index}.lean"));

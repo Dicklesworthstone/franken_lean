@@ -41,12 +41,7 @@ pub(super) fn start(tokens: &[LexedToken], from: usize) -> Option<usize> {
 }
 
 fn column(view: &SourceView, tokens: &[LexedToken], at: usize) -> usize {
-    let source = view.normalized();
-    let pos = tokens[at].extent.start();
-    pos.0
-        - source
-            .line_start(source.line_of(pos))
-            .map_or(0, |start| start.0)
+    record_terms::column(view, tokens, at)
 }
 
 fn line(view: &SourceView, tokens: &[LexedToken], at: usize) -> usize {
@@ -238,12 +233,13 @@ fn declaration(
     if assignment + 1 >= end {
         return Err(refuse(view, tokens, end));
     }
-    let value = bounded_term(
+    let value = matching::parse(
         leaves,
         view,
         tokens,
         assignment + 1..end,
         DefinitionGrammar::Scalar,
+        Some(column(view, tokens, saved_position)),
     )?;
     let declaration = Syntax::node(
         parser_kind(&["Term", "letIdDecl"]),
@@ -572,6 +568,26 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{source}\n{error:?}"));
             assert_eq!(parsed.reconstruct_original(), source.as_bytes());
             assert_eq!(parsed.reconstruct_normalized().unwrap(), source.as_bytes());
+        }
+    }
+
+    #[test]
+    fn where_rhs_arguments_respect_the_declaration_column() {
+        let header = "def g := value where\n  value := ";
+        for body in ["f\n  2", "f\n 1", "if true then f\n  2 else 0"] {
+            let source = format!("{header}{body}");
+            assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
+        }
+        for body in [
+            "f\n   2",
+            "(f\n  2)",
+            "1\n  + 2",
+            "if true then (f\n  2) else 0",
+        ] {
+            let source = format!("{header}{body}");
+            let parsed = parse_definition(source.as_bytes())
+                .unwrap_or_else(|err| panic!("{source}: {err:?}"));
+            assert_eq!(parsed.reconstruct_original(), source.as_bytes());
         }
     }
 

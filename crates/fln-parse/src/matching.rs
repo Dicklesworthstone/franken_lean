@@ -1910,8 +1910,22 @@ pub(super) fn parse(
     tokens: &[LexedToken],
     range: Range<usize>,
     grammar: DefinitionGrammar,
+    local_column: Option<usize>,
 ) -> Result<Syntax, NatDefinitionParseError> {
-    parse_planned(leaves, view, tokens, range, grammar, false, None).map(|(syntax, _)| syntax)
+    if grammar == DefinitionGrammar::Scalar && is_symbol(tokens, range.start, "open") {
+        return open_term(leaves, view, tokens, range, grammar, local_column);
+    }
+    parse_planned(
+        leaves,
+        view,
+        tokens,
+        range,
+        grammar,
+        false,
+        None,
+        local_column,
+    )
+    .map(|(syntax, _)| syntax)
 }
 
 /// Read the longest term admitted by the requested category precedence. The
@@ -1932,6 +1946,7 @@ pub(super) fn parse_at_precedence(
         DefinitionGrammar::Scalar,
         false,
         Some(minimum),
+        None,
     )?;
     if !term_leading_admits(&syntax, minimum) {
         return Err(refuse(view, tokens, start));
@@ -1952,7 +1967,7 @@ pub(super) fn declaration_equations(
     if grammar != DefinitionGrammar::Scalar || !is_symbol(tokens, range.start, "|") {
         return Err(refuse(view, tokens, range.start));
     }
-    parse_planned(leaves, view, tokens, range, grammar, true, None).map(|(syntax, _)| syntax)
+    parse_planned(leaves, view, tokens, range, grammar, true, None, None).map(|(syntax, _)| syntax)
 }
 
 // Keep match construction's temporaries off the ordinary-term call stack:
@@ -1966,6 +1981,7 @@ fn parse_planned(
     grammar: DefinitionGrammar,
     equations: bool,
     minimum: Option<u32>,
+    local_column: Option<usize>,
 ) -> Result<(Syntax, usize), NatDefinitionParseError> {
     if grammar == DefinitionGrammar::Scalar && is_symbol(tokens, range.start, "by") {
         let (proof, end) = proofs::parse(leaves, view, tokens, range.start, range.end)?;
@@ -1996,9 +2012,20 @@ fn parse_planned(
                         && is_symbol(tokens, at + 1, "|"))
             }))
     {
-        return parse_compound(leaves, view, tokens, range, grammar, equations, minimum);
+        return parse_compound(
+            leaves,
+            view,
+            tokens,
+            range,
+            grammar,
+            equations,
+            minimum,
+            local_column,
+        );
     }
     let mut splices = Splices::with_minimum(&range, minimum);
+    splices.argument_floor =
+        local_column.map(|column| (column, NatDefinitionExpectation::LocalAssignment));
     let updates = record_terms::update_openers(tokens, range.clone());
     let end = range.end;
     let syntax = branch_value(leaves, view, tokens, range, grammar, &mut splices, &updates)?;
@@ -2560,10 +2587,20 @@ fn parse_compound(
     grammar: DefinitionGrammar,
     equations: bool,
     minimum: Option<u32>,
+    local_column: Option<usize>,
 ) -> Result<(Syntax, usize), NatDefinitionParseError> {
     let mut splices = Splices::with_minimum(&range, minimum);
     let updates: HashSet<_> = record_terms::update_openers(tokens, range.clone());
+    let local_floor =
+        local_column.map(|column| (column, NatDefinitionExpectation::LocalAssignment));
     for planned in plan(view, tokens, range.clone(), equations)? {
+        // A compound at the root owns the declaration's saved position.
+        // Child plans can belong to brackets or to an alternative with its own position.
+        splices.argument_floor = if planned.start() == range.start {
+            local_floor
+        } else {
+            None
+        };
         match planned {
             Plan::Try(plan) => {
                 exceptions::build(leaves, view, tokens, plan, grammar, &mut splices, &updates)?;
@@ -2592,6 +2629,7 @@ fn parse_compound(
         }
     }
     let end = range.end;
+    splices.argument_floor = local_floor;
     let result = branch_value(leaves, view, tokens, range, grammar, &mut splices, &updates)?;
     let next = splices.prefix.map_or(end, |prefix| prefix.next);
     if splices.terms.keys().any(|start| *start < next) {

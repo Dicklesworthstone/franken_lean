@@ -3473,12 +3473,7 @@ fn bounded_term(
     range: std::ops::Range<usize>,
     grammar: DefinitionGrammar,
 ) -> Result<Syntax, NatDefinitionParseError> {
-    if grammar == DefinitionGrammar::Scalar
-        && matches!(tokens.get(range.start).map(|t| &t.kind), Some(TokenKind::Symbol(s)) if s == "open")
-    {
-        return open_term(leaves, view, tokens, range, grammar);
-    }
-    matching::parse(leaves, view, tokens, range, grammar)
+    matching::parse(leaves, view, tokens, range, grammar, None)
 }
 
 /// The bounded descriptor bridge below `arg` precedence. Atom-only operands
@@ -3497,7 +3492,7 @@ fn bounded_term_at_precedence(
     if matches!(tokens.get(range.start).map(|token| &token.kind), Some(TokenKind::Symbol(symbol)) if symbol == "open")
     {
         let end = range.end;
-        return open_term(leaves, view, tokens, range, DefinitionGrammar::Scalar)
+        return open_term(leaves, view, tokens, range, DefinitionGrammar::Scalar, None)
             .map(|syntax| (syntax, end));
     }
     matching::parse_at_precedence(leaves, view, tokens, range, minimum)
@@ -3621,6 +3616,7 @@ fn open_term(
     tokens: &[LexedToken],
     range: std::ops::Range<usize>,
     grammar: DefinitionGrammar,
+    local_column: Option<usize>,
 ) -> Result<Syntax, NatDefinitionParseError> {
     let refuse = |at: usize| NatDefinitionParseError::OutsideSeedGrammar {
         at: original_position(view, tokens, at),
@@ -3633,7 +3629,14 @@ fn open_term(
     let declaration =
         command_scope::trees::open_declaration(leaves, tokens, range.start + 1, in_at)?
             .ok_or_else(|| refuse(range.start + 1))?;
-    let body = bounded_term(leaves, view, tokens, in_at + 1..range.end, grammar)?;
+    let body = matching::parse(
+        leaves,
+        view,
+        tokens,
+        in_at + 1..range.end,
+        grammar,
+        local_column,
+    )?;
     Ok(Syntax::node(
         parser_kind(&["Term", "open"]),
         vec![

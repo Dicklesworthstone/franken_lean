@@ -409,8 +409,8 @@ fn decreasing_by_observes_the_saved_declaration_column() {
         "def down : Nat → Nat | 0 => 0 | n+1 => down n\ndecreasing_by\n{ omega }",
         "def down : Nat → Nat | 0 => 0 | n+1 => down n\n    decreasing_by\n omega",
     ] {
-        let parsed =
-            parse_definition(source.as_bytes()).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+        let parsed = parse_definition(source.as_bytes())
+            .unwrap_or_else(|error| panic!("{source}: {error:?}"));
         assert_eq!(parsed.reconstruct_original(), source.as_bytes());
     }
 }
