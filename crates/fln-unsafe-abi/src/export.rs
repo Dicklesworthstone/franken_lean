@@ -4806,8 +4806,8 @@ pub(crate) extern "C" fn export_lean_mk_array(
 
 // -------------------------------------- 83r batch 3: the float plane
 // Float boxing (lean.h:2899-2911), the scalar predicate/bit family
-// (object.cpp:1879-1960), frexp/scaleb over the same glibc calls the pin
-// makes, and the float-array mk/data walks the boxing unlocks. The quiet-NaN
+// (object.cpp:1879-1960), frexp/scaleb over the shared deterministic
+// numerics, and the float-array mk/data walks the boxing unlocks. The quiet-NaN
 // canonicalizations use the pin's OWN bit patterns (0x7ff8... / 0x7fc00000),
 // stated there to be model-exact rather than implementation-defined.
 
@@ -4939,20 +4939,12 @@ pub(crate) extern "C" fn export_lean_float32_to_bits(d: f32) -> u32 {
 #[allow(unsafe_code)]
 #[unsafe(export_name = "lean_float_frexp")]
 pub(crate) extern "C" fn export_lean_float_frexp(a: f64) -> *mut LeanObject {
-    let (m, e) = crate::stdio::libm_frexp(a);
+    let (m, e) = fln_libm::frexp(a);
     // SAFETY: fresh 2-field ctor, both slots initialized before escape.
     unsafe {
         let r = object::alloc_ctor(0, 2, 0);
         object::ctor_set(r, 0, box_float(m));
-        object::ctor_set(
-            r,
-            1,
-            if a.is_finite() {
-                int_to_int_small(e)
-            } else {
-                crate::tagged::boxi(0)
-            },
-        );
+        object::ctor_set(r, 1, int_to_int_small(e));
         r
     }
 }
@@ -4961,20 +4953,12 @@ pub(crate) extern "C" fn export_lean_float_frexp(a: f64) -> *mut LeanObject {
 #[allow(unsafe_code)]
 #[unsafe(export_name = "lean_float32_frexp")]
 pub(crate) extern "C" fn export_lean_float32_frexp(a: f32) -> *mut LeanObject {
-    let (m, e) = crate::stdio::libm_frexpf(a);
+    let (m, e) = fln_libm::f32::frexp(a);
     // SAFETY: fresh 2-field ctor, both slots initialized before escape.
     unsafe {
         let r = object::alloc_ctor(0, 2, 0);
         object::ctor_set(r, 0, box_float32(m));
-        object::ctor_set(
-            r,
-            1,
-            if a.is_finite() {
-                int_to_int_small(e)
-            } else {
-                crate::tagged::boxi(0)
-            },
-        );
+        object::ctor_set(r, 1, int_to_int_small(e));
         r
     }
 }
@@ -4988,7 +4972,7 @@ pub(crate) extern "C" fn export_lean_float32_frexp(a: f32) -> *mut LeanObject {
 pub(crate) extern "C" fn export_lean_float_scaleb(a: f64, b: *mut LeanObject) -> f64 {
     // SAFETY: b borrowed per the b_obj_arg contract.
     match unsafe { int_scalar_or_sign(b) } {
-        Ok(n) => crate::stdio::libm_scalbn(a, n),
+        Ok(n) => fln_libm::scalbn(a, n),
         Err(neg) => {
             if a == 0.0 || neg {
                 0.0
@@ -5005,7 +4989,7 @@ pub(crate) extern "C" fn export_lean_float_scaleb(a: f64, b: *mut LeanObject) ->
 pub(crate) extern "C" fn export_lean_float32_scaleb(a: f32, b: *mut LeanObject) -> f32 {
     // SAFETY: b borrowed per the b_obj_arg contract.
     match unsafe { int_scalar_or_sign(b) } {
-        Ok(n) => crate::stdio::libm_scalbnf(a, n),
+        Ok(n) => fln_libm::f32::scalbn(a, n),
         Err(neg) => {
             if a == 0.0 || neg {
                 0.0
