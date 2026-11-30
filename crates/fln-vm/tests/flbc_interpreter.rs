@@ -9231,6 +9231,104 @@ fn st_ref_get_take_and_swap_on_an_empty_cell_are_typed_refusals() {
 }
 
 #[test]
+fn monotonic_clock_rows_execute_from_canonical_flbc_and_respect_stops() {
+    let _guard = lock();
+    let program = validated(vec![function(
+        0,
+        0,
+        4,
+        vec![
+            intrinsic(r(0), "extern:IO.monoNanosNow", vec![]),
+            intrinsic(r(1), "extern:IO.monoMsNow", vec![]),
+            intrinsic(r(2), "extern:IO.monoNanosNow", vec![]),
+            Instruction::Array {
+                dst: r(3),
+                items: vec![r(0), r(1), r(2)],
+            },
+            Instruction::Return { src: r(3) },
+        ],
+    )]);
+    let bytes = encode_canonical(&program, CodecLimits::default()).unwrap();
+    let program = decode_canonical(&bytes, CodecLimits::default()).unwrap();
+    let mut caches = InlineCaches::try_new(16).unwrap();
+    let context = cache_context(0, 0, Mode::Sound);
+    let mut previous = 0;
+    shadow::enable();
+    for _ in 0..2 {
+        let result = returned(execute_cached(
+            &program,
+            ExecutionLimits::default(),
+            None,
+            context,
+            &mut caches,
+        ));
+        let number = |index| {
+            let value = result.value.array_child(index);
+            if value.is_scalar() {
+                value.unbox() as u64
+            } else {
+                let (_, size, limbs) = value.mpz_view();
+                assert_eq!(size, 1);
+                assert_eq!(limbs.len(), 1);
+                limbs[0]
+            }
+        };
+        let (first, millis, last) = (number(0), number(1), number(2));
+        assert!(first > 0);
+        assert!(first >= previous);
+        assert!(first <= last);
+        assert!(first / 1_000_000 <= millis);
+        assert!(millis <= last / 1_000_000);
+        assert_eq!(result.usage.steps, 5);
+        previous = last;
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0);
+    assert!(events.iter().all(|event| !matches!(
+        event.kind,
+        shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
+    )));
+
+    assert!(matches!(
+        execute(
+            &program,
+            ExecutionLimits {
+                max_steps: 0,
+                ..ExecutionLimits::default()
+            },
+            None,
+        ),
+        Outcome::Inconclusive(_)
+    ));
+    assert!(matches!(
+        execute(&program, ExecutionLimits::default(), Some(&|| true)),
+        Outcome::Inconclusive(_)
+    ));
+    for row in ["extern:IO.monoMsNow", "extern:IO.monoNanosNow"] {
+        let wrong_arity = validated(vec![function(
+            0,
+            0,
+            2,
+            vec![
+                Instruction::Nat {
+                    dst: r(0),
+                    value: 0,
+                },
+                intrinsic(r(1), row, vec![r(0)]),
+                Instruction::Return { src: r(1) },
+            ],
+        )]);
+        assert!(matches!(
+            execute(&wrong_arity, ExecutionLimits::default(), None),
+            Outcome::Complete(VmExit::Refused {
+                refusal: VmRefusal::IntrinsicArity { .. },
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
 fn heartbeat_io_intrinsics_share_marrow_state_through_the_u64_boundary() {
     let _guard = lock();
     heartbeat::set_allocation_heartbeats(0);

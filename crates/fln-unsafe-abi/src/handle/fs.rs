@@ -119,6 +119,24 @@ impl Obj {
         string_result_transport(&result).ok_or(FileIoError::MalformedPathResult)
     }
 
+    /// Read the epoch's monotonic clock in milliseconds. The result is an
+    /// owned native Nat, sampled only after validating the world token.
+    pub fn try_mono_ms_now(world: &Obj) -> Result<Obj, FileIoError> {
+        if !world.is_scalar() || world.unbox() != 0 {
+            return Err(FileIoError::InvalidWorld);
+        }
+        Ok(Obj(crate::export::export_lean_io_mono_ms_now()))
+    }
+
+    /// Read the same monotonic clock in nanoseconds, without changing its
+    /// epoch or truncating a result that needs the native big-Nat layout.
+    pub fn try_mono_nanos_now(world: &Obj) -> Result<Obj, FileIoError> {
+        if !world.is_scalar() || world.unbox() != 0 {
+            return Err(FileIoError::InvalidWorld);
+        }
+        Ok(Obj(crate::export::export_lean_io_mono_nanos_now()))
+    }
+
     /// Resolve a canonical String path using the native epoch primitive.
     /// Its C ABI consumes its filename, whereas this safe source door borrows
     /// it: transfer a retained reference and preserve every caller alias.
