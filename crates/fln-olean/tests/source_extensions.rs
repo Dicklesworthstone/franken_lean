@@ -481,6 +481,105 @@ fn coe_decl_tags_roundtrip_sorted_and_separate_from_printer_metadata() {
 }
 
 #[test]
+fn tagged_return_tags_use_private_name_and_roundtrip_sorted() {
+    use fln_olean::source_extensions::tagged_return_extension_name;
+    use fln_olean::write::source::{SourceMetadata, encode_module_with_source_metadata};
+    use fln_olean::write::{ModuleWriteInput, OleanWriteHeader, WriteBudget, WriteError};
+
+    let extension = tagged_return_extension_name();
+    assert_ne!(extension, n("Lean.Compiler.LCNF.taggedReturnAttr"));
+    assert_ne!(extension, n(&extension.to_display_string()));
+    let names = vec![
+        n("Foreign.result"),
+        Name::num(n("Generated"), 7),
+        n("Other.call"),
+    ];
+    let mut sorted = names.clone();
+    sorted.sort_by(Name::quick_cmp);
+    // With no declarations or namespaces, only this metadata keeps the source
+    // encoder active. It must not fall through to an empty ordinary module.
+    let input = ModuleWriteInput {
+        is_module: false,
+        imports: &[],
+        constants: &[],
+        extra_const_names: &[],
+    };
+    for version in fln_olean::format::OLEAN_ACCEPTED_VERSIONS {
+        let header = OleanWriteHeader {
+            version: *version,
+            flags: 1,
+            lean_version: fln_olean::format::PIN_TAG.strip_prefix('v').unwrap(),
+            githash: fln_olean::format::PIN_COMMIT,
+            base_addr: 2 * fln_olean::format::REGION_ALIGN as u64,
+        };
+        let encoded = encode_module_with_source_metadata(
+            input,
+            &SourceMetadata {
+                tagged_returns: names.clone(),
+                ..SourceMetadata::default()
+            },
+            header,
+            WriteBudget::default(),
+        )
+        .unwrap();
+        let blocks = OleanView::parse(&encoded.bytes)
+            .unwrap()
+            .extension_payloads(WalkBudget::default(), 1 << 20)
+            .unwrap();
+        assert!(blocks.iter().any(|block| block.name == extension));
+        let decoded = read(&blocks).unwrap();
+        assert_eq!(decoded.tagged_returns, sorted);
+        assert!(decoded.uninterpreted.is_empty());
+        for invalid in [
+            vec![Name::anonymous()],
+            vec![names[0].clone(), names[0].clone()],
+        ] {
+            assert!(matches!(
+                encode_module_with_source_metadata(
+                    input,
+                    &SourceMetadata {
+                        tagged_returns: invalid,
+                        ..SourceMetadata::default()
+                    },
+                    header,
+                    WriteBudget::default(),
+                ),
+                Err(WriteError::Contract { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn tagged_return_decode_refuses_malformed_and_exhausted_rows() {
+    let block = |object: &Obj| {
+        let mut blocks = one("placeholder", object);
+        blocks[0].name = fln_olean::source_extensions::tagged_return_extension_name();
+        blocks
+    };
+    let valid = block(&inject_name(&n("Foreign.result")));
+    assert_eq!(read(&valid).unwrap().tagged_returns, [n("Foreign.result")]);
+    for object in [inject_name(&Name::anonymous()), Obj::mk_nat(7)] {
+        assert!(!read(&block(&object)).unwrap_err().is_resource());
+    }
+    let mut repeated = valid.clone();
+    let duplicate = repeated[0].entries[0].clone();
+    repeated[0].entries.push(duplicate);
+    assert!(!read(&repeated).unwrap_err().is_resource());
+    assert!(
+        decode(
+            &valid,
+            DecodeLimits {
+                max_entries: 0,
+                ..DecodeLimits::default()
+            }
+        )
+        .unwrap_err()
+        .is_resource()
+    );
+}
+
+#[test]
 fn coe_decl_decode_refuses_anonymous_duplicate_non_name_and_exhausted_rows() {
     use fln_olean::source_extensions::COE_DECL_EXTENSION;
     let valid = one(COE_DECL_EXTENSION, &inject_name(&n("Coercion.expand")));

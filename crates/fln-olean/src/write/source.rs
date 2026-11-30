@@ -81,6 +81,8 @@ pub struct SourceMetadata {
     /// Owned `[coe_decl]` elaboration tags, sorted by the pin's Name.quickLt.
     /// These are independent of the coercion printer's scoped CoeFnInfo rows.
     pub coe_decls: Vec<Name>,
+    /// Owned extern result ABI tags, sorted by the pin's Name.quickLt.
+    pub tagged_returns: Vec<Name>,
     /// Owned logical computed-field definitions, sorted by the pin's Name.quickLt.
     pub computed_fields: Vec<Name>,
     /// Owned exposed definitions carrying `[match_pattern]`, sorted by `Name.quickLt`.
@@ -333,6 +335,13 @@ impl Encoder {
                 layout::COE_DECL_EXTENSION,
                 &metadata.coe_decls,
                 "anonymous or duplicate coercion expansion declaration",
+            )?);
+        }
+        if !metadata.tagged_returns.is_empty() {
+            blocks.push(self.tagged_names_block_named(
+                &crate::source_extensions::tagged_return_extension_name(),
+                &metadata.tagged_returns,
+                "anonymous or duplicate tagged-return declaration",
             )?);
         }
         if !metadata.computed_fields.is_empty() {

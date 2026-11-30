@@ -168,6 +168,8 @@ pub struct SourceMetadataReport {
     pub never_extract: usize,
     /// Owned coercion expansion tags, independent of coercion printer metadata.
     pub coe_decls: usize,
+    /// Owned extern declarations with a tagged result ABI contract.
+    pub tagged_returns: usize,
     /// Owned logical definitions tagged as computed fields.
     pub computed_fields: usize,
     /// Owned exposed definitions carrying the pin's `[match_pattern]` tag.
@@ -1170,6 +1172,7 @@ fn prepare_source_metadata_view(
             Name::from_components(metadata::COMPUTED_FIELD_EXTENSION.split('.')),
             metadata::method_specs_simp_extension_name(),
             Name::from_components(metadata::COE_DECL_EXTENSION.split('.')),
+            metadata::tagged_return_extension_name(),
         ])
         .collect();
     let mut blocks: Vec<_> = selected
@@ -1242,6 +1245,7 @@ fn prepare_source_metadata_view(
             unbox: 0,
             never_extract: 0,
             coe_decls: 0,
+            tagged_returns: 0,
             computed_fields: 0,
             match_patterns: 0,
             symms: 0,
@@ -1357,6 +1361,7 @@ fn prepare_source_metadata_view(
                     31 => report.computed_fields = entries.len(),
                     32 => report.method_specs_simps = entries.len(),
                     33 => report.coe_decls = entries.len(),
+                    34 => report.tagged_returns = entries.len(),
                     _ => {
                         return Err(SourceOleanImportError::Internal(
                             "unknown selected metadata kind",
@@ -1558,6 +1563,7 @@ impl Engine {
         let mut unbox = decoded.unbox.into_iter();
         let mut never_extract = decoded.never_extract.into_iter();
         let mut coe_decls = decoded.coe_decls.into_iter();
+        let mut tagged_returns = decoded.tagged_returns.into_iter();
         let mut computed_work_left =
             usize::try_from(limits.metadata.max_objects).unwrap_or(usize::MAX);
         let mut computed_families_left = computed_fields::candidate_count(
@@ -2047,6 +2053,27 @@ impl Engine {
                         .map_err(|error| coe_decl_error(&report.module, error))?;
                 }
             }
+            if report.tagged_returns != 0 {
+                let mut owners = AttributeOwners::new(
+                    &checked.modules[index].decoded.constants,
+                    report.tagged_returns,
+                    limits.check.max_declarations,
+                    limits.metadata.max_entries,
+                )?;
+                for _ in 0..report.tagged_returns {
+                    cancelled!("source-olean/tagged_return");
+                    let declaration =
+                        tagged_returns
+                            .next()
+                            .ok_or(SourceOleanImportError::Internal(
+                                "tagged_return count changed during decode",
+                            ))?;
+                    owners.validate(activation.environment(), &report.module, &declaration)?;
+                    activation = activation
+                        .register_tagged_return(&declaration)
+                        .map_err(|error| tagged_return_error(&report.module, error))?;
+                }
+            }
             let mut module_computed_fields = Vec::new();
             module_computed_fields
                 .try_reserve_exact(report.computed_fields)
@@ -2531,6 +2558,9 @@ impl Engine {
         })?;
         fln_elab::coe_decl::read(&engine.environment)
             .map_err(|error| coe_decl_error(&roots.first().cloned().unwrap_or_default(), error))?;
+        fln_elab::externs::tagged_return::read(&engine.environment).map_err(|error| {
+            tagged_return_error(&roots.first().cloned().unwrap_or_default(), error)
+        })?;
         fln_elab::computed_fields::tags::read_tags(&engine.environment).map_err(|error| {
             computed_field_error(&roots.first().cloned().unwrap_or_default(), error)
         })?;
@@ -2594,6 +2624,7 @@ impl Engine {
             || unbox.next().is_some()
             || never_extract.next().is_some()
             || coe_decls.next().is_some()
+            || tagged_returns.next().is_some()
             || computed_fields.next().is_some()
             || computed_families_left != 0
             || match_patterns.next().is_some()
@@ -2931,6 +2962,10 @@ trait Registrar: Sized {
         self,
         declaration: &Name,
     ) -> std::result::Result<Self, fln_elab::coe_decl::CoeDeclError>;
+    fn register_tagged_return(
+        self,
+        declaration: &Name,
+    ) -> std::result::Result<Self, fln_elab::externs::tagged_return::Error>;
     fn register_computed_field(
         self,
         declaration: &Name,
@@ -3094,6 +3129,12 @@ impl Registrar for instances::imported::ImportActivation {
         declaration: &Name,
     ) -> std::result::Result<Self, fln_elab::coe_decl::CoeDeclError> {
         self.register_coe_decl(declaration)
+    }
+    fn register_tagged_return(
+        self,
+        declaration: &Name,
+    ) -> std::result::Result<Self, fln_elab::externs::tagged_return::Error> {
+        self.register_tagged_return(declaration)
     }
     fn register_computed_field(
         self,
@@ -3494,6 +3535,25 @@ fn coe_decl_error(
             (name, "a coe_decl tag names no admitted declaration")
         }
         CoeDeclError::Malformed => (module.clone(), "malformed coe_decl journal"),
+    };
+    SourceOleanImportError::Metadata {
+        module: module.clone(),
+        declaration,
+        reason,
+    }
+}
+
+fn tagged_return_error(
+    module: &Name,
+    error: fln_elab::externs::tagged_return::Error,
+) -> SourceOleanImportError {
+    use fln_elab::externs::tagged_return::Error;
+    let (declaration, reason) = match error {
+        Error::Limit => return SourceOleanImportError::Limit("tagged_return journal"),
+        Error::UnknownDeclaration(name) => {
+            (name, "a tagged_return tag names no admitted declaration")
+        }
+        Error::Malformed => (module.clone(), "malformed tagged_return journal"),
     };
     SourceOleanImportError::Metadata {
         module: module.clone(),
@@ -5189,6 +5249,12 @@ pub(super) mod tests {
             declaration: &Name,
         ) -> std::result::Result<Self, fln_elab::coe_decl::CoeDeclError> {
             fln_elab::coe_decl::register(&self.0, declaration).map(Sequential)
+        }
+        fn register_tagged_return(
+            self,
+            declaration: &Name,
+        ) -> std::result::Result<Self, fln_elab::externs::tagged_return::Error> {
+            fln_elab::externs::tagged_return::register(&self.0, declaration).map(Sequential)
         }
         fn register_computed_field(
             self,

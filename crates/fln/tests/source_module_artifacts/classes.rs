@@ -37,6 +37,8 @@ mod simp;
 mod structures;
 #[path = "symm.rs"]
 mod symm;
+#[path = "tagged_return.rs"]
+mod tagged_return;
 
 const CLASS: &str = "prelude\nclass Mapper (A : Type) where\n  apply : A -> A";
 

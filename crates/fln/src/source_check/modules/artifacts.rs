@@ -819,6 +819,40 @@ impl ArtifactData {
                 metadata.coe_decls.push(tagged);
             }
         }
+        let tagged_returns = |env: &Environment, meter: &mut Meter| {
+            if let Some(journal) = env.extension(&fln_elab::externs::tagged_return::journal_name())
+            {
+                for entry in journal.entries() {
+                    meter.work(1)?;
+                    meter.bytes(entry.payload.len())?;
+                }
+            }
+            fln_elab::externs::tagged_return::read(env).map_err(|error| match error {
+                fln_elab::externs::tagged_return::Error::Limit => SourceModuleCheckError::Limit {
+                    resource: "native tagged_return tags",
+                    limit: fln_elab::externs::tagged_return::MAX_ROWS,
+                },
+                _ => SourceModuleCheckError::Extension {
+                    module: name.clone(),
+                    extension: fln_elab::externs::tagged_return::journal_name(),
+                    reason: "invalid tagged_return journal",
+                },
+            })
+        };
+        let inherited = tagged_returns(base, meter)?;
+        for tagged in tagged_returns(checked, meter)? {
+            meter.work(1)?;
+            if !inherited.contains(&tagged) {
+                if base.contains(&tagged) {
+                    return Err(SourceModuleCheckError::Extension {
+                        module: name.clone(),
+                        extension: fln_elab::externs::tagged_return::journal_name(),
+                        reason: "a module cannot tag an imported tagged_return declaration",
+                    });
+                }
+                metadata.tagged_returns.push(tagged);
+            }
+        }
         let inherited = computed::inert_tags(name, base, meter)?;
         for tagged in computed::inert_tags(name, checked, meter)? {
             meter.work(1)?;
@@ -1804,6 +1838,17 @@ pub fn extract_native_module_attributes(
         for name in current {
             if !inherited.contains(&name) {
                 tag(name, "coe_decl".to_owned());
+            }
+        }
+    }
+
+    if let (Ok(inherited), Ok(current)) = (
+        fln_elab::externs::tagged_return::read(base),
+        fln_elab::externs::tagged_return::read(checked),
+    ) {
+        for name in current {
+            if !inherited.contains(&name) {
+                tag(name, "tagged_return".to_owned());
             }
         }
     }

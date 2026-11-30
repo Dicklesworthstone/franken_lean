@@ -51,6 +51,8 @@
 //! src/Lean/Meta/Coe.lean: sha256 2641ac9fc8de7640d4e57fff5977cb72b3e2922ee91e69470d36adb4619359ff
 //! src/Lean/Compiler/MetaAttr.lean: sha256 d8462ca9112fc97e69bbb7bfc841cbde2d36a5e29eb76951023462ee1f2dd26c
 //! stage0/stdlib/Lean/Compiler/MetaAttr.c: sha256 46d456abd5e626bc2d199d052393948e170a573aafaea596a7fad63d63d93ddb
+//! src/Lean/Compiler/LCNF/ToImpure.lean: sha256 708ae8659fd51966c372383b0141019ea3265bbe54e8f2a9d1732125d53b6430
+//! stage0/stdlib/Lean/Compiler/LCNF/ToImpure.c: sha256 6f0460e984eb97fe1a8647d48402e81e05f07d1a7c8110b48b6ee1ffde0621b5
 #![allow(dead_code)]
 
 pub const CLASS_NAME: usize = 0;
@@ -160,6 +162,9 @@ pub const BACKWARD_DEFEQ_EXTENSION: &str = "Lean.backwardDefeqAttr";
 pub const UNBOX_EXTENSION: &str = "Lean.IR.UnboxResult.unboxAttr";
 pub const NEVER_EXTRACT_EXTENSION: &str = "Lean.neverExtractAttr";
 pub const COE_DECL_EXTENSION: &str = "Lean.Meta.coeDeclAttr";
+pub const TAGGED_RETURN_EXTENSION_MODULE: &str = "Lean.Compiler.LCNF.ToImpure";
+pub const TAGGED_RETURN_EXTENSION_DECLARATION: &str = "Lean.Compiler.LCNF.taggedReturnAttr";
+pub const TAGGED_RETURN_EXTENSION_PRIVATE_INDEX: u64 = 0;
 pub const COMPUTED_FIELD_EXTENSION: &str = "Lean.Elab.ComputedFields.computedFieldAttr";
 pub const MATCH_PATTERN_EXTENSION: &str = "Lean.matchPatternAttr";
 pub const SYMM_EXTENSION: &str = "Lean.Meta.Symm.symmExt";

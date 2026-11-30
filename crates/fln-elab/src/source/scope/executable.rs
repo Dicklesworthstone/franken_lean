@@ -100,6 +100,16 @@ fn refused(expected: &'static str) -> NatDefinitionElabError {
     NatDefinitionElabError::UnexpectedSyntax { expected }
 }
 
+fn tagged_return_error(error: crate::externs::tagged_return::Error) -> NatDefinitionElabError {
+    match error {
+        crate::externs::tagged_return::Error::Limit => failure(SourceInferenceError::ResourceLimit),
+        crate::externs::tagged_return::Error::UnknownDeclaration(_) => {
+            refused("tagged_return on an admitted declaration")
+        }
+        crate::externs::tagged_return::Error::Malformed => refused("a valid tagged_return journal"),
+    }
+}
+
 pub(in crate::source) fn coe_decl_error(
     error: crate::coe_decl::CoeDeclError,
 ) -> NatDefinitionElabError {
@@ -618,8 +628,23 @@ fn apply_inner(
                 .map_err(implemented_error)?
             }
             Attribute::Extern(entries) => {
-                crate::externs::register(&result, declaration, entries.clone())
-                    .map_err(extern_error)?
+                let registered = crate::externs::register(&result, declaration, entries.clone())
+                    .map_err(extern_error)?;
+                if standalone {
+                    // ExternAttr.afterSet compiles constructors/projections at
+                    // this position in the attribute list, before later tags.
+                    if crate::externs::tagged_return::read(&registered)
+                        .map_err(tagged_return_error)?
+                        .contains(declaration)
+                        && is_scalar_return_type(&registered, declaration)?
+                    {
+                        return Err(refused("tagged_return on a non-scalar return type"));
+                    }
+                    crate::externs::tagged_return::record_compilation(&registered, declaration)
+                        .map_err(tagged_return_error)?
+                } else {
+                    registered
+                }
             }
             Attribute::Unbox => {
                 crate::unbox::register(&result, declaration).map_err(|error| match error {
@@ -691,8 +716,11 @@ fn apply_inner(
             Attribute::CoeDecl => {
                 crate::coe_decl::register(&result, declaration).map_err(coe_decl_error)?
             }
-            Attribute::TaggedReturn
-            | Attribute::WeakSpecialize
+            Attribute::TaggedReturn => {
+                crate::externs::tagged_return::register(&result, declaration)
+                    .map_err(tagged_return_error)?
+            }
+            Attribute::WeakSpecialize
             | Attribute::NoSpecialize
             | Attribute::Export(_)
             | Attribute::SuggestFor(_) => {
@@ -744,6 +772,26 @@ fn apply_inner(
             if is_scalar_return_type(&result, declaration)? {
                 return Err(refused("tagged_return on a non-scalar return type"));
             }
+        }
+    }
+    if !standalone
+        && rows.iter().any(|row| matches!(row, Attribute::Extern(_)))
+        && matches!(
+            result.find(declaration),
+            Some(ConstantInfo::Defn(_) | ConstantInfo::Opaque(_) | ConstantInfo::Axiom(_))
+        )
+    {
+        let noncomputable = crate::noncomputable::read(&result).map_err(|error| match error {
+            crate::noncomputable::NoncomputableError::Limit => {
+                failure(SourceInferenceError::ResourceLimit)
+            }
+            error => failure(SourceInferenceError::NoncomputableJournal(error)),
+        })?;
+        if !noncomputable.contains(declaration) {
+            // Declaration attributes finish before the pin compiles its body;
+            // later standalone tags cannot revise this frozen ABI contract.
+            result = crate::externs::tagged_return::record_compilation(&result, declaration)
+                .map_err(tagged_return_error)?;
         }
     }
     Ok(result)

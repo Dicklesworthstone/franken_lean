@@ -83,6 +83,15 @@ pub fn namespace_extension_name() -> Name {
     )
 }
 
+/// Pin-extracted private identity; the numeric component is a Lean `Name.num`.
+pub fn tagged_return_extension_name() -> Name {
+    let module = Name::from_components(format::TAGGED_RETURN_EXTENSION_MODULE.split('.'));
+    let prefix = Name::from_components([format::STRUCTURE_PRIVATE_HEADER]).append_core(&module);
+    Name::num(prefix, format::TAGGED_RETURN_EXTENSION_PRIVATE_INDEX).append_core(
+        &Name::from_components(format::TAGGED_RETURN_EXTENSION_DECLARATION.split('.')),
+    )
+}
+
 /// The pin's declaration-level `meta` annotations, including its numeric
 /// private-name component. These tags carry phase metadata, not executable code.
 pub fn meta_extension_name() -> Name {
@@ -286,6 +295,8 @@ pub struct SourceExtensions {
     pub never_extract: Vec<Name>,
     /// Owning-module coercion expansion tags, separate from coercion printer metadata.
     pub coe_decls: Vec<Name>,
+    /// Owning-module extern result ABI tags, checked again during compilation.
+    pub tagged_returns: Vec<Name>,
     /// Owning-module computed-field tags, awaiting checked definition validation.
     pub computed_fields: Vec<Name>,
     /// Definitions marked for pattern expansion, still awaiting checked ownership
@@ -851,6 +862,7 @@ fn decode_batch(
         name(format::COE_DECL_EXTENSION),
         meta_extension_name(),
         decl_meta_extension_name(),
+        tagged_return_extension_name(),
     ];
     let mut seen = BTreeSet::new();
     let mut bytes_left = limits.max_bytes;
@@ -865,6 +877,7 @@ fn decode_batch(
     let mut unbox = BTreeSet::new();
     let mut never_extract = BTreeSet::new();
     let mut coe_decls = BTreeSet::new();
+    let mut tagged_returns = BTreeSet::new();
     let mut computed_fields = BTreeSet::new();
     let mut match_patterns = BTreeSet::new();
     let mut defeq = BTreeSet::new();
@@ -1104,7 +1117,14 @@ fn decode_batch(
                     }
                     names.push(declaration);
                 }
-                _ => unreachable!("thirty-seven selected extension families"),
+                37 => {
+                    let declaration = reader.name(&obj)?;
+                    if declaration.is_anonymous() || !tagged_returns.insert(declaration.clone()) {
+                        return Err(shape("anonymous or repeated tagged-return declaration"));
+                    }
+                    out.tagged_returns.push(declaration);
+                }
+                _ => unreachable!("thirty-eight selected extension families"),
             }
         }
         if grind_deferred {

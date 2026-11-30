@@ -741,6 +741,16 @@ impl ImportActivation {
         Ok(self)
     }
 
+    /// Retain the owning module's extern result ABI tag. The compiler checks
+    /// its extern and non-scalar requirements when it emits the declaration.
+    pub fn register_tagged_return(
+        mut self,
+        declaration: &Name,
+    ) -> Result<Self, crate::externs::tagged_return::Error> {
+        self.env = crate::externs::tagged_return::register(&self.env, declaration)?;
+        Ok(self)
+    }
+
     /// Retain a checked owning module's logical computed-field tag. This does
     /// not create a cached representation or select a runtime implementation.
     pub fn register_computed_field(
