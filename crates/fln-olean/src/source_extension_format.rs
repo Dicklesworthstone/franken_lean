@@ -49,6 +49,8 @@
 //! src/Lean/Elab/ComputedFields.lean: sha256 a4a9b6b03c1950d3f2a805cb8af786c2cf70faec3e3a46e26203244f32f6846a
 //! src/Lean/ProjFns.lean: sha256 d168495ed452a0360885935a1c9f951767009ade38f057a9601fbdbb27bb6c25
 //! src/Lean/Meta/Coe.lean: sha256 2641ac9fc8de7640d4e57fff5977cb72b3e2922ee91e69470d36adb4619359ff
+//! src/Lean/Compiler/MetaAttr.lean: sha256 d8462ca9112fc97e69bbb7bfc841cbde2d36a5e29eb76951023462ee1f2dd26c
+//! stage0/stdlib/Lean/Compiler/MetaAttr.c: sha256 46d456abd5e626bc2d199d052393948e170a573aafaea596a7fad63d63d93ddb
 #![allow(dead_code)]
 
 pub const CLASS_NAME: usize = 0;
@@ -187,6 +189,12 @@ pub const NAMESPACE_EXTENSION_PRIVATE_INDEX: u64 = 0;
 pub const SPARSE_CASES_ON_EXTENSION_MODULE: &str = "Lean.AuxRecursor";
 pub const SPARSE_CASES_ON_EXTENSION_DECLARATION: &str = "Lean.sparseCasesOnExt";
 pub const SPARSE_CASES_ON_EXTENSION_PRIVATE_INDEX: u64 = 0;
+pub const META_EXTENSION_MODULE: &str = "Lean.Compiler.MetaAttr";
+pub const META_EXTENSION_DECLARATION: &str = "Lean.metaExt";
+pub const META_EXTENSION_PRIVATE_INDEX: u64 = 0;
+pub const DECL_META_EXTENSION_MODULE: &str = "Lean.Compiler.MetaAttr";
+pub const DECL_META_EXTENSION_DECLARATION: &str = "Lean.declMetaExt";
+pub const DECL_META_EXTENSION_PRIVATE_INDEX: u64 = 0;
 pub const KEY_STAR: u8 = 0;
 pub const KEY_OTHER: u8 = 1;
 pub const KEY_LIT: u8 = 2;

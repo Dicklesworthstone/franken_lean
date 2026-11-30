@@ -83,6 +83,25 @@ pub fn namespace_extension_name() -> Name {
     )
 }
 
+/// The pin's declaration-level `meta` annotations, including its numeric
+/// private-name component. These tags carry phase metadata, not executable code.
+pub fn meta_extension_name() -> Name {
+    let module = Name::from_components(format::META_EXTENSION_MODULE.split('.'));
+    let prefix = Name::from_components([format::STRUCTURE_PRIVATE_HEADER]).append_core(&module);
+    Name::num(prefix, format::META_EXTENSION_PRIVATE_INDEX).append_core(&Name::from_components(
+        format::META_EXTENSION_DECLARATION.split('.'),
+    ))
+}
+
+/// The compiled meta closure recorded only in the pin's private companion.
+pub fn decl_meta_extension_name() -> Name {
+    let module = Name::from_components(format::DECL_META_EXTENSION_MODULE.split('.'));
+    let prefix = Name::from_components([format::STRUCTURE_PRIVATE_HEADER]).append_core(&module);
+    Name::num(prefix, format::DECL_META_EXTENSION_PRIVATE_INDEX).append_core(
+        &Name::from_components(format::DECL_META_EXTENSION_DECLARATION.split('.')),
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassEntry {
     pub name: Name,
@@ -237,6 +256,10 @@ pub struct SourceExtensions {
     /// Actual namespace registrations, including empty and re-export-only ones.
     /// These are independent of alias names and grant no declaration authority.
     pub namespaces: Vec<Name>,
+    /// Declaration-level meta annotations. Decoding grants no phase authority.
+    pub meta: Vec<Name>,
+    /// Private compiled meta closure, separate from source-level annotations.
+    pub decl_meta: Vec<Name>,
     pub classes: Vec<ClassEntry>,
     pub instances: Vec<InstanceEntry>,
     pub defaults: Vec<DefaultEntry>,
@@ -826,6 +849,8 @@ fn decode_batch(
         name(format::PROJECTION_EXTENSION),
         method_specs_simp_extension_name(),
         name(format::COE_DECL_EXTENSION),
+        meta_extension_name(),
+        decl_meta_extension_name(),
     ];
     let mut seen = BTreeSet::new();
     let mut bytes_left = limits.max_bytes;
@@ -850,6 +875,8 @@ fn decode_batch(
     let mut previous_projection: Option<Name> = None;
     let mut inline = BTreeSet::new();
     let mut deprecated = BTreeSet::new();
+    let mut meta = BTreeSet::new();
+    let mut decl_meta = BTreeSet::new();
     for block in blocks {
         if !seen.insert(block.name.clone()) {
             return Err(shape("duplicate extension block"));
@@ -1065,7 +1092,19 @@ fn decode_batch(
                     }
                     out.coe_decls.push(declaration);
                 }
-                _ => unreachable!("thirty-five selected extension families"),
+                35 | 36 => {
+                    let declaration = reader.name(&obj)?;
+                    let (seen, names) = if kind == 35 {
+                        (&mut meta, &mut out.meta)
+                    } else {
+                        (&mut decl_meta, &mut out.decl_meta)
+                    };
+                    if declaration.is_anonymous() || !seen.insert(declaration.clone()) {
+                        return Err(shape("anonymous or repeated meta declaration"));
+                    }
+                    names.push(declaration);
+                }
+                _ => unreachable!("thirty-seven selected extension families"),
             }
         }
         if grind_deferred {

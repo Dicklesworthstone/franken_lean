@@ -5,6 +5,7 @@
 //! arrays and records share the module's object and byte budgets.
 use super::*;
 use crate::source_extension_format as layout;
+use crate::source_extensions::parsers::{LeadingIdentBehavior, ParserEntry, ParserEntryKind};
 use crate::source_extensions::{
     AliasEntry, ClassEntry, CoeEntry, DefaultEntry, DeprecationEntry, DiscrTreeKey,
     ExternAttribute, ExternEntry, GrindPatternEntry, ImplementedByEntry, InlineEntry,
@@ -19,6 +20,7 @@ mod compiler;
 mod defaults;
 mod deprecations;
 mod executable;
+mod grammar;
 mod grind;
 mod inlining;
 mod instances;
@@ -35,6 +37,15 @@ pub use compiler::{CompilerData, CompilerSignature};
 pub struct SourceMetadata {
     /// Explicit module-owned namespace registrations, independent of aliases.
     pub namespaces: Vec<Name>,
+    /// Chronological global/scoped parser registrations. This writes data only:
+    /// referenced parser declarations still require checked ownership and code.
+    pub parsers: Vec<ParserEntry>,
+    /// Owned declaration-level `meta` annotations, sorted by Name.quickLt.
+    /// These do not grant code authority or supply an implementation.
+    pub meta: Vec<Name>,
+    /// Compiled meta closure. The caller includes this journal only in the
+    /// private companion, matching the pin's MetaAttr export policy.
+    pub decl_meta: Vec<Name>,
     pub classes: Vec<ClassEntry>,
     /// Chronological global/scoped entries, retaining repeated priority updates.
     pub instances: Vec<InstanceEntry>,
@@ -121,6 +132,10 @@ pub struct SourceMetadata {
     /// compilation. Empty on declaration-only builds. These are serialized data,
     /// not evidence of admission, termination, or an executable implementation.
     pub compiler_signatures: Vec<CompilerSignature>,
+    /// Full executable meta definitions embedded in the logical declMapExt.
+    /// Each must match a supplied compiler signature. The caller owns checked
+    /// source provenance, phase selection, and the complete executable closure.
+    pub meta_ir: Vec<crate::ir::IrDecl>,
     /// Compiler caches for owned closed nonrecursive data with Nat/String
     /// fields. These describe constructor layouts, not executable function
     /// implementations, and are useful even on declaration-only builds.
@@ -184,6 +199,23 @@ impl Encoder {
 
     fn source_blocks(&mut self, metadata: &SourceMetadata) -> WResult<Vec<Obj>> {
         let mut blocks = Vec::new();
+        if !metadata.parsers.is_empty() {
+            blocks.push(self.parser_block(&metadata.parsers)?);
+        }
+        if !metadata.meta.is_empty() {
+            blocks.push(self.tagged_names_block_named(
+                &crate::source_extensions::meta_extension_name(),
+                &metadata.meta,
+                "anonymous or duplicate meta declaration",
+            )?);
+        }
+        if !metadata.decl_meta.is_empty() {
+            blocks.push(self.tagged_names_block_named(
+                &crate::source_extensions::decl_meta_extension_name(),
+                &metadata.decl_meta,
+                "anonymous or duplicate compiled meta declaration",
+            )?);
+        }
         if !metadata.classes.is_empty() {
             blocks.push(self.class_block(&metadata.classes)?);
         }
@@ -226,8 +258,8 @@ impl Encoder {
         if !metadata.projections.is_empty() {
             blocks.push(self.projection_block(&metadata.projections)?);
         }
-        if !metadata.compiler_signatures.is_empty() {
-            blocks.extend(self.compiler_blocks(&metadata.compiler_signatures)?);
+        if !metadata.compiler_signatures.is_empty() || !metadata.meta_ir.is_empty() {
+            blocks.extend(self.compiler_blocks(&metadata.compiler_signatures, &metadata.meta_ir)?);
         }
         if !metadata.compiler_data.is_empty() {
             blocks.extend(self.compiler_data_blocks(&metadata.compiler_data)?);

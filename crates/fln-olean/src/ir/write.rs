@@ -116,6 +116,20 @@ struct Writer {
 }
 
 impl Writer {
+    fn declarations(&mut self, declarations: &[IrDecl]) -> Result<Vec<Obj>> {
+        let mut seen = BTreeSet::new();
+        let mut objects = Vec::new();
+        let mut ordered: Vec<_> = declarations.iter().collect();
+        ordered.sort_by(|a, b| a.name().quick_cmp(b.name()));
+        for declaration in ordered {
+            if !seen.insert(declaration.name()) {
+                return Err(contract("duplicate IR declaration"));
+            }
+            objects.push(self.encode(Node::Decl(declaration))?);
+        }
+        Ok(objects)
+    }
+
     fn schedule<'a>(&mut self, stack: &mut Vec<Task<'a>>, node: Node<'a>) -> Result<()> {
         self.nodes_left = self
             .nodes_left
@@ -813,16 +827,7 @@ pub fn encode_ir(
         graph: Builder::new(limits.container),
         nodes_left: limits.max_nodes,
     };
-    let mut seen = BTreeSet::new();
-    let mut declarations = Vec::new();
-    let mut ordered: Vec<_> = input.declarations.iter().collect();
-    ordered.sort_by(|a, b| a.name().quick_cmp(b.name()));
-    for decl in ordered {
-        if !seen.insert(decl.name()) {
-            return Err(contract("duplicate IR declaration"));
-        }
-        declarations.push(writer.encode(Node::Decl(decl))?);
-    }
+    let declarations = writer.declarations(input.declarations)?;
     let mut initialized = BTreeSet::new();
     let mut initializers = Vec::new();
     for entry in input.initializers {
@@ -861,6 +866,44 @@ pub fn encode_ir(
         header,
         limits.container,
     )?)
+}
+
+/// Fresh typed IR graphs for embedding in a logical companion. The caller
+/// reserves the returned exact accounting in the same container budget before
+/// constructing further objects. A single writer preserves sharing across all
+/// declarations; no opaque payload or foreign process address is admitted.
+pub(crate) struct EncodedDeclarations {
+    pub declarations: Vec<Obj>,
+    pub objects: u64,
+    pub bytes: u64,
+}
+
+pub(crate) fn encode_declaration_objects(
+    declarations: &[IrDecl],
+    budget: WriteBudget,
+) -> std::result::Result<EncodedDeclarations, WriteError> {
+    let max_nodes = IrWriteLimits::default().max_nodes;
+    let mut writer = Writer {
+        graph: Builder::new(budget),
+        nodes_left: max_nodes,
+    };
+    let declarations = writer
+        .declarations(declarations)
+        .map_err(|error| match error {
+            IrWriteError::Write(error) => error,
+            IrWriteError::Limit { resource: "nodes" } => WriteError::Budget {
+                resource: crate::write::WriteResource::IrNodes,
+                limit: max_nodes,
+                attempted: max_nodes.saturating_add(1),
+            },
+            IrWriteError::Limit { resource } => WriteError::Unsupported { what: resource },
+        })?;
+    let (objects, bytes) = writer.graph.accounting();
+    Ok(EncodedDeclarations {
+        declarations,
+        objects,
+        bytes,
+    })
 }
 
 #[cfg(test)]

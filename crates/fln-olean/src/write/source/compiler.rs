@@ -2,7 +2,7 @@
 //!
 //! `LCNF/PhaseExt.lean::impureSigExt` stores monomorphic signatures, while
 //! `IR/CompilerM.lean::declMapExt` stores opaque headers for ordinary compiled
-//! declarations. Executable bodies remain in the separately emitted `.ir`.
+//! declarations and complete executable bodies for the selected meta closure.
 //! Both maps are binary-searched in `Name.quickLt` order.
 use super::*;
 use crate::ir::{IrDecl, IrParam, IrType};
@@ -90,7 +90,11 @@ impl Encoder {
         self.ctor(0, vec![name, entries], &[])
     }
 
-    pub(super) fn compiler_blocks(&mut self, rows: &[CompilerSignature]) -> WResult<Vec<Obj>> {
+    pub(super) fn compiler_blocks(
+        &mut self,
+        rows: &[CompilerSignature],
+        meta_ir: &[IrDecl],
+    ) -> WResult<Vec<Obj>> {
         // The Signature/Param layouts below are independently visible in the
         // pin's stage0/stdlib/Lean/Compiler/LCNF/Basic.c default constructors.
         // A repin must audit them instead of silently carrying field guesses.
@@ -109,6 +113,61 @@ impl Encoder {
                 what: "anonymous or duplicate compiler signature",
             });
         }
+        self.source_array_bound(meta_ir.len())?;
+        let mut meta = std::collections::BTreeMap::new();
+        for declaration in meta_ir {
+            if declaration.name().is_anonymous()
+                || meta.insert(declaration.name(), declaration).is_some()
+            {
+                return Err(WriteError::Contract {
+                    what: "anonymous or duplicate embedded meta declaration",
+                });
+            }
+            let Ok(index) = sorted.binary_search_by(|row| row.name.quick_cmp(declaration.name()))
+            else {
+                return Err(WriteError::Contract {
+                    what: "embedded meta declaration lacks its compiler signature",
+                });
+            };
+            let signature = sorted[index];
+            if CompilerSignature::from_ir(declaration, signature.safe) != *signature {
+                return Err(WriteError::Contract {
+                    what: "embedded meta declaration differs from its compiler signature",
+                });
+            }
+        }
+        let encoded = crate::ir::write::encode_declaration_objects(
+            meta_ir,
+            WriteBudget {
+                max_objects: self.budget.max_objects - self.objects,
+                max_bytes: self.budget.max_bytes - self.bytes,
+            },
+        )
+        .map_err(|error| match error {
+            WriteError::Budget {
+                resource,
+                limit,
+                attempted,
+            } => {
+                let (limit, reserved) = match resource {
+                    WriteResource::Objects => (self.budget.max_objects, self.objects),
+                    WriteResource::Bytes => (self.budget.max_bytes, self.bytes),
+                    WriteResource::IrNodes => (limit, 0),
+                };
+                WriteError::Budget {
+                    resource,
+                    limit,
+                    attempted: attempted.saturating_add(reserved),
+                }
+            }
+            error => error,
+        })?;
+        self.objects += encoded.objects;
+        self.bytes += encoded.bytes;
+        let mut ordered_meta: Vec<_> = meta.into_keys().collect();
+        ordered_meta.sort_by(|left, right| left.quick_cmp(right));
+        let mut encoded_meta: std::collections::BTreeMap<_, _> =
+            ordered_meta.into_iter().zip(encoded.declarations).collect();
         let mut signatures = Vec::with_capacity(sorted.len());
         let mut headers = Vec::with_capacity(sorted.len());
         for row in sorted {
@@ -137,14 +196,16 @@ impl Encoder {
                 scalars[ir::LCNF_PARAM_BORROW_SCALAR] = u8::from(param.borrow);
                 params.push(self.ctor(0, fields, &scalars)?);
 
-                let mut fields = (0..ir::PARAM_POINTERS)
-                    .map(|_| Obj::mk_nat(0))
-                    .collect::<Vec<_>>();
-                fields[ir::PARAM_X] = self.nat_u64(param.x)?;
-                fields[ir::PARAM_TY] = Obj::mk_nat(usize::from(carrier(&param.ty)?.1));
-                let mut scalars = [0; ir::PARAM_SCALAR_BYTES];
-                scalars[ir::PARAM_BORROW_SCALAR] = u8::from(param.borrow);
-                ir_params.push(self.ctor(0, fields, &scalars)?);
+                if !encoded_meta.contains_key(&row.name) {
+                    let mut fields = (0..ir::PARAM_POINTERS)
+                        .map(|_| Obj::mk_nat(0))
+                        .collect::<Vec<_>>();
+                    fields[ir::PARAM_X] = self.nat_u64(param.x)?;
+                    fields[ir::PARAM_TY] = Obj::mk_nat(usize::from(carrier(&param.ty)?.1));
+                    let mut scalars = [0; ir::PARAM_SCALAR_BYTES];
+                    scalars[ir::PARAM_BORROW_SCALAR] = u8::from(param.borrow);
+                    ir_params.push(self.ctor(0, fields, &scalars)?);
+                }
             }
             let name = self.name(&row.name)?;
             let type_ = self.compiler_type(&row.result)?;
@@ -161,6 +222,11 @@ impl Encoder {
             let mut scalars = [0; ir::LCNF_SIGNATURE_SCALAR_BYTES];
             scalars[ir::LCNF_SIGNATURE_SAFE_SCALAR] = u8::from(row.safe);
             signatures.push(self.ctor(0, fields, &scalars)?);
+
+            if let Some(body) = encoded_meta.remove(&row.name) {
+                headers.push(body);
+                continue;
+            }
 
             let mut fields = (0..ir::DECL_EXTERN_POINTERS)
                 .map(|_| Obj::mk_nat(0))

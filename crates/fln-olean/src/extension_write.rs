@@ -86,6 +86,10 @@ impl Builder {
         }
     }
 
+    pub(crate) fn accounting(&self) -> (u64, u64) {
+        (self.objects, self.bytes)
+    }
+
     pub(crate) fn charge(&mut self, bytes: u64) -> Result<()> {
         let objects = self
             .objects
@@ -318,12 +322,13 @@ pub fn encode_module_with_extensions(
     let mut encoded = encode_module(input, header, basic_budget).map_err(|error| match error {
         WriteError::Budget {
             resource,
+            limit: original_limit,
             attempted,
-            ..
         } => {
             let (limit, reserved) = match resource {
                 WriteResource::Objects => (budget.max_objects, extra_objects),
                 WriteResource::Bytes => (budget.max_bytes, extra_bytes),
+                WriteResource::IrNodes => (original_limit, 0),
             };
             WriteError::Budget {
                 resource,
