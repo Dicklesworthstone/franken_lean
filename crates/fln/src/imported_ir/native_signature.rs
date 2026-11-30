@@ -74,6 +74,7 @@ pub(super) fn erase_type_arguments(
             array_proofs::erased_operands(row)?
                 .or(string_proofs::erased_operands(row)?)
                 .or(natural_division_operands(row)?)
+                .or(word_literal_operands(row)?)
         };
         if let Some(bridge) = bridge {
             bridges.insert(
@@ -206,6 +207,44 @@ fn natural_division_operands(
     }
     Ok(Some(ErasedOperands {
         runtime: 2,
+        type_prefix: 0,
+        proof_suffix: 1,
+    }))
+}
+
+/// UInt64 literals, including Name.hash's anonymous-name branch, retain a
+/// bounds proof in Prelude.ir. Its native conversion accepts only the Nat.
+/// Keep the proof in boxed closures until saturation, and erase only literal
+/// placeholders on direct calls; this grants no proof or kernel authority.
+fn word_literal_operands(
+    row: &GeneratedExternRow,
+) -> Result<Option<ErasedOperands>, IrExecutionError> {
+    if row.id != "extern:UInt64.ofNatLT" {
+        return Ok(None);
+    }
+    if row.name != "UInt64.ofNatLT"
+        || row.symbol != "lean_uint64_of_nat"
+        || row.module != "Init.Prelude"
+        || row.kind != "defn"
+        || row.levels != 0
+        || row.arity != 2
+        || row.effect != "pure"
+        || row.safety != "safe"
+        || row.ownership != "abi((a: borrowed_arg) -> value)"
+        || row.entry_class != "standard"
+        || row.entry_scope != "all"
+        || row.partition != "toolchain-api"
+        || row.mode != "all"
+        || row.profile != "faithful,sound"
+        || inferred_arity(row)? != 1
+    {
+        return Err(IrExecutionError::NativeContract {
+            declaration: Name::from_components(row.name.split('.')),
+            detail: "UInt64.ofNatLT differs from its reviewed erased proof bridge".to_owned(),
+        });
+    }
+    Ok(Some(ErasedOperands {
+        runtime: 1,
         type_prefix: 0,
         proof_suffix: 1,
     }))
