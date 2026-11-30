@@ -132,7 +132,10 @@ fn check_mode(
                 {
                     if seen.insert(predecessor) {
                         grammar
-                            .import_native(&completed[&predecessor])
+                            .import_native(
+                                &completed[&predecessor],
+                                headers[predecessor].module_system,
+                            )
                             .map_err(|error| source_error(module.name, error))?;
                     }
                 }

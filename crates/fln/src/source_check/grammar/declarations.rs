@@ -21,6 +21,7 @@ use fln_olean::source_extensions::parsers::{
     PARSER_DESCR_CONSTRUCTORS, PARSER_DESCR_TYPE, TRAILING_PARSER_DESCR_TYPE,
 };
 use fln_parse::extensions::{Descr, SyntaxDecl};
+use std::collections::BTreeSet;
 
 // FileGrammar bounds its supported description nesting at the same depth.
 // A caller-selected allowance must not turn recursive construction into an
@@ -68,11 +69,28 @@ pub(super) fn generate(
     environment: &Environment,
     limits: Limits,
 ) -> Result<Declaration, EngineExecutionError> {
-    let mut builder = Builder::new(environment, limits);
-    builder.work()?;
-    if declaration.decl.is_anonymous() {
-        return Err(unsupported("a source parser declaration without a name"));
-    }
+    generate_with_phase(declaration, environment, limits, None)
+}
+
+/// Module parser aliases may have an opaque public logical signature. Its
+/// native description is usable only when the source driver has retained the
+/// checked public-meta registration for that exact name. A signature alone
+/// never authorizes this path.
+pub(super) fn generate_with_meta(
+    declaration: &SyntaxDecl,
+    environment: &Environment,
+    limits: Limits,
+    meta_names: &BTreeSet<Name>,
+) -> Result<Declaration, EngineExecutionError> {
+    generate_with_phase(declaration, environment, limits, Some(meta_names))
+}
+
+fn generate_with_phase(
+    declaration: &SyntaxDecl,
+    environment: &Environment,
+    limits: Limits,
+    meta_names: Option<&BTreeSet<Name>>,
+) -> Result<Declaration, EngineExecutionError> {
     if environment.find(&declaration.decl).is_some() {
         return Err(EngineExecutionError::ScopeTransition {
             message: format!(
@@ -80,6 +98,40 @@ pub(super) fn generate(
                 declaration.decl.to_display_string()
             ),
         });
+    }
+    definition(declaration, environment, limits, meta_names).map(Declaration::Defn)
+}
+
+/// Rebind native grammar data to its exact, already admitted private owner.
+/// The caller separately checks phase/visibility provenance for every parser
+/// dependency; reconstruction is not a replacement for that authority.
+pub(super) fn validate_admitted(
+    declaration: &SyntaxDecl,
+    environment: &Environment,
+    limits: Limits,
+    meta_names: &BTreeSet<Name>,
+) -> Result<(), EngineExecutionError> {
+    let expected = definition(declaration, environment, limits, Some(meta_names))?;
+    if !matches!(environment.find(&declaration.decl), Some(ConstantInfo::Defn(actual))
+        if *actual == expected)
+    {
+        return Err(unsupported(
+            "a module parser registration without its exact checked private definition",
+        ));
+    }
+    Ok(())
+}
+
+fn definition(
+    declaration: &SyntaxDecl,
+    environment: &Environment,
+    limits: Limits,
+    meta_names: Option<&BTreeSet<Name>>,
+) -> Result<DefinitionVal, EngineExecutionError> {
+    let mut builder = Builder::new(environment, limits, meta_names);
+    builder.work()?;
+    if declaration.decl.is_anonymous() {
+        return Err(unsupported("a source parser declaration without a name"));
     }
     let valid_root = match (
         &declaration.category,
@@ -109,7 +161,7 @@ pub(super) fn generate(
     } else {
         TRAILING_PARSER_DESCR_TYPE
     })?;
-    Ok(Declaration::Defn(DefinitionVal {
+    Ok(DefinitionVal {
         base: ConstantVal {
             name: declaration.decl.clone(),
             level_params: Vec::new(),
@@ -119,7 +171,7 @@ pub(super) fn generate(
         hints,
         safety: DefinitionSafety::Safe,
         all: vec![declaration.decl.clone()],
-    }))
+    })
 }
 
 struct Builder<'a> {
@@ -128,10 +180,15 @@ struct Builder<'a> {
     nodes: usize,
     bytes: usize,
     max_height: u32,
+    meta_names: Option<&'a BTreeSet<Name>>,
 }
 
 impl<'a> Builder<'a> {
-    fn new(environment: &'a Environment, mut limits: Limits) -> Self {
+    fn new(
+        environment: &'a Environment,
+        mut limits: Limits,
+        meta_names: Option<&'a BTreeSet<Name>>,
+    ) -> Self {
         limits.max_depth = limits.max_depth.min(MAX_DEPTH);
         Self {
             environment,
@@ -139,6 +196,7 @@ impl<'a> Builder<'a> {
             nodes: 0,
             bytes: 0,
             max_height: 0,
+            meta_names,
         }
     }
 
@@ -270,18 +328,28 @@ impl<'a> Builder<'a> {
 
     fn parser_reference(&mut self, target: &Name) -> Result<Expr, EngineExecutionError> {
         self.work()?;
-        let Some(ConstantInfo::Defn(definition)) = self.environment.find(target) else {
-            return Err(unsupported(
-                "a source parser reference without a transparent admitted definition",
-            ));
+        let (base, height) = match self.environment.find(target) {
+            Some(ConstantInfo::Defn(definition)) if definition.safety == DefinitionSafety::Safe => {
+                (&definition.base, definition.hints.height())
+            }
+            Some(ConstantInfo::Axiom(signature))
+                if !signature.is_unsafe
+                    && self.meta_names.is_some_and(|names| names.contains(target)) =>
+            {
+                (&signature.base, 0)
+            }
+            _ => {
+                return Err(unsupported(
+                    "a source parser reference without a checked definition or public-meta signature",
+                ));
+            }
         };
-        if definition.safety != DefinitionSafety::Safe || !definition.base.level_params.is_empty() {
+        if !base.level_params.is_empty() {
             return Err(unsupported(
                 "a source parser reference without a safe monomorphic description",
             ));
         }
-        let height = definition.hints.height();
-        let mut type_ = definition.base.type_.clone();
+        let mut type_ = base.type_.clone();
         while let ExprNode::MData { expr, .. } = type_.node() {
             self.work()?;
             type_ = expr.clone();

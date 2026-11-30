@@ -2,8 +2,11 @@
 //! them must preserve checked bodies, source naming, and bounded admission.
 #![forbid(unsafe_code)]
 
-use fln::source_check::modules::SourceModuleCheckLimits;
-use fln::source_check::modules::imported::SourceOleanImportLimits;
+use fln::source_check::modules::execution::SourceProgramLimits;
+use fln::source_check::modules::imported::{SourceOleanImport, SourceOleanImportLimits};
+use fln::source_check::modules::{
+    SourceModuleCacheLimits, SourceModuleCheckLimits, SourceModuleSession,
+};
 use fln::{
     Budget, DefinitionSafety, Engine, EngineAdmissionLimits, EngineExecutionError,
     EngineExecutionLimits, Expr, KVMap, Name, OleanCheckLimits, OleanModuleInput, Outcome,
@@ -57,39 +60,40 @@ fn parser_descr_source() -> &'static str {
     &declaration[..end]
 }
 
+fn prelude_import() -> SourceOleanImport {
+    // Retain the council-checked receipt for module-aware public/private import
+    // projection. Its engine alone is insufficient provenance for that door.
+    let module = name("Init.Prelude");
+    let inputs = [OleanModuleInput {
+        name: &module,
+        artifact: include_bytes!("../../fln-conformance/fixtures/tag_attributes/prelude.olean"),
+        server_artifact: Some(include_bytes!(
+            "../../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
+        )),
+        private_artifact: Some(include_bytes!(
+            "../../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
+        )),
+    }];
+    Engine::builder()
+        .build_empty()
+        .import_olean_modules_for_source(
+            &inputs,
+            std::slice::from_ref(&module),
+            &KVMap::new(),
+            SourceOleanImportLimits::new(OleanCheckLimits::new(16 << 20, limits().kernel)),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap()
+}
+
 fn imported_prelude() -> Engine {
     static PRELUDE: OnceLock<Engine> = OnceLock::new();
     PRELUDE
         .get_or_init(|| {
-            // Reuse the checked Prelude import used by the generated-eliminator
-            // integration tests. The small source seed deliberately omits
-            // Eq.ndrec and the ctorElim prerequisites for the pin's linear
-            // noConfusion construction; it is not a Prelude replacement.
-            let module = name("Init.Prelude");
-            let inputs = [OleanModuleInput {
-                name: &module,
-                artifact: include_bytes!(
-                    "../../fln-conformance/fixtures/tag_attributes/prelude.olean"
-                ),
-                server_artifact: Some(include_bytes!(
-                    "../../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
-                )),
-                private_artifact: Some(include_bytes!(
-                    "../../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
-                )),
-            }];
-            let base = Engine::builder()
-                .build_empty()
-                .import_olean_modules_for_source(
-                    &inputs,
-                    std::slice::from_ref(&module),
-                    &KVMap::new(),
-                    SourceOleanImportLimits::new(OleanCheckLimits::new(16 << 20, limits().kernel)),
-                )
-                .unwrap()
-                .into_complete()
-                .unwrap()
-                .engine;
+            // The small source seed omits the pin's noConfusion prerequisites;
+            // preserve the same checked Prelude used by these original tests.
+            let base = prelude_import().engine;
             for dependency in ["Eq.ndrec", "HEq.refl", "PULift", "dite", "Nat.decEq"] {
                 assert!(base.environment().contains(&name(dependency)));
             }
@@ -733,5 +737,303 @@ fn parser_admission_honors_the_callers_kernel_budget_and_recovers_after_exhausti
             Some(ConstantInfo::Defn(_))
         ));
         assert_eq!(base.logical_root(&KVMap::new()), before);
+    });
+}
+
+fn parser_module_session(imported: SourceOleanImport) -> SourceModuleSession {
+    SourceModuleSession::from_lean_imports(
+        imported,
+        KVMap::new(),
+        SourceModuleCheckLimits::new(SourceCheckLimits::new(limits())),
+        SourceModuleCacheLimits::default(),
+    )
+}
+
+fn with_parser_modules<T>(
+    files: &[(&str, &str)],
+    run: impl FnOnce(&[SourceModuleInput<'_>], &Name) -> T,
+) -> T {
+    let names: Vec<_> = files.iter().map(|(module, _)| name(module)).collect();
+    let inputs: Vec<_> = files
+        .iter()
+        .zip(&names)
+        .map(|((_, source), name)| SourceModuleInput {
+            name,
+            source: source.as_bytes(),
+        })
+        .collect();
+    run(&inputs, &names[0])
+}
+
+fn checked_modules(
+    session: &mut SourceModuleSession,
+    files: &[(&str, &str)],
+) -> Result<
+    Outcome<fln::source_check::modules::SourceModuleCheck>,
+    fln::source_check::modules::SourceModuleCheckError,
+> {
+    with_parser_modules(files, |inputs, entry| {
+        session
+            .check(inputs, entry)
+            .map(|outcome| outcome.map_complete(|result| result.checked))
+    })
+}
+
+const MODULE_PARSERS: &str = r#"module
+prelude
+public import Init.Prelude
+namespace Library
+syntax:37 (name := atomParser) "moduleAtom%" : term
+syntax:61 (name := binaryParser) term:62 " <module> " term:63 : term
+scoped syntax:40 (name := scopedParser) "moduleScoped%" : term
+public syntax wordSyntax := "moduleWord%"
+syntax:50 (name := wrappedParser) "moduleWrapped% " wordSyntax : term
+syntax:40 "moduleGenerated" : term
+public section
+syntax secondWordSyntax := "moduleSecondWord%"
+end
+end Library
+"#;
+
+const MODULE_PARSER_FORWARDER: &str = "module\nprelude\npublic import Library";
+
+#[test]
+fn module_parsers_keep_private_bodies_and_export_opaque_checked_signatures() {
+    on_stack(|| {
+        let imported = prelude_import();
+        let base = imported.engine.clone();
+        let before = base.logical_root(&KVMap::new());
+        let mut session = parser_module_session(imported);
+        let provider = checked_modules(&mut session, &[("Library", MODULE_PARSERS)])
+            .unwrap()
+            .into_complete()
+            .expect("module parsers require only the actual checked data algebra");
+        let consumer = checked_modules(
+            &mut session,
+            &[
+                (
+                    "Main",
+                    r#"module
+prelude
+public import Forward
+namespace Consumer
+public syntax importedWord := Library.wordSyntax
+syntax:51 (name := importedWrapper) "importedWrapper% " importedWord : term
+syntax:52 (name := secondWrapper) "secondWrapper% " Library.secondWordSyntax : term
+end Consumer
+"#,
+                ),
+                ("Forward", MODULE_PARSER_FORWARDER),
+                ("Library", MODULE_PARSERS),
+            ],
+        )
+        .unwrap()
+        .into_complete()
+        .expect("public forwarding retains parser descriptions and meta provenance");
+        for (leaf, type_name) in [
+            ("atomParser", "Lean.ParserDescr"),
+            ("binaryParser", "Lean.TrailingParserDescr"),
+            ("scopedParser", "Lean.ParserDescr"),
+            ("wordSyntax", "Lean.ParserDescr"),
+            ("wrappedParser", "Lean.ParserDescr"),
+            ("termModuleGenerated", "Lean.ParserDescr"),
+            ("secondWordSyntax", "Lean.ParserDescr"),
+        ] {
+            let parser = name(&format!("Library.{leaf}"));
+            let Some(ConstantInfo::Defn(implementation)) =
+                provider.checked.engine.environment().find(&parser)
+            else {
+                panic!("missing checked private parser {parser:?}");
+            };
+            let Some(ConstantInfo::Axiom(signature)) =
+                consumer.checked.engine.environment().find(&parser)
+            else {
+                panic!("importing the parser must preserve its opaque signature: {parser:?}");
+            };
+            assert_eq!(signature.base, implementation.base);
+            assert_eq!(
+                signature.base.type_,
+                Expr::const_(name(type_name), Vec::new())
+            );
+            assert!(!signature.is_unsafe);
+            assert_eq!(implementation.safety, DefinitionSafety::Safe);
+            assert!(!base.environment().contains(&parser));
+        }
+        for leaf in ["importedWord", "importedWrapper", "secondWrapper"] {
+            assert!(matches!(
+                consumer
+                    .checked
+                    .engine
+                    .environment()
+                    .find(&name(&format!("Consumer.{leaf}"))),
+                Some(ConstantInfo::Defn(_))
+            ));
+        }
+        assert_eq!(base.logical_root(&KVMap::new()), before);
+    });
+}
+
+#[test]
+fn imported_module_syntax_supports_local_expansions_and_scoped_activation() {
+    on_stack(|| {
+        let imported = prelude_import();
+        let base = imported.engine.clone();
+        let before = base.logical_root(&KVMap::new());
+        let source = r#"module
+public import Forward
+namespace Consumer
+public syntax importedWord := Library.wordSyntax
+syntax:51 (name := importedWrapper) "importedWrapper% " importedWord : term
+end Consumer
+local macro_rules | `(moduleAtom%) => `(17)
+local macro_rules | `(moduleWrapped% moduleWord%) => `(23)
+local macro_rules | `(importedWrapper% moduleWord%) => `(29)
+local macro_rules | `($left <module> $right) => `($left + $right)
+public theorem atom_works : (moduleAtom%) = 17 := by rfl
+public theorem abbreviation_works : (moduleWrapped% moduleWord%) = 23 := by rfl
+public theorem imported_abbreviation_works : (importedWrapper% moduleWord%) = 29 := by rfl
+public theorem trailing_works : (2 <module> 3) = 5 := by rfl
+section
+open scoped Library
+local macro_rules | `(moduleScoped%) => `(31)
+public theorem scoped_works : (moduleScoped%) = 31 := by rfl
+end
+"#;
+        let files = [
+            ("Main", source),
+            ("Forward", MODULE_PARSER_FORWARDER),
+            ("Library", MODULE_PARSERS),
+            ("Init", "prelude\nimport Init.Prelude"),
+        ];
+
+        // The mixed source door must admit the same interfaces and retain the
+        // same native journal before later queries or execution use its syntax.
+        let executable = format!(
+            "{source}\n#check atom_works\n#eval (importedWrapper% moduleWord%)\n#eval (2 <module> 3)\n"
+        );
+        let execution = with_parser_modules(
+            &[
+                ("Main", &executable),
+                ("Forward", MODULE_PARSER_FORWARDER),
+                ("Library", MODULE_PARSERS),
+                ("Init", "prelude\nimport Init.Prelude"),
+            ],
+            |inputs, entry| {
+                imported.execute_lean_source_modules(
+                    inputs,
+                    entry,
+                    &KVMap::new(),
+                    SourceProgramLimits::new(EngineExecutionLimits::new(limits().kernel)),
+                    None,
+                )
+            },
+        )
+        .unwrap()
+        .into_complete()
+        .expect("mixed module execution publishes parser interfaces before use");
+        let main = execution.modules.last().unwrap();
+        assert_eq!(main.module, name("Main"));
+        let batch = &main.commands.batch;
+        let values: Vec<_> = batch
+            .source_evaluation_indices
+            .iter()
+            .map(|&index| fln::closed_vm_value(&batch.executions[index].exit).unwrap())
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                Some(fln::ClosedVmValue::Scalar(29)),
+                Some(fln::ClosedVmValue::Scalar(5))
+            ]
+        );
+
+        let mut session = parser_module_session(imported);
+        let checked = checked_modules(&mut session, &files)
+            .unwrap()
+            .into_complete()
+            .expect("local expansion consumes checked imported module syntax");
+        for theorem in [
+            "atom_works",
+            "abbreviation_works",
+            "imported_abbreviation_works",
+            "trailing_works",
+            "scoped_works",
+        ] {
+            assert!(matches!(
+                checked.checked.engine.environment().find(&name(theorem)),
+                Some(ConstantInfo::Thm(_))
+            ));
+        }
+        let escaped =
+            format!("{source}\npublic theorem escaped : (moduleScoped%) = 31 := by rfl\n");
+        let error = checked_modules(
+            &mut session,
+            &[
+                ("Main", &escaped),
+                ("Forward", MODULE_PARSER_FORWARDER),
+                ("Library", MODULE_PARSERS),
+                ("Init", "prelude\nimport Init.Prelude"),
+            ],
+        )
+        .expect_err("the scoped parser and local expansion must expire at section end");
+        assert_eq!(error.disposition().2, 1, "{error:?}");
+        assert_eq!(base.logical_root(&KVMap::new()), before);
+    });
+}
+
+#[test]
+fn module_parser_exports_refuse_private_dependencies_and_unsupported_visibility() {
+    on_stack(|| {
+        let imported = prelude_import();
+        let base = imported.engine.clone();
+        let before = base.logical_root(&KVMap::new());
+        let mut session = parser_module_session(imported);
+        let error = checked_modules(
+            &mut session,
+            &[
+                (
+                    "Main",
+                    "module\nprelude\npublic import Init.Prelude\nimport Library\nsyntax (name := leakedParser) \"leaked% \" Library.wordSyntax : term",
+                ),
+                ("Library", MODULE_PARSERS),
+            ],
+        )
+        .expect_err("a public parser cannot depend on a privately imported parser alias");
+        assert_eq!(error.disposition(), ("capability", false, 5), "{error:?}");
+
+        for unsupported in [
+            r#"syntax hiddenWord := "hidden%""#,
+            r#"private syntax hiddenWord := "hidden%""#,
+            r#"@[simp] syntax (name := attributedParser) "attributed%" : term"#,
+            r#"declare_syntax_cat generatedCategory"#,
+            r#"macro "exportedMacro%" : term => `(1)"#,
+            "@[expose] public section\nsyntax (name := exposedParser) \"exposed%\" : term\nend",
+        ] {
+            let source = format!(
+                "module\nprelude\npublic import Init.Prelude\nsyntax (name := pendingParser) \"pending%\" : term\n{unsupported}\n"
+            );
+            let error = checked_modules(&mut session, &[("Main", &source)])
+                .expect_err("unsupported companion declarations must remain explicit");
+            assert_eq!(
+                error.disposition(),
+                ("capability", false, 5),
+                "{source}\n{error:?}"
+            );
+            assert!(!base.environment().contains(&name("pendingParser")));
+        }
+        assert_eq!(base.logical_root(&KVMap::new()), before);
+
+        let empty = SourceOleanImport::empty(&KVMap::new());
+        let empty_engine = empty.engine.clone();
+        let mut empty_session = parser_module_session(empty);
+        for source in [
+            "module\nprelude\nsyntax (name := fakeParser) \"fake%\" : term",
+            "module\nprelude\npublic axiom Lean.ParserDescr : Type\nsyntax (name := fakeParser) \"fake%\" : term",
+        ] {
+            let error = checked_modules(&mut empty_session, &[("Main", source)])
+                .expect_err("a spelling cannot replace the actual checked parser algebra");
+            assert_eq!(error.disposition(), ("capability", false, 5), "{error:?}");
+        }
+        assert!(empty_engine.environment().is_empty());
     });
 }

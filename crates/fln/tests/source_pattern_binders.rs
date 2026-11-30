@@ -38,7 +38,7 @@ fn reject(source: &str) {
         Err(error) => error,
         Ok(_) => panic!("expected source rejection:\n{source}"),
     };
-    assert!(!error.disposition().1, "{source}\n{error:?}");
+    assert_eq!(error.disposition().2, 1, "{source}\n{error:?}");
     assert_eq!(base.logical_root(&KVMap::new()), before);
 }
 const PAIR: &str = "structure Pair where\n  first : Nat\n  second : Nat\n";
@@ -223,6 +223,24 @@ fn later_pattern_bindings_shadow_earlier_patterns_but_not_the_telescope() {
       theorem result : sameName ⟨1, 2⟩ 3 ⟨4, 5⟩ = 7 := rfl
       def outerType (A : Type) (value : A) : Pair -> A -> A := fun ⟨A, _⟩ (x : A) => x
       theorem scope : outerType Nat 1 ⟨2, 3⟩ 7 = 7 := rfl"
+    ));
+}
+
+#[test]
+fn pattern_bodies_preserve_lexical_captures_and_nested_shadowing() {
+    check(&format!(
+        "{PAIR}
+      def capture (bias : Nat) : Pair -> Nat := fun ⟨x, y⟩ =>
+        let held := bias + x
+        let replace := fun (x : Nat) => held + x + y
+        replace 7
+      theorem captureResult : capture 20 ⟨2, 3⟩ = 32 := rfl
+      def afterTelescope : Pair -> Nat -> Nat := fun ⟨x, _⟩ (x : Nat) => x
+      theorem telescopeResult : afterTelescope ⟨9, 1⟩ 30 = 9 := rfl
+      def apply {{A B : Type}} (f : A -> B) (value : A) : B := f value
+      def delayed (bias x : Nat) : Nat :=
+        apply (fun ⟨x, y⟩ => bias + x + y) (Pair.mk 3 4)
+      theorem delayedResult : delayed 10 99 = 17 := rfl"
     ));
 }
 

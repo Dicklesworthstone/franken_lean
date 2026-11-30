@@ -3893,6 +3893,34 @@ impl Engine {
                             at: Some(original_offset),
                         })? {
                         Outcome::Complete(Some(admission)) => {
+                            if grammar.exports_parser() {
+                                let Some(public) = public.as_deref_mut() else {
+                                    return Err(EngineExecutionError::UnexpectedPublication {
+                                        detail: "a module parser requires its checked public predecessor",
+                                    });
+                                };
+                                match public
+                                    .admit_parser_interface(
+                                        &engine,
+                                        &admission,
+                                        &scopes.public_scope(),
+                                        options,
+                                        limits.admission(),
+                                    )
+                                    .map_err(|error| EngineExecutionError::BatchCommand {
+                                        index: command_index,
+                                        error: Box::new(error),
+                                        at: Some(original_offset),
+                                    })? {
+                                    Outcome::Complete(()) => {}
+                                    Outcome::Inconclusive(reason) => {
+                                        return Ok(Outcome::Inconclusive(reason));
+                                    }
+                                    Outcome::InternalFault(fault) => {
+                                        return Ok(Outcome::InternalFault(fault));
+                                    }
+                                }
+                            }
                             for row in &admission.admissions {
                                 scopes.admitted(&row.declaration);
                             }
@@ -5704,6 +5732,17 @@ impl Engine {
             }
         };
         drop(deprecation_sink);
+        if terminal.is_none() && source_module.is_some() {
+            if let Some(public) = public.as_deref_mut() {
+                match public.publish_grammar(&engine, &grammar)? {
+                    Outcome::Complete(next) => engine = next,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                }
+            } else {
+                engine.environment = grammar.record(engine.environment())?;
+            }
+        }
         // Finalize the same warning/linter evidence for the retained prefix.
         // A presentation-only failure here cannot replace the original typed
         // source failure. The ordinary path still reports its exact error.
@@ -5719,9 +5758,6 @@ impl Engine {
                     requested: execution_command_indices.len(),
                 })?;
             execution_indices.extend_from_slice(&execution_command_indices);
-            if terminal.is_none() && source_module.is_some() {
-                engine.environment = grammar.record(engine.environment())?;
-            }
             let result_logical_root = engine.logical_root(options);
             if terminal.is_none()
                 && let Some(public) = public

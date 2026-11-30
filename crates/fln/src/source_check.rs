@@ -1559,6 +1559,36 @@ impl Engine {
                         .map_err(|error| command_error(file, count, start, error))?
                     {
                         Outcome::Complete(Some(admitted)) => {
+                            if grammar.exports_parser() {
+                                let Some(public) = public.as_deref_mut() else {
+                                    return Err(command_error(
+                                        file,
+                                        count,
+                                        start,
+                                        EngineExecutionError::UnexpectedPublication {
+                                            detail: "a module parser requires its checked public predecessor",
+                                        },
+                                    ));
+                                };
+                                match public
+                                    .admit_parser_interface(
+                                        &engine,
+                                        &admitted,
+                                        &scopes.public_scope(),
+                                        options,
+                                        limits.admission,
+                                    )
+                                    .map_err(|error| command_error(file, count, start, error))?
+                                {
+                                    Outcome::Complete(()) => {}
+                                    Outcome::Inconclusive(reason) => {
+                                        return Ok(Outcome::Inconclusive(reason));
+                                    }
+                                    Outcome::InternalFault(fault) => {
+                                        return Ok(Outcome::InternalFault(fault));
+                                    }
+                                }
+                            }
                             for row in &admitted.admissions {
                                 scopes.admitted(&row.declaration);
                                 if let Some(journal) = declarations.as_deref_mut() {
@@ -1843,9 +1873,21 @@ impl Engine {
                 public.retain_scope(scopes.public_scope());
             }
             if source_module.is_some() {
-                engine.environment = grammar.record(engine.environment()).map_err(|error| {
-                    command_error(file, count, fln_parse::BytePos(source.len()), error)
-                })?;
+                let at = fln_parse::BytePos(source.len());
+                if let Some(public) = public.as_deref_mut() {
+                    match public
+                        .publish_grammar(&engine, &grammar)
+                        .map_err(|error| command_error(file, count, at, error))?
+                    {
+                        Outcome::Complete(next) => engine = next,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    }
+                } else {
+                    engine.environment = grammar
+                        .record(engine.environment())
+                        .map_err(|error| command_error(file, count, at, error))?;
+                }
             }
             final_scope = scopes.current;
         }
