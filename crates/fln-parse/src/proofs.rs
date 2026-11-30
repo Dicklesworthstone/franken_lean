@@ -103,10 +103,15 @@ pub(super) fn tactic_sequence(
     view: &SourceView,
     tokens: &[LexedToken],
     keyword: usize,
+    saved_position: usize,
     range: Range<usize>,
 ) -> Result<Syntax, NatDefinitionParseError> {
     let _open = OpenProof::enter(view, tokens, keyword)?;
-    if range.is_empty() {
+    // The braced alternative of tacticSeqIndentGt has no column check.
+    if range.is_empty()
+        || (!term_locals::word(tokens, range.start, "{")
+            && !leaves.starts_right_of(view.normalized(), range.start, saved_position))
+    {
         return Err(refusal(view, tokens, range.start));
     }
     elimination::sequence(leaves, view, tokens, range)
@@ -264,7 +269,10 @@ pub(super) fn parse(
     let by_line = source.line_of(tokens[by].extent.start());
     // An indented declaration saves its own column too. Comparing only with
     // column zero accepts a tactic aligned with that declaration as its body.
-    if first_line != by_line && !right_of_command_start(view, tokens, first) {
+    if first_line != by_line
+        && !term_locals::word(tokens, first, "{")
+        && !right_of_command_start(view, tokens, first)
+    {
         return Err(refusal(view, tokens, first));
     }
     let sequence = elimination::sequence(leaves, view, tokens, first..end)?;

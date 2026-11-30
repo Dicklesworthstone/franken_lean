@@ -382,6 +382,31 @@ fn saved_columns_count_unicode_scalars_across_crlf_and_record_fields() {
     );
 }
 
+#[test]
+fn local_proofs_and_decreasing_clauses_use_their_enclosing_position() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let have = "theorem keep (P : Prop) (p : P) : P :=\n  have h : P := by\n";
+    let decreasing = "import Init.WFTactics\nimport Init.Omega\n\
+                      def down (n : Nat) : Nat :=\n  if h : n = 0 then 0 else down (n - 1) + 1\n\
+                      termination_by n\ndecreasing_by\n";
+    judge(
+        &lib,
+        &workspace(),
+        &[
+            &format!("{have}  exact p\n  h\n"),
+            &format!("{decreasing}omega\n"),
+        ],
+        &[
+            (&format!("{have}   exact p\n  h\n"), ""),
+            (&format!("{have}  {{ exact p }}\n  h\n"), ""),
+            (&format!("{decreasing} omega\n"), ""),
+            (&format!("{decreasing}{{ omega }}\n"), ""),
+        ],
+    );
+}
+
 fn judge(lib: &Path, root: &Path, refused: &[&str], accepted: &[(&str, &str)]) {
     for (index, program) in refused.iter().enumerate() {
         let entry = root.join(format!("Refused{index}.lean"));

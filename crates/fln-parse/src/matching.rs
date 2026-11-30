@@ -638,15 +638,8 @@ fn plan(
                 // own equation declarations still need this outer plan.
                 let limit = lets.last().filter(|(d, _, _, _, _)| *d == depth).map_or(
                     range.end,
-                    |(_, _, _, keyword, is_statement)| {
-                        term_locals::proof_value_limit(
-                            view,
-                            tokens,
-                            *keyword,
-                            at,
-                            range.end,
-                            *is_statement,
-                        )
+                    |(_, _, _, keyword, _)| {
+                        term_locals::proof_value_limit(view, tokens, *keyword, at, range.end)
                     },
                 );
                 proof_end = proofs::block_extent(view, tokens, at, limit)?;

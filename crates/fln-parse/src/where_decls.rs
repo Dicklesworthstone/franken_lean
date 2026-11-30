@@ -74,7 +74,7 @@ pub(super) fn syntax(
             // `sepByIndent`'s separator: absent when the next declaration is on its own line.
             items.push(null_node(Vec::new()));
         }
-        items.push(declaration(leaves, view, tokens, name, end)?);
+        items.push(declaration(leaves, view, tokens, name, end, starts[0])?);
     }
     // `allowTrailingSep`: a `finally` at the declarations' column passes the separator's column
     // check, and the separator stays when no declaration follows it.
@@ -96,6 +96,7 @@ pub(super) fn syntax(
                     view,
                     tokens,
                     at,
+                    0,
                     at + 1..tokens.len(),
                 )?]),
                 null_node(Vec::new()),
@@ -142,6 +143,7 @@ fn declaration(
     tokens: &[LexedToken],
     start: usize,
     end: usize,
+    saved_position: usize,
 ) -> Result<Syntax, NatDefinitionParseError> {
     let is = |at: usize, text: &str| matches!(tokens.get(at).map(|t| &t.kind), Some(TokenKind::Symbol(s)) if s == text);
     let doc = if is(start, "/--") {
@@ -161,7 +163,7 @@ fn declaration(
     let (end, suffix) = match crate::termination_start(tokens, name + 1, end) {
         Some(at) => (
             at,
-            crate::termination_suffix(leaves, view, tokens, at..end)?,
+            crate::termination_suffix(leaves, view, tokens, saved_position, at..end)?,
         ),
         None => (
             end,
@@ -271,7 +273,14 @@ pub(crate) fn rec_tactic(
     tokens: &[LexedToken],
     range: std::ops::Range<usize>,
 ) -> Result<Syntax, NatDefinitionParseError> {
-    let declaration = declaration(leaves, view, tokens, range.start + 2, range.end)?;
+    let declaration = declaration(
+        leaves,
+        view,
+        tokens,
+        range.start + 2,
+        range.end,
+        range.start,
+    )?;
     Ok(Syntax::node(
         parser_kind(&["Tactic", "letrec"]),
         vec![

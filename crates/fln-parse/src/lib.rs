@@ -2133,7 +2133,7 @@ fn bounded_value_syntax_to(
             None => null_node(vec![]),
         };
         let termination = match binding.termination.clone() {
-            Some(range) => termination_suffix(leaves, view, tokens, range)?,
+            Some(range) => termination_suffix(leaves, view, tokens, binding.keyword, range)?,
             None => empty_termination_suffix(),
         };
         value = local_binding_syntax(
@@ -3312,6 +3312,7 @@ fn termination_suffix(
     leaves: &Leaves,
     view: &SourceView,
     tokens: &[LexedToken],
+    saved_position: usize,
     range: std::ops::Range<usize>,
 ) -> Result<Syntax, NatDefinitionParseError> {
     let is = |at: usize, text: &str| matches!(tokens.get(at).map(|t| &t.kind), Some(TokenKind::Symbol(s)) if s == text);
@@ -3378,7 +3379,14 @@ fn termination_suffix(
             parser_kind(&["Termination", "decreasingBy"]),
             vec![
                 leaves.leaf(keyword)?,
-                proofs::tactic_sequence(leaves, view, tokens, keyword, keyword + 1..range.end)?,
+                proofs::tactic_sequence(
+                    leaves,
+                    view,
+                    tokens,
+                    keyword,
+                    saved_position,
+                    keyword + 1..range.end,
+                )?,
             ],
         )]),
         None => null_node(Vec::new()),
@@ -6058,7 +6066,7 @@ fn parse_definition_with_grammar(
         None => null_node(Vec::new()),
     };
     let termination = match termination_at {
-        Some(at) => termination_suffix(&leaves, &view, &tokens, at..value_end)?,
+        Some(at) => termination_suffix(&leaves, &view, &tokens, 0, at..value_end)?,
         None => Syntax::node(
             parser_kind(&["Termination", "suffix"]),
             vec![null_node(Vec::new()), null_node(Vec::new())],
