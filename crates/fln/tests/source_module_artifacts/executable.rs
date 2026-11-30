@@ -1544,6 +1544,585 @@ fn executable_replacements_schedule_private_targets_and_preserve_logical_interfa
     );
 }
 
+const EXTERN_IR_SOURCE: &str = r##"module
+prelude
+public inductive ExternalValue where | left | right
+public inductive ExternalProof : Prop where | intro
+public section
+axiom logicalFallback : ExternalValue
+@[extern "fln_foreign_axiom"] axiom foreignAxiom : ExternalValue -> ExternalValue
+@[extern "old", extern c inline "#1" cpp "foreign_λ"]
+def foreignBody (_unused actual : ExternalValue) : ExternalValue := logicalFallback
+@[extern] opaque foreignOpaque (value : ExternalValue) : ExternalValue := value
+@[extern "fln_foreign_nullary"] opaque foreignNullary : ExternalValue := ExternalValue.left
+@[extern "fln_foreign_proof"] axiom foreignProof : ExternalProof
+@[extern "fln_foreign_former"] def foreignFormer : Type := ExternalValue
+@[extern "fln_foreign_noncomputable"]
+noncomputable def foreignNoncomputable (value : ExternalValue) : ExternalValue := value
+end
+@[extern "fln_private_foreign"] private axiom privateForeign : ExternalValue -> ExternalValue
+"##;
+
+#[test]
+fn extern_exports_use_checked_headers_without_compiling_or_evaluating_fallbacks() {
+    use fln_env::constants::ConstantInfo;
+    use fln_olean::ir::{IrDecl, IrExpr, IrExternEntry, IrStmt, IrType};
+
+    let mut built = compiled(&[("Main", EXTERN_IR_SOURCE)]);
+    let original_constants = fln::decode_olean_artifact(
+        &built.artifacts[0].bytes,
+        fln::OleanDecodeLimits::new(4 << 20),
+    )
+    .unwrap()
+    .constants;
+    let original_metadata = metadata(&built.artifacts[0].bytes);
+    let private_name = built
+        .checked
+        .checked
+        .engine
+        .environment()
+        .constants()
+        .find_map(|(_, constant)| {
+            (matches!(constant, ConstantInfo::Axiom(_))
+                && fln_elab::source::scope::SourceScope::is_private_name(constant.name()))
+            .then(|| constant.name().clone())
+        })
+        .unwrap();
+    let mut compile_only = executable_ir_limits();
+    compile_only.execution.vm.max_steps = 0;
+    let encoded = built.artifacts[0]
+        .compile_ir(compile_only)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let module = decode_executable_ir(&encoded.bytes);
+    for (declaration, arity, entries) in [
+        (
+            name("foreignAxiom"),
+            1,
+            vec![IrExternEntry::Standard {
+                backend: name("all"),
+                function: "fln_foreign_axiom".into(),
+            }],
+        ),
+        (
+            name("foreignBody"),
+            2,
+            vec![
+                IrExternEntry::Inline {
+                    backend: name("c"),
+                    pattern: "#1".into(),
+                },
+                IrExternEntry::Standard {
+                    backend: name("cpp"),
+                    function: "foreign_λ".into(),
+                },
+            ],
+        ),
+        (
+            name("foreignOpaque"),
+            1,
+            vec![IrExternEntry::Adhoc {
+                backend: name("all"),
+            }],
+        ),
+        (
+            name("foreignNullary"),
+            0,
+            vec![IrExternEntry::Standard {
+                backend: name("all"),
+                function: "fln_foreign_nullary".into(),
+            }],
+        ),
+        (
+            private_name.clone(),
+            1,
+            vec![IrExternEntry::Standard {
+                backend: name("all"),
+                function: "fln_private_foreign".into(),
+            }],
+        ),
+    ] {
+        let IrDecl::Extern {
+            params,
+            result,
+            entries: actual,
+            ..
+        } = module
+            .decls
+            .iter()
+            .find(|candidate| candidate.name() == &declaration)
+            .unwrap_or_else(|| panic!("missing native extern {declaration:?}"))
+        else {
+            panic!("extern body was compiled instead of retaining its native binding");
+        };
+        assert_eq!(params.len(), arity, "{declaration:?}");
+        assert!(
+            params
+                .iter()
+                .all(|parameter| parameter.ty == IrType::UInt8 && !parameter.borrow),
+            "{declaration:?}: {params:?}"
+        );
+        assert_eq!(*result, IrType::UInt8, "{declaration:?}");
+        assert_eq!(actual, &entries, "{declaration:?}");
+        assert!(
+            !module.decls.iter().any(|candidate| {
+                candidate.name() == &Name::str(declaration.clone(), "_redArg")
+            }),
+            "extern arguments are fixed by their header, even when the fallback ignores them"
+        );
+        let boxed = Name::str(declaration.clone(), "_boxed");
+        let wrapper = module
+            .decls
+            .iter()
+            .find(|candidate| candidate.name() == &boxed);
+        if arity == 0 {
+            assert!(wrapper.is_none(), "the pin has no nullary boxed adapter");
+        } else {
+            let Some(IrDecl::Function {
+                params,
+                result,
+                body,
+                ..
+            }) = wrapper
+            else {
+                panic!("a non-nullary extern requires an owned boxed adapter");
+            };
+            assert_eq!(params.len(), arity);
+            assert!(
+                params
+                    .iter()
+                    .all(|parameter| parameter.ty == IrType::Tagged && !parameter.borrow)
+            );
+            assert_eq!(*result, IrType::Tagged);
+            assert!(body.stmts.iter().any(|statement| {
+                matches!(statement,
+                    IrStmt::VDecl { expr: IrExpr::Fap { function, .. }, .. }
+                        if function == &declaration)
+            }));
+        }
+        let artifact = &built.artifacts[0];
+        let companions = artifact.companions.as_ref().unwrap();
+        for (bytes, includes_private) in [
+            (artifact.bytes.as_slice(), false),
+            (companions.server.as_slice(), false),
+            (companions.private.as_slice(), true),
+        ] {
+            let logical_ir = decode_executable_ir(bytes);
+            for expected in module
+                .decls
+                .iter()
+                .filter(|candidate| candidate.name() == &declaration || candidate.name() == &boxed)
+            {
+                let actual = logical_ir
+                    .decls
+                    .iter()
+                    .find(|candidate| candidate.name() == expected.name());
+                if declaration == private_name && !includes_private {
+                    assert!(
+                        actual.is_none(),
+                        "private extern leaked into public compiler metadata"
+                    );
+                } else {
+                    assert_eq!(
+                        actual,
+                        Some(expected),
+                        "extern interface or boxed body was lost in a logical companion"
+                    );
+                }
+            }
+        }
+    }
+    for omitted in [
+        "logicalFallback",
+        "foreignProof",
+        "foreignFormer",
+        "foreignNoncomputable",
+    ] {
+        assert!(
+            module.decls.iter().all(|declaration| {
+                declaration.name() != &name(omitted)
+                    && declaration.name() != &name(&format!("{omitted}._boxed"))
+            }),
+            "{omitted} must remain logically available without executable code"
+        );
+    }
+    assert_eq!(
+        fln::decode_olean_artifact(
+            &built.artifacts[0].bytes,
+            fln::OleanDecodeLimits::new(4 << 20),
+        )
+        .unwrap()
+        .constants,
+        original_constants
+    );
+    assert_eq!(
+        metadata(&built.artifacts[0].bytes).externs,
+        original_metadata.externs
+    );
+    let receipt = imported(&built);
+    let consumer = name("Consumer");
+    let projected = receipt
+        .check_source_modules(
+            &[SourceModuleInput {
+                name: &consumer,
+                source: b"module\nprelude\nimport Main\n",
+            }],
+            &consumer,
+            &KVMap::new(),
+            limits(),
+            None,
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let environment = projected.checked.engine.environment();
+    assert!(
+        !environment.contains(&private_name),
+        "compiler signatures do not expose private logical declarations"
+    );
+    assert!(matches!(
+        environment.find(&name("foreignAxiom")),
+        Some(ConstantInfo::Axiom(_))
+    ));
+}
+
+#[test]
+fn extern_precedence_preserves_the_owner_and_its_independent_replacement_target() {
+    use fln_olean::ir::{IrDecl, IrExternEntry, IrType};
+
+    let source = concat!(
+        "module\nprelude\n",
+        "public inductive Value where | left | right\n",
+        "private unsafe def runtime (x y : Value) : Value := y\n",
+        "@[extern \"foreign_logical\", implemented_by runtime] ",
+        "public def logical (x y : Value) : Value := x\n",
+    );
+    let mut built = compiled(&[("Main", source)]);
+    let target = ImplementedByTable::read(built.checked.checked.engine.environment())
+        .unwrap()
+        .implementation(&name("logical"))
+        .unwrap()
+        .clone();
+    let before = metadata(&built.artifacts[0].bytes);
+    let mut compile_only = executable_ir_limits();
+    compile_only.execution.vm.max_steps = 0;
+    let encoded = built.artifacts[0]
+        .compile_ir(compile_only)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let module = decode_executable_ir(&encoded.bytes);
+    let IrDecl::Extern {
+        params,
+        result,
+        entries,
+        ..
+    } = module
+        .decls
+        .iter()
+        .find(|declaration| declaration.name() == &name("logical"))
+        .unwrap()
+    else {
+        panic!("extern selection must precede implemented_by");
+    };
+    assert_eq!(params.len(), 2);
+    assert!(params.iter().all(|parameter| parameter.ty == IrType::UInt8));
+    assert_eq!(*result, IrType::UInt8);
+    assert_eq!(
+        entries,
+        &[IrExternEntry::Standard {
+            backend: name("all"),
+            function: "foreign_logical".into(),
+        }]
+    );
+    assert!(module.decls.iter().any(|declaration| {
+        matches!(declaration, IrDecl::Function { name, .. } if name == &target)
+    }));
+    assert!(module.decls.iter().any(|declaration| {
+        matches!(declaration, IrDecl::Function { name: declaration, .. }
+            if declaration == &name("logical._boxed"))
+    }));
+    let after = metadata(&built.artifacts[0].bytes);
+    assert_eq!(after.implemented_by, before.implemented_by);
+    assert_eq!(after.externs, before.externs);
+}
+
+#[test]
+fn unsupported_extern_abis_and_exhaustion_leave_all_companions_unchanged() {
+    let mut unsupported = compiled(&[(
+        "Main",
+        "module\nprelude\n\
+         @[extern \"foreign_dependent\"] public axiom dependent (A : Type) : A -> A\n",
+    )]);
+    let before = executable_companions(&unsupported.artifacts[0]);
+    let error = unsupported.artifacts[0]
+        .compile_ir(executable_ir_limits())
+        .unwrap_err();
+    assert_eq!(error.disposition().0, "unsupported", "{error}");
+    assert_eq!(executable_companions(&unsupported.artifacts[0]), before);
+
+    let mut built = compiled(&[("Main", EXTERN_IR_SOURCE)]);
+    let before = executable_companions(&built.artifacts[0]);
+    let mut work = executable_ir_limits();
+    work.compiler.max_work = 0;
+    let mut entries = executable_ir_limits();
+    entries.writer.max_entries = 1;
+    for exhausted in [work, entries] {
+        let error = built.artifacts[0].compile_ir(exhausted).unwrap_err();
+        assert_eq!(error.disposition().0, "resource", "{error}");
+        assert_eq!(executable_companions(&built.artifacts[0]), before);
+    }
+    // Resource exhaustion never replaces the original checked compiler input.
+    built.artifacts[0]
+        .compile_ir(executable_ir_limits())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+}
+
+#[test]
+fn extern_abi_retains_borrows_erased_slots_and_tagged_return_contracts() {
+    use fln_olean::ir::{IrDecl, IrExpr, IrStmt, IrType};
+
+    let mut built = compiled(&[(
+        "Main",
+        "module\nprelude\n\
+         public inductive Value where | left | right\n\
+         public inductive Proof : Prop where | intro\n\
+         public inductive Packet where | empty | pair (first second : Packet) \
+         | taggedPair (first second : Packet)\n\
+         @[extern \"foreign_borrowed\"] public axiom borrowed (value : @&Packet) : Packet\n\
+         @[extern \"foreign_erased\"] public axiom erased (A : Type) \
+         (proof : Proof) (value : Value) : Value\n\
+         @[extern \"foreign_tagged\", tagged_return] public def tagged \
+         (value : Packet) : Packet := value\n\
+         @[extern \"foreign_late\"] public def late (value : Packet) : Packet := value\n\
+         attribute [tagged_return] late\n\
+         @[extern \"foreign_late_scalar\"] public def lateScalar (value : Value) : Value := value\n\
+         attribute [tagged_return] lateScalar\n\
+         attribute [extern \"foreign_pair\", tagged_return] Packet.pair\n\
+         attribute [tagged_return, extern \"foreign_tagged_pair\"] Packet.taggedPair\n",
+    )]);
+    let mut compile_only = executable_ir_limits();
+    compile_only.execution.vm.max_steps = 0;
+    let encoded = built.artifacts[0]
+        .compile_ir(compile_only)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let module = decode_executable_ir(&encoded.bytes);
+    for (declaration, parameter_types, borrows, result_type) in [
+        (
+            "borrowed",
+            vec![IrType::TObject],
+            vec![true],
+            IrType::TObject,
+        ),
+        (
+            "erased",
+            vec![IrType::Erased, IrType::Erased, IrType::UInt8],
+            vec![false, false, false],
+            IrType::UInt8,
+        ),
+        ("tagged", vec![IrType::TObject], vec![false], IrType::Tagged),
+        ("late", vec![IrType::TObject], vec![false], IrType::TObject),
+        (
+            "lateScalar",
+            vec![IrType::UInt8],
+            vec![false],
+            IrType::UInt8,
+        ),
+        (
+            "Packet.pair",
+            vec![IrType::TObject, IrType::TObject],
+            vec![false, false],
+            IrType::TObject,
+        ),
+        (
+            "Packet.taggedPair",
+            vec![IrType::TObject, IrType::TObject],
+            vec![false, false],
+            IrType::Tagged,
+        ),
+    ] {
+        let IrDecl::Extern { params, result, .. } = module
+            .decls
+            .iter()
+            .find(|candidate| candidate.name() == &name(declaration))
+            .unwrap()
+        else {
+            panic!("missing checked extern ABI for {declaration}");
+        };
+        assert_eq!(
+            params
+                .iter()
+                .map(|parameter| parameter.ty.clone())
+                .collect::<Vec<_>>(),
+            parameter_types,
+            "{declaration}"
+        );
+        assert_eq!(
+            params
+                .iter()
+                .map(|parameter| parameter.borrow)
+                .collect::<Vec<_>>(),
+            borrows,
+            "{declaration}"
+        );
+        assert_eq!(*result, result_type, "{declaration}");
+        let IrDecl::Function { params, body, .. } = module
+            .decls
+            .iter()
+            .find(|candidate| candidate.name() == &name(&format!("{declaration}._boxed")))
+            .unwrap()
+        else {
+            panic!("missing owned adapter for {declaration}");
+        };
+        assert!(params.iter().all(|parameter| !parameter.borrow));
+        assert!(body.stmts.iter().any(|statement| {
+            matches!(statement,
+                IrStmt::VDecl { expr: IrExpr::Fap { function, .. }, .. }
+                    if function == &name(declaration))
+        }));
+    }
+}
+
+#[test]
+fn the_pin_compiles_fresh_consumers_of_native_extern_ir() {
+    use fln_olean::ir::{IrDecl, IrExpr, IrStmt};
+    use std::path::Path;
+    use std::process::Command;
+
+    let Some(lean) =
+        std::env::var_os("FLN_REFERENCE_LEAN").or_else(|| std::env::var_os("FLN_REFERENCE_BIN"))
+    else {
+        assert_ne!(std::env::var("FLN_REQUIRE_REFERENCE").as_deref(), Ok("1"));
+        eprintln!("SKIP: native extern consumer requires the exact pin");
+        return;
+    };
+    let identity = Command::new(&lean).arg("--githash").output().unwrap();
+    assert!(identity.status.success(), "{identity:?}");
+    assert_eq!(
+        String::from_utf8(identity.stdout).unwrap().trim(),
+        fln::OLEAN_PIN_COMMIT
+    );
+    let source = concat!(
+        "module\nprelude\n",
+        "public inductive Value where | left | right\n",
+        "private unsafe def runtime (_ignored actual : Value) : Value := actual\n",
+        "@[extern \"fln_foreign_value\", implemented_by runtime] ",
+        "public def logical (x y : Value) : Value := x\n",
+    );
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory =
+        std::env::temp_dir().join(format!("fln-extern-ir-{}-{nonce}", std::process::id()));
+    let compile = |directory: &Path, file: &str, emit_c: bool| {
+        let output_name = file.replace(".lean", ".olean");
+        let mut command = Command::new(&lean);
+        command
+            .current_dir(directory)
+            .env("LEAN_PATH", directory)
+            .args(["-j", "1", "-o", &output_name]);
+        if emit_c {
+            command.args(["-c", &file.replace(".lean", ".c")]);
+        }
+        let output = command.arg(file).output().unwrap();
+        assert!(output.status.success(), "{file}: {output:?}");
+        assert!(output.stderr.is_empty(), "{file}: {output:?}");
+    };
+    let reference = directory.join("reference");
+    std::fs::create_dir_all(&reference).unwrap();
+    std::fs::write(reference.join("Main.lean"), source).unwrap();
+    compile(&reference, "Main.lean", false);
+    let reference_ir = decode_executable_ir(&std::fs::read(reference.join("Main.ir")).unwrap());
+
+    let mut built = compiled(&[("Main", source)]);
+    let mut compile_only = executable_ir_limits();
+    compile_only.execution.vm.max_steps = 0;
+    let encoded = built.artifacts[0]
+        .compile_ir(compile_only)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let native_ir = decode_executable_ir(&encoded.bytes);
+    let extern_shape = |module: &fln_olean::ir::IrModule| {
+        let IrDecl::Extern {
+            params,
+            result,
+            entries,
+            ..
+        } = module
+            .decls
+            .iter()
+            .find(|declaration| declaration.name() == &name("logical"))
+            .unwrap()
+        else {
+            panic!("the external entry must take precedence over its logical replacement");
+        };
+        (
+            params
+                .iter()
+                .map(|parameter| (parameter.ty.clone(), parameter.borrow))
+                .collect::<Vec<_>>(),
+            result.clone(),
+            entries.clone(),
+        )
+    };
+    assert_eq!(extern_shape(&native_ir), extern_shape(&reference_ir));
+    let native = directory.join("native");
+    std::fs::create_dir_all(&native).unwrap();
+    let artifact = &built.artifacts[0];
+    let companions = artifact.companions.as_ref().unwrap();
+    std::fs::write(native.join("Main.olean"), &artifact.bytes).unwrap();
+    std::fs::write(native.join("Main.olean.server"), &companions.server).unwrap();
+    std::fs::write(native.join("Main.olean.private"), &companions.private).unwrap();
+    std::fs::write(native.join("Main.ir"), &encoded.bytes).unwrap();
+
+    // No provider source exists in the native directory. The consumer must
+    // obtain its calling conventions from the emitted logical/IR artifact family.
+    let consumer = concat!(
+        "module\npublic import Main\n",
+        "public def direct (x y : Value) : Value := logical x y\n",
+        "@[noinline] public def applyValue (f : Value -> Value) ",
+        "(x : Value) : Value := f x\n",
+        "public def partialCall (x : Value) : Value := ",
+        "applyValue (logical Value.left) x\n",
+    );
+    for directory in [&reference, &native] {
+        std::fs::write(directory.join("Consumer.lean"), consumer).unwrap();
+        compile(directory, "Consumer.lean", true);
+        let consumer_ir =
+            decode_executable_ir(&std::fs::read(directory.join("Consumer.ir")).unwrap());
+        let IrDecl::Function { body, .. } = consumer_ir
+            .decls
+            .iter()
+            .find(|declaration| declaration.name() == &name("direct"))
+            .unwrap()
+        else {
+            panic!("fresh consumer must compile the direct call");
+        };
+        assert!(body.bodies().into_iter().any(|body| {
+            body.stmts.iter().any(|statement| {
+                matches!(statement,
+                    IrStmt::VDecl { expr: IrExpr::Fap { function, args }, .. }
+                        if function == &name("logical") && args.len() == 2)
+            })
+        }));
+        let emitted_c = std::fs::read_to_string(directory.join("Consumer.c")).unwrap();
+        assert!(
+            emitted_c.lines().any(|line| {
+                line.contains("= fln_foreign_value(")
+                    || line.trim_start().starts_with("return fln_foreign_value(")
+            }),
+            "fresh C emission must contain an external call, not merely its prototype"
+        );
+    }
+}
+
 #[test]
 fn unsupported_replacement_exports_leave_all_companions_unchanged() {
     let cases = [
@@ -1557,17 +2136,6 @@ fn unsupported_replacement_exports_leave_all_companions_unchanged() {
             )
             .to_owned(),
             "private intermediate executable replacement is not exported",
-        ),
-        (
-            concat!(
-                "module\nprelude\n",
-                "public inductive Value where | left | right\n",
-                "private unsafe def runtime (x y : Value) : Value := y\n",
-                "@[extern \"foreign_logical\", implemented_by runtime] ",
-                "public def logical (x y : Value) : Value := x\n",
-            )
-            .to_owned(),
-            "source export with both an extern and an executable replacement",
         ),
         (
             format!(

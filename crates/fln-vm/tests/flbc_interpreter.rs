@@ -8284,7 +8284,7 @@ fn managerless_base_io_composition_refuses_overapplication_and_retains_partial_c
                     outcome,
                     Outcome::Complete(VmExit::Refused {
                         refusal: VmRefusal::MalformedClosure {
-                            reason: "task composition continuation requires payload and world parameters",
+                            reason: "task composition continuation parameters are absent",
                         },
                         usage,
                     }) if usage.peak_stack_depth == 1
@@ -8658,6 +8658,7 @@ fn internal_thunk_and_task_application_bind_argument_ownership_before_entry() {
             ],
         ),
     ]);
+    // A retained heap payload may be borrowed, but cannot be relabeled as a scalar.
     let map = validated(vec![
         function(
             0,
@@ -8689,7 +8690,7 @@ fn internal_thunk_and_task_application_bind_argument_ownership_before_entry() {
         ),
         function_with_ownership(
             1,
-            vec![ArgumentOwnership::Borrowed],
+            vec![ArgumentOwnership::Scalar],
             1,
             vec![Instruction::Return { src: r(0) }],
         ),
@@ -8753,7 +8754,7 @@ fn internal_thunk_and_task_application_bind_argument_ownership_before_entry() {
         (
             "Task.map",
             map,
-            ArgumentOwnership::Borrowed,
+            ArgumentOwnership::Scalar,
             ArgumentOwnership::Owned,
         ),
         (

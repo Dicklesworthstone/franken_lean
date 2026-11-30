@@ -116,10 +116,13 @@ struct Writer {
 }
 
 impl Writer {
-    fn declarations(&mut self, declarations: &[IrDecl]) -> Result<Vec<Obj>> {
+    fn declarations<'a>(
+        &mut self,
+        declarations: impl IntoIterator<Item = &'a IrDecl>,
+    ) -> Result<Vec<Obj>> {
         let mut seen = BTreeSet::new();
         let mut objects = Vec::new();
-        let mut ordered: Vec<_> = declarations.iter().collect();
+        let mut ordered: Vec<_> = declarations.into_iter().collect();
         ordered.sort_by(|a, b| a.name().quick_cmp(b.name()));
         for declaration in ordered {
             if !seen.insert(declaration.name()) {
@@ -878,8 +881,8 @@ pub(crate) struct EncodedDeclarations {
     pub bytes: u64,
 }
 
-pub(crate) fn encode_declaration_objects(
-    declarations: &[IrDecl],
+pub(crate) fn encode_declaration_objects<'a>(
+    declarations: impl IntoIterator<Item = &'a IrDecl>,
     budget: WriteBudget,
 ) -> std::result::Result<EncodedDeclarations, WriteError> {
     let max_nodes = IrWriteLimits::default().max_nodes;

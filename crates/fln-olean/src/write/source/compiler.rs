@@ -2,10 +2,11 @@
 //!
 //! `LCNF/PhaseExt.lean::impureSigExt` stores monomorphic signatures, while
 //! `IR/CompilerM.lean::declMapExt` stores opaque headers for ordinary compiled
-//! declarations and complete executable bodies for the selected meta closure.
+//! declarations, exact extern bindings and extern boxed adapters, and complete
+//! executable bodies for the selected meta closure.
 //! Both maps are binary-searched in `Name.quickLt` order.
 use super::*;
-use crate::ir::{IrDecl, IrParam, IrType};
+use crate::ir::{IrBody, IrDecl, IrExpr, IrExternEntry, IrParam, IrStmt, IrTerminal, IrType};
 use crate::ir_format as ir;
 
 mod data;
@@ -20,6 +21,9 @@ pub struct CompilerSignature {
     pub params: Vec<IrParam>,
     pub result: IrType,
     pub safe: bool,
+    /// Exact extern interface or its generated boxed adapter. Ordinary source
+    /// functions keep `None`, which emits an opaque header without their body.
+    pub declaration: Option<IrDecl>,
 }
 
 impl CompilerSignature {
@@ -45,7 +49,37 @@ impl CompilerSignature {
             params: params.clone(),
             result: result.clone(),
             safe,
+            declaration: matches!(declaration, IrDecl::Extern { .. }).then(|| declaration.clone()),
         }
+    }
+
+    /// Retain the pin's eager boxed adapter together with its extern owner.
+    /// The writer checks the exact signature and matching extern parent before
+    /// accepting a body; this constructor does not grant execution authority.
+    pub fn from_extern_ir(declaration: &IrDecl, safe: bool) -> Self {
+        let mut signature = Self::from_ir(declaration, safe);
+        if matches!(declaration, IrDecl::Function { .. }) {
+            signature.declaration = Some(declaration.clone());
+        }
+        signature
+    }
+
+    fn matches_ir(&self, declaration: &IrDecl) -> bool {
+        let (name, params, result) = match declaration {
+            IrDecl::Extern {
+                name,
+                params,
+                result,
+                ..
+            }
+            | IrDecl::Function {
+                name,
+                params,
+                result,
+                ..
+            } => (name, params, result),
+        };
+        name == &self.name && params == &self.params && result == &self.result
     }
 }
 
@@ -73,6 +107,19 @@ fn carrier(ty: &IrType) -> WResult<(&'static str, u8)> {
     })
 }
 
+fn charge_validation_work(work: &mut u64, amount: usize) -> WResult<()> {
+    let limit = crate::ir::write::IrWriteLimits::default().max_nodes;
+    *work = (*work).saturating_add(u64::try_from(amount).unwrap_or(u64::MAX));
+    if *work > limit {
+        return Err(WriteError::Budget {
+            resource: WriteResource::IrNodes,
+            limit,
+            attempted: *work,
+        });
+    }
+    Ok(())
+}
+
 impl Encoder {
     fn compiler_type(&mut self, ty: &IrType) -> WResult<Obj> {
         let (name, _) = carrier(ty)?;
@@ -88,6 +135,58 @@ impl Encoder {
         let name = self.name(&Name::from_components(key.split('.')))?;
         let entries = self.array(entries)?;
         self.ctor(0, vec![name, entries], &[])
+    }
+
+    // The retained source extern adapters have one straight-line call path.
+    // Validate this profile before duplicate-payload equality, so equality can
+    // never recursively descend through nested bodies or aggregate IR types.
+    // General selected meta bodies continue through the iterative IR writer.
+    fn extern_adapter_body(&self, body: &IrBody, work: &mut u64) -> WResult<()> {
+        self.source_array_bound(body.stmts.len())?;
+        charge_validation_work(work, body.stmts.len())?;
+        for statement in &body.stmts {
+            match statement {
+                IrStmt::VDecl { ty, expr, .. } => {
+                    carrier(ty)?;
+                    match expr {
+                        IrExpr::Box { ty, .. } => {
+                            carrier(ty)?;
+                        }
+                        IrExpr::Ctor { args, .. }
+                        | IrExpr::Reuse { args, .. }
+                        | IrExpr::Fap { args, .. }
+                        | IrExpr::Pap { args, .. }
+                        | IrExpr::Ap { args, .. } => charge_validation_work(work, args.len())?,
+                        IrExpr::Lit(crate::ir::IrLit::Str(text)) => {
+                            charge_validation_work(work, text.len())?;
+                        }
+                        IrExpr::Lit(crate::ir::IrLit::Num(crate::ir::IrNat::Big(limbs))) => {
+                            charge_validation_work(work, limbs.len())?;
+                        }
+                        _ => {}
+                    }
+                }
+                IrStmt::SSet { ty, .. } => {
+                    carrier(ty)?;
+                }
+                IrStmt::JDecl { .. } => {
+                    return Err(WriteError::Unsupported {
+                        what: "nested extern boxed adapter body",
+                    });
+                }
+                _ => {}
+            }
+        }
+        match body.terminal.as_ref() {
+            IrTerminal::Case { .. } => {
+                return Err(WriteError::Unsupported {
+                    what: "nested extern boxed adapter body",
+                });
+            }
+            IrTerminal::Jmp { args, .. } => charge_validation_work(work, args.len())?,
+            _ => {}
+        }
+        Ok(())
     }
 
     pub(super) fn compiler_blocks(
@@ -113,12 +212,65 @@ impl Encoder {
                 what: "anonymous or duplicate compiler signature",
             });
         }
+        // Preserve selected meta code and runtime extern interfaces in one
+        // declaration map. Each selected name must have one exact meaning.
+        let mut embedded = std::collections::BTreeMap::new();
+        let mut validation_work = 0u64;
+        charge_validation_work(&mut validation_work, sorted.len())?;
+        for row in &sorted {
+            self.source_array_bound(row.params.len())?;
+            charge_validation_work(&mut validation_work, row.params.len())?;
+            carrier(&row.result)?;
+            for parameter in &row.params {
+                carrier(&parameter.ty)?;
+            }
+            if let Some(declaration) = &row.declaration {
+                if !row.matches_ir(declaration) {
+                    return Err(WriteError::Contract {
+                        what: "retained IR declaration disagrees with compiler signature",
+                    });
+                }
+                if let IrDecl::Extern { entries, .. } = declaration {
+                    self.source_array_bound(entries.len())?;
+                    charge_validation_work(&mut validation_work, entries.len())?;
+                    for entry in entries {
+                        match entry {
+                            IrExternEntry::Standard { function, .. } => {
+                                charge_validation_work(&mut validation_work, function.len())?;
+                            }
+                            IrExternEntry::Inline { pattern, .. } => {
+                                charge_validation_work(&mut validation_work, pattern.len())?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let IrDecl::Function { body, .. } = declaration {
+                    self.extern_adapter_body(body, &mut validation_work)?;
+                    let parent = row.name.parent();
+                    let owner = sorted
+                        .binary_search_by(|owner| owner.name.quick_cmp(&parent))
+                        .ok()
+                        .map(|index| sorted[index]);
+                    if !matches!(row.name.leaf_view(), LeafView::Str("_boxed"))
+                        || !owner.is_some_and(|owner| {
+                            matches!(owner.declaration.as_ref(), Some(IrDecl::Extern { .. }))
+                                && !owner.params.is_empty()
+                        })
+                    {
+                        return Err(WriteError::Contract {
+                            what: "retained compiler body is not an extern boxed adapter",
+                        });
+                    }
+                }
+                embedded.insert(declaration.name(), declaration);
+            }
+        }
         self.source_array_bound(meta_ir.len())?;
-        let mut meta = std::collections::BTreeMap::new();
+        charge_validation_work(&mut validation_work, meta_ir.len())?;
+        let mut meta = std::collections::BTreeSet::new();
         for declaration in meta_ir {
-            if declaration.name().is_anonymous()
-                || meta.insert(declaration.name(), declaration).is_some()
-            {
+            if declaration.name().is_anonymous() || !meta.insert(declaration.name()) {
                 return Err(WriteError::Contract {
                     what: "anonymous or duplicate embedded meta declaration",
                 });
@@ -130,14 +282,21 @@ impl Encoder {
                 });
             };
             let signature = sorted[index];
-            if CompilerSignature::from_ir(declaration, signature.safe) != *signature {
+            if !signature.matches_ir(declaration) {
                 return Err(WriteError::Contract {
                     what: "embedded meta declaration differs from its compiler signature",
                 });
             }
+            if let Some(previous) = embedded.insert(declaration.name(), declaration)
+                && previous != declaration
+            {
+                return Err(WriteError::Contract {
+                    what: "embedded meta declaration conflicts with retained extern IR",
+                });
+            }
         }
         let encoded = crate::ir::write::encode_declaration_objects(
-            meta_ir,
+            embedded.values().copied(),
             WriteBudget {
                 max_objects: self.budget.max_objects - self.objects,
                 max_bytes: self.budget.max_bytes - self.bytes,
@@ -164,10 +323,10 @@ impl Encoder {
         })?;
         self.objects += encoded.objects;
         self.bytes += encoded.bytes;
-        let mut ordered_meta: Vec<_> = meta.into_keys().collect();
-        ordered_meta.sort_by(|left, right| left.quick_cmp(right));
-        let mut encoded_meta: std::collections::BTreeMap<_, _> =
-            ordered_meta.into_iter().zip(encoded.declarations).collect();
+        let mut ordered: Vec<_> = embedded.into_keys().collect();
+        ordered.sort_by(|left, right| left.quick_cmp(right));
+        let mut encoded_declarations: std::collections::BTreeMap<_, _> =
+            ordered.into_iter().zip(encoded.declarations).collect();
         let mut signatures = Vec::with_capacity(sorted.len());
         let mut headers = Vec::with_capacity(sorted.len());
         for row in sorted {
@@ -196,7 +355,7 @@ impl Encoder {
                 scalars[ir::LCNF_PARAM_BORROW_SCALAR] = u8::from(param.borrow);
                 params.push(self.ctor(0, fields, &scalars)?);
 
-                if !encoded_meta.contains_key(&row.name) {
+                if !encoded_declarations.contains_key(&row.name) {
                     let mut fields = (0..ir::PARAM_POINTERS)
                         .map(|_| Obj::mk_nat(0))
                         .collect::<Vec<_>>();
@@ -223,7 +382,7 @@ impl Encoder {
             scalars[ir::LCNF_SIGNATURE_SAFE_SCALAR] = u8::from(row.safe);
             signatures.push(self.ctor(0, fields, &scalars)?);
 
-            if let Some(body) = encoded_meta.remove(&row.name) {
+            if let Some(body) = encoded_declarations.remove(&row.name) {
                 headers.push(body);
                 continue;
             }

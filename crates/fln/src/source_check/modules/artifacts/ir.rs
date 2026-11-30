@@ -386,10 +386,13 @@ impl SourceModuleArtifact {
     /// declaration-only constants, tagged auxiliary recursors and exactly
     /// reconstructed logical inductive auxiliaries need no standalone
     /// executable entries; explicit
-    /// `noncomputable` definitions are omitted as at the pin. An `implemented_by`
-    /// owner has no executable entry: its owned implementation is compiled under
-    /// its own name and calling convention. The implementation's compiler
-    /// signatures may be exported without exposing its logical declaration.
+    /// `noncomputable` definitions are omitted as at the pin. A checked extern
+    /// declaration retains its native signature and attribute entries without
+    /// compiling or evaluating its logical body. Externs take precedence over
+    /// `implemented_by`; other replacement owners have no executable entry and
+    /// their owned implementations compile under their own names and conventions.
+    /// An implementation's compiler signatures may be exported without exposing
+    /// its logical declaration.
     /// Ordinary `.olean` compilation does not require this facet.
     pub fn compile_ir(
         &mut self,
@@ -464,9 +467,10 @@ impl SourceModuleArtifact {
                 ImplementedByReadError::Registry(ImplementedByError::Limit) => {
                     limit("public executable replacement metadata")
                 }
-                ImplementedByReadError::Registry(_) => {
-                    refuse(&input.name, "invalid public executable replacement metadata")
-                }
+                ImplementedByReadError::Registry(_) => refuse(
+                    &input.name,
+                    "invalid public executable replacement metadata",
+                ),
             }
         })?;
         let externs = fln_elab::externs::ExternTable::read_metered(
@@ -520,6 +524,7 @@ impl SourceModuleArtifact {
             }
         }
         let mut public_signatures = Vec::new();
+        let mut signatures = Vec::new();
         for constant in &input.constants {
             let mut compiler_limits = limits.compiler;
             compiler_limits.max_work = compiler_limits
@@ -530,11 +535,13 @@ impl SourceModuleArtifact {
             // unfolded into callers, not separately scheduled source exports.
             // Only validated generator/importer tags grant this exemption; a
             // user function named recOn or casesOn still requires executable IR.
-            if auxiliary_recursors.contains(constant.name()) {
+            let is_extern = externs.get(constant.name()).is_some();
+            if !is_extern && auxiliary_recursors.contains(constant.name()) {
                 continue;
             }
             if matches!(constant, ConstantInfo::Defn(_) | ConstantInfo::Opaque(_))
                 || replacements.get(constant.name()).is_some()
+                || is_extern
             {
                 let mut ingress = limits.execution.ingress;
                 ingress.max_nodes = ingress
@@ -565,27 +572,22 @@ impl SourceModuleArtifact {
                     continue;
                 }
             }
-            if replacements.get(constant.name()).is_some() {
-                // LCNF gives externs precedence over implemented_by after
-                // omitting irrelevant declarations. Do not silently discard
-                // an executable extern until this facet can emit it.
-                if externs.get(constant.name()).is_some() {
-                    return Err(refuse(
-                        constant.name(),
-                        "source export with both an extern and an executable replacement",
-                    ));
-                }
+            // LCNF.shouldGenerateCode and ToDecl select extern metadata before
+            // implemented_by, auxiliary-recursors or logical body eligibility.
+            // The target still owns its independently scheduled executable entry.
+            if !is_extern && replacements.get(constant.name()).is_some() {
                 // Resolve in the actual checked public world, including
                 // imports. A validation witness can authorize a hidden target
                 // without publishing an intermediate replacement edge. Such a
                 // chain would call omitted code downstream, even when its
                 // hidden intermediate belongs to a different module.
                 if input.public_environment.contains(constant.name()) {
-                    let implementation = replacements
-                        .implementation(constant.name())
-                        .ok_or_else(|| {
-                            refuse(constant.name(), "unresolved executable replacement")
-                        })?;
+                    let implementation =
+                        replacements
+                            .implementation(constant.name())
+                            .ok_or_else(|| {
+                                refuse(constant.name(), "unresolved executable replacement")
+                            })?;
                     if public_replacements.implementation(constant.name()) != Some(implementation) {
                         return Err(refuse(
                             constant.name(),
@@ -618,18 +620,21 @@ impl SourceModuleArtifact {
             if noncomputable.contains(constant.name()) {
                 continue;
             }
-            if logical_inductive_auxiliary(input, constant, compiler_limits).map_err(|error| {
-                SourceModuleIrError::Compile {
-                    module: input.name.clone(),
-                    declaration: constant.name().clone(),
-                    error: Box::new(DefinitionCompileError::Ir(error)),
-                }
-            })? {
+            if !is_extern
+                && logical_inductive_auxiliary(input, constant, compiler_limits).map_err(
+                    |error| SourceModuleIrError::Compile {
+                        module: input.name.clone(),
+                        declaration: constant.name().clone(),
+                        error: Box::new(DefinitionCompileError::Ir(error)),
+                    },
+                )?
+            {
                 continue;
             }
-            if matches!(constant,
-                ConstantInfo::Defn(definition)
-                    if definition.safety == fln_env::constants::DefinitionSafety::Partial)
+            if !is_extern
+                && matches!(constant,
+                    ConstantInfo::Defn(definition)
+                        if definition.safety == fln_env::constants::DefinitionSafety::Partial)
                 && local_names.contains(&constant.name().parent())
                 && !noncomputable.contains(&constant.name().parent())
                 && crate::ir::is_checked_recursive_companion(
@@ -649,22 +654,34 @@ impl SourceModuleArtifact {
                 // by runtime preparation, not emitted as an unsafe source API.
                 continue;
             }
-            match constant {
-                ConstantInfo::Defn(_) | ConstantInfo::Opaque(_) => {}
-                ConstantInfo::Thm(_)
-                | ConstantInfo::Axiom(_)
-                | ConstantInfo::Quot(_)
-                | ConstantInfo::Induct(_)
-                | ConstantInfo::Ctor(_)
-                | ConstantInfo::Rec(_) => continue,
+            if !is_extern {
+                match constant {
+                    ConstantInfo::Defn(_) | ConstantInfo::Opaque(_) => {}
+                    ConstantInfo::Thm(_)
+                    | ConstantInfo::Axiom(_)
+                    | ConstantInfo::Quot(_)
+                    | ConstantInfo::Induct(_)
+                    | ConstantInfo::Ctor(_)
+                    | ConstantInfo::Rec(_) => continue,
+                }
             }
-            let compiled = crate::ir::compile_checked_source_definition(
-                &input.engine,
-                constant.name(),
-                &input.options,
-                limits.execution,
-                compiler_limits,
-            )
+            let compiled = if is_extern {
+                crate::ir::compile_checked_source_extern(
+                    &input.engine,
+                    constant.name(),
+                    &input.options,
+                    limits.execution,
+                    compiler_limits,
+                )
+            } else {
+                crate::ir::compile_checked_source_definition(
+                    &input.engine,
+                    constant.name(),
+                    &input.options,
+                    limits.execution,
+                    compiler_limits,
+                )
+            }
             .map_err(|error| SourceModuleIrError::Compile {
                 module: input.name.clone(),
                 declaration: constant.name().clone(),
@@ -704,9 +721,15 @@ impl SourceModuleArtifact {
                 // Export the source-facing ABI and its generated adapters.
                 // A replacement target's compiler signatures are public even
                 // when its source declaration remains private.
+                let signature = if is_extern {
+                    CompilerSignature::from_extern_ir(&declaration, false)
+                } else {
+                    CompilerSignature::from_ir(&declaration, false)
+                };
                 if public_names.contains(constant.name()) {
-                    public_signatures.push(CompilerSignature::from_ir(&declaration, false));
+                    public_signatures.push(signature.clone());
                 }
+                signatures.push(signature);
                 module.decls.push(declaration);
             }
         }
@@ -741,11 +764,6 @@ impl SourceModuleArtifact {
             module: input.name.clone(),
             error,
         })?;
-        let signatures: Vec<_> = module
-            .decls
-            .iter()
-            .map(|declaration| CompilerSignature::from_ir(declaration, false))
-            .collect();
         let mut budget = limits.writer.container;
         budget.max_bytes = budget
             .max_bytes

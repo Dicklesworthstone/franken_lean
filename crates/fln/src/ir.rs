@@ -28,8 +28,8 @@
 use fln_comp::{fir, flbc};
 use fln_core::name::Name;
 use fln_olean::ir::{
-    IrAlt, IrArg, IrBody, IrCtorInfo, IrDecl, IrExpr, IrLit, IrModule, IrNat, IrParam, IrStmt,
-    IrTerminal, IrType,
+    IrAlt, IrArg, IrBody, IrCtorInfo, IrDecl, IrExpr, IrExternEntry, IrLit, IrModule, IrNat,
+    IrParam, IrStmt, IrTerminal, IrType,
 };
 use fln_olean::write::source::CompilerData;
 
@@ -1147,14 +1147,19 @@ fn source_scalar_box(ty: &IrType) -> Option<IrType> {
 }
 
 fn boxed_wrapper(declaration: &IrDecl, meter: &mut Budget) -> Result<IrDecl> {
-    let IrDecl::Function {
-        name,
-        params,
-        result,
-        ..
-    } = declaration
-    else {
-        return Err(invariant("native function"));
+    let (name, params, result) = match declaration {
+        IrDecl::Function {
+            name,
+            params,
+            result,
+            ..
+        }
+        | IrDecl::Extern {
+            name,
+            params,
+            result,
+            ..
+        } => (name, params, result),
     };
     meter.charge(params.len().saturating_mul(3).saturating_add(1))?;
     let mut next = params.len() as u64 + 1;
@@ -1189,7 +1194,7 @@ fn boxed_wrapper(declaration: &IrDecl, meter: &mut Budget) -> Result<IrDecl> {
     for p in params {
         // The boxed adapter owns float inputs, while its native scalar callee
         // only reads their payloads. Release those owners after the call.
-        if p.borrow || source_scalar_box(&p.ty) == Some(IrType::Object) {
+        if p.borrow || p.ty == IrType::Erased || source_scalar_box(&p.ty) == Some(IrType::Object) {
             stmts.push(IrStmt::Dec {
                 x: p.x,
                 n: 1,
@@ -3182,7 +3187,7 @@ fn source_signature(
 
 /// ExplicitBoxing.requiresBoxedVersion at the pin: scalar values, borrowed
 /// parameters and void slots need an owned object bridge, as do over-wide
-/// closures. The checked source path refuses extern implementations. Float and
+/// closures. Extern exports always box non-nullary entries instead. Float and
 /// Float32 require owned object boxes; UInt8 uses Tagged, which is already boxed.
 fn requires_source_boxed(params: &[IrParam], result: &IrType, inferred: bool) -> bool {
     (!params.is_empty()
@@ -3658,6 +3663,229 @@ fn recursive_source_wrapper(
     }
     definition.value = value;
     Ok(arity)
+}
+
+/// Export an admitted extern's header without inspecting or compiling its
+/// logical body. The pin schedules externs before executable replacements and
+/// emits their original telescope, including erased slots and explicit borrow
+/// annotations. Arbitrary foreign symbols remain interface data; this does not
+/// grant the native evaluator permission to call them.
+pub(crate) fn compile_checked_source_extern(
+    engine: &crate::Engine,
+    name: &Name,
+    options: &fln_core::options::KVMap,
+    engine_limits: crate::EngineExecutionLimits,
+    limits: CompileLimits,
+) -> std::result::Result<fln_core::outcome::Outcome<IrModule>, DefinitionCompileError> {
+    use fln_core::expr::ExprNode;
+    use fln_core::outcome::Outcome;
+    use fln_elab::externs::{
+        ExternEntry, ExternError, ExternReadError, ExternTable, tagged_return,
+    };
+
+    let environment = engine.environment();
+    let mut meter = Budget(limits.max_work);
+    meter.charge(1).map_err(DefinitionCompileError::Ir)?;
+    let constant = environment
+        .find(name)
+        .ok_or_else(|| DefinitionCompileError::Ir(unsupported("unadmitted source extern")))?;
+    let externs =
+        ExternTable::read_metered(environment, |work| meter.charge(work)).map_err(|error| {
+            DefinitionCompileError::Ir(match error {
+                ExternReadError::Budget(error) => error,
+                ExternReadError::Registry(ExternError::Limit) => CompileError::Limit,
+                _ => unsupported("invalid source extern metadata"),
+            })
+        })?;
+    let external_entries = externs.get(name).ok_or_else(|| {
+        DefinitionCompileError::Ir(unsupported("source export without an extern binding"))
+    })?;
+    for journal in [
+        fln_elab::noncomputable::journal_name(),
+        tagged_return::journal_name(),
+    ] {
+        if let Some(state) = environment.extension(&journal) {
+            meter
+                .charge(state.len())
+                .map_err(DefinitionCompileError::Ir)?;
+            for entry in state.entries() {
+                meter
+                    .charge(entry.payload.len().saturating_add(1))
+                    .map_err(DefinitionCompileError::Ir)?;
+            }
+        }
+    }
+    let noncomputable = fln_elab::noncomputable::read(environment).map_err(|error| {
+        DefinitionCompileError::Ir(match error {
+            fln_elab::noncomputable::NoncomputableError::Limit => CompileError::Limit,
+            _ => unsupported("invalid source noncomputable metadata"),
+        })
+    })?;
+    if noncomputable.contains(name) {
+        return Err(DefinitionCompileError::Ir(unsupported(
+            "noncomputable source extern",
+        )));
+    }
+    let compilation_tags = tagged_return::read_compilations(environment).map_err(|error| {
+        DefinitionCompileError::Ir(match error {
+            tagged_return::Error::Limit => CompileError::Limit,
+            _ => unsupported("invalid source tagged-return metadata"),
+        })
+    })?;
+    // Persistent tags may be added after the pin has compiled a declaration.
+    // Use the source driver's chronological snapshot, never the final tag set.
+    let tagged = *compilation_tags.get(name).ok_or_else(|| {
+        DefinitionCompileError::Ir(unsupported(
+            "source extern without compilation-time metadata",
+        ))
+    })?;
+    let original_type = &constant.constant_val().type_;
+    let normalized_type = normalized_source_type(
+        original_type,
+        environment,
+        engine_limits.ingress,
+        &mut meter,
+    )
+    .map_err(DefinitionCompileError::Ir)?;
+    let mut ingress = engine_limits.ingress;
+    ingress.max_nodes = ingress
+        .max_nodes
+        .min(usize::try_from(meter.0).unwrap_or(usize::MAX));
+    let (borrowing, work) = crate::runtime::Preparation::new(environment, ingress)
+        .with_kernel_budget(engine_limits.kernel)
+        .source_parameter_borrowing(original_type)
+        .map_err(|error| {
+            DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error))
+        })?;
+    meter.charge(work).map_err(DefinitionCompileError::Ir)?;
+    ingress.max_nodes = ingress
+        .max_nodes
+        .min(usize::try_from(meter.0).unwrap_or(usize::MAX));
+    let (erasures, work) = crate::runtime::Preparation::new(environment, ingress)
+        .with_kernel_budget(engine_limits.kernel)
+        .source_parameter_erasures(&normalized_type)
+        .map_err(|error| {
+            DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error))
+        })?;
+    meter.charge(work).map_err(DefinitionCompileError::Ir)?;
+    ingress.max_nodes = ingress
+        .max_nodes
+        .min(usize::try_from(meter.0).unwrap_or(usize::MAX));
+    let signature_runtime = engine.runtime_environment(ingress).map_err(|error| {
+        DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error))
+    })?;
+    let ignore_borrow = options.get_bool(
+        &Name::from_components(["compiler", "ignoreBorrowAnnotation"]),
+        false,
+    );
+    let compiled = (|| -> Result<IrModule> {
+        let mut params = Vec::new();
+        let mut constructor_fields = Vec::new();
+        let mut cursor = &normalized_type;
+        let mut result = loop {
+            meter.charge(1)?;
+            match cursor.node() {
+                ExprNode::ForallE {
+                    binder_type, body, ..
+                } => {
+                    let index = params.len();
+                    let erased = *erasures
+                        .get(index)
+                        .ok_or_else(|| invariant("extern erasure telescope"))?;
+                    let borrow = *borrowing
+                        .get(index)
+                        .ok_or_else(|| invariant("extern borrowing telescope"))?
+                        && !ignore_borrow;
+                    let ty = if erased {
+                        IrType::Erased
+                    } else {
+                        source_carrier(
+                            binder_type,
+                            &signature_runtime.environment,
+                            ingress,
+                            &mut constructor_fields,
+                            &mut meter,
+                        )?
+                    };
+                    params
+                        .try_reserve(1)
+                        .map_err(|_| CompileError::Allocation)?;
+                    params.push(IrParam {
+                        x: index as u64 + 1,
+                        borrow,
+                        ty,
+                    });
+                    cursor = body;
+                }
+                ExprNode::MData { expr, .. } => cursor = expr,
+                _ => {
+                    break source_carrier(
+                        cursor,
+                        &signature_runtime.environment,
+                        ingress,
+                        &mut constructor_fields,
+                        &mut meter,
+                    )?;
+                }
+            }
+        };
+        if params.len() != erasures.len() || params.len() != borrowing.len() {
+            return Err(invariant("extern source telescope arity"));
+        }
+        if tagged {
+            if source_scalar_box(&result).is_some() {
+                return Err(unsupported("tagged-return extern with a scalar result"));
+            }
+            result = IrType::Tagged;
+        }
+        meter.charge(external_entries.len())?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(external_entries.len())
+            .map_err(|_| CompileError::Allocation)?;
+        for entry in external_entries {
+            entries.push(match entry {
+                ExternEntry::Adhoc { backend } => IrExternEntry::Adhoc {
+                    backend: backend.clone(),
+                },
+                ExternEntry::Inline { backend, pattern } => IrExternEntry::Inline {
+                    backend: backend.clone(),
+                    pattern: pattern.clone(),
+                },
+                ExternEntry::Standard { backend, symbol } => IrExternEntry::Standard {
+                    backend: backend.clone(),
+                    function: symbol.clone(),
+                },
+                ExternEntry::Opaque => IrExternEntry::Opaque,
+            });
+        }
+        let declaration = IrDecl::Extern {
+            name: name.clone(),
+            params,
+            result,
+            entries,
+        };
+        let mut declarations = Vec::new();
+        declarations
+            .try_reserve_exact(2)
+            .map_err(|_| CompileError::Allocation)?;
+        // Unlike ordinary definitions, every non-nullary extern gets an owned
+        // boxed adapter, even when the entire unboxed telescope is object-valued.
+        // Its body is never analyzed for reduced arity or inferred borrowing.
+        if !borrowing.is_empty() {
+            declarations.push(boxed_wrapper(&declaration, &mut meter)?);
+        }
+        declarations.push(declaration);
+        declarations.sort_by(|a, b| a.name().quick_cmp(b.name()));
+        let module = IrModule {
+            decls: declarations,
+            ..IrModule::default()
+        };
+        validate_module(&module, &meter)?;
+        Ok(module)
+    })()
+    .map_err(DefinitionCompileError::Ir)?;
+    Ok(Outcome::Complete(compiled))
 }
 
 /// Compile an exact safe or unsafe definition, or a safe opaque body, from a
