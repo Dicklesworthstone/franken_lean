@@ -4,44 +4,10 @@ use super::*;
 use crate::imported_ir::EntryArgument;
 
 const OPERATIONS: [&str; 38] = [
-    "add",
-    "sub",
-    "mul",
-    "div",
-    "neg",
-    "beq",
-    "decLe",
-    "decLt",
-    "ofBits",
-    "toBits",
-    "abs",
-    "sqrt",
-    "ceil",
-    "floor",
-    "round",
-    "sin",
-    "cos",
-    "tan",
-    "asin",
-    "acos",
-    "atan",
-    "sinh",
-    "cosh",
-    "tanh",
-    "asinh",
-    "acosh",
-    "atanh",
-    "exp",
-    "exp2",
-    "log",
-    "log2",
-    "log10",
-    "cbrt",
-    "pow",
-    "atan2",
-    "isNaN",
-    "isFinite",
-    "isInf",
+    "add", "sub", "mul", "div", "neg", "beq", "decLe", "decLt", "ofBits", "toBits", "abs", "sqrt",
+    "ceil", "floor", "round", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh",
+    "asinh", "acosh", "atanh", "exp", "exp2", "log", "log2", "log10", "cbrt", "pow", "atan2",
+    "isNaN", "isFinite", "isInf",
 ];
 
 fn boxed_scalar(ty: &IrType) -> IrType {
@@ -389,11 +355,8 @@ fn boxed_float_classification_preserves_nan_infinities_and_signed_zero() {
             } else {
                 u64::from((input as f32).to_bits())
             };
-            for (operation, expected) in [
-                ("isNaN", nan),
-                ("isFinite", finite),
-                ("isInf", infinite),
-            ] {
+            for (operation, expected) in [("isNaN", nan), ("isFinite", finite), ("isInf", infinite)]
+            {
                 let compiled =
                     compiled_closure(family, operation, ty.clone(), IrType::UInt8, &[bits]);
                 assert_bits(&compiled, &IrType::UInt8, expected);

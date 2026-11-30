@@ -198,19 +198,13 @@ fn signed_word_closures_execute_boundary_arithmetic_and_reuse_each_capture() {
         for input in [1u64 << 31, 1u64 << 32, 1u64 << 40, 1u64 << 62] {
             let expected = signed_value(u128::from(input & mask), bits);
             let compiled =
-                compile_declarations(vec![program(family, "ofNat", &[input], false)])
-                    .unwrap();
+                compile_declarations(vec![program(family, "ofNat", &[input], false)]).unwrap();
             assert_nat(&compiled, &(2 * signed_encoding(expected)).to_string());
         }
         // A negative heap Int must truncate its two's-complement value,
         // rather than interpreting the magnitude as an unsigned Nat.
-        let compiled = compile_declarations(vec![program(
-            family,
-            "ofInt",
-            &[u64::MAX],
-            true,
-        )])
-        .unwrap();
+        let compiled =
+            compile_declarations(vec![program(family, "ofInt", &[u64::MAX], true)]).unwrap();
         assert_nat(&compiled, "4");
         assert!(matches!(
             compiled
