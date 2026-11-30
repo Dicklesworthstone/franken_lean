@@ -558,3 +558,44 @@ fn nullary_structure_recursor_computes_on_a_local_in_term_reflexivity() {
         );
     }
 }
+
+#[test]
+fn size_of_only_forces_fields_with_the_declared_unit_domain() {
+    let result = checked(
+        &engine(),
+        r#"
+        abbrev Unit : Type := PUnit.{1}
+        abbrev Unit.unit : Unit := PUnit.unit
+        inductive Deferred where
+          | run (next : PUnit.{1} → Nat)
+        class SizeOf (α : Sort u) where
+          sizeOf : α → Nat
+        instance : SizeOf (Unit → Nat) where
+          sizeOf f := f Unit.unit
+        deriving instance SizeOf for Deferred
+        theorem ignored (f : PUnit.{1} → Nat) : SizeOf.sizeOf (Deferred.run f) = 1 := rfl
+        inductive Forced where
+          | run (next : Unit → Nat)
+        theorem forced : SizeOf.sizeOf (Forced.run (fun _ => 9)) = 10 := rfl
+        set_option genSizeOfSpec false in
+        inductive Susp : Type 1 where
+          | done
+          | force (next : Unit → Susp)
+          | skip (next : PUnit.{2} → Susp)
+        theorem recForced : SizeOf.sizeOf (Susp.force (fun _ => Susp.done)) = 2 := rfl
+        theorem recSkipped (f : PUnit.{2} → Susp) : SizeOf.sizeOf (Susp.skip f) = 1 := rfl
+        "#,
+    );
+    for spec in ["Deferred.run.sizeOf_spec", "Forced.run.sizeOf_spec"] {
+        assert!(result.environment().contains(&n(spec)), "{spec}");
+    }
+    assert!(
+        result
+            .check_source_files(
+                &[b"theorem wrong : SizeOf.sizeOf (Deferred.run (fun _ => 9)) = 10 := rfl"],
+                &KVMap::new(),
+                SourceCheckLimits::new(limits()),
+            )
+            .is_err()
+    );
+}

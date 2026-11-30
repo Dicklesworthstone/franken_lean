@@ -382,12 +382,13 @@ impl Context {
             else {
                 return Ok(false);
             };
+            // The pin recognizes the written Unit domain. Unfolding the
+            // abbreviation here would also force fields written with PUnit.
             let is_unit_arrow = !body.has_loose_bvars()
                 && matches!(
                     binder_type.node(),
                     ExprNode::Const { name, .. }
                         if name == &Name::from_components(["Unit"])
-                            || name == &Name::from_components(["PUnit"])
                 );
             if is_unit_arrow {
                 current = body.clone();
@@ -408,7 +409,7 @@ impl Context {
             if !matches!(ty.node(), ExprNode::ForallE { .. }) {
                 return Ok(ih);
             }
-            let unit = Expr::const_(Name::from_components(["PUnit", "unit"]), vec![Level::one()]);
+            let unit = Expr::const_(Name::from_components(["Unit", "unit"]), Vec::new());
             ih = Expr::app(ih, unit);
         }
     }
