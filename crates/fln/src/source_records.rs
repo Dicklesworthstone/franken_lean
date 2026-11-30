@@ -667,8 +667,7 @@ impl Engine {
             ScopedCommandSyntax::Definition(parsed)
                 if fln_elab::source::is_theorem(parsed.syntax())
                     || (fln_elab::source::is_definition_body(parsed.syntax())
-                        && !fln_elab::source::partial::is_partial(parsed.syntax())
-                        && !fln_elab::source::partial::is_unsafe_definition(parsed.syntax()))
+                        && !fln_elab::source::partial::is_partial(parsed.syntax()))
                     || fln_elab::source::instance_registration(parsed.syntax())
                         .map_err(DefinitionFrontendError::Elaborate)
                         .map_err(EngineExecutionError::Frontend)?

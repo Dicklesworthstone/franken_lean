@@ -209,7 +209,9 @@ impl Engine {
     /// bodies still remain private: the public owner checks against their
     /// admitted signatures, while private replay retains their actual proofs.
     /// Executable replacements resolve without exporting even when the logical
-    /// body is exposed, as in the pin's `implementedByAttr.getParam`.
+    /// body is exposed, as in the pin's `implementedByAttr.getParam`. This also
+    /// applies to unsafe owners: both admissions retain their exact safety, and
+    /// ordinary references in the exposed body still use the public world.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn admit_exposed_public_candidate(
         &self,
