@@ -680,77 +680,117 @@ fn artifact_part_path(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// The Lean front door shares Lake's bounded, rollback-capable family writer.
-/// The requested file name never changes the checked module's logical name.
-pub(super) fn publish_lean_module(
-    mut artifact: fln::source_check::modules::SourceModuleArtifact,
-    path: &Path,
+/// Metadata may have a separate destination or be the only requested artifact.
+/// The requested file names never change the checked module's logical name.
+pub(super) fn publish_lean_artifacts(
+    artifact: Option<fln::source_check::modules::SourceModuleArtifact>,
+    olean: Option<&Path>,
+    metadata: Option<(&Path, Vec<u8>)>,
 ) -> Result<(), MultiplexerOutput> {
     let publish = || -> Result<(), Failure> {
-        let mut limits = fln::source_check::modules::SourceModuleIrLimits::new(
-            fln::EngineExecutionLimits::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
-        );
-        limits.writer.container.max_bytes = MAX_ARTIFACT_BYTES as u64;
-        let compiled = artifact.compile_ir(limits).map_err(|error| {
-            let (class, authority, _) = error.disposition();
-            Failure {
-                class,
-                authority,
-                detail: error.to_string(),
+        let family = match (artifact, olean) {
+            (Some(mut artifact), Some(_)) => {
+                let mut limits = fln::source_check::modules::SourceModuleIrLimits::new(
+                    fln::EngineExecutionLimits::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
+                );
+                limits.writer.container.max_bytes = MAX_ARTIFACT_BYTES as u64;
+                let compiled = artifact.compile_ir(limits).map_err(|error| {
+                    let (class, authority, _) = error.disposition();
+                    Failure {
+                        class,
+                        authority,
+                        detail: error.to_string(),
+                    }
+                })?;
+                let ir = match compiled {
+                    Outcome::Complete(encoded) => encoded.bytes,
+                    Outcome::Inconclusive(reason) => {
+                        return Err(Failure::new(
+                            "inconclusive",
+                            format!("module IR compilation exhausted its resources: {reason:?}"),
+                        ));
+                    }
+                    Outcome::InternalFault(fault) => {
+                        return Err(Failure::new(
+                            "internal-fault",
+                            format!("module IR compilation faulted: {fault:?}"),
+                        ));
+                    }
+                };
+                Some(ModuleArtifacts {
+                    exported: artifact.bytes,
+                    companions: artifact.companions.map(|parts| CompanionArtifacts {
+                        server: parts.server,
+                        private: parts.private,
+                    }),
+                    ir: Some(ir),
+                    ilean: None,
+                })
             }
-        })?;
-        let ir = match compiled {
-            Outcome::Complete(encoded) => encoded.bytes,
-            Outcome::Inconclusive(reason) => {
-                return Err(Failure::new(
-                    "inconclusive",
-                    format!("module IR compilation exhausted its resources: {reason:?}"),
-                ));
-            }
-            Outcome::InternalFault(fault) => {
+            (None, None) => None,
+            _ => {
                 return Err(Failure::new(
                     "internal-fault",
-                    format!("module IR compilation faulted: {fault:?}"),
+                    "Lean logical artifact and output destination disagree",
                 ));
             }
         };
-        let family = ModuleArtifacts {
-            exported: artifact.bytes,
-            companions: artifact.companions.map(|parts| CompanionArtifacts {
-                server: parts.server,
-                private: parts.private,
-            }),
-            ir: Some(ir),
-            ilean: None,
-        };
-        let mut total = 0usize;
-        for (_, bytes) in family.parts() {
-            total = total
-                .checked_add(bytes.len())
-                .filter(|total| *total <= MAX_ARTIFACT_BYTES)
-                .ok_or_else(|| {
-                    Failure::new("resource", "aggregate module artifact bytes exceed 64 MiB")
-                })?;
+        let mut outputs = Vec::new();
+        let mut public_root = None;
+        let mut unreplaced = Vec::new();
+        if let (Some(family), Some(path)) = (&family, olean) {
+            let (root, path) = lean_output_destination(path)?;
+            for (suffix, bytes) in family.parts() {
+                let output = PublicationOutput {
+                    root: root.clone(),
+                    directory: root.clone(),
+                    path: artifact_part_path(&path, suffix),
+                    bytes,
+                };
+                if suffix == "olean" {
+                    public_root = Some(output);
+                } else {
+                    outputs.push(output);
+                }
+            }
+            for suffix in ["ir", "ilean", "olean.server", "olean.private"] {
+                unreplaced.push((root.clone(), artifact_part_path(&path, suffix)));
+            }
         }
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let root = std::fs::canonicalize(parent).map_err(|error| Failure::io(parent, error))?;
-        let file = path
-            .file_name()
-            .ok_or_else(|| Failure::input("output path has no file name"))?;
-        let destinations = BTreeMap::from([(
-            artifact.name.clone(),
-            (root.clone(), root.clone(), root.join(file)),
-        )]);
-        publish_artifact_paths_with(
-            &BTreeMap::from([(artifact.name, family)]),
-            &destinations,
-            fln::publish_file_atomic,
-        )?;
+        if let Some((path, bytes)) = &metadata {
+            let (root, path) = lean_output_destination(path)?;
+            outputs.push(PublicationOutput {
+                root: root.clone(),
+                directory: root,
+                path,
+                bytes,
+            });
+        }
+        // Install separately named metadata before the family's public root.
+        outputs.extend(public_root);
+        if outputs.is_empty() {
+            return Err(Failure::new(
+                "internal-fault",
+                "Lean artifact publication has no outputs",
+            ));
+        }
+        publish_prepared_paths_with(&outputs, &unreplaced, fln::publish_file_atomic)?;
         Ok(())
     };
     publish().map_err(|error| error.render_as(false, "fln.lean-compile/1", "lean"))
+}
+
+fn lean_output_destination(path: &Path) -> Result<(PathBuf, PathBuf), Failure> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let root = std::fs::canonicalize(parent).map_err(|error| Failure::io(parent, error))?;
+    let file = path
+        .file_name()
+        .ok_or_else(|| Failure::input("output path has no file name"))?;
+    let output = root.join(file);
+    Ok((root, output))
 }
 
 struct Compilation {
@@ -1131,6 +1171,42 @@ fn publish_locations_with(
 fn publish_artifact_paths_with(
     artifacts: &BTreeMap<Name, ModuleArtifacts>,
     destinations: &BTreeMap<Name, (PathBuf, PathBuf, PathBuf)>,
+    write: impl FnMut(&[u8], &Path) -> std::io::Result<()>,
+) -> Result<Vec<PathBuf>, Failure> {
+    let mut outputs = Vec::new();
+    let mut unreplaced = Vec::new();
+    for (name, family) in artifacts {
+        let (root, directory, path) = destinations.get(name).ok_or_else(|| {
+            Failure::new("internal-fault", "built module has no output destination")
+        })?;
+        for (suffix, bytes) in family.parts() {
+            outputs.push(PublicationOutput {
+                root: root.clone(),
+                directory: directory.clone(),
+                path: artifact_part_path(path, suffix),
+                bytes,
+            });
+        }
+        for suffix in ["ir", "ilean", "olean.server", "olean.private"] {
+            unreplaced.push((root.clone(), artifact_part_path(path, suffix)));
+        }
+    }
+    publish_prepared_paths_with(&outputs, &unreplaced, write)
+}
+
+struct PublicationOutput<'a> {
+    root: PathBuf,
+    directory: PathBuf,
+    path: PathBuf,
+    bytes: &'a [u8],
+}
+
+/// Publish prepared bytes at their exact requested paths. Both Lake's
+/// conventional families and Lean's separately named editor output use the
+/// same lock ordering, aggregate bounds, old-byte snapshots and rollback.
+fn publish_prepared_paths_with(
+    requested: &[PublicationOutput<'_>],
+    possible_companions: &[(PathBuf, PathBuf)],
     mut write: impl FnMut(&[u8], &Path) -> std::io::Result<()>,
 ) -> Result<Vec<PathBuf>, Failure> {
     struct BuildLock {
@@ -1145,41 +1221,45 @@ fn publish_artifact_paths_with(
         }
     }
     let mut directories = BTreeMap::new();
-    for name in artifacts.keys() {
-        let (root, directory, _) = destinations.get(name).ok_or_else(|| {
-            Failure::new("internal-fault", "built module has no output destination")
-        })?;
-        check_path(root, directory, true)?;
-        if let Some(previous) = directories.insert(directory, root)
-            && previous != root
+    let mut output_paths = BTreeSet::new();
+    let mut artifact_bytes = 0usize;
+    for output in requested {
+        check_path(&output.root, &output.directory, true)?;
+        if let Some(previous) = directories.insert(&output.directory, &output.root)
+            && previous != &output.root
         {
             return Err(Failure::input(format!(
                 "multiple packages share build directory {}",
-                directory.display(),
+                output.directory.display(),
             )));
         }
+        if !output_paths.insert(output.path.clone()) {
+            return Err(Failure::input(format!(
+                "multiple modules publish the same artifact {}",
+                output.path.display(),
+            )));
+        }
+        artifact_bytes = artifact_bytes
+            .checked_add(output.bytes.len())
+            .filter(|total| *total <= MAX_ARTIFACT_BYTES)
+            .ok_or_else(|| {
+                Failure::new("resource", "aggregate module artifact bytes exceed 64 MiB")
+            })?;
     }
-    // A caller-selected output must never replace a publisher's lock. Otherwise
-    // successful lock cleanup would remove the newly written public artifact.
-    for (name, family) in artifacts {
-        let (_, _, path) = destinations
-            .get(name)
-            .expect("every output destination was checked before locking");
-        for (suffix, _) in family.parts() {
-            let output = artifact_part_path(path, suffix);
-            if directories
-                .keys()
-                .any(|directory| output == directory.join(".fln-olean-build.lock"))
-            {
-                return Err(Failure::input(
-                    "module output conflicts with a publisher lock",
-                ));
-            }
+    // A caller-selected output must never replace any publisher's lock.
+    // Otherwise successful lock cleanup would remove the new artifact.
+    for output in requested {
+        if directories
+            .keys()
+            .any(|directory| output.path == directory.join(".fln-olean-build.lock"))
+        {
+            return Err(Failure::input(
+                "module output conflicts with a publisher lock",
+            ));
         }
     }
-    // Deterministic lock order also covers separate invocations whose root and
-    // dependency roles are reversed. A failed acquisition releases prior locks
-    // before any artifact replacement; a crash during writes retains them all.
+    // Deterministic lock order covers separately named metadata, separate
+    // invocations and packages whose root/dependency roles are reversed.
     let mut locks = Vec::new();
     for &directory in directories.keys() {
         std::fs::create_dir_all(directory).map_err(|error| Failure::io(directory, error))?;
@@ -1195,63 +1275,51 @@ fn publish_artifact_paths_with(
             release: true,
         });
     }
-    let mut outputs = Vec::new();
-    let mut output_paths = BTreeSet::new();
-    let mut previous_bytes = 0usize;
-    // All source checks, encodings and output preflights precede publication.
-    for (name, family) in artifacts {
-        let (root, _, path) = destinations
-            .get(name)
-            .expect("every output destination was checked before locking");
-        // Never leave an old executable or implementation companion next to a
-        // new public root. Every existing family member must be regenerated.
-        for suffix in ["ir", "ilean", "olean.server", "olean.private"] {
-            if family.parts().any(|(part, _)| part == suffix) {
-                continue;
-            }
-            let existing = artifact_part_path(path, suffix);
-            check_path(root, &existing, true)?;
-            match std::fs::symlink_metadata(&existing) {
-                Ok(_) => {
-                    return Err(Failure::unsupported(format!(
-                        "existing artifact {} requires coordinated replacement",
-                        existing.display()
-                    )));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(Failure::io(&existing, error)),
-            }
+    // Never leave a previous companion beside a newly published public root.
+    // A separate -i path replaces the adjacent .ilean only when it actually
+    // names that file; the existence of metadata elsewhere cannot excuse it.
+    for (root, path) in possible_companions {
+        if output_paths.contains(path) {
+            continue;
         }
-        for (suffix, bytes) in family.parts() {
-            let path = artifact_part_path(path, suffix);
-            if !output_paths.insert(path.clone()) {
-                return Err(Failure::input(format!(
-                    "multiple modules publish the same artifact {}",
-                    path.display(),
+        check_path(root, path, true)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                return Err(Failure::unsupported(format!(
+                    "existing artifact {} requires coordinated replacement",
+                    path.display()
                 )));
             }
-            check_path(root, &path, true)?;
-            let previous = match std::fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_file() => {
-                    let old = read_bounded(
-                        &path,
-                        MAX_ARTIFACT_BYTES - previous_bytes,
-                        "previous Lake artifact",
-                    )?;
-                    previous_bytes += old.len();
-                    Some(old)
-                }
-                Ok(_) => {
-                    return Err(Failure::input(format!(
-                        "output is not a regular file: {}",
-                        path.display()
-                    )));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(Failure::io(&path, error)),
-            };
-            outputs.push((path, bytes, previous));
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Failure::io(path, error)),
         }
+    }
+    let mut outputs = Vec::new();
+    let mut previous_bytes = 0usize;
+    // All source checks, encodings and output preflights precede publication.
+    for output in requested {
+        let path = &output.path;
+        check_path(&output.root, path, true)?;
+        let previous = match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => {
+                let old = read_bounded(
+                    path,
+                    MAX_ARTIFACT_BYTES - previous_bytes,
+                    "previous module artifact",
+                )?;
+                previous_bytes += old.len();
+                Some(old)
+            }
+            Ok(_) => {
+                return Err(Failure::input(format!(
+                    "output is not a regular file: {}",
+                    path.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(Failure::io(path, error)),
+        };
+        outputs.push((path, output.bytes, previous));
     }
     // Once replacements begin, an unwind must leave the same incomplete-build
     // marker as a crash. Only completion or a complete rollback releases it.
@@ -1305,7 +1373,10 @@ fn publish_artifact_paths_with(
     for lock in &mut locks {
         lock.release = true;
     }
-    Ok(outputs.into_iter().map(|(path, _, _)| path).collect())
+    Ok(outputs
+        .into_iter()
+        .map(|(path, _, _)| path.clone())
+        .collect())
 }
 
 fn load_configuration(
@@ -2411,6 +2482,56 @@ mod publication_tests {
                 std::fs::read(directory.0.join("A.olean").with_extension(part)).unwrap(),
                 bytes,
             );
+        }
+    }
+
+    #[test]
+    fn separately_named_editor_output_rolls_back_across_directories() {
+        let directory = Directory::new();
+        let editor = directory.0.join("editor");
+        std::fs::create_dir(&editor).unwrap();
+        let public = directory.0.join("A.olean");
+        let metadata = editor.join("different-name.ilean");
+        std::fs::write(&public, b"old public").unwrap();
+        std::fs::write(&metadata, b"old editor").unwrap();
+        let outputs = [
+            PublicationOutput {
+                root: editor.clone(),
+                directory: editor.clone(),
+                path: metadata.clone(),
+                bytes: b"new editor",
+            },
+            PublicationOutput {
+                root: directory.0.clone(),
+                directory: directory.0.clone(),
+                path: public.clone(),
+                bytes: b"new public",
+            },
+        ];
+        let mut failed = false;
+        let error = publish_prepared_paths_with(&outputs, &[], |bytes, path| {
+            for root in [&directory.0, &editor] {
+                assert!(root.join(".fln-olean-build.lock").is_file());
+            }
+            fln::publish_file_atomic(bytes, path)?;
+            if path == public && !failed {
+                failed = true;
+                assert_eq!(std::fs::read(&metadata)?, b"new editor");
+                return Err(std::io::Error::other("failure after public publication"));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(failed);
+        assert!(
+            !error.detail.contains("rollback failed"),
+            "{}",
+            error.detail
+        );
+        assert_eq!(std::fs::read(&public).unwrap(), b"old public");
+        assert_eq!(std::fs::read(&metadata).unwrap(), b"old editor");
+        for root in [&directory.0, &editor] {
+            assert!(!root.join(".fln-olean-build.lock").exists());
         }
     }
 

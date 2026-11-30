@@ -528,7 +528,7 @@ fn run_loaded(
             if let Err(error) = preflight_publication(&publication) {
                 return Some(failure(error, presentation));
             }
-            if let SourcePublication::LeanArtifacts { path } = &publication {
+            if let SourcePublication::LeanArtifacts { olean, ilean } = &publication {
                 // The entry may be a symlink, and filesystem discovery may
                 // have loaded additional local sources. Protect every source
                 // actually used to prepare the module, including its real path.
@@ -562,9 +562,11 @@ fn run_loaded(
                     }
                     // The selected provider's code companion must survive
                     // alongside the exact logical parts used by this build.
-                    let ir = import.artifact_path.with_extension("ir");
-                    if ir.is_file() {
-                        family.push(ir);
+                    for suffix in ["ir", "ilean"] {
+                        let companion = import.artifact_path.with_extension(suffix);
+                        if companion.is_file() {
+                            family.push(companion);
+                        }
                     }
                     for input in family {
                         match std::fs::canonicalize(&input) {
@@ -574,15 +576,7 @@ fn run_loaded(
                         imported_paths.push(input);
                     }
                 }
-                for output in [path.clone(), path.with_extension("ir"), {
-                    let mut name = path.as_os_str().to_os_string();
-                    name.push(".server");
-                    PathBuf::from(name)
-                }, {
-                    let mut name = path.as_os_str().to_os_string();
-                    name.push(".private");
-                    PathBuf::from(name)
-                }] {
+                for output in lean_output_paths(olean.as_deref(), ilean.as_deref()) {
                     if source_paths.iter().any(|input| output_paths_alias(input, &output)) {
                         return Some(failure(Failure::input(
                             "module output must not replace a source input",
@@ -626,6 +620,11 @@ fn run_loaded(
             };
             if let Err(error) = preflight {
                 return Some(module_failure(error, presentation, &names[0], &sources[0], &display));
+            }
+            if matches!(&publication, SourcePublication::LeanArtifacts { ilean: Some(_), .. })
+                && let Err(error) = preflight_ilean(&inputs)
+            {
+                return Some(failure(error, presentation));
             }
             let cached_receipt: Option<std::sync::Arc<SourceOleanImport>> =
                 if macro_inputs.is_none()
@@ -773,7 +772,7 @@ fn run_loaded(
                     }
                     fln::source_check::modules::execution::SourceProgramExecutionError::Validation { error, .. } => error,
                 };
-                if matches!(&publication, SourcePublication::LeanArtifacts { .. }) {
+                if matches!(&publication, SourcePublication::LeanArtifacts { olean: Some(_), .. }) {
                     receipt.execute_lean_source_modules_with_artifacts(
                         &inputs, &names[0], &fln::KVMap::new(), limits, None, evaluation_presentation,
                         &mut observe, &mut validate,
@@ -843,22 +842,48 @@ fn run_loaded(
                             None => output,
                         };
                         if final_output.exit_code == 0
-                            && let SourcePublication::LeanArtifacts { path } = &publication
+                            && let SourcePublication::LeanArtifacts { olean, ilean } = &publication
                         {
                             let artifact = compiled_artifacts.take().and_then(|artifacts| {
                                 artifacts.into_iter().find(|artifact| artifact.name == names[0])
                             });
-                            match artifact {
-                                Some(artifact) => {
-                                    if let Err(mut failed) = crate::lake_build::publish_lean_module(artifact, path) {
+                            if olean.is_some() && artifact.is_none() {
+                                return Some(failure(internal(
+                                    "Lean compilation lost its checked entry artifact",
+                                ), presentation));
+                            }
+                            let metadata = if let Some(path) = ilean {
+                                // Artifact invocations own their import receipt; they do
+                                // not use the capture API's shared admission cache.
+                                // Move that exact receipt into the read-only metadata
+                                // session instead of reopening inputs or cloning worlds.
+                                if cached_receipt.is_some() {
+                                    return Some(failure(internal(
+                                        "Lean editor output requires an owned import receipt",
+                                    ), presentation));
+                                }
+                                let receipt = base.take().map_or_else(
+                                    || SourceOleanImport::empty(&fln::KVMap::new()),
+                                    |base| base.receipt,
+                                );
+                                match prepare_ilean(receipt, &inputs, &names[0], limits.modules) {
+                                    Ok(bytes) => Some((path.as_path(), bytes)),
+                                    Err(error) => {
+                                        let mut failed = failure(error, presentation);
                                         failed.stdout.insert_str(0, &final_output.stdout);
                                         failed.stderr.insert_str(0, &final_output.stderr);
-                                        final_output = failed;
+                                        return Some(failed);
                                     }
                                 }
-                                None => return Some(failure(internal(
-                                    "Lean compilation lost its checked entry artifact",
-                                ), presentation)),
+                            } else {
+                                None
+                            };
+                            if let Err(mut failed) = crate::lake_build::publish_lean_artifacts(
+                                artifact, olean.as_deref(), metadata,
+                            ) {
+                                failed.stdout.insert_str(0, &final_output.stdout);
+                                failed.stderr.insert_str(0, &final_output.stderr);
+                                final_output = failed;
                             }
                         }
                         if capture_modules && final_output.exit_code == 0 {
@@ -917,10 +942,152 @@ fn run_loaded(
     (output, modules)
 }
 
+/// Conservative output preflight includes the possible logical companions so
+/// caller-selected metadata can never overwrite another requested family part.
+fn lean_output_paths(olean: Option<&Path>, ilean: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(path) = olean {
+        paths.push(path.to_path_buf());
+        paths.push(path.with_extension("ir"));
+        for suffix in [".server", ".private"] {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            paths.push(PathBuf::from(name));
+        }
+    }
+    paths.extend(ilean.map(Path::to_path_buf));
+    paths
+}
+
+/// The current metadata resolver observes named declarations and lexical scopes.
+/// Refuse every other command before the ordinary execution door can perform
+/// effects. Unsupported term/reference forms remain explicit metadata failures.
+fn preflight_ilean(inputs: &[SourceModuleInput<'_>]) -> Result<(), Failure> {
+    use fln_parse::command_scope::ScopeCommand;
+    let unsupported = || {
+        Failure::new(
+            "capability",
+            ".ilean output requires supported named declarations and lexical scopes; mixed command execution is unavailable",
+            false,
+            CAPABILITY_NOT_IMPLEMENTED_EXIT,
+        )
+    };
+    let declaration = Name::from_components(["Lean", "Parser", "Command", "declaration"]);
+    for input in inputs {
+        let header = parse_source_header(input.source).map_err(|_| unsupported())?;
+        let commands = fln_parse::command_scope::partition(&input.source[header.body_start.0..])
+            .map_err(|_| unsupported())?;
+        for (_, command) in commands {
+            if let Some(scope) =
+                fln_parse::command_scope::parse(command).map_err(|_| unsupported())?
+            {
+                if matches!(
+                    scope,
+                    ScopeCommand::Namespace(_)
+                        | ScopeCommand::Section(_)
+                        | ScopeCommand::SectionWithModifiers { .. }
+                        | ScopeCommand::End(_)
+                        | ScopeCommand::Open(_)
+                        | ScopeCommand::OpenScoped(_)
+                        | ScopeCommand::Universe(_)
+                        | ScopeCommand::Trivia
+                ) {
+                    continue;
+                }
+                return Err(unsupported());
+            }
+            let parsed = fln_parse::parse_source_command(command).map_err(|_| unsupported())?;
+            if parsed.kind() != fln::SourceCommandKind::Definition
+                || parsed.syntax().kind() != Some(&declaration)
+            {
+                return Err(unsupported());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prepare_ilean(
+    imported: SourceOleanImport,
+    inputs: &[SourceModuleInput<'_>],
+    entry: &Name,
+    checking: SourceModuleCheckLimits,
+) -> Result<Vec<u8>, Failure> {
+    use fln::source_check::modules::{SourceModuleCacheLimits, SourceModuleSession};
+    let mut session = SourceModuleSession::from_lean_imports(
+        imported,
+        fln::KVMap::new(),
+        checking,
+        SourceModuleCacheLimits::default(),
+    );
+    let mut limits = fln::source_check::inspect::SourceIleanLimits::default();
+    limits.source.max_source_bytes = checking.source.max_bytes;
+    limits.source.max_modules = checking.max_modules;
+    limits.source.max_commands = checking.source.max_commands;
+    let metadata = session.ilean(inputs, entry, limits).map_err(|error| {
+        let (class, authority, exit) = error.disposition();
+        Failure::new(class, &error.to_string(), authority, exit)
+    })?;
+    let metadata = match metadata {
+        Outcome::Complete(metadata) => metadata,
+        Outcome::Inconclusive(reason) => {
+            return Err(Failure::new(
+                "inconclusive",
+                &format!("module .ilean generation did not complete: {reason:?}"),
+                false,
+                3,
+            ));
+        }
+        Outcome::InternalFault(fault) => {
+            return Err(internal(&format!(
+                "module .ilean generation faulted: {fault:?}"
+            )));
+        }
+    };
+    fln::encode_ilean(
+        &metadata,
+        fln::IleanBudget {
+            max_bytes: 64 * 1024 * 1024,
+            ..fln::IleanBudget::default()
+        },
+    )
+    .map_err(|error| {
+        if matches!(error, fln::IleanError::Budget { .. }) {
+            Failure::resource(error.to_string())
+        } else {
+            internal(&error.to_string())
+        }
+    })
+}
+
 fn preflight_publication(publication: &SourcePublication) -> Result<(), Failure> {
     let (product, sidecar) = match publication {
         SourcePublication::None => return Ok(()),
-        SourcePublication::LeanArtifacts { .. } => return Ok(()),
+        SourcePublication::LeanArtifacts { olean, ilean } => {
+            let outputs = lean_output_paths(olean.as_deref(), ilean.as_deref());
+            if outputs.is_empty() {
+                return Err(internal("Lean artifact output has no destination"));
+            }
+            for (index, output) in outputs.iter().enumerate() {
+                if output
+                    .file_name()
+                    .is_some_and(|name| name == ".fln-olean-build.lock")
+                {
+                    return Err(Failure::input(
+                        "module output conflicts with a publisher lock",
+                    ));
+                }
+                if outputs[..index]
+                    .iter()
+                    .any(|other| output_paths_alias(other, output))
+                {
+                    return Err(Failure::input(
+                        "Lean artifact output paths must be distinct",
+                    ));
+                }
+            }
+            return Ok(());
+        }
         SourcePublication::OleanSnapshot { .. } => {
             return Err(Failure::new(
                 "capability",

@@ -313,7 +313,8 @@ pub(super) fn capture_imported_lean(
 /// Emit the checked module family from the same execution as ordinary `lean`.
 pub(super) fn compile_imported_lean(
     path: &Path,
-    output: PathBuf,
+    olean: Option<PathBuf>,
+    ilean: Option<PathBuf>,
     max_bytes: usize,
     import_jobs: std::num::NonZeroUsize,
     vm_limits: fln::VmExecutionLimits,
@@ -322,7 +323,7 @@ pub(super) fn compile_imported_lean(
         &[path.to_path_buf()],
         max_bytes,
         imports::execution::Presentation::Lean,
-        SourcePublication::LeanArtifacts { path: output },
+        SourcePublication::LeanArtifacts { olean, ilean },
         import_jobs,
         ImportPosture::ReuseVerified,
         vm_limits,
