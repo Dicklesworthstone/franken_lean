@@ -1428,6 +1428,154 @@ const REPLACEMENT_IR_SOURCE: &str = concat!(
     "end\nend Bridge\n",
 );
 
+const EXPOSED_REPLACEMENT_IR_SOURCE: &str = concat!(
+    "module\nprelude\n",
+    "public inductive Exposed.Value where | left | right\n",
+    "namespace Exposed\n",
+    "private unsafe def runtime (_ignored actual : Value) : Value := actual\n",
+    "@[expose, implemented_by runtime] public def logical (x y : Value) : Value := x\n",
+    "@[implemented_by runtime, expose] public abbrev abbreviated (x y : Value) : Value := x\n",
+    "@[expose, implemented_by runtime] public opaque logicalOpaque (x y : Value) : Value := x\n",
+    "public def result : Value := logical Value.left Value.right\n",
+    "public def abbrevResult : Value := abbreviated Value.left Value.right\n",
+    "public def opaqueResult : Value := logicalOpaque Value.left Value.right\n",
+    "end Exposed\n",
+);
+
+#[test]
+fn exposed_public_bodies_keep_private_executable_replacements_through_artifacts() {
+    let mut built = compiled(&[("Main", EXPOSED_REPLACEMENT_IR_SOURCE)]);
+    let target = ImplementedByTable::read(built.checked.checked.engine.environment())
+        .unwrap()
+        .implementation(&name("Exposed.logical"))
+        .unwrap()
+        .clone();
+    assert!(fln_elab::source::scope::SourceScope::is_private_name(
+        &target
+    ));
+    let encoded = built.artifacts[0]
+        .compile_ir(executable_ir_limits())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let module = decode_executable_ir(&encoded.bytes);
+    for entry in [
+        "Exposed.result",
+        "Exposed.abbrevResult",
+        "Exposed.opaqueResult",
+    ] {
+        assert_eq!(
+            execute_native_ir(&module, &name(entry), &[]),
+            fln::ClosedVmValue::Scalar(1),
+            "{entry} must use the private implementation, which returns the second argument"
+        );
+    }
+
+    let receipt = imported(&built);
+    let consumer = name("Consumer");
+    // These dependent proofs use only the exposed logical bodies, which return
+    // the first argument. Selecting the runtime replacement in logical checking
+    // would make both statements ill-typed.
+    let source = concat!(
+        "module\nprelude\npublic import Main\n",
+        "public def logicalBody (P : Exposed.Value -> Prop) (h : P Exposed.Value.left) : ",
+        "P (Exposed.logical Exposed.Value.left Exposed.Value.right) := h\n",
+        "public def abbrevBody (P : Exposed.Value -> Prop) (h : P Exposed.Value.left) : ",
+        "P (Exposed.abbreviated Exposed.Value.left Exposed.Value.right) := h\n",
+    );
+    let projected = receipt
+        .check_source_modules(
+            &[SourceModuleInput {
+                name: &consumer,
+                source: source.as_bytes(),
+            }],
+            &consumer,
+            &KVMap::new(),
+            limits(),
+            None,
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let environment = projected.checked.engine.environment();
+    assert!(!environment.contains(&target));
+    for owner in ["Exposed.logical", "Exposed.abbreviated"] {
+        assert!(matches!(
+            environment.find(&name(owner)),
+            Some(fln_env::constants::ConstantInfo::Defn(_))
+        ));
+    }
+    let replacements = ImplementedByTable::read(environment).unwrap();
+    for owner in [
+        "Exposed.logical",
+        "Exposed.abbreviated",
+        "Exposed.logicalOpaque",
+    ] {
+        assert_eq!(replacements.implementation(&name(owner)), Some(&target));
+    }
+    let before = receipt.engine.logical_root(&KVMap::new());
+    for requested in ["Exposed.runtime".to_owned(), target.to_display_string()] {
+        let source = format!(
+            "module\nprelude\npublic import Main\n\
+             public def leak : Exposed.Value := \
+             {requested} Exposed.Value.left Exposed.Value.right\n"
+        );
+        let error = receipt
+            .check_source_modules(
+                &[SourceModuleInput {
+                    name: &consumer,
+                    source: source.as_bytes(),
+                }],
+                &consumer,
+                &KVMap::new(),
+                limits(),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.disposition().2, 1, "{requested}: {error:?}");
+        assert_eq!(receipt.engine.logical_root(&KVMap::new()), before);
+    }
+}
+
+#[test]
+fn exposed_private_replacements_preserve_signature_and_logical_visibility_checks() {
+    let engine = Engine::builder().build_empty();
+    let before = engine.logical_root(&KVMap::new());
+    for (body, signature_error) in [
+        (
+            "private unsafe def runtime (A : Type) (x : A) : A := x\n\
+             @[expose, implemented_by runtime] public def logical \
+             (A : Type) (x y : A) : A := x\n",
+            true,
+        ),
+        (
+            "private unsafe def runtime.{u,v} (A : Sort u) (B : Sort v) (x y : A) : A := y\n\
+             @[expose, implemented_by runtime] public def logical.{u} \
+             (A : Sort u) (B : Sort u) (x y : A) : A := x\n",
+            true,
+        ),
+        (
+            "private def hidden (A : Type) (x y : A) : A := y\n\
+             private unsafe def runtime (A : Type) (x y : A) : A := y\n\
+             @[expose, implemented_by runtime] public def logical \
+             (A : Type) (x y : A) : A := hidden A x y\n",
+            false,
+        ),
+    ] {
+        let source = format!("module\nprelude\n{body}");
+        let error = build(&engine, &[("Main", &source)], OleanWriteBudget::default()).unwrap_err();
+        assert_eq!(error.disposition().2, 1, "{source}: {error:?}");
+        if signature_error {
+            assert!(
+                format!("{error:?}").contains("InvalidSignature"),
+                "{error:?}"
+            );
+        }
+        assert_eq!(engine.logical_root(&KVMap::new()), before);
+        assert!(engine.environment().is_empty());
+    }
+}
+
 #[test]
 fn executable_replacements_schedule_private_targets_and_preserve_logical_interfaces() {
     use fln_olean::ir::IrDecl;

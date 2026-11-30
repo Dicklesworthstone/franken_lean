@@ -762,6 +762,7 @@ impl Engine {
                 options,
                 limits,
                 public_scope,
+                private_scope,
             );
         }
         if !matches!(&candidate.declaration, Declaration::Thm(_)) {

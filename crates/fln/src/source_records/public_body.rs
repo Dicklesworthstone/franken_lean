@@ -208,6 +208,8 @@ impl Engine {
     /// Exposed data keeps its checked value in both worlds. Auxiliary theorem
     /// bodies still remain private: the public owner checks against their
     /// admitted signatures, while private replay retains their actual proofs.
+    /// Executable replacements resolve without exporting even when the logical
+    /// body is exposed, as in the pin's `implementedByAttr.getParam`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn admit_exposed_public_candidate(
         &self,
@@ -217,6 +219,7 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
         public_scope: &fln_elab::source::scope::SourceScope,
+        private_scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<PublicSourceAdmission>, EngineExecutionError> {
         let auxiliaries = match self.admit_public_auxiliaries(
             public,
@@ -230,17 +233,34 @@ impl Engine {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        let public = match auxiliaries.public.engine.admit_scoped_candidate(
-            syntax,
-            candidate.declaration,
-            candidate.irreducible,
-            candidate.equation_info,
-            candidate.noncomputable,
-            candidate.local_functions,
+        // Establish the complete checked owner before validating compiler-only
+        // metadata against its private targets. Its logical body still passes
+        // public admission below; this private predecessor grants no additional
+        // names or reduction rules to that check.
+        let private_owner = match auxiliaries.private.engine.admit_declarations(
+            std::slice::from_ref(&candidate.declaration),
             options,
             limits,
-            public_scope,
         )? {
+            Outcome::Complete(checked) => checked,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let public = match auxiliaries
+            .public
+            .engine
+            .admit_scoped_candidate_with_private_implementations(
+                syntax,
+                candidate.declaration,
+                candidate.irreducible,
+                candidate.equation_info,
+                candidate.noncomputable,
+                candidate.local_functions,
+                options,
+                limits,
+                public_scope,
+                Some((&private_owner.engine, private_scope)),
+            )? {
             Outcome::Complete(checked) => checked,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
@@ -248,15 +268,17 @@ impl Engine {
         let declarations: Vec<_> = public
             .admissions
             .iter()
+            .skip(1)
             .map(|admitted| admitted.declaration.clone())
             .collect();
+        // The owner already has its own private receipt. Admit only the later
+        // local helpers and generated equations, keeping their original order.
         let private =
-            match auxiliaries
-                .private
+            match private_owner
                 .engine
-                .admit_declarations(&declarations, options, limits)?
+                .admit_auxiliary_prefix(&declarations, options, limits)?
             {
-                Outcome::Complete(checked) => checked,
+                Outcome::Complete(checked) => prepend_auxiliaries(checked, private_owner),
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
