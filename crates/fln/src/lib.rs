@@ -3818,7 +3818,7 @@ impl Engine {
                     }
                     continue;
                 }
-                // A command that declares syntax extends the grammar and runs nothing.
+                // Syntax registration admits generated parser data without executing it.
                 if grammar
                     .declare(
                         command_source,
@@ -3883,6 +3883,34 @@ impl Engine {
                                 follows_output: true,
                             }
                         }));
+                    }
+                    match grammar
+                        .admit_parser(&engine, options, limits.admission(), &scopes.current)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })? {
+                        Outcome::Complete(Some(admission)) => {
+                            for row in &admission.admissions {
+                                scopes.admitted(&row.declaration);
+                            }
+                            engine = admission.engine.clone();
+                            source_records::push_command_admission(
+                                &mut source_admissions,
+                                SourceCommandAdmission {
+                                    command_index,
+                                    admission,
+                                },
+                            );
+                        }
+                        Outcome::Complete(None) => {}
+                        Outcome::Inconclusive(reason) => {
+                            return Ok(Outcome::Inconclusive(reason));
+                        }
+                        Outcome::InternalFault(fault) => {
+                            return Ok(Outcome::InternalFault(fault));
+                        }
                     }
                     grammar.extend_scopes(&mut scopes);
                     continue;
@@ -5574,14 +5602,15 @@ impl Engine {
                 // in execution evidence, preserving the source environment.
                 if (!is_evaluation || retain_evaluation_candidates)
                     && !matches!(
-                    evaluation_presentation,
-                    Some(
-                        EvaluationResultPresentation::Format { .. }
-                            | EvaluationResultPresentation::IoFormat { .. }
-                            | EvaluationResultPresentation::IoUnit
-                            | EvaluationResultPresentation::Guard
+                        evaluation_presentation,
+                        Some(
+                            EvaluationResultPresentation::Format { .. }
+                                | EvaluationResultPresentation::IoFormat { .. }
+                                | EvaluationResultPresentation::IoUnit
+                                | EvaluationResultPresentation::Guard
+                        )
                     )
-                ) {
+                {
                     engine = execution.engine.clone();
                 }
                 executions.push(execution);

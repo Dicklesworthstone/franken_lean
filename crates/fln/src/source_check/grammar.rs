@@ -5,7 +5,9 @@
 //! grammar of the commands after them, as at the pin. [`SourceGrammar`] keeps that state for one
 //! file: the paths enter it around every parse ([`SourceGrammar::enter`]), advance it on every
 //! scope command ([`SourceGrammar::observe`]), and hand it every command first
-//! ([`SourceGrammar::declare`]), which registers a syntax-declaring one in place of admitting it.
+//! ([`SourceGrammar::declare`]). Explicitly named syntax and parser abbreviations
+//! also produce ordinary checked parser data when the imported algebra is available.
+//!
 //! Native source module boundaries record exact descriptions and quoted templates in an
 //! ordered environment journal. Import replay reconstructs a fresh grammar from only the
 //! module's predecessors; local declarations and scope activation never become exports.
@@ -42,10 +44,12 @@
 //! reach the elaborator unexpanded, and terms the hand grammar reads, such as `{}`, would become
 //! the pin's `choice` between a notation and a structure instance.
 
-use crate::Engine;
-use crate::EngineExecutionError;
-use crate::Environment;
+use crate::{
+    DeclarationBatchAdmission, Engine, EngineAdmissionLimits, EngineExecutionError, Environment,
+    Outcome,
+};
 use fln_core::name::Name;
+use fln_core::options::KVMap;
 use fln_elab::source::scope::SourceScope;
 use fln_parse::command_scope::ScopeCommand;
 use fln_parse::extensions::{
@@ -55,6 +59,7 @@ use fln_syntax::tree::Syntax;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+mod declarations;
 mod journal;
 mod quotation_scope;
 use quotation_scope::preresolve;
@@ -117,6 +122,7 @@ pub(crate) struct SourceGrammar {
     rule_sources: BTreeMap<Name, Arc<[u8]>>,
     macro_warnings: Vec<crate::unused_variables::UnusedBinder>,
     declared_command: Option<fln_parse::ParsedSourceCommand>,
+    declared_parser: Option<Arc<fln_parse::extensions::SyntaxDecl>>,
     module_system: bool,
     /// The pin's ordinary header imports Init in both runtime and meta phases.
     /// Explicit meta imports remain a separate, unsupported source capability.
@@ -139,6 +145,7 @@ impl SourceGrammar {
             rule_sources: BTreeMap::new(),
             macro_warnings: Vec::new(),
             declared_command: None,
+            declared_parser: None,
             module_system: false,
             implicit_init: true,
             local_prerequisites: None,
@@ -235,6 +242,7 @@ impl SourceGrammar {
             rule_sources: BTreeMap::new(),
             macro_warnings: Vec::new(),
             declared_command: None,
+            declared_parser: None,
             module_system,
             implicit_init: !prelude,
             local_prerequisites: None,
@@ -390,9 +398,9 @@ impl SourceGrammar {
         self.file.apply(scope);
     }
 
-    /// Register `command` if it declares syntax: `Ok(true)` then, and the caller admits nothing
-    /// for it. `Ok(false)` for every other command (a parse refusal included: the caller's own
-    /// parse reports it). `resolve` says what a name names in the current scope ([`resolver`]).
+    /// Register `command` if it declares syntax: `Ok(true)` then, and the caller follows
+    /// with [`Self::admit_parser`] for any generated declaration. `Ok(false)` for every other
+    /// command (a parse refusal included: the caller's own parse reports it). `resolve` says what a name names in the current scope ([`resolver`]).
     pub(crate) fn declare(
         &mut self,
         command: &[u8],
@@ -400,6 +408,7 @@ impl SourceGrammar {
     ) -> Result<bool, EngineExecutionError> {
         self.macro_warnings.clear();
         self.declared_command = None;
+        self.declared_parser = None;
         if !may_declare(command) {
             return Ok(false);
         }
@@ -421,7 +430,8 @@ impl SourceGrammar {
         if let Some(prerequisites) = &self.local_prerequisites {
             prerequisites.clone()?;
         }
-        self.file
+        let declaration = self
+            .file
             .try_declare_with_macro_pure(syntax, &|name| match resolve(name) {
                 Resolution::Global(resolved) => resolved == Name::from_components(["Pure", "pure"]),
                 Resolution::Unchecked => ["pure", "Pure.pure", "_root_.Pure.pure"]
@@ -486,8 +496,119 @@ impl SourceGrammar {
             self.rule_sources.insert(kind, Arc::clone(&source));
         }
         self.declared_syntax = true;
+        // Unnamed syntax still needs environment-aware fresh-name selection;
+        // local syntax also needs private source aliases. Do not publish a
+        // logical declaration with an approximate name on either old path.
+        let named_syntax = matches!(syntax, Syntax::Node { kind, args, .. }
+            if *kind == Name::from_components(["Lean", "Parser", "Command", "syntax"])
+                && matches!(args.get(5), Some(Syntax::Node { kind, args, .. })
+                    if *kind == Name::from_components(["null"]) && !args.is_empty()));
+        let abbreviation = syntax.kind()
+            == Some(&Name::from_components([
+                "Lean",
+                "Parser",
+                "Command",
+                "syntaxAbbrev",
+            ]));
+        if abbreviation || (named_syntax && !Self::is_local_declaration(syntax)) {
+            self.declared_parser = declaration;
+        }
         self.declared_command = Some(parsed);
         Ok(true)
+    }
+
+    /// Produce the checked logical definition behind explicitly named syntax.
+    /// Seed worlds without the parser algebra keep their native grammar path.
+    /// Module-system meta visibility and physical grammar export retain their
+    /// existing refusal until the generated code and phase metadata are wired.
+    pub(crate) fn admit_parser(
+        &self,
+        engine: &Engine,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        scope: &SourceScope,
+    ) -> Result<Outcome<Option<DeclarationBatchAdmission>>, EngineExecutionError> {
+        let Some(declaration) = &self.declared_parser else {
+            return Ok(Outcome::Complete(None));
+        };
+        if self.module_system
+            || !engine
+                .environment()
+                .contains(&Name::from_components(["Lean", "ParserDescr"]))
+        {
+            return Ok(Outcome::Complete(None));
+        }
+        let Some(parsed) = &self.declared_command else {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "a generated parser must retain its declaring syntax",
+            });
+        };
+        let Syntax::Node { kind, args, .. } = parsed.syntax() else {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "a generated parser must come from a syntax command",
+            });
+        };
+        if *kind == Name::from_components(["Lean", "Parser", "Command", "syntax"])
+            && !matches!(args.get(1), Some(Syntax::Node { kind, args, .. })
+                if *kind == Name::from_components(["null"]) && args.is_empty())
+        {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "attributes on generated source parser declarations",
+            });
+        }
+        if *kind == Name::from_components(["Lean", "Parser", "Command", "syntaxAbbrev"])
+            && matches!(args.get(1), Some(Syntax::Node { args, .. })
+                if args.iter().any(|value| value.kind()
+                    == Some(&Name::from_components(["Lean", "Parser", "Command", "private"]))))
+        {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "private source parser abbreviations require private declaration aliases",
+            });
+        }
+        let written = if *kind == Name::from_components(["Lean", "Parser", "Command", "syntax"]) {
+            match args.get(5) {
+                Some(Syntax::Node { args, .. }) => match args.as_slice() {
+                    [Syntax::Node { args, .. }] => args.get(3),
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            args.get(3)
+        };
+        let Some(Syntax::Ident { val: written, .. }) = written else {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "a generated parser must retain its explicit source name",
+            });
+        };
+        let mut public_scope = scope.clone();
+        public_scope.public_declarations = true;
+        let resolved = match crate::source_records::elaboration_outcome(
+            fln_elab::source::scope::generated_definition_name(
+                written,
+                engine.environment(),
+                limits.kernel,
+                &public_scope,
+            ),
+        )? {
+            Outcome::Complete(name) => name,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        if resolved != declaration.decl {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "source parser naming that differs from its checked declaration scope",
+            });
+        }
+        let candidate = declarations::generate(
+            declaration,
+            engine.environment(),
+            declarations::Limits::default(),
+        )?;
+        engine
+            .admit_declarations(&[candidate], options, limits)
+            .map(|outcome| outcome.map_complete(Some))
+            .map_err(EngineExecutionError::from)
     }
 
     /// The syntax just registered, parsed before it could change its own grammar. Linters

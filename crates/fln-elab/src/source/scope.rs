@@ -1179,6 +1179,20 @@ impl Context {
     }
 }
 
+/// Resolve a generated definition's source name using ordinary declaration policy.
+/// This checks reserved auxiliaries and equation names but does not admit a declaration.
+pub fn generated_definition_name(
+    name: &Name,
+    env: &Environment,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<Name, NatDefinitionElabError> {
+    let mut context = Context::scoped(env, kernel, scope)?;
+    let name = context.enter_declaration(name)?;
+    context.ensure_equation_names_available(&name)?;
+    Ok(name)
+}
+
 /// Candidates only. The caller must use the same kernel/council publication as
 /// an unscoped declaration; scope resolution cannot mint a checked declaration.
 /// This raw candidate API omits source effects; source publication should use

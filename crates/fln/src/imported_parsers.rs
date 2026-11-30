@@ -20,7 +20,9 @@ mod data;
 mod descriptions;
 mod source;
 
-pub(crate) use source::check_local_grammar_prerequisites;
+pub(crate) use source::{
+    check_local_grammar_prerequisites, check_parser_description_prerequisites,
+};
 
 #[cfg(test)]
 mod reference;

@@ -54,7 +54,9 @@ fn conversion(
     }
 }
 
-pub(crate) fn check_local_grammar_prerequisites(
+/// Validate the closed data algebra needed by generated parser descriptions.
+/// This does not require or execute any MacroM implementation.
+pub(crate) fn check_parser_description_prerequisites(
     environment: &Environment,
 ) -> Result<(), EngineExecutionError> {
     let families = [
@@ -105,6 +107,13 @@ pub(crate) fn check_local_grammar_prerequisites(
     reader
         .expected_type(parsers::TRAILING_PARSER_DESCR_TYPE)
         .map_err(data_error)?;
+    Ok(())
+}
+
+pub(crate) fn check_local_grammar_prerequisites(
+    environment: &Environment,
+) -> Result<(), EngineExecutionError> {
+    check_parser_description_prerequisites(environment)?;
 
     // These are abbreviations in Init.Prelude. Require their real safe bodies
     // and check their interfaces against the environment's actual ReaderT and

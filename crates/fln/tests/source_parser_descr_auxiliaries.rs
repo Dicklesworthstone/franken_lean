@@ -1,11 +1,12 @@
-//! The real Prelude parser-description family must fit the normal source
-//! auxiliary budget without weakening constructor equality or resource stops.
+//! Real Prelude parser descriptions and the source declarations generated from
+//! them must preserve checked bodies, source naming, and bounded admission.
 #![forbid(unsafe_code)]
 
 use fln::source_check::modules::imported::SourceOleanImportLimits;
 use fln::{
-    Budget, Engine, EngineAdmissionLimits, KVMap, Name, OleanCheckLimits, OleanModuleInput,
-    SourceCheckLimits,
+    Budget, DefinitionSafety, Engine, EngineAdmissionLimits, EngineExecutionError,
+    EngineExecutionLimits, Expr, KVMap, Name, OleanCheckLimits, OleanModuleInput, Outcome,
+    ReducibilityHints, SourceCheckLimits,
 };
 use fln_elab::inductive::auxiliaries::{AuxiliaryError, no_confusion_declarations};
 use fln_elab::records::RecordBudget;
@@ -55,9 +56,9 @@ fn parser_descr_source() -> &'static str {
     &declaration[..end]
 }
 
-fn parser_descr() -> Engine {
-    static PARSER_DESCR: OnceLock<Engine> = OnceLock::new();
-    PARSER_DESCR
+fn imported_prelude() -> Engine {
+    static PRELUDE: OnceLock<Engine> = OnceLock::new();
+    PRELUDE
         .get_or_init(|| {
             // Reuse the checked Prelude import used by the generated-eliminator
             // integration tests. The small source seed deliberately omits
@@ -91,6 +92,16 @@ fn parser_descr() -> Engine {
             for dependency in ["Eq.ndrec", "HEq.refl", "PULift", "dite", "Nat.decEq"] {
                 assert!(base.environment().contains(&name(dependency)));
             }
+            base
+        })
+        .clone()
+}
+
+fn parser_descr() -> Engine {
+    static PARSER_DESCR: OnceLock<Engine> = OnceLock::new();
+    PARSER_DESCR
+        .get_or_init(|| {
+            let base = imported_prelude();
             let before = base.logical_root(&KVMap::new());
             let result = checked(
                 &base,
@@ -279,5 +290,273 @@ fn a_smaller_binder_budget_still_refuses_the_same_real_family() {
             );
         }
         assert_eq!(engine.logical_root(&KVMap::new()), before);
+    });
+}
+
+#[test]
+fn source_syntax_admits_checked_descriptions_that_later_definitions_can_use() {
+    on_stack(|| {
+        let base = imported_prelude();
+        let before = base.logical_root(&KVMap::new());
+        let result = checked(
+            &base,
+            r#"
+namespace SourceParsers
+syntax:37 (name := atomParser) "sourceAtom%" : term
+syntax:61 (name := binaryParser) term:62 " <source> " term:63 : term
+scoped syntax:40 (name := scopedParser) "scopedAtom%" : term
+syntax wordSyntax := "sourceWord%"
+syntax:50 (name := wrappedParser) "wrapped% " wordSyntax : term
+def saved : Lean.ParserDescr := atomParser
+
+theorem atom_shape : atomParser =
+    Lean.ParserDescr.node
+      (Lean.Name.str (Lean.Name.str Lean.Name.anonymous "SourceParsers") "atomParser")
+      37 (Lean.ParserDescr.symbol "sourceAtom%") := by rfl
+
+theorem abbreviation_shape : wordSyntax =
+    Lean.ParserDescr.nodeWithAntiquot "wordSyntax"
+      (Lean.Name.str (Lean.Name.str Lean.Name.anonymous "SourceParsers") "wordSyntax")
+      (Lean.ParserDescr.symbol "sourceWord%") := by rfl
+end SourceParsers
+"#,
+        );
+        for (constant, type_name) in [
+            ("atomParser", "Lean.ParserDescr"),
+            ("binaryParser", "Lean.TrailingParserDescr"),
+            ("scopedParser", "Lean.ParserDescr"),
+            ("wordSyntax", "Lean.ParserDescr"),
+            ("wrappedParser", "Lean.ParserDescr"),
+            ("saved", "Lean.ParserDescr"),
+        ] {
+            let constant = name(&format!("SourceParsers.{constant}"));
+            let Some(ConstantInfo::Defn(definition)) = result.environment().find(&constant) else {
+                panic!("missing checked parser definition {constant:?}");
+            };
+            assert_eq!(
+                definition.base.type_,
+                Expr::const_(name(type_name), Vec::new())
+            );
+            assert_eq!(definition.safety, DefinitionSafety::Safe);
+            // The pin emits a meta def even for `syntax x := ...`.
+            assert!(matches!(definition.hints, ReducibilityHints::Regular(height) if height > 0));
+            assert!(!base.environment().contains(&constant));
+        }
+        for theorem in ["atom_shape", "abbreviation_shape"] {
+            assert!(matches!(
+                result
+                    .environment()
+                    .find(&name(&format!("SourceParsers.{theorem}"))),
+                Some(ConstantInfo::Thm(_))
+            ));
+        }
+        assert_eq!(base.logical_root(&KVMap::new()), before);
+        assert_ne!(result.logical_root(&KVMap::new()), before);
+    });
+}
+
+#[test]
+fn mixed_source_checks_observe_parser_declarations_without_fabricated_executions() {
+    on_stack(|| {
+        let base = imported_prelude();
+        let before = base.logical_root(&KVMap::new());
+        let result = base
+            .execute_source_commands_with_checks(
+                br#"
+namespace ExecutedParsers
+syntax:37 (name := atomParser) "executedAtom%" : term
+#check atomParser
+syntax wordSyntax := "executedWord%"
+#check wordSyntax
+syntax:61 (name := binaryParser) term:62 " <executed> " term:63 : term
+#check binaryParser
+end ExecutedParsers
+#check ExecutedParsers.atomParser
+"#,
+                &KVMap::new(),
+                EngineExecutionLimits::new(limits().kernel),
+            )
+            .expect("parser declarations and subsequent queries are supported")
+            .into_complete()
+            .expect("both checking seats complete");
+        assert_eq!(result.checks.len(), 4);
+        assert_eq!(result.outputs.len(), 4);
+        for (check, type_name) in result.checks.iter().zip([
+            "Lean.ParserDescr",
+            "Lean.ParserDescr",
+            "Lean.TrailingParserDescr",
+            "Lean.ParserDescr",
+        ]) {
+            assert_eq!(
+                check.checked_type,
+                Expr::const_(name(type_name), Vec::new())
+            );
+        }
+        assert!(result.batch.executions.is_empty());
+        assert!(result.execution_command_indices.is_empty());
+        assert_eq!(result.batch.source_admissions.len(), 3);
+        assert_eq!(result.newly_admitted_constants().len(), 3);
+        for constant in ["atomParser", "wordSyntax", "binaryParser"] {
+            let constant = name(&format!("ExecutedParsers.{constant}"));
+            assert!(matches!(
+                result.batch.engine.environment().find(&constant),
+                Some(ConstantInfo::Defn(_))
+            ));
+            assert!(!base.environment().contains(&constant));
+        }
+        assert_eq!(base.logical_root(&KVMap::new()), before);
+    });
+}
+
+#[test]
+fn parser_names_obey_existing_declaration_and_equation_name_reservations() {
+    on_stack(|| {
+        let base = imported_prelude();
+        let before = base.logical_root(&KVMap::new());
+        for body in [
+            r#"def occupied : Nat := 0
+syntax (name := occupied) "collision%" : term"#,
+            r#"syntax (name := occupied) "collision%" : term
+def occupied : Nat := 0"#,
+            r#"def occupied : Nat := 0
+syntax occupied := "collision%""#,
+            r#"syntax (name := occupied) "collision%" : term
+syntax (name := occupied) "anotherCollision%" : term"#,
+            r#"syntax occupied := "collision%"
+syntax occupied := "anotherCollision%""#,
+            r#"def base : Nat := 0
+syntax (name := base.eq_1) "collision%" : term"#,
+            r#"def future.eq_1 : Nat := 0
+syntax (name := future) "collision%" : term"#,
+        ] {
+            let source = format!("namespace SyntaxCollision\n{body}\nend SyntaxCollision\n");
+            assert!(
+                base.check_source_files(
+                    &[source.as_bytes()],
+                    &KVMap::new(),
+                    SourceCheckLimits::new(limits()),
+                )
+                .is_err(),
+                "checking must refuse the colliding source name: {source}"
+            );
+            assert!(
+                base.execute_source_commands_with_checks(
+                    source.as_bytes(),
+                    &KVMap::new(),
+                    EngineExecutionLimits::new(limits().kernel),
+                )
+                .is_err(),
+                "execution must refuse the colliding source name: {source}"
+            );
+            assert_eq!(base.logical_root(&KVMap::new()), before);
+            for constant in ["occupied", "base", "base.eq_1", "future", "future.eq_1"] {
+                assert!(
+                    !base
+                        .environment()
+                        .contains(&name(&format!("SyntaxCollision.{constant}")))
+                );
+            }
+        }
+        let recovered = checked(
+            &base,
+            r#"syntax (name := SyntaxCollision.occupied) "collision%" : term"#,
+        );
+        assert!(matches!(
+            recovered
+                .environment()
+                .find(&name("SyntaxCollision.occupied")),
+            Some(ConstantInfo::Defn(_))
+        ));
+        assert_eq!(base.logical_root(&KVMap::new()), before);
+    });
+}
+
+#[test]
+fn unsupported_parser_visibility_and_attributes_publish_no_partial_successor() {
+    on_stack(|| {
+        let base = imported_prelude();
+        let before = base.logical_root(&KVMap::new());
+        for unsupported in [
+            r#"private syntax hiddenParser := "hidden%""#,
+            r#"@[simp] syntax (name := taggedParser) "tagged%" : term"#,
+        ] {
+            let source =
+                format!("syntax (name := pendingParser) \"pending%\" : term\n{unsupported}\n");
+            let error = base
+                .check_source_files(
+                    &[source.as_bytes()],
+                    &KVMap::new(),
+                    SourceCheckLimits::new(limits()),
+                )
+                .expect_err("unimplemented visibility or attributes must be explicit");
+            assert_eq!(error.disposition(), ("capability", false, 5), "{error:?}");
+            let error = base
+                .execute_source_commands_with_checks(
+                    source.as_bytes(),
+                    &KVMap::new(),
+                    EngineExecutionLimits::new(limits().kernel),
+                )
+                .expect_err("execution retains the same capability boundary");
+            let mut cause = &error;
+            while let EngineExecutionError::BatchCommand { error, .. } = cause {
+                cause = error;
+            }
+            assert!(
+                matches!(cause, EngineExecutionError::NotImplemented { .. }),
+                "{error:?}"
+            );
+            assert_eq!(base.logical_root(&KVMap::new()), before);
+            for constant in ["pendingParser", "hiddenParser", "taggedParser"] {
+                assert!(!base.environment().contains(&name(constant)));
+            }
+        }
+    });
+}
+
+#[test]
+fn parser_admission_honors_the_callers_kernel_budget_and_recovers_after_exhaustion() {
+    on_stack(|| {
+        let base = imported_prelude();
+        let before = base.logical_root(&KVMap::new());
+        let source: &[u8] = br#"syntax:37 (name := budgetedParser) "budgeted%" : term"#;
+        let kernel = limits().kernel;
+        let exhausted = kernel.narrowed(0, kernel.depth);
+        let checked_stop = base
+            .check_source_files(
+                &[source],
+                &KVMap::new(),
+                SourceCheckLimits::new(EngineAdmissionLimits::new(exhausted)),
+            )
+            .expect("kernel exhaustion is a nonanswer, not a source rejection");
+        assert!(matches!(checked_stop, Outcome::Inconclusive(_)));
+        let executed_stop = base
+            .execute_source_commands_with_checks(
+                source,
+                &KVMap::new(),
+                EngineExecutionLimits::new(exhausted),
+            )
+            .expect("execution preserves the kernel nonanswer");
+        assert!(matches!(executed_stop, Outcome::Inconclusive(_)));
+        assert_eq!(base.logical_root(&KVMap::new()), before);
+        assert!(!base.environment().contains(&name("budgetedParser")));
+
+        let recovered = base
+            .execute_source_commands_with_checks(
+                source,
+                &KVMap::new(),
+                EngineExecutionLimits::new(kernel),
+            )
+            .unwrap()
+            .into_complete()
+            .expect("the same parser succeeds with the original budget");
+        assert!(matches!(
+            recovered
+                .batch
+                .engine
+                .environment()
+                .find(&name("budgetedParser")),
+            Some(ConstantInfo::Defn(_))
+        ));
+        assert_eq!(base.logical_root(&KVMap::new()), before);
     });
 }

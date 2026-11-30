@@ -1529,7 +1529,8 @@ impl Engine {
                     count += 1;
                     continue;
                 }
-                // A command that declares syntax extends the grammar and admits nothing.
+                // Syntax registration also admits its generated parser definition when
+                // the checked parser algebra is available in this source world.
                 if grammar
                     .declare(
                         command,
@@ -1551,6 +1552,27 @@ impl Engine {
                         grammar
                             .export_native()
                             .map_err(|error| command_error(file, count, start, error))?;
+                    }
+                    match grammar
+                        .admit_parser(&engine, options, limits.admission, &scopes.current)
+                        .map_err(|error| command_error(file, count, start, error))?
+                    {
+                        Outcome::Complete(Some(admitted)) => {
+                            for row in &admitted.admissions {
+                                scopes.admitted(&row.declaration);
+                                if let Some(journal) = declarations.as_deref_mut() {
+                                    journal.push(row.declaration.clone());
+                                }
+                            }
+                            engine = admitted.engine;
+                        }
+                        Outcome::Complete(None) => {}
+                        Outcome::Inconclusive(reason) => {
+                            return Ok(Outcome::Inconclusive(reason));
+                        }
+                        Outcome::InternalFault(fault) => {
+                            return Ok(Outcome::InternalFault(fault));
+                        }
                     }
                     grammar.extend_scopes(&mut scopes);
                     count += 1;

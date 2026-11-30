@@ -14,6 +14,7 @@ on:
       - 'crates/fln/tests/source_simp_auto_unfold.rs'
       - 'crates/fln/tests/source_simp_auto_unfold.lean'
       - 'crates/fln/tests/source_as_aux_lemma.rs'
+      - 'crates/fln/tests/source_parser_descr_auxiliaries.rs'
       - 'crates/fln/src/lib.rs'
       - 'crates/fln/src/runtime.rs'
       - 'crates/fln/src/runtime/**'
@@ -67,6 +68,8 @@ jobs:
         run: cargo test --locked -p fln --test source_simp_auto_unfold --no-fail-fast -- --test-threads=1
       - name: Check auxiliary theorem closure, admission and rollback
         run: cargo test --locked -p fln --test source_as_aux_lemma --no-fail-fast -- --test-threads=1
+      - name: Check generated parser declarations and admission rollback
+        run: cargo test --locked -p fln --test source_parser_descr_auxiliaries --no-fail-fast -- --test-threads=1
       - name: Preserve work accounting across failed goal attempts
         run: cargo test --locked -p fln-elab --lib source::tactics::backtrack::tests::nonprogressing_repetitions_and_backtracking_cannot_refund_work -- --exact
       - name: Check native command macros, hygiene and journal replay
@@ -105,6 +108,10 @@ jobs:
             crates/fln/src/runtime.rs \
             crates/fln/src/runtime/compiler_types.rs \
             crates/fln/src/source_check.rs \
+            crates/fln/src/source_check/grammar.rs \
+            crates/fln/src/source_check/grammar/declarations.rs \
+            crates/fln-elab/src/source/scope.rs \
+            crates/fln/tests/source_parser_descr_auxiliaries.rs \
             crates/fln/tests/source_compiler_prerequisites.rs \
             crates/fln/tests/source_command_macros.rs \
             crates/fln-cli/tests/source_compiler_prerequisites.rs
