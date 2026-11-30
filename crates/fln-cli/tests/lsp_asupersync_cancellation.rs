@@ -499,11 +499,23 @@ fn real_lake_build_asupersync_region_cancellation_drains_and_recovers() {
     );
     trigger.join().expect("join cancel trigger");
 
-    assert_ne!(
-        cancelled_out.exit_code, 0,
-        "cancelled Lake build must not exit 0: stdout={} stderr={}",
+    assert_eq!(
+        cancelled_out.exit_code, 3,
+        "cancelled Lake build must be inconclusive: stdout={} stderr={}",
         cancelled_out.stdout, cancelled_out.stderr
     );
+    assert!(cancelled_out.stdout.is_empty());
+    for field in [
+        "\"status\":\"inconclusive\"",
+        "\"class\":\"cancelled\"",
+        "\"authority\":false",
+    ] {
+        assert!(
+            cancelled_out.stderr.contains(field),
+            "{}",
+            cancelled_out.stderr,
+        );
+    }
     let snap_after_cancel = counters.snapshot();
     assert_eq!(
         snap_after_cancel.active_regions, 0,

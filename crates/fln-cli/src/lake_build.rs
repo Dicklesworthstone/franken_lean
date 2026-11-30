@@ -57,10 +57,10 @@ impl Failure {
         self.render_as(json, "fln.lake-build/2", "lake build")
     }
     fn render_as(self, json: bool, schema: &str, command: &str) -> MultiplexerOutput {
-        // Resource stops and internal faults are nonanswers on both command
-        // surfaces, never ordinary source/build rejection (FL-INV-07).
+        // Cancellation, resource stops and internal faults are nonanswers on
+        // both command surfaces, never ordinary rejection (FL-INV-07).
         let (status, exit) = match self.class {
-            "resource" | "inconclusive" => ("inconclusive", 3),
+            "cancelled" | "resource" | "inconclusive" => ("inconclusive", 3),
             "internal-fault" => ("internal-fault", 4),
             "unsupported" => ("unsupported", 1),
             _ => ("error", 1),
@@ -1449,6 +1449,63 @@ fn load_configuration(
     })
 }
 
+/// Cancellation and artifact publication share one admission point. Once the
+/// publication transaction starts, it must finish or roll back and report its
+/// actual result; cancelling the region can no longer discard that result.
+#[derive(Default)]
+struct BuildPublication {
+    state: std::sync::atomic::AtomicU8,
+}
+
+impl BuildPublication {
+    const PENDING: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const PUBLISHING: u8 = 2;
+
+    /// Return true only when cancellation wins against publication.
+    fn request_cancel(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.state
+            .compare_exchange(
+                Self::PENDING,
+                Self::CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn publish_with(
+        &self,
+        artifacts: &BTreeMap<Name, ModuleArtifacts>,
+        destinations: &BTreeMap<Name, (PathBuf, PathBuf)>,
+        write: impl FnMut(&[u8], &Path) -> std::io::Result<()>,
+    ) -> Result<Vec<PathBuf>, Failure> {
+        use std::sync::atomic::Ordering;
+        match self.state.compare_exchange(
+            Self::PENDING,
+            Self::PUBLISHING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => publish_locations_with(artifacts, destinations, write),
+            Err(Self::CANCELLED) => Err(Failure::new(
+                "cancelled",
+                "module build cancelled before artifact publication",
+            )),
+            Err(_) => Err(Failure::new(
+                "internal-fault",
+                "module build attempted artifact publication more than once",
+            )),
+        }
+    }
+}
+
+struct BuildControl<'a> {
+    cancellation: Option<&'a dyn fln::CancellationProbe>,
+    publication: &'a BuildPublication,
+}
+
 fn build(
     directory: PathBuf,
     targets: Vec<String>,
@@ -1456,8 +1513,9 @@ fn build(
     jobs: std::num::NonZeroUsize,
     posture: ImportPosture,
     command: BuildCommand,
-    cancellation: Option<&dyn fln::CancellationProbe>,
+    control: BuildControl<'_>,
 ) -> Result<MultiplexerOutput, Failure> {
+    let cancellation = control.cancellation;
     if cancellation.is_some_and(fln::CancellationProbe::is_cancelled) {
         return Err(Failure::new(
             "cancelled",
@@ -1534,7 +1592,10 @@ fn build(
     };
     let requested = requested_outputs(&plan, &artifacts, &destinations)?;
     sources.verify_configurations()?;
-    let paths = publish_locations_with(&artifacts, &destinations, fln::publish_file_atomic)?;
+    let paths =
+        control
+            .publication
+            .publish_with(&artifacts, &destinations, fln::publish_file_atomic)?;
     let snapshot = record_snapshot(
         &root,
         &config,
@@ -1893,6 +1954,8 @@ pub(crate) fn run_in_asupersync_region(
         let (active_regions, _) = counters.on_region_opened();
         let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task_cancel = std::sync::Arc::clone(&cancel_flag);
+        let publication = std::sync::Arc::new(BuildPublication::default());
+        let task_publication = std::sync::Arc::clone(&publication);
         let started_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task_started = std::sync::Arc::clone(&started_flag);
         let live_tasks = counters.on_task_spawned();
@@ -1922,7 +1985,10 @@ pub(crate) fn run_in_asupersync_region(
                 jobs,
                 posture,
                 command,
-                Some(&probe),
+                BuildControl {
+                    cancellation: Some(&probe),
+                    publication: &task_publication,
+                },
             )
         }) {
             Ok(task) => task,
@@ -1953,6 +2019,7 @@ pub(crate) fn run_in_asupersync_region(
         };
 
         let mut cancel_requested = false;
+        let mut cancellation_too_late = false;
         let join_outcome = if let Some(ref mut rx) = cancel_rx {
             let mut join_fut = std::pin::pin!(task.join(&root_cx));
             let mut cancel_fut = std::pin::pin!(rx.recv(&root_cx));
@@ -1971,11 +2038,18 @@ pub(crate) fn run_in_asupersync_region(
             match raced {
                 Some(res) => res,
                 None => {
-                    cancel_requested = true;
-                    cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                    let _ = child.cancel(crate::runtime_plane::cancel_reason(
-                        "lake build cancelled by caller",
-                    ));
+                    if publication.request_cancel() {
+                        cancel_requested = true;
+                        cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let _ = child.cancel(crate::runtime_plane::cancel_reason(
+                            "lake build cancelled by caller",
+                        ));
+                    } else {
+                        // Publication has committed to the existing all-package
+                        // write/rollback transaction. Keep the child alive and
+                        // return its real outcome, including any I/O failure.
+                        cancellation_too_late = true;
+                    }
                     join_fut.await
                 }
             }
@@ -2021,6 +2095,11 @@ pub(crate) fn run_in_asupersync_region(
             ));
         }
 
+        let completion_cancellation = if cancellation_too_late {
+            "too_late_publication"
+        } else {
+            "none"
+        };
         match join_outcome {
             Ok(Ok(output)) => {
                 sink.record(crate::runtime_plane::RuntimeEvent {
@@ -2031,7 +2110,7 @@ pub(crate) fn run_in_asupersync_region(
                     version: None,
                     generation,
                     region_id,
-                    cancellation_outcome: "none",
+                    cancellation_outcome: completion_cancellation,
                     cache_hit: None,
                     active_regions,
                     live_tasks,
@@ -2052,7 +2131,7 @@ pub(crate) fn run_in_asupersync_region(
                     cancellation_outcome: if error.class == "cancelled" {
                         "cancelled_active"
                     } else {
-                        "none"
+                        completion_cancellation
                     },
                     cache_hit: None,
                     active_regions,
@@ -2071,7 +2150,7 @@ pub(crate) fn run_in_asupersync_region(
                     version: None,
                     generation,
                     region_id,
-                    cancellation_outcome: "none",
+                    cancellation_outcome: completion_cancellation,
                     cache_hit: None,
                     active_regions,
                     live_tasks,
@@ -2159,6 +2238,90 @@ mod publication_tests {
             ir: None,
             ilean: None,
         }
+    }
+
+    #[test]
+    fn cancellation_before_publication_preserves_outputs_on_build_and_query() {
+        let directory = Directory::new();
+        let module = Name::from_components(["A"]);
+        let old = family("old");
+        for (part, bytes) in old.parts() {
+            std::fs::write(directory.0.join("A").with_extension(part), bytes).unwrap();
+        }
+        let destinations =
+            BTreeMap::from([(module.clone(), (directory.0.clone(), directory.0.clone()))]);
+        let artifacts = BTreeMap::from([(module, family("new"))]);
+        let publication = BuildPublication::default();
+        assert!(publication.request_cancel());
+        let mut writes = 0;
+        for command in [BuildCommand::Build, BuildCommand::Query] {
+            let error = publication
+                .publish_with(&artifacts, &destinations, |bytes, path| {
+                    writes += 1;
+                    fln::publish_file_atomic(bytes, path)
+                })
+                .unwrap_err();
+            assert_eq!(error.class, "cancelled");
+            let output = command.failure(error, true);
+            assert_eq!(output.exit_code, 3);
+            assert!(output.stdout.is_empty());
+            for field in [
+                "\"status\":\"inconclusive\"",
+                "\"class\":\"cancelled\"",
+                "\"authority\":false",
+            ] {
+                assert!(output.stderr.contains(field), "{}", output.stderr);
+            }
+        }
+        assert_eq!(writes, 0);
+        for (part, bytes) in old.parts() {
+            assert_eq!(
+                std::fs::read(directory.0.join("A").with_extension(part)).unwrap(),
+                bytes,
+            );
+        }
+        assert!(!directory.0.join(".fln-olean-build.lock").exists());
+    }
+
+    #[test]
+    fn cancellation_during_publication_cannot_discard_the_completed_family() {
+        let directory = Directory::new();
+        let artifacts = BTreeMap::from([
+            (Name::from_components(["A"]), family("new A")),
+            (Name::from_components(["B"]), family("new B")),
+        ]);
+        let destinations = artifacts
+            .keys()
+            .map(|name| (name.clone(), (directory.0.clone(), directory.0.clone())))
+            .collect();
+        let publication = BuildPublication::default();
+        let mut cancellation_attempted = false;
+        let paths = publication
+            .publish_with(&artifacts, &destinations, |bytes, path| {
+                if !cancellation_attempted {
+                    cancellation_attempted = true;
+                    assert!(!publication.request_cancel());
+                }
+                fln::publish_file_atomic(bytes, path)
+            })
+            .unwrap_or_else(|error| panic!("{}", error.detail));
+        assert!(cancellation_attempted);
+        assert_eq!(paths.len(), 6);
+        for (name, artifact) in &artifacts {
+            for (part, bytes) in artifact.parts() {
+                assert_eq!(
+                    std::fs::read(
+                        directory
+                            .0
+                            .join(name.to_display_string())
+                            .with_extension(part)
+                    )
+                    .unwrap(),
+                    bytes,
+                );
+            }
+        }
+        assert!(!directory.0.join(".fln-olean-build.lock").exists());
     }
 
     #[test]
@@ -2259,19 +2422,23 @@ mod publication_tests {
         ]);
         let artifacts = BTreeMap::from([(a, family("new A")), (b, family("new B"))]);
         let mut failed = false;
-        let error = publish_locations_with(&artifacts, &destinations, |bytes, path| {
-            for root in [&first, &second] {
-                assert!(root.join(".fln-olean-build.lock").is_file());
-            }
-            fln::publish_file_atomic(bytes, path)?;
-            if path == second.join("B.olean") && !failed {
-                failed = true;
-                return Err(std::io::Error::other("failure after dependent publication"));
-            }
-            Ok(())
-        })
-        .unwrap_err();
+        let publication = BuildPublication::default();
+        let error = publication
+            .publish_with(&artifacts, &destinations, |bytes, path| {
+                for root in [&first, &second] {
+                    assert!(root.join(".fln-olean-build.lock").is_file());
+                }
+                fln::publish_file_atomic(bytes, path)?;
+                if path == second.join("B.olean") && !failed {
+                    failed = true;
+                    assert!(!publication.request_cancel());
+                    return Err(std::io::Error::other("failure after dependent publication"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
         assert!(failed);
+        assert_eq!(error.class, "io");
         assert!(
             error.detail.contains("failure after dependent publication"),
             "{}",
