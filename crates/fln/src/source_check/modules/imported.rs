@@ -18,6 +18,8 @@ mod computed_fields;
 mod grind;
 #[path = "imported/implemented_by.rs"]
 mod implemented_by;
+#[path = "imported/meta.rs"]
+mod meta;
 #[path = "imported/reducibility.rs"]
 mod reducibility;
 mod simp;
@@ -170,6 +172,9 @@ pub struct SourceMetadataReport {
     pub coe_decls: usize,
     /// Owned extern declarations with a tagged result ABI contract.
     pub tagged_returns: usize,
+    /// Explicit compile-time-only marks from the exact owning module's metaExt.
+    /// The broader compiled declMeta closure does not impose this restriction.
+    pub meta: usize,
     /// Owned logical definitions tagged as computed fields.
     pub computed_fields: usize,
     /// Owned exposed definitions carrying the pin's `[match_pattern]` tag.
@@ -1173,6 +1178,7 @@ fn prepare_source_metadata_view(
             metadata::method_specs_simp_extension_name(),
             Name::from_components(metadata::COE_DECL_EXTENSION.split('.')),
             metadata::tagged_return_extension_name(),
+            metadata::meta_extension_name(),
         ])
         .collect();
     let mut blocks: Vec<_> = selected
@@ -1246,6 +1252,7 @@ fn prepare_source_metadata_view(
             never_extract: 0,
             coe_decls: 0,
             tagged_returns: 0,
+            meta: 0,
             computed_fields: 0,
             match_patterns: 0,
             symms: 0,
@@ -1362,6 +1369,7 @@ fn prepare_source_metadata_view(
                     32 => report.method_specs_simps = entries.len(),
                     33 => report.coe_decls = entries.len(),
                     34 => report.tagged_returns = entries.len(),
+                    35 => report.meta = entries.len(),
                     _ => {
                         return Err(SourceOleanImportError::Internal(
                             "unknown selected metadata kind",
@@ -1470,6 +1478,25 @@ impl Engine {
             exported,
         } = prepared;
         let public_contexts = if let Some(public) = public {
+            // metaExt is a TagDeclarationExtension with uniform companion
+            // export. Inconsistent phase marks must not disappear when the
+            // same checked implementation is projected to its public view.
+            if public.decoded.meta != decoded.meta
+                || public.reports.len() != reports.len()
+                || public
+                    .reports
+                    .iter()
+                    .zip(&reports)
+                    .any(|(public, private)| {
+                        public.module != private.module || public.meta != private.meta
+                    })
+            {
+                return Err(SourceOleanImportError::Metadata {
+                    module: roots.first().cloned().unwrap_or_default(),
+                    declaration: metadata::meta_extension_name(),
+                    reason: "public and private meta annotations differ",
+                });
+            }
             // Metadata validates against the same complete checked declarations
             // as the private journals, including compiler-only implementation
             // targets. Only the actual exported journal suffixes are retained
@@ -1548,6 +1575,7 @@ impl Engine {
         let mut structure_scopes =
             structures::Scopes::new(&checked, &decoded.structures, limits.metadata.max_objects)?;
         let simp_rows = decoded.simps;
+        let meta_rows = decoded.meta;
         let named_simp_rows = decoded.method_specs_simps;
         let mut structure_rows = decoded.structures.into_iter();
         let mut classes = decoded.classes.into_iter();
@@ -2676,6 +2704,18 @@ impl Engine {
             &mut reports,
             &mut journals,
         )? {
+            Outcome::Complete(environment) => environment,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        engine.environment = match (meta::Replay {
+            checked: &checked,
+            order: &order,
+            limits: &limits,
+            cancellation,
+        })
+        .activate(&engine.environment, meta_rows, &reports, &mut journals)?
+        {
             Outcome::Complete(environment) => environment,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),

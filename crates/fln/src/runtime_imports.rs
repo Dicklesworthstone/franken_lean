@@ -161,12 +161,25 @@ impl Engine {
         &self,
         limits: IngressLimits,
     ) -> Result<RuntimeEnvironment, IngressError> {
+        self.runtime_environment_metered(limits)
+            .map(|(environment, _)| environment)
+    }
+
+    /// The same exact checked implementation overlay, with its actual work
+    /// exposed to bounded dependency analyses before executable preparation.
+    pub(crate) fn runtime_environment_metered(
+        &self,
+        limits: IngressLimits,
+    ) -> Result<(RuntimeEnvironment, usize), IngressError> {
         let Some(imports) = &self.checked_runtime_imports else {
-            return Ok(RuntimeEnvironment {
-                environment: self.environment.clone(),
-                executable_opaques: Arc::clone(&self.executable_opaques),
-                runtime_initializers: Arc::clone(&self.runtime_initializers),
-            });
+            return Ok((
+                RuntimeEnvironment {
+                    environment: self.environment.clone(),
+                    executable_opaques: Arc::clone(&self.executable_opaques),
+                    runtime_initializers: Arc::clone(&self.runtime_initializers),
+                },
+                0,
+            ));
         };
         let mut meter = Meter {
             limits,
@@ -195,7 +208,7 @@ impl Engine {
                 Arc::make_mut(&mut result.runtime_initializers).insert(name.clone());
             }
         }
-        Ok(result)
+        Ok((result, meter.work))
     }
 }
 

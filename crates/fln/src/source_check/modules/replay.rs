@@ -117,20 +117,30 @@ impl Export {
         &self,
         module: &Name,
     ) -> Result<(), SourceModuleCheckError> {
-        if let Some(suffix) = self
-            .extensions
-            .iter()
-            .find(|suffix| !supports_artifact_extension(&suffix.descriptor))
-        {
-            return Err(extension_error(
-                module,
-                &suffix.descriptor.name,
-                if fln_elab::computed_fields::supports(&suffix.descriptor) {
-                    "computed-field artifacts require generated implementation compiler layouts and attribute metadata"
-                } else {
-                    "the pinned .olean writer cannot yet serialize this module's environment extension"
+        for suffix in &self.extensions {
+            if supports_artifact_extension(&suffix.descriptor) {
+                continue;
+            }
+            let parsers = grammar::supports_artifact_journal(
+                &suffix.descriptor,
+                suffix.entries.iter().map(AsRef::as_ref),
+            )
+            .map_err(|error| SourceModuleCheckError::Source {
+                module: module.clone(),
+                error: SourceCheckError::Command {
+                    file: 0,
+                    command: 0,
+                    offset: 0,
+                    error: Box::new(error),
                 },
-            ));
+            })?;
+            if !parsers {
+                return Err(extension_error(
+                    module,
+                    &suffix.descriptor.name,
+                    "the pinned .olean writer cannot yet serialize this module's environment extension",
+                ));
+            }
         }
         if let Some(private) = &self.private {
             private.require_artifact_support(module)?;

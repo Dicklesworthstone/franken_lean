@@ -61,7 +61,10 @@ use std::sync::Arc;
 
 mod declarations;
 mod export;
+mod ir;
 mod journal;
+pub(in crate::source_check) use ir::{Limits as ParserIrLimits, compile_module_parser_ir};
+pub(in crate::source_check) use journal::artifacts::{artifact_export, supports_artifact_journal};
 mod quotation_scope;
 use quotation_scope::preresolve;
 
@@ -137,6 +140,10 @@ pub(crate) struct SourceGrammar {
     /// only when a local grammar declaration is encountered.
     local_prerequisites: Option<Result<(), EngineExecutionError>>,
     declared_syntax: bool,
+    /// Every generated declaration must have a checked body and parser metadata
+    /// before this file can publish physical artifacts. Local grammar still has
+    /// native-only companions and therefore leaves this flag false.
+    complete_parser_data: bool,
 }
 
 impl SourceGrammar {
@@ -156,6 +163,7 @@ impl SourceGrammar {
             implicit_init: true,
             local_prerequisites: None,
             declared_syntax: false,
+            complete_parser_data: true,
         }
     }
 
@@ -254,6 +262,7 @@ impl SourceGrammar {
             implicit_init: !prelude,
             local_prerequisites: None,
             declared_syntax: false,
+            complete_parser_data: true,
         }
     }
 
@@ -418,6 +427,13 @@ impl SourceGrammar {
         let exported = self.module_descriptions(exported)?;
         if self.module_system {
             export::validate_module_parsers(environment, None, &exported)?;
+            return journal::publish_module(
+                environment,
+                &exported,
+                &self.rule_sources,
+                self.declared_syntax,
+                self.complete_parser_data,
+            );
         }
         journal::publish(
             environment,
@@ -445,12 +461,12 @@ impl SourceGrammar {
             return Err(Self::module_phase_refusal());
         }
         export::validate_module_parsers(private, Some(public), &exported)?;
-        journal::publish(
+        journal::publish_module(
             public,
             &exported,
             &self.rule_sources,
             self.declared_syntax,
-            true,
+            self.complete_parser_data,
         )
     }
 
@@ -617,6 +633,7 @@ impl SourceGrammar {
             self.rule_sources.insert(kind, Arc::clone(&source));
         }
         self.declared_syntax = true;
+        self.complete_parser_data &= public_parser;
         // Notation, mixfix and macro commands also create an ordinary syntax
         // declaration before installing their expansion. Its fresh name was
         // chosen against this exact declaration world. Local syntax still

@@ -69,7 +69,10 @@ fn logical_alias_edges_survive_imports_while_runtime_parsers_remain_expanded() {
         references(&logical.declarations[1].descr),
         [piece.clone(), piece]
     );
-    assert_eq!(references(&logical.declarations[2].descr), [pair.clone()]);
+    assert_eq!(
+        references(&logical.declarations[2].descr).as_slice(),
+        std::slice::from_ref(&pair),
+    );
     assert!(
         runtime
             .declarations
@@ -122,11 +125,11 @@ fn literal_alternative_nodes_remain_data_and_matching_alias_kinds_require_exact_
     let Descr::Node { body, .. } = &mut forged.descr else {
         panic!("leading syntax has a node root")
     };
-    *body = Box::new(Descr::NodeWithAntiquot(
+    **body = Descr::NodeWithAntiquot(
         "choice".into(),
         Name::from_components(["choice"]),
         Box::new(Descr::Symbol("different".into())),
-    ));
+    );
     assert_eq!(
         file.preserve_parser_references(&forged),
         Err("a native parser alias differs from its registered description")

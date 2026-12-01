@@ -1006,7 +1006,7 @@ end
         }
         let escaped =
             format!("{source}\npublic theorem escaped : (moduleScoped%) = 31 := by rfl\n");
-        let error = checked_modules(
+        let Err(error) = checked_modules(
             &mut session,
             &[
                 ("Main", &escaped),
@@ -1014,9 +1014,9 @@ end
                 ("Library", MODULE_PARSERS),
                 ("Init", "prelude\nimport Init.Prelude"),
             ],
-        )
-        .err()
-        .expect("the scoped parser and local expansion must expire at section end");
+        ) else {
+            panic!("the scoped parser and local expansion must expire at section end");
+        };
         assert_eq!(error.disposition().2, 1, "{error:?}");
         assert_eq!(base.logical_root(&KVMap::new()), before);
     });
@@ -1029,7 +1029,7 @@ fn module_parser_exports_refuse_private_dependencies_and_unsupported_visibility(
         let base = imported.engine.clone();
         let before = base.logical_root(&KVMap::new());
         let mut session = parser_module_session(imported);
-        let error = checked_modules(
+        let Err(error) = checked_modules(
             &mut session,
             &[
                 (
@@ -1038,9 +1038,9 @@ fn module_parser_exports_refuse_private_dependencies_and_unsupported_visibility(
                 ),
                 ("Library", MODULE_PARSERS),
             ],
-        )
-        .err()
-        .expect("a public parser cannot depend on a privately imported parser alias");
+        ) else {
+            panic!("a public parser cannot depend on a privately imported parser alias");
+        };
         assert_eq!(error.disposition(), ("capability", false, 5), "{error:?}");
 
         for unsupported in [
@@ -1054,9 +1054,9 @@ fn module_parser_exports_refuse_private_dependencies_and_unsupported_visibility(
             let source = format!(
                 "module\nprelude\npublic import Init.Prelude\nsyntax (name := pendingParser) \"pending%\" : term\n{unsupported}\n"
             );
-            let error = checked_modules(&mut session, &[("Main", &source)])
-                .err()
-                .expect("unsupported companion declarations must remain explicit");
+            let Err(error) = checked_modules(&mut session, &[("Main", &source)]) else {
+                panic!("unsupported companion declarations must remain explicit");
+            };
             assert_eq!(
                 error.disposition(),
                 ("capability", false, 5),
@@ -1073,11 +1073,14 @@ fn module_parser_exports_refuse_private_dependencies_and_unsupported_visibility(
             "module\nprelude\nsyntax (name := fakeParser) \"fake%\" : term",
             "module\nprelude\npublic axiom Lean.ParserDescr : Type\nsyntax (name := fakeParser) \"fake%\" : term",
         ] {
-            let error = checked_modules(&mut empty_session, &[("Main", source)])
-                .err()
-                .expect("a spelling cannot replace the actual checked parser algebra");
+            let Err(error) = checked_modules(&mut empty_session, &[("Main", source)]) else {
+                panic!("a spelling cannot replace the actual checked parser algebra");
+            };
             assert_eq!(error.disposition(), ("capability", false, 5), "{error:?}");
         }
         assert!(empty_engine.environment().is_empty());
     });
 }
+
+#[path = "source_parser_descr_auxiliaries/artifacts.rs"]
+mod artifacts;

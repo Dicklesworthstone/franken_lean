@@ -15,6 +15,7 @@ mod graph;
 pub mod imported;
 mod imported_macros;
 pub mod persisted;
+mod phase;
 mod replay;
 pub mod reuse;
 pub(crate) mod visibility;

@@ -1,0 +1,582 @@
+//! Pinned parser registration metadata and executable data for source modules.
+//!
+//! ParserInfo collectors are part of the artifact contract. Token rows retain
+//! duplicates and source order, while kind rows follow the pin's persistent
+//! hash-map traversal and are global even for a scoped parser registration.
+//! Unclassified aliases refuse the artifact rather than inventing registrations.
+use super::*;
+use fln_core::name::LeafView;
+use fln_olean::ir::IrDecl;
+use fln_olean::source_extensions::parsers::{ParserEntry, ParserEntryKind};
+use fln_parse::extensions::{Descr, NativeSyntaxModule, SyntaxDecl};
+
+const MAX_DEPTH: usize = 64;
+
+pub(super) struct ParserArtifacts {
+    entries: Vec<ParserEntry>,
+    meta: Vec<Name>,
+    signatures: Vec<CompilerSignature>,
+    declarations: Vec<IrDecl>,
+    pub all_meta_names: BTreeSet<Name>,
+}
+
+impl ParserArtifacts {
+    pub fn install(&self, metadata: &mut SourceMetadata, private: bool) {
+        metadata.parsers.extend(self.entries.iter().cloned());
+        metadata.meta.extend(self.meta.iter().cloned());
+        if private {
+            metadata.decl_meta.extend(self.meta.iter().cloned());
+        }
+        metadata
+            .compiler_signatures
+            .extend(self.signatures.iter().cloned());
+        metadata.meta_ir.extend(self.declarations.iter().cloned());
+    }
+}
+
+fn error(module: &Name, error: crate::EngineExecutionError) -> SourceModuleCheckError {
+    SourceModuleCheckError::Replay {
+        module: module.clone(),
+        error: Box::new(error),
+    }
+}
+
+fn unsupported(module: &Name, feature: &'static str) -> SourceModuleCheckError {
+    error(
+        module,
+        crate::EngineExecutionError::NotImplemented { feature },
+    )
+}
+
+pub(super) fn capture(
+    name: &Name,
+    base: &Environment,
+    private: &Environment,
+    public: Option<&Environment>,
+    meter: &mut Meter,
+) -> Result<ParserArtifacts, SourceModuleCheckError> {
+    let data = crate::source_check::grammar::artifact_export(
+        name,
+        base,
+        private,
+        public,
+        meter.limits.max_work.saturating_sub(meter.work),
+        meter.limits.max_extension_bytes.saturating_sub(meter.bytes),
+    )
+    .map_err(|cause| error(name, cause))?;
+    meter.work(data.work)?;
+    meter.bytes(data.bytes)?;
+    let entries = registrations(name, &data.own, &data.imported_descriptions, meter)?;
+    let producers = code_producers(name, &data.own, &data.imported_descriptions, meter)?;
+    reject_executable_overrides(name, private, &producers, meter)?;
+    let declarations = if data.own.declarations.is_empty() {
+        Vec::new()
+    } else {
+        let defaults = crate::source_check::grammar::ParserIrLimits::default();
+        let compiled = crate::source_check::grammar::compile_module_parser_ir(
+            private,
+            public,
+            &data.own,
+            &data.imported_descriptions,
+            crate::source_check::grammar::ParserIrLimits {
+                max_nodes: defaults
+                    .max_nodes
+                    .min(meter.limits.max_work.saturating_sub(meter.work)),
+                max_depth: defaults.max_depth,
+                max_bytes: defaults
+                    .max_bytes
+                    .min(meter.limits.max_extension_bytes.saturating_sub(meter.bytes)),
+            },
+        )
+        .map_err(|cause| error(name, cause))?;
+        meter.work(compiled.work)?;
+        meter.bytes(compiled.bytes)?;
+        compiled.declarations
+    };
+    let mut meta: Vec<_> = data
+        .own
+        .declarations
+        .iter()
+        .map(|declaration| declaration.decl.clone())
+        .collect();
+    meta.sort_by(Name::quick_cmp);
+    let signatures = declarations
+        .iter()
+        .map(|declaration| CompilerSignature::from_ir(declaration, false))
+        .collect();
+    Ok(ParserArtifacts {
+        entries,
+        meta,
+        signatures,
+        declarations,
+        all_meta_names: data.all_meta_names,
+    })
+}
+
+/// Inlining a saved alias description is valid only while its actual executable
+/// definition has no overriding extern/replacement/noncomputable registration.
+/// Inspect just the transitive aliases used by this module's emitted producers.
+fn code_producers(
+    module: &Name,
+    own: &NativeSyntaxModule,
+    imported: &BTreeMap<Name, SyntaxDecl>,
+    meter: &mut Meter,
+) -> Result<BTreeSet<Name>, SourceModuleCheckError> {
+    meter.work(imported.len().saturating_add(own.declarations.len()))?;
+    let mut descriptions: BTreeMap<_, _> = imported
+        .iter()
+        .map(|(name, declaration)| (name.clone(), declaration))
+        .collect();
+    for declaration in &own.declarations {
+        if descriptions
+            .insert(declaration.decl.clone(), declaration)
+            .is_some()
+        {
+            return Err(unsupported(module, "duplicate checked parser description"));
+        }
+    }
+    let mut producers = BTreeSet::new();
+    let mut pending: Vec<_> = own
+        .declarations
+        .iter()
+        .map(|decl| decl.decl.clone())
+        .collect();
+    while let Some(producer) = pending.pop() {
+        meter.work(1)?;
+        if !producers.insert(producer.clone()) {
+            continue;
+        }
+        let declaration = descriptions
+            .get(&producer)
+            .ok_or_else(|| unsupported(module, "parser code lacks a checked alias description"))?;
+        let mut stack = vec![&declaration.descr];
+        while let Some(descr) = stack.pop() {
+            meter.work(1)?;
+            match descr {
+                Descr::Parser(alias) => pending.push(alias.clone()),
+                Descr::Unary(_, body)
+                | Descr::Node { body, .. }
+                | Descr::TrailingNode { body, .. }
+                | Descr::NodeWithAntiquot(_, _, body) => stack.push(body),
+                Descr::Binary(_, left, right) => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                Descr::SepBy { item, parser, .. } => {
+                    stack.push(item);
+                    stack.push(parser);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(producers)
+}
+
+fn reject_executable_overrides(
+    module: &Name,
+    private: &Environment,
+    producers: &BTreeSet<Name>,
+    meter: &mut Meter,
+) -> Result<(), SourceModuleCheckError> {
+    use fln_elab::externs::{ExternError, ExternReadError, ExternTable};
+    use fln_elab::implemented_by::{
+        ImplementedByError, ImplementedByReadError, ImplementedByTable,
+    };
+    if producers.is_empty() {
+        return Ok(());
+    }
+    for journal in [
+        fln_elab::externs::journal_name(),
+        fln_elab::implemented_by::journal_name(),
+        fln_elab::noncomputable::journal_name(),
+    ] {
+        if let Some(extension) = private.extension(&journal) {
+            meter.work(extension.len())?;
+            for entry in extension.entries() {
+                meter.bytes(entry.payload.len())?;
+            }
+        }
+    }
+    let externs =
+        ExternTable::read_metered(private, |work| meter.work(work)).map_err(
+            |error| match error {
+                ExternReadError::Budget(error) => error,
+                ExternReadError::Registry(ExternError::Limit) => SourceModuleCheckError::Limit {
+                    resource: "parser extern metadata",
+                    limit: meter.limits.max_work,
+                },
+                ExternReadError::Registry(_) => {
+                    unsupported(module, "invalid parser extern metadata")
+                }
+            },
+        )?;
+    let replacements =
+        ImplementedByTable::read_metered(private, |work| meter.work(work)).map_err(|error| {
+            match error {
+                ImplementedByReadError::Budget(error) => error,
+                ImplementedByReadError::Registry(ImplementedByError::Limit) => {
+                    SourceModuleCheckError::Limit {
+                        resource: "parser replacement metadata",
+                        limit: meter.limits.max_work,
+                    }
+                }
+                ImplementedByReadError::Registry(_) => {
+                    unsupported(module, "invalid parser replacement metadata")
+                }
+            }
+        })?;
+    if let Some(extension) = private.extension(&fln_elab::noncomputable::journal_name()) {
+        for entry in extension.entries() {
+            meter.work(entry.payload.len())?;
+        }
+    }
+    let noncomputable = fln_elab::noncomputable::read(private).map_err(|error| {
+        if matches!(error, fln_elab::noncomputable::NoncomputableError::Limit) {
+            SourceModuleCheckError::Limit {
+                resource: "parser noncomputable metadata",
+                limit: meter.limits.max_work,
+            }
+        } else {
+            unsupported(module, "invalid parser noncomputable metadata")
+        }
+    })?;
+    for producer in producers {
+        meter.work(1)?;
+        if externs.get(producer).is_some()
+            || replacements.get(producer).is_some()
+            || noncomputable.contains(producer)
+        {
+            return Err(unsupported(
+                module,
+                "source parser data has an executable override",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Info {
+    tokens: Vec<String>,
+    /// Chronological insertions, before PersistentHashMap traversal.
+    kinds: Vec<Name>,
+}
+
+struct Collector<'a> {
+    module: &'a Name,
+    descriptions: BTreeMap<Name, &'a SyntaxDecl>,
+    active: BTreeSet<Name>,
+    meter: &'a mut Meter,
+}
+
+fn simple_name(name: &Name) -> Option<&str> {
+    if !name.parent().is_anonymous() {
+        return None;
+    }
+    match name.leaf_view() {
+        LeafView::Str(value) => Some(value),
+        _ => None,
+    }
+}
+
+fn name(value: &str) -> Name {
+    Name::from_components([value])
+}
+
+/// The pin's Char.isWhitespace deliberately excludes vertical tab, form feed
+/// and Unicode whitespace. Rust's trim or trim_ascii would change these tokens.
+fn trim_symbol(value: &str) -> &str {
+    value.trim_matches([' ', '\t', '\r', '\n'])
+}
+
+impl Collector<'_> {
+    fn token(&mut self, value: &str) -> Result<Info, SourceModuleCheckError> {
+        let value = trim_symbol(value);
+        if value.is_empty() {
+            return Err(unsupported(self.module, "empty source parser token"));
+        }
+        self.meter.work(1)?;
+        self.meter.bytes(value.len())?;
+        Ok(Info {
+            tokens: vec![value.to_owned()],
+            kinds: Vec::new(),
+        })
+    }
+
+    fn kind(&mut self, info: &mut Info, kind: Name) -> Result<(), SourceModuleCheckError> {
+        if kind.is_anonymous() {
+            return Err(unsupported(
+                self.module,
+                "anonymous source parser node kind",
+            ));
+        }
+        self.meter.work(1)?;
+        self.meter.bytes(kind.to_canonical_bytes().len())?;
+        info.kinds.push(kind);
+        Ok(())
+    }
+
+    /// collectTokens prepends, whereas collectKinds inserts into a set. Function
+    /// composition consequently visits token lists left-to-right and kinds in
+    /// the opposite order. Neither sequence is sorted or deduplicated here.
+    fn sequence(
+        &mut self,
+        mut left: Info,
+        mut right: Info,
+    ) -> Result<Info, SourceModuleCheckError> {
+        self.meter
+            .work(right.tokens.len().saturating_add(left.kinds.len()))?;
+        left.tokens.append(&mut right.tokens);
+        right.kinds.append(&mut left.kinds);
+        left.kinds = right.kinds;
+        Ok(left)
+    }
+
+    fn antiquot(&mut self, kind: &Name) -> Result<Info, SourceModuleCheckError> {
+        let mut info = Info::default();
+        // mkAntiquot -> antiquotExpr and the optional named antiquotation.
+        for token in ["$", "$", "_", "(", ")", ":"] {
+            info.tokens.extend(self.token(token)?.tokens);
+        }
+        self.kind(&mut info, name("antiquotName"))?;
+        self.kind(&mut info, name("antiquotNestedExpr"))?;
+        self.kind(&mut info, Name::str(kind.clone(), "antiquot"))?;
+        Ok(info)
+    }
+
+    fn splice(
+        &mut self,
+        kind: &str,
+        mut body: Info,
+        suffix: &str,
+    ) -> Result<Info, SourceModuleCheckError> {
+        let mut prefix = Info::default();
+        // withoutInfo suppresses body collectors in the bracketed alternative.
+        for token in ["$", "$", "[", "]", suffix] {
+            prefix.tokens.extend(self.token(token)?.tokens);
+        }
+        self.kind(&mut prefix, name("null"))?;
+        self.kind(&mut prefix, Name::str(name(kind), "antiquot_scope"))?;
+        body.tokens.extend(self.token(suffix)?.tokens);
+        self.sequence(prefix, body)
+    }
+
+    fn descr(&mut self, descr: &Descr, depth: usize) -> Result<Info, SourceModuleCheckError> {
+        self.meter.work(1)?;
+        if depth > MAX_DEPTH {
+            return Err(SourceModuleCheckError::Limit {
+                resource: "parser registration depth",
+                limit: MAX_DEPTH,
+            });
+        }
+        match descr {
+            Descr::Symbol(symbol) => self.token(symbol),
+            Descr::UnicodeSymbol(unicode, ascii, _) => {
+                let unicode = self.token(unicode)?;
+                let ascii = self.token(ascii)?;
+                self.sequence(unicode, ascii)
+            }
+            Descr::NonReservedSymbol(_, _) | Descr::Cat(_, _) => Ok(Info::default()),
+            Descr::Node { kind, body, .. } | Descr::TrailingNode { kind, body, .. } => {
+                let mut info = self.descr(body, depth + 1)?;
+                self.kind(&mut info, kind.clone())?;
+                Ok(info)
+            }
+            Descr::NodeWithAntiquot(_, kind, body) => {
+                let antiquot = self.antiquot(kind)?;
+                let mut body = self.descr(body, depth + 1)?;
+                self.kind(&mut body, kind.clone())?;
+                self.sequence(antiquot, body)
+            }
+            Descr::Parser(parser) => {
+                if !self.active.insert(parser.clone()) {
+                    return Err(unsupported(self.module, "cyclic source parser alias"));
+                }
+                let declaration = self.descriptions.get(parser).copied().ok_or_else(|| {
+                    unsupported(
+                        self.module,
+                        "parser registration lacks checked alias description",
+                    )
+                })?;
+                let result = self.descr(&declaration.descr, depth + 1);
+                self.active.remove(parser);
+                result
+            }
+            Descr::Binary(alias, left, right)
+                if matches!(simple_name(alias), Some("andthen" | "orelse")) =>
+            {
+                let left = self.descr(left, depth + 1)?;
+                let right = self.descr(right, depth + 1)?;
+                self.sequence(left, right)
+            }
+            Descr::Const(alias) => match simple_name(alias) {
+                Some("ident" | "rawIdent") => self.antiquot(&name("ident")),
+                Some(kind @ ("num" | "str" | "char" | "name" | "scientific" | "hexnum")) => {
+                    self.antiquot(&name(kind))
+                }
+                Some("hygieneInfo") => {
+                    let antiquot = self.antiquot(&name("hygieneInfo"))?;
+                    let mut ordinary = Info::default();
+                    self.kind(&mut ordinary, name("hygieneInfo"))?;
+                    self.sequence(antiquot, ordinary)
+                }
+                Some(
+                    "ppSpace"
+                    | "ppHardSpace"
+                    | "ppLine"
+                    | "ppAllowUngrouped"
+                    | "ppHardLineUnlessUngrouped",
+                ) => Ok(Info::default()),
+                _ => Err(unsupported(
+                    self.module,
+                    "source parser alias registration metadata",
+                )),
+            },
+            Descr::Unary(alias, body) => {
+                let mut body = self.descr(body, depth + 1)?;
+                match simple_name(alias) {
+                    Some("optional") => self.splice("optional", body, "?"),
+                    Some("many" | "many1" | "manyIndent" | "many1Indent") => {
+                        self.splice("many", body, "*")
+                    }
+                    Some("group") => {
+                        self.kind(&mut body, name("group"))?;
+                        Ok(body)
+                    }
+                    Some("patternIgnore") => {
+                        self.kind(&mut body, name("patternIgnore"))?;
+                        Ok(body)
+                    }
+                    Some(
+                        "atomic" | "lookahead" | "withPosition" | "withoutPosition" | "ppRealFill"
+                        | "ppRealGroup" | "ppIndent" | "ppGroup" | "ppDedent" | "ppDedentIfGrouped",
+                    ) => Ok(body),
+                    Some("notFollowedBy") => Ok(Info::default()),
+                    _ => Err(unsupported(
+                        self.module,
+                        "source parser combinator registration metadata",
+                    )),
+                }
+            }
+            Descr::SepBy {
+                item,
+                separator,
+                parser,
+                ..
+            } => {
+                let body = self.descr(item, depth + 1)?;
+                let suffix = format!("{}*", trim_symbol(separator));
+                let body = self.splice("sepBy", body, &suffix)?;
+                let separator = self.descr(parser, depth + 1)?;
+                self.sequence(body, separator)
+            }
+            Descr::Binary(_, _, _) => Err(unsupported(
+                self.module,
+                "source binary parser combinator registration metadata",
+            )),
+        }
+    }
+}
+
+/// The pin's SyntaxNodeKindSet is PersistentHashMap Name Unit: five hash bits per
+/// branch, collision vectors until four distinct keys, and at most seven levels.
+/// Duplicates replace in place. A Name ordering or full-hash sort is different.
+fn ordered_kinds(
+    events: Vec<Name>,
+    meter: &mut Meter,
+) -> Result<Vec<Name>, SourceModuleCheckError> {
+    let mut seen = BTreeSet::new();
+    let mut unique = Vec::new();
+    for kind in events {
+        meter.work(1)?;
+        if seen.insert(kind.clone()) {
+            unique.push(kind);
+        }
+    }
+    fn partition(
+        names: Vec<Name>,
+        shift: u32,
+        child_depth: usize,
+        meter: &mut Meter,
+        out: &mut Vec<Name>,
+    ) -> Result<(), SourceModuleCheckError> {
+        meter.work(names.len().saturating_add(32))?;
+        let mut buckets: [Vec<Name>; 32] = std::array::from_fn(|_| Vec::new());
+        for kind in names {
+            buckets[((kind.hash() >> shift) & 31) as usize].push(kind);
+        }
+        for bucket in buckets {
+            if bucket.len() >= 4 && child_depth < 7 {
+                partition(bucket, shift + 5, child_depth + 1, meter, out)?;
+            } else {
+                out.extend(bucket);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    partition(unique, 0, 2, meter, &mut out)?;
+    Ok(out)
+}
+
+fn registrations(
+    module: &Name,
+    own: &NativeSyntaxModule,
+    imported: &BTreeMap<Name, SyntaxDecl>,
+    meter: &mut Meter,
+) -> Result<Vec<ParserEntry>, SourceModuleCheckError> {
+    meter.work(imported.len().saturating_add(own.declarations.len()))?;
+    let mut descriptions: BTreeMap<_, _> = imported
+        .iter()
+        .map(|(name, declaration)| (name.clone(), declaration))
+        .collect();
+    for declaration in &own.declarations {
+        if descriptions
+            .insert(declaration.decl.clone(), declaration)
+            .is_some()
+        {
+            return Err(unsupported(module, "duplicate checked parser description"));
+        }
+    }
+    let mut collector = Collector {
+        module,
+        descriptions,
+        active: BTreeSet::new(),
+        meter,
+    };
+    let mut entries = Vec::new();
+    for declaration in &own.declarations {
+        let Some(category) = &declaration.category else {
+            continue; // Syntax abbreviations are meta definitions, not registrations.
+        };
+        let info = collector.descr(&declaration.descr, 0)?;
+        for token in info.tokens {
+            collector.meter.work(1)?;
+            entries.push(ParserEntry {
+                scope: declaration.scope.clone(),
+                kind: ParserEntryKind::Token(token),
+            });
+        }
+        for kind in ordered_kinds(info.kinds, collector.meter)? {
+            collector.meter.work(1)?;
+            entries.push(ParserEntry {
+                scope: None,
+                kind: ParserEntryKind::Kind(kind),
+            });
+        }
+        collector.meter.work(1)?;
+        entries.push(ParserEntry {
+            scope: declaration.scope.clone(),
+            kind: ParserEntryKind::Parser {
+                category: category.clone(),
+                declaration: declaration.decl.clone(),
+                priority: declaration.priority,
+            },
+        });
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests;

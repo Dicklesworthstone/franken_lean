@@ -8,6 +8,8 @@ use std::sync::Arc;
 mod computed;
 mod computed_fields;
 mod ir;
+mod original_kinds;
+mod parsers;
 pub use ir::{SourceModuleIrError, SourceModuleIrLimits};
 
 fn artifact_discrimination_key(
@@ -1332,23 +1334,38 @@ impl ArtifactData {
         budget: OleanWriteBudget,
         compiler_signatures: &[CompilerSignature],
     ) -> Result<fln_olean::write::EncodedModule, SourceModuleBuildError> {
-        let metadata = if compiler_signatures.is_empty() {
-            None
-        } else {
-            let mut metadata = self.metadata.clone();
-            metadata.compiler_signatures = compiler_signatures.to_vec();
-            Some(metadata)
-        };
-        let extra_names: Vec<_> = if compiler_signatures.is_empty() {
-            Vec::new()
-        } else {
-            let declared: BTreeSet<_> = self.constants.iter().map(ConstantInfo::name).collect();
-            compiler_signatures
-                .iter()
-                .filter(|signature| !declared.contains(&signature.name))
-                .map(|signature| signature.name.clone())
-                .collect()
-        };
+        // Meta data producers already own real code and signatures in every
+        // logical companion. A later runtime compilation adds signatures; it
+        // must not replace the complete compile-time ABI with its runtime slice.
+        let mut metadata = self.metadata.clone();
+        let mut signatures = BTreeMap::new();
+        for signature in metadata
+            .compiler_signatures
+            .iter()
+            .chain(compiler_signatures)
+        {
+            if let Some(previous) = signatures.insert(signature.name.clone(), signature.clone())
+                && previous != *signature
+            {
+                return Err(SourceModuleBuildError::Encode {
+                    module: self.name.clone(),
+                    error: OleanWriteError::Contract {
+                        what: "conflicting compiler signatures for a module declaration",
+                    },
+                });
+            }
+        }
+        metadata.compiler_signatures = signatures.into_values().collect();
+        metadata
+            .compiler_signatures
+            .sort_by(|left, right| left.name.quick_cmp(&right.name));
+        let declared: BTreeSet<_> = self.constants.iter().map(ConstantInfo::name).collect();
+        let extra_names: Vec<_> = metadata
+            .compiler_signatures
+            .iter()
+            .filter(|signature| !declared.contains(&signature.name))
+            .map(|signature| signature.name.clone())
+            .collect();
         let encoded = encode_module_with_source_metadata(
             OleanModuleWriteInput {
                 is_module,
@@ -1356,7 +1373,7 @@ impl ArtifactData {
                 constants: &self.constants,
                 extra_const_names: &extra_names,
             },
-            metadata.as_ref().unwrap_or(&self.metadata),
+            &metadata,
             OleanWriteHeader {
                 version: OLEAN_ACCEPTED_VERSIONS[0],
                 flags: 1,
@@ -1385,10 +1402,28 @@ impl PendingArtifact {
         meter: &mut Meter,
     ) -> Result<Self, SourceModuleCheckError> {
         let computed = computed::models(name, base, checked.environment(), meter)?;
+        let imported_meta = super::phase::read_metered(
+            checked.environment(),
+            meter.limits.max_work.saturating_sub(meter.work),
+            meter.limits.max_extension_bytes.saturating_sub(meter.bytes),
+        )
+        .map_err(|error| SourceModuleCheckError::Replay {
+            module: name.clone(),
+            error: Box::new(error),
+        })?;
+        meter.work(imported_meta.work)?;
+        meter.bytes(imported_meta.bytes)?;
+        let parser_data = parsers::capture(
+            name,
+            base,
+            checked.environment(),
+            public.map(|(_, checked)| checked),
+            meter,
+        )?;
         let public_environment = public
             .map(|(_, environment)| environment.clone())
             .unwrap_or_else(|| checked.environment().clone());
-        let (public, private) = match (header.module_system, public) {
+        let (mut public, mut private) = match (header.module_system, public) {
             (false, None) => (
                 ArtifactData::capture(
                     name,
@@ -1425,9 +1460,16 @@ impl PendingArtifact {
                 });
             }
         };
+        parser_data.install(&mut public.metadata, false);
+        if let Some(private) = &mut private {
+            original_kinds::capture(&mut public, private, meter)?;
+            parser_data.install(&mut private.metadata, true);
+        }
         let public = Arc::new(public);
         let private = private.map(Arc::new);
         let implementation = private.as_ref().unwrap_or(&public);
+        let mut meta_names = parser_data.all_meta_names;
+        meta_names.extend(imported_meta.names);
         let compiler = Arc::new(ir::CompilerInput {
             engine: checked.clone(),
             public_environment,
@@ -1435,6 +1477,7 @@ impl PendingArtifact {
             name: name.clone(),
             is_module: header.module_system,
             owned_computed_family: computed.owned_family,
+            meta_names,
             imports: implementation.imports.clone(),
             constants: implementation.constants.clone(),
             public: Arc::clone(&public),

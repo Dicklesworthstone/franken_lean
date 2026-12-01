@@ -11,6 +11,7 @@ use fln_syntax::pin_syntax::{self, PinTrees};
 use fln_syntax::source::{BytePos, ByteSpan, SourceInfo};
 use std::sync::Arc;
 
+pub(super) mod artifacts;
 mod descriptions;
 
 const MAGIC: &[u8] = b"FLNSOURCEGRAMMAR\x07";
@@ -297,6 +298,44 @@ pub(super) fn publish(
     declared_syntax: bool,
     module_system: bool,
 ) -> Result<Environment, EngineExecutionError> {
+    publish_with_completeness(
+        environment,
+        module,
+        sources,
+        declared_syntax,
+        module_system,
+        None,
+    )
+}
+
+/// Only the source driver can certify that every generated companion in this
+/// module is checked parser data. A local declaration keeps the native journal
+/// usable, but prevents physical publication until its companions are emitted.
+pub(super) fn publish_module(
+    environment: &Environment,
+    module: &NativeSyntaxModule,
+    sources: &BTreeMap<Name, Arc<[u8]>>,
+    declared_syntax: bool,
+    complete_parser_data: bool,
+) -> Result<Environment, EngineExecutionError> {
+    publish_with_completeness(
+        environment,
+        module,
+        sources,
+        declared_syntax,
+        true,
+        Some(complete_parser_data),
+    )
+}
+
+fn publish_with_completeness(
+    environment: &Environment,
+    module: &NativeSyntaxModule,
+    sources: &BTreeMap<Name, Arc<[u8]>>,
+    declared_syntax: bool,
+    module_system: bool,
+    complete_parser_data: Option<bool>,
+) -> Result<Environment, EngineExecutionError> {
     if !declared_syntax {
         return Ok(environment.clone());
     }
@@ -329,7 +368,11 @@ pub(super) fn publish(
     if module_system {
         SourceGrammar::check_module_export(module)?;
     }
-    payloads.push(encode(node("usage", vec![atom(module_system)]), &[], &[])?);
+    let mut usage = vec![atom(module_system)];
+    if let Some(complete) = complete_parser_data {
+        usage.push(atom(complete));
+    }
+    payloads.push(encode(node("usage", usage), &[], &[])?);
     for (category, behavior) in &module.categories {
         payloads.push(encode(
             node("category", vec![ident(category), atom(*behavior as u8)]),
@@ -445,11 +488,18 @@ pub(super) fn load(
         if !trees.messages.is_empty() {
             return Err(malformed());
         }
-        if let Ok([local_meta]) = children(&trees.header, "usage") {
+        if let Ok(usage) = children(&trees.header, "usage") {
             if !trees.commands.is_empty() {
                 return Err(malformed());
             }
-            let local_meta = as_bool(local_meta)?;
+            let (local_meta, complete) = match usage {
+                [local_meta] => (as_bool(local_meta)?, None),
+                [local_meta, complete] => (as_bool(local_meta)?, Some(as_bool(complete)?)),
+                _ => return Err(malformed()),
+            };
+            if complete.is_some() && !local_meta {
+                return Err(malformed());
+            }
             if module_system && !local_meta {
                 return Err(SourceGrammar::module_phase_refusal());
             }

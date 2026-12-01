@@ -30,6 +30,7 @@ mod nat;
 mod native_intrinsics;
 mod noncomputable;
 mod partial;
+mod phases;
 mod projections;
 mod proofs;
 mod records;

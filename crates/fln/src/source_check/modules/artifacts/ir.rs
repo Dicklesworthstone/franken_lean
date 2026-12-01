@@ -19,6 +19,10 @@ pub(super) struct CompilerInput {
     /// world. Inherited families are guarded by each definition's actual ABI
     /// and complete runtime preparation, rather than blocking unrelated code.
     pub owned_computed_family: Option<Name>,
+    /// Compile-time-only names from checked native parser journals and standard
+    /// metaExt import receipts. Types, spellings and caller artifact reports grant
+    /// no phase authority. Only owned parser producers are scheduled specially.
+    pub meta_names: BTreeSet<Name>,
     pub imports: Vec<OleanModuleImport>,
     pub constants: Vec<ConstantInfo>,
     pub public: Arc<ArtifactData>,
@@ -368,6 +372,138 @@ fn logical_inductive_auxiliary(
         && replacements.get(&definition.base.name).is_none())
 }
 
+/// Follow actual computational identities before generic lowering can inline
+/// away a compile-time reference. Checked type/proof erasure omits static slots;
+/// replacement selection and extern precedence match executable scheduling.
+fn check_runtime_phase(
+    input: &CompilerInput,
+    declaration: &Name,
+    replacements: &fln_elab::implemented_by::ImplementedByTable,
+    externs: &fln_elab::externs::ExternTable,
+    ingress_limits: fln_comp::ingress::IngressLimits,
+    limits: &mut CompileLimits,
+) -> Result<(), DefinitionCompileError> {
+    if input.meta_names.is_empty() {
+        return Ok(());
+    }
+    let ingress_error =
+        |error| DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error));
+    let bounded_ingress = |remaining: u64| {
+        let mut bounded = ingress_limits;
+        bounded.max_nodes = bounded
+            .max_nodes
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        bounded
+    };
+    // Hidden imported bodies may use private types in erased arguments. Their
+    // exact checked view is required for the same erasure classification as
+    // execution; the public Axiom view cannot recover that telescope.
+    let (runtime, work) = input
+        .engine
+        .runtime_environment_metered(bounded_ingress(limits.max_work))
+        .map_err(ingress_error)?;
+    limits.max_work = limits
+        .max_work
+        .checked_sub(u64::try_from(work).unwrap_or(u64::MAX))
+        .ok_or(DefinitionCompileError::Ir(CompileError::Limit))?;
+    let mut visited = BTreeSet::new();
+    let mut pending = vec![declaration.clone()];
+    while let Some(name) = pending.pop() {
+        limits.max_work = limits
+            .max_work
+            .checked_sub(1)
+            .ok_or(DefinitionCompileError::Ir(CompileError::Limit))?;
+        if input.meta_names.contains(&name) {
+            return Err(DefinitionCompileError::Ir(CompileError::Unsupported {
+                what: "runtime definition depends on compile-time parser data",
+            }));
+        }
+        let (name, work) = crate::runtime::Preparation::new(
+            &runtime.environment,
+            bounded_ingress(limits.max_work),
+        )
+        .with_executable_opaques(&runtime.executable_opaques)
+        .with_runtime_initializers(&runtime.runtime_initializers)
+        .runtime_phase_reference(&name)
+        .map_err(ingress_error)?;
+        limits.max_work = limits
+            .max_work
+            .checked_sub(u64::try_from(work).unwrap_or(u64::MAX))
+            .ok_or(DefinitionCompileError::Ir(CompileError::Limit))?;
+        if input.meta_names.contains(&name) {
+            return Err(DefinitionCompileError::Ir(CompileError::Unsupported {
+                what: "runtime definition depends on compile-time parser data",
+            }));
+        }
+        if !visited.insert(name.clone()) || externs.get(&name).is_some() {
+            continue;
+        }
+        if let Some(implementation) = replacements.implementation(&name) {
+            pending.push(implementation.clone());
+            continue;
+        }
+        // This lookup also checks the imported public/private identity; an
+        // unrelated local declaration cannot borrow a hidden import's body.
+        let dependency = input
+            .engine
+            .execution_dependency(&name)
+            .map_err(ingress_error)?;
+        let body = match dependency {
+            Some(ConstantInfo::Defn(definition)) => {
+                Some((&definition.value, &definition.base.type_))
+            }
+            Some(ConstantInfo::Opaque(definition)) => {
+                Some((&definition.value, &definition.base.type_))
+            }
+            _ => None,
+        };
+        if let Some((value, type_)) = body {
+            // Source compilation selects a validated recursive companion before
+            // using the logical safe/opaque fallback. Its actual Partial body
+            // must cross the same phase check even though it is not scheduled
+            // as a separate public source export.
+            let (companion, work) = crate::runtime::Preparation::new(
+                &runtime.environment,
+                bounded_ingress(limits.max_work),
+            )
+            .with_executable_opaques(&runtime.executable_opaques)
+            .with_runtime_initializers(&runtime.runtime_initializers)
+            .source_recursive_companion(&name)
+            .map_err(ingress_error)?;
+            limits.max_work = limits
+                .max_work
+                .checked_sub(u64::try_from(work).unwrap_or(u64::MAX))
+                .ok_or(DefinitionCompileError::Ir(CompileError::Limit))?;
+            let (value, type_) = if let Some(companion) = &companion {
+                if input.meta_names.contains(&companion.base.name) {
+                    return Err(DefinitionCompileError::Ir(CompileError::Unsupported {
+                        what: "runtime definition depends on compile-time parser data",
+                    }));
+                }
+                // Analyze this actual body inline, under the visited logical
+                // owner. Recursive references normalize back to that owner;
+                // queueing the companion as a new reference would skip it.
+                (&companion.value, &companion.base.type_)
+            } else {
+                (value, type_)
+            };
+            let (dependencies, work) = crate::runtime::Preparation::runtime_phase_dependencies(
+                &runtime.environment,
+                value,
+                type_,
+                bounded_ingress(limits.max_work),
+            )
+            .map_err(ingress_error)?;
+            limits.max_work = limits
+                .max_work
+                .checked_sub(u64::try_from(work).unwrap_or(u64::MAX))
+                .ok_or(DefinitionCompileError::Ir(CompileError::Limit))?;
+            pending.extend(dependencies);
+        }
+    }
+    Ok(())
+}
+
 impl SourceModuleArtifact {
     /// Compile every computable definition owned by this module and encode the
     /// pinned `.ir` companion. The compiler sees the exact checked implementation
@@ -503,8 +639,33 @@ impl SourceModuleArtifact {
                 refuse(&input.name, "invalid auxiliary-recursor metadata")
             }
         })?;
-        let mut module = IrModule::default();
+        // The pin's exportIREntries writes every local IR entry, including the
+        // meta closure already retained in .olean. Reuse the dedicated checked
+        // data producers; generic source lowering must not compile them again.
+        let meta_ir = &input.public.metadata.meta_ir;
+        charge_metadata(meta_ir.len())?;
+        if meta_ir.len() > limits.writer.max_entries {
+            return Err(limit("compiled declaration count"));
+        }
+        let own_meta_names: BTreeSet<_> = meta_ir
+            .iter()
+            .map(|declaration| declaration.name().clone())
+            .collect();
+        let mut module = IrModule {
+            decls: meta_ir.clone(),
+            ..IrModule::default()
+        };
         let mut names = std::collections::BTreeSet::new();
+        for declaration in &module.decls {
+            if !input.meta_names.contains(declaration.name())
+                || !names.insert(declaration.name().clone())
+            {
+                return Err(refuse(
+                    declaration.name(),
+                    "embedded parser IR has no unique checked compile-time owner",
+                ));
+            }
+        }
         let mut public_names: BTreeSet<_> = input
             .public
             .constants
@@ -523,9 +684,24 @@ impl SourceModuleArtifact {
                 public_names.insert(target);
             }
         }
-        let mut public_signatures = Vec::new();
-        let mut signatures = Vec::new();
+        let mut public_signatures: Vec<_> = module
+            .decls
+            .iter()
+            .map(|declaration| CompilerSignature::from_ir(declaration, false))
+            .collect();
+        let mut signatures = public_signatures.clone();
         for constant in &input.constants {
+            // The checked data producers above already supply these entries.
+            // Their presence in .ir grants no permission for runtime references.
+            if own_meta_names.contains(constant.name()) {
+                continue;
+            }
+            if input.meta_names.contains(constant.name()) {
+                return Err(refuse(
+                    constant.name(),
+                    "source declaration collides with an imported compile-time declaration",
+                ));
+            }
             let mut compiler_limits = limits.compiler;
             compiler_limits.max_work = compiler_limits
                 .max_work
@@ -576,6 +752,19 @@ impl SourceModuleArtifact {
             // implemented_by, auxiliary-recursors or logical body eligibility.
             // The target still owns its independently scheduled executable entry.
             if !is_extern && replacements.get(constant.name()).is_some() {
+                check_runtime_phase(
+                    input,
+                    constant.name(),
+                    &replacements,
+                    &externs,
+                    limits.execution.ingress,
+                    &mut compiler_limits,
+                )
+                .map_err(|error| SourceModuleIrError::Compile {
+                    module: input.name.clone(),
+                    declaration: constant.name().clone(),
+                    error: Box::new(error),
+                })?;
                 // Resolve in the actual checked public world, including
                 // imports. A validation witness can authorize a hidden target
                 // without publishing an intermediate replacement edge. Such a
@@ -665,6 +854,19 @@ impl SourceModuleArtifact {
                     | ConstantInfo::Rec(_) => continue,
                 }
             }
+            check_runtime_phase(
+                input,
+                constant.name(),
+                &replacements,
+                &externs,
+                limits.execution.ingress,
+                &mut compiler_limits,
+            )
+            .map_err(|error| SourceModuleIrError::Compile {
+                module: input.name.clone(),
+                declaration: constant.name().clone(),
+                error: Box::new(error),
+            })?;
             let compiled = if is_extern {
                 crate::ir::compile_checked_source_extern(
                     &input.engine,
@@ -711,7 +913,8 @@ impl SourceModuleArtifact {
                 // A generated helper may not replace an unrelated admitted
                 // declaration, even when no body for that declaration is emitted.
                 if declaration.name() != constant.name()
-                    && input.engine.environment().contains(declaration.name())
+                    && (input.engine.environment().contains(declaration.name())
+                        || input.meta_names.contains(declaration.name()))
                 {
                     return Err(refuse(
                         declaration.name(),
@@ -785,3 +988,7 @@ impl SourceModuleArtifact {
         Ok(Outcome::Complete(encoded))
     }
 }
+
+#[cfg(test)]
+#[path = "ir/phase_tests.rs"]
+mod phase_tests;
