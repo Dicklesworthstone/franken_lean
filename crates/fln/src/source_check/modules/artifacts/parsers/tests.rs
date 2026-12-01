@@ -94,7 +94,7 @@ fn kind_collision_vectors_keep_insertion_order_until_the_fourth_key() {
     let mut second_slots = BTreeSet::new();
     let mut first_slot = None;
     for index in 0..10_000 {
-        let candidate = Name::str(name("Kinds"), &format!("k{index}"));
+        let candidate = Name::str(name("Kinds"), format!("k{index}"));
         let first = candidate.hash() & 31;
         let second = (candidate.hash() >> 5) & 31;
         if first_slot.is_none() {

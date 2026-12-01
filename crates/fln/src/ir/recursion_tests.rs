@@ -828,8 +828,10 @@ partial def discardRightCall (n ignored : Nat) : Nat :=
         assert_unsupported(&engine, entry);
     }
     let before = engine.environment().clone();
-    let mut bounded = CompileLimits::default();
-    bounded.max_work = 0;
+    let bounded = CompileLimits {
+        max_work: 0,
+        ..CompileLimits::default()
+    };
     assert!(matches!(
         compile_checked_source_definition(
             &engine,

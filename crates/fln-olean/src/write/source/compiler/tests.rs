@@ -455,7 +455,7 @@ fn selected_meta_cannot_override_retained_extern_bindings_or_boxed_bodies() {
     let IrDecl::Function { body, .. } = &mut other_boxed else {
         unreachable!()
     };
-    body.terminal = Box::new(crate::ir::IrTerminal::Unreachable);
+    *body.terminal = crate::ir::IrTerminal::Unreachable;
     for changed in [other_external, other_boxed] {
         let metadata = SourceMetadata {
             compiler_signatures: signatures.clone(),

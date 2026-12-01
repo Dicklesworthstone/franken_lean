@@ -1,9 +1,9 @@
 //! PG-1 phase-profiling harness (bead `fln-kfdr`).
 //!
-//! Measures per-phase wall time (primary `.olean` decode, independent checker
-//! `.olean` decode, declaration planning, K1 kernel checking, independent checker
-//! + projection + publication) and prints the slowest individual declarations
-//! for `Init.Prelude` and any target stdlib module with its transitive closure.
+//! Measures wall time for primary and checker `.olean` decoding, declaration
+//! planning, K1 and independent checking, projection, and publication. Prints
+//! the slowest declarations for `Init.Prelude` and any target stdlib module with
+//! its transitive closure.
 //!
 //! All tests are `#[ignore]` so plain `cargo test` stays fast and offline.
 #![forbid(unsafe_code)]

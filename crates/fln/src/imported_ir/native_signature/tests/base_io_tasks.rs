@@ -272,7 +272,7 @@ fn imported_base_io_tasks_execute_mutating_callbacks_direct_boxed_and_partial() 
         ),
         call(31, "ST.Prim.Ref.get", &[2]),
     ]);
-    body.terminal = Box::new(IrTerminal::Ret(var(31)));
+    *body.terminal = IrTerminal::Ret(var(31));
     let compiled = compile_tasks(deferred).unwrap();
     assert!(
         compiled

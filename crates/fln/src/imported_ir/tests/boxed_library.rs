@@ -288,7 +288,7 @@ fn pin_reduced_recursor_callback_checks_both_forwarders() {
         panic!("missing pin-produced recursor")
     };
     body.stmts.clear();
-    body.terminal = Box::new(IrTerminal::Ret(IrArg::Var(2)));
+    *body.terminal = IrTerminal::Ret(IrArg::Var(2));
     assert!(
         matches!(run(&library, 4), Err(IrExecutionError::Unclassified(ref n)) if n == &reduced)
     );

@@ -51,7 +51,7 @@ use fln_hash::cartridge::{
     CartridgeTransportStateV1, ObjectRequirementV1, WarmDefeqCacheV1,
 };
 use fln_hash::certificate::DeclarationCertificateV1;
-use fln_hash::domain::{Digest, Domain, DomainHasher, hash as domain_hash};
+use fln_hash::domain::{Digest, Domain, DomainHasher};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;

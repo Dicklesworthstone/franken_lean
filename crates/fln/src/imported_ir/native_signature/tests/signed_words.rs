@@ -339,7 +339,7 @@ fn program(family: &str, operation: &str, inputs: &[u64], negative: bool) -> IrD
             result_type.clone(),
             IrExpr::Ap {
                 x: 20,
-                args: vec![last.clone()],
+                args: vec![last],
             },
         ));
     }
