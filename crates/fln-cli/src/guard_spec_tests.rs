@@ -1,21 +1,23 @@
 //! Native engine-to-renderer regressions; no reference toolchain or subprocess.
 use super::*;
 
-fn render(source: &str) -> MultiplexerOutput {
+fn execute(source: &str) -> Result<fln::SourceCommandBatchExecution, fln::EngineExecutionError> {
     let admission = fln::EngineAdmissionLimits::new(fln::Budget::for_stack_bytes(2 * 1024 * 1024));
     let engine = fln::Engine::with_source_seed(admission)
         .unwrap()
         .into_complete()
         .unwrap();
-    let completed = engine
+    engine
         .execute_source_commands_with_checks(
             source.as_bytes(),
             &fln::KVMap::new(),
             fln::EngineExecutionLimits::new(admission.kernel),
         )
-        .unwrap()
-        .into_complete()
-        .unwrap();
+        .map(|outcome| outcome.into_complete().unwrap())
+}
+
+fn render(source: &str) -> MultiplexerOutput {
+    let completed = execute(source).unwrap();
     render_lean_source_commands(&completed, WarningSink::Unreachable)
 }
 
@@ -71,4 +73,50 @@ fn guard_spec_does_not_turn_check_rendering_gaps_into_rejections() {
     let output = render("/-- 1 : Int -/\n#guard_msgs (substring := true) in\n#check 1\n");
     assert_eq!(output.exit_code, CAPABILITY_NOT_IMPLEMENTED_EXIT);
     assert!(output.stderr.contains("#check"));
+}
+
+#[test]
+fn guard_spec_checks_declaration_name_conflicts_and_keeps_the_original_bindings() {
+    let source = "def stable (x : Nat) : Nat := x\n\
+         /-- error: `stable.eq_def` is a reserved name -/\n\
+         #guard_msgs (error) in\n\
+         theorem stable.eq_def (x : Nat) : stable x = x := rfl\n\
+         /-- error: `stable.eq_1` is a reserved name -/\n\
+         #guard_msgs (error) in\n\
+         def stable.eq_1 : Nat := unknownStableValue\n\
+         #eval stable 2\n";
+    let output = render(source);
+    assert_eq!(output.exit_code, 0, "{}", output.stderr);
+    assert_eq!(output.stdout, "2\n");
+
+    let wrong_expectation = source.replacen("`stable.eq_def`", "`other.eq_def`", 1);
+    let mismatch = render(&wrong_expectation);
+    assert_eq!(mismatch.exit_code, CAPABILITY_NOT_IMPLEMENTED_EXIT);
+    assert!(mismatch.stdout.is_empty());
+    assert!(
+        mismatch
+            .stderr
+            .contains("`stable.eq_def` is a reserved name")
+    );
+}
+
+#[test]
+fn guard_spec_refuses_late_equation_name_conflicts() {
+    let guard = "/-- error: failed to declare `held` because `held.eq_def` has already been declared -/\n\
+                 #guard_msgs (error) in\n";
+    for (original, duplicate) in [
+        // The pin reports the unknown identifier before the equation-name conflict.
+        (
+            "def held.eq_def : Nat := 40",
+            "def held : Nat := unknownHeldValue",
+        ),
+        // The pin retains the statement of the asynchronous theorem after the error.
+        (
+            "theorem held.eq_def (P : Prop) (p : P) : P := p",
+            "theorem held (P : Prop) (p : P) : P := p",
+        ),
+    ] {
+        let error = execute(&format!("{original}\n{guard}{duplicate}\n")).unwrap_err();
+        assert!(error.to_string().contains("not implemented: `#guard_msgs`"));
+    }
 }

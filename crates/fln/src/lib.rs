@@ -3693,9 +3693,7 @@ impl Engine {
                             // lines run: goal traces are reproduced and routed at trace severity, and
                             // the `lean` front door makes any mismatch against an expected trace a
                             // non-answer rather than a rejection (fln-guard-msgs-trace-severity-iss2).
-                            // An expected error is judged when the guarded command is an `example`
-                            // or `#check`, which declare nothing: its elaboration error is logged and
-                            // compared as the pin's (below). Other commands keep this refusal.
+                            // The source command below decides which errors it can reproduce.
                             if expected.lines().any(|line| {
                                 let line = line.trim_start();
                                 line.starts_with("warning:")
@@ -4179,8 +4177,7 @@ impl Engine {
                         ),
                     );
                 }
-                // Only an `example` or `#check` is judged by its error (below): the pin would still
-                // add any other failing declaration, which this engine cannot reproduce.
+                // Recovery for exported declarations must preserve both module worlds.
                 let guarded_error = guard_checks_expected_error(guards.last(), command_index);
                 if guarded_error && scope.exports_declaration() {
                     return Err(EngineExecutionError::BatchCommand {
@@ -4493,14 +4490,8 @@ impl Engine {
                 let mut guarded_compile_error = None;
                 if guarded_error
                     && parsed.kind() == SourceCommandKind::Definition
-                    && !scope.noncomputable_section
                     && !(has_inline_simp || has_inline_default)
-                    && let Err(
-                        error @ fln_elab::NatDefinitionElabError::Inference(
-                            fln_elab::source::SourceInferenceError::NoncomputableDependency(_)
-                            | fln_elab::source::SourceInferenceError::InvalidMainType,
-                        ),
-                    ) = grammar.enter(|| {
+                    && let Err(error) = grammar.enter(|| {
                         fln_elab::elaborate_definition_in_scope_with_budget(
                             parsed.syntax(),
                             engine.environment(),
@@ -4509,8 +4500,34 @@ impl Engine {
                         )
                     })
                 {
-                    guarded_compile_error = Some(error.to_string());
-                    scope.noncomputable_section = true;
+                    use fln_elab::source::{SourceInferenceError, scope::ScopeError};
+                    match &error {
+                        fln_elab::NatDefinitionElabError::Inference(
+                            SourceInferenceError::NameScope(
+                                ScopeError::AuxiliaryDeclared(_) | ScopeError::ReservedName(_),
+                            ),
+                        ) => {
+                            // The pin's `checkNotAlreadyDeclared` stops before the body. A
+                            // conflict detected by `ensureEqnReservedNamesAvailable` can follow
+                            // earlier body diagnostics or admission of an async statement.
+                            guarded_errors.push(SourceWarning {
+                                command_index,
+                                at: original_offset,
+                                message: error.to_string(),
+                                severity: SourceSeverity::Error,
+                                follows_output: false,
+                            });
+                            continue;
+                        }
+                        fln_elab::NatDefinitionElabError::Inference(
+                            SourceInferenceError::NoncomputableDependency(_)
+                            | SourceInferenceError::InvalidMainType,
+                        ) if !scope.noncomputable_section => {
+                            guarded_compile_error = Some(error.to_string());
+                            scope.noncomputable_section = true;
+                        }
+                        _ => {}
+                    }
                 }
                 if guarded_error
                     && guarded_compile_error.is_none()

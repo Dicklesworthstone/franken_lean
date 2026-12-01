@@ -32,6 +32,46 @@ const TOWER: &str = "def Tower : Nat → Type\n  | 0 => Nat\n  | n + 1 => Tower 
 const MUT_STRUCT: &str = "mutual\n  def meven : Nat → Bool\n    | 0 => true\n    | n + 1 => modd n\n  def modd : Nat → Bool\n    | 0 => false\n    | n + 1 => meven n\nend\n";
 
 #[test]
+fn guarded_auxiliary_conflict_preserves_the_admitted_environment() {
+    let engine = engine();
+    let run = |source: &str| {
+        engine
+            .execute_source_commands_with_checks(
+                source.as_bytes(),
+                &KVMap::new(),
+                fln::EngineExecutionLimits::new(limits().kernel),
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap()
+    };
+    let original = format!("noncomputable section\n{TOWER}end\n");
+    let guarded = format!(
+        "noncomputable section\n{TOWER}\
+         /-- error: `Tower._sunfold` has already been declared -/\n\
+         #guard_msgs (error) in\n\
+         def Tower._sunfold : Nat := 1\n\
+         end\n",
+    );
+    let before = run(&original);
+    let after = run(&guarded);
+    assert_eq!(
+        after.batch.result_logical_root,
+        before.batch.result_logical_root
+    );
+    assert_eq!(after.guards.len(), 1);
+    let [error] = after.warnings.as_slice() else {
+        panic!(
+            "expected one error for the guarded declaration, got {:?}",
+            after.warnings
+        );
+    };
+    assert_eq!(error.command_index, after.guards[0].command_index);
+    assert_eq!(error.severity, fln::SourceSeverity::Error);
+    assert_eq!(error.message, "`Tower._sunfold` has already been declared");
+}
+
+#[test]
 fn a_reserved_name_is_refused_with_the_pins_message() {
     for (source, message) in [
         // Meta/Eqns.lean: equation names of a safe definition, abbreviation, instance or
