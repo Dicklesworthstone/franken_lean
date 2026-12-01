@@ -9,8 +9,9 @@ use crate::source_extensions::parsers::{LeadingIdentBehavior, ParserEntry, Parse
 use crate::source_extensions::{
     AliasEntry, ClassEntry, CoeEntry, DefaultEntry, DeprecationEntry, DiscrTreeKey,
     ExternAttribute, ExternEntry, GrindPatternEntry, ImplementedByEntry, InlineEntry,
-    InstanceEntry, ProjectionEntry, ReducibilityEntry, ReducibilityExtraEntry, SimpEntry, SimpKind,
-    SimpTheorem, StructureEntry, StructureField, StructureParent, SymmEntry,
+    InstanceEntry, OriginalConstKindEntry, ProjectionEntry, ReducibilityEntry,
+    ReducibilityExtraEntry, SimpEntry, SimpKind, SimpTheorem, StructureEntry, StructureField,
+    StructureParent, SymmEntry,
 };
 use std::collections::HashSet;
 
@@ -25,6 +26,7 @@ mod grind;
 mod inlining;
 mod instances;
 mod namespaces;
+mod original_const_kinds;
 mod projections;
 mod reducibility;
 mod simp;
@@ -46,6 +48,9 @@ pub struct SourceMetadata {
     /// Compiled meta closure. The caller includes this journal only in the
     /// private companion, matching the pin's MetaAttr export policy.
     pub decl_meta: Vec<Name>,
+    /// Exact original kinds for owned declarations whose exported interfaces
+    /// changed kind. Callers retain the same map in all logical companions.
+    pub original_const_kinds: Vec<OriginalConstKindEntry>,
     pub classes: Vec<ClassEntry>,
     /// Chronological global/scoped entries, retaining repeated priority updates.
     pub instances: Vec<InstanceEntry>,
@@ -217,6 +222,9 @@ impl Encoder {
                 &metadata.decl_meta,
                 "anonymous or duplicate compiled meta declaration",
             )?);
+        }
+        if !metadata.original_const_kinds.is_empty() {
+            blocks.push(self.original_const_kinds_block(&metadata.original_const_kinds)?);
         }
         if !metadata.classes.is_empty() {
             blocks.push(self.class_block(&metadata.classes)?);

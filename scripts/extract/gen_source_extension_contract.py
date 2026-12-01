@@ -390,6 +390,94 @@ def grind_contract(text, sources):
     return lines
 
 
+def original_const_kind_contract(text, sources):
+    """The original declaration-kind map is distinct from logical export kinds."""
+    original = text["src/Lean/OriginalConstKind.lean"]
+    environment = text["src/Lean/Environment.lean"]
+    extension = text["src/Lean/EnvExtension.lean"]
+    if not re.search(r"^namespace Lean\s*$", original, re.M):
+        raise ValueError("original constant-kind namespace drift")
+    registration = re.search(
+        r"private builtin_initialize (\w+) : MapDeclarationExtension ConstantKind\s*←\s*"
+        r"mkMapDeclarationExtension \(asyncMode := \.sync\)", original)
+    if registration is None:
+        raise ValueError("original constant-kind registration drift")
+    variable = registration[1]
+    if not re.search(
+        r"structure MapDeclarationExtension \(α : Type\) extends "
+        r"PersistentEnvExtension \(Name × α\) \(Name × α\) \(NameMap α\)", extension):
+        raise ValueError("original constant-kind row type drift")
+    map_extension = declaration(extension, "def", "mkMapDeclarationExtension")
+    for fragment in [
+        "let all := s.toArray.filter (fun (n, _) => env.contains (skipRealize := false) n)",
+        ".uniform all",
+    ]:
+        if fragment not in map_extension:
+            raise ValueError("original constant-kind companion export drift: " + fragment)
+    if "def NameMap (α : Type) := Std.TreeMap Name α Name.quickCmp" not in text["src/Lean/Data/NameMap/Basic.lean"]:
+        raise ValueError("original constant-kind map order drift")
+    add_decl = re.sub(r"\s+", " ", text["src/Lean/AddDecl.lean"])
+    if f"if exportedInfo?.isSome then modifyEnv ({variable}.insert · name kind)" not in add_decl:
+        raise ValueError("original constant-kind logical-export binding drift")
+    if f"{variable}.find? (asyncMode := .local) env declName" not in original:
+        raise ValueError("original constant-kind lookup drift")
+
+    body = declaration(environment, "inductive", "ConstantKind")
+    constructors = [left or right for left, right in re.findall(r"\|\s*(?:«([^»]+)»|(\w+))", body)]
+    if set(constructors) != {"defn", "thm", "axiom", "opaque", "quot", "induct", "ctor", "recursor"} or len(constructors) != 8:
+        raise ValueError("original constant-kind constructor drift")
+    if re.sub(r"\|\s*(?:«[^»]+»|\w+)", "", body).strip():
+        raise ValueError("original constant-kind is no longer field-less")
+    constants = re.findall(r"^\s*\|\s*(\w+)\b",
+                           declaration(text["src/Lean/Declaration.lean"], "inductive", "ConstantInfo"), re.M)
+    mapping = re.findall(r"\|\s*\.(\w+)\s+_\s*=>\s*\.(\w+)",
+                         declaration(environment, "def", "ConstantKind.ofConstantInfo"))
+    if len(mapping) != len(constants) or {name for name, _ in mapping} != set(constants):
+        raise ValueError("original constant-kind conversion drift")
+    expected = {constants.index(info): constructors.index(kind) for info, kind in mapping}
+
+    def c_function(symbol):
+        source = sources["stage0/stdlib/Lean/Environment.c"]
+        start = re.search(r"^LEAN_EXPORT [^\n]+\b" + re.escape(symbol) + r"\([^;\n]*\)\{", source, re.M)
+        if start is None:
+            raise ValueError("missing compiled original-kind function: " + symbol)
+        end = source.find("\nLEAN_EXPORT ", start.end())
+        return source[start.start():end if end >= 0 else len(source)]
+
+    compiled = c_function("l_Lean_ConstantKind_ofConstantInfo")
+    cases = {}
+    for tag, local, value in re.findall(
+        r"case (\d+):\s*\{\s*uint8_t \w+;\s*(\w+) = (\d+);\s*return \2;", compiled):
+        cases[int(tag)] = int(value)
+    fallback = re.search(r"default:\s*\{\s*uint8_t \w+;\s*(\w+) = (\d+);\s*return \1;", compiled)
+    missing = set(expected) - set(cases)
+    if len(missing) != 1 or fallback is None:
+        raise ValueError("compiled original-kind conversion shape drift")
+    cases[missing.pop()] = int(fallback[2])
+    if cases != expected:
+        raise ValueError("compiled original-kind scalar tags drift")
+    boxed = c_function("l_Lean_ConstantKind_ofConstantInfo___boxed")
+    if "l_Lean_ConstantKind_ofConstantInfo(" not in boxed or not re.search(r"lean_box\(\w+\)", boxed):
+        raise ValueError("compiled original-kind boxing drift")
+
+    module = "Lean.OriginalConstKind"
+    compiled_identity = re.findall(
+        r"^LEAN_EXPORT lean_object\* l___private_Lean_OriginalConstKind_(\d+)__Lean_(" + re.escape(variable) + r");$",
+        sources["stage0/stdlib/Lean/OriginalConstKind.c"], re.M)
+    if len(compiled_identity) != 1:
+        raise ValueError("compiled original-kind private identity drift")
+    index, identifier = compiled_identity[0]
+    lines = [
+        "",
+        f'pub const ORIGINAL_CONST_KIND_EXTENSION_MODULE: &str = "{module}";',
+        f'pub const ORIGINAL_CONST_KIND_EXTENSION_DECLARATION: &str = "Lean.{identifier}";',
+        f'pub const ORIGINAL_CONST_KIND_EXTENSION_PRIVATE_INDEX: u64 = {int(index)};',
+    ]
+    lines.extend(f"pub const ORIGINAL_CONST_KIND_{name.upper()}: usize = {tag};"
+                 for tag, name in enumerate(constructors))
+    return lines
+
+
 def render():
     reference = [line for line in (ROOT / "SUITE.lock").read_text().splitlines() if line.startswith("reference ")]
     if len(reference) != 1:
@@ -430,6 +518,12 @@ def render():
     files.extend(["src/Lean/Compiler/MetaAttr.lean", "stage0/stdlib/Lean/Compiler/MetaAttr.c"])
     files.append("src/Lean/Compiler/LCNF/ToImpure.lean")
     files.append("stage0/stdlib/Lean/Compiler/LCNF/ToImpure.c")
+    files.extend([
+        "src/Lean/OriginalConstKind.lean", "src/Lean/Environment.lean",
+        "src/Lean/Declaration.lean", "src/Lean/AddDecl.lean",
+        "src/Lean/Data/NameMap/Basic.lean",
+        "stage0/stdlib/Lean/OriginalConstKind.c", "stage0/stdlib/Lean/Environment.c",
+    ])
     sources = {path: (VENDOR / path).read_text(encoding="utf-8") for path in files}
     text = {path: strip_comments(value) for path, value in sources.items()}
     lines = ["//! Generated by scripts/extract/gen_source_extension_contract.py; do not edit.",
@@ -1024,6 +1118,7 @@ def render():
               "pub const LIST_CONS_POINTERS: usize = 2;"]
     lines.extend(parser_contract(text))
     lines.extend(grind_contract(text, sources))
+    lines.extend(original_const_kind_contract(text, sources))
     return "\n".join(lines) + "\n"
 
 

@@ -121,6 +121,7 @@ pub(super) fn encode(
             && metadata.parsers.is_empty()
             && metadata.meta.is_empty()
             && metadata.decl_meta.is_empty()
+            && metadata.original_const_kinds.is_empty()
             && metadata.instances.is_empty()
             && metadata.defaults.is_empty()
             && metadata.simp.is_empty()

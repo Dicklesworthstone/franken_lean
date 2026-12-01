@@ -53,6 +53,13 @@
 //! stage0/stdlib/Lean/Compiler/MetaAttr.c: sha256 46d456abd5e626bc2d199d052393948e170a573aafaea596a7fad63d63d93ddb
 //! src/Lean/Compiler/LCNF/ToImpure.lean: sha256 708ae8659fd51966c372383b0141019ea3265bbe54e8f2a9d1732125d53b6430
 //! stage0/stdlib/Lean/Compiler/LCNF/ToImpure.c: sha256 6f0460e984eb97fe1a8647d48402e81e05f07d1a7c8110b48b6ee1ffde0621b5
+//! src/Lean/OriginalConstKind.lean: sha256 68222f86a4a8587c5fc1eee11b5870678fe55384f35e460b3358696ed1455bcc
+//! src/Lean/Environment.lean: sha256 100b207523d1005ae87f62f4e1693806854a35c59cd9b3210dfeeaa875d0ff98
+//! src/Lean/Declaration.lean: sha256 ca8ef13f4bb13725ebf7bc23c7de72ff1e0af75580a7007f5d3a7c69cc4004de
+//! src/Lean/AddDecl.lean: sha256 db9e450202be18ec6870d28c2cc2e7aeda5bfc22a0eb1747e2fcca06f548b905
+//! src/Lean/Data/NameMap/Basic.lean: sha256 b0b36f63b6870307f286f653af12c9a14f2e483b12de0890f78017ee23d45526
+//! stage0/stdlib/Lean/OriginalConstKind.c: sha256 72e54444edd9f4a43ea6fb83b09775bc65f7aedf488395a713f273886d4cabac
+//! stage0/stdlib/Lean/Environment.c: sha256 375b072838f6faf487c8eecde8700a0c8227f51e1a6a8c80c51259a83e69b71d
 #![allow(dead_code)]
 
 pub const CLASS_NAME: usize = 0;
@@ -455,3 +462,15 @@ pub const GRIND_HEAD_FORALL_E_POINTERS: usize = 0;
 pub const GRIND_HEAD_FORALL_E_SCALAR_BYTES: usize = 0;
 pub const GRIND_DONT_CARE: &str = "[grind_dontcare]";
 pub const GRIND_GROUND_PATTERN_ANNOTATION: &str = "grind.ground_pat";
+
+pub const ORIGINAL_CONST_KIND_EXTENSION_MODULE: &str = "Lean.OriginalConstKind";
+pub const ORIGINAL_CONST_KIND_EXTENSION_DECLARATION: &str = "Lean.privateConstKindsExt";
+pub const ORIGINAL_CONST_KIND_EXTENSION_PRIVATE_INDEX: u64 = 0;
+pub const ORIGINAL_CONST_KIND_DEFN: usize = 0;
+pub const ORIGINAL_CONST_KIND_THM: usize = 1;
+pub const ORIGINAL_CONST_KIND_AXIOM: usize = 2;
+pub const ORIGINAL_CONST_KIND_OPAQUE: usize = 3;
+pub const ORIGINAL_CONST_KIND_QUOT: usize = 4;
+pub const ORIGINAL_CONST_KIND_INDUCT: usize = 5;
+pub const ORIGINAL_CONST_KIND_CTOR: usize = 6;
+pub const ORIGINAL_CONST_KIND_RECURSOR: usize = 7;

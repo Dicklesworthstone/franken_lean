@@ -34,7 +34,11 @@ pub use externs::{ExternAttribute, ExternEntry};
 mod grind;
 pub use grind::GrindPatternEntry;
 pub mod macros;
+mod original_const_kinds;
 pub mod parsers;
+pub use original_const_kinds::{
+    OriginalConstKind, OriginalConstKindEntry, original_const_kind_extension_name,
+};
 mod simp;
 pub use simp::{SimpEntry, SimpKind, SimpTheorem};
 
@@ -269,6 +273,9 @@ pub struct SourceExtensions {
     pub meta: Vec<Name>,
     /// Private compiled meta closure, separate from source-level annotations.
     pub decl_meta: Vec<Name>,
+    /// Original checked declaration kinds, distinct from their exported Axiom interfaces.
+    /// Decoding this compiler metadata supplies neither a body nor admission authority.
+    pub original_const_kinds: Vec<OriginalConstKindEntry>,
     pub classes: Vec<ClassEntry>,
     pub instances: Vec<InstanceEntry>,
     pub defaults: Vec<DefaultEntry>,
@@ -863,6 +870,7 @@ fn decode_batch(
         meta_extension_name(),
         decl_meta_extension_name(),
         tagged_return_extension_name(),
+        original_const_kind_extension_name(),
     ];
     let mut seen = BTreeSet::new();
     let mut bytes_left = limits.max_bytes;
@@ -890,6 +898,7 @@ fn decode_batch(
     let mut deprecated = BTreeSet::new();
     let mut meta = BTreeSet::new();
     let mut decl_meta = BTreeSet::new();
+    let mut previous_original_const_kind: Option<Name> = None;
     for block in blocks {
         if !seen.insert(block.name.clone()) {
             return Err(shape("duplicate extension block"));
@@ -1124,7 +1133,20 @@ fn decode_batch(
                     }
                     out.tagged_returns.push(declaration);
                 }
-                _ => unreachable!("thirty-eight selected extension families"),
+                38 => {
+                    let row = reader.original_const_kind(&obj)?;
+                    if previous_original_const_kind
+                        .as_ref()
+                        .is_some_and(|previous| {
+                            previous.quick_cmp(&row.declaration) != std::cmp::Ordering::Less
+                        })
+                    {
+                        return Err(shape("original constant-kind map is not strictly sorted"));
+                    }
+                    previous_original_const_kind = Some(row.declaration.clone());
+                    out.original_const_kinds.push(row);
+                }
+                _ => unreachable!("thirty-nine selected extension families"),
             }
         }
         if grind_deferred {
