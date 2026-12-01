@@ -283,6 +283,46 @@ impl SourceGrammar {
         Ok(())
     }
 
+    fn parser_data_error(feature: &'static str) -> EngineExecutionError {
+        if feature.ends_with("past the budget") {
+            EngineExecutionError::ImportedMacro {
+                disposition: ("resource", false, 3),
+                message: format!("source parser data: {feature}"),
+            }
+        } else {
+            EngineExecutionError::NotImplemented { feature }
+        }
+    }
+
+    /// The active parser expands abbreviations for execution. A generated
+    /// module declaration must retain the pin's constant reference, so its
+    /// admitted body and exported dependency checks see the exact alias.
+    fn parser_declaration(
+        &self,
+        declaration: &Arc<fln_parse::extensions::SyntaxDecl>,
+    ) -> Result<Arc<fln_parse::extensions::SyntaxDecl>, EngineExecutionError> {
+        if !self.module_system {
+            return Ok(Arc::clone(declaration));
+        }
+        self.file
+            .preserve_parser_references(declaration)
+            .map(Arc::new)
+            .map_err(Self::parser_data_error)
+    }
+
+    fn module_descriptions(
+        &self,
+        mut module: fln_parse::extensions::NativeSyntaxModule,
+    ) -> Result<fln_parse::extensions::NativeSyntaxModule, EngineExecutionError> {
+        if self.module_system {
+            for declaration in &mut module.declarations {
+                *declaration = self.parser_declaration(declaration)?;
+            }
+            Self::check_module_export(&module)?;
+        }
+        Ok(module)
+    }
+
     /// `visibility.ofAttrKind` makes these declarations private meta definitions
     /// at the pin. Only the explicit `local` attribute establishes that boundary:
     /// a global rule for a local syntax kind is not an equivalent declaration.
@@ -326,7 +366,7 @@ impl SourceGrammar {
         }
         self.file
             .import_native(module)
-            .map_err(|feature| EngineExecutionError::NotImplemented { feature })?;
+            .map_err(Self::parser_data_error)?;
         if module_system {
             self.meta_parsers
                 .extend(module.declarations.iter().map(|decl| decl.decl.clone()));
@@ -362,10 +402,7 @@ impl SourceGrammar {
             .file
             .export_native()
             .map_err(|feature| EngineExecutionError::NotImplemented { feature })?;
-        if self.module_system {
-            Self::check_module_export(&exported)?;
-        }
-        Ok(exported)
+        self.module_descriptions(exported)
     }
 
     /// Publish only at a successfully completed source-module boundary. The
@@ -378,6 +415,7 @@ impl SourceGrammar {
             .file
             .export_native_for_replay()
             .map_err(|feature| EngineExecutionError::NotImplemented { feature })?;
+        let exported = self.module_descriptions(exported)?;
         if self.module_system {
             export::validate_module_parsers(environment, None, &exported)?;
         }
@@ -402,6 +440,7 @@ impl SourceGrammar {
             .file
             .export_native_for_replay()
             .map_err(|feature| EngineExecutionError::NotImplemented { feature })?;
+        let exported = self.module_descriptions(exported)?;
         if !self.module_system {
             return Err(Self::module_phase_refusal());
         }
@@ -583,7 +622,10 @@ impl SourceGrammar {
         // chosen against this exact declaration world. Local syntax still
         // needs private source aliases before it can publish logical names.
         if !Self::is_local_declaration(syntax) {
-            self.declared_parser = declaration;
+            self.declared_parser = declaration
+                .as_ref()
+                .map(|declaration| self.parser_declaration(declaration))
+                .transpose()?;
             if self.module_system
                 && let Some(declaration) = &self.declared_parser
             {

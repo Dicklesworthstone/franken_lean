@@ -830,6 +830,46 @@ end Consumer
         .unwrap()
         .into_complete()
         .expect("public forwarding retains parser descriptions and meta provenance");
+        // Syntax elaboration references the abbreviation constant at the pin.
+        // The active grammar's expanded data must not replace that logical edge.
+        for (engine, owner, target) in [
+            (
+                &provider.checked.engine,
+                "Library.wrappedParser",
+                "Library.wordSyntax",
+            ),
+            (
+                &consumer.checked.engine,
+                "Consumer.importedWord",
+                "Library.wordSyntax",
+            ),
+            (
+                &consumer.checked.engine,
+                "Consumer.importedWrapper",
+                "Consumer.importedWord",
+            ),
+        ] {
+            let Some(ConstantInfo::Defn(definition)) = engine.environment().find(&name(owner))
+            else {
+                panic!("missing checked parser implementation {owner}");
+            };
+            let target = name(target);
+            let mut found = false;
+            let mut pending = vec![&definition.value];
+            while let Some(expression) = pending.pop() {
+                match expression.node() {
+                    fln_core::expr::ExprNode::Const { name, .. } if *name == target => {
+                        found = true;
+                    }
+                    fln_core::expr::ExprNode::App { f, a } => pending.extend([f, a]),
+                    _ => {}
+                }
+            }
+            assert!(
+                found,
+                "{owner} lost its checked alias dependency {target:?}"
+            );
+        }
         for (leaf, type_name) in [
             ("atomParser", "Lean.ParserDescr"),
             ("binaryParser", "Lean.TrailingParserDescr"),
@@ -975,7 +1015,8 @@ end
                 ("Init", "prelude\nimport Init.Prelude"),
             ],
         )
-        .expect_err("the scoped parser and local expansion must expire at section end");
+        .err()
+        .expect("the scoped parser and local expansion must expire at section end");
         assert_eq!(error.disposition().2, 1, "{error:?}");
         assert_eq!(base.logical_root(&KVMap::new()), before);
     });
@@ -998,7 +1039,8 @@ fn module_parser_exports_refuse_private_dependencies_and_unsupported_visibility(
                 ("Library", MODULE_PARSERS),
             ],
         )
-        .expect_err("a public parser cannot depend on a privately imported parser alias");
+        .err()
+        .expect("a public parser cannot depend on a privately imported parser alias");
         assert_eq!(error.disposition(), ("capability", false, 5), "{error:?}");
 
         for unsupported in [
@@ -1013,7 +1055,8 @@ fn module_parser_exports_refuse_private_dependencies_and_unsupported_visibility(
                 "module\nprelude\npublic import Init.Prelude\nsyntax (name := pendingParser) \"pending%\" : term\n{unsupported}\n"
             );
             let error = checked_modules(&mut session, &[("Main", &source)])
-                .expect_err("unsupported companion declarations must remain explicit");
+                .err()
+                .expect("unsupported companion declarations must remain explicit");
             assert_eq!(
                 error.disposition(),
                 ("capability", false, 5),
@@ -1031,7 +1074,8 @@ fn module_parser_exports_refuse_private_dependencies_and_unsupported_visibility(
             "module\nprelude\npublic axiom Lean.ParserDescr : Type\nsyntax (name := fakeParser) \"fake%\" : term",
         ] {
             let error = checked_modules(&mut empty_session, &[("Main", source)])
-                .expect_err("a spelling cannot replace the actual checked parser algebra");
+                .err()
+                .expect("a spelling cannot replace the actual checked parser algebra");
             assert_eq!(error.disposition(), ("capability", false, 5), "{error:?}");
         }
         assert!(empty_engine.environment().is_empty());

@@ -564,7 +564,7 @@ pub(super) fn load(
             }
         }
         file.import_native(&module)
-            .map_err(|feature| EngineExecutionError::NotImplemented { feature })?;
+            .map_err(SourceGrammar::parser_data_error)?;
     }
     Ok(meta_parsers)
 }

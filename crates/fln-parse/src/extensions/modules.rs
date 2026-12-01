@@ -2,6 +2,8 @@
 //! data product, not the pin's `.olean` parser or macro-function encoding.
 use super::*;
 
+mod references;
+
 /// A source module's own exported syntax and quoted expansions. Imported entries
 /// are not repeated, and `local` declarations never enter this product.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -110,6 +112,10 @@ impl FileGrammar {
                 return Err("an imported syntax declaration names an unavailable category");
             }
         }
+        // Logical parser declarations retain constant references to syntax
+        // abbreviations. Resolve those references for the runtime grammar only,
+        // against earlier declarations, before installing any part of a module.
+        let declarations = self.expand_native_declarations(module)?;
         if module.rules.keys().any(|kind| {
             !names.contains(kind)
                 && !self.native_rule_counts.contains_key(kind)
@@ -138,8 +144,7 @@ impl FileGrammar {
                 return Err("an imported macro has a nested or oversized fallback chain");
             }
             let scopes = module.rule_scopes.get(kind);
-            let descr = module
-                .declarations
+            let descr = declarations
                 .iter()
                 .chain(&self.native_imported)
                 .chain(&self.declared)
@@ -221,7 +226,7 @@ impl FileGrammar {
             };
             self.base_tokens.insert(format!("`({suffix}|"));
         }
-        for decl in &module.declarations {
+        for decl in &declarations {
             if decl.category.is_some() {
                 self.native_rule_counts
                     .entry(decl.decl.clone())

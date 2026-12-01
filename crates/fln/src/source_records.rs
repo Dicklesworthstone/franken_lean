@@ -2364,7 +2364,11 @@ mod tests {
         let mut grammar = SourceGrammar::implicit_init();
         assert!(
             grammar
-                .declare(b"notation \"picked!\" => 7", |_| Resolution::Nothing)
+                .declare(
+                    b"notation \"picked!\" => 7",
+                    |_| Resolution::Nothing,
+                    |_| false,
+                )
                 .unwrap()
         );
         for source in [
