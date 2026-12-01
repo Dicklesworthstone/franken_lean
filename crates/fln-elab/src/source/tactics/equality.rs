@@ -278,22 +278,35 @@ impl Context {
         // heterogeneous equations through `substitute_proof_goal_preserving_names`.
         self.txn.lctx = goal.lctx.clone();
         if let Some(selected) = goal.lctx.find_by_user_name(name).cloned() {
+            if selected.value.is_some() {
+                // evalSubst reverts the let and its dependents, zeta-reduces
+                // the leading binder, then introduces the dependent suffix.
+                let (mut child, reverted) =
+                    self.reverted_proof_goal(proof, goal, HashSet::from([selected.id]))?;
+                let ExprNode::LetE { body, value, .. } = child.target.node() else {
+                    return Err(failure(SourceInferenceError::Scope));
+                };
+                child.target = self.substitute(body, value)?;
+                for local in reverted.into_iter().skip(1) {
+                    self.introduce_proof_binder(&mut child, local.user_name)?;
+                }
+                child.lctx = self.txn.lctx.clone();
+                proof.work.push(Work::Goal(child));
+                return Ok(());
+            }
             let type_ = self.whnf(&selected.type_)?;
-            if let Some((_, alpha, _, beta, _)) = heterogeneous_target(&type_)
-                && !self.proof_types_match(&alpha, &beta)?
-            {
-                return Err(error(TacticError::SubstitutionNoEquation {
-                    local: name.clone(),
-                }));
+            if equality_target(&type_).is_some() || heterogeneous_target(&type_).is_some() {
+                return self
+                    .substitute_rcases_equality(proof, goal, &selected.id)
+                    .map(|_| ());
             }
         }
         self.substitute_proof_goal_preserving_names(proof, goal, name, false)
     }
 
-    /// The `rfl` case pattern calls the pin's `substEq`, rather than searching
-    /// for an unrelated equation about the selected local. Keep its right-hand
-    /// endpoint preference and return the actual transport substitutions so
-    /// subsequent patterns and deferred clears follow recreated dependents.
+    /// Named equality witnesses and the `rfl` case pattern use the pin's
+    /// `substEq`: prefer the right endpoint when it reduces to a variable.
+    /// Return the actual transports so subsequent patterns follow dependents.
     pub(super) fn substitute_rcases_equality(
         &mut self,
         proof: &mut ProofState<'_>,
@@ -506,13 +519,14 @@ impl Context {
             .ok_or_else(|| error(TacticError::SubstitutionLocal))?;
         let selected_type = self.whnf(&selected.type_)?;
         let selected_is_eq = equality_target(&selected_type).is_some();
+        let selected_id = selected.id.clone();
         let candidates: Vec<_> = if selected_is_eq {
             vec![selected]
         } else {
+            // substVar uses findDeclM? in declaration order.
             goal.lctx
                 .decls()
                 .iter()
-                .rev()
                 .filter(|local| !self.is_matrix_hypothesis(local))
                 .cloned()
                 .collect()
@@ -524,8 +538,16 @@ impl Context {
             let Some((level, alpha, left, right)) = equality_target(&type_) else {
                 continue;
             };
-            let left_variable = self.substitution_endpoint(&left)?;
-            let right_variable = self.substitution_endpoint(&right)?;
+            // substEq normalizes endpoints of the named equality. substVar only
+            // instantiates metavariables when searching for an equation about x.
+            let (left_variable, right_variable) = if selected_is_eq {
+                (
+                    self.substitution_endpoint(&left)?,
+                    self.substitution_endpoint(&right)?,
+                )
+            } else {
+                (self.instantiate(&left)?, self.instantiate(&right)?)
+            };
             let orientations = [
                 (&left_variable, &right, true),
                 (&right_variable, &left, false),
@@ -545,12 +567,7 @@ impl Context {
                 let ExprNode::FVar { id } = candidate.node() else {
                     continue;
                 };
-                if !selected_is_eq
-                    && goal
-                        .lctx
-                        .find_by_user_name(name)
-                        .is_none_or(|local| local.id != *id)
-                {
+                if !selected_is_eq && *id != selected_id {
                     continue;
                 }
                 if let Some(removed) =
@@ -572,8 +589,16 @@ impl Context {
                 break;
             }
         }
-        let (witness, level, alpha, variable, replacement, reverse, removed) =
-            solution.ok_or_else(|| error(TacticError::SubstitutionLocal))?;
+        let (witness, level, alpha, variable, replacement, reverse, removed) = solution
+            .ok_or_else(|| {
+                if selected_is_eq {
+                    error(TacticError::SubstitutionLocal)
+                } else {
+                    error(TacticError::SubstitutionNoEquation {
+                        local: name.clone(),
+                    })
+                }
+            })?;
         let reverted: Vec<_> = goal
             .lctx
             .decls()

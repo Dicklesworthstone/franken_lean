@@ -398,28 +398,43 @@ pub fn closed_float_value(
     if !levels.is_empty() {
         return Ok(None);
     }
-    let source_type = if name == &Name::from_components(["Float"]) {
-        "Float"
+    let width = if name == &Name::from_components(["Float"]) {
+        FloatWidth::Binary64
     } else if name == &Name::from_components(["Float32"]) {
-        "Float32"
+        FloatWidth::Binary32
     } else {
         return Ok(None);
     };
-    let VmExit::Returned(returned) = exit else {
-        return Err(ClosedVmValueError::NonReturningExit);
-    };
-    let value = &returned.value;
-    let error = ClosedVmValueError::InvalidFloatRepresentation { source_type };
-    if value.is_scalar() || value.header().tag != 0 || value.header().other != 0 {
-        return Err(error);
+    width.project(exit).map(Some)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FloatWidth {
+    Binary32,
+    Binary64,
+}
+
+impl FloatWidth {
+    fn project(self, exit: &VmExit) -> Result<ClosedFloatValue, ClosedVmValueError> {
+        let VmExit::Returned(returned) = exit else {
+            return Err(ClosedVmValueError::NonReturningExit);
+        };
+        let value = &returned.value;
+        let error = ClosedVmValueError::InvalidFloatRepresentation {
+            source_type: match self {
+                Self::Binary32 => "Float32",
+                Self::Binary64 => "Float",
+            },
+        };
+        if value.is_scalar() || value.header().tag != 0 || value.header().other != 0 {
+            return Err(error);
+        }
+        match self {
+            Self::Binary32 => value.try_ctor_scalar_u32(0).map(ClosedFloatValue::Float32),
+            Self::Binary64 => value.try_ctor_scalar_u64(0).map(ClosedFloatValue::Float),
+        }
+        .ok_or(error)
     }
-    if source_type == "Float" {
-        value.try_ctor_scalar_u64(0).map(ClosedFloatValue::Float)
-    } else {
-        value.try_ctor_scalar_u32(0).map(ClosedFloatValue::Float32)
-    }
-    .map(Some)
-    .ok_or(error)
 }
 
 /// Copy one returned scalar, nonnegative mpz, or String out of Marrow's runtime
@@ -2442,6 +2457,7 @@ impl Engine {
             admissions,
             local_instance: None,
             local_symm: Vec::new(),
+            local_named_simp: Vec::new(),
         }))
     }
 
@@ -2503,6 +2519,9 @@ impl Engine {
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
         let simp = fln_elab::source::scope::simp::registration(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let named_simp = fln_elab::source::scope::simp::named::registrations(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
         let reducibility = fln_elab::source::scope::simp::reducibility(syntax)
@@ -2708,8 +2727,14 @@ impl Engine {
                     .for_declaration(syntax)
                     .map_err(DefinitionFrontendError::Elaborate)
                     .map_err(EngineExecutionError::Frontend)?;
-                let result =
-                    self.finish_source_simp_admission(admitted, simp, &scope, options, limits)?;
+                let result = self.finish_source_simp_admission(
+                    admitted,
+                    simp,
+                    &named_simp,
+                    &scope,
+                    options,
+                    limits,
+                )?;
                 return Ok(result.map_complete(|mut admitted| {
                     // Owner-specific attributes and helpers are already complete.
                     // Retain every real predecessor receipt in dependency order.
@@ -3054,6 +3079,7 @@ impl Engine {
             &[(source, None)],
             None,
             observe,
+            true,
         )
     }
 
@@ -3097,6 +3123,7 @@ impl Engine {
         source_files: &[(&[u8], Option<&Name>)],
         mut macros: Option<&mut imported_macros::source::FileSession<'_>>,
         mut observe: Option<&mut dyn FnMut(SourceCommandObservation<'_>)>,
+        retain_evaluation_candidates: bool,
     ) -> Result<Outcome<SourceCommandBatchExecution>, EngineExecutionError> {
         use imported_macros::source::ProgramCommandSyntax;
         if let Some(reason) = macros.as_deref().and_then(|session| session.cancelled()) {
@@ -3765,6 +3792,7 @@ impl Engine {
                                                     admissions,
                                                     local_instance: None,
                                                     local_symm: Vec::new(),
+                                                    local_named_simp: Vec::new(),
                                                 },
                                             },
                                         );
@@ -3790,11 +3818,12 @@ impl Engine {
                     }
                     continue;
                 }
-                // A command that declares syntax extends the grammar and runs nothing.
+                // Syntax registration admits generated parser data without executing it.
                 if grammar
                     .declare(
                         command_source,
                         source_check::grammar::resolver(engine.environment(), &scopes.current),
+                        |name| engine.environment().contains(name),
                     )
                     .map_err(|error| EngineExecutionError::BatchCommand {
                         index: command_index,
@@ -3855,6 +3884,62 @@ impl Engine {
                                 follows_output: true,
                             }
                         }));
+                    }
+                    match grammar
+                        .admit_parser(&engine, options, limits.admission(), &scopes.current)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })? {
+                        Outcome::Complete(Some(admission)) => {
+                            if grammar.exports_parser() {
+                                let Some(public) = public.as_deref_mut() else {
+                                    return Err(EngineExecutionError::UnexpectedPublication {
+                                        detail: "a module parser requires its checked public predecessor",
+                                    });
+                                };
+                                match public
+                                    .admit_parser_interface(
+                                        &engine,
+                                        &admission,
+                                        &scopes.public_scope(),
+                                        options,
+                                        limits.admission(),
+                                    )
+                                    .map_err(|error| EngineExecutionError::BatchCommand {
+                                        index: command_index,
+                                        error: Box::new(error),
+                                        at: Some(original_offset),
+                                    })? {
+                                    Outcome::Complete(()) => {}
+                                    Outcome::Inconclusive(reason) => {
+                                        return Ok(Outcome::Inconclusive(reason));
+                                    }
+                                    Outcome::InternalFault(fault) => {
+                                        return Ok(Outcome::InternalFault(fault));
+                                    }
+                                }
+                            }
+                            for row in &admission.admissions {
+                                scopes.admitted(&row.declaration);
+                            }
+                            engine = admission.engine.clone();
+                            source_records::push_command_admission(
+                                &mut source_admissions,
+                                SourceCommandAdmission {
+                                    command_index,
+                                    admission,
+                                },
+                            );
+                        }
+                        Outcome::Complete(None) => {}
+                        Outcome::Inconclusive(reason) => {
+                            return Ok(Outcome::Inconclusive(reason));
+                        }
+                        Outcome::InternalFault(fault) => {
+                            return Ok(Outcome::InternalFault(fault));
+                        }
                     }
                     grammar.extend_scopes(&mut scopes);
                     continue;
@@ -4369,6 +4454,15 @@ impl Engine {
                             at: Some(original_offset),
                         })?
                         .is_some()
+                        || !fln_elab::source::scope::simp::named::registrations(parsed.syntax())
+                            .map_err(DefinitionFrontendError::Elaborate)
+                            .map_err(EngineExecutionError::Frontend)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?
+                            .is_empty()
                         || fln_elab::source::scope::simp::reducibility(parsed.syntax())
                             .map_err(DefinitionFrontendError::Elaborate)
                             .map_err(EngineExecutionError::Frontend)
@@ -5247,6 +5341,7 @@ impl Engine {
                     admission = match engine.finish_source_simp_batch(
                         admission,
                         None,
+                        &[],
                         &equation_scope,
                         options,
                         limits.admission(),
@@ -5531,16 +5626,20 @@ impl Engine {
                 // Printer candidates retain their checked successor in the
                 // execution evidence, but never become source declarations.
                 // Raw evaluation and silent Unit actions keep their established
-                // transitions; mapped IO printers remain private as well.
-                if !matches!(
-                    evaluation_presentation,
-                    Some(
-                        EvaluationResultPresentation::Format { .. }
-                            | EvaluationResultPresentation::IoFormat { .. }
-                            | EvaluationResultPresentation::IoUnit
-                            | EvaluationResultPresentation::Guard
+                // transitions unless a module artifact is being captured.
+                // That path keeps every query candidate and its metadata only
+                // in execution evidence, preserving the source environment.
+                if (!is_evaluation || retain_evaluation_candidates)
+                    && !matches!(
+                        evaluation_presentation,
+                        Some(
+                            EvaluationResultPresentation::Format { .. }
+                                | EvaluationResultPresentation::IoFormat { .. }
+                                | EvaluationResultPresentation::IoUnit
+                                | EvaluationResultPresentation::Guard
+                        )
                     )
-                ) {
+                {
                     engine = execution.engine.clone();
                 }
                 executions.push(execution);
@@ -5633,6 +5732,17 @@ impl Engine {
             }
         };
         drop(deprecation_sink);
+        if terminal.is_none() && source_module.is_some() {
+            if let Some(public) = public.as_deref_mut() {
+                match public.publish_grammar(&engine, &grammar)? {
+                    Outcome::Complete(next) => engine = next,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                }
+            } else {
+                engine.environment = grammar.record(engine.environment())?;
+            }
+        }
         // Finalize the same warning/linter evidence for the retained prefix.
         // A presentation-only failure here cannot replace the original typed
         // source failure. The ordinary path still reports its exact error.
@@ -5648,9 +5758,6 @@ impl Engine {
                     requested: execution_command_indices.len(),
                 })?;
             execution_indices.extend_from_slice(&execution_command_indices);
-            if terminal.is_none() && source_module.is_some() {
-                engine.environment = grammar.record(engine.environment())?;
-            }
             let result_logical_root = engine.logical_root(options);
             if terminal.is_none()
                 && let Some(public) = public
@@ -6455,6 +6562,7 @@ impl Engine {
                 )],
                 None,
                 None,
+                true,
             )? {
                 Outcome::Complete(completed) => completed,
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
@@ -6490,6 +6598,10 @@ impl Engine {
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?
             .is_some()
+            || !fln_elab::source::scope::simp::named::registrations(parsed.syntax())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?
+                .is_empty()
             || fln_elab::source::scope::simp::reducibility(parsed.syntax())
                 .map_err(DefinitionFrontendError::Elaborate)
                 .map_err(EngineExecutionError::Frontend)?
@@ -6990,6 +7102,7 @@ impl Engine {
                     .collect::<Vec<_>>(),
                 None,
                 None,
+                true,
             )? {
                 Outcome::Complete(completed) => completed,
                 Outcome::Inconclusive(inconclusive) => {
@@ -7135,6 +7248,7 @@ impl Engine {
                 source_files,
                 None,
                 None,
+                true,
             )? {
                 // This door returns no per-command outputs, so nothing could judge a guard:
                 // refuse rather than run the guarded command unjudged.
@@ -7516,11 +7630,13 @@ impl Engine {
         let runtime_type = preparation
             .normalize_type(&declared_type)
             .map_err(EngineExecutionError::Ingress)?;
-        if matches!(entry, source_evaluation::Entry::SourceValue) {
+        let computed_family = if matches!(entry, source_evaluation::Entry::SourceValue) {
             preparation
                 .track_source_abi_computed_fields(&runtime_type)
-                .map_err(EngineExecutionError::Ingress)?;
-        }
+                .map_err(EngineExecutionError::Ingress)?
+        } else {
+            None
+        };
         let root_result = preparation.root_result(&runtime_type);
         let expression = preparation
             .expression_at_type(&expression, Some(declared_type.clone()))
@@ -7560,13 +7676,6 @@ impl Engine {
             limits.ingress,
         )
         .map_err(EngineExecutionError::Ingress)?;
-        let computed_family = if matches!(entry, source_evaluation::Entry::SourceValue) {
-            preparation
-                .used_computed_family()
-                .map_err(EngineExecutionError::Ingress)?
-        } else {
-            None
-        };
         Ok(Outcome::Complete(PreparedDefinition {
             admission,
             runtime_type,
@@ -7584,9 +7693,10 @@ struct PreparedDefinition {
     io_result_types: Option<source_evaluation::IoResultTypes>,
     fir: fln_comp::fir::ValidatedProgram,
     runtime_root: LogicalRoot,
-    /// A validated computed representation reached by a source ABI or its
-    /// completed executable preparation. Boxed value execution does not use
-    /// this source-export capability guard.
+    /// A validated computed representation reached by the source ABI itself.
+    /// Private cached values use the compiler's ordinary boxed data layouts;
+    /// their logical or physical representation must not cross this interface.
+    /// Boxed value execution does not use this source-export capability guard.
     computed_family: Option<Name>,
 }
 
@@ -8658,6 +8768,8 @@ pub struct DeclarationBatchAdmission {
     /// Symmetry lemmas whose local registrations begin only after this whole
     /// checked source batch succeeds. Never serialized into module metadata.
     pub local_symm: Vec<fln_elab::symm::SymmLemma>,
+    /// Checked named simp entries selected only until the enclosing scope ends.
+    pub local_named_simp: Vec<fln_elab::source::scope::simp::named::LocalRegistration>,
 }
 
 /// The authoritative outputs of one completed bounded engine run.

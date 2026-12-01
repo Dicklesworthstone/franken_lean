@@ -1,4 +1,4 @@
-//! Forward simp theorem preprocessing produces ordinary, untrusted theorem
+//! Simp theorem preprocessing produces ordinary, untrusted theorem
 //! candidates. The caller admits every new candidate before registering it.
 //! Logical propositions, including conjunctions with their own telescopes,
 //! become the equality proofs consumed by the pin's persistent simp entries.
@@ -93,11 +93,21 @@ fn is_constant(expression: &Expr, expected: &str, levels: usize) -> bool {
 }
 
 fn helper(env: &Environment, label: &str) -> Result<Expr, SimpSetError> {
+    helper_with_levels(env, label, Vec::new())
+}
+
+fn helper_with_levels(
+    env: &Environment,
+    label: &str,
+    levels: Vec<Level>,
+) -> Result<Expr, SimpSetError> {
     match env.find(&name(label)) {
-        Some(ConstantInfo::Thm(_)) => Ok(constant(label)),
-        Some(ConstantInfo::Axiom(value)) if !value.is_unsafe => Ok(constant(label)),
+        Some(ConstantInfo::Thm(_)) => Ok(Expr::const_(name(label), levels)),
+        Some(ConstantInfo::Axiom(value)) if !value.is_unsafe => {
+            Ok(Expr::const_(name(label), levels))
+        }
         Some(ConstantInfo::Defn(value)) if value.safety == DefinitionSafety::Safe => {
-            Ok(constant(label))
+            Ok(Expr::const_(name(label), levels))
         }
         _ => Err(unsupported()),
     }
@@ -187,6 +197,7 @@ struct Pending {
 fn leaves(
     env: &Environment,
     base: &ConstantVal,
+    reverse: bool,
     meter: &mut Meter,
 ) -> Result<Vec<(Expr, Expr)>, SimpSetError> {
     let levels = base
@@ -233,6 +244,28 @@ fn leaves(
             current.value = Expr::app(current.value, variable);
         }
         let (head, arguments) = application(&current.type_, meter)?;
+        if reverse {
+            // SimpTheorems.preprocess/mkEqSymm reverses the actual proof before
+            // indexing it. A direction bit on the original proof is not a
+            // persistent theorem. Other reversed shapes retain their existing
+            // source-only capability until their preprocessing is implemented.
+            let [carrier, lhs, rhs] = arguments.as_slice() else {
+                return Err(unsupported());
+            };
+            let ExprNode::Const { levels, .. } = head.node() else {
+                return Err(unsupported());
+            };
+            if !is_constant(&head, "Eq", 1) {
+                return Err(unsupported());
+            }
+            let type_ = equality(levels[0].clone(), carrier.clone(), rhs.clone(), lhs.clone());
+            let value = app(
+                helper_with_levels(env, "Eq.symm", levels.clone())?,
+                [carrier.clone(), lhs.clone(), rhs.clone(), current.value],
+            );
+            result.push(close(type_, value, &current.locals, meter)?);
+            continue;
+        }
         if is_constant(&head, "And", 0)
             && let [left, right] = arguments.as_slice()
         {
@@ -337,6 +370,24 @@ pub fn prepare_auxiliaries(
     env: &Environment,
     declaration: &Name,
 ) -> Result<Vec<Auxiliary>, SimpSetError> {
+    prepare_auxiliaries_inner(env, declaration, false)
+}
+
+/// Prepare oriented equality proofs for a named inverse registration. Its
+/// wrapper retains the original direction; the admitted auxiliary itself is
+/// a forward equality with the pin's reversed discrimination keys.
+pub fn prepare_reversed_auxiliaries(
+    env: &Environment,
+    declaration: &Name,
+) -> Result<Vec<Auxiliary>, SimpSetError> {
+    prepare_auxiliaries_inner(env, declaration, true)
+}
+
+fn prepare_auxiliaries_inner(
+    env: &Environment,
+    declaration: &Name,
+    reverse: bool,
+) -> Result<Vec<Auxiliary>, SimpSetError> {
     let info = env
         .find(declaration)
         .ok_or_else(|| SimpSetError::UnknownDeclaration(declaration.clone()))?;
@@ -355,11 +406,29 @@ pub fn prepare_auxiliaries(
         if !keys::is_proposition(env, &base.type_, &mut meter)? {
             return Ok(Vec::new());
         }
-        let leaves = leaves(env, base, &mut meter)?;
+        let leaves = leaves(env, base, reverse, &mut meter)?;
         if leaves.is_empty() {
             return Ok(Vec::new());
         }
         let mut cache = owned_cache(env, base, &mut meter)?;
+        if reverse {
+            // Named capture restores the default journal, so its earlier
+            // admitted auxiliaries must be found through the named journal.
+            // An auxiliary-looking name alone never establishes ownership.
+            for proof in
+                super::super::named::auxiliary_proofs(env, &base.name, |work| meter.work(work))?
+            {
+                let Some(ConstantInfo::Thm(theorem)) = env.find(&proof) else {
+                    continue;
+                };
+                if theorem.base.level_params == base.level_params {
+                    scan(&theorem.base.type_, &mut meter)?;
+                    cache
+                        .entry(theorem.base.type_.clone())
+                        .or_insert_with(|| theorem.clone());
+                }
+            }
+        }
         let mut next_index = 1u64;
         let mut result = Vec::new();
         for (type_, value) in leaves {

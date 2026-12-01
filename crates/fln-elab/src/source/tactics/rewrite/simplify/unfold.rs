@@ -46,7 +46,8 @@ impl Context {
             | SimpRule::Arith
             | SimpRule::Decide
             | SimpRule::Conditional { .. }
-            | SimpRule::Simprocs(_) => false,
+            | SimpRule::Simprocs(_)
+            | SimpRule::SetBoundary(_) => false,
             SimpRule::Global(rule) => {
                 rule.proof.is_none()
                     && match self.txn.env.find(&rule.declaration) {
@@ -75,7 +76,8 @@ impl Context {
             | SimpRule::Arith
             | SimpRule::Decide
             | SimpRule::Conditional { .. }
-            | SimpRule::Simprocs(_) => Ok(None),
+            | SimpRule::Simprocs(_)
+            | SimpRule::SetBoundary(_) => Ok(None),
             SimpRule::Global(rule) => {
                 self.tick()?;
                 if rule.proof.is_some() {
@@ -112,7 +114,7 @@ impl Context {
         }
     }
 
-    fn simp_unfold_selection_for_term(
+    pub(super) fn simp_unfold_selection_for_term(
         &mut self,
         syntax: &Syntax,
         reverse: bool,
@@ -163,7 +165,18 @@ impl Context {
                 Some(ConstantInfo::Defn(definition))
                     if definition.safety == DefinitionSafety::Safe =>
                 {
-                    Selection::Global(definition.clone())
+                    let definition = definition.clone();
+                    // A definition may contain theorem evidence just as a
+                    // local let does. Selecting that proof rewrites its
+                    // proposition; the goal need not contain the proof name.
+                    if let Some(sort) = self.known_type(&definition.base.type_)?
+                        && !sort.has_expr_mvar()
+                        && !sort.has_level_mvar()
+                        && self.proof_types_match(&sort, &Expr::sort(Level::zero()))?
+                    {
+                        return Ok(None);
+                    }
+                    Selection::Global(definition)
                 }
                 _ => return Ok(None),
             }

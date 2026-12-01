@@ -36,6 +36,8 @@ pub(super) fn supports_artifact_extension(descriptor: &ExtensionDescriptor) -> b
         || fln_elab::noncomputable::supports(descriptor)
         || fln_elab::unbox::supports(descriptor)
         || fln_elab::never_extract::supports(descriptor)
+        || fln_elab::coe_decl::supports(descriptor)
+        || fln_elab::externs::tagged_return::supports(descriptor)
         || fln_elab::computed_fields::supports(descriptor)
         || fln_elab::computed_fields::tags::supports(descriptor)
         || fln_elab::match_pattern::supports(descriptor)
@@ -51,6 +53,7 @@ pub(super) fn supports_artifact_extension(descriptor: &ExtensionDescriptor) -> b
         )
         || fln_elab::delaborator_tags::supports_source(descriptor)
         || fln_elab::source::scope::simp::export::supports(descriptor)
+        || fln_elab::source::scope::simp::named::supports(descriptor)
         || fln_elab::source::scope::simp::defeq::supports(descriptor)
         || fln_elab::source::scope::simp::equations::supports(descriptor)
         || fln_elab::reducibility::export::supports(descriptor)
@@ -114,20 +117,30 @@ impl Export {
         &self,
         module: &Name,
     ) -> Result<(), SourceModuleCheckError> {
-        if let Some(suffix) = self
-            .extensions
-            .iter()
-            .find(|suffix| !supports_artifact_extension(&suffix.descriptor))
-        {
-            return Err(extension_error(
-                module,
-                &suffix.descriptor.name,
-                if fln_elab::computed_fields::supports(&suffix.descriptor) {
-                    "computed-field artifacts require generated implementation compiler layouts and attribute metadata"
-                } else {
-                    "the pinned .olean writer cannot yet serialize this module's environment extension"
+        for suffix in &self.extensions {
+            if supports_artifact_extension(&suffix.descriptor) {
+                continue;
+            }
+            let parsers = grammar::supports_artifact_journal(
+                &suffix.descriptor,
+                suffix.entries.iter().map(AsRef::as_ref),
+            )
+            .map_err(|error| SourceModuleCheckError::Source {
+                module: module.clone(),
+                error: SourceCheckError::Command {
+                    file: 0,
+                    command: 0,
+                    offset: 0,
+                    error: Box::new(error),
                 },
-            ));
+            })?;
+            if !parsers {
+                return Err(extension_error(
+                    module,
+                    &suffix.descriptor.name,
+                    "the pinned .olean writer cannot yet serialize this module's environment extension",
+                ));
+            }
         }
         if let Some(private) = &self.private {
             private.require_artifact_support(module)?;

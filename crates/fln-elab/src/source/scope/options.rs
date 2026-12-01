@@ -136,6 +136,18 @@ pub const ROWS: &[Row] = &[
         "Lean/Meta/Constructions/CtorIdx.lean:17",
         Honored,
     ),
+    row(
+        "genSizeOf",
+        Bool(true),
+        "Lean/Meta/SizeOf.lean:482",
+        Honored,
+    ),
+    row(
+        "genSizeOfSpec",
+        Bool(true),
+        "Lean/Meta/SizeOf.lean:487",
+        Honored,
+    ),
     // Read by source inductive headers. This disables only the elaborator's
     // Sort-polymorphism heuristic; constructor and recursor admission still
     // run through both checkers, and structures keep their stricter rule.
@@ -1107,6 +1119,8 @@ mod tests {
             honored,
             [
                 "genCtorIdx",
+                "genSizeOf",
+                "genSizeOfSpec",
                 "bootstrap.inductiveCheckResultingUniverse",
                 "backward.match.rowMajor",
                 "backward.inferInstanceAs.wrap",

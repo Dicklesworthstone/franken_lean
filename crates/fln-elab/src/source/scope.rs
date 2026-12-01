@@ -104,6 +104,8 @@ pub struct SourceScope {
     /// `attribute [local simp] x`'s rules, in order: `simp`'s default set until this scope ends.
     /// They are never registered, as the pin keeps local attributes out of the `.olean`.
     pub local_simp: Vec<simp::SimpEntry>,
+    /// Named-set registration, namespace activation and erasure are lexical.
+    pub named_simp: simp::named::ActiveScopes,
     /// Local reducibility attributes affect elaboration until this scope ends.
     /// Their temporary tables never enter admission or module export journals.
     pub local_reducibility: crate::reducibility::LocalReducibility,
@@ -154,6 +156,7 @@ impl PartialEq for SourceScope {
             instance_scopes,
             symm_scopes,
             local_simp,
+            named_simp,
             local_reducibility,
             frontier_recursors,
             arithmetic,
@@ -179,6 +182,7 @@ impl PartialEq for SourceScope {
             && instance_scopes == &other.instance_scopes
             && symm_scopes == &other.symm_scopes
             && local_simp == &other.local_simp
+            && named_simp == &other.named_simp
             && local_reducibility == &other.local_reducibility
             && frontier_recursors == &other.frontier_recursors
             && arithmetic == &other.arithmetic
@@ -951,6 +955,23 @@ impl Context {
         &mut self,
         name: &Name,
     ) -> Result<Result<Option<Name>, Vec<Name>>, NatDefinitionElabError> {
+        self.resolve_source_candidates_with_locals(name, true)
+    }
+
+    /// Macro-time binder disambiguation uses `resolveGlobalName`, independently
+    /// of local variables and the declaration's temporary recursive binding.
+    pub(super) fn resolve_global_source_candidates(
+        &mut self,
+        name: &Name,
+    ) -> Result<Result<Option<Name>, Vec<Name>>, NatDefinitionElabError> {
+        self.resolve_source_candidates_with_locals(name, false)
+    }
+
+    fn resolve_source_candidates_with_locals(
+        &mut self,
+        name: &Name,
+        include_locals: bool,
+    ) -> Result<Result<Option<Name>, Vec<Name>>, NatDefinitionElabError> {
         // A name a notation's template supplies carries the expansion's macro scopes
         // (`Name.addMacroScope`). The pin's `resolveName` matches locals by the scoped name,
         // which no binder of the use site has (the template's own binders were matched exactly
@@ -1002,22 +1023,24 @@ impl Context {
         // exists here: `namespace A` / `def foo : Nat := foo` names `A.foo`, never a
         // root `foo`, and `open P` never makes `foo` mean `P.foo` there.
         let local = |candidate: &Name| {
-            (!hygienic
-                && self.txn.lctx.find_by_user_name(candidate).is_some()
-                && !held_back_recursion(candidate))
-                || self
-                    .recursion
-                    .as_ref()
-                    .is_some_and(|r| &r.name == candidate && !held_back_recursion(candidate))
-                || self.well_founded.as_ref().is_some_and(|r| {
-                    r.target(candidate).is_some() && !held_back_recursion(candidate)
-                })
-                || (self.defining.as_ref() == Some(candidate) && !held_back_recursion(candidate))
-                || self
-                    .partial
-                    .as_ref()
-                    .and_then(|state| state.group.as_ref())
-                    .is_some_and(|group| group.names.contains(candidate))
+            include_locals
+                && ((!hygienic
+                    && self.txn.lctx.find_by_user_name(candidate).is_some()
+                    && !held_back_recursion(candidate))
+                    || self
+                        .recursion
+                        .as_ref()
+                        .is_some_and(|r| &r.name == candidate && !held_back_recursion(candidate))
+                    || self.well_founded.as_ref().is_some_and(|r| {
+                        r.target(candidate).is_some() && !held_back_recursion(candidate)
+                    })
+                    || (self.defining.as_ref() == Some(candidate)
+                        && !held_back_recursion(candidate))
+                    || self
+                        .partial
+                        .as_ref()
+                        .and_then(|state| state.group.as_ref())
+                        .is_some_and(|group| group.names.contains(candidate)))
         };
         // Locals first: the pin's `resolveLocalName` runs before `resolveGlobalName`
         // (vendored `src/Lean/Elab/Term.lean`, `resolveName`), so a local, or the
@@ -1154,6 +1177,20 @@ impl Context {
             None => Ok(()),
         }
     }
+}
+
+/// Resolve a generated definition's source name using ordinary declaration policy.
+/// This checks reserved auxiliaries and equation names but does not admit a declaration.
+pub fn generated_definition_name(
+    name: &Name,
+    env: &Environment,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<Name, NatDefinitionElabError> {
+    let mut context = Context::scoped(env, kernel, scope)?;
+    let name = context.enter_declaration(name)?;
+    context.ensure_equation_names_available(&name)?;
+    Ok(name)
 }
 
 /// Candidates only. The caller must use the same kernel/council publication as
@@ -1456,6 +1493,7 @@ mod tests {
             instance_scopes: crate::instances::scoped::ActiveScopes::default(),
             symm_scopes: crate::symm::ActiveScopes::default(),
             local_simp: Vec::new(),
+            named_simp: simp::named::ActiveScopes::default(),
             local_reducibility: crate::reducibility::LocalReducibility::default(),
             frontier_recursors: false,
             arithmetic: None,
@@ -1659,6 +1697,7 @@ mod tests {
             instance_scopes: crate::instances::scoped::ActiveScopes::default(),
             symm_scopes: crate::symm::ActiveScopes::default(),
             local_simp: Vec::new(),
+            named_simp: simp::named::ActiveScopes::default(),
             local_reducibility: crate::reducibility::LocalReducibility::default(),
             frontier_recursors: false,
             arithmetic: None,
@@ -1744,6 +1783,7 @@ mod tests {
             instance_scopes: crate::instances::scoped::ActiveScopes::default(),
             symm_scopes: crate::symm::ActiveScopes::default(),
             local_simp: Vec::new(),
+            named_simp: simp::named::ActiveScopes::default(),
             local_reducibility: crate::reducibility::LocalReducibility::default(),
             frontier_recursors: false,
             arithmetic: None,

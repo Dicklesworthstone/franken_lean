@@ -1,6 +1,7 @@
 //! The Lake export consumes checked module deltas, never a seeded snapshot.
 #![forbid(unsafe_code)]
 
+use fln::source_check::modules::imported::SourceOleanImportLimits;
 use fln::source_check::modules::{
     SourceModuleBuild, SourceModuleBuildError, SourceModuleCheckError, SourceModuleCheckLimits,
 };
@@ -111,9 +112,53 @@ fn artifacts_are_separate_importable_deltas_rechecked_by_both_engines() {
     assert_eq!(loaded.engine.environment().len(), 2);
     assert!(loaded.engine.environment().contains(&name("identity")));
     assert!(loaded.engine.environment().contains(&name("use")));
+    for declaration in [name("identity"), name("use")] {
+        assert_eq!(
+            fln_elab::reducibility::known_status(loaded.engine.environment(), &declaration)
+                .unwrap(),
+            None,
+        );
+        assert_eq!(
+            fln::Environment::decl_content_digest(
+                loaded.engine.environment().find(&declaration).unwrap()
+            ),
+            fln::Environment::decl_content_digest(
+                result
+                    .checked
+                    .checked
+                    .engine
+                    .environment()
+                    .find(&declaration)
+                    .unwrap()
+            ),
+        );
+    }
+    // The council path above rechecks declarations. Source import additionally
+    // restores elaboration metadata, including absent-attribute reducibility
+    // defaults, before its full environment root can match source checking.
+    let imported = initial
+        .import_olean_modules_for_source(
+            &inputs,
+            &[name("Main")],
+            &KVMap::new(),
+            SourceOleanImportLimits::new(OleanCheckLimits::new(
+                1024 * 1024,
+                limits().source.admission.kernel,
+            )),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    for declaration in [name("identity"), name("use")] {
+        assert_eq!(
+            fln_elab::reducibility::known_status(imported.engine.environment(), &declaration)
+                .unwrap(),
+            Some(fln_elab::reducibility::Reducibility::Semireducible),
+        );
+    }
     assert_eq!(
-        loaded.engine.logical_root(&KVMap::new()),
-        result.checked.checked.result_logical_root
+        imported.engine.logical_root(&KVMap::new()),
+        result.checked.checked.result_logical_root,
     );
 }
 
@@ -161,6 +206,154 @@ fn implicit_init_is_a_real_dependency_and_preserves_both_pinned_import_rows() {
     assert_eq!(imports[1].module, name("Init"));
     assert!(!imports[0].is_meta);
     assert!(imports[1].is_meta);
+}
+
+#[test]
+fn explicit_import_phases_survive_export_and_fresh_checked_import() {
+    let initial = Engine::builder().build_empty();
+    for (header, implicit_init) in [("module\nprelude\n", false), ("module\n", true)] {
+        let main = format!(
+            "{header}public import Lib\npublic meta import Lib\n\
+             meta import all Lib\nimport Lib\nmeta import Lib\n\
+             public def use.{{u}} {{A : Sort u}} (x : A) : A := identity x"
+        );
+        let mut files = vec![("Main", main.as_str()), ("Lib", LIB)];
+        if implicit_init {
+            files.push(("Init", "prelude\n"));
+        }
+        let built = build(&initial, &files, OleanWriteBudget::default())
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let artifact = built
+            .artifacts
+            .iter()
+            .find(|row| row.name == name("Main"))
+            .unwrap();
+        let imports =
+            fln::decode_olean_artifact(&artifact.bytes, fln::OleanDecodeLimits::new(1024 * 1024))
+                .unwrap()
+                .module
+                .imports;
+        let rows: Vec<_> = imports
+            .iter()
+            .map(|row| {
+                (
+                    row.module.clone(),
+                    row.import_all,
+                    row.is_exported,
+                    row.is_meta,
+                )
+            })
+            .collect();
+        let mut expected = Vec::new();
+        if implicit_init {
+            expected.extend([
+                (name("Init"), false, true, false),
+                (name("Init"), false, true, true),
+            ]);
+        }
+        expected.extend([
+            (name("Lib"), false, true, false),
+            (name("Lib"), false, true, true),
+            (name("Lib"), true, false, true),
+            (name("Lib"), false, false, false),
+            (name("Lib"), false, false, true),
+        ]);
+        assert_eq!(rows, expected);
+
+        let inputs: Vec<_> = built
+            .artifacts
+            .iter()
+            .map(|artifact| OleanModuleInput {
+                name: &artifact.name,
+                artifact: &artifact.bytes,
+                server_artifact: artifact
+                    .companions
+                    .as_ref()
+                    .map(|parts| parts.server.as_slice()),
+                private_artifact: artifact
+                    .companions
+                    .as_ref()
+                    .map(|parts| parts.private.as_slice()),
+            })
+            .collect();
+        let loaded = initial
+            .check_olean_modules(
+                &inputs,
+                &KVMap::new(),
+                OleanCheckLimits::new(1024 * 1024, limits().source.admission.kernel),
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert!(loaded.engine.environment().contains(&name("identity")));
+        assert!(loaded.engine.environment().contains(&name("use")));
+    }
+}
+
+#[test]
+fn changing_an_import_phase_invalidates_cached_artifacts() {
+    use fln::source_check::modules::{SourceModuleCacheLimits, SourceModuleSession};
+
+    let mut session = SourceModuleSession::new(
+        Engine::builder().build_empty(),
+        KVMap::new(),
+        limits(),
+        SourceModuleCacheLimits::default(),
+    );
+    let names = [name("Main"), name("Wrapper"), name("Lib")];
+    let mut inputs = [
+        SourceModuleInput {
+            name: &names[0],
+            source: b"module\nprelude\npublic import Wrapper\n\
+                      public def use.{u} {A : Sort u} (x : A) : A := identity x",
+        },
+        SourceModuleInput {
+            name: &names[1],
+            source: b"module\nprelude\npublic import Lib",
+        },
+        SourceModuleInput {
+            name: &names[2],
+            source: LIB.as_bytes(),
+        },
+    ];
+    let cold = session
+        .compile(&inputs, &names[0], OleanWriteBudget::default())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let warm = session
+        .compile(&inputs, &names[0], OleanWriteBudget::default())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!((cold.elaborated_modules, warm.reused_modules), (3, 3));
+    inputs[1].source = b"module\nprelude\npublic meta import Lib";
+    let changed = session
+        .compile(&inputs, &names[0], OleanWriteBudget::default())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!((changed.elaborated_modules, changed.reused_modules), (2, 1));
+    for (build, is_meta) in [(&cold, false), (&changed, true)] {
+        let wrapper = build
+            .artifacts
+            .iter()
+            .find(|row| row.name == names[1])
+            .unwrap();
+        let decoded =
+            fln::decode_olean_artifact(&wrapper.bytes, fln::OleanDecodeLimits::new(1024 * 1024))
+                .unwrap();
+        assert_eq!(decoded.module.imports.len(), 1);
+        assert_eq!(decoded.module.imports[0].is_meta, is_meta);
+    }
+    // The data environment is unchanged while the persisted phase contract is
+    // different. A cache keyed only by logical declarations would miss this.
+    assert_eq!(
+        changed.checked.checked.result_logical_root,
+        cold.checked.checked.result_logical_root,
+    );
 }
 
 #[test]

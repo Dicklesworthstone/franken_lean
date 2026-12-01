@@ -339,18 +339,104 @@ fn native_base_io_observations_run_through_actions_aliases_and_io_lifting() {
 }
 
 #[test]
+fn monotonic_clock_actions_run_natively_after_deferral_and_replay() {
+    let Some(raw) = raw_pin_environment() else {
+        return;
+    };
+    let environment = [Operation::MonoMsNow, Operation::MonoNanosNow]
+        .into_iter()
+        .fold(raw, |environment, operation| {
+            register(&environment, operation, false)
+        });
+    let engine = Engine::from_environment(environment);
+    let root = engine.logical_root(&KVMap::new());
+    let now = || {
+        nat_decimal(&fln_rt::obj::Obj::try_mono_nanos_now(&fln_rt::obj::Obj::mk_nat(0)).unwrap())
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    for operation in [Operation::MonoMsNow, Operation::MonoNanosNow] {
+        let label = operation.source_name().to_display_string();
+        let divisor = if operation == Operation::MonoMsNow {
+            1_000_000
+        } else {
+            1
+        };
+        for source in [
+            format!("#eval {label}"),
+            format!(
+                "def savedClock : BaseIO Nat := {label}\n\
+                 def clockAlias : BaseIO Nat := savedClock\n\
+                 #eval clockAlias"
+            ),
+            format!("#eval (show BaseIO Nat from fun world => {label} world)"),
+            format!("#eval (BaseIO.toIO {label})"),
+        ] {
+            let before = now();
+            let batch = run(&engine, &source);
+            let after = now();
+            let index = batch.batch.source_evaluation_indices[0];
+            for definition in &batch.batch.executions[..index] {
+                assert_deferred(definition, operation);
+            }
+            let execution = &batch.batch.executions[index];
+            assert_native_row(execution, operation);
+            let Some(IoEvaluationOutcome::Returned { runtime_type, exit }) =
+                execution.io_evaluation_outcome().unwrap()
+            else {
+                panic!("an explicit clock action must return its checked Nat payload");
+            };
+            assert_eq!(runtime_type, c("Nat"));
+            let VmExit::Returned(result) = exit else {
+                panic!("a monotonic clock action must return");
+            };
+            let observed = nat_decimal(&result.value).unwrap().parse::<u64>().unwrap();
+            assert!(observed > 0, "a logical opaque default is not a clock");
+            assert!(before / divisor <= observed && observed <= after / divisor);
+
+            let before_replay = now();
+            let replay = execute_flbc_artifact(
+                &execution.flbc_artifact,
+                &KVMap::new(),
+                FlbcExecutionLimits::default(),
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap();
+            let after_replay = now();
+            let VmExit::Returned(result) = replay else {
+                panic!("canonical FLBC must execute the clock again");
+            };
+            let packet = result.value;
+            assert_eq!(packet.header().tag, 0);
+            assert_eq!(packet.header().other, 2);
+            assert_eq!(packet.try_ctor_child(1).unwrap().unbox(), 0);
+            let replayed = nat_decimal(&packet.try_ctor_child(0).unwrap())
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            assert!(before_replay / divisor <= replayed && replayed <= after_replay / divisor);
+            assert!(replayed >= observed);
+            assert_eq!(engine.logical_root(&KVMap::new()), root);
+        }
+    }
+}
+
+#[test]
 fn native_observation_entrypoints_do_not_execute_missing_or_foreign_externs() {
     let Some(raw) = raw_pin_environment() else {
         return;
     };
-    for operation in operations() {
+    for operation in scalar_operations() {
         let label = operation.source_name().to_display_string();
+        let result = if operation.is_clock() { "Nat" } else { "Bool" };
         for environment in [raw.clone(), register(&raw, operation, true)] {
             let engine = Engine::from_environment(environment);
             let root = engine.logical_root(&KVMap::new());
             for source in [
                 format!("#eval {label}"),
-                format!("#eval (show BaseIO Bool from fun world => {label} world)"),
+                format!("#eval (show BaseIO {result} from fun world => {label} world)"),
             ] {
                 let error = engine
                     .execute_source_commands_with_checks(

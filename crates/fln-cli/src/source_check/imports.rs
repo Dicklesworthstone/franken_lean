@@ -376,6 +376,7 @@ pub(super) fn load(
         max_bytes,
         false,
         EntryOrigin::File,
+        false,
     )
 }
 
@@ -400,6 +401,26 @@ pub(super) fn load_lean(
         max_bytes,
         true,
         EntryOrigin::File,
+        false,
+    )
+}
+
+/// Artifact output requires the input's real module identity. The pin only
+/// permits the `_stdin` fallback when no compiled output was requested.
+fn load_lean_output(
+    paths: &[PathBuf],
+    sources: Vec<Vec<u8>>,
+    total_bytes: usize,
+    max_bytes: usize,
+) -> Result<Loaded, Failure> {
+    load_with_implicit_init(
+        paths,
+        sources,
+        total_bytes,
+        max_bytes,
+        true,
+        EntryOrigin::File,
+        true,
     )
 }
 
@@ -415,6 +436,7 @@ fn load_lean_stdin(source: Vec<u8>, max_bytes: usize) -> Result<Loaded, Failure>
         max_bytes,
         true,
         EntryOrigin::StandardInput,
+        false,
     )
 }
 
@@ -422,34 +444,41 @@ fn load_lean_stdin(source: Vec<u8>, max_bytes: usize) -> Result<Loaded, Failure>
 /// setup, `moduleNameOfFileName` derives the module name relative to the canonical current
 /// directory and falls back to `_stdin` when the file lies outside it.
 fn lean_entry_module_name(entry_path: &Path, canonical_cwd: Option<&Path>) -> Name {
-    match canonical_cwd.and_then(|cwd| entry_path.strip_prefix(cwd).ok()) {
-        Some(relative) => {
-            let without_ext = relative.with_extension("");
-            let mut components = Vec::new();
-            let mut valid = true;
-            for part in without_ext.components() {
-                let std::path::Component::Normal(text) = part else {
-                    valid = false;
-                    break;
-                };
-                let Some(text) = text.to_str() else {
-                    valid = false;
-                    break;
-                };
-                if validate_component(text).is_err() {
-                    valid = false;
-                    break;
-                }
-                components.push(text.to_owned());
-            }
-            if valid && !components.is_empty() && components.len() <= MAX_NAME_DEPTH {
-                Name::from_components(components.iter().map(String::as_str))
-            } else {
-                Name::from_components(["_stdin"])
-            }
-        }
-        None => Name::from_components(["_stdin"]),
+    required_lean_entry_module_name(entry_path, canonical_cwd)
+        .unwrap_or_else(|_| Name::from_components(["_stdin"]))
+}
+
+fn required_lean_entry_module_name(
+    entry_path: &Path,
+    canonical_cwd: Option<&Path>,
+) -> Result<Name, Failure> {
+    let cwd = canonical_cwd
+        .ok_or_else(|| Failure::input("could not resolve the current module root directory"))?;
+    let relative = entry_path.strip_prefix(cwd).map_err(|_| {
+        Failure::input(format!(
+            "input file '{}' must be contained in root directory ({})",
+            entry_path.display(),
+            cwd.display(),
+        ))
+    })?;
+    let without_ext = relative.with_extension("");
+    let mut components = Vec::new();
+    for part in without_ext.components() {
+        let std::path::Component::Normal(text) = part else {
+            return Err(Failure::input(
+                "source module path has an invalid component",
+            ));
+        };
+        let text = text
+            .to_str()
+            .ok_or_else(|| Failure::input("source module path requires UTF-8 components"))?;
+        validate_component(text)?;
+        components.push(text.to_owned());
     }
+    if components.is_empty() || components.len() > MAX_NAME_DEPTH {
+        return Err(Failure::input("source module path has an invalid depth"));
+    }
+    Ok(Name::from_components(components.iter().map(String::as_str)))
 }
 
 fn load_with_implicit_init(
@@ -459,6 +488,7 @@ fn load_with_implicit_init(
     max_bytes: usize,
     implicit_init: bool,
     origin: EntryOrigin,
+    require_module_identity: bool,
 ) -> Result<Loaded, Failure> {
     let mut has_headers = implicit_init;
     for (path, source) in paths.iter().zip(&sources) {
@@ -501,7 +531,11 @@ fn load_with_implicit_init(
     }
     let entry_name = if implicit_init && matches!(origin, EntryOrigin::File) {
         let canonical_cwd = std::env::current_dir().and_then(std::fs::canonicalize).ok();
-        lean_entry_module_name(&entry_path, canonical_cwd.as_deref())
+        if require_module_identity {
+            required_lean_entry_module_name(&entry_path, canonical_cwd.as_deref())?
+        } else {
+            lean_entry_module_name(&entry_path, canonical_cwd.as_deref())
+        }
     } else {
         let stem = entry
             .file_stem()
@@ -1253,6 +1287,15 @@ mod tests {
         );
         assert_eq!(
             lean_entry_module_name(&canonical_entry, None),
+            Name::from_components(["_stdin"])
+        );
+        assert!(required_lean_entry_module_name(&canonical_entry, None).is_err());
+        assert_eq!(
+            required_lean_entry_module_name(
+                &canonical_dir.join("_stdin.lean"),
+                Some(&canonical_dir)
+            )
+            .unwrap(),
             Name::from_components(["_stdin"])
         );
         assert_eq!(*sources, [source.clone(), init.clone()]);

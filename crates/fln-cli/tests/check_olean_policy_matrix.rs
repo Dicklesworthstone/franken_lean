@@ -347,12 +347,16 @@ fn installed_cli_policy_matrix_single_file_receipts_and_frontier() {
     );
 
     // 3. Frontier (--continue --json --jobs 1 vs --jobs 4): schedule-independent selectionDigest.
+    let frontier_serial = root.join("frontier-serial.jsonl");
+    let frontier_parallel = root.join("frontier-parallel.jsonl");
     let (code_j1, out_j1, err_j1) = run_fln(&[
         "check-olean",
         "--continue",
         "--json",
         "--jobs",
         "1",
+        "--receipts",
+        frontier_serial.to_str().unwrap(),
         "--policy",
         "standard",
         set_str,
@@ -364,11 +368,48 @@ fn installed_cli_policy_matrix_single_file_receipts_and_frontier() {
         "--json",
         "--jobs",
         "4",
+        "--receipts",
+        frontier_parallel.to_str().unwrap(),
         "--policy",
         "standard",
         set_str,
     ]);
     assert_eq!(code_j4, Some(0), "{err_j4}");
+    let serial = std::fs::read_to_string(frontier_serial).unwrap();
+    let parallel = std::fs::read_to_string(frontier_parallel).unwrap();
+    assert_eq!(
+        serial, parallel,
+        "a complete phase-1 receipt is independent of job count"
+    );
+    assert_eq!(serial.lines().count(), 4);
+    assert!(serial.contains("\"agreementGrounds\":null"));
+    let chain = extract_json_str(serial.lines().last().unwrap(), "chain").unwrap();
+    assert_eq!(extract_json_str(&out_j1, "chain"), Some(chain));
+    assert_eq!(extract_json_str(&out_j4, "chain"), Some(chain));
+
+    let extra_fuel = root.join("frontier-extra-fuel.jsonl");
+    let steps = (fln::Budget::DEFAULT_STEPS + 1).to_string();
+    let (code, stdout, stderr) = run_fln(&[
+        "check-olean",
+        "--json",
+        "--continue",
+        "--provisional",
+        "--policy",
+        "standard",
+        "--max-steps",
+        &steps,
+        "--receipts",
+        extra_fuel.to_str().unwrap(),
+        set_str,
+    ]);
+    assert_eq!(code, Some(0), "{stdout} {stderr}");
+    let extra = std::fs::read_to_string(extra_fuel).unwrap();
+    let extra_summary = extra.lines().last().unwrap();
+    assert_eq!(
+        extract_json_u64(extra_summary, "kernelSteps"),
+        Some(fln::Budget::DEFAULT_STEPS + 1),
+    );
+    assert_ne!(extract_json_str(extra_summary, "chain"), Some(chain));
     assert_eq!(
         extract_json_str(&out_j1, "selectionDigest"),
         extract_json_str(&out_j4, "selectionDigest"),
@@ -384,12 +425,15 @@ fn installed_cli_policy_matrix_single_file_receipts_and_frontier() {
     );
 
     // Frontier with --policy paranoid -> exit 3 (inconclusive rows, never accepted).
+    let partial = root.join("partial.jsonl");
     let (code_fpar, out_fpar, err_fpar) = run_fln(&[
         "check-olean",
         "--continue",
         "--json",
         "--policy",
         "paranoid",
+        "--receipts",
+        partial.to_str().unwrap(),
         set_str,
     ]);
     assert_eq!(
@@ -397,7 +441,170 @@ fn installed_cli_policy_matrix_single_file_receipts_and_frontier() {
         Some(1),
         "blocked dependents after inconclusive Base exit 1: {out_fpar} {err_fpar}"
     );
+    assert!(
+        !partial.exists(),
+        "inconclusive and blocked rows must never produce a set receipt"
+    );
     assert!(out_fpar.contains("\"accepted\":0"), "{out_fpar}");
     assert!(out_fpar.contains("\"inconclusive\":1"), "{out_fpar}");
     assert_eq!(extract_json_str(&out_fpar, "policy"), Some("paranoid"));
+}
+
+#[test]
+fn frontier_receipts_cover_each_import_closure_even_when_modules_cannot_merge() {
+    let root = scratch_dir("receipt-scope");
+    let inputs = root.join("inputs");
+    let name = n(&["Shared"]);
+    write_module(&inputs, &["A"], &encode(&[], &[prop_axiom(name.clone())]));
+    let other = ConstantInfo::Axiom(AxiomVal {
+        base: ConstantVal {
+            name,
+            level_params: Vec::new(),
+            type_: Expr::sort(Level::one()),
+        },
+        is_unsafe: false,
+    });
+    write_module(&inputs, &["B"], &encode(&[], &[other]));
+    let receipt = root.join("run.jsonl");
+    let path = receipt.to_str().unwrap();
+    let inputs = inputs.to_str().unwrap();
+
+    let (code, stdout, stderr) = run_fln(&["check-olean", "--json", "--receipts", path, inputs]);
+    assert_ne!(code, Some(0), "{stdout} {stderr}");
+    assert!(!receipt.exists());
+
+    let (code, stdout, stderr) = run_fln(&[
+        "check-olean",
+        "--continue",
+        "--json",
+        "--receipts",
+        path,
+        inputs,
+    ]);
+    assert_eq!(code, Some(0), "{stdout} {stderr}");
+    let receipt = std::fs::read_to_string(receipt).unwrap();
+    assert!(receipt.lines().all(|line| {
+        extract_json_str(line, "schema") == Some("fln.check-olean.frontier-receipt/1")
+    }));
+    let summary = receipt.lines().last().unwrap();
+    assert_eq!(
+        extract_json_str(summary, "scope"),
+        Some("per-module-import-closure")
+    );
+    assert_eq!(extract_json_u64(summary, "moduleRows"), Some(2));
+}
+
+#[test]
+fn receipt_rows_bind_the_structural_name_even_when_the_display_names_match() {
+    let root = scratch_dir("receipt-names");
+    let identical = encode(&[], &[prop_axiom(n(&["P"]))]);
+    let run = |dir: &str, components: &[&str]| {
+        let inputs = root.join(dir);
+        write_module(&inputs, components, &identical);
+        let receipt = root.join(format!("{dir}.jsonl"));
+        let (code, stdout, stderr) = run_fln(&[
+            "check-olean",
+            "--continue",
+            "--receipts",
+            receipt.to_str().unwrap(),
+            inputs.to_str().unwrap(),
+        ]);
+        assert_eq!(code, Some(0), "{stdout} {stderr}");
+        std::fs::read_to_string(receipt).unwrap()
+    };
+    let dotted = run("dotted", &["A.B"]);
+    let nested = run("nested", &["A", "B"]);
+    let dotted = dotted.lines().next().unwrap();
+    let nested = nested.lines().next().unwrap();
+    for row in [dotted, nested] {
+        assert_eq!(extract_json_str(row, "module"), Some("A.B"));
+    }
+    assert_eq!(
+        extract_json_str(dotted, "artifactRoot"),
+        extract_json_str(nested, "artifactRoot")
+    );
+    for field in ["moduleNameCanonicalHex", "rowHash"] {
+        assert_ne!(
+            extract_json_str(dotted, field).unwrap(),
+            extract_json_str(nested, field).unwrap()
+        );
+    }
+}
+
+#[test]
+fn strict_check_merges_package_roots_and_reproduces_the_serial_receipt() {
+    let root = scratch_dir("strict-package-roots");
+    let library = root.join("library");
+    let package = root.join("package");
+    let prop = n(&["Lib", "P"]);
+    write_module(
+        &library,
+        &["Lib"],
+        &encode(&[], &[prop_axiom(prop.clone())]),
+    );
+    for leaf in ["Left", "Right"] {
+        let import = OleanModuleImport {
+            module: n(&["Lib"]),
+            import_all: false,
+            is_exported: false,
+            is_meta: false,
+        };
+        write_module(
+            &package,
+            &[leaf],
+            &encode(&[import], &[id_thm(n(&[leaf, "identity"]), &prop)]),
+        );
+    }
+    let check = |jobs: &str, first: &Path, second: &Path| {
+        let receipt = root.join(format!("strict-{jobs}.jsonl"));
+        let (code, stdout, stderr) = run_fln(&[
+            "check-olean",
+            "--json",
+            "--receipts",
+            receipt.to_str().unwrap(),
+            "--jobs",
+            jobs,
+            "--max-steps=1000000",
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+        ]);
+        assert_eq!(code, Some(0), "{stdout} {stderr}");
+        assert_eq!(extract_json_u64(&stdout, "importsResolved"), Some(2));
+        std::fs::read_to_string(receipt).unwrap()
+    };
+    let serial = check("1", &package, &library);
+    assert_eq!(serial, check("4", &library, &package));
+    let summary = serial.lines().last().unwrap();
+    assert_eq!(
+        extract_json_str(summary, "scope"),
+        Some("combined-environment")
+    );
+    assert_eq!(extract_json_u64(summary, "moduleRows"), Some(3));
+    assert_eq!(extract_json_u64(summary, "declarationsChecked"), Some(3));
+    assert_eq!(extract_json_u64(summary, "kernelSteps"), Some(1_000_000));
+
+    // Each module is valid in isolation, but the declarations cannot coexist.
+    let clash = ConstantInfo::Axiom(AxiomVal {
+        base: ConstantVal {
+            name: prop,
+            level_params: Vec::new(),
+            type_: Expr::sort(Level::one()),
+        },
+        is_unsafe: false,
+    });
+    write_module(&package, &["Clash"], &encode(&[], &[clash]));
+    for jobs in ["1", "4"] {
+        let receipt = root.join(format!("conflict-{jobs}.jsonl"));
+        let (code, stdout, stderr) = run_fln(&[
+            "check-olean",
+            "--jobs",
+            jobs,
+            "--receipts",
+            receipt.to_str().unwrap(),
+            library.to_str().unwrap(),
+            package.to_str().unwrap(),
+        ]);
+        assert_ne!(code, Some(0), "{stdout} {stderr}");
+        assert!(!receipt.exists());
+    }
 }

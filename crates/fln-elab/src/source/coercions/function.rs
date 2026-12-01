@@ -171,7 +171,11 @@ mod tests {
         {
             env = publish(&env, declaration);
         }
-        register_class(&env, &n("CoeT")).unwrap()
+        env = register_class(&env, &n("CoeT")).unwrap();
+        for name in ["CoeFun.coe", "CoeT.coe"] {
+            env = crate::reducibility::register_default(&env, &n(name)).unwrap();
+        }
+        crate::coe_decl::register_many(&env, &[n("CoeFun.coe"), n("CoeT.coe")]).unwrap()
     }
     fn accepted(source: &str) -> Expr {
         let checked = crate::check_definition_source(source.as_bytes(), &environment(), budget())

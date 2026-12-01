@@ -336,26 +336,21 @@ fn installed_public_scoped_instances_keep_activation_before_later_global_registr
 }
 
 #[test]
-fn unsupported_visibility_refuses_before_missing_import_io() {
+fn meta_imports_resolve_missing_modules_and_unsupported_declarations_still_refuse() {
     let p = Project::new();
-    for clause in ["meta import Missing", "public meta import Missing"] {
+    for clause in [
+        "meta import Missing",
+        "public meta import Missing",
+        "meta import all Missing",
+    ] {
         p.write(
             "Main.lean",
             &format!("\u{feff}module\r\nprelude\r\n{clause}"),
         );
         for command in ["check-source", "run"] {
             let error = p.refused(command);
-            let field = if command == "check-source" {
-                "outcome"
-            } else {
-                "class"
-            };
-            assert!(
-                error.contains(&format!("\"{field}\":\"capability\"")),
-                "{error}"
-            );
-            assert!(error.contains("\"authority\":false"), "{error}");
-            assert!(error.contains("not implemented"), "{error}");
+            assert!(error.contains("Missing"), "{error}");
+            assert!(!error.contains("not implemented"), "{error}");
         }
     }
     p.write("Main.lean", "module\nprelude\nimport all Missing");
@@ -384,4 +379,37 @@ fn unsupported_visibility_refuses_before_missing_import_io() {
     assert!(p.lean_complete().is_empty());
     p.write("Main.lean", PRIVATE_ID);
     p.complete("check-source");
+}
+
+#[test]
+fn installed_source_doors_accept_meta_imports_without_leaking_private_dependencies() {
+    let p = Project::new();
+    p.write("Api.lean", &format!("prelude\n{ID}"));
+    p.write(
+        "Secret.lean",
+        "prelude\ndef hidden.{u} {A : Sort u} (x : A) : A := x",
+    );
+    p.write(
+        "Wrapper.lean",
+        "module\nprelude\npublic meta import Api\nmeta import Secret\n\
+         def localUse.{u} {A : Sort u} (x : A) : A := hidden (identity x)",
+    );
+    p.write(
+        "Main.lean",
+        "module\nprelude\npublic meta import Wrapper\n\
+         public def use.{u} {A : Sort u} (x : A) : A := identity x",
+    );
+    p.complete("check-source");
+    p.complete("run");
+    assert!(p.lean_complete().is_empty());
+    p.write(
+        "Main.lean",
+        "module\nprelude\npublic meta import Wrapper\n\
+         public def leak.{u} {A : Sort u} (x : A) : A := hidden x",
+    );
+    for command in ["check-source", "run"] {
+        let error = p.refused(command);
+        assert!(error.contains("hidden"), "{error}");
+    }
+    assert!(!p.lean().status.success());
 }

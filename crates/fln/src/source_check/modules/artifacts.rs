@@ -8,6 +8,8 @@ use std::sync::Arc;
 mod computed;
 mod computed_fields;
 mod ir;
+mod original_kinds;
+mod parsers;
 pub use ir::{SourceModuleIrError, SourceModuleIrLimits};
 
 fn artifact_discrimination_key(
@@ -24,6 +26,63 @@ fn artifact_discrimination_key(
         Key::Arrow => DiscrTreeKey::Arrow,
         Key::Proj(name, index, arity) => DiscrTreeKey::Proj(name, index, arity),
     }
+}
+
+fn artifact_simp_entry(
+    row: fln_elab::source::scope::simp::export::Kind,
+    scope: Option<Name>,
+    meter: &mut Meter,
+) -> Result<fln_olean::source_extensions::SimpEntry, SourceModuleCheckError> {
+    use fln_elab::source::scope::simp::export::Kind;
+    use fln_olean::source_extensions::{DiscrTreeKey, SimpEntry, SimpKind, SimpTheorem};
+    meter.work(1)?;
+    let kind = match row {
+        Kind::Unfold(declaration) => SimpKind::Unfold(declaration),
+        Kind::UnfoldTheorems {
+            declaration,
+            theorems,
+        } => {
+            meter.work(theorems.len())?;
+            for theorem in &theorems {
+                meter.bytes(theorem.to_canonical_bytes().len())?;
+            }
+            SimpKind::UnfoldTheorems {
+                declaration,
+                theorems,
+            }
+        }
+        Kind::Theorem(theorem) => {
+            meter.work(
+                theorem
+                    .keys
+                    .len()
+                    .saturating_add(theorem.level_params.len()),
+            )?;
+            meter.bytes(
+                theorem
+                    .keys
+                    .len()
+                    .saturating_mul(std::mem::size_of::<DiscrTreeKey>()),
+            )?;
+            SimpKind::Theorem(SimpTheorem {
+                proof: theorem.proof,
+                level_params: theorem.level_params,
+                origin: theorem.origin,
+                origin_reverse: theorem.origin_reverse,
+                priority: theorem.priority,
+                post: theorem.post,
+                permutation: theorem.permutation,
+                reflexive: theorem.reflexive,
+                backward_reflexive: theorem.backward_reflexive,
+                keys: theorem
+                    .keys
+                    .into_iter()
+                    .map(artifact_discrimination_key)
+                    .collect(),
+            })
+        }
+    };
+    Ok(SimpEntry { scope, kind })
 }
 
 /// One module's checked `.olean` facet, containing only its own constants.
@@ -217,41 +276,8 @@ impl ArtifactData {
             meter.work(1)?;
             constants.push(constant.clone());
         }
-        // Lean.Elab.HeaderSyntax.imports adds two Init imports (ordinary and
-        // meta) unless `prelude` is present. Graph planning inserts the first
-        // name, and retains every explicit import row after it.
-        let mut imports = Vec::new();
-        for (index, module) in header.imports.iter().enumerate() {
-            let (is_exported, import_all) =
-                if header.module_system && (header.prelude || index != 0) {
-                    let explicit = index - usize::from(!header.prelude);
-                    let spec = header
-                        .import_specs
-                        .get(explicit)
-                        .filter(|spec| spec.module == *module)
-                        .ok_or_else(|| SourceModuleCheckError::ImportContext {
-                            module: name.clone(),
-                            reason: "module artifact imports differ from their checked header",
-                        })?;
-                    (spec.public_at.is_some(), spec.all_at.is_some())
-                } else {
-                    (true, false)
-                };
-            imports.push(OleanModuleImport {
-                module: module.clone(),
-                import_all,
-                is_exported,
-                is_meta: false,
-            });
-            if index == 0 && !header.prelude {
-                imports.push(OleanModuleImport {
-                    module: module.clone(),
-                    import_all: false,
-                    is_exported: true,
-                    is_meta: true,
-                });
-            }
-        }
+        validate_source_header(name, header)?;
+        let imports = contexts::source_imports(header);
         let remaining = meter.limits.max_work.saturating_sub(meter.work);
         let exported = fln_elab::instances::export::registrations(base, checked, remaining)
             .map_err(|error| match error {
@@ -324,7 +350,7 @@ impl ArtifactData {
                     SourceModuleCheckError::Extension {
                         module: name.clone(),
                         extension: fln_elab::source::scope::simp::export::journal_name(),
-                        reason: "simp export requires supported equality proofs, checked equation theorems, or reducible definitions; unsupported equation generation and imported proof re-registration cannot be serialized",
+                        reason: "simp export requires registration-time metadata for supported equality proofs, checked equation theorems, or reducible definitions",
                     }
                 }
                 _ => SourceModuleCheckError::Extension {
@@ -336,56 +362,37 @@ impl ArtifactData {
         meter.work(simps.work)?;
         meter.bytes(simps.bytes_examined)?;
         for row in simps.entries {
-            use fln_elab::source::scope::simp::export::Kind;
-            use fln_olean::source_extensions::{DiscrTreeKey, SimpEntry, SimpKind, SimpTheorem};
-            meter.work(1)?;
-            let kind = match row {
-                Kind::Unfold(declaration) => SimpKind::Unfold(declaration),
-                Kind::UnfoldTheorems {
-                    declaration,
-                    theorems,
-                } => {
-                    meter.work(theorems.len())?;
-                    for theorem in &theorems {
-                        meter.bytes(theorem.to_canonical_bytes().len())?;
+            metadata.simp.push(artifact_simp_entry(row, None, meter)?);
+        }
+        let remaining = meter.limits.max_work.saturating_sub(meter.work);
+        let named_simps =
+            fln_elab::source::scope::simp::named::export::registrations(base, checked, remaining)
+                .map_err(|error| match error {
+                    fln_elab::source::scope::simp::SimpSetError::Limit => {
+                        SourceModuleCheckError::Limit {
+                            resource: "module work",
+                            limit: meter.limits.max_work,
+                        }
                     }
-                    SimpKind::UnfoldTheorems {
-                        declaration,
-                        theorems,
+                    fln_elab::source::scope::simp::SimpSetError::UnsupportedDeclaration(_) => {
+                        SourceModuleCheckError::Extension {
+                            module: name.clone(),
+                            extension: fln_elab::source::scope::simp::named::journal_name(),
+                            reason: "named simp export requires registration-time metadata for supported equality proofs, checked equation theorems, or reducible definitions",
+                        }
                     }
-                }
-                Kind::Theorem(theorem) => {
-                    meter.work(
-                        theorem
-                            .keys
-                            .len()
-                            .saturating_add(theorem.level_params.len()),
-                    )?;
-                    meter.bytes(
-                        theorem
-                            .keys
-                            .len()
-                            .saturating_mul(std::mem::size_of::<DiscrTreeKey>()),
-                    )?;
-                    SimpKind::Theorem(SimpTheorem {
-                        proof: theorem.proof,
-                        level_params: theorem.level_params,
-                        origin: theorem.origin,
-                        origin_reverse: theorem.origin_reverse,
-                        priority: theorem.priority,
-                        post: theorem.post,
-                        permutation: theorem.permutation,
-                        reflexive: theorem.reflexive,
-                        backward_reflexive: theorem.backward_reflexive,
-                        keys: theorem
-                            .keys
-                            .into_iter()
-                            .map(artifact_discrimination_key)
-                            .collect(),
-                    })
-                }
-            };
-            metadata.simp.push(SimpEntry { scope: None, kind });
+                    _ => SourceModuleCheckError::Extension {
+                        module: name.clone(),
+                        extension: fln_elab::source::scope::simp::named::journal_name(),
+                        reason: "invalid named simp metadata export",
+                    },
+                })?;
+        meter.work(named_simps.work)?;
+        meter.bytes(named_simps.bytes_examined)?;
+        for row in named_simps.entries {
+            metadata
+                .method_specs_simp
+                .push(artifact_simp_entry(row.kind, row.scope, meter)?);
         }
         let remaining = meter.limits.max_work.saturating_sub(meter.work);
         let defaults = fln_elab::instances::defaults::registrations(base, checked, remaining)
@@ -779,6 +786,73 @@ impl ArtifactData {
                     });
                 }
                 metadata.never_extract.push(tagged);
+            }
+        }
+        let coe_decls = |env: &Environment, meter: &mut Meter| {
+            if let Some(journal) = env.extension(&fln_elab::coe_decl::journal_name()) {
+                for entry in journal.entries() {
+                    meter.work(1)?;
+                    meter.bytes(entry.payload.len())?;
+                }
+            }
+            fln_elab::coe_decl::read(env).map_err(|error| match error {
+                fln_elab::coe_decl::CoeDeclError::Limit => SourceModuleCheckError::Limit {
+                    resource: "native coe_decl tags",
+                    limit: fln_elab::coe_decl::MAX_ROWS,
+                },
+                _ => SourceModuleCheckError::Extension {
+                    module: name.clone(),
+                    extension: fln_elab::coe_decl::journal_name(),
+                    reason: "invalid coe_decl journal",
+                },
+            })
+        };
+        let inherited = coe_decls(base, meter)?;
+        for tagged in coe_decls(checked, meter)? {
+            meter.work(1)?;
+            if !inherited.contains(&tagged) {
+                if base.contains(&tagged) {
+                    return Err(SourceModuleCheckError::Extension {
+                        module: name.clone(),
+                        extension: fln_elab::coe_decl::journal_name(),
+                        reason: "a module cannot tag an imported coe_decl declaration",
+                    });
+                }
+                metadata.coe_decls.push(tagged);
+            }
+        }
+        let tagged_returns = |env: &Environment, meter: &mut Meter| {
+            if let Some(journal) = env.extension(&fln_elab::externs::tagged_return::journal_name())
+            {
+                for entry in journal.entries() {
+                    meter.work(1)?;
+                    meter.bytes(entry.payload.len())?;
+                }
+            }
+            fln_elab::externs::tagged_return::read(env).map_err(|error| match error {
+                fln_elab::externs::tagged_return::Error::Limit => SourceModuleCheckError::Limit {
+                    resource: "native tagged_return tags",
+                    limit: fln_elab::externs::tagged_return::MAX_ROWS,
+                },
+                _ => SourceModuleCheckError::Extension {
+                    module: name.clone(),
+                    extension: fln_elab::externs::tagged_return::journal_name(),
+                    reason: "invalid tagged_return journal",
+                },
+            })
+        };
+        let inherited = tagged_returns(base, meter)?;
+        for tagged in tagged_returns(checked, meter)? {
+            meter.work(1)?;
+            if !inherited.contains(&tagged) {
+                if base.contains(&tagged) {
+                    return Err(SourceModuleCheckError::Extension {
+                        module: name.clone(),
+                        extension: fln_elab::externs::tagged_return::journal_name(),
+                        reason: "a module cannot tag an imported tagged_return declaration",
+                    });
+                }
+                metadata.tagged_returns.push(tagged);
             }
         }
         let inherited = computed::inert_tags(name, base, meter)?;
@@ -1260,23 +1334,38 @@ impl ArtifactData {
         budget: OleanWriteBudget,
         compiler_signatures: &[CompilerSignature],
     ) -> Result<fln_olean::write::EncodedModule, SourceModuleBuildError> {
-        let metadata = if compiler_signatures.is_empty() {
-            None
-        } else {
-            let mut metadata = self.metadata.clone();
-            metadata.compiler_signatures = compiler_signatures.to_vec();
-            Some(metadata)
-        };
-        let extra_names: Vec<_> = if compiler_signatures.is_empty() {
-            Vec::new()
-        } else {
-            let declared: BTreeSet<_> = self.constants.iter().map(ConstantInfo::name).collect();
-            compiler_signatures
-                .iter()
-                .filter(|signature| !declared.contains(&signature.name))
-                .map(|signature| signature.name.clone())
-                .collect()
-        };
+        // Meta data producers already own real code and signatures in every
+        // logical companion. A later runtime compilation adds signatures; it
+        // must not replace the complete compile-time ABI with its runtime slice.
+        let mut metadata = self.metadata.clone();
+        let mut signatures = BTreeMap::new();
+        for signature in metadata
+            .compiler_signatures
+            .iter()
+            .chain(compiler_signatures)
+        {
+            if let Some(previous) = signatures.insert(signature.name.clone(), signature.clone())
+                && previous != *signature
+            {
+                return Err(SourceModuleBuildError::Encode {
+                    module: self.name.clone(),
+                    error: OleanWriteError::Contract {
+                        what: "conflicting compiler signatures for a module declaration",
+                    },
+                });
+            }
+        }
+        metadata.compiler_signatures = signatures.into_values().collect();
+        metadata
+            .compiler_signatures
+            .sort_by(|left, right| left.name.quick_cmp(&right.name));
+        let declared: BTreeSet<_> = self.constants.iter().map(ConstantInfo::name).collect();
+        let extra_names: Vec<_> = metadata
+            .compiler_signatures
+            .iter()
+            .filter(|signature| !declared.contains(&signature.name))
+            .map(|signature| signature.name.clone())
+            .collect();
         let encoded = encode_module_with_source_metadata(
             OleanModuleWriteInput {
                 is_module,
@@ -1284,7 +1373,7 @@ impl ArtifactData {
                 constants: &self.constants,
                 extra_const_names: &extra_names,
             },
-            metadata.as_ref().unwrap_or(&self.metadata),
+            &metadata,
             OleanWriteHeader {
                 version: OLEAN_ACCEPTED_VERSIONS[0],
                 flags: 1,
@@ -1313,7 +1402,28 @@ impl PendingArtifact {
         meter: &mut Meter,
     ) -> Result<Self, SourceModuleCheckError> {
         let computed = computed::models(name, base, checked.environment(), meter)?;
-        let (public, private) = match (header.module_system, public) {
+        let imported_meta = super::phase::read_metered(
+            checked.environment(),
+            meter.limits.max_work.saturating_sub(meter.work),
+            meter.limits.max_extension_bytes.saturating_sub(meter.bytes),
+        )
+        .map_err(|error| SourceModuleCheckError::Replay {
+            module: name.clone(),
+            error: Box::new(error),
+        })?;
+        meter.work(imported_meta.work)?;
+        meter.bytes(imported_meta.bytes)?;
+        let parser_data = parsers::capture(
+            name,
+            base,
+            checked.environment(),
+            public.map(|(_, checked)| checked),
+            meter,
+        )?;
+        let public_environment = public
+            .map(|(_, environment)| environment.clone())
+            .unwrap_or_else(|| checked.environment().clone());
+        let (mut public, mut private) = match (header.module_system, public) {
             (false, None) => (
                 ArtifactData::capture(
                     name,
@@ -1350,15 +1460,24 @@ impl PendingArtifact {
                 });
             }
         };
+        parser_data.install(&mut public.metadata, false);
+        if let Some(private) = &mut private {
+            original_kinds::capture(&mut public, private, meter)?;
+            parser_data.install(&mut private.metadata, true);
+        }
         let public = Arc::new(public);
         let private = private.map(Arc::new);
         let implementation = private.as_ref().unwrap_or(&public);
+        let mut meta_names = parser_data.all_meta_names;
+        meta_names.extend(imported_meta.names);
         let compiler = Arc::new(ir::CompilerInput {
             engine: checked.clone(),
+            public_environment,
             options: options.clone(),
             name: name.clone(),
             is_module: header.module_system,
             owned_computed_family: computed.owned_family,
+            meta_names,
             imports: implementation.imports.clone(),
             constants: implementation.constants.clone(),
             public: Arc::clone(&public),
@@ -1751,6 +1870,28 @@ pub fn extract_native_module_attributes(
         for name in current {
             if !inherited.contains(&name) {
                 tag(name, "never_extract".to_owned());
+            }
+        }
+    }
+
+    if let (Ok(inherited), Ok(current)) = (
+        fln_elab::coe_decl::read(base),
+        fln_elab::coe_decl::read(checked),
+    ) {
+        for name in current {
+            if !inherited.contains(&name) {
+                tag(name, "coe_decl".to_owned());
+            }
+        }
+    }
+
+    if let (Ok(inherited), Ok(current)) = (
+        fln_elab::externs::tagged_return::read(base),
+        fln_elab::externs::tagged_return::read(checked),
+    ) {
+        for name in current {
+            if !inherited.contains(&name) {
+                tag(name, "tagged_return".to_owned());
             }
         }
     }

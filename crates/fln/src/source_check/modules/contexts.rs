@@ -70,15 +70,21 @@ impl ImportFlags {
     }
 }
 
-fn source_imports(header: &SourceHeader) -> Vec<OleanModuleImport> {
+/// Exact pinned import rows, shared by logical replay and artifact emission.
+/// The plan has at most one implicit graph dependency; HeaderSyntax.imports
+/// represents it as two ordered Init rows, runtime first and meta second.
+/// Explicit duplicates and their independent phase/visibility bits stay intact.
+pub(super) fn source_imports(header: &SourceHeader) -> Vec<OleanModuleImport> {
     let implicit = header.imports.len() - header.import_specs.len();
     header.imports[..implicit]
         .iter()
-        .map(|module| OleanModuleImport {
-            module: module.clone(),
-            import_all: false,
-            is_exported: true,
-            is_meta: false,
+        .flat_map(|module| {
+            [false, true].map(|is_meta| OleanModuleImport {
+                module: module.clone(),
+                import_all: false,
+                is_exported: true,
+                is_meta,
+            })
         })
         .chain(header.import_specs.iter().map(|import| OleanModuleImport {
             module: import.module.clone(),

@@ -24,6 +24,7 @@ impl SourceDeclarationAdmission {
             admissions: self.admissions,
             local_instance: None,
             local_symm: Vec::new(),
+            local_named_simp: Vec::new(),
         }
     }
 }
@@ -140,6 +141,7 @@ impl Engine {
             admissions: vec![primary],
             local_instance: None,
             local_symm: Vec::new(),
+            local_named_simp: Vec::new(),
         };
         Ok(self
             .finish_local_function_batch(batch, helpers, options, limits)?

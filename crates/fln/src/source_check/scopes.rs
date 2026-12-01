@@ -15,6 +15,7 @@ struct Frame {
     saved: SourceScope,
     public_instances: ActiveScopes,
     public_symm: fln_elab::symm::ActiveScopes,
+    public_named_simp: fln_elab::source::scope::simp::named::ActiveScopes,
     imported_macros: Option<RegisteredMacros>,
 }
 #[derive(Default)]
@@ -24,6 +25,7 @@ pub(crate) struct Scopes {
     // Each namespace activation must retain the boundary in its own world.
     public_instances: ActiveScopes,
     public_symm: fln_elab::symm::ActiveScopes,
+    public_named_simp: fln_elab::source::scope::simp::named::ActiveScopes,
     // Imported macro activations have the same lexical lifetime as opened
     // namespaces. The registry retains its checked owners independently of the
     // ordinary source name-resolution state.
@@ -36,6 +38,7 @@ pub(crate) enum TransitionError {
     Scope(String),
     Registry(fln_elab::instances::InstanceRegistryError),
     Symm(fln_elab::symm::SymmRegistryError),
+    NamedSimp(fln_elab::source::scope::simp::SimpSetError),
     Macro(MacroRegistrationError),
 }
 
@@ -46,6 +49,7 @@ impl TransitionError {
             Self::Scope(message) => message,
             Self::Registry(error) => format!("{error:?}"),
             Self::Symm(error) => error.to_string(),
+            Self::NamedSimp(error) => error.to_string(),
             Self::Macro(error) => error.to_string(),
         }
     }
@@ -81,6 +85,24 @@ impl TransitionError {
                     DefinitionFrontendError::Elaborate(
                         fln_elab::NatDefinitionElabError::Inference(
                             fln_elab::source::SourceInferenceError::Symm(error),
+                        ),
+                    ),
+                )),
+            },
+            Self::NamedSimp(fln_elab::source::scope::simp::SimpSetError::Limit) => {
+                SourceCheckError::Limit {
+                    resource: "named simp scope entries",
+                    limit: 4096,
+                }
+            }
+            Self::NamedSimp(error) => SourceCheckError::Command {
+                file,
+                command,
+                offset,
+                error: Box::new(EngineExecutionError::Frontend(
+                    DefinitionFrontendError::Elaborate(
+                        fln_elab::NatDefinitionElabError::Inference(
+                            fln_elab::source::SourceInferenceError::SimpSet(error),
                         ),
                     ),
                 )),
@@ -134,6 +156,10 @@ impl Scopes {
                         .symm_scopes
                         .activate(env, &self.current.namespace)
                         .map_err(TransitionError::Symm)?;
+                    self.current
+                        .named_simp
+                        .activate(env, &self.current.namespace)
+                        .map_err(TransitionError::NamedSimp)?;
                     if let Some(public_env) = public_env {
                         self.public_instances
                             .activate(public_env, &self.current.namespace)
@@ -141,6 +167,9 @@ impl Scopes {
                         self.public_symm
                             .activate(public_env, &self.current.namespace)
                             .map_err(TransitionError::Symm)?;
+                        self.public_named_simp
+                            .activate(public_env, &self.current.namespace)
+                            .map_err(TransitionError::NamedSimp)?;
                     }
                     if let Some(registry) = &self.imported_macros {
                         self.imported_macros = Some(
@@ -225,12 +254,18 @@ impl Scopes {
             .map_err(TransitionError::Registry)?;
         let mut public_instances = self.public_instances.clone();
         let mut public_symm = self.public_symm.clone();
+        let mut public_named_simp = self.public_named_simp.clone();
         let mut imported_macros = self.imported_macros.clone();
         let registry =
             fln_elab::instances::InstanceRegistry::read(env).map_err(TransitionError::Registry)?;
         for namespace in registry.instance_namespaces() {
             self.namespaces.insert(namespace.clone());
             self.observe(namespace);
+        }
+        for namespace in fln_elab::source::scope::simp::named::namespaces(env)
+            .map_err(TransitionError::NamedSimp)?
+        {
+            self.observe_namespace(&namespace);
         }
         for entry in fln_elab::symm::read(env).map_err(TransitionError::Symm)? {
             if let Some(namespace) = entry.namespace {
@@ -273,6 +308,9 @@ impl Scopes {
                 next.symm_scopes
                     .activate(env, &namespace)
                     .map_err(TransitionError::Symm)?;
+                next.named_simp
+                    .activate(env, &namespace)
+                    .map_err(TransitionError::NamedSimp)?;
                 if let Some(public_env) = public_env {
                     public_instances
                         .activate(public_env, &namespace)
@@ -280,6 +318,9 @@ impl Scopes {
                     public_symm
                         .activate(public_env, &namespace)
                         .map_err(TransitionError::Symm)?;
+                    public_named_simp
+                        .activate(public_env, &namespace)
+                        .map_err(TransitionError::NamedSimp)?;
                 }
                 if let Some(registry) = &imported_macros {
                     imported_macros = Some(
@@ -301,6 +342,7 @@ impl Scopes {
         self.current = next;
         self.public_instances = public_instances;
         self.public_symm = public_symm;
+        self.public_named_simp = public_named_simp;
         self.imported_macros = imported_macros;
         Ok(())
     }
@@ -334,6 +376,7 @@ impl Scopes {
         let mut scope = self.current.clone();
         scope.instance_scopes = self.public_instances.clone();
         scope.symm_scopes = self.public_symm.clone();
+        scope.named_simp = self.public_named_simp.clone();
         scope
     }
 
@@ -345,12 +388,22 @@ impl Scopes {
         if scope.exports_declaration() {
             scope.instance_scopes = self.public_instances.clone();
             scope.symm_scopes = self.public_symm.clone();
+            scope.named_simp = self.public_named_simp.clone();
         }
         Ok(scope)
     }
 
     /// Commit the two lexical successors only after their enclosing metadata
     /// command and public projection have both succeeded.
+    pub(super) fn set_named_simp_scopes(
+        &mut self,
+        private: fln_elab::source::scope::simp::named::ActiveScopes,
+        public: fln_elab::source::scope::simp::named::ActiveScopes,
+    ) {
+        self.current.named_simp = private;
+        self.public_named_simp = public;
+    }
+
     pub(super) fn set_symm_scopes(
         &mut self,
         private: fln_elab::symm::ActiveScopes,
@@ -636,6 +689,8 @@ impl Scopes {
         let mut public_instances = self.public_instances.clone();
         let mut symm = self.current.symm_scopes.clone();
         let mut public_symm = self.public_symm.clone();
+        let mut named_simp = self.current.named_simp.clone();
+        let mut public_named_simp = self.public_named_simp.clone();
         if let Some((name, priority)) = &batch.local_instance {
             instances
                 .register_local(env, name, *priority)
@@ -657,9 +712,24 @@ impl Scopes {
                     .map_err(TransitionError::Symm)?;
             }
         }
+        for registration in &batch.local_named_simp {
+            named_simp
+                .register_local(env, registration.clone())
+                .map_err(TransitionError::NamedSimp)?;
+            if let Some(public_env) = public_env
+                && registration
+                    .visible(public_env)
+                    .map_err(TransitionError::NamedSimp)?
+            {
+                public_named_simp
+                    .register_local(public_env, registration.clone())
+                    .map_err(TransitionError::NamedSimp)?;
+            }
+        }
         self.current.instance_scopes = instances;
         self.public_instances = public_instances;
         self.set_symm_scopes(symm, public_symm);
+        self.set_named_simp_scopes(named_simp, public_named_simp);
         for row in &batch.admissions {
             self.admitted(&row.declaration);
         }
@@ -848,6 +918,7 @@ impl Scopes {
                         saved: self.current.clone(),
                         public_instances: self.public_instances.clone(),
                         public_symm: self.public_symm.clone(),
+                        public_named_simp: self.public_named_simp.clone(),
                         imported_macros: self.imported_macros.clone(),
                     });
                     if namespace {
@@ -862,6 +933,7 @@ impl Scopes {
                     saved: self.current.clone(),
                     public_instances: self.public_instances.clone(),
                     public_symm: self.public_symm.clone(),
+                    public_named_simp: self.public_named_simp.clone(),
                     imported_macros: self.imported_macros.clone(),
                 });
             }
@@ -889,6 +961,7 @@ impl Scopes {
                         saved: self.current.clone(),
                         public_instances: self.public_instances.clone(),
                         public_symm: self.public_symm.clone(),
+                        public_named_simp: self.public_named_simp.clone(),
                         imported_macros: self.imported_macros.clone(),
                     });
                     self.current.public_declarations |= public;
@@ -919,6 +992,7 @@ impl Scopes {
                     self.current = frame.saved;
                     self.public_instances = frame.public_instances;
                     self.public_symm = frame.public_symm;
+                    self.public_named_simp = frame.public_named_simp;
                     self.imported_macros = frame.imported_macros;
                 }
             }

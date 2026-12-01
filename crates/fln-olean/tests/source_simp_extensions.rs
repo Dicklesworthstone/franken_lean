@@ -6,7 +6,7 @@ use fln_core::name::Name;
 use fln_olean::region::{OleanView, OpaqueExtensionBlock, WalkBudget};
 use fln_olean::source_extensions::{
     DecodeError, DecodeLimits, DiscrTreeKey, SIMP_EXTENSION, SimpEntry, SimpKind, SimpTheorem,
-    decode,
+    decode, method_specs_simp_extension_name,
 };
 use fln_olean::write::source::{SourceMetadata, encode_module_with_source_metadata};
 use fln_olean::write::{
@@ -266,6 +266,15 @@ fn write_simps(
     version: u8,
     budget: WriteBudget,
 ) -> Result<EncodedModule, WriteError> {
+    write_simp_sets(simp, Vec::new(), version, budget)
+}
+
+fn write_simp_sets(
+    simp: Vec<SimpEntry>,
+    method_specs_simp: Vec<SimpEntry>,
+    version: u8,
+    budget: WriteBudget,
+) -> Result<EncodedModule, WriteError> {
     encode_module_with_source_metadata(
         ModuleWriteInput {
             is_module: false,
@@ -275,6 +284,7 @@ fn write_simps(
         },
         &SourceMetadata {
             simp,
+            method_specs_simp,
             ..SourceMetadata::default()
         },
         OleanWriteHeader {
@@ -528,5 +538,225 @@ fn simp_writer_charges_all_objects_and_bytes_to_the_module_budget() {
                 Err(WriteError::Budget { .. })
             ));
         }
+    }
+}
+
+#[test]
+fn named_method_specs_roundtrip_separately_with_scopes_and_exact_budgets() {
+    let mut rule = writer_theorem();
+    rule.post = false;
+    rule.origin_reverse = true;
+    rule.priority = 37;
+    let named = vec![
+        SimpEntry {
+            scope: Some(n("Feature.Nested")),
+            kind: SimpKind::Theorem(rule),
+        },
+        SimpEntry {
+            scope: None,
+            kind: SimpKind::Unfold(n("function")),
+        },
+        SimpEntry {
+            scope: Some(n("Feature")),
+            kind: SimpKind::UnfoldTheorems {
+                declaration: n("function"),
+                theorems: vec![n("function.eq_2"), n("function.eq_1")],
+            },
+        },
+    ];
+    for &version in fln_olean::format::OLEAN_ACCEPTED_VERSIONS {
+        for default in [
+            Vec::new(),
+            vec![SimpEntry {
+                scope: None,
+                kind: SimpKind::Theorem(writer_theorem()),
+            }],
+        ] {
+            let encoded = write_simp_sets(
+                default.clone(),
+                named.clone(),
+                version,
+                WriteBudget::default(),
+            )
+            .unwrap();
+            let blocks = OleanView::parse(&encoded.bytes)
+                .unwrap()
+                .extension_payloads(WalkBudget::default(), 1 << 20)
+                .unwrap();
+            let decoded = decode(&blocks, DecodeLimits::default()).unwrap();
+            assert_eq!(decoded.simps, default);
+            assert_eq!(decoded.method_specs_simps, named);
+            assert!(decoded.uninterpreted.is_empty());
+            assert!(decoded.namespaces.contains(&n("Feature")));
+            assert!(decoded.namespaces.contains(&n("Feature.Nested")));
+            assert!(
+                blocks
+                    .iter()
+                    .any(|block| block.name == method_specs_simp_extension_name())
+            );
+            let exact = WriteBudget {
+                max_bytes: encoded.report.file_bytes,
+                max_objects: encoded.report.runtime_objects,
+            };
+            assert_eq!(
+                write_simp_sets(default.clone(), named.clone(), version, exact)
+                    .unwrap()
+                    .bytes,
+                encoded.bytes
+            );
+            for budget in [
+                WriteBudget {
+                    max_bytes: exact.max_bytes - 1,
+                    ..exact
+                },
+                WriteBudget {
+                    max_objects: exact.max_objects - 1,
+                    ..exact
+                },
+            ] {
+                assert!(matches!(
+                    write_simp_sets(default.clone(), named.clone(), version, budget),
+                    Err(WriteError::Budget { .. })
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn named_simp_decode_shares_limits_with_default_entries() {
+    let group = global(Obj::mk_ctor(
+        2,
+        vec![
+            inject_name(&n("function")),
+            Obj::mk_array(vec![inject_name(&n("eq1")), inject_name(&n("eq2"))]),
+        ],
+        &[],
+    ));
+    let mut blocks = block(&[group.clone_ref()]);
+    let mut named = block(&[group]);
+    named[0].name = method_specs_simp_extension_name();
+    blocks.extend(named);
+    let defaults = DecodeLimits::default();
+    for limits in [
+        DecodeLimits {
+            max_bytes: blocks[0].entries[0].len(),
+            ..defaults
+        },
+        DecodeLimits {
+            max_objects: 0,
+            ..defaults
+        },
+        DecodeLimits {
+            max_entries: 1,
+            ..defaults
+        },
+        DecodeLimits {
+            max_indices: 3,
+            ..defaults
+        },
+    ] {
+        assert!(matches!(
+            decode(&blocks, limits),
+            Err(DecodeError::Limit { .. })
+        ));
+    }
+    let decoded = decode(
+        &blocks,
+        DecodeLimits {
+            max_entries: 2,
+            max_indices: 4,
+            ..defaults
+        },
+    )
+    .unwrap();
+    assert_eq!(decoded.simps.len(), 1);
+    assert_eq!(decoded.method_specs_simps, decoded.simps);
+}
+
+#[test]
+fn named_simp_malformed_entries_refuse_instead_of_becoming_unknown_metadata() {
+    let proof = Expr::const_(n("rule"), vec![]);
+    let good = global(theorem(&n("rule"), &proof, 1, 0, 0));
+    for bad in [
+        global(theorem(&n("rule"), &proof, 2, 0, 0)),
+        global(theorem(&n("rule"), &proof, 1, 2, 0)),
+        global(theorem(&n("rule"), &Expr::bvar(0).unwrap(), 1, 0, 0)),
+        Obj::mk_ctor(2, vec![Obj::mk_nat(0)], &[]),
+    ] {
+        let mut blocks = block(&[good.clone_ref()]);
+        let mut named = block(&[bad]);
+        named[0].name = method_specs_simp_extension_name();
+        blocks.extend(named);
+        assert!(matches!(
+            decode(&blocks, DecodeLimits::default()),
+            Err(DecodeError::Shape { .. })
+        ));
+    }
+    let mut unknown = block(&[good]);
+    unknown[0].name = n("Other.methodSpecsSimpExtension");
+    let decoded = decode(&unknown, DecodeLimits::default()).unwrap();
+    assert!(decoded.simps.is_empty());
+    assert!(decoded.method_specs_simps.is_empty());
+    assert_eq!(decoded.uninterpreted, vec![unknown[0].name.clone()]);
+}
+
+#[test]
+fn unscoped_named_simp_survives_without_default_rules_or_namespaces() {
+    let named = vec![SimpEntry {
+        scope: None,
+        kind: SimpKind::Unfold(n("function")),
+    }];
+    for &version in fln_olean::format::OLEAN_ACCEPTED_VERSIONS {
+        let encoded =
+            write_simp_sets(Vec::new(), named.clone(), version, WriteBudget::default()).unwrap();
+        let blocks = OleanView::parse(&encoded.bytes)
+            .unwrap()
+            .extension_payloads(WalkBudget::default(), 1 << 20)
+            .unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].name, method_specs_simp_extension_name());
+        let decoded = decode(&blocks, DecodeLimits::default()).unwrap();
+        assert!(decoded.simps.is_empty());
+        assert!(decoded.namespaces.is_empty());
+        assert_eq!(decoded.method_specs_simps, named);
+    }
+}
+
+#[test]
+fn named_simp_uses_the_pinned_private_numeric_extension_identity() {
+    // Independently follow the generated C registration initializer:
+    // initFn ...2970555752 closed__4 extends ...2332742545 closed__8.
+    // That prefix is _private.Lean.Meta.MethodSpecs, Name.num 0, then Lean.
+    // In particular `open Meta` in MethodSpecs.lean is not a namespace.
+    let expected = Name::str(
+        Name::str(Name::num(n("_private.Lean.Meta.MethodSpecs"), 0), "Lean"),
+        "methodSpecsSimpExtension",
+    );
+    assert_eq!(method_specs_simp_extension_name(), expected);
+
+    let entry = global(Obj::mk_ctor(1, vec![inject_name(&n("function"))], &[]));
+    let mut blocks = block(&[entry]);
+    blocks[0].name = expected.clone();
+    let decoded = decode(&blocks, DecodeLimits::default()).unwrap();
+    assert!(decoded.simps.is_empty());
+    assert_eq!(
+        decoded.method_specs_simps,
+        vec![SimpEntry {
+            scope: None,
+            kind: SimpKind::Unfold(n("function")),
+        }],
+    );
+    for lookalike in [
+        n("Lean.Meta.methodSpecsSimpExtension"),
+        n("Lean.methodSpecsSimpExtension"),
+        n("_private.Lean.Meta.MethodSpecs.0.Lean.methodSpecsSimpExtension"),
+    ] {
+        assert_ne!(lookalike, expected);
+        blocks[0].name = lookalike.clone();
+        let decoded = decode(&blocks, DecodeLimits::default()).unwrap();
+        assert!(decoded.simps.is_empty());
+        assert!(decoded.method_specs_simps.is_empty());
+        assert_eq!(decoded.uninterpreted, vec![lookalike]);
     }
 }

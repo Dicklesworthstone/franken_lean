@@ -6,6 +6,7 @@ mod grind_patterns;
 pub mod inspect;
 pub(crate) mod instance_attributes;
 pub mod modules;
+mod named_simp;
 mod reducibility;
 pub(crate) mod scopes;
 mod symm;
@@ -223,9 +224,10 @@ pub(crate) fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8)
                 }
             },
             SourceInferenceError::OwnedMacroSuspension { .. } => ("capability", false, 5),
-            SourceInferenceError::Tactic(fln_elab::source::TacticError::SimprocUnsupported(_)) => {
-                ("capability", false, 5)
-            }
+            SourceInferenceError::Tactic(
+                fln_elab::source::TacticError::SimprocUnsupported(_)
+                | fln_elab::source::TacticError::SimpSetUnsupported(_),
+            ) => ("capability", false, 5),
             SourceInferenceError::Tactic(fln_elab::source::TacticError::AuxLemmaUnsupported(_)) => {
                 ("capability", false, 5)
             }
@@ -499,6 +501,11 @@ pub(crate) fn apply_control_command(
             engine.environment = environment;
         }
         ScopeCommand::Simp(attribute) => {
+            if fln_elab::source::scope::simp::named::is_set(&attribute.set) {
+                return named_simp::apply(
+                    engine, scope, file_base, &attribute, limits, position, options,
+                );
+            }
             // Resolve in the lexical scope, but retain exact declaration
             // identities. Equation candidates receive ordinary admission in
             // the staged successor; a later failure discards their receipts
@@ -526,7 +533,9 @@ pub(crate) fn apply_control_command(
                 let checked = match next
                     .apply_checked_source_simp(
                         &name,
-                        attribute.rule,
+                        attribute
+                            .rule
+                            .map(|(priority, reverse)| (priority, reverse, attribute.post)),
                         true,
                         !file_base.contains(&name),
                         options,
@@ -671,6 +680,20 @@ pub(crate) fn apply_module_control_command(
             public.as_deref_mut(),
         );
     }
+    if let ScopeCommand::Simp(attribute) = &control
+        && fln_elab::source::scope::simp::named::is_set(&attribute.set)
+    {
+        return named_simp::apply_module(
+            engine,
+            scopes,
+            file_base,
+            attribute,
+            limits,
+            position,
+            options,
+            public.as_deref_mut(),
+        );
+    }
     // `attribute [local simp] x`: a rule of `simp`'s default set until the enclosing scope ends,
     // validated as a registered rule is, and never globally registered. Lazy
     // equation declarations still need their own retained admission receipts.
@@ -727,7 +750,7 @@ pub(crate) fn apply_module_control_command(
             let checked = match target
                 .apply_checked_source_simp(
                     &name,
-                    Some((priority, reverse)),
+                    Some((priority, reverse, attribute.post)),
                     false,
                     !file_base.contains(&name),
                     options,
@@ -739,6 +762,19 @@ pub(crate) fn apply_module_control_command(
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
+            let mut rule = fln_elab::source::scope::simp::SimpEntry {
+                declaration: name,
+                proof: None,
+                priority,
+                reverse,
+                post: attribute.post,
+                order: usize::MAX - scopes.current.local_simp.len() - rules.len(),
+            };
+            fln_elab::source::scope::simp::export::normalize_selection(
+                checked.engine.environment(),
+                &mut rule,
+            )
+            .map_err(|error| refuse(error.to_string()))?;
             if public_owner {
                 public_declarations.extend(
                     checked
@@ -751,13 +787,7 @@ pub(crate) fn apply_module_control_command(
                 next = checked.engine;
             }
             admissions.extend(checked.admissions);
-            rules.push(fln_elab::source::scope::simp::SimpEntry {
-                declaration: name,
-                proof: None,
-                priority,
-                reverse,
-                order: usize::MAX - scopes.current.local_simp.len() - rules.len(),
-            });
+            rules.push(rule);
         }
         if let (Some(public), Some(staged)) = (public.as_deref_mut(), public_next)
             && Some(staged.logical_root(options)) != public_base
@@ -1499,11 +1529,13 @@ impl Engine {
                     count += 1;
                     continue;
                 }
-                // A command that declares syntax extends the grammar and admits nothing.
+                // Syntax registration also admits its generated parser definition when
+                // the checked parser algebra is available in this source world.
                 if grammar
                     .declare(
                         command,
                         grammar::resolver(engine.environment(), &scopes.current),
+                        |name| engine.environment().contains(name),
                     )
                     .map_err(|error| command_error(file, count, start, error))?
                 {
@@ -1521,6 +1553,57 @@ impl Engine {
                         grammar
                             .export_native()
                             .map_err(|error| command_error(file, count, start, error))?;
+                    }
+                    match grammar
+                        .admit_parser(&engine, options, limits.admission, &scopes.current)
+                        .map_err(|error| command_error(file, count, start, error))?
+                    {
+                        Outcome::Complete(Some(admitted)) => {
+                            if grammar.exports_parser() {
+                                let Some(public) = public.as_deref_mut() else {
+                                    return Err(command_error(
+                                        file,
+                                        count,
+                                        start,
+                                        EngineExecutionError::UnexpectedPublication {
+                                            detail: "a module parser requires its checked public predecessor",
+                                        },
+                                    ));
+                                };
+                                match public
+                                    .admit_parser_interface(
+                                        &engine,
+                                        &admitted,
+                                        &scopes.public_scope(),
+                                        options,
+                                        limits.admission,
+                                    )
+                                    .map_err(|error| command_error(file, count, start, error))?
+                                {
+                                    Outcome::Complete(()) => {}
+                                    Outcome::Inconclusive(reason) => {
+                                        return Ok(Outcome::Inconclusive(reason));
+                                    }
+                                    Outcome::InternalFault(fault) => {
+                                        return Ok(Outcome::InternalFault(fault));
+                                    }
+                                }
+                            }
+                            for row in &admitted.admissions {
+                                scopes.admitted(&row.declaration);
+                                if let Some(journal) = declarations.as_deref_mut() {
+                                    journal.push(row.declaration.clone());
+                                }
+                            }
+                            engine = admitted.engine;
+                        }
+                        Outcome::Complete(None) => {}
+                        Outcome::Inconclusive(reason) => {
+                            return Ok(Outcome::Inconclusive(reason));
+                        }
+                        Outcome::InternalFault(fault) => {
+                            return Ok(Outcome::InternalFault(fault));
+                        }
                     }
                     grammar.extend_scopes(&mut scopes);
                     count += 1;
@@ -1790,9 +1873,21 @@ impl Engine {
                 public.retain_scope(scopes.public_scope());
             }
             if source_module.is_some() {
-                engine.environment = grammar.record(engine.environment()).map_err(|error| {
-                    command_error(file, count, fln_parse::BytePos(source.len()), error)
-                })?;
+                let at = fln_parse::BytePos(source.len());
+                if let Some(public) = public.as_deref_mut() {
+                    match public
+                        .publish_grammar(&engine, &grammar)
+                        .map_err(|error| command_error(file, count, at, error))?
+                    {
+                        Outcome::Complete(next) => engine = next,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    }
+                } else {
+                    engine.environment = grammar
+                        .record(engine.environment())
+                        .map_err(|error| command_error(file, count, at, error))?;
+                }
             }
             final_scope = scopes.current;
         }
@@ -1853,7 +1948,7 @@ pub fn preflight_source_files(sources: &[&[u8]]) -> Result<(), SourceCheckError>
                         // A syntax declaration is registered, not parsed as a declaration;
                         // with no environment yet, its precheck is the checked path's.
                         let declared = grammar
-                            .declare(command, |_| grammar::Resolution::Unchecked)
+                            .declare(command, |_| grammar::Resolution::Unchecked, |_| false)
                             .map_err(|error| command_error(file, count, start, error))?;
                         if !declared {
                             grammar

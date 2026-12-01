@@ -279,6 +279,37 @@ fn path_observations_preserve_native_results_errors_and_filename_ownership() {
 }
 
 #[test]
+fn monotonic_clocks_share_the_native_epoch_and_preserve_ownership() {
+    fn nat(value: &Obj) -> u64 {
+        if value.is_scalar() {
+            value.unbox() as u64
+        } else {
+            let (_, size, limbs) = value.mpz_view();
+            assert_eq!(size, 1);
+            assert_eq!(limbs.len(), 1);
+            limbs[0]
+        }
+    }
+
+    let _guard = lock();
+    shadow::enable();
+    {
+        let world = Obj::mk_nat(0);
+        let first = Obj::try_mono_nanos_now(&world).unwrap();
+        let milliseconds = Obj::try_mono_ms_now(&world).unwrap();
+        let last = Obj::try_mono_nanos_now(&world).unwrap();
+        let first_alias = first.clone_ref();
+        assert!(nat(&first) > 0);
+        assert!(nat(&first) <= nat(&last));
+        assert!(nat(&first) / 1_000_000 <= nat(&milliseconds));
+        assert!(nat(&milliseconds) <= nat(&last) / 1_000_000);
+        assert_eq!(nat(&first_alias), nat(&first));
+        assert_eq!(world.unbox(), 0);
+    }
+    no_leaks();
+}
+
+#[test]
 fn process_observations_refuse_invalid_inputs_before_native_calls() {
     let _guard = lock();
     for world in [Obj::mk_nat(1), Obj::mk_ctor(0, vec![], &[])] {
@@ -292,6 +323,14 @@ fn process_observations_refuse_invalid_inputs_before_native_calls() {
         ));
         assert!(matches!(
             Obj::try_get_env(&Obj::mk_string("PATH"), &world),
+            Err(FileIoError::InvalidWorld)
+        ));
+        assert!(matches!(
+            Obj::try_mono_ms_now(&world),
+            Err(FileIoError::InvalidWorld)
+        ));
+        assert!(matches!(
+            Obj::try_mono_nanos_now(&world),
             Err(FileIoError::InvalidWorld)
         ));
     }

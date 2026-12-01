@@ -81,6 +81,115 @@ impl<'a> PublicWorld<'a> {
         self.scope = scope;
     }
 
+    /// A syntax command generates a hidden public meta definition at the pin.
+    /// Its implementation has already passed ordinary private admission. Check
+    /// its exact safe signature again in the public predecessor, without making
+    /// the parser body logically reducible to importing modules.
+    pub(crate) fn admit_parser_interface(
+        &mut self,
+        private: &Engine,
+        admitted: &DeclarationBatchAdmission,
+        scope: &fln_elab::source::scope::SourceScope,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<()>, EngineExecutionError> {
+        let [row] = admitted.admissions.as_slice() else {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "a source parser must have exactly one checked implementation",
+            });
+        };
+        let Declaration::Defn(definition) = &row.declaration else {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "a source parser implementation must be a definition",
+            });
+        };
+        if definition.safety != DefinitionSafety::Safe {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "a source parser implementation must be safe",
+            });
+        }
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                "source-module/public-parser",
+            )));
+        }
+        let interface = Declaration::Axiom(fln_env::constants::AxiomVal {
+            base: definition.base.clone(),
+            is_unsafe: false,
+        });
+        let checked = match self.engine.admit_declarations(
+            std::slice::from_ref(&interface),
+            options,
+            limits,
+        )? {
+            Outcome::Complete(checked) => checked,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let mut scope = scope.clone();
+        scope.public_declarations = true;
+        match self.check_new_names(private, &checked.engine, &scope)? {
+            Outcome::Complete(()) => {}
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        }
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                "source-module/public-parser",
+            )));
+        }
+        self.engine = checked.engine;
+        self.declarations.push(interface);
+        Ok(Outcome::Complete(()))
+    }
+
+    /// Stage both grammar journals before publishing either successor. Public
+    /// parser activations retain the same descriptions and scoped registration
+    /// order as the private implementation, with independently checked names.
+    pub(crate) fn publish_grammar(
+        &mut self,
+        private: &Engine,
+        grammar: &grammar::SourceGrammar,
+    ) -> Result<Outcome<Engine>, EngineExecutionError> {
+        let next_private = grammar.record(private.environment())?;
+        let next_public =
+            grammar.record_public(private.environment(), self.engine.environment())?;
+        replay::Export::capture(
+            &self.module,
+            self.engine.environment(),
+            &next_public,
+            Vec::new(),
+            self.meter,
+        )
+        .map_err(execution_error)?;
+        replay::Export::capture(
+            &self.module,
+            private.environment(),
+            &next_private,
+            Vec::new(),
+            self.meter,
+        )
+        .map_err(execution_error)?;
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                "source-module/public-grammar",
+            )));
+        }
+        let mut next = private.clone();
+        next.environment = next_private;
+        self.engine.environment = next_public;
+        Ok(Outcome::Complete(next))
+    }
+
     /// An implementation may first request an exposed public definition's
     /// equation. Stage only those checked equations in both worlds; the caller
     /// publishes them only after the complete source command succeeds.
@@ -646,6 +755,7 @@ impl<'a> PublicWorld<'a> {
         checked.result_logical_root = engine.logical_root(options);
         checked.local_instance = staged.public.local_instance;
         checked.local_symm = staged.public.local_symm;
+        checked.local_named_simp = staged.public.local_named_simp;
         if !equations.admissions.is_empty() {
             equations.admissions.append(&mut checked.admissions);
             checked.admissions = equations.admissions;

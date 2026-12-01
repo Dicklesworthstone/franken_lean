@@ -52,7 +52,7 @@ impl Engine {
     pub(crate) fn apply_checked_source_simp(
         &self,
         name: &Name,
-        rule: Option<(u32, bool)>,
+        rule: Option<(u32, bool, bool)>,
         activate: bool,
         source_owned: bool,
         options: &KVMap,
@@ -66,10 +66,11 @@ impl Engine {
             admissions: Vec::new(),
             local_instance: None,
             local_symm: Vec::new(),
+            local_named_simp: Vec::new(),
         };
         let mut equations = Vec::new();
         let mut pattern_equations = false;
-        if let Some((_, false)) = rule {
+        if let Some((_, false, _)) = rule {
             let preparation = if source_owned {
                 source_simp::equations::prepare_owned(
                     batch.engine.environment(),
@@ -194,15 +195,15 @@ impl Engine {
                 // side under a stuck recursor. Its unsupported export
                 // snapshot remains unchanged.
                 batch.engine.environment =
-                    source_simp::update(batch.engine.environment(), name, rule)
+                    source_simp::update_in_phase(batch.engine.environment(), name, rule)
                         .map_err(metadata_error)?;
             }
-            if let Some((priority, false)) = rule {
+            if let Some((priority, false, post)) = rule {
                 for equation in &equations {
-                    batch.engine.environment = source_simp::update(
+                    batch.engine.environment = source_simp::update_in_phase(
                         batch.engine.environment(),
                         equation,
-                        Some((priority, false)),
+                        Some((priority, false, post)),
                     )
                     .map_err(metadata_error)?;
                 }
@@ -219,7 +220,7 @@ impl Engine {
                 let mut registered_aux_proof = false;
                 if source_owned
                     && equations.is_empty()
-                    && let Some((priority, false)) = rule
+                    && let Some((priority, false, post)) = rule
                 {
                     let auxiliaries =
                         source_simp::export::prepare_auxiliaries(batch.engine.environment(), name)
@@ -262,11 +263,12 @@ impl Engine {
                                     return Ok(Outcome::InternalFault(fault));
                                 }
                             };
-                        batch.engine.environment = source_simp::register_proof(
+                        batch.engine.environment = source_simp::register_proof_in_phase(
                             batch.engine.environment(),
                             name,
                             &aux_name,
                             priority,
+                            post,
                         )
                         .map_err(metadata_error)?;
                         registered_aux_proof = true;
@@ -274,14 +276,15 @@ impl Engine {
                 }
                 if !registered_aux_proof {
                     batch.engine.environment =
-                        source_simp::update(batch.engine.environment(), name, rule)
+                        source_simp::update_in_phase(batch.engine.environment(), name, rule)
                             .map_err(metadata_error)?;
                 }
             }
         } else {
             // Validate the same requested rule without retaining its global
             // activation. The lexical scope driver owns the local SimpEntry.
-            source_simp::update(batch.engine.environment(), name, rule).map_err(metadata_error)?;
+            source_simp::update_in_phase(batch.engine.environment(), name, rule)
+                .map_err(metadata_error)?;
         }
         batch.result_logical_root = batch.engine.logical_root(options);
         Ok(Outcome::Complete(batch))
@@ -292,7 +295,8 @@ impl Engine {
     pub(crate) fn finish_source_simp_batch(
         &self,
         mut batch: DeclarationBatchAdmission,
-        registration: Option<(Name, u32, bool)>,
+        registration: Option<(Name, u32, bool, bool)>,
+        named: &[source_simp::named::Registration],
         scope: &SourceScope,
         options: &KVMap,
         limits: EngineAdmissionLimits,
@@ -309,7 +313,7 @@ impl Engine {
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
         }
-        if let Some((name, priority, reverse)) = registration {
+        if let Some((name, priority, reverse, post)) = registration {
             let name = if name.is_anonymous() {
                 // Anonymous instances have no source name to qualify. This
                 // batch still starts with the checked owner; auxiliary
@@ -334,7 +338,7 @@ impl Engine {
             };
             let checked = match batch.engine.apply_checked_source_simp(
                 &name,
-                Some((priority, reverse)),
+                Some((priority, reverse, post)),
                 true,
                 true,
                 options,
@@ -347,6 +351,153 @@ impl Engine {
             batch.engine = checked.engine;
             batch.admissions.extend(checked.admissions);
         }
+        self.finish_source_named_simp_batch(batch, named, scope, options, limits)
+    }
+
+    /// Named sets reuse checked equations and auxiliary proofs. Move only the
+    /// staged default-journal suffix; existing default rules remain unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_checked_source_named_simp(
+        &self,
+        name: &Name,
+        registration: &source_simp::named::Registration,
+        namespace: &Name,
+        source_owned: bool,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
+        let mut checked = match self.apply_checked_source_simp(
+            name,
+            Some((
+                registration.priority,
+                registration.reverse,
+                registration.post,
+            )),
+            true,
+            source_owned,
+            options,
+            limits,
+        )? {
+            Outcome::Complete(checked) => checked,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        if source_owned
+            && registration.reverse
+            && registration.scope != source_simp::named::AttributeScope::Local
+        {
+            let auxiliaries = source_simp::export::prepare_reversed_auxiliaries(
+                checked.engine.environment(),
+                name,
+            )
+            .map_err(metadata_error)?;
+            if !auxiliaries.is_empty() {
+                // The shared source path validated the inverse selection, but
+                // its original, unoriented proof cannot be exported. Replace
+                // only this staged suffix with ordinary admitted auxiliaries;
+                // the named wrapper below retains the inverse origin.
+                checked.engine.environment = checked
+                    .engine
+                    .environment()
+                    .reset_extension_from(self.environment(), &source_simp::export::journal_name())
+                    .map_err(|_| metadata_error(source_simp::SimpSetError::Malformed))?;
+                for auxiliary in auxiliaries {
+                    let Declaration::Thm(theorem) = &auxiliary.declaration else {
+                        return Err(EngineExecutionError::UnexpectedPublication {
+                            detail: "a reversed named simp auxiliary must be a theorem",
+                        });
+                    };
+                    let aux_name = theorem.base.name.clone();
+                    if !auxiliary.existing {
+                        let admitted = match checked.engine.admit_declaration(
+                            auxiliary.declaration,
+                            options,
+                            limits,
+                        )? {
+                            Outcome::Complete(admitted) => admitted,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        };
+                        checked.engine = admitted.engine.clone();
+                        checked.admissions.push(admitted);
+                    }
+                    checked.engine.environment =
+                        match elaboration_outcome(source_simp::defeq::infer_generated(
+                            checked.engine.environment(),
+                            &aux_name,
+                            limits.kernel,
+                        ))? {
+                            Outcome::Complete(environment) => environment,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        };
+                    checked.engine.environment = source_simp::register_proof_in_phase(
+                        checked.engine.environment(),
+                        name,
+                        &aux_name,
+                        registration.priority,
+                        registration.post,
+                    )
+                    .map_err(metadata_error)?;
+                }
+            }
+        }
+        let (environment, local) = source_simp::named::capture(
+            self.environment(),
+            checked.engine.environment(),
+            registration,
+            namespace,
+        )
+        .map_err(metadata_error)?;
+        checked.engine.environment = environment;
+        checked.local_named_simp = local;
+        checked.result_logical_root = checked.engine.logical_root(options);
+        Ok(Outcome::Complete(checked))
+    }
+
+    fn finish_source_named_simp_batch(
+        &self,
+        mut batch: DeclarationBatchAdmission,
+        registrations: &[source_simp::named::Registration],
+        scope: &SourceScope,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
+        if !registrations.is_empty() {
+            let name = batch
+                .admissions
+                .first()
+                .and_then(|admitted| declared_name(&admitted.declaration))
+                .cloned()
+                .ok_or(EngineExecutionError::UnexpectedPublication {
+                    detail: "named simp registration requires a checked owner",
+                })?;
+            for registration in registrations {
+                let checked = match batch.engine.apply_checked_source_named_simp(
+                    &name,
+                    registration,
+                    &scope.namespace,
+                    true,
+                    options,
+                    limits,
+                )? {
+                    Outcome::Complete(checked) => checked,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+                batch.engine = checked.engine;
+                batch.admissions.extend(checked.admissions);
+                batch.local_named_simp.extend(checked.local_named_simp);
+            }
+        }
         batch.result_logical_root = batch.engine.logical_root(options);
         Ok(Outcome::Complete(batch))
     }
@@ -354,7 +505,8 @@ impl Engine {
     pub(crate) fn finish_source_simp_admission(
         &self,
         admitted: SourceDeclarationAdmission,
-        registration: Option<(Name, u32, bool)>,
+        registration: Option<(Name, u32, bool, bool)>,
+        named: &[source_simp::named::Registration],
         scope: &SourceScope,
         options: &KVMap,
         limits: EngineAdmissionLimits,
@@ -362,7 +514,14 @@ impl Engine {
         let declaration = admitted.declaration.clone();
         let checker = admitted.checker;
         Ok(self
-            .finish_source_simp_batch(admitted.into_batch(), registration, scope, options, limits)?
+            .finish_source_simp_batch(
+                admitted.into_batch(),
+                registration,
+                named,
+                scope,
+                options,
+                limits,
+            )?
             .map_complete(|batch| SourceDeclarationAdmission {
                 engine: batch.engine,
                 declaration,

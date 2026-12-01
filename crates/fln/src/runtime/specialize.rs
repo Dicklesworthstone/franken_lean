@@ -464,6 +464,39 @@ impl Preparation<'_> {
         Ok((normalized, self.visited - before))
     }
 
+    /// Extern ownership belongs to the original checked binder annotation.
+    /// Type normalization deliberately discards metadata, so collect these
+    /// flags before normalizing domains. Match the pin's `annotation?` exactly:
+    /// only a singleton outer metadata map containing `borrowed := true` counts.
+    pub(crate) fn source_parameter_borrowing(
+        &mut self,
+        input: &Expr,
+    ) -> Result<(Vec<bool>, usize), IngressError> {
+        let before = self.visited;
+        let borrowed = Name::from_components(["borrowed"]);
+        let mut parameters = Vec::new();
+        let mut cursor = input.clone();
+        loop {
+            self.tick()?;
+            let head = self.type_head(&cursor)?;
+            let ExprNode::ForallE {
+                binder_type, body, ..
+            } = head.node()
+            else {
+                break;
+            };
+            let borrow = matches!(
+                binder_type.node(),
+                ExprNode::MData { data, .. }
+                    if data.len() == 1 && data.get_bool(&borrowed, false)
+            );
+            reserve(&mut parameters, self.limits.max_context_depth)?;
+            parameters.push(borrow);
+            cursor = body.clone();
+        }
+        Ok((parameters, self.visited - before))
+    }
+
     /// Normalize only type expressions; executable values do not pass through
     /// this delta/beta/zeta reducer. The memo table owns its expression keys.
     pub(crate) fn normalize_type(&mut self, input: &Expr) -> Result<Expr, IngressError> {
@@ -1519,6 +1552,117 @@ mod tests {
                 .partial_call(&Expr::const_(super::name("Nat.succ"), vec![]), &[])
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn source_parameter_borrows_require_the_exact_outer_annotation() {
+        use fln_core::options::{DataValue, KVMap};
+
+        let scalar = Expr::const_(name("Nat"), vec![]);
+        let borrowed = name("borrowed");
+        let marker = |entries| Expr::mdata(KVMap::from_entries(entries), scalar.clone());
+        let domains = [
+            (scalar.clone(), false),
+            (
+                marker(vec![(borrowed.clone(), DataValue::OfBool(true))]),
+                true,
+            ),
+            (
+                marker(vec![(borrowed.clone(), DataValue::OfBool(false))]),
+                false,
+            ),
+            (marker(vec![(borrowed.clone(), DataValue::OfNat(1))]), false),
+            (
+                marker(vec![(name("unrelated"), DataValue::OfBool(true))]),
+                false,
+            ),
+            (
+                marker(vec![
+                    (borrowed.clone(), DataValue::OfBool(true)),
+                    (name("unrelated"), DataValue::OfBool(true)),
+                ]),
+                false,
+            ),
+            (
+                marker(vec![
+                    (borrowed.clone(), DataValue::OfBool(true)),
+                    (borrowed.clone(), DataValue::OfBool(true)),
+                ]),
+                false,
+            ),
+            (
+                Expr::mdata(
+                    KVMap::new(),
+                    marker(vec![(borrowed.clone(), DataValue::OfBool(true))]),
+                ),
+                false,
+            ),
+            (
+                Expr::mdata(
+                    KVMap::from_entries(vec![(borrowed.clone(), DataValue::OfBool(true))]),
+                    marker(vec![(borrowed, DataValue::OfBool(false))]),
+                ),
+                true,
+            ),
+        ];
+        let expected: Vec<_> = domains.iter().map(|(_, borrow)| *borrow).collect();
+        let signature = domains.into_iter().rev().fold(scalar, |body, (domain, _)| {
+            Expr::forall_e(Name::anonymous(), domain, body, BinderInfo::Default)
+        });
+        let signature = Expr::mdata(KVMap::new(), signature);
+        let before = signature.clone();
+        let environment = Environment::new();
+        let (actual, work) = Preparation::new(&environment, IngressLimits::default())
+            .source_parameter_borrowing(&signature)
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert!(work > actual.len());
+        assert_eq!(signature, before);
+
+        // Normalization intentionally discards source annotations. Ownership
+        // extraction must therefore inspect the original checked telescope.
+        let (normalized, _) = Preparation::new(&environment, IngressLimits::default())
+            .normalize_source_signature(&signature)
+            .unwrap();
+        let (normalized_borrows, _) = Preparation::new(&environment, IngressLimits::default())
+            .source_parameter_borrowing(&normalized)
+            .unwrap();
+        assert_eq!(normalized_borrows, vec![false; expected.len()]);
+    }
+
+    #[test]
+    fn source_parameter_borrowing_obeys_the_ingress_work_limit() {
+        use fln_core::options::{DataValue, KVMap};
+
+        let scalar = Expr::const_(name("Nat"), vec![]);
+        let signature = Expr::forall_e(
+            Name::anonymous(),
+            Expr::mdata(
+                KVMap::from_entries(vec![(name("borrowed"), DataValue::OfBool(true))]),
+                scalar.clone(),
+            ),
+            scalar,
+            BinderInfo::Default,
+        );
+        let environment = Environment::new();
+        let limits = IngressLimits {
+            max_nodes: 1,
+            ..IngressLimits::default()
+        };
+        assert!(matches!(
+            Preparation::new(&environment, limits).source_parameter_borrowing(&signature),
+            Err(IngressError::ResourceLimit {
+                resource: IngressResource::Nodes,
+                ..
+            })
+        ));
+        assert_eq!(
+            Preparation::new(&environment, IngressLimits::default())
+                .source_parameter_borrowing(&signature)
+                .unwrap()
+                .0,
+            vec![true]
         );
     }
 

@@ -1,4 +1,4 @@
-//! The pin's default simp journal, including oriented proofs and scoped entries.
+//! The pin's simp journals, including oriented proofs and scoped entries.
 //! Layouts come from the checked source-extension extraction; every supporting
 //! object is charged to the ordinary module writer's cumulative budgets.
 use super::*;
@@ -59,7 +59,7 @@ impl Encoder {
         self.ctor(0, fields, &scalars)
     }
 
-    pub(super) fn simp_block(&mut self, simps: &[SimpEntry]) -> WResult<Obj> {
+    pub(super) fn simp_block(&mut self, extension: &Name, simps: &[SimpEntry]) -> WResult<Obj> {
         self.source_array_bound(simps.len())?;
         let mut entries = Vec::with_capacity(simps.len());
         for simp in simps {
@@ -109,7 +109,7 @@ impl Encoder {
             });
         }
         let entries = self.array(entries)?;
-        let name = self.name(&Name::from_components(layout::SIMP_EXTENSION.split('.')))?;
+        let name = self.name(extension)?;
         self.ctor(0, vec![name, entries], &[])
     }
 }

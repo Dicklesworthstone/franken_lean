@@ -321,6 +321,7 @@ impl PublicWorld<'_> {
             admissions: staged.admissions,
             local_instance: None,
             local_symm: Vec::new(),
+            local_named_simp: Vec::new(),
         };
         self.engine = staged.public;
         self.declarations.extend(staged.declarations);

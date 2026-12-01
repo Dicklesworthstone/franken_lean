@@ -18,6 +18,8 @@ mod computed_fields;
 mod grind;
 #[path = "imported/implemented_by.rs"]
 mod implemented_by;
+#[path = "imported/meta.rs"]
+mod meta;
 #[path = "imported/reducibility.rs"]
 mod reducibility;
 mod simp;
@@ -166,6 +168,13 @@ pub struct SourceMetadataReport {
     pub unbox: usize,
     /// Owned declarations inhibiting closed-call extraction and CSE.
     pub never_extract: usize,
+    /// Owned coercion expansion tags, independent of coercion printer metadata.
+    pub coe_decls: usize,
+    /// Owned extern declarations with a tagged result ABI contract.
+    pub tagged_returns: usize,
+    /// Explicit compile-time-only marks from the exact owning module's metaExt.
+    /// The broader compiled declMeta closure does not impose this restriction.
+    pub meta: usize,
     /// Owned logical definitions tagged as computed fields.
     pub computed_fields: usize,
     /// Owned exposed definitions carrying the pin's `[match_pattern]` tag.
@@ -221,6 +230,8 @@ pub struct SourceMetadataReport {
     pub deprecations: usize,
     /// Unsupported scope, phase or proof forms; also named in `uninterpreted`.
     pub deferred_simps: usize,
+    /// Validated named method-specification entries, retaining dormant scopes.
+    pub method_specs_simps: usize,
     pub uninterpreted: Vec<Name>,
 }
 
@@ -1164,6 +1175,10 @@ fn prepare_source_metadata_view(
             Name::from_components(metadata::GRIND_EXTENSION.split('.')),
             Name::from_components(metadata::NEVER_EXTRACT_EXTENSION.split('.')),
             Name::from_components(metadata::COMPUTED_FIELD_EXTENSION.split('.')),
+            metadata::method_specs_simp_extension_name(),
+            Name::from_components(metadata::COE_DECL_EXTENSION.split('.')),
+            metadata::tagged_return_extension_name(),
+            metadata::meta_extension_name(),
         ])
         .collect();
     let mut blocks: Vec<_> = selected
@@ -1235,6 +1250,9 @@ fn prepare_source_metadata_view(
             noncomputable: 0,
             unbox: 0,
             never_extract: 0,
+            coe_decls: 0,
+            tagged_returns: 0,
+            meta: 0,
             computed_fields: 0,
             match_patterns: 0,
             symms: 0,
@@ -1254,6 +1272,7 @@ fn prepare_source_metadata_view(
             simps: 0,
             activated_simps: 0,
             deferred_simps: 0,
+            method_specs_simps: 0,
             pp_anonymous_constructor: 0,
             pp_nodot: 0,
             app_unexpanders: 0,
@@ -1347,6 +1366,10 @@ fn prepare_source_metadata_view(
                     29 => report.grind_entries = entries.len(),
                     30 => report.never_extract = entries.len(),
                     31 => report.computed_fields = entries.len(),
+                    32 => report.method_specs_simps = entries.len(),
+                    33 => report.coe_decls = entries.len(),
+                    34 => report.tagged_returns = entries.len(),
+                    35 => report.meta = entries.len(),
                     _ => {
                         return Err(SourceOleanImportError::Internal(
                             "unknown selected metadata kind",
@@ -1455,6 +1478,25 @@ impl Engine {
             exported,
         } = prepared;
         let public_contexts = if let Some(public) = public {
+            // metaExt is a TagDeclarationExtension with uniform companion
+            // export. Inconsistent phase marks must not disappear when the
+            // same checked implementation is projected to its public view.
+            if public.decoded.meta != decoded.meta
+                || public.reports.len() != reports.len()
+                || public
+                    .reports
+                    .iter()
+                    .zip(&reports)
+                    .any(|(public, private)| {
+                        public.module != private.module || public.meta != private.meta
+                    })
+            {
+                return Err(SourceOleanImportError::Metadata {
+                    module: roots.first().cloned().unwrap_or_default(),
+                    declaration: metadata::meta_extension_name(),
+                    reason: "public and private meta annotations differ",
+                });
+            }
             // Metadata validates against the same complete checked declarations
             // as the private journals, including compiler-only implementation
             // targets. Only the actual exported journal suffixes are retained
@@ -1533,6 +1575,8 @@ impl Engine {
         let mut structure_scopes =
             structures::Scopes::new(&checked, &decoded.structures, limits.metadata.max_objects)?;
         let simp_rows = decoded.simps;
+        let meta_rows = decoded.meta;
+        let named_simp_rows = decoded.method_specs_simps;
         let mut structure_rows = decoded.structures.into_iter();
         let mut classes = decoded.classes.into_iter();
         let mut instances = decoded.instances.into_iter();
@@ -1546,6 +1590,8 @@ impl Engine {
         let mut noncomputable = decoded.noncomputable.into_iter();
         let mut unbox = decoded.unbox.into_iter();
         let mut never_extract = decoded.never_extract.into_iter();
+        let mut coe_decls = decoded.coe_decls.into_iter();
+        let mut tagged_returns = decoded.tagged_returns.into_iter();
         let mut computed_work_left =
             usize::try_from(limits.metadata.max_objects).unwrap_or(usize::MAX);
         let mut computed_families_left = computed_fields::candidate_count(
@@ -1617,6 +1663,7 @@ impl Engine {
                 .map_err(|error| defeq_error(&tag_module, &reflexivity::journal_name(), error))?;
         for (&index, report) in order.iter().zip(&mut reports) {
             let before = activation.environment().clone();
+            let mut module_instances = BTreeSet::new();
             if report.structures != 0 {
                 cancelled!("source-olean/structure");
                 let rows = match structures::module(
@@ -1698,6 +1745,7 @@ impl Engine {
                         },
                     )
                     .map_err(|error| registry_error(&report.module, &row.declaration, error))?;
+                module_instances.insert(row.declaration);
             }
             for _ in 0..report.defaults {
                 cancelled!("source-olean/default");
@@ -2015,6 +2063,45 @@ impl Engine {
                         .map_err(|error| never_extract_error(&report.module, error))?;
                 }
             }
+            if report.coe_decls != 0 {
+                let mut owners = AttributeOwners::new(
+                    &checked.modules[index].decoded.constants,
+                    report.coe_decls,
+                    limits.check.max_declarations,
+                    limits.metadata.max_entries,
+                )?;
+                for _ in 0..report.coe_decls {
+                    cancelled!("source-olean/coe_decl");
+                    let declaration = coe_decls.next().ok_or(SourceOleanImportError::Internal(
+                        "coe_decl count changed during decode",
+                    ))?;
+                    owners.validate(activation.environment(), &report.module, &declaration)?;
+                    activation = activation
+                        .register_coe_decl(&declaration)
+                        .map_err(|error| coe_decl_error(&report.module, error))?;
+                }
+            }
+            if report.tagged_returns != 0 {
+                let mut owners = AttributeOwners::new(
+                    &checked.modules[index].decoded.constants,
+                    report.tagged_returns,
+                    limits.check.max_declarations,
+                    limits.metadata.max_entries,
+                )?;
+                for _ in 0..report.tagged_returns {
+                    cancelled!("source-olean/tagged_return");
+                    let declaration =
+                        tagged_returns
+                            .next()
+                            .ok_or(SourceOleanImportError::Internal(
+                                "tagged_return count changed during decode",
+                            ))?;
+                    owners.validate(activation.environment(), &report.module, &declaration)?;
+                    activation = activation
+                        .register_tagged_return(&declaration)
+                        .map_err(|error| tagged_return_error(&report.module, error))?;
+                }
+            }
             let mut module_computed_fields = Vec::new();
             module_computed_fields
                 .try_reserve_exact(report.computed_fields)
@@ -2159,14 +2246,18 @@ impl Engine {
                         reducibility::error(&report.module, &row.declaration, error)
                     })?;
             }
-            // Abbrev kernel hints do not imply a reducible attribute. Restore
-            // this module's absent-attribute defaults after explicit statuses
-            // and before header validators consult its transparency policy.
-            // Markers cannot override explicit core or extra entries.
+            // Restore the same absent-attribute defaults as source admission:
+            // ordinary non-partial definitions and Abbrev-hinted helpers need
+            // known semireducible defaults; data instances keep their separate
+            // implicit-reducibility effect. Abbrev hints alone do not imply a
+            // reducible attribute. Markers cannot override explicit core or
+            // extra entries already activated above.
             for constant in &checked.modules[index].decoded.constants {
                 cancelled!("source-olean/reducibility-default");
                 if let ConstantInfo::Defn(definition) = constant
-                    && definition.hints == fln_env::constants::ReducibilityHints::Abbrev
+                    && (definition.hints == fln_env::constants::ReducibilityHints::Abbrev
+                        || (definition.safety != DefinitionSafety::Partial
+                            && !module_instances.contains(&definition.base.name)))
                     && activation.environment().find(&definition.base.name) == Some(constant)
                 {
                     activation = activation
@@ -2493,6 +2584,11 @@ impl Engine {
         fln_elab::never_extract::read(&engine.environment).map_err(|error| {
             never_extract_error(&roots.first().cloned().unwrap_or_default(), error)
         })?;
+        fln_elab::coe_decl::read(&engine.environment)
+            .map_err(|error| coe_decl_error(&roots.first().cloned().unwrap_or_default(), error))?;
+        fln_elab::externs::tagged_return::read(&engine.environment).map_err(|error| {
+            tagged_return_error(&roots.first().cloned().unwrap_or_default(), error)
+        })?;
         fln_elab::computed_fields::tags::read_tags(&engine.environment).map_err(|error| {
             computed_field_error(&roots.first().cloned().unwrap_or_default(), error)
         })?;
@@ -2555,6 +2651,8 @@ impl Engine {
             || noncomputable.next().is_some()
             || unbox.next().is_some()
             || never_extract.next().is_some()
+            || coe_decls.next().is_some()
+            || tagged_returns.next().is_some()
             || computed_fields.next().is_some()
             || computed_families_left != 0
             || match_patterns.next().is_some()
@@ -2588,6 +2686,35 @@ impl Engine {
             cancellation,
         })
         .activate(&engine.environment, simp_rows, &mut reports, &mut journals)?
+        {
+            Outcome::Complete(environment) => environment,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        engine.environment = match (simp::Replay {
+            checked: &checked,
+            origin: &self.environment,
+            order: &order,
+            limits: &limits,
+            cancellation,
+        })
+        .activate_named(
+            &engine.environment,
+            named_simp_rows,
+            &mut reports,
+            &mut journals,
+        )? {
+            Outcome::Complete(environment) => environment,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        engine.environment = match (meta::Replay {
+            checked: &checked,
+            order: &order,
+            limits: &limits,
+            cancellation,
+        })
+        .activate(&engine.environment, meta_rows, &reports, &mut journals)?
         {
             Outcome::Complete(environment) => environment,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
@@ -2871,6 +2998,14 @@ trait Registrar: Sized {
         self,
         declaration: &Name,
     ) -> std::result::Result<Self, fln_elab::never_extract::NeverExtractError>;
+    fn register_coe_decl(
+        self,
+        declaration: &Name,
+    ) -> std::result::Result<Self, fln_elab::coe_decl::CoeDeclError>;
+    fn register_tagged_return(
+        self,
+        declaration: &Name,
+    ) -> std::result::Result<Self, fln_elab::externs::tagged_return::Error>;
     fn register_computed_field(
         self,
         declaration: &Name,
@@ -3028,6 +3163,18 @@ impl Registrar for instances::imported::ImportActivation {
         declaration: &Name,
     ) -> std::result::Result<Self, fln_elab::never_extract::NeverExtractError> {
         self.register_never_extract(declaration)
+    }
+    fn register_coe_decl(
+        self,
+        declaration: &Name,
+    ) -> std::result::Result<Self, fln_elab::coe_decl::CoeDeclError> {
+        self.register_coe_decl(declaration)
+    }
+    fn register_tagged_return(
+        self,
+        declaration: &Name,
+    ) -> std::result::Result<Self, fln_elab::externs::tagged_return::Error> {
+        self.register_tagged_return(declaration)
     }
     fn register_computed_field(
         self,
@@ -3409,6 +3556,44 @@ fn never_extract_error(
             (name, "a never_extract tag names no admitted declaration")
         }
         NeverExtractError::Malformed => (module.clone(), "malformed never_extract journal"),
+    };
+    SourceOleanImportError::Metadata {
+        module: module.clone(),
+        declaration,
+        reason,
+    }
+}
+
+fn coe_decl_error(
+    module: &Name,
+    error: fln_elab::coe_decl::CoeDeclError,
+) -> SourceOleanImportError {
+    use fln_elab::coe_decl::CoeDeclError;
+    let (declaration, reason) = match error {
+        CoeDeclError::Limit => return SourceOleanImportError::Limit("coe_decl journal"),
+        CoeDeclError::UnknownDeclaration(name) => {
+            (name, "a coe_decl tag names no admitted declaration")
+        }
+        CoeDeclError::Malformed => (module.clone(), "malformed coe_decl journal"),
+    };
+    SourceOleanImportError::Metadata {
+        module: module.clone(),
+        declaration,
+        reason,
+    }
+}
+
+fn tagged_return_error(
+    module: &Name,
+    error: fln_elab::externs::tagged_return::Error,
+) -> SourceOleanImportError {
+    use fln_elab::externs::tagged_return::Error;
+    let (declaration, reason) = match error {
+        Error::Limit => return SourceOleanImportError::Limit("tagged_return journal"),
+        Error::UnknownDeclaration(name) => {
+            (name, "a tagged_return tag names no admitted declaration")
+        }
+        Error::Malformed => (module.clone(), "malformed tagged_return journal"),
     };
     SourceOleanImportError::Metadata {
         module: module.clone(),
@@ -5098,6 +5283,18 @@ pub(super) mod tests {
             declaration: &Name,
         ) -> std::result::Result<Self, fln_elab::never_extract::NeverExtractError> {
             fln_elab::never_extract::register(&self.0, declaration).map(Sequential)
+        }
+        fn register_coe_decl(
+            self,
+            declaration: &Name,
+        ) -> std::result::Result<Self, fln_elab::coe_decl::CoeDeclError> {
+            fln_elab::coe_decl::register(&self.0, declaration).map(Sequential)
+        }
+        fn register_tagged_return(
+            self,
+            declaration: &Name,
+        ) -> std::result::Result<Self, fln_elab::externs::tagged_return::Error> {
+            fln_elab::externs::tagged_return::register(&self.0, declaration).map(Sequential)
         }
         fn register_computed_field(
             self,

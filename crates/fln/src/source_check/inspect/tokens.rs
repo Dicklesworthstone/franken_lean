@@ -217,7 +217,7 @@ impl SourceModuleSession {
                 collector.collect(parsed.syntax(), parsed.source_view(), start.0)?;
             }
             grammar
-                .declare(command, |_| Resolution::Unchecked)
+                .declare(command, |_| Resolution::Unchecked, |_| false)
                 .map_err(|error| source_error(entry, index, start.0, error.to_string()))?;
         }
         collector

@@ -49,15 +49,29 @@ impl Context {
             return Ok(evidence.map(|evidence| (evidence, target.clone(), false, place)));
         }
         if let SimpRule::Conditional { depth } = rule {
-            let place = SimpPlace::of(SimpReach::Conditional);
-            if let Some((evidence, occurrence)) =
+            if let Some((evidence, occurrence, position)) =
                 self.simp_conditional_evidence(target, premises, *depth)?
             {
-                return Ok(Some((evidence, occurrence, false, place)));
+                return Ok(Some((
+                    evidence,
+                    occurrence,
+                    false,
+                    SimpPlace::of(SimpReach::PreNode(position)),
+                )));
+            }
+            if limited {
+                return Ok(None);
             }
             return Ok(self
                 .simp_binder_rule(target, rule, premises)?
-                .map(|evidence| (evidence, target.clone(), false, place)));
+                .map(|evidence| {
+                    (
+                        evidence,
+                        target.clone(),
+                        false,
+                        SimpPlace::of(SimpReach::PreBinder),
+                    )
+                }));
         }
         if matches!(rule, SimpRule::Decide) {
             // The walk reaches every closed proposition, under binders too: one mentioning a
@@ -107,15 +121,24 @@ impl Context {
         // tryTheoremCore likewise matches the original lhs before discharge.
         let term = self.selected_simp_term(rule)?;
         let key = self.simp_rule_node_key(rule)?;
-        if let Some(found) =
-            self.instantiate_simp_rule(term, target, rule.reverse(), premises, key.as_ref())?
-        {
+        if let Some(found) = self.instantiate_simp_rule(
+            term,
+            target,
+            rule.reverse(),
+            rule.post(),
+            premises,
+            key.as_ref(),
+        )? {
             assert!(
                 found.premises.is_empty(),
                 "simp discharges its own premises"
             );
             let place = SimpPlace {
-                reach: SimpReach::Node(found.position),
+                reach: if rule.post() {
+                    SimpReach::Node(found.position)
+                } else {
+                    SimpReach::PreNode(found.position)
+                },
                 pattern: found.pattern,
             };
             return Ok(Some((found.rule, found.occurrence, rule.reverse(), place)));
@@ -130,7 +153,11 @@ impl Context {
                     evidence,
                     target.clone(),
                     false,
-                    SimpPlace::of(SimpReach::Binder),
+                    SimpPlace::of(if rule.post() {
+                        SimpReach::Binder
+                    } else {
+                        SimpReach::PreBinder
+                    }),
                 )
             }))
     }
@@ -214,7 +241,7 @@ impl Context {
                 .map(Some);
         }
         if let SimpRule::Conditional { depth } = rule {
-            let Some((evidence, occurrence)) =
+            let Some((evidence, occurrence, _)) =
                 self.simp_conditional_evidence(body, premises, *depth)?
             else {
                 return Ok(None);
@@ -240,10 +267,18 @@ impl Context {
                 .map(Some);
         }
         let mut term = self.selected_simp_term(rule)?;
-        term.type_ = self.simp_premise_target(&term.type_, premises)?;
+        if rule.post() {
+            term.type_ = self.simp_premise_target(&term.type_, premises)?;
+        }
         let key = self.simp_rule_node_key(rule)?;
-        let Some(found) =
-            self.instantiate_simp_rule(term, body, rule.reverse(), premises, key.as_ref())?
+        let Some(found) = self.instantiate_simp_rule(
+            term,
+            body,
+            rule.reverse(),
+            rule.post(),
+            premises,
+            key.as_ref(),
+        )?
         else {
             return Ok(None);
         };
@@ -310,7 +345,7 @@ impl Context {
         premises: &[SimpRule<'_>],
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
         let mut frames = Vec::<BinderFrame>::new();
-        let conditional = if matches!(rule, SimpRule::Conditional { .. }) {
+        let conditional = if !rule.post() {
             Some(self.conditional_selections(premises)?)
         } else {
             None

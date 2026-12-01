@@ -70,9 +70,11 @@ fn recursor_major(recursor: &RecursorVal) -> Result<usize, NatDefinitionElabErro
         .ok_or_else(|| failure(SourceInferenceError::ResourceLimit))
 }
 
+#[derive(Clone, Copy)]
 enum SelectedUnfolding {
     Explicit,
     Simp { unfold_partial: bool },
+    Coercion,
 }
 
 impl Context {
@@ -419,6 +421,17 @@ impl Context {
         )
     }
 
+    /// One tagged coercion step. The caller checks instances transparency;
+    /// structural helpers still select their checked smart alternative before
+    /// head beta, without reducing the resulting untagged conversion function.
+    pub(in crate::source) fn unfold_coercion_definition(
+        &mut self,
+        term: &Expr,
+        definition: &DefinitionVal,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        self.unfold_definition_at_spine(term, definition, SelectedUnfolding::Coercion)
+    }
+
     fn unfold_definition_at_spine(
         &mut self,
         term: &Expr,
@@ -441,18 +454,32 @@ impl Context {
         if definition.base.level_params.len() != levels.len() {
             return Err(failure(SourceInferenceError::Scope));
         }
+        let (transparency, zeta_delta, endpoint) = match mode {
+            SelectedUnfolding::Coercion => (
+                UnificationTransparency::Instances,
+                true,
+                KEndpointCheck::Syntactic,
+            ),
+            SelectedUnfolding::Explicit | SelectedUnfolding::Simp { .. } => {
+                (UnificationTransparency::None, false, KEndpointCheck::Kernel)
+            }
+        };
         let unfolding = self.smart_unfolding(
             definition,
             levels,
             &arguments,
-            UnificationTransparency::None,
-            false,
-            KEndpointCheck::Kernel,
+            transparency,
+            zeta_delta,
+            endpoint,
         )?;
         let unfolding = match unfolding {
-            SmartUnfolding::Plain => {
-                self.imported_smart_unfolding(definition, levels, &arguments)?
-            }
+            SmartUnfolding::Plain => self.imported_smart_unfolding_at(
+                definition,
+                levels,
+                &arguments,
+                transparency,
+                zeta_delta,
+            )?,
             result => result,
         };
         let value = match unfolding {
@@ -460,7 +487,9 @@ impl Context {
             // none other, and a bare or partial application is visited here as the function
             // of the application that holds it.
             SmartUnfolding::Folded
-                if self.unfold_tactic && arguments.len() >= lambda_count(&definition.value) =>
+                if !matches!(mode, SelectedUnfolding::Coercion)
+                    && self.unfold_tactic
+                    && arguments.len() >= lambda_count(&definition.value) =>
             {
                 return Err(failure(SourceInferenceError::Tactic(
                     tactics::TacticError::UnfoldStuckMatch(name.clone()),

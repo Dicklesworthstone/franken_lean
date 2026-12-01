@@ -432,7 +432,6 @@ fn unsupported_low_precedence_leading_shapes_leave_no_partial_import() {
             symbol("badBody!"),
             sequence(Descr::Const(name("ident")), Descr::Cat(name("term"), 0)),
         ),
-        sequence(symbol("badBody!"), symbol("done!")),
         sequence(symbol("badBody!"), Descr::Cat(name("term"), 256)),
     ] {
         let mut file = grammar();
@@ -459,5 +458,96 @@ fn unsupported_low_precedence_leading_shapes_leave_no_partial_import() {
         );
         assert!(!file.grammar().table().contains("badBody!"));
         assert!(file.artifact.imported.is_empty());
+    }
+}
+
+#[test]
+fn imported_closed_productions_preserve_low_precedence_and_alias_nodes() {
+    fn scalar(file: &FileGrammar, source: &str) -> Result<Syntax, String> {
+        with_grammar(&file.grammar(), || {
+            crate::extensions::with_parse_errors(|| {
+                crate::parse_definition_with_grammar(source.as_bytes(), DefinitionGrammar::Scalar)
+            })
+        })
+        .map(|parsed| parsed.syntax().clone())
+        .map_err(|error| format!("{error:?}"))
+    }
+
+    fn install(file: &mut FileGrammar, precedence: u32) {
+        file.import_artifact(&ImportedSyntaxModule {
+            entries: vec![
+                token("closed!", None),
+                token("wrapped!", None),
+                token("done!", None),
+                parser(
+                    "Library.closed",
+                    "term",
+                    None,
+                    Descr::Node {
+                        kind: name("Library.closed"),
+                        prec: precedence,
+                        body: Box::new(symbol("closed!")),
+                    },
+                ),
+                parser(
+                    "Library.wrapped",
+                    "term",
+                    None,
+                    Descr::Node {
+                        kind: name("Library.wrapped"),
+                        prec: precedence,
+                        body: Box::new(sequence(
+                            symbol("wrapped!"),
+                            Descr::NodeWithAntiquot(
+                                "word".into(),
+                                name("Library.word"),
+                                Box::new(symbol("done!")),
+                            ),
+                        )),
+                    },
+                ),
+            ],
+        })
+        .unwrap();
+    }
+
+    for precedence in [0, 37, 60, LEAD_PREC - 1, LEAD_PREC, MAX_PREC] {
+        let mut file = at_precedence(precedence);
+        install(&mut file, precedence);
+        kind(&operand(&file, "closed!"), "Library.closed");
+        let wrapped = operand(&file, "wrapped! done!");
+        kind(&wrapped, "Library.wrapped");
+        assert!(contains(&wrapped, "Library.word"));
+        // The scalar parser has its own leading dispatch table; accepting the
+        // artifact only in the generated command reader would leave it inert.
+        for (source, expected) in [
+            ("def result := closed!", "Library.closed"),
+            ("def result := wrapped! done!", "Library.wrapped"),
+        ] {
+            assert!(contains(&scalar(&file, source).unwrap(), expected));
+        }
+        assert!(parse(&file, "def result := wrapped!").is_err());
+        assert!(contains(
+            &parse(&file, "def result := f (closed!)").unwrap(),
+            "Library.closed",
+        ));
+
+        if precedence < MAX_PREC {
+            let mut stricter = at_precedence(precedence + 1);
+            install(&mut stricter, precedence);
+            for expression in ["closed!", "wrapped! done!"] {
+                let source = format!("def result := bounded! [{expression}]");
+                assert!(parse(&stricter, &source).is_err(), "{precedence}: {source}");
+                assert!(
+                    scalar(&stricter, &source).is_err(),
+                    "{precedence}: {source}"
+                );
+                kind(
+                    &operand(&stricter, &format!("({expression})")),
+                    "Lean.Parser.Term.paren",
+                );
+            }
+            assert!(parse(&file, "def result := f closed!").is_err());
+        }
     }
 }

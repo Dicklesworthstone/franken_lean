@@ -19,6 +19,7 @@ on:
       - 'crates/fln-elab/**'
       - 'crates/fln/src/imported_macros/**'
       - 'crates/fln/src/ir.rs'
+      - 'crates/fln/src/ir/**'
       - 'crates/fln/src/source_check/modules/artifacts/ir.rs'
       - 'crates/fln/tests/source_notation.rs'
       - 'crates/fln/tests/source_import_aliases.rs'
@@ -26,6 +27,7 @@ on:
       - 'crates/fln/tests/source_generated_parser_aliases.rs'
       - 'crates/fln/tests/source_preflight.rs'
       - 'crates/fln/tests/runtime_ir.rs'
+      - 'crates/fln/tests/runtime_ir/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -86,6 +88,12 @@ jobs:
           rustc -Vv
       - name: Check formatting
         run: cargo fmt --all --check
+      - name: Check recursive source export and arithmetic ABI rules
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p fln --lib ir::recursion_tests:: --no-fail-fast -- --nocapture --test-threads=1
+          cargo test --locked -p fln --lib ir::tests::compiler_refuses_forged_native_intrinsic_contracts --no-fail-fast -- --exact --nocapture
       - name: Exercise parser queries and real imported-macro execution
         if: ${{ !cancelled() }}
         run: |
@@ -157,6 +165,10 @@ jobs:
           printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
       - name: Check formatting
         run: cargo fmt --all --check
+      - name: Execute unsigned word and hash exports in the pinned Reference
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p fln --test runtime_ir words:: --no-fail-fast -- --nocapture --test-threads=1
       - name: Check overloaded notation against the pinned Reference
         if: ${{ !cancelled() }}
         run: cargo test --locked -p fln --test source_notation --test source_import_aliases --no-fail-fast -- --nocapture --test-threads=1

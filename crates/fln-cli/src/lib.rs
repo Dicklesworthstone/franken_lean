@@ -45,7 +45,7 @@ use fln_core::diag::{
 use fln_core::level::LevelView;
 use fln_core::mode::Mode;
 use fln_core::outcome::BoundedText;
-use fln_hash::canon::DecodeBudget;
+use fln_hash::canon::{Canonical, DecodeBudget};
 use fln_hash::cartridge::{
     CartridgeArchiveV1, CartridgeDecodeBudgetsV1, CartridgeIndexV1, CartridgeObjectKindV1,
     CartridgeTransportStateV1, ObjectRequirementV1, WarmDefeqCacheV1,
@@ -197,7 +197,7 @@ const MERGE_SORT_COMPANION_ONLY_UNSAFE_REC_RESIDUALS: [&str; 3] = [
 
 const USAGE: &str = concat!(
     "Usage:\n",
-    "  fln check-olean [--json] [--policy standard|release|paranoid|compat-bench] [--receipts PATH | --continue [--provisional [--provisional-jobs N]] [--progress] [--jobs N]] [--max-bytes BYTES] [--max-steps N] PATH [ROOT...]\n",
+    "  fln check-olean [--json] [--policy standard|release|paranoid|compat-bench] [--receipts PATH] [--continue [--provisional [--provisional-jobs N]] [--progress]] [--jobs N] [--max-bytes BYTES] [--max-steps N] PATH [ROOT...]\n",
     "  fln check-source [--json] [--max-bytes BYTES] [--jobs N] [--import-posture P] [--imported-macros PARTITION.tsv [--macro-max-bytes BYTES] [--imported-syntax MODULE]...] PATH...\n",
     "    Check definitions and theorems without executing code. An import with no\n",
     "    source file under the entry's directory is read as an .olean from\n",
@@ -248,7 +248,7 @@ const USAGE: &str = concat!(
     "  fln olean verify-rebuild [--json] [--max-bytes BYTES] PATH\n",
     "  fln ilean inspect [--json] [--max-bytes BYTES] PATH\n",
     "  fln ir inspect [--json] [--declarations] [--max-bytes BYTES] PATH\n",
-    "  fln ir run (--entry NAME | --entry-key KEY) --partition PATH [--nat N | --string TEXT | --erased] [--user NAME | --user-key KEY] [--initialize-globals | --initialize-modules] [--capture-output BYTES] [--json] [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] IR_PATH...\n",
+    "  fln ir run (--entry NAME | --entry-key KEY) --partition PATH [--nat N | --string TEXT | --float64-bits HEX16 | --float32-bits HEX8 | --erased] [--user NAME | --user-key KEY] [--initialize-globals | --initialize-modules] [--capture-output BYTES] [--json] [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] IR_PATH...\n",
     "    Or replace IR_PATH... with --module NAME --search-path DIR (repeatable).\n",
     "  fln audit --tcb [--json] [--max-bytes BYTES] PATH\n",
     "  fln why-trusts [--json] [--max-bytes BYTES] [--max-nodes N] NAME PATH\n",
@@ -338,7 +338,7 @@ const USAGE: &str = concat!(
     "stream reads and other host I/O remain unavailable. Raw returned objects\n",
     "have value:null and a physical valueKind; no IO-result semantics are guessed.\n",
     "`check-olean` checks every declaration in one import-free pinned-format\n",
-    ".olean, or a directory containing a closed import set, through K1 and the\n",
+    ".olean, or directories containing one closed import set, through K1 and the\n",
     "independent checker, atomically. It reconstructs non-safe mutual definition\n",
     "blocks, the fixed quotient initializer, and bounded safe nonrecursive Type\n",
     "inductives, and derives dependency order. It does not reconstruct other\n",
@@ -351,17 +351,21 @@ const USAGE: &str = concat!(
     "forms and declarations exceeding K1's step floor), paranoid (requires K2 or\n",
     "an external witness; returns inconclusive exit 3 when unavailable), and\n",
     "compat-bench (sampled observation only; never attestable, authority=false).\n",
-    "With --receipts, a successful closed-module-set run (a directory root)\n",
+    "With --receipts, a successful closed-module-set run over the supplied roots\n",
     "also writes one hash-chained JSONL receipt set recording per-module\n",
     "verdict accounting and the independent-checker agreement grounds. Rows\n",
     "carry no clock values, so an identical set and byte content reproduce the\n",
     "file byte-for-byte. Receipts attest THIS run; they are not proof\n",
     "certificates and do not widen what the check itself establishes.\n",
-    "With --continue (a directory root only), modules are checked one by one in\n",
+    "--jobs N schedules the strict check over N workers and merges the resulting\n",
+    "declarations into one environment in serial order. --max-steps sets the\n",
+    "kernel step budget for single artifacts, closed sets and frontier checks.\n",
+    "With --continue (directory roots only), modules are checked individually in\n",
     "the same order and each gets a verdict row: accepted, failed, inconclusive,\n",
     "internal-fault, or blocked by a named import that has no accepted verdict.\n",
-    "A module is never checked against a failed import. It writes no receipts,\n",
-    "and exits 0 only when every module is accepted. --progress also streams\n",
+    "Exit 0 requires every module to be accepted. When all are unconditionally\n",
+    "accepted, --receipts records each module in its own import closure.\n",
+    "--progress also streams\n",
     "JSON lines to stderr: \"started\" as a module goes to the council, and\n",
     "\"decided\" with its row once every earlier row exists. --jobs N checks up to\n",
     "N modules at once, each against its own import closure, holding back new\n",
@@ -378,7 +382,7 @@ const USAGE: &str = concat!(
     "record separate decodeAttempts; a decoded artifact still needs council\n",
     "acceptance. Successfully decoded siblings remain in memory.\n",
     "Other resource stops are not retried. --progress reports \"retrying\"\n",
-    "before that isolated attempt. With --continue,\n",
+    "before that isolated attempt. In both strict and frontier modes,\n",
     "further ROOT directories join the module set, so a library checks together\n",
     "with the libraries it imports (a toolchain's lib/lean, a package's build);\n",
     "a module found under two roots is refused, and --max-bytes bounds the set.\n",
@@ -435,7 +439,7 @@ const USAGE: &str = concat!(
 
 const LEAN_USAGE: &str = concat!(
     "Usage:\n",
-    "  lean [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] PATH\n",
+    "  lean [-o OUTPUT.olean] [-i OUTPUT.ilean] [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] PATH\n",
     "  lean --stdin [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N]\n",
     "  lean --src-deps [--max-bytes BYTES] PATH\n",
     "  lean --deps-json [--max-bytes BYTES] [PATH ... | --stdin]\n",
@@ -455,6 +459,16 @@ const LEAN_USAGE: &str = concat!(
     "compiler, canonical FLBC, and Golem path as `fln run`. Successful\n",
     "scalar and first-order function definitions are silent; unlike `fln run`,\n",
     "the final definition need not produce a closed scalar.\n",
+    "With -o/--olean, the same checked execution emits a module .olean, its\n",
+    "required server/private companions, and native .ir for the supported ABI.\n",
+    "Commands execute once; the complete artifact family is prepared before\n",
+    "publication. Unsupported executable signatures fail without replacing\n",
+    "existing outputs. With -i/--ilean, supported named declarations also produce\n",
+    "checked editor references at the requested path. Metadata-only output does\n",
+    "not require native IR. Paired -o/-i outputs share one rollback transaction.\n",
+    "The metadata pass checks the captured source and imports without executing\n",
+    "commands; mixed command files and unsupported reference forms are refused.\n",
+    "Imported-macro output and --stdin output are unavailable.\n",
     "Import-free #check commands may appear anywhere among supported definitions\n",
     "and #eval commands. Each is inferred and admitted through\n",
     "K1 plus the independent checker in a discarded scratch successor, then\n",
@@ -701,6 +715,14 @@ enum LeanCommand {
         import_jobs: std::num::NonZeroUsize,
         vm_limits: fln::VmExecutionLimits,
     },
+    Compile {
+        path: PathBuf,
+        olean: Option<PathBuf>,
+        ilean: Option<PathBuf>,
+        max_bytes: usize,
+        import_jobs: std::num::NonZeroUsize,
+        vm_limits: fln::VmExecutionLimits,
+    },
     Run {
         path: PathBuf,
         arguments: Result<Vec<String>, source_main::ArgumentsError>,
@@ -786,8 +808,7 @@ impl OleanInspectFailure {
     const fn class(&self) -> &'static str {
         match self {
             Self::Read(error) => error.class(),
-            Self::Decode(error) if error.is_resource_exhaustion() => "resource",
-            Self::Decode(_) => "decode",
+            Self::Decode(error) => error.disposition().0,
         }
     }
 }
@@ -818,9 +839,8 @@ impl OleanDiffFailure {
     const fn class(&self) -> &'static str {
         match self {
             Self::Read(error) => error.class(),
-            Self::Decode { error, .. } if error.is_resource_exhaustion() => "resource",
+            Self::Decode { error, .. } => error.disposition().0,
             Self::Allocation { .. } => "resource",
-            Self::Decode { .. } => "decode",
         }
     }
 }
@@ -1372,15 +1392,6 @@ fn parse_check_olean(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usa
     else {
         return Ok(MultiplexerCommand::Help);
     };
-    match paths.as_slice() {
-        [_] => {}
-        [_, _, ..] if continue_on_failure => {}
-        _ => {
-            return Err(UsageError(
-                "check-olean accepts exactly one input path, or several module-set roots with --continue".to_owned(),
-            ));
-        }
-    }
     if provisional_jobs.is_some() && !provisional {
         return Err(UsageError(
             "--provisional-jobs requires --provisional".to_owned(),
@@ -1395,17 +1406,6 @@ fn parse_check_olean(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usa
     if progress && !continue_on_failure {
         return Err(UsageError(
             "--progress streams per-module rows, so it requires --continue".to_owned(),
-        ));
-    }
-    if jobs.is_some() && !continue_on_failure {
-        return Err(UsageError(
-            "--jobs schedules per-module checks, so it requires --continue".to_owned(),
-        ));
-    }
-    if max_steps.is_some() && !continue_on_failure {
-        return Err(UsageError(
-            "--max-steps overrides the frontier execution budget, so it requires --continue"
-                .to_owned(),
         ));
     }
     let jobs = jobs.unwrap_or(std::num::NonZeroUsize::MIN);
@@ -2190,6 +2190,8 @@ fn parse_lean_command(
     let mut stdin_source = false;
     let mut source_dependencies = false;
     let mut import_headers = false;
+    let mut olean_output = None;
+    let mut ilean_output = None;
     // Every ordinary Lean input imports Init. Keep the default admission
     // footprint to one council worker; -j/--threads opts into parallelism.
     let mut import_jobs = std::num::NonZeroUsize::MIN;
@@ -2202,9 +2204,15 @@ fn parse_lean_command(
             continue;
         }
         if options && (argument == "--run" || argument == "-r") {
-            if stdin_source || source_dependencies || import_headers || !paths.is_empty() {
+            if stdin_source
+                || source_dependencies
+                || import_headers
+                || olean_output.is_some()
+                || ilean_output.is_some()
+                || !paths.is_empty()
+            {
                 return Err(UsageError(
-                    "--run requires its own source path and cannot be combined with --stdin or --src-deps"
+                    "--run requires its own source path and cannot be combined with stdin, dependency, or artifact output modes"
                         .to_owned(),
                 ));
             }
@@ -2224,6 +2232,68 @@ fn parse_lean_command(
         }
         if options && vm_options.take(&argument, &mut arguments)? {
             continue;
+        }
+        if options {
+            let output = if argument == "-o" || argument == "--olean" {
+                Some(arguments.next().ok_or_else(|| {
+                    UsageError("--olean requires a following output path".to_owned())
+                })?)
+            } else {
+                argument.to_str().and_then(|argument| {
+                    argument
+                        .strip_prefix("--olean=")
+                        .or_else(|| {
+                            argument
+                                .strip_prefix("-o")
+                                .filter(|value| !value.is_empty())
+                        })
+                        .map(OsString::from)
+                })
+            };
+            if let Some(output) = output {
+                if output.is_empty() {
+                    return Err(UsageError(
+                        "--olean output path must not be empty".to_owned(),
+                    ));
+                }
+                if olean_output.replace(PathBuf::from(output)).is_some() {
+                    return Err(UsageError(
+                        "--olean may be supplied at most once".to_owned(),
+                    ));
+                }
+                continue;
+            }
+        }
+        if options {
+            let output = if argument == "-i" || argument == "--ilean" {
+                Some(arguments.next().ok_or_else(|| {
+                    UsageError("--ilean requires a following output path".to_owned())
+                })?)
+            } else {
+                argument.to_str().and_then(|argument| {
+                    argument
+                        .strip_prefix("--ilean=")
+                        .or_else(|| {
+                            argument
+                                .strip_prefix("-i")
+                                .filter(|value| !value.is_empty())
+                        })
+                        .map(OsString::from)
+                })
+            };
+            if let Some(output) = output {
+                if output.is_empty() {
+                    return Err(UsageError(
+                        "--ilean output path must not be empty".to_owned(),
+                    ));
+                }
+                if ilean_output.replace(PathBuf::from(output)).is_some() {
+                    return Err(UsageError(
+                        "--ilean may be supplied at most once".to_owned(),
+                    ));
+                }
+                continue;
+            }
         }
         if options {
             let threads = if argument == "-j" || argument == "--threads" {
@@ -2350,6 +2420,14 @@ fn parse_lean_command(
         paths.push(PathBuf::from(argument));
     }
 
+    if (olean_output.is_some() || ilean_output.is_some())
+        && (stdin_source || source_dependencies || import_headers)
+    {
+        return Err(UsageError(
+            "artifact output requires a source file and cannot be combined with dependency or stdin modes"
+                .to_owned(),
+        ));
+    }
     if import_headers {
         if vm_options.supplied() {
             return Err(UsageError(
@@ -2394,6 +2472,15 @@ fn parse_lean_command(
             ));
         }
         Ok(LeanCommand::SourceDependencies { path, max_bytes })
+    } else if olean_output.is_some() || ilean_output.is_some() {
+        Ok(LeanCommand::Compile {
+            path,
+            olean: olean_output,
+            ilean: ilean_output,
+            max_bytes,
+            import_jobs,
+            vm_limits: vm_options.limits,
+        })
     } else {
         Ok(LeanCommand::Source {
             path,
@@ -2556,8 +2643,12 @@ fn vm_value_kind_name(kind: fln::VmValueKind) -> String {
 }
 
 fn root_hex(root: fln::ContentRoot) -> String {
-    let mut rendered = String::with_capacity(64);
-    for byte in root.bytes() {
+    bytes_hex(root.bytes().as_ref())
+}
+
+fn bytes_hex(bytes: &[u8]) -> String {
+    let mut rendered = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
         rendered.push(char::from_digit(u32::from(byte >> 4), 16).expect("nibble < 16"));
         rendered.push(char::from_digit(u32::from(byte & 0x0f), 16).expect("nibble < 16"));
     }
@@ -2978,7 +3069,7 @@ fn execute_flbc_bytes(bytes: &[u8], max_bytes: usize, json: bool) -> Multiplexer
     )
 }
 
-fn read_current_toolchain_image() -> Result<Vec<u8>, BoundedReadFailure> {
+fn current_toolchain_image_path() -> Result<PathBuf, BoundedReadFailure> {
     // The v1 producer is registered only for Linux. `/proc/self/exe` keeps the
     // executing inode open even if the pathname returned by `current_exe` is
     // replaced concurrently, so the sidecar binds the producer that is actually
@@ -2990,7 +3081,15 @@ fn read_current_toolchain_image() -> Result<Vec<u8>, BoundedReadFailure> {
         subject: "current toolchain image",
         detail: error.to_string(),
     })?;
-    read_bounded(&path, TOOLCHAIN_IMAGE_MAX_BYTES, "current toolchain image")
+    Ok(path)
+}
+
+fn read_current_toolchain_image() -> Result<Vec<u8>, BoundedReadFailure> {
+    read_bounded(
+        &current_toolchain_image_path()?,
+        TOOLCHAIN_IMAGE_MAX_BYTES,
+        "current toolchain image",
+    )
 }
 
 fn run_flbc(
@@ -3350,7 +3449,12 @@ fn inspect_failure(error: OleanInspectFailure, json: bool) -> MultiplexerOutput 
     } else {
         format!("fln olean inspect: {detail}\n")
     };
-    MultiplexerOutput::failure(stderr, if class == "resource" { 3 } else { 1 })
+    let exit_code = if matches!(class, "resource" | "inconclusive") {
+        3
+    } else {
+        1
+    };
+    MultiplexerOutput::failure(stderr, exit_code)
 }
 
 fn inspect_olean(path: &Path, max_bytes: usize, json: bool, constants: bool) -> MultiplexerOutput {
@@ -4459,7 +4563,12 @@ fn olean_diff_failure(error: OleanDiffFailure, json: bool) -> MultiplexerOutput 
     } else {
         format!("fln olean diff: {class}: {}\n", detail.text())
     };
-    MultiplexerOutput::failure(stderr, if class == "resource" { 3 } else { 1 })
+    let exit_code = if matches!(class, "resource" | "inconclusive") {
+        3
+    } else {
+        1
+    };
+    MultiplexerOutput::failure(stderr, exit_code)
 }
 
 fn diff_olean_bytes(
@@ -5173,10 +5282,9 @@ fn admission_error_disposition(error: &fln::EngineAdmissionError) -> (&'static s
 
 fn check_olean_error_disposition(error: &fln::OleanCheckError) -> (&'static str, bool, u8) {
     match error {
-        fln::OleanCheckError::Decode(error) | fln::OleanCheckError::ModuleDecode { error, .. }
-            if error.is_resource_exhaustion() =>
-        {
-            ("resource", false, 3)
+        fln::OleanCheckError::Decode(error) | fln::OleanCheckError::ModuleDecode { error, .. } => {
+            let (class, code) = error.disposition();
+            (class, false, code)
         }
         fln::OleanCheckError::ModuleLimit { .. }
         | fln::OleanCheckError::TotalBytesLimit { .. }
@@ -5184,9 +5292,6 @@ fn check_olean_error_disposition(error: &fln::OleanCheckError) -> (&'static str,
         | fln::OleanCheckError::DependencyPresentationLimit { .. }
         | fln::OleanCheckError::AllocationFailure { .. }
         | fln::OleanCheckError::HostMemory { .. } => ("resource", false, 3),
-        fln::OleanCheckError::Decode(_) | fln::OleanCheckError::ModuleDecode { .. } => {
-            ("decode", false, 1)
-        }
         fln::OleanCheckError::EmptyModuleSet
         | fln::OleanCheckError::MissingCompanionParts { .. } => ("input", false, 1),
         fln::OleanCheckError::ImportsRequireResolver { .. } => ("unresolved-imports", false, 1),
@@ -7555,8 +7660,7 @@ fn check_olean_bytes(bytes: Vec<u8>, max_bytes: usize, json: bool) -> Multiplexe
         bytes,
         None,
         None,
-        max_bytes,
-        fln::VerificationPolicy::Release,
+        check_olean_limits(max_bytes, None, fln::VerificationPolicy::Release),
         json,
     )
 }
@@ -7565,10 +7669,10 @@ fn check_olean_part_bytes(
     bytes: Vec<u8>,
     server_bytes: Option<Vec<u8>>,
     private_bytes: Option<Vec<u8>>,
-    max_bytes: usize,
-    policy: fln::VerificationPolicy,
+    limits: fln::OleanCheckLimits,
     json: bool,
 ) -> MultiplexerOutput {
+    let policy = limits.admission.policy;
     let total_bytes = [
         Some(bytes.len()),
         server_bytes.as_ref().map(Vec::len),
@@ -7587,11 +7691,7 @@ fn check_olean_part_bytes(
                 server_bytes.as_deref(),
                 private_bytes.as_deref(),
                 &fln::KVMap::new(),
-                fln::OleanCheckLimits::new(
-                    max_bytes,
-                    fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES),
-                )
-                .with_policy(policy),
+                limits,
             ) {
                 Ok(fln::Outcome::Complete(checked)) => {
                     render_check_olean_success(total_bytes, &checked, policy, json)
@@ -9714,6 +9814,9 @@ fn add_module_set_roots(
     roots: &[PathBuf],
     max_bytes: usize,
 ) -> Result<Vec<NamedOleanBytes>, (&'static str, String)> {
+    if roots.is_empty() {
+        return Ok(modules);
+    }
     let module_bytes = |module: &NamedOleanBytes| {
         module.bytes.len()
             + module.server_bytes.as_ref().map_or(0, Vec::len)
@@ -9784,6 +9887,7 @@ fn add_module_set_roots(
 #[allow(clippy::too_many_arguments)]
 fn check_olean_module_frontier(
     modules: Vec<NamedOleanBytes>,
+    receipts: Option<PathBuf>,
     max_bytes: usize,
     max_steps: Option<u64>,
     policy: fln::VerificationPolicy,
@@ -9866,15 +9970,8 @@ fn check_olean_module_frontier(
                     let _ = stderr.flush();
                 }
             };
-            let mut budget = fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES);
-            if let Some(steps) = max_steps {
-                budget.steps = steps;
-            }
-            let limits = fln::OleanCheckLimits::new(max_bytes, budget).with_policy(policy);
-            let frontier_jobs = fln::OleanFrontierJobs {
-                threads: jobs,
-                worker_stack_bytes: OLEAN_CHECK_KERNEL_STACK_BYTES,
-            };
+            let limits = check_olean_limits(max_bytes, max_steps, policy);
+            let frontier_jobs = check_olean_jobs(jobs);
             if let Some(cap) = provisional {
                 let mut phase2_stream = |completed: usize,
                                          total: usize,
@@ -9914,7 +10011,22 @@ fn check_olean_module_frontier(
                     &mut stream,
                     Some(&mut phase2_stream),
                 ) {
-                    Ok(frontier) => render_check_olean_provisional_frontier(&frontier, json),
+                    Ok(frontier) => {
+                        if frontier.has_phase2_rows {
+                            return render_check_olean_provisional_frontier(&frontier, json, None);
+                        }
+                        with_frontier_receipts(
+                            receipts.as_deref(),
+                            &modules,
+                            limits,
+                            frontier.policy_summary,
+                            &frontier.phase1_rows,
+                            json,
+                            |written| {
+                                render_check_olean_provisional_frontier(&frontier, json, written)
+                            },
+                        )
+                    }
                     Err(error) => {
                         let (class, authority, exit_code) = check_olean_error_disposition(&error);
                         check_olean_failure_with_policy(
@@ -9935,7 +10047,15 @@ fn check_olean_module_frontier(
                     frontier_jobs,
                     &mut stream,
                 ) {
-                    Ok(frontier) => render_check_olean_frontier(&frontier, json),
+                    Ok(frontier) => with_frontier_receipts(
+                        receipts.as_deref(),
+                        &modules,
+                        limits,
+                        frontier.policy_summary,
+                        &frontier.rows,
+                        json,
+                        |written| render_check_olean_frontier(&frontier, json, written),
+                    ),
                     Err(error) => {
                         let (class, authority, exit_code) = check_olean_error_disposition(&error);
                         check_olean_failure_with_policy(
@@ -10145,6 +10265,7 @@ fn frontier_row_fields(row: &fln::OleanFrontierRow) -> FrontierRowFields {
 fn render_check_olean_frontier<E>(
     frontier: &fln::OleanFrontier<E>,
     json: bool,
+    written: Option<&WrittenReceiptSet>,
 ) -> MultiplexerOutput {
     let (mut accepted, mut failed, mut inconclusive, mut faulted, mut blocked) = (0, 0, 0, 0, 0);
     let mut declarations = 0_usize;
@@ -10279,12 +10400,15 @@ fn render_check_olean_frontier<E>(
         "council modules: {accepted}/{total} accepted, {declarations} declarations; {failed} failed, {inconclusive} inconclusive, {faulted} internal-fault, {blocked} blocked"
     );
     let output = if json {
+        let receipts = written.map_or_else(String::new, |set| {
+            format!(",\"receipts\":{}", set.summary_json())
+        });
         format!(
             concat!(
                 "{{\"schema\":{},\"outcome\":{},\"authority\":{},\"trust\":\"recheck\",",
                 "\"policy\":{},\"policySchema\":{},\"attestable\":{},\"g1Eligible\":{},\"checkerPolicy\":{},",
                 "\"modules\":{},\"accepted\":{},\"failed\":{},\"inconclusive\":{},\"internalFault\":{},",
-                "\"blocked\":{},\"acceptedDeclarations\":{},\"topMemoryRows\":[{}],\"rows\":[{}]}}\n"
+                "\"blocked\":{},\"acceptedDeclarations\":{},\"topMemoryRows\":[{}],\"rows\":[{}]{}}}\n"
             ),
             json_string(CHECK_OLEAN_FRONTIER_SCHEMA),
             json_string(if exit_code == 0 {
@@ -10307,12 +10431,14 @@ fn render_check_olean_frontier<E>(
             declarations,
             top_memory_json.join(","),
             rows.join(","),
+            receipts,
         )
     } else {
         format!(
-            "fln check-olean --continue: {summary}\n{}{}\n",
+            "fln check-olean --continue: {summary}\n{}{}\n{}",
             checker_policy_summary_human(policy_summary),
-            lines.join("\n")
+            lines.join("\n"),
+            written.map_or_else(String::new, WrittenReceiptSet::human_line),
         )
     };
     if exit_code == 0 {
@@ -10337,6 +10463,7 @@ fn json_name_array(names: &[fln::Name]) -> String {
 fn render_check_olean_provisional_frontier<E>(
     frontier: &fln::ProvisionalFrontier<E>,
     json: bool,
+    written: Option<&WrittenReceiptSet>,
 ) -> MultiplexerOutput {
     let counts = frontier.counts();
     let authority = frontier.is_authoritative();
@@ -10620,6 +10747,9 @@ fn render_check_olean_provisional_frontier<E>(
         authority,
     );
     let output = if json {
+        let receipts = written.map_or_else(String::new, |set| {
+            format!(",\"receipts\":{}", set.summary_json())
+        });
         format!(
             concat!(
                 "{{\"schema\":{},\"outcome\":{},\"provisional\":true,\"authority\":{},\"trust\":\"recheck\",",
@@ -10628,7 +10758,7 @@ fn render_check_olean_provisional_frontier<E>(
                 "\"inconclusive\":{},\"internalFault\":{},\"blocked\":{},",
                 "\"acceptedDeclarations\":{},\"acceptedUnderAssumptionsDeclarations\":{},",
                 "\"eligibleBlocked\":{},\"ineligibleBlocked\":{},\"eligibleModules\":{},\"ineligibleModules\":{},",
-                "\"topMemoryRows\":[{}],\"roots\":[{}],\"rows\":[{}]}}\n"
+                "\"topMemoryRows\":[{}],\"roots\":[{}],\"rows\":[{}]{}}}\n"
             ),
             json_string(CHECK_OLEAN_FRONTIER_SCHEMA),
             json_string(if exit_code == 0 {
@@ -10658,12 +10788,14 @@ fn render_check_olean_provisional_frontier<E>(
             top_memory_json.join(","),
             roots_json.join(","),
             rows_json.join(","),
+            receipts,
         )
     } else {
         format!(
-            "fln check-olean --continue --provisional: {summary}\n{}{}\n",
+            "fln check-olean --continue --provisional: {summary}\n{}{}\n{}",
             checker_policy_summary_human(policy_summary),
-            lines.join("\n")
+            lines.join("\n"),
+            written.map_or_else(String::new, WrittenReceiptSet::human_line),
         )
     };
     if exit_code == 0 {
@@ -10677,13 +10809,33 @@ fn render_check_olean_provisional_frontier<E>(
     }
 }
 
+fn check_olean_limits(
+    max_bytes: usize,
+    max_steps: Option<u64>,
+    policy: fln::VerificationPolicy,
+) -> fln::OleanCheckLimits {
+    let mut budget = fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES);
+    if let Some(steps) = max_steps {
+        budget.steps = steps;
+    }
+    fln::OleanCheckLimits::new(max_bytes, budget).with_policy(policy)
+}
+
+fn check_olean_jobs(threads: std::num::NonZeroUsize) -> fln::OleanFrontierJobs {
+    fln::OleanFrontierJobs {
+        threads,
+        worker_stack_bytes: OLEAN_CHECK_KERNEL_STACK_BYTES,
+    }
+}
+
 fn check_olean_module_bytes(
     modules: Vec<NamedOleanBytes>,
-    max_bytes: usize,
-    policy: fln::VerificationPolicy,
+    limits: fln::OleanCheckLimits,
+    jobs: fln::OleanFrontierJobs,
     json: bool,
     receipts_path: Option<PathBuf>,
 ) -> MultiplexerOutput {
+    let policy = limits.admission.policy;
     let total_bytes = modules.iter().fold(0_usize, |total, module| {
         [
             Some(module.bytes.len()),
@@ -10708,18 +10860,16 @@ fn check_olean_module_bytes(
                 })
                 .collect();
             let engine = fln::Engine::from_environment(fln::Environment::new());
-            match engine.check_olean_modules(
+            match engine.check_olean_modules_scheduled(
                 &inputs,
                 &fln::KVMap::new(),
-                fln::OleanCheckLimits::new(
-                    max_bytes,
-                    fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES),
-                )
-                .with_policy(policy),
+                limits,
+                jobs,
+                None,
             ) {
                 Ok(fln::Outcome::Complete(checked)) => {
                     let written = match receipts_path {
-                        Some(path) => match write_receipt_set(&path, &modules, &checked, policy) {
+                        Some(path) => match write_receipt_set(&path, &modules, &checked, limits) {
                             Ok(written) => Some(written),
                             Err(error) => {
                                 let (class, exit_code) = error.disposition();
@@ -10820,16 +10970,6 @@ fn check_olean(
             1,
         );
     };
-    if continue_on_failure && receipts.is_some() {
-        return check_olean_failure_with_policy(
-            "input",
-            "--continue reports a per-module frontier, which is not a complete checked set, so it writes no receipt set; drop --receipts",
-            false,
-            Some(policy),
-            json,
-            1,
-        );
-    }
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) => {
@@ -10847,6 +10987,16 @@ fn check_olean(
         return check_olean_failure_with_policy(
             "input",
             &format!("refusing symlink {} as a check root", path.display()),
+            false,
+            Some(policy),
+            json,
+            1,
+        );
+    }
+    if !metadata.is_dir() && (!extra_roots.is_empty() || jobs.get() > 1) {
+        return check_olean_failure_with_policy(
+            "input",
+            "multiple roots or parallel jobs require directory inputs",
             false,
             Some(policy),
             json,
@@ -10883,22 +11033,23 @@ fn check_olean(
                 );
             }
         };
+        let modules = match add_module_set_roots(modules, extra_roots, max_bytes) {
+            Ok(modules) => modules,
+            Err((class, detail)) => {
+                return check_olean_failure_with_policy(
+                    class,
+                    &detail,
+                    false,
+                    Some(policy),
+                    json,
+                    if class == "resource" { 3 } else { 1 },
+                );
+            }
+        };
         if continue_on_failure {
-            let modules = match add_module_set_roots(modules, extra_roots, max_bytes) {
-                Ok(modules) => modules,
-                Err((class, detail)) => {
-                    return check_olean_failure_with_policy(
-                        class,
-                        &detail,
-                        false,
-                        Some(policy),
-                        json,
-                        if class == "resource" { 3 } else { 1 },
-                    );
-                }
-            };
             return check_olean_module_frontier(
                 modules,
+                receipts.map(Path::to_path_buf),
                 max_bytes,
                 max_steps,
                 policy,
@@ -10910,8 +11061,8 @@ fn check_olean(
         }
         return check_olean_module_bytes(
             modules,
-            max_bytes,
-            policy,
+            check_olean_limits(max_bytes, max_steps, policy),
+            check_olean_jobs(jobs),
             json,
             receipts.map(Path::to_path_buf),
         );
@@ -10995,12 +11146,18 @@ fn check_olean(
             );
         }
     };
-    check_olean_part_bytes(bytes, server_bytes, private_bytes, max_bytes, policy, json)
+    check_olean_part_bytes(
+        bytes,
+        server_bytes,
+        private_bytes,
+        check_olean_limits(max_bytes, max_steps, policy),
+        json,
+    )
 }
 
 // ---- trust surfaces: identity, audit --tcb, why-trusts, run receipts -----
 
-const RECEIPT_SET_SCHEMA: &str = "fln.check-olean.run-receipt/1";
+const RECEIPT_SET_SCHEMA: &str = "fln.check-olean.run-receipt/3";
 const AUDIT_TCB_SCHEMA: &str = "fln.audit-tcb/1";
 const WHY_TRUSTS_SCHEMA: &str = "fln.why-trusts/1";
 const IDENTITY_SCHEMA: &str = "fln.identity/1";
@@ -11599,14 +11756,14 @@ impl TrustSurfaceError {
     const fn class(&self) -> &'static str {
         match self {
             Self::Read(error) => error.class(),
-            Self::Decode { error, .. } if error.is_resource_exhaustion() => "resource",
-            Self::Decode { .. } | Self::MissingImports { .. } => "decode",
+            Self::Decode { error, .. } => error.disposition().0,
+            Self::MissingImports { .. } => "decode",
             Self::DuplicateModule(_) | Self::EmptySet | Self::ConstantNotFound(_) => "input",
         }
     }
     fn exit_code(&self) -> u8 {
         match self.class() {
-            "resource" => 3,
+            "resource" | "inconclusive" => 3,
             _ => 1,
         }
     }
@@ -12172,7 +12329,61 @@ fn receipt_u64(buffer: &mut Vec<u8>, value: u64) {
     buffer.extend_from_slice(&value.to_le_bytes());
 }
 
+/// Commit to the roles, presence, lengths, and bytes of all three module parts.
+/// Hash in place so a receipt does not allocate a second copy of a large artifact.
+fn receipt_artifact_root(module: &NamedOleanBytes) -> Digest {
+    let mut hasher = DomainHasher::new(Domain::ArtifactClosureComponent);
+    hasher.update(b"fln.check-olean.module-parts/1");
+    for part in [
+        Some(module.bytes.as_slice()),
+        module.server_bytes.as_deref(),
+        module.private_bytes.as_deref(),
+    ] {
+        match part {
+            Some(bytes) => {
+                hasher.update(&[1]);
+                hasher.update(&(bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+    }
+    hasher.finalize()
+}
+
+/// Stream the running executable into the artifact-product domain. Debug binaries
+/// can exceed the in-memory image budget used by the product sidecar producer.
+fn receipt_executable_digest() -> Result<Digest, ReceiptWriteError> {
+    let path = current_toolchain_image_path().map_err(|error| ReceiptWriteError::Input {
+        detail: error.to_string(),
+    })?;
+    let read_error = |error| ReceiptWriteError::Resource {
+        detail: format!(
+            "could not read the checking executable {}: {error}",
+            path.display()
+        ),
+    };
+    let mut image = std::fs::File::open(path.as_path()).map_err(read_error)?;
+    let mut hasher = DomainHasher::new(Domain::ArtifactProduct);
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        match image.read(&mut buffer) {
+            Ok(0) => return Ok(hasher.finalize()),
+            Ok(read) => {
+                hasher.update(&buffer[..read]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(read_error(error)),
+        }
+    }
+}
+
+const FRONTIER_RECEIPT_SCHEMA: &str = "fln.check-olean.frontier-receipt/1";
+
 struct WrittenReceiptSet {
+    schema: &'static str,
     path: PathBuf,
     policy: fln::VerificationPolicy,
     attestable: bool,
@@ -12184,8 +12395,9 @@ struct WrittenReceiptSet {
 impl WrittenReceiptSet {
     fn summary_json(&self) -> String {
         format!(
-            "{{\"path\":{},\"policy\":{},\"policySchema\":{},\"attestable\":{},\"g1Eligible\":{},\"moduleRows\":{},\"declarationsChecked\":{},\"chain\":{}}}",
+            "{{\"path\":{},\"schema\":{},\"policy\":{},\"policySchema\":{},\"attestable\":{},\"g1Eligible\":{},\"moduleRows\":{},\"declarationsChecked\":{},\"chain\":{}}}",
             json_string(&self.path.to_string_lossy()),
+            json_string(self.schema),
             json_string(self.policy.as_str()),
             json_string(fln::CHECKER_POLICY_SCHEMA),
             self.attestable,
@@ -12197,8 +12409,13 @@ impl WrittenReceiptSet {
     }
 
     fn human_line(&self) -> String {
+        let prefix = if self.schema == FRONTIER_RECEIPT_SCHEMA {
+            "per-module frontier "
+        } else {
+            ""
+        };
         format!(
-            "receipts: policy={} (attestable={}), {} module rows, {} declarations checked, chained to {}, written to {}\n",
+            "{prefix}receipts: policy={} (attestable={}), {} module rows, {} declarations checked, chained to {}, written to {}\n",
             self.policy.as_str(),
             if self.attestable { "yes" } else { "no" },
             self.module_rows,
@@ -12217,16 +12434,119 @@ impl WrittenReceiptSet {
 /// receipt file byte-for-byte; wall-clock timing belongs to the caller's
 /// telemetry, not to a verifiable chain. Every row binds the active plan §8.3c
 /// verification policy and attestability into the hash chain. The set is
-/// published no-clobber via a sibling partial file and one rename.
+/// bound to the checking executable and the actual kernel and input limits, then
+/// atomically published without replacing any existing destination.
 fn write_receipt_set(
     path: &Path,
     modules: &[NamedOleanBytes],
     checked: &fln::CheckedOleanSet,
-    policy: fln::VerificationPolicy,
+    limits: fln::OleanCheckLimits,
 ) -> Result<WrittenReceiptSet, ReceiptWriteError> {
+    let policy = limits.admission.policy;
     if checked.engine.environment().has_assumptions() {
         return Err(ReceiptWriteError::Input {
             detail: "refusing to write receipts from an assumption-bearing environment".to_owned(),
+        });
+    }
+    let rows = checked.modules.iter().map(|module| {
+        let mut grounds = BTreeMap::new();
+        for declaration in &module.declarations {
+            let label = match declaration.checker {
+                Some(agreement) => checker_ground_name(agreement.ground),
+                None => "policy-skipped",
+            };
+            *grounds.entry(label).or_insert(0) += 1;
+        }
+        (
+            &module.name,
+            ReceiptModule {
+                declarations: module.declarations.len(),
+                summary: module.policy_summary(policy),
+                grounds: Some(grounds),
+            },
+        )
+    });
+    write_receipt_rows(
+        path,
+        modules,
+        limits,
+        checked.policy_summary(policy),
+        rows.collect(),
+        RECEIPT_SET_SCHEMA,
+    )
+}
+
+struct ReceiptModule {
+    declarations: usize,
+    summary: fln::CheckerPolicySummary,
+    // The row-only frontier retains checker selection but drops per-declaration grounds.
+    grounds: Option<BTreeMap<&'static str, usize>>,
+}
+
+/// Retain only unconditional Phase-1 observations. A frontier can accept two
+/// independent modules that declare incompatible constants under the same name.
+/// Its receipt speaks only for each module checked in its own import closure.
+fn with_frontier_receipts(
+    path: Option<&Path>,
+    modules: &[NamedOleanBytes],
+    limits: fln::OleanCheckLimits,
+    summary: fln::CheckerPolicySummary,
+    phase1_rows: &[fln::OleanFrontierRow],
+    json: bool,
+    render: impl FnOnce(Option<&WrittenReceiptSet>) -> MultiplexerOutput,
+) -> MultiplexerOutput {
+    let Some(path) = path else {
+        return render(None);
+    };
+    let mut rows = BTreeMap::new();
+    for row in phase1_rows {
+        let fln::OleanModuleVerdict::Accepted { declarations } = &row.verdict else {
+            return render(None);
+        };
+        rows.insert(
+            &row.name,
+            ReceiptModule {
+                declarations: *declarations,
+                summary: row.policy_summary,
+                grounds: None,
+            },
+        );
+    }
+    match write_receipt_rows(
+        path,
+        modules,
+        limits,
+        summary,
+        rows,
+        FRONTIER_RECEIPT_SCHEMA,
+    ) {
+        Ok(written) => render(Some(&written)),
+        Err(error) => {
+            let (class, code) = error.disposition();
+            check_olean_failure_with_policy(
+                class,
+                &error.to_string(),
+                false,
+                Some(limits.admission.policy),
+                json,
+                code,
+            )
+        }
+    }
+}
+
+fn write_receipt_rows(
+    path: &Path,
+    modules: &[NamedOleanBytes],
+    limits: fln::OleanCheckLimits,
+    set_policy_summary: fln::CheckerPolicySummary,
+    mut rows: BTreeMap<&fln::Name, ReceiptModule>,
+    schema: &'static str,
+) -> Result<WrittenReceiptSet, ReceiptWriteError> {
+    let policy = limits.admission.policy;
+    if rows.len() != modules.len() {
+        return Err(ReceiptWriteError::Input {
+            detail: "input and completed receipt module counts differ".to_owned(),
         });
     }
     if path.exists() {
@@ -12253,12 +12573,15 @@ fn write_receipt_set(
     let mut jsonl = String::new();
     let mut prev = [0u8; 32];
     let mut declarations_checked = 0_usize;
-    let set_policy_summary = checked.policy_summary(policy);
-    for module in modules {
-        let Some(checked_module) = checked
-            .modules
-            .iter()
-            .find(|checked| checked.name == module.name)
+    // Canonical name order makes root argument order and worker scheduling immaterial.
+    let mut ordered: Vec<_> = modules.iter().collect();
+    ordered.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    for module in ordered {
+        let Some(ReceiptModule {
+            declarations,
+            summary: module_policy_summary,
+            grounds,
+        }) = rows.remove(&module.name)
         else {
             return Err(ReceiptWriteError::Input {
                 detail: format!(
@@ -12267,46 +12590,28 @@ fn write_receipt_set(
                 ),
             });
         };
-        let module_policy_summary = checked_module.policy_summary(policy);
-        let mut grounds: BTreeMap<&'static str, usize> = BTreeMap::new();
-        for declaration in &checked_module.declarations {
-            let label = match declaration.checker {
-                Some(agreement) => checker_ground_name(agreement.ground),
-                None => "policy-skipped",
-            };
-            *grounds.entry(label).or_insert(0) += 1;
-        }
-        declarations_checked += checked_module.declarations.len();
-
-        let mut artifact_canon = Vec::new();
-        receipt_field(
-            &mut artifact_canon,
-            module.name.to_display_string().as_bytes(),
-        );
-        receipt_field(&mut artifact_canon, &module.bytes);
-        if let Some(server) = &module.server_bytes {
-            receipt_field(&mut artifact_canon, server);
-        }
-        if let Some(private) = &module.private_bytes {
-            receipt_field(&mut artifact_canon, private);
-        }
-        let artifact_root = domain_hash(Domain::ArtifactClosureComponent, &artifact_canon);
+        declarations_checked += declarations;
+        let artifact_root = receipt_artifact_root(module);
 
         let mut canon = Vec::new();
+        if schema == FRONTIER_RECEIPT_SCHEMA {
+            receipt_field(&mut canon, schema.as_bytes());
+        }
         receipt_u64(&mut canon, 1); // row kind: module
         receipt_field(&mut canon, prev.as_slice());
         receipt_field(&mut canon, policy.as_str().as_bytes());
         receipt_u64(&mut canon, u64::from(policy.is_attestable()));
-        receipt_field(&mut canon, module.name.to_display_string().as_bytes());
+        let canonical_name = module.name.to_canonical_bytes();
+        receipt_field(&mut canon, &canonical_name);
         receipt_field(&mut canon, artifact_root.to_hex().as_bytes());
-        receipt_u64(&mut canon, checked_module.declarations.len() as u64);
+        receipt_u64(&mut canon, declarations as u64);
         receipt_u64(&mut canon, module_policy_summary.checker_selected);
         receipt_u64(&mut canon, module_policy_summary.checker_skipped);
         receipt_field(
             &mut canon,
             module_policy_summary.selection_digest.to_hex().as_bytes(),
         );
-        for (ground, count) in &grounds {
+        for (ground, count) in grounds.iter().flatten() {
             receipt_field(&mut canon, ground.as_bytes());
             receipt_u64(&mut canon, *count as u64);
         }
@@ -12314,22 +12619,29 @@ fn write_receipt_set(
             .update(&canon)
             .finalize();
 
-        let grounds_json = grounds
-            .iter()
-            .map(|(ground, count)| format!("{}:{}", json_string(ground), count))
-            .collect::<Vec<_>>()
-            .join(",");
+        let grounds_json = grounds.map_or_else(
+            || "null".to_owned(),
+            |grounds| {
+                let items = grounds
+                    .iter()
+                    .map(|(ground, count)| format!("{}:{}", json_string(ground), count))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{{{items}}}")
+            },
+        );
         jsonl.push_str(&format!(
-            "{{\"schema\":{schema},\"kind\":\"module\",\"prev\":\"{prev}\",\"policy\":{policy},\"policySchema\":{policy_schema},\"attestable\":{attestable},\"g1Eligible\":{g1_eligible},\"module\":{module},\"artifactRoot\":\"{root}\",\"declarationsChecked\":{decls},\"checkerPolicy\":{checker_policy},\"agreementGrounds\":{{{grounds}}},\"rowHash\":\"{hash}\"}}\n",
-            schema = json_string(RECEIPT_SET_SCHEMA),
+            "{{\"schema\":{schema},\"kind\":\"module\",\"prev\":\"{prev}\",\"policy\":{policy},\"policySchema\":{policy_schema},\"attestable\":{attestable},\"g1Eligible\":{g1_eligible},\"module\":{module},\"moduleNameCanonicalHex\":\"{name_bytes}\",\"artifactRoot\":\"{root}\",\"declarationsChecked\":{decls},\"checkerPolicy\":{checker_policy},\"agreementGrounds\":{grounds},\"rowHash\":\"{hash}\"}}\n",
+            schema = json_string(schema),
             prev = Digest(prev).to_hex(),
             policy = json_string(policy.as_str()),
             policy_schema = json_string(fln::CHECKER_POLICY_SCHEMA),
             attestable = policy.is_attestable(),
             g1_eligible = policy.is_g1_eligible(),
             module = json_string(&module.name.to_display_string()),
+            name_bytes = bytes_hex(&canonical_name),
             root = artifact_root.to_hex(),
-            decls = checked_module.declarations.len(),
+            decls = declarations,
             checker_policy = checker_policy_summary_json(&module_policy_summary),
             grounds = grounds_json,
             hash = row_hash.to_hex(),
@@ -12337,7 +12649,15 @@ fn write_receipt_set(
         prev = row_hash.0;
     }
 
+    let executable = receipt_executable_digest()?;
+    let kernel = limits.admission.kernel;
     let mut summary_canon = Vec::new();
+    receipt_field(&mut summary_canon, schema.as_bytes());
+    receipt_field(&mut summary_canon, fln::CHECKER_POLICY_SCHEMA.as_bytes());
+    receipt_field(&mut summary_canon, &executable.0);
+    receipt_u64(&mut summary_canon, kernel.steps);
+    receipt_u64(&mut summary_canon, u64::from(kernel.depth));
+    receipt_u64(&mut summary_canon, limits.max_total_bytes as u64);
     receipt_u64(&mut summary_canon, 2); // row kind: summary
     receipt_field(&mut summary_canon, prev.as_slice());
     receipt_field(&mut summary_canon, policy.as_str().as_bytes());
@@ -12353,9 +12673,19 @@ fn write_receipt_set(
     let chain = DomainHasher::new(Domain::TransparencyLeaf)
         .update(&summary_canon)
         .finalize();
+    let scope = if schema == FRONTIER_RECEIPT_SCHEMA {
+        "per-module-import-closure"
+    } else {
+        "combined-environment"
+    };
     jsonl.push_str(&format!(
-        "{{\"schema\":{},\"kind\":\"summary\",\"prev\":\"{}\",\"policy\":{},\"policySchema\":{},\"attestable\":{},\"g1Eligible\":{},\"moduleRows\":{},\"declarationsChecked\":{},\"checkerPolicy\":{},\"chain\":\"{}\"}}\n",
-        json_string(RECEIPT_SET_SCHEMA),
+        "{{\"schema\":{},\"kind\":\"summary\",\"scope\":{},\"executableDigest\":\"{}\",\"kernelSteps\":{},\"kernelDepth\":{},\"maxTotalBytes\":{},\"prev\":\"{}\",\"policy\":{},\"policySchema\":{},\"attestable\":{},\"g1Eligible\":{},\"moduleRows\":{},\"declarationsChecked\":{},\"checkerPolicy\":{},\"chain\":\"{}\"}}\n",
+        json_string(schema),
+        json_string(scope),
+        executable.to_hex(),
+        kernel.steps,
+        kernel.depth,
+        limits.max_total_bytes,
         Digest(prev).to_hex(),
         json_string(policy.as_str()),
         json_string(fln::CHECKER_POLICY_SCHEMA),
@@ -12367,17 +12697,22 @@ fn write_receipt_set(
         chain.to_hex(),
     ));
 
-    let partial = path.with_extension("fln-receipts-partial");
-    std::fs::write(&partial, jsonl).map_err(|error| ReceiptWriteError::Resource {
-        detail: format!("could not write {}: {error}", partial.display()),
+    fln::publish_file_atomic_new(jsonl.as_bytes(), path).map_err(|error| {
+        if error.primary_io_error_kind() == Some(std::io::ErrorKind::AlreadyExists) {
+            ReceiptWriteError::Input {
+                detail: format!(
+                    "refusing to overwrite existing receipt set {}",
+                    path.display()
+                ),
+            }
+        } else {
+            ReceiptWriteError::Resource {
+                detail: format!("could not publish {}: {error}", path.display()),
+            }
+        }
     })?;
-    if let Err(error) = std::fs::rename(&partial, path) {
-        let _ = std::fs::remove_file(&partial);
-        return Err(ReceiptWriteError::Resource {
-            detail: format!("could not publish {}: {error}", path.display()),
-        });
-    }
     Ok(WrittenReceiptSet {
+        schema,
         path: path.to_path_buf(),
         policy,
         attestable: policy.is_attestable(),
@@ -12402,6 +12737,10 @@ impl SourcePresentation {
 #[derive(Debug)]
 enum SourcePublication {
     None,
+    LeanArtifacts {
+        olean: Option<PathBuf>,
+        ilean: Option<PathBuf>,
+    },
     Flbc {
         path: PathBuf,
         sidecar: Option<SourceSidecarPublication>,
@@ -13844,6 +14183,15 @@ where
     }
     let (emit_flbc, emit_sidecar, emit_olean_snapshot) = match &publication {
         SourcePublication::None => (None, None, None),
+        SourcePublication::LeanArtifacts { .. } => {
+            return source_failure(
+                "internal-fault",
+                "Lean module output requires its retained import context",
+                false,
+                presentation,
+                4,
+            );
+        }
         SourcePublication::Flbc { path, sidecar } => (
             Some(path.as_path()),
             sidecar
@@ -15895,6 +16243,21 @@ fn run_lean_with_optional_input(
             import_jobs,
             vm_limits,
         }) => run_lean_source(path, max_bytes, import_jobs, vm_limits),
+        Ok(LeanCommand::Compile {
+            path,
+            olean,
+            ilean,
+            max_bytes,
+            import_jobs,
+            vm_limits,
+        }) => source_check::compile_imported_lean(
+            &path,
+            olean,
+            ilean,
+            max_bytes,
+            import_jobs,
+            vm_limits,
+        ),
         Ok(LeanCommand::Run {
             path,
             arguments,
@@ -18130,6 +18493,53 @@ mod tests {
     }
 
     #[test]
+    fn independent_header_disagreement_is_inconclusive_across_olean_commands() {
+        use super::{
+            OleanDiffFailure, OleanInspectFailure, TrustSurfaceError,
+            check_olean_error_disposition, inspect_failure, olean_diff_failure,
+        };
+
+        for (part, class, code) in [
+            (None, "inconclusive", 3),
+            (Some(fln::OleanCompanionPart::Private), "decode", 1),
+        ] {
+            let raw = fln::OleanDecodeError::ModuleImportsMismatch { part };
+            let module = fln::Name::from_components(["Header"]);
+            for error in [
+                fln::OleanCheckError::Decode(raw.clone()),
+                fln::OleanCheckError::ModuleDecode {
+                    module,
+                    error: raw.clone(),
+                },
+            ] {
+                assert_eq!(check_olean_error_disposition(&error), (class, false, code));
+                assert_eq!(
+                    fln::capsule::CapsuleError::from(error).disposition(),
+                    (class, false, code)
+                );
+            }
+            let trust = TrustSurfaceError::Decode {
+                module: "Header".into(),
+                error: raw.clone(),
+            };
+            assert_eq!((trust.class(), trust.exit_code()), (class, code));
+            for out in [
+                inspect_failure(OleanInspectFailure::Decode(raw.clone()), true),
+                olean_diff_failure(
+                    OleanDiffFailure::Decode {
+                        side: "left",
+                        error: raw,
+                    },
+                    true,
+                ),
+            ] {
+                assert_eq!(out.exit_code, code);
+                assert!(out.stderr.contains(&format!("\"class\":\"{class}\"")));
+            }
+        }
+    }
+
+    #[test]
     fn olean_diff_preserves_side_and_resource_failures_as_non_authority() {
         let mut corrupt = SECOND_PINNED_OLEAN.to_vec();
         corrupt[0] ^= 0xff;
@@ -18284,7 +18694,7 @@ mod tests {
                 rows: vec![row(verdict)],
                 policy_summary: fln::CheckerPolicySummary::empty(fln::VerificationPolicy::Release),
             };
-            let output = super::render_check_olean_frontier(&frontier, true);
+            let output = super::render_check_olean_frontier(&frontier, true, None);
             assert_eq!(output.exit_code, expected_exit);
             assert!(output.stdout.contains("\"modules\":1"));
             assert!(output.stdout.contains(expected_count));
@@ -18296,7 +18706,7 @@ mod tests {
             assert!(output.stdout.contains("\"attempt\":2,\"isolated\":true"));
             assert!(output.stdout.contains("\"elapsedMs\":10"));
             assert!(output.stdout.contains("\"elapsedMs\":20"));
-            let human = super::render_check_olean_frontier(&frontier, false);
+            let human = super::render_check_olean_frontier(&frontier, false, None);
             assert_eq!(human.exit_code, expected_exit);
             assert!(
                 human
@@ -18386,7 +18796,7 @@ mod tests {
                 }],
                 policy_summary: fln::CheckerPolicySummary::empty(fln::VerificationPolicy::Release),
             };
-            let output = super::render_check_olean_frontier(&frontier, true);
+            let output = super::render_check_olean_frontier(&frontier, true, None);
             assert_eq!(output.exit_code, exit_code);
             assert!(output.stdout.contains("\"modules\":1"));
             assert!(output.stdout.contains(count_text));
@@ -18406,7 +18816,7 @@ mod tests {
             if exit_code != 0 {
                 assert!(output.stdout.contains("\"accepted\":0"));
             }
-            let human = super::render_check_olean_frontier(&frontier, false);
+            let human = super::render_check_olean_frontier(&frontier, false, None);
             assert_eq!(human.exit_code, exit_code);
             assert!(
                 human
@@ -18461,7 +18871,7 @@ mod tests {
             rows,
             policy_summary: fln::CheckerPolicySummary::empty(fln::VerificationPolicy::Release),
         };
-        let json_out = super::render_check_olean_frontier(&frontier, true);
+        let json_out = super::render_check_olean_frontier(&frontier, true, None);
         assert_eq!(json_out.exit_code, 3);
         assert!(json_out.stdout.contains("\"modules\":25"));
         assert!(json_out.stdout.contains("\"accepted\":24"));
@@ -18486,7 +18896,7 @@ mod tests {
         assert!(top_section.contains("\"module\":\"Mod05\""));
         assert!(!top_section.contains("\"module\":\"Mod04\""));
 
-        let human_out = super::render_check_olean_frontier(&frontier, false);
+        let human_out = super::render_check_olean_frontier(&frontier, false, None);
         assert_eq!(human_out.exit_code, 3);
         assert!(
             human_out
@@ -18542,15 +18952,11 @@ mod tests {
         assert!(missing.stderr.contains("check-olean requires PATH"));
         let extra = run([
             OsString::from("check-olean"),
-            OsString::from("first.olean"),
+            repository_path("tribunal/fixtures/c3/Init.BinderNameHint.olean").into_os_string(),
             OsString::from("second.olean"),
         ]);
-        assert_eq!(extra.exit_code, 2);
-        assert!(
-            extra
-                .stderr
-                .contains("check-olean accepts exactly one input path")
-        );
+        assert_eq!(extra.exit_code, 1);
+        assert!(extra.stderr.contains("require directory inputs"));
     }
 
     #[test]
@@ -18580,8 +18986,8 @@ mod tests {
                     private_bytes: None,
                 },
             ],
-            total,
-            fln::VerificationPolicy::Release,
+            super::check_olean_limits(total, None, fln::VerificationPolicy::Release),
+            fln::OleanFrontierJobs::SERIAL,
             true,
             None,
         );
@@ -20693,6 +21099,23 @@ mod tests {
     }
 
     #[test]
+    fn receipt_artifact_roots_distinguish_companion_roles_and_absence() {
+        let mut module = NamedOleanBytes {
+            name: fln::Name::from_components(["Fixture"]),
+            bytes: vec![1],
+            server_bytes: Some(vec![2]),
+            private_bytes: None,
+        };
+        let server = super::receipt_artifact_root(&module);
+        module.private_bytes = module.server_bytes.take();
+        assert_ne!(server, super::receipt_artifact_root(&module));
+        module.private_bytes = None;
+        let absent = super::receipt_artifact_root(&module);
+        module.private_bytes = Some(Vec::new());
+        assert_ne!(absent, super::receipt_artifact_root(&module));
+    }
+
+    #[test]
     fn check_olean_receipts_chain_and_refuse_overwrite() {
         let base_name = fln::Name::from_components(["Fixture", "RcptBase"]);
         let child_name = fln::Name::from_components(["Fixture", "RcptChild"]);
@@ -20721,8 +21144,8 @@ mod tests {
                     private_bytes: None,
                 },
             ],
-            total,
-            fln::VerificationPolicy::Release,
+            super::check_olean_limits(total, None, fln::VerificationPolicy::Release),
+            fln::OleanFrontierJobs::SERIAL,
             false,
             Some(receipts.clone()),
         );
@@ -20756,6 +21179,11 @@ mod tests {
             "row two must chain to row one"
         );
         assert!(lines[2].contains("\"kind\":\"summary\""));
+        assert!(lines[2].contains("\"executableDigest\":\""));
+        assert!(lines[2].contains(&format!("\"maxTotalBytes\":{total},")));
+        let budget = fln::Budget::for_stack_bytes(super::OLEAN_CHECK_KERNEL_STACK_BYTES);
+        assert!(lines[2].contains(&format!("\"kernelSteps\":{},", budget.steps)));
+        assert!(lines[2].contains(&format!("\"kernelDepth\":{},", budget.depth)));
         assert!(lines[2].contains(&format!("\"prev\":\"{}\"", row_hash(lines[1]))));
         assert!(lines.iter().all(|line| line.contains(RECEIPT_SET_SCHEMA)));
 
@@ -20779,8 +21207,8 @@ mod tests {
                     private_bytes: None,
                 },
             ],
-            total,
-            fln::VerificationPolicy::Release,
+            super::check_olean_limits(total, None, fln::VerificationPolicy::Release),
+            fln::OleanFrontierJobs::SERIAL,
             true,
             Some(receipts),
         );
@@ -20825,7 +21253,7 @@ mod tests {
             row.detail.text()
         );
 
-        let rendered = super::render_check_olean_frontier(&frontier, true);
+        let rendered = super::render_check_olean_frontier(&frontier, true, None);
         assert_eq!(rendered.exit_code, 3, "{}", rendered.stdout);
         assert!(
             rendered.stdout.contains("\"failed\":0,\"inconclusive\":1,"),
@@ -20882,7 +21310,7 @@ mod tests {
                 private_bytes: None,
             }],
             &checked,
-            fln::VerificationPolicy::Release,
+            limits,
         ) {
             Err(err) => err,
             Ok(_) => panic!("writer must refuse assumption-bearing environments"),

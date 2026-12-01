@@ -245,6 +245,9 @@ pub enum TacticError {
     /// order the pin's simplifier visits terms and selects rules, which is modeled here only
     /// for the named fragment. Never caught by `first`/`try`: the pin's tactic succeeds.
     SimpSuggestionUnsupported(&'static str),
+    /// A named simp set requires an execution phase this engine does not yet
+    /// reproduce. Never caught by `first`/`try`: the pin may succeed there.
+    SimpSetUnsupported(&'static str),
     /// A simplification procedure's case this engine does not reproduce (`Nat.reducePow`'s
     /// warning above `exponentiation.threshold`, a decision without a `Decidable` instance).
     /// Never caught by `first`/`try`: the pin does something else there.
@@ -257,6 +260,10 @@ impl std::fmt::Display for TacticError {
             Self::SimpSuggestionUnsupported(reason) => write!(
                 f,
                 "simp suggestion outside the fragment this engine reproduces: {reason}"
+            ),
+            Self::SimpSetUnsupported(reason) => write!(
+                f,
+                "named simp set outside what this engine reproduces: {reason}"
             ),
             Self::SimprocUnsupported(reason) => write!(
                 f,
@@ -739,6 +746,8 @@ fn local_declaration(
 pub(super) struct RewriteRule<'a> {
     pub(super) syntax: &'a Syntax,
     pub(super) reverse: bool,
+    /// Simp's theorem phase; ordinary `rw` ignores this field.
+    pub(super) post: bool,
     /// The global declaration a bare identifier selects (`resolveSimpIdTheorem?`), for a simp
     /// rule whose call holds a permutation rule; it is then keyed as the pin's discrimination
     /// tree keys that theorem (`simp_rules_keyed`).
@@ -1932,10 +1941,22 @@ impl Context {
                 return Err(error(TacticError::MalformedScript));
             };
             expect_atom(keyword, "subst", "substitution tactic")?;
-            let [Syntax::Ident { val, .. }] = expect_null_args(names, "substituted name")? else {
+            let names = expect_null_args(names, "substituted names")?;
+            if names.is_empty() {
                 return Err(error(TacticError::MalformedScript));
-            };
-            self.substitute_proof_goal(proof, goal, val)?;
+            }
+            // The pin's forEachVar resolves each argument in the successor context.
+            // Keep the pending closes on the work stack for dependent transports.
+            proof.work.push(Work::Goal(goal));
+            for name in names {
+                let Syntax::Ident { val, .. } = name else {
+                    return Err(error(TacticError::MalformedScript));
+                };
+                let Some(Work::Goal(current)) = proof.work.pop() else {
+                    return Err(failure(SourceInferenceError::Scope));
+                };
+                self.substitute_proof_goal(proof, current, val)?;
+            }
         } else if kind == &parser_kind(&["Tactic", "cases"])
             || kind == &parser_kind(&["Tactic", "induction"])
         {

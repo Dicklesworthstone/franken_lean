@@ -41,12 +41,7 @@ pub(super) fn start(tokens: &[LexedToken], from: usize) -> Option<usize> {
 }
 
 fn column(view: &SourceView, tokens: &[LexedToken], at: usize) -> usize {
-    let source = view.normalized();
-    let pos = tokens[at].extent.start();
-    pos.0
-        - source
-            .line_start(source.line_of(pos))
-            .map_or(0, |start| start.0)
+    record_terms::column(view, tokens, at)
 }
 
 fn line(view: &SourceView, tokens: &[LexedToken], at: usize) -> usize {
@@ -74,7 +69,7 @@ pub(super) fn syntax(
             // `sepByIndent`'s separator: absent when the next declaration is on its own line.
             items.push(null_node(Vec::new()));
         }
-        items.push(declaration(leaves, view, tokens, name, end)?);
+        items.push(declaration(leaves, view, tokens, name, end, starts[0])?);
     }
     // `allowTrailingSep`: a `finally` at the declarations' column passes the separator's column
     // check, and the separator stays when no declaration follows it.
@@ -96,6 +91,7 @@ pub(super) fn syntax(
                     view,
                     tokens,
                     at,
+                    0,
                     at + 1..tokens.len(),
                 )?]),
                 null_node(Vec::new()),
@@ -142,6 +138,7 @@ fn declaration(
     tokens: &[LexedToken],
     start: usize,
     end: usize,
+    saved_position: usize,
 ) -> Result<Syntax, NatDefinitionParseError> {
     let is = |at: usize, text: &str| matches!(tokens.get(at).map(|t| &t.kind), Some(TokenKind::Symbol(s)) if s == text);
     let doc = if is(start, "/--") {
@@ -161,7 +158,7 @@ fn declaration(
     let (end, suffix) = match crate::termination_start(tokens, name + 1, end) {
         Some(at) => (
             at,
-            crate::termination_suffix(leaves, view, tokens, at..end)?,
+            crate::termination_suffix(leaves, view, tokens, saved_position, at..end)?,
         ),
         None => (
             end,
@@ -236,12 +233,13 @@ fn declaration(
     if assignment + 1 >= end {
         return Err(refuse(view, tokens, end));
     }
-    let value = bounded_term(
+    let value = matching::parse(
         leaves,
         view,
         tokens,
         assignment + 1..end,
         DefinitionGrammar::Scalar,
+        Some(column(view, tokens, saved_position)),
     )?;
     let declaration = Syntax::node(
         parser_kind(&["Term", "letIdDecl"]),
@@ -271,7 +269,14 @@ pub(crate) fn rec_tactic(
     tokens: &[LexedToken],
     range: std::ops::Range<usize>,
 ) -> Result<Syntax, NatDefinitionParseError> {
-    let declaration = declaration(leaves, view, tokens, range.start + 2, range.end)?;
+    let declaration = declaration(
+        leaves,
+        view,
+        tokens,
+        range.start + 2,
+        range.end,
+        range.start,
+    )?;
     Ok(Syntax::node(
         parser_kind(&["Tactic", "letrec"]),
         vec![
@@ -563,6 +568,26 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{source}\n{error:?}"));
             assert_eq!(parsed.reconstruct_original(), source.as_bytes());
             assert_eq!(parsed.reconstruct_normalized().unwrap(), source.as_bytes());
+        }
+    }
+
+    #[test]
+    fn where_rhs_arguments_respect_the_declaration_column() {
+        let header = "def g := value where\n  value := ";
+        for body in ["f\n  2", "f\n 1", "if true then f\n  2 else 0"] {
+            let source = format!("{header}{body}");
+            assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
+        }
+        for body in [
+            "f\n   2",
+            "(f\n  2)",
+            "1\n  + 2",
+            "if true then (f\n  2) else 0",
+        ] {
+            let source = format!("{header}{body}");
+            let parsed = parse_definition(source.as_bytes())
+                .unwrap_or_else(|err| panic!("{source}: {err:?}"));
+            assert_eq!(parsed.reconstruct_original(), source.as_bytes());
         }
     }
 

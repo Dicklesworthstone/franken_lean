@@ -48,7 +48,65 @@ fn proof(s: &str, priority: u32) -> ImportedSimpRule {
         origin: name("origin"),
         proof: name(s),
         priority,
+        post: true,
     }
+}
+
+#[test]
+fn phase_envelopes_preserve_legacy_bytes_and_both_theorem_trees() {
+    let env = environment();
+    let post = proof("first", 900);
+    let pre = ImportedSimpRule::Proof {
+        origin: name("origin"),
+        proof: name("first"),
+        priority: 700,
+        post: false,
+    };
+    let post_payload = post.payload(&env).unwrap();
+    let pre_payload = pre.payload(&env).unwrap();
+    assert!(post_payload.starts_with(PROOF_MAGIC));
+    assert!(pre_payload.starts_with(PHASE_MAGIC));
+    assert_eq!(pre_payload.len(), pre.encoded_payload_len().unwrap());
+    let active = import_rules(&env, &[post, pre]).unwrap();
+    let rows = read(&active).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].post);
+    assert!(!rows[1].post);
+    assert_eq!(rows[1].priority, 700);
+    assert_eq!(
+        active
+            .extension(&descriptor().name)
+            .unwrap()
+            .entries()
+            .next()
+            .unwrap()
+            .payload
+            .as_ref(),
+        post_payload.as_slice()
+    );
+    assert!(
+        read(&update(&active, &name("origin"), None).unwrap())
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut nested = PHASE_MAGIC.to_vec();
+    nested.extend_from_slice(&pre_payload);
+    assert!(matches!(
+        decode_entry(&nested, 0),
+        Err(SimpSetError::Malformed)
+    ));
+    let erased = source_payload(&name("origin"), None).unwrap();
+    let mut invalid = PHASE_MAGIC.to_vec();
+    invalid.extend(erased);
+    assert!(matches!(
+        decode_entry(&invalid, 0),
+        Err(SimpSetError::Malformed)
+    ));
+    assert!(matches!(
+        decode_entry(PHASE_MAGIC, 0),
+        Err(SimpSetError::Malformed)
+    ));
 }
 #[test]
 fn legacy_and_structural_rows_keep_exact_bytes_beside_auxiliary_proofs() {
@@ -115,11 +173,13 @@ fn equation_origins_and_unfolding_coexist_with_independent_erasure() {
         origin: name("first"),
         proof: name("first"),
         priority: 900,
+        post: true,
     };
     let second = ImportedSimpRule::Proof {
         origin: name("second"),
         proof: name("second"),
         priority: 900,
+        post: true,
     };
     let association = ImportedSimpRule::UnfoldTheorems {
         declaration: name("origin"),
@@ -134,8 +194,10 @@ fn equation_origins_and_unfolding_coexist_with_independent_erasure() {
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].declaration, name("origin"));
     assert_eq!(rows[0].proof, None);
-    assert_eq!(rows[1].declaration, name("second"));
-    assert_eq!(rows[2].declaration, name("first"));
+    // The pin appends distinct proofs to their leaf (DiscrTree/Basic.lean's
+    // insertVal); Rewrite.lean's strict-priority insertionSort preserves ties.
+    assert_eq!(rows[1].declaration, name("first"));
+    assert_eq!(rows[2].declaration, name("second"));
 
     let one_erased = update(&registered, &name("first"), None).unwrap();
     let remaining = read(&one_erased).unwrap();
@@ -319,7 +381,8 @@ fn missing_or_data_valued_proofs_fail_atomically() {
                     ImportedSimpRule::Proof {
                         origin: name(origin),
                         proof: name(proof_name),
-                        priority: 1000
+                        priority: 1000,
+                        post: true,
                     }
                 ]
             )
@@ -355,12 +418,14 @@ fn imported_population_is_not_limited_by_one_proofs_traversal_fuel() {
     let next = import_rules(&full, &[proof("second", 2)]).unwrap();
     let next_rows = read(&next).unwrap();
     assert_eq!(next_rows.len(), 2);
-    assert_eq!(next_rows[0].proof, Some(name("second")));
+    // Repeated imports update the original proof's slot. A newly imported
+    // proof at the same priority follows it, as local registration does.
+    assert_eq!(next_rows[0].proof, Some(name("first")));
     assert_eq!(next_rows[0].priority, 2);
-    assert_eq!(next_rows[0].order, population);
-    assert_eq!(next_rows[1].proof, Some(name("first")));
+    assert_eq!(next_rows[0].order, 0);
+    assert_eq!(next_rows[1].proof, Some(name("second")));
     assert_eq!(next_rows[1].priority, 2);
-    assert_eq!(next_rows[1].order, 0);
+    assert_eq!(next_rows[1].order, population);
     let journal = next.extension(&descriptor().name).unwrap();
     assert_eq!(
         journal.payload_bytes(),
@@ -425,6 +490,7 @@ fn journal_bytes_and_entry_handles_share_a_checked_aggregate_bound() {
             origin: numeric.clone(),
             proof: numeric.clone(),
             priority: 1000,
+            post: true,
         },
         ImportedSimpRule::Unfold {
             declaration: name("data"),

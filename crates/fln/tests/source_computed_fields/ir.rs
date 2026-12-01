@@ -1,11 +1,17 @@
-//! Inherited computed models do not block independent executable declarations.
-//! Actual cached carriers still require their own source ABI lowering.
+//! Cached values may stay private inside an executable declaration. Cached
+//! carriers crossing the source interface still require their own ABI lowering.
+
+#![forbid(unsafe_code)]
+
 use super::*;
 use fln::imported_ir::{EntryArgument, VerifiedPartition};
 use fln::ir::{CompileError, DefinitionCompileError};
 use fln::source_check::modules::SourceModuleBuild;
 use fln_olean::ir::{IrDecl, IrNat, IrType};
 use std::collections::BTreeSet;
+
+#[path = "internal_ir.rs"]
+mod internal;
 
 const INHERITED_BOUNDARY: &str =
     "computed-field source representation requires cached constructor and replacement ABI lowering";
@@ -316,7 +322,7 @@ unsafe def main : IO Unit := do
 }
 
 #[test]
-fn inherited_cache_carriers_and_internal_construction_still_refuse_ir_atomically() {
+fn inherited_cache_carriers_still_refuse_ir_atomically() {
     with_fixture(|fixture| {
         // Unlike the recursive Cache._impl, this physical family fits the
         // ordinary Bool-field carrier classifier. Its cached representation
@@ -330,7 +336,9 @@ with
     | .on value => value
 "#;
         let source = format!(
-            "module\nprelude\npublic import Init.Prelude\npublic section\n{SINGLE}{simple}"
+            "module\nprelude\npublic import Init.Prelude\npublic section\n{SINGLE}{simple}\
+             structure NestedHolder where\n  value : Cache\n\
+             structure PhysicalHolder where\n  value : CacheFlag._impl\n"
         );
         let mut provider = build(&fixture.imported, "CacheProvider", &source);
         assert_computed_ir_boundary(&mut provider.artifacts[0], "Cache");
@@ -358,11 +366,6 @@ with
                 INHERITED_BOUNDARY,
             ),
             (
-                "public def use (n : Nat) : Nat := Cache.total (Cache.add n Cache.empty)\n",
-                "use",
-                INHERITED_BOUNDARY,
-            ),
-            (
                 "public def use (value : CacheFlag._impl) : CacheFlag._impl := value\n",
                 "use",
                 INHERITED_BOUNDARY,
@@ -380,6 +383,26 @@ with
             (
                 "public structure Holder where\n  value : Cache\npublic def use (value : Holder) : Holder := value\n",
                 "Holder.value",
+                "source export carrier",
+            ),
+            (
+                "public def use (value : List Cache) : List Cache := value\n",
+                "use",
+                "source export carrier",
+            ),
+            (
+                "public def use (_f : Nat → List Cache) : Nat := 7\n",
+                "use",
+                "source export carrier",
+            ),
+            (
+                "public def use (_f : Nat → NestedHolder) : Nat := 7\n",
+                "use",
+                "source export carrier",
+            ),
+            (
+                "public def use (value : PhysicalHolder) : PhysicalHolder := value\n",
+                "use",
                 "source export carrier",
             ),
         ];

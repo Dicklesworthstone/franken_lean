@@ -15,7 +15,7 @@
 use super::{
     ErasedOperands, GeneratedExternRow, IrDecl, IrExecutionError, IrParam, IrType, Name, Ownership,
     array_proofs, base_io_tasks, erased_type_runtime_arity, extern_row, natural_division_operands,
-    primitives, state_runtime_arity, string_proofs, tasks,
+    primitives, state_runtime_arity, string_proofs, tasks, word_literal_operands,
 };
 
 /// Recognize the compiler's structural suffix, not a dotted-name string or
@@ -33,8 +33,8 @@ pub(in crate::imported_ir) struct BoxedNative {
     erased_prefix: usize,
     erased_suffix: usize,
     world_suffix: bool,
-    parameters: &'static [IrType],
-    result: &'static IrType,
+    pub(in crate::imported_ir) parameters: &'static [IrType],
+    pub(in crate::imported_ir) result: &'static IrType,
     exact_borrowed: Option<&'static [bool]>,
 }
 
@@ -92,6 +92,16 @@ impl BoxedNative {
                 world_suffix: false,
                 parameters: &[IrType::TObject, IrType::TObject],
                 result: &IrType::TObject,
+                exact_borrowed: None,
+            }));
+        }
+        if let Some(operands) = word_literal_operands(row)? {
+            return Ok(Some(Self {
+                erased_prefix: 0,
+                erased_suffix: operands.proof_suffix,
+                world_suffix: false,
+                parameters: &[IrType::TObject],
+                result: &IrType::UInt64,
                 exact_borrowed: None,
             }));
         }
@@ -325,7 +335,7 @@ impl BoxedNative {
     }
 }
 
-fn boxed_type(ty: &IrType) -> &IrType {
+pub(in crate::imported_ir) fn boxed_type(ty: &IrType) -> &IrType {
     match ty {
         IrType::Erased | IrType::USize | IrType::UInt32 => &IrType::TObject,
         IrType::Void | IrType::UInt8 | IrType::UInt16 => &IrType::Tagged,

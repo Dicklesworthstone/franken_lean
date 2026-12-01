@@ -137,13 +137,7 @@ fn refuse(view: &SourceView, tokens: &[LexedToken], at: usize) -> NatDefinitionP
     }
 }
 fn column(view: &SourceView, tokens: &[LexedToken], at: usize) -> usize {
-    let source = view.normalized();
-    let pos = tokens[at].extent.start();
-    pos.0
-        - source
-            .line_start(source.line_of(pos))
-            .expect("token line")
-            .0
+    record_terms::column(view, tokens, at)
 }
 fn newline(view: &SourceView, tokens: &[LexedToken], at: usize) -> bool {
     at > 0
@@ -197,14 +191,11 @@ pub(super) fn proof_limit(
     by: usize,
     end: usize,
 ) -> usize {
-    let (keyword, do_binding) = if let Some(keyword) = pending_value(frames) {
-        (keyword, false)
-    } else if let Some(keyword) = term_do::proof_value_keyword(frames) {
-        (keyword, true)
-    } else {
+    let Some(keyword) = pending_value(frames).or_else(|| term_do::proof_value_keyword(frames))
+    else {
         return end;
     };
-    proof_value_limit(view, tokens, keyword, by, end, do_binding)
+    proof_value_limit(view, tokens, keyword, by, end)
 }
 
 /// The same offside proof boundary for a local already identified by the
@@ -216,23 +207,19 @@ pub(super) fn proof_value_limit(
     keyword: usize,
     by: usize,
     end: usize,
-    do_binding: bool,
 ) -> usize {
     if by + 1 >= end {
         return end;
     }
-    let mut baseline = column(view, tokens, keyword);
+    let baseline = column(view, tokens, keyword);
     let first = by + 1;
-    if newline(view, tokens, first) && column(view, tokens, first) <= baseline {
-        if do_binding {
-            // At the pin this is an empty proof followed by a do statement,
-            // not a tactic at a relaxed indentation. Elaboration diagnoses
-            // the missing proof without treating that statement as evidence.
-            return first;
-        }
-        // An inline declaration can place `have ... := by` far to the right.
-        // Its first indented tactic establishes the proof's actual baseline.
-        baseline = column(view, tokens, first).saturating_sub(1);
+    // An unbraced proof must start right of the saved local declaration.
+    // The empty sequence leaves the offside token for the continuation.
+    if !word(tokens, first, "{")
+        && newline(view, tokens, first)
+        && column(view, tokens, first) <= baseline
+    {
+        return first;
     }
     let mut depth = 0usize;
     for at in first..end {

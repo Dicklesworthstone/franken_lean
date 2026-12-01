@@ -94,6 +94,7 @@ fn generic_proofs_retain_distinct_origins_and_numeric_names() {
                 origin: n("origin"),
                 proof: proof.clone(),
                 priority: 900,
+                post: true,
             }
         );
         let next = native::import_rules(&env, &[operation]).unwrap();
@@ -148,16 +149,15 @@ fn scoped_rules_are_dormant_and_deferred_globals_withdraw_stale_rules() {
     let row = theorem();
     let operation = select(&env, &n("Module"), &row).unwrap().0.unwrap();
     let active = native::import_rules(&env, &[operation]).unwrap();
-    for variant in 0..4 {
+    for variant in 0..3 {
         let mut deferred = row.clone();
         let metadata::SimpKind::Theorem(t) = &mut deferred.kind else {
             unreachable!()
         };
         match variant {
             0 => deferred.scope = Some(n("Scope")),
-            1 => t.post = false,
-            2 => t.permutation = true,
-            3 => t.origin_reverse = true,
+            1 => t.permutation = true,
+            2 => t.origin_reverse = true,
             _ => unreachable!(),
         }
         let (operation, is_deferred) = select(&active, &n("Module"), &deferred).unwrap();
@@ -170,6 +170,29 @@ fn scoped_rules_are_dormant_and_deferred_globals_withdraw_stale_rules() {
         );
         assert_eq!(native::read(&active).unwrap().len(), 1);
     }
+}
+
+#[test]
+fn imported_pre_theorems_activate_beside_their_post_phase() {
+    let env = model();
+    let mut row = theorem();
+    let post = select(&env, &n("Module"), &row).unwrap().0.unwrap();
+    let metadata::SimpKind::Theorem(theorem) = &mut row.kind else {
+        unreachable!()
+    };
+    theorem.post = false;
+    let (Some(pre), false) = select(&env, &n("Module"), &row).unwrap() else {
+        panic!("a supported pre theorem must activate")
+    };
+    let active = native::import_rules(&env, &[post, pre]).unwrap();
+    let rows = native::read(&active).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|entry| entry.post));
+    assert!(rows.iter().any(|entry| !entry.post));
+    assert!(rows.iter().all(|entry| entry.proof == Some(n("proof"))));
+    let erased = native::update(&active, &n("origin"), None).unwrap();
+    assert!(native::read(&erased).unwrap().is_empty());
+    assert_eq!(native::read(&active).unwrap(), rows);
 }
 
 #[test]
@@ -286,6 +309,68 @@ fn missing_names_are_errors_not_deferred_rules() {
         ));
     }
     assert!(native::read(&env).unwrap().is_empty());
+}
+
+#[test]
+fn named_import_keeps_scope_phase_and_oriented_proof_out_of_default_simp() {
+    let env = model();
+    let mut row = theorem();
+    row.scope = Some(n("Rules"));
+    let metadata::SimpKind::Theorem(theorem) = &mut row.kind else {
+        unreachable!()
+    };
+    theorem.post = false;
+    theorem.origin_reverse = true;
+    let operation = super::named::operation(&env, &n("Module"), &row)
+        .unwrap()
+        .expect("generic named proof metadata is supported");
+    assert!(operation.origin_reverse);
+    assert!(!operation.post);
+    let active = native::named::import_rules(&env, &[operation]).unwrap();
+    assert!(native::read(&active).unwrap().is_empty());
+    let mut scope = fln_elab::source::scope::SourceScope::default();
+    assert!(
+        native::named::read(&active, &scope, &n("method_specs_simp"))
+            .unwrap()
+            .is_empty()
+    );
+    scope.named_simp.activate(&active, &n("Rules")).unwrap();
+    let rules = native::named::read(&active, &scope, &n("method_specs_simp")).unwrap();
+    assert_eq!(rules.len(), 1);
+    assert!(!rules[0].post);
+    assert!(
+        !rules[0].rule.reverse,
+        "the foreign proof is already oriented"
+    );
+    assert_eq!(rules[0].rule.proof, Some(n("proof")));
+    assert_eq!(rules[0].rule.declaration, n("origin"));
+    assert!(env.extension(&native::named::journal_name()).is_none());
+}
+
+#[test]
+fn named_import_does_not_misclassify_unsupported_proof_forms_as_valid_rules() {
+    let env = model();
+    let mut row = theorem();
+    let metadata::SimpKind::Theorem(theorem) = &mut row.kind else {
+        unreachable!()
+    };
+    theorem.level_params = vec![n("u")];
+    theorem.proof = Expr::const_(n("proof"), vec![Level::one()]);
+    assert!(
+        super::named::operation(&env, &n("Module"), &row)
+            .unwrap()
+            .is_none()
+    );
+    let metadata::SimpKind::Theorem(theorem) = &mut row.kind else {
+        unreachable!()
+    };
+    theorem.proof = Expr::const_(n("missing"), vec![]);
+    assert!(matches!(
+        super::named::operation(&env, &n("Module"), &row),
+        Err(SourceOleanImportError::Metadata { declaration, .. })
+            if declaration == n("missing")
+    ));
+    assert!(env.extension(&native::named::journal_name()).is_none());
 }
 
 #[test]
@@ -861,13 +946,14 @@ fn pinned_init_std_and_lean_populations_match_derived_journal_bounds_and_oversiz
                 let erase_len = erase.encoded_payload_len().unwrap();
                 let active_len = match &entry.kind {
                     SimpKind::Theorem(theorem)
-                        if theorem.post && !theorem.origin_reverse && !theorem.permutation =>
+                        if !theorem.origin_reverse && !theorem.permutation =>
                     {
                         if let ExprNode::Const { name, .. } = theorem.proof.node() {
                             ImportedSimpRule::Proof {
                                 origin: theorem.origin.clone(),
                                 proof: name.clone(),
                                 priority: theorem.priority,
+                                post: theorem.post,
                             }
                             .encoded_payload_len()
                             .unwrap()

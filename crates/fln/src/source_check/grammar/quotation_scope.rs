@@ -955,9 +955,11 @@ mod tests {
         let mut grammar = SourceGrammar::implicit_init();
         assert!(
             grammar
-                .declare(b"notation \"idFn\" => fun x => x", |_| {
-                    panic!("a bound identifier must not resolve as a global")
-                })
+                .declare(
+                    b"notation \"idFn\" => fun x => x",
+                    |_| panic!("a bound identifier must not resolve as a global"),
+                    |_| false,
+                )
                 .expect("scope-aware quotation precheck")
         );
         assert_eq!(grammar.rule_sources.len(), 1);
@@ -1184,7 +1186,8 @@ mod tests {
             grammar
                 .declare(
                     "notation \"allType\" => ∀ (α : Type), α".as_bytes(),
-                    |_| { panic!("α is bound in the body") }
+                    |_| panic!("α is bound in the body"),
+                    |_| false,
                 )
                 .expect("Pi notation declares")
         );

@@ -1,0 +1,506 @@
+//! Native parser artifacts survive fresh council admission without provider source.
+
+#![forbid(unsafe_code)]
+
+use super::*;
+use fln::OleanWriteBudget;
+use fln::imported_parsers::ParserRegistryLimits;
+use fln::source_check::modules::{
+    SourceModuleArtifact, SourceModuleBuild, SourceModuleBuildError, SourceModuleCheckError,
+    SourceModuleIrError, SourceModuleIrLimits,
+};
+use fln_olean::ir::{IrDecl, IrModule, IrType};
+use fln_olean::region::{OleanView, OpaqueExtensionBlock};
+use fln_olean::source_extensions::{
+    self, DecodeLimits, OriginalConstKind, parsers::ParserEntryKind,
+};
+use fln_parse::command_scope::ScopeCommand;
+use fln_parse::extensions::{FileGrammar, with_grammar};
+use fln_syntax::tree::Syntax;
+use std::collections::{BTreeMap, BTreeSet};
+
+const CONSUMER: &str = r#"module
+prelude
+public import Library
+namespace Consumer
+public syntax word := Library.wordSyntax
+syntax:51 (name := wrapped) "artifactWrapper% " word : term
+public def passthrough (value : Nat) : Nat := value
+public def proofOnly (_proof : Eq word word) (value : Nat) : Nat := value
+end Consumer
+"#;
+
+fn compile(
+    session: &mut SourceModuleSession,
+    files: &[(&str, &str)],
+) -> Result<Outcome<SourceModuleBuild>, SourceModuleBuildError> {
+    with_parser_modules(files, |inputs, entry| {
+        session.compile(inputs, entry, OleanWriteBudget::default())
+    })
+}
+
+fn blocks(bytes: &[u8]) -> Vec<OpaqueExtensionBlock> {
+    OleanView::parse(bytes)
+        .unwrap()
+        .extension_payloads(fln::OleanWalkBudget::default(), 16 << 20)
+        .unwrap()
+}
+
+fn metadata(bytes: &[u8]) -> source_extensions::SourceExtensions {
+    source_extensions::decode(&blocks(bytes), DecodeLimits::default()).unwrap()
+}
+
+fn embedded_ir(bytes: &[u8]) -> IrModule {
+    fln_olean::ir::decode_ir(&blocks(bytes), Default::default()).unwrap()
+}
+
+fn parser_names(module: &Name) -> BTreeSet<Name> {
+    let leaves: &[&str] = if *module == name("Library") {
+        &[
+            "atomParser",
+            "binaryParser",
+            "scopedParser",
+            "wordSyntax",
+            "wrappedParser",
+            "termModuleGenerated",
+            "secondWordSyntax",
+        ]
+    } else {
+        &["word", "wrapped"]
+    };
+    let namespace = if *module == name("Library") {
+        name("Library")
+    } else {
+        name("Consumer")
+    };
+    leaves
+        .iter()
+        .map(|leaf| Name::str(namespace.clone(), *leaf))
+        .collect()
+}
+
+fn assert_meta_code(artifact: &SourceModuleArtifact, has_runtime_signature: bool) {
+    let expected = parser_names(&artifact.name);
+    let public = metadata(&artifact.bytes);
+    let private = artifact.companions.as_ref().unwrap();
+    let mut expected_kinds: BTreeMap<_, _> = expected
+        .iter()
+        .cloned()
+        .map(|name| (name, OriginalConstKind::Defn))
+        .collect();
+    if artifact.name == name("Main") {
+        expected_kinds.insert(name("Consumer.passthrough"), OriginalConstKind::Defn);
+        expected_kinds.insert(name("Consumer.proofOnly"), OriginalConstKind::Defn);
+    }
+    assert_eq!(
+        public
+            .original_const_kinds
+            .iter()
+            .map(|row| (row.declaration.clone(), row.kind))
+            .collect::<BTreeMap<_, _>>(),
+        expected_kinds,
+        "opaque public interfaces retain their original definition kind",
+    );
+    assert_eq!(public.original_const_kinds.len(), expected_kinds.len());
+    assert_eq!(
+        metadata(&private.server).original_const_kinds,
+        public.original_const_kinds,
+    );
+    assert_eq!(
+        metadata(&private.private).original_const_kinds,
+        public.original_const_kinds,
+    );
+    assert_eq!(
+        public.meta.iter().cloned().collect::<BTreeSet<_>>(),
+        expected
+    );
+    assert!(public.decl_meta.is_empty());
+    assert_eq!(metadata(&private.server).meta, public.meta);
+    assert!(metadata(&private.server).decl_meta.is_empty());
+    assert_eq!(metadata(&private.private).meta, public.meta);
+    assert_eq!(
+        metadata(&private.private)
+            .decl_meta
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+        expected,
+    );
+    for bytes in [&artifact.bytes, &private.server, &private.private] {
+        let code = embedded_ir(bytes);
+        let actual: BTreeSet<_> = code
+            .decls
+            .iter()
+            .filter_map(|declaration| match declaration {
+                IrDecl::Function {
+                    name,
+                    params,
+                    result,
+                    ..
+                } => {
+                    assert!(
+                        params.is_empty(),
+                        "parser meta code is a closed data producer"
+                    );
+                    assert_eq!(*result, IrType::Object);
+                    Some(name.clone())
+                }
+                IrDecl::Extern { .. } => None,
+            })
+            .collect();
+        assert_eq!(actual, expected);
+        assert!(code.initializers.is_empty());
+        if artifact.name == name("Main") {
+            for runtime in ["Consumer.passthrough", "Consumer.proofOnly"] {
+                assert_eq!(
+                    code.decls.iter().any(|declaration| {
+                        matches!(declaration, IrDecl::Extern { name: declaration, .. }
+                            if *declaration == name(runtime))
+                    }),
+                    has_runtime_signature,
+                    "refreshing runtime signatures preserves the embedded meta definitions",
+                );
+            }
+        }
+    }
+    let decoded =
+        fln::decode_olean_artifact(&artifact.bytes, fln::OleanDecodeLimits::new(16 << 20)).unwrap();
+    for declaration in &expected {
+        assert!(
+            decoded.constants.iter().any(|constant| {
+                matches!(constant, ConstantInfo::Axiom(axiom)
+                    if axiom.base.name == *declaration && !axiom.is_unsafe)
+            }),
+            "the public artifact exposes only the checked parser signature: {declaration:?}",
+        );
+    }
+}
+
+fn load(built: &SourceModuleBuild) -> SourceOleanImport {
+    let prelude = name("Init.Prelude");
+    let mut inputs = vec![OleanModuleInput {
+        name: &prelude,
+        artifact: include_bytes!("../../../fln-conformance/fixtures/tag_attributes/prelude.olean"),
+        server_artifact: Some(include_bytes!(
+            "../../../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
+        )),
+        private_artifact: Some(include_bytes!(
+            "../../../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
+        )),
+    }];
+    inputs.extend(built.artifacts.iter().map(|artifact| {
+        let parts = artifact.companions.as_ref().unwrap();
+        OleanModuleInput {
+            name: &artifact.name,
+            artifact: &artifact.bytes,
+            server_artifact: Some(&parts.server),
+            private_artifact: Some(&parts.private),
+        }
+    }));
+    Engine::builder()
+        .build_empty()
+        .import_olean_modules_for_source(
+            &inputs,
+            &[name("Main")],
+            &KVMap::new(),
+            SourceOleanImportLimits::new(OleanCheckLimits::new(32 << 20, limits().kernel)),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap()
+}
+
+fn parse(grammar: &FileGrammar, source: &str) -> Result<Syntax, String> {
+    with_grammar(&grammar.grammar(), || {
+        fln_parse::parse_source_command(source.as_bytes())
+    })
+    .map(|parsed| {
+        assert_eq!(parsed.reconstruct_original(), source.as_bytes());
+        parsed.syntax().clone()
+    })
+    .map_err(|error| format!("{error:?}"))
+}
+
+fn contains(syntax: &Syntax, expected: &str) -> bool {
+    let expected = name(expected);
+    let mut pending = vec![syntax];
+    while let Some(syntax) = pending.pop() {
+        if let Syntax::Node { kind, args, .. } = syntax {
+            if *kind == expected {
+                return true;
+            }
+            pending.extend(args);
+        }
+    }
+    false
+}
+
+fn assert_meta_phase_refusal(error: &SourceModuleIrError, declaration: &str) {
+    let SourceModuleIrError::Compile {
+        declaration: actual,
+        error: cause,
+        ..
+    } = error
+    else {
+        panic!("expected the runtime phase guard: {error:?}");
+    };
+    assert_eq!(*actual, name(declaration));
+    assert!(
+        matches!(
+            cause.as_ref(),
+            fln::ir::DefinitionCompileError::Ir(fln::ir::CompileError::Unsupported {
+                what: "runtime definition depends on compile-time parser data",
+            })
+        ),
+        "an unrelated compiler refusal must not satisfy the phase test: {error:?}",
+    );
+}
+
+#[test]
+fn physical_parsers_round_trip_meta_code_public_signatures_and_scoped_grammar() {
+    on_stack(|| {
+        let imported = prelude_import();
+        let original = imported.engine.clone();
+        let original_root = original.logical_root(&KVMap::new());
+        let mut session = parser_module_session(imported);
+        let files = [("Main", CONSUMER), ("Library", MODULE_PARSERS)];
+        let mut built = compile(&mut session, &files)
+            .expect("pure checked module parser data has physical artifact support")
+            .into_complete()
+            .unwrap();
+        assert_eq!(
+            built
+                .artifacts
+                .iter()
+                .map(|artifact| artifact.name.clone())
+                .collect::<Vec<_>>(),
+            [name("Library"), name("Main")],
+        );
+        for artifact in &built.artifacts {
+            assert_meta_code(artifact, false);
+        }
+        let warm = compile(&mut session, &files)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert_eq!(warm.reused_modules, 2);
+        for (cold, cached) in built.artifacts.iter().zip(&warm.artifacts) {
+            assert_eq!(cold.bytes, cached.bytes);
+            assert_eq!(
+                cold.companions.as_ref().unwrap().private,
+                cached.companions.as_ref().unwrap().private,
+            );
+        }
+
+        let library_rows = source_extensions::parsers::decode(
+            &blocks(&built.artifacts[0].bytes),
+            DecodeLimits::default(),
+        )
+        .unwrap();
+        assert!(library_rows.entries.iter().any(|entry| {
+            entry.scope == Some(name("Library"))
+                && entry.kind == ParserEntryKind::Token("moduleScoped%".into())
+        }));
+        assert!(library_rows.entries.iter().any(|entry| {
+            entry.scope.is_none()
+                && entry.kind == ParserEntryKind::Kind(name("Library.scopedParser"))
+        }));
+        assert_eq!(
+            library_rows
+                .entries
+                .iter()
+                .filter(|entry| { matches!(entry.kind, ParserEntryKind::Parser { .. }) })
+                .count(),
+            5,
+            "syntax abbreviations provide data but have no category registration",
+        );
+        for artifact in &mut built.artifacts {
+            let expected_meta = parser_names(&artifact.name);
+            let executable = artifact
+                .compile_ir(SourceModuleIrLimits::new(EngineExecutionLimits::new(
+                    limits().kernel,
+                )))
+                .expect("meta parser code is emitted independently from runtime functions")
+                .into_complete()
+                .unwrap();
+            let runtime = fln::decode_ir_artifact(&executable.bytes, 16 << 20).unwrap();
+            let stored_meta = embedded_ir(&artifact.bytes);
+            for declaration in stored_meta
+                .decls
+                .iter()
+                .filter(|declaration| expected_meta.contains(declaration.name()))
+            {
+                assert_eq!(
+                    runtime
+                        .decls
+                        .iter()
+                        .find(|entry| entry.name() == declaration.name()),
+                    Some(declaration),
+                    "the pin's standalone IR stores the same meta data producers",
+                );
+            }
+            assert!(runtime.initializers.is_empty());
+            for function in ["Consumer.passthrough", "Consumer.proofOnly"] {
+                assert_eq!(
+                    runtime
+                        .decls
+                        .iter()
+                        .any(|decl| *decl.name() == name(function)),
+                    artifact.name == name("Main"),
+                    "type annotations that mention parser data do not create runtime calls",
+                );
+            }
+            assert_meta_code(artifact, true);
+        }
+
+        // This import starts from an empty engine and receives only the emitted
+        // bytes plus the real Prelude dependency. No provider source is replayed.
+        let mut imported = load(&built);
+        imported
+            .enable_imported_syntax(
+                &[name("Library"), name("Main")],
+                ParserRegistryLimits::default(),
+            )
+            .unwrap();
+        let prepared = imported
+            .prepare_imported_parsers(ParserRegistryLimits::default())
+            .unwrap();
+        let product = prepared
+            .project_imports(
+                &[name("Init.Prelude"), name("Library"), name("Main")],
+                &imported.engine,
+            )
+            .unwrap();
+        let mut grammar = FileGrammar::new(false, &[], Some(name("FreshConsumer")))
+            .unwrap()
+            .own_syntax_only();
+        grammar.import_artifact(&product).unwrap();
+        for (source, expected) in [
+            ("def value := (moduleAtom%)", "Library.atomParser"),
+            ("def value := (2 <module> 3)", "Library.binaryParser"),
+            (
+                "def value := (moduleWrapped% moduleWord%)",
+                "Library.wrappedParser",
+            ),
+            (
+                "def value := (artifactWrapper% moduleWord%)",
+                "Consumer.wrapped",
+            ),
+            (
+                "def value := (moduleGenerated)",
+                "Library.termModuleGenerated",
+            ),
+        ] {
+            let syntax = parse(&grammar, source).unwrap();
+            assert!(contains(&syntax, expected), "{source}: {syntax:?}");
+        }
+        assert!(
+            grammar
+                .grammar()
+                .is_registered_artifact_kind(&name("Library.scopedParser"))
+        );
+        assert!(!grammar.grammar().table().contains("moduleScoped%"));
+        grammar.apply(&ScopeCommand::Section(None));
+        grammar.apply(&ScopeCommand::OpenScoped(vec![name("Library")]));
+        assert!(contains(
+            &parse(&grammar, "def value := (moduleScoped%)").unwrap(),
+            "Library.scopedParser",
+        ));
+        grammar.apply(&ScopeCommand::End(None));
+        assert!(!grammar.grammar().table().contains("moduleScoped%"));
+        assert!(parse(&grammar, "def value := (moduleScoped%)").is_err());
+
+        let mut fresh_session = parser_module_session(imported);
+        let consumer = checked_modules(
+            &mut fresh_session,
+            &[("FreshConsumer", "module\nprelude\npublic import Main")],
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+        for declaration in parser_names(&name("Library"))
+            .into_iter()
+            .chain(parser_names(&name("Main")))
+        {
+            assert!(
+                matches!(
+                    consumer.checked.engine.environment().find(&declaration),
+                    Some(ConstantInfo::Axiom(_))
+                ),
+                "fresh source imports must retain the opaque interface: {declaration:?}"
+            );
+        }
+        let mut runtime_consumer = compile(
+            &mut fresh_session,
+            &[(
+                "RuntimeConsumer",
+                "module\nprelude\npublic import Main\npublic def copiedParser : Lean.ParserDescr := Consumer.word",
+            )],
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+        let Err(error) =
+            runtime_consumer
+                .artifacts
+                .last_mut()
+                .unwrap()
+                .compile_ir(SourceModuleIrLimits::new(EngineExecutionLimits::new(
+                    limits().kernel,
+                )))
+        else {
+            panic!("fresh physical imports must retain meta phase ownership");
+        };
+        assert_meta_phase_refusal(&error, "copiedParser");
+        assert_eq!(original.logical_root(&KVMap::new()), original_root);
+    });
+}
+
+#[test]
+fn runtime_parser_references_and_incomplete_grammar_exports_remain_typed_refusals() {
+    on_stack(|| {
+        let mut session = parser_module_session(prelude_import());
+        let source =
+            format!("{CONSUMER}\npublic def runtimeParser : Lean.ParserDescr := Consumer.word\n");
+        let mut built = compile(
+            &mut session,
+            &[("Main", &source), ("Library", MODULE_PARSERS)],
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+        let artifact = built.artifacts.last_mut().unwrap();
+        let before = artifact.bytes.clone();
+        let Err(error) = artifact.compile_ir(SourceModuleIrLimits::new(
+            EngineExecutionLimits::new(limits().kernel),
+        )) else {
+            panic!("runtime code must not call a receipt-bound meta parser");
+        };
+        assert_meta_phase_refusal(&error, "runtimeParser");
+        assert_eq!(
+            artifact.bytes, before,
+            "a failed runtime facet cannot publish refreshed metadata"
+        );
+
+        let source = "module\npublic import Init.Prelude\nlocal syntax \"localOnly%\" : term";
+        let Err(error) = compile(
+            &mut session,
+            &[("Main", source), ("Init", "prelude\nimport Init.Prelude")],
+        ) else {
+            panic!("local grammar use cannot masquerade as complete parser export metadata");
+        };
+        assert!(
+            matches!(
+                &error,
+                SourceModuleBuildError::Check(SourceModuleCheckError::Extension {
+                    module,
+                    extension,
+                    reason: "the pinned .olean writer cannot yet serialize this module's environment extension",
+                }) if *module == name("Main")
+                    && *extension == name("FrankenLean.sourceGrammar.v1")
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error.disposition(), ("inconclusive", false, 3), "{error:?}");
+    });
+}

@@ -3,6 +3,10 @@
 
 #[path = "runtime_ir/aliases.rs"]
 mod aliases;
+#[path = "runtime_ir/floats.rs"]
+mod floats;
+#[path = "runtime_ir/words.rs"]
+mod words;
 
 use fln::ir::{self, CompileLimits};
 use fln::{Budget, Engine, EngineAdmissionLimits, EngineExecutionLimits, VmExit};
@@ -2184,6 +2188,375 @@ fn native_call_export_cases() -> Vec<NativeCallExportCase> {
             reduced: Some(("Nat -> Nat", "compiled 40")),
         },
         NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => Nat.sub x y",
+            application: "compiled 142 100",
+            partial: "let f := compiled 142; f 100",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => Nat.mul x y",
+            application: "compiled 6 7",
+            partial: "let f := compiled 6; f 7",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => Nat.div x y",
+            application: "compiled 126 3",
+            partial: "let f := compiled 126; f 3",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => Nat.mod x y",
+            application: "compiled 142 100",
+            partial: "let f := compiled 142; f 100",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => Nat.land x y",
+            application: "compiled 42 63",
+            partial: "let f := compiled 42; f 63",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => Nat.lor x y",
+            application: "compiled 32 10",
+            partial: "let f := compiled 32; f 10",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => Nat.xor x y",
+            application: "compiled 40 2",
+            partial: "let f := compiled 40; f 2",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => Nat.shiftLeft x y",
+            application: "compiled 21 1",
+            partial: "let f := compiled 21; f 1",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => Nat.shiftRight x y",
+            application: "compiled 84 1",
+            partial: "let f := compiled 84; f 1",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => Nat.land x y",
+            application: "compiled 680564733841876926926749214863536422954 255",
+            partial: "let f := compiled 680564733841876926926749214863536422954; f 255",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => let unused := Nat.mul x y; y",
+            application: "compiled 999 42",
+            partial: "let f := compiled 999; f 42",
+            result_type: "Nat",
+            expected: "42",
+            reduced: Some(("Nat -> Nat", "compiled 42")),
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => x - y",
+            application: "compiled 142 100",
+            partial: "let f := compiled 142; f 100",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => x * y",
+            application: "compiled 6 7",
+            partial: "let f := compiled 6; f 7",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => x / y",
+            application: "compiled 126 3",
+            partial: "let f := compiled 126; f 3",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => x % y",
+            application: "compiled 142 100",
+            partial: "let f := compiled 142; f 100",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => x &&& y",
+            application: "compiled 42 63",
+            partial: "let f := compiled 42; f 63",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => x ||| y",
+            application: "compiled 32 10",
+            partial: "let f := compiled 32; f 10",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => x ^^^ y",
+            application: "compiled 40 2",
+            partial: "let f := compiled 40; f 2",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => x <<< y",
+            application: "compiled 21 1",
+            partial: "let f := compiled 21; f 1",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => x >>> y",
+            application: "compiled 84 1",
+            partial: "let f := compiled 84; f 1",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => let a := x; let b := y; Nat.mul a b",
+            application: "compiled 6 7",
+            partial: "let f := compiled 6; f 7",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => let a := x; let b := y; a * b",
+            application: "compiled 6 7",
+            partial: "let f := compiled 6; f 7",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => let a := x; let b := a; Nat.mod b y",
+            application: "compiled 142 100",
+            partial: "let f := compiled 142; f 100",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => let b := y; let c := b; x / c",
+            application: "compiled 126 3",
+            partial: "let f := compiled 126; f 3",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => let a := x; let b := y; a &&& b",
+            application: "compiled 42 255",
+            partial: "let f := compiled 42; f 255",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => Nat.gcd x y",
+            application: "compiled 126 84",
+            partial: "let f := compiled 126; f 84",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => Nat.pow x y",
+            application: "compiled 2 5",
+            partial: "let f := compiled 2; f 5",
+            result_type: "Nat",
+            expected: "32",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => Nat.pow x y",
+            application: "compiled 2 65",
+            partial: "let f := compiled 2; f 65",
+            result_type: "Nat",
+            expected: "36893488147419103232",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => x ^ y",
+            application: "compiled 2 5",
+            partial: "let f := compiled 2; f 5",
+            result_type: "Nat",
+            expected: "32",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => let a := x; a ^ y",
+            application: "compiled 2 5",
+            partial: "let f := compiled 2; f 5",
+            result_type: "Nat",
+            expected: "32",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => Nat.add (Nat.pred x) y",
+            application: "compiled 41 2",
+            partial: "let f := compiled 41; f 2",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => Nat.add (Nat.log2 x) y",
+            application: "compiled 32 37",
+            partial: "let f := compiled 32; f 37",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => Nat.pred x",
+            application: "compiled 43 99",
+            partial: "let f := compiled 43; f 99",
+            result_type: "Nat",
+            expected: "42",
+            reduced: Some(("Nat -> Nat", "compiled 43")),
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => let ignored := Nat.log2 x; y",
+            application: "compiled 32 42",
+            partial: "let f := compiled 32; f 42",
+            result_type: "Nat",
+            expected: "42",
+            reduced: Some(("Nat -> Nat", "compiled 42")),
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => let saved := x; Nat.add (Nat.pred saved) y",
+            application: "compiled 41 2",
+            partial: "let f := compiled 41; f 2",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => if Nat.beq x y then 42 else 7",
+            application: "compiled 9 9",
+            partial: "let f := compiled 9; f 9",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => if Nat.beq x y then 42 else 7",
+            application: "compiled 9 10",
+            partial: "let f := compiled 9; f 10",
+            result_type: "Nat",
+            expected: "7",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => if Nat.ble x y then 42 else 7",
+            application: "compiled 9 10",
+            partial: "let f := compiled 9; f 10",
+            result_type: "Nat",
+            expected: "42",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat",
+            expression: "fun x y => if Nat.ble x y then 42 else 7",
+            application: "compiled 10 9",
+            partial: "let f := compiled 10; f 9",
+            result_type: "Nat",
+            expected: "7",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> String",
+            expression: "fun x y => if Nat.beq x y then \"yes\" else \"no\"",
+            application: "compiled 9 9",
+            partial: "let f := compiled 9; f 9",
+            result_type: "String",
+            expected: "\"yes\"",
+            reduced: None,
+        },
+        NativeCallExportCase {
+            ty: "Nat -> Nat -> Nat -> Nat",
+            expression: "fun x y _ => if Nat.beq x y then 42 else 7",
+            application: "compiled 9 9 55",
+            partial: "let f := compiled 9; f 9 55",
+            result_type: "Nat",
+            expected: "42",
+            reduced: Some(("Nat -> Nat -> Nat", "compiled 9 9")),
+        },
+        NativeCallExportCase {
             ty: "String -> String -> String",
             expression: "fun x y => String.append x y",
             application: "compiled \"left \" \"right\"",
@@ -2290,6 +2663,24 @@ fn source_exports_track_native_call_and_let_dependencies() {
     for source in [
         "def compiled (x y : Nat) : Nat := Nat.add (Nat.mul x 0) y",
         "def compiled (x y : Nat) : Nat := let saved := Nat.sub 0 x; Nat.add saved y",
+        "def compiled (x y : Nat) : Nat := Nat.mod x 0 + y",
+        "def compiled (x y : Nat) : Nat := Nat.shiftLeft x 0 + y",
+        "def compiled (x y : Nat) : Nat := Nat.xor x x + y",
+        "def compiled (x y : Nat) : Nat := let k := 0; Nat.mul x k + y",
+        "def compiled (x y : Nat) : Nat := x * 0 + y",
+        "def compiled (x y : Nat) : Nat := 0 - x + y",
+        "def compiled (x y : Nat) : Nat := x <<< 0 + y",
+        "def compiled (x y : Nat) : Nat := let a := Nat.add x 1; Nat.mul a y",
+        "def compiled (x y : Nat) : Nat := let a := x; Nat.xor a x",
+        "def compiled (x y : Nat) : Nat := let z := 0; x * z + y",
+        "def compiled (x y : Nat) : Nat := Nat.pow x 0 + y",
+        "def compiled (x y : Nat) : Nat := Nat.gcd 0 x + y",
+        "def compiled (x y : Nat) : Nat := let exponent := 0; x ^ exponent + y",
+        "def compiled (x y : Nat) : Nat := Nat.pred (Nat.mul x 0) + y",
+        "def compiled (x y : Nat) : Nat := let z := Nat.add x 1; Nat.log2 z + y",
+        "def compiled (x y : Nat) : Nat := if Nat.beq x x then 42 else 7",
+        "def compiled (x y : Nat) : Nat := if Nat.beq x y then 42 else 42",
+        "def compiled (x y : Nat) : Nat := if Nat.beq x y then x else 7",
         "def compiled (f : Nat -> Nat) (x y : Nat) : Nat := let unused := Nat.add (f x) y; y",
         "def compiled (x y : Nat) : Nat := let f := fun _ : Nat => x; f y",
     ] {
@@ -2312,6 +2703,209 @@ fn source_exports_track_native_call_and_let_dependencies() {
     }
 }
 
+/// Boolean-producing native comparisons also need the exact source telescope:
+/// both operands must remain live after the pin's literal folding and ReduceArity.
+#[test]
+fn natural_comparison_exports_keep_both_source_arguments_and_execute_native_ir() {
+    let base = base();
+    let options = KVMap::new();
+    let original_root = base.logical_root(&options);
+    let lean = reference();
+    if lean.is_none() {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "pinned Reference is required for native comparison IR consumers"
+        );
+    }
+    for (operator, examples, displayed) in [
+        (
+            "Nat.beq",
+            [(42, 42, true), (42, 43, false)],
+            "(true, false)",
+        ),
+        (
+            "Nat.ble",
+            [(42, 41, false), (42, 43, true)],
+            "(false, true)",
+        ),
+    ] {
+        let source = format!("def compiled : Nat -> Nat -> Bool := fun x y => {operator} x y");
+        let (declaration, checked) = checked_definition(&base, &source);
+        let mut no_execution = limits();
+        no_execution.vm.max_steps = 0;
+        let compiled = ir::compile_source_definition(
+            &base,
+            declaration,
+            &options,
+            no_execution,
+            CompileLimits::default(),
+        )
+        .unwrap_or_else(|error| panic!("{source}: {error:?}"))
+        .into_complete()
+        .unwrap();
+        assert_definition_admission(&base, &checked, &compiled, &options);
+        let IrDecl::Function { params, result, .. } = compiled
+            .module
+            .decls
+            .iter()
+            .find(|declaration| declaration.name() == &name("compiled"))
+            .unwrap()
+        else {
+            panic!("source comparison export");
+        };
+        assert_eq!(params.len(), 2);
+        assert!(
+            params
+                .iter()
+                .all(|param| param.ty == IrType::TObject && !param.borrow)
+        );
+        assert_eq!(*result, IrType::UInt8);
+        assert!(
+            !compiled
+                .module
+                .decls
+                .iter()
+                .any(|decl| { decl.name() == &name("compiled._redArg") })
+        );
+        assert!(compiled.module.decls.iter().any(|declaration| {
+            let IrDecl::Function { body, .. } = declaration else {
+                return false;
+            };
+            body.bodies().iter().any(|body| {
+                body.stmts.iter().any(|stmt| {
+                    matches!(stmt, IrStmt::VDecl {
+                    expr: IrExpr::Fap { function, .. }, ..
+                } if function == &name(operator))
+                })
+            })
+        }));
+        for (left, right, expected) in examples {
+            let application = format!("def result : Bool := compiled {left} {right}");
+            let execution = checked
+                .execute_source_definitions(&[application.as_bytes()], &options, limits())
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            let VmExit::Returned(value) = &execution.executions[0].exit else {
+                panic!("comparison must execute");
+            };
+            assert!(value.value.is_scalar());
+            assert_eq!(value.value.unbox(), usize::from(expected));
+        }
+        assert_eq!(base.logical_root(&options), original_root);
+        let Some(lean) = &lean else {
+            continue;
+        };
+        let pin = include_str!("../../../SUITE.lock")
+            .lines()
+            .find(|line| line.starts_with("reference "))
+            .unwrap()
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("commit="))
+            .unwrap();
+        let identity = Command::new(lean).arg("--githash").output().unwrap();
+        assert!(identity.status.success());
+        assert_eq!(String::from_utf8(identity.stdout).unwrap().trim(), pin);
+        let root = std::env::var_os("FLN_IR_REFERENCE_ARTIFACTS")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = root.join(format!(
+            "native-comparison-ir-{}-{unique}-{}",
+            std::process::id(),
+            operator,
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("NativeIrCase.lean"),
+            format!(
+                "module\npublic opaque compiled : Nat -> Nat -> Bool := fun x y => {operator} x y\n"
+            ),
+        )
+        .unwrap();
+        assert_probe(
+            Command::new(lean)
+                .current_dir(&dir)
+                .args(["-j", "1", "-o", "NativeIrCase.olean", "NativeIrCase.lean"])
+                .output()
+                .unwrap(),
+            &dir,
+            "compile",
+            "",
+        );
+        let original = std::fs::read(dir.join("NativeIrCase.ir")).unwrap();
+        let application = format!(
+            "(compiled {} {}, compiled {} {})",
+            examples[0].0, examples[0].1, examples[1].0, examples[1].1,
+        );
+        let probe = RuntimeProbe {
+            ty: "Nat -> Nat -> Bool",
+            application: &application,
+            entry: "compiled",
+            check_meta: false,
+            higher_universe: false,
+            heap_call: None,
+        };
+        let expected = format!("{displayed}\n{displayed}");
+        let run = |label: &str| {
+            consume_ir_with_imports(
+                lean,
+                &dir,
+                label,
+                &probe,
+                "import Lean.Environment\nimport Lean.ImportingFlag",
+            )
+        };
+        assert_probe(run("original"), &dir, "original", &expected);
+        std::fs::write(
+            dir.join("NativeIrCase.ir"),
+            encode(&compiled.module, &original),
+        )
+        .unwrap();
+        assert_probe(run("native"), &dir, "native", &expected);
+        let mut mutant = compiled.module;
+        let IrDecl::Function { params, body, .. } = mutant
+            .decls
+            .iter_mut()
+            .find(|decl| decl.name() == &name("compiled"))
+            .unwrap()
+        else {
+            panic!("source comparison entry");
+        };
+        replace_boolean_result(params, body, IrType::UInt8, false);
+        std::fs::write(dir.join("NativeIrCase.ir"), encode(&mutant, &original)).unwrap();
+        assert_probe(
+            run("mutated"),
+            &dir,
+            "mutated",
+            "(false, false)\n(false, false)",
+        );
+    }
+    for source in [
+        "def compiled (x y : Nat) : Bool := Nat.beq x x",
+        "def compiled (x y : Nat) : Bool := Nat.ble 0 x",
+    ] {
+        let (declaration, _) = checked_definition(&base, source);
+        assert!(matches!(
+            ir::compile_source_definition(
+                &base,
+                declaration,
+                &options,
+                limits(),
+                CompileLimits::default()
+            ),
+            Err(ir::DefinitionCompileError::Ir(
+                ir::CompileError::Unsupported {
+                    what: "specializable source arithmetic"
+                }
+            ))
+        ));
+    }
+}
+
 #[test]
 fn source_call_dependencies_do_not_trust_replaced_primitives_or_dictionaries() {
     use fln_elab::externs::{ExternEntry, register};
@@ -2319,6 +2913,16 @@ fn source_call_dependencies_do_not_trust_replaced_primitives_or_dictionaries() {
     let options = KVMap::new();
     for (target, body, ty) in [
         ("Nat.add", "Nat.add x y", "Nat"),
+        ("Nat.mul", "Nat.mul x y", "Nat"),
+        ("Nat.div", "Nat.div x y", "Nat"),
+        ("Nat.xor", "Nat.xor x y", "Nat"),
+        ("HMul.hMul", "x * y", "Nat"),
+        ("HDiv.hDiv", "x / y", "Nat"),
+        ("HShiftLeft.hShiftLeft", "x <<< y", "Nat"),
+        ("Nat.pow", "Nat.pow x y", "Nat"),
+        ("Nat.pred", "Nat.pred x", "Nat"),
+        ("Nat.log2", "Nat.log2 x", "Nat"),
+        ("HPow.hPow", "x ^ y", "Nat"),
         ("HAdd.hAdd", "x + y", "Nat"),
         ("instHAdd", "x + y", "Nat"),
         ("instAddNat", "x + y", "Nat"),
@@ -2869,6 +3473,16 @@ fn consume_ir(
     label: &str,
     probe: &RuntimeProbe<'_>,
 ) -> std::process::Output {
+    consume_ir_with_imports(lean, dir, label, probe, "import Lean")
+}
+
+fn consume_ir_with_imports(
+    lean: &Path,
+    dir: &Path,
+    label: &str,
+    probe: &RuntimeProbe<'_>,
+    imports: &str,
+) -> std::process::Output {
     // Import only Lean statically. Loading the target and retrieving its value
     // at runtime prevents compiler inlining of logical companion bodies from
     // making an IR-body mutation invisible. Types come from the checked source
@@ -2898,7 +3512,7 @@ fn consume_ir(
         )
     };
     let mut source = format!(
-        "import Lean\n{adapter}unsafe def main : IO Unit := do\n  Lean.enableInitializersExecution\n  let env ← Lean.importModules #[{{ module := `NativeIrCase, isMeta := true }}] {{}} (loadExts := true)\n  match {evaluation} with\n  | .error message => throw (IO.userError message)\n  | .ok compiled => do\n    IO.println (reprStr ({}))\n    IO.println (reprStr ({}))\n",
+        "{imports}\n{adapter}unsafe def main : IO Unit := do\n  Lean.enableInitializersExecution\n  let env ← Lean.importModules #[{{ module := `NativeIrCase, isMeta := true }}] {{}} (loadExts := true)\n  match {evaluation} with\n  | .error message => throw (IO.userError message)\n  | .ok compiled => do\n    IO.println (reprStr ({}))\n    IO.println (reprStr ({}))\n",
         probe.application, probe.application,
     );
     if let Some(call) = probe.heap_call {
@@ -3808,7 +4422,7 @@ fn the_pin_executes_multiargument_calls_and_reduced_let_exports() {
                             &expected,
                         );
                     }
-                    if index == 9 {
+                    if case.expression == "fun x y => String.append x y" {
                         std::fs::write(dir.join("heap-input.txt"), "fresh λ😀").unwrap();
                         let probe = RuntimeProbe {
                             ty: case.ty,

@@ -1,6 +1,6 @@
 //! Deferred logical BaseIO adapters for the VM's existing observations.
 //!
-//! Native observations return bare Bool values or a checked private transport.
+//! Native observations return bare Bool/Nat values or a checked private transport.
 //! Only invocation of a world action wraps that payload in its admitted ST.Out
 //! constructor. Ordinary definitions keep their action closures, and no opaque
 //! logical default is ever executed.
@@ -116,6 +116,8 @@ impl Preparation<'_> {
                     BinderInfo::Default,
                 ),
             )
+        } else if operation.is_clock() {
+            (vec![], ValueType::Nat, operation.result_type())
         } else {
             (vec![], ValueType::Bool, bool_type())
         };
@@ -260,17 +262,23 @@ impl Preparation<'_> {
         let Some(world_type) = self.st_evaluation_world()? else {
             return Ok(None);
         };
-        if self.value_type(&bool_type())? != Some(ValueType::Bool) {
+        let payload_type = operation.result_type();
+        let payload_value = if operation.is_clock() {
+            ValueType::Nat
+        } else {
+            ValueType::Bool
+        };
+        if self.value_type(&payload_type)? != Some(payload_value) {
             return Ok(None);
         }
         let primitive = self.io_bind_primitive(operation)?;
         let state = Expr::const_(name("IO.RealWorld"), vec![]);
-        let result_type = apply("ST.Out", [state.clone(), bool_type()]);
+        let result_type = apply("ST.Out", [state.clone(), payload_type.clone()]);
         let body = apply(
             "ST.Out.mk",
             [
                 state,
-                bool_type(),
+                payload_type,
                 Expr::const_(primitive, vec![]),
                 world_argument()?,
             ],
@@ -310,7 +318,12 @@ mod tests {
     fn base_io_observations_use_structural_names_even_after_binding() {
         let environment = Environment::new();
         let mut preparation = Preparation::new(&environment, IngressLimits::default());
-        for operation in [Operation::CheckCanceled, Operation::Initializing] {
+        for operation in [
+            Operation::CheckCanceled,
+            Operation::Initializing,
+            Operation::MonoMsNow,
+            Operation::MonoNanosNow,
+        ] {
             let canonical = operation.source_name();
             assert_eq!(Operation::from_name(&canonical), Some(operation));
             // This tests cache addressing only. It grants no source admission

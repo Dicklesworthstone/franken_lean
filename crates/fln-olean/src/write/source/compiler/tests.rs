@@ -68,6 +68,7 @@ fn signatures() -> Vec<CompilerSignature> {
         params: Vec::new(),
         result: IrType::Object,
         safe: false,
+        declaration: None,
     });
     rows
 }
@@ -81,7 +82,7 @@ fn assert_expr(conversion: &mut Conversion, heap: &mut NativeHeap, obj: &Obj, na
 }
 
 #[test]
-fn compiler_signatures_have_pin_record_layout_and_matching_opaque_ir_headers() {
+fn compiler_signatures_have_pin_record_layout_and_matching_ir_headers() {
     let rows = signatures();
     let metadata = SourceMetadata {
         compiler_signatures: rows.clone(),
@@ -159,11 +160,13 @@ fn compiler_signatures_have_pin_record_layout_and_matching_opaque_ir_headers() {
     let headers = decode_ir(&blocks, IrDecodeLimits::default()).unwrap();
     let expected_headers: Vec<_> = expected
         .into_iter()
-        .map(|signature| IrDecl::Extern {
-            name: signature.name,
-            params: signature.params,
-            result: signature.result,
-            entries: vec![IrExternEntry::Opaque],
+        .map(|signature| {
+            signature.declaration.unwrap_or_else(|| IrDecl::Extern {
+                name: signature.name,
+                params: signature.params,
+                result: signature.result,
+                entries: vec![IrExternEntry::Opaque],
+            })
         })
         .collect();
     assert_eq!(headers.decls, expected_headers);
@@ -178,6 +181,7 @@ fn compiler_metadata_without_namespaces_survives_and_empty_metadata_preserves_ba
             params: Vec::new(),
             result: IrType::Object,
             safe: false,
+            declaration: None,
         }],
         ..SourceMetadata::default()
     };
@@ -238,6 +242,235 @@ fn compiler_metadata_shares_exact_module_byte_and_object_budgets() {
     }
 }
 
+fn extern_interfaces() -> (IrDecl, IrDecl, IrDecl) {
+    use crate::ir::{IrArg, IrBody, IrExpr, IrStmt, IrTerminal};
+    let external = IrDecl::Extern {
+        name: n("foreign"),
+        params: vec![IrParam {
+            x: 1,
+            borrow: true,
+            ty: IrType::Object,
+        }],
+        result: IrType::Object,
+        entries: vec![
+            IrExternEntry::Standard {
+                backend: n("all"),
+                function: "foreign_native".into(),
+            },
+            IrExternEntry::Inline {
+                backend: n("cpp"),
+                pattern: "native(#1)".into(),
+            },
+        ],
+    };
+    let boxed = IrDecl::Function {
+        name: n("foreign._boxed"),
+        params: vec![IrParam {
+            x: 1,
+            borrow: false,
+            ty: IrType::Object,
+        }],
+        result: IrType::Object,
+        body: IrBody {
+            stmts: vec![
+                IrStmt::VDecl {
+                    x: 2,
+                    ty: IrType::Object,
+                    expr: IrExpr::Fap {
+                        function: n("foreign"),
+                        args: vec![IrArg::Var(1)],
+                    },
+                },
+                IrStmt::Dec {
+                    x: 1,
+                    n: 1,
+                    checked: true,
+                    persistent: false,
+                },
+            ],
+            terminal: Box::new(IrTerminal::Ret(IrArg::Var(2))),
+        },
+        sorry_dep: None,
+    };
+    let ordinary = IrDecl::Function {
+        name: n("ordinary"),
+        params: vec![IrParam {
+            x: 1,
+            borrow: false,
+            ty: IrType::Object,
+        }],
+        result: IrType::Object,
+        body: IrBody {
+            stmts: vec![],
+            terminal: Box::new(IrTerminal::Ret(IrArg::Var(1))),
+        },
+        sorry_dep: None,
+    };
+    (external, boxed, ordinary)
+}
+
+#[test]
+fn logical_compiler_metadata_retains_extern_entries_and_only_their_boxed_bodies() {
+    let (external, boxed, ordinary) = extern_interfaces();
+    let metadata = SourceMetadata {
+        compiler_signatures: vec![
+            CompilerSignature::from_ir(&external, false),
+            CompilerSignature::from_extern_ir(&boxed, false),
+            CompilerSignature::from_ir(&ordinary, false),
+        ],
+        ..SourceMetadata::default()
+    };
+    let encoded = encode(&metadata, WriteBudget::default()).unwrap();
+    let view = OleanView::parse(&encoded.bytes).unwrap();
+    let blocks = view
+        .extension_payloads(WalkBudget::default(), 1024 * 1024)
+        .unwrap();
+    let decoded = decode_ir(&blocks, IrDecodeLimits::default()).unwrap();
+    let ordinary = match ordinary {
+        IrDecl::Function {
+            name,
+            params,
+            result,
+            ..
+        } => IrDecl::Extern {
+            name,
+            params,
+            result,
+            entries: vec![IrExternEntry::Opaque],
+        },
+        _ => unreachable!(),
+    };
+    let mut expected = vec![external, boxed, ordinary];
+    expected.sort_by(|left, right| left.name().quick_cmp(right.name()));
+    assert_eq!(decoded.decls, expected);
+    let exact = WriteBudget {
+        max_bytes: encoded.report.file_bytes,
+        max_objects: encoded.report.runtime_objects,
+    };
+    assert_eq!(encode(&metadata, exact).unwrap().bytes, encoded.bytes);
+    for budget in [
+        WriteBudget {
+            max_bytes: exact.max_bytes - 1,
+            ..exact
+        },
+        WriteBudget {
+            max_objects: exact.max_objects - 1,
+            ..exact
+        },
+    ] {
+        assert!(matches!(
+            encode(&metadata, budget),
+            Err(WriteError::Budget { .. })
+        ));
+    }
+}
+
+#[test]
+fn retained_compiler_code_requires_its_exact_signature_and_extern_parent() {
+    let (external, boxed, ordinary) = extern_interfaces();
+    let owner = CompilerSignature::from_ir(&external, false);
+    let wrapper = CompilerSignature::from_extern_ir(&boxed, false);
+    let mut wrong_type = wrapper.clone();
+    wrong_type.result = IrType::Tagged;
+    let mut wrong_ownership = wrapper.clone();
+    wrong_ownership.params[0].borrow = true;
+    let mut opaque_owner = owner.clone();
+    opaque_owner.declaration = None;
+    for rows in [
+        vec![wrapper.clone()],
+        vec![opaque_owner, wrapper.clone()],
+        vec![owner.clone(), wrong_type],
+        vec![owner, wrong_ownership],
+        vec![CompilerSignature::from_extern_ir(&ordinary, false)],
+    ] {
+        let metadata = SourceMetadata {
+            compiler_signatures: rows,
+            ..SourceMetadata::default()
+        };
+        assert!(matches!(
+            encode(&metadata, WriteBudget::default()),
+            Err(WriteError::Contract { .. })
+        ));
+    }
+}
+
+#[test]
+fn extern_interfaces_and_selected_meta_bodies_share_one_logical_map() {
+    let (external, boxed, ordinary) = extern_interfaces();
+    let metadata = SourceMetadata {
+        compiler_signatures: vec![
+            CompilerSignature::from_ir(&external, false),
+            CompilerSignature::from_extern_ir(&boxed, false),
+            CompilerSignature::from_ir(&ordinary, false),
+        ],
+        // Identical extern and boxed declarations may also belong to the
+        // selected meta closure; each name still produces exactly one entry.
+        meta_ir: vec![ordinary.clone(), external.clone(), boxed.clone()],
+        ..SourceMetadata::default()
+    };
+    let encoded = encode(&metadata, WriteBudget::default()).unwrap();
+    let view = OleanView::parse(&encoded.bytes).unwrap();
+    let blocks = view
+        .extension_payloads(WalkBudget::default(), 1024 * 1024)
+        .unwrap();
+    let decoded = decode_ir(&blocks, IrDecodeLimits::default()).unwrap();
+    let mut expected = vec![external, boxed, ordinary];
+    expected.sort_by(|left, right| left.name().quick_cmp(right.name()));
+    assert_eq!(decoded.decls, expected);
+    let exact = WriteBudget {
+        max_bytes: encoded.report.file_bytes,
+        max_objects: encoded.report.runtime_objects,
+    };
+    assert_eq!(encode(&metadata, exact).unwrap().bytes, encoded.bytes);
+    for budget in [
+        WriteBudget {
+            max_bytes: exact.max_bytes - 1,
+            ..exact
+        },
+        WriteBudget {
+            max_objects: exact.max_objects - 1,
+            ..exact
+        },
+    ] {
+        assert!(matches!(
+            encode(&metadata, budget),
+            Err(WriteError::Budget { .. })
+        ));
+    }
+}
+
+#[test]
+fn selected_meta_cannot_override_retained_extern_bindings_or_boxed_bodies() {
+    let (external, boxed, _) = extern_interfaces();
+    let signatures = vec![
+        CompilerSignature::from_ir(&external, false),
+        CompilerSignature::from_extern_ir(&boxed, false),
+    ];
+    let mut other_external = external;
+    let IrDecl::Extern { entries, .. } = &mut other_external else {
+        unreachable!()
+    };
+    entries.push(IrExternEntry::Opaque);
+    let mut other_boxed = boxed;
+    let IrDecl::Function { body, .. } = &mut other_boxed else {
+        unreachable!()
+    };
+    body.terminal = Box::new(crate::ir::IrTerminal::Unreachable);
+    for changed in [other_external, other_boxed] {
+        let metadata = SourceMetadata {
+            compiler_signatures: signatures.clone(),
+            meta_ir: vec![changed],
+            ..SourceMetadata::default()
+        };
+        assert!(matches!(
+            encode(&metadata, WriteBudget::default()),
+            Err(WriteError::Contract {
+                what: "embedded meta declaration conflicts with retained extern IR"
+            })
+        ));
+    }
+}
+
 #[test]
 fn ambiguous_compiler_interfaces_and_unrepresentable_carriers_are_refused() {
     let row = signatures().remove(0);
@@ -274,6 +507,7 @@ fn ambiguous_compiler_interfaces_and_unrepresentable_carriers_are_refused() {
     ] {
         for in_result in [false, true] {
             let mut row = row.clone();
+            row.declaration = None;
             if in_result {
                 row.result = aggregate.clone();
             } else {

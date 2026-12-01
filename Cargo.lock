@@ -541,6 +541,7 @@ version = "0.0.0"
 dependencies = [
  "asupersync",
  "fln",
+ "fln-bignum",
  "fln-core",
  "fln-elab",
  "fln-hash",

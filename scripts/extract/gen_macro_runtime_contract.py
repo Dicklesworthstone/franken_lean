@@ -196,8 +196,8 @@ FORWARDED_FUNCTIONS = {
 }
 
 
-def name_num_layout(lean):
-    """Read the computed-field constructor from its pinned IR implementation.
+def name_runtime_contract(lean):
+    """Read the Name computed-field constructor and hash call signatures.
 
     The source witness forwards to this override, so its compiler trace does
     not itself contain the constructor allocation or cached-hash store.
@@ -230,7 +230,37 @@ def name_num_layout(lean):
     )
     if stores != [(fields, "0", "u64")] or int(scalar_bytes) != 8:
         raise ValueError("Name.num override does not store exactly one cached UInt64 hash")
-    return int(tag), int(fields), int(scalar_bytes)
+    signatures = {}
+    for constant, function in [
+        ("NAME_HASH", "Lean.Name.hash._override"),
+        ("NAME_HASH_BOXED", "Lean.Name.hash._override._boxed"),
+    ]:
+        declarations = [line for line in dumped.stdout.splitlines()
+                        if line.startswith(f"(fdecl {function} ")]
+        if len(declarations) != 1:
+            raise ValueError(f"missing or repeated pinned {function}")
+        signature = re.match(
+            rf"\(fdecl {re.escape(function)} \(\(p (x\d+) ([bo]) (\w+)\)\) (\w+) \(body ",
+            declarations[0],
+        )
+        if signature is None:
+            raise ValueError(f"unexpected Name hash telescope: {function}")
+        parameter, borrowed, parameter_type, result = signature.groups()
+        signatures[constant] = (borrowed == "b", parameter_type, result)
+        if constant == "NAME_HASH_BOXED":
+            body = declarations[0][signature.end() - len("(body "):]
+            if re.fullmatch(
+                rf"\(body \(vdecl (x\d+) u64 \(fap Lean\.Name\.hash\._override {parameter}\)\) "
+                rf"\(dec {parameter} 1 1 0\) \(vdecl (x\d+) obj \(box u64 \1\)\) "
+                r"\(ret \2\)\) none\)", body,
+            ) is None:
+                raise ValueError("Name.hash boxed adapter is not the reviewed direct forwarder")
+    if signatures != {
+        "NAME_HASH": (True, "tobj", "u64"),
+        "NAME_HASH_BOXED": (False, "tobj", "obj"),
+    }:
+        raise ValueError(f"Name hash signature changed: {signatures}")
+    return (int(tag), int(fields), int(scalar_bytes)), signatures
 
 
 def generate(lean):
@@ -290,7 +320,7 @@ def generate(lean):
         previous = layouts.setdefault(name, layout)
         if previous != layout:
             raise ValueError(f"inconsistent layout for {name}: {previous} vs {layout}")
-    layouts[CONSTRUCTORS["NAME_NUM_CTOR"]] = name_num_layout(lean)
+    layouts[CONSTRUCTORS["NAME_NUM_CTOR"]], name_signatures = name_runtime_contract(lean)
     missing = set(CONSTRUCTORS.values()) - layouts.keys()
     if missing:
         raise ValueError(f"missing constructor layouts: {sorted(missing)}")
@@ -446,6 +476,12 @@ def generate(lean):
         lines.extend([
             "", f"pub const {constant}_BORROWED: &[bool] = &[{borrowed}];",
             f"pub const {constant}_PARAMETERS: &[&str] = &[{types}];",
+            f'pub const {constant}_RESULT: &str = "{result}";',
+        ])
+    for constant, (borrowed, parameter, result) in name_signatures.items():
+        lines.extend([
+            "", f"pub const {constant}_BORROWED: &[bool] = &[{str(borrowed).lower()}];",
+            f'pub const {constant}_PARAMETERS: &[&str] = &["{parameter}"];',
             f'pub const {constant}_RESULT: &str = "{result}";',
         ])
     return "\n".join(lines) + "\n"

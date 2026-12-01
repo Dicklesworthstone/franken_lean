@@ -29,9 +29,9 @@ const LOG_REDUCTION_LOWER: f64 = f64::from_bits(0x3fe5_5555_5555_5555);
 const LN10: f64 = f64::from_bits(0x4002_6bb1_bbb5_5516);
 const LOG_MAX: f64 = 709.782_712_893_384;
 const LOG_2_MAX: f64 = 710.475_860_073_943_9;
-const LOG_MIN_SUBNORMAL: f64 = -744.440_071_921_381_2;
-const SCALE_512: f64 = f64::from_bits(0x5ff0_0000_0000_0000);
-const SCALE_NEG_512: f64 = f64::from_bits(0x1ff0_0000_0000_0000);
+// exp(-746) is strictly below half the least positive binary64. Let scalbn
+// perform the final ties-to-even rounding throughout the transition interval.
+const EXP_ZERO_CUTOFF: f64 = -746.0;
 
 #[inline]
 const fn canonical_nan() -> f64 {
@@ -149,61 +149,97 @@ pub fn frexp(x: f64) -> (f64, i32) {
     )
 }
 
-/// Exact power-of-two scaling for normal inputs; subnormal boundaries use the
-/// same fixed arithmetic sequence on every IEEE-754 target.
-pub fn scalbn(mut x: f64, mut n: i32) -> f64 {
-    if invalid(x) {
-        return canonical_nan();
-    }
-    if x == 0.0 || x.is_infinite() || n == 0 {
-        return x;
-    }
-    while n > 512 {
-        x *= SCALE_512;
-        if !x.is_finite() {
-            return x;
-        }
-        n -= 512;
-    }
-    while n < -512 {
-        x *= SCALE_NEG_512;
-        if x == 0.0 {
-            return x;
-        }
-        n += 512;
-    }
-    if n >= 0 {
-        x * f64::from_bits((n as u64 + 1023) << 52)
+/// Normalize a nonzero finite magnitude into a significand with a leading one
+/// and its biased exponent (which can be negative for subnormal inputs).
+fn normalized_significand(fraction: u64, encoded_exponent: u64, fraction_bits: u32) -> (u64, i64) {
+    if encoded_exponent == 0 {
+        let shift = fraction.leading_zeros() - (63 - fraction_bits);
+        (fraction << shift, 1 - i64::from(shift))
     } else {
-        x * f64::from_bits(((n + 1023) as u64) << 52)
+        ((1_u64 << fraction_bits) | fraction, encoded_exponent as i64)
     }
 }
 
-/// Deterministic square root using a fixed Newton schedule.
+/// Scale an IEEE input by an exact power of two with one ties-to-even
+/// rounding. Splitting a negative exponent across host multiplications can
+/// round twice after the first multiplication enters the subnormal range.
+/// This integer path also handles subnormal inputs, signed zeros and the
+/// complete i32 exponent range without an exponent-sized loop.
+fn scale_binary_bits(bits: u64, exponent: i32, fraction_bits: u32, exponent_bits: u32) -> u64 {
+    let sign = bits & (1_u64 << (fraction_bits + exponent_bits));
+    let fraction_mask = (1_u64 << fraction_bits) - 1;
+    let exponent_mask = (1_u64 << exponent_bits) - 1;
+    let fraction = bits & fraction_mask;
+    let encoded_exponent = (bits >> fraction_bits) & exponent_mask;
+    if encoded_exponent == exponent_mask {
+        return if fraction == 0 {
+            bits
+        } else {
+            (exponent_mask << fraction_bits) | (1 << (fraction_bits - 1))
+        };
+    }
+    if encoded_exponent == 0 && fraction == 0 {
+        return bits;
+    }
+    let (significand, encoded_exponent) =
+        normalized_significand(fraction, encoded_exponent, fraction_bits);
+    let scaled_exponent = encoded_exponent + i64::from(exponent);
+    if scaled_exponent >= exponent_mask as i64 {
+        return sign | (exponent_mask << fraction_bits);
+    }
+    if scaled_exponent > 0 {
+        return sign | ((scaled_exponent as u64) << fraction_bits) | (significand & fraction_mask);
+    }
+    let shift = 1 - scaled_exponent;
+    if shift > i64::from(fraction_bits + 1) {
+        return sign;
+    }
+    let shift = shift as u32;
+    let quotient = significand >> shift;
+    let remainder = significand & ((1_u64 << shift) - 1);
+    let halfway = 1_u64 << (shift - 1);
+    let rounded =
+        quotient + u64::from(remainder > halfway || (remainder == halfway && quotient & 1 != 0));
+    sign | rounded
+}
+
+/// Scale binary64 by an exact power of two, rounding once at underflow.
+pub fn scalbn(x: f64, exponent: i32) -> f64 {
+    f64::from_bits(scale_binary_bits(x.to_bits(), exponent, 52, 11))
+}
+
+/// Round the square root in the input's own IEEE format. The square root of
+/// every positive finite binary32 or binary64 input is normal, including
+/// when its input is subnormal.
+fn sqrt_binary_bits(bits: u64, fraction_bits: u32, exponent_bits: u32) -> u64 {
+    let exponent_mask = (1_u64 << exponent_bits) - 1;
+    let infinity = exponent_mask << fraction_bits;
+    let sign = 1_u64 << (fraction_bits + exponent_bits);
+    if bits & !sign == 0 || bits == infinity {
+        return bits;
+    }
+    if bits & sign != 0 || bits > infinity {
+        return infinity | (1 << (fraction_bits - 1));
+    }
+    let fraction = bits & ((1_u64 << fraction_bits) - 1);
+    let (significand, biased) =
+        normalized_significand(fraction, bits >> fraction_bits, fraction_bits);
+    let bias = (exponent_mask >> 1) as i64;
+    let exponent = biased - bias;
+
+    // The exact root in units of one result ulp is sqrt(radicand).
+    // For floor root r, the midpoint squared is r*r + r + 1/4.
+    // An integer radicand therefore rounds up exactly when the remainder exceeds r.
+    let radicand = u128::from(significand) << (fraction_bits + exponent.rem_euclid(2) as u32);
+    let root = radicand.isqrt();
+    let rounded = root + u128::from(radicand - root * root > root);
+    let result_exponent = exponent.div_euclid(2) + bias;
+    (((result_exponent - 1) as u64) << fraction_bits) + rounded as u64
+}
+
+/// Correctly rounded binary64 square root, including signed zero.
 pub fn sqrt(x: f64) -> f64 {
-    if invalid(x) || x < 0.0 {
-        return canonical_nan();
-    }
-    if x == 0.0 || x.is_infinite() {
-        return x;
-    }
-    let (fraction, exponent) = frexp(x);
-    let binary_exponent = exponent - 1;
-    if fraction == 0.5 && binary_exponent % 2 == 0 {
-        return scalbn(1.0, binary_exponent / 2);
-    }
-    let (fraction, exponent) = if exponent & 1 == 0 {
-        (fraction, exponent)
-    } else {
-        (fraction * 2.0, exponent - 1)
-    };
-    // Linear minimax seed on [0.5, 2), followed by enough fixed iterations
-    // to make the result stable under binary64 operations.
-    let mut y = 0.41731 + 0.59016 * fraction;
-    for _ in 0..7 {
-        y = 0.5 * (y + fraction / y);
-    }
-    scalbn(y, exponent / 2)
+    f64::from_bits(sqrt_binary_bits(x.to_bits(), 52, 11))
 }
 
 fn reduce_quadrant(x: f64) -> (f64, f64, i32) {
@@ -409,7 +445,7 @@ pub fn exp(x: f64) -> f64 {
     if x > LOG_MAX {
         return f64::INFINITY;
     }
-    if x < LOG_MIN_SUBNORMAL {
+    if x <= EXP_ZERO_CUTOFF {
         return 0.0;
     }
     let k = round(x * INV_LN2) as i32;
@@ -824,7 +860,7 @@ pub mod f32 {
     }
     unary!(
         sin, cos, tan, asin, acos, atan, sinh, cosh, tanh, asinh, acosh, atanh, exp, exp2, expm1,
-        log, log2, log10, log1p, sqrt, cbrt, floor, ceil, trunc, round
+        log, log2, log10, log1p, cbrt, floor, ceil, trunc, round
     );
     /// Absolute value by binary32 sign-bit clearing.
     pub fn abs(x: f32) -> f32 {
@@ -834,14 +870,18 @@ pub mod f32 {
     pub fn copysign(x: f32, sign: f32) -> f32 {
         f32::from_bits((x.to_bits() & !(1_u32 << 31)) | (sign.to_bits() & (1_u32 << 31)))
     }
+    /// Correctly rounded binary32 square root.
+    pub fn sqrt(x: f32) -> f32 {
+        f32::from_bits(super::sqrt_binary_bits(u64::from(x.to_bits()), 23, 8) as u32)
+    }
     /// Binary32 decomposition through the owned binary64 bit-level routine.
     pub fn frexp(x: f32) -> (f32, i32) {
         let (fraction, exponent) = super::frexp(x as f64);
         (fraction as f32, exponent)
     }
-    /// Exact binary32 power-of-two scaling through the owned binary64 routine.
+    /// Scale directly in the binary32 format, including ties at underflow.
     pub fn scalbn(x: f32, exponent: i32) -> f32 {
-        super::scalbn(x as f64, exponent) as f32
+        f32::from_bits(super::scale_binary_bits(u64::from(x.to_bits()), exponent, 23, 8) as u32)
     }
     pub fn atan2(y: f32, x: f32) -> f32 {
         super::atan2(y as f64, x as f64) as f32
@@ -882,6 +922,73 @@ mod tests {
         assert_eq!(log(-1.0).to_bits(), CANONICAL_NAN_BITS);
         assert_eq!(pow(-2.0, 0.5).to_bits(), CANONICAL_NAN_BITS);
         assert_eq!(atan2(-0.0, -1.0).to_bits(), (-PI).to_bits());
+    }
+
+    #[test]
+    fn square_roots_round_in_the_result_format() {
+        for (bits, expected) in [
+            (0x0000_0000_0000_0001, 0x1e60_0000_0000_0000),
+            (0x0000_0000_0000_0002, 0x1e66_a09e_667f_3bcd),
+            (0x000f_ffff_ffff_ffff, 0x1fff_ffff_ffff_ffff),
+            (0x0010_0000_0000_0000, 0x2000_0000_0000_0000),
+            (0x4000_0000_0000_0000, 0x3ff6_a09e_667f_3bcd),
+            (0x4008_0000_0000_0000, 0x3ffb_b67a_e858_4caa),
+            (0x400f_ffff_ffff_ffff, 0x3fff_ffff_ffff_ffff),
+            (0x4010_0000_0000_0001, 0x4000_0000_0000_0000),
+            (0x7fef_ffff_ffff_ffff, 0x5fef_ffff_ffff_ffff),
+        ] {
+            assert_eq!(sqrt(f64::from_bits(bits)).to_bits(), expected);
+        }
+        for (bits, expected) in [
+            (0x0000_0001, 0x1a35_04f3),
+            (0x0000_0002, 0x1a80_0000),
+            (0x007f_ffff, 0x1fff_ffff),
+            (0x0080_0000, 0x2000_0000),
+            (0x4000_0000, 0x3fb5_04f3),
+            (0x4040_0000, 0x3fdd_b3d7),
+            (0x407f_ffff, 0x3fff_ffff),
+            (0x4080_0001, 0x4000_0000),
+            (0x7f7f_ffff, 0x5f7f_ffff),
+        ] {
+            assert_eq!(f32::sqrt(f32::from_bits(bits)).to_bits(), expected);
+        }
+    }
+
+    #[test]
+    fn exp_rounds_through_the_smallest_subnormal() {
+        // Adjacent binary64 inputs straddle log(2^-1075).
+        assert_eq!(exp(f64::from_bits(0xc087_4910_d52d_3052)).to_bits(), 0);
+        assert_eq!(exp(f64::from_bits(0xc087_4910_d52d_3051)).to_bits(), 1);
+        assert_eq!(exp(-745.0).to_bits(), 1);
+    }
+
+    #[test]
+    fn scaling_rounds_once_at_subnormal_ties_and_handles_extreme_exponents() {
+        for (bits, exponent, expected) in [
+            (1.0_f64.to_bits(), -1075, 0),
+            (1.0_f64.to_bits() + 1, -1075, 1),
+            ((-1.0_f64).to_bits() + 1, -1075, SIGN | 1),
+            (1.5_f64.to_bits(), -1074, 2),
+            (1, 1074, 1.0_f64.to_bits()),
+            (1, i32::MAX, f64::INFINITY.to_bits()),
+            (SIGN | 1, i32::MIN, SIGN),
+        ] {
+            assert_eq!(scalbn(f64::from_bits(bits), exponent).to_bits(), expected);
+        }
+        for (bits, exponent, expected) in [
+            (1.0_f32.to_bits(), -150, 0),
+            (1.0_f32.to_bits() + 1, -150, 1),
+            ((-1.0_f32).to_bits() + 1, -150, (1 << 31) | 1),
+            (1.5_f32.to_bits(), -149, 2),
+            (1, 149, 1.0_f32.to_bits()),
+            (1, i32::MAX, f32::INFINITY.to_bits()),
+            ((1 << 31) | 1, i32::MIN, 1 << 31),
+        ] {
+            assert_eq!(
+                f32::scalbn(f32::from_bits(bits), exponent).to_bits(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -1109,8 +1216,8 @@ mod tests {
             1.0,
             2.0,
             10.0,
-            SCALE_NEG_512,
-            SCALE_512,
+            f64::from_bits(0x1ff0_0000_0000_0000),
+            f64::from_bits(0x5ff0_0000_0000_0000),
             HALF_PI,
             PI,
             f64::INFINITY,

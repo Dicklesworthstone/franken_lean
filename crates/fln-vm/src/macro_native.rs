@@ -131,7 +131,7 @@ impl MirrorRow {
     pub fn result_ownership(&self) -> ResultOwnership {
         // Every non-scalar result is a fresh owned handle, including Syntax
         // missing and small Nat. RawObject records that erased representation.
-        if matches!(self.result_type, "u8" | "u32") {
+        if matches!(self.result_type, "u8" | "u32" | "u64") {
             ResultOwnership::Scalar
         } else {
             ResultOwnership::RawObject
@@ -265,6 +265,20 @@ pub const ROWS: &[MirrorRow] = &[
         borrowed: generated::NAME_STR_BORROWED,
         parameters: generated::NAME_STR_PARAMETERS,
         result_type: generated::NAME_STR_RESULT,
+    },
+    MirrorRow {
+        id: "mirror:Lean.Name.hash._override",
+        name: "Lean.Name.hash._override",
+        borrowed: generated::NAME_HASH_BORROWED,
+        parameters: generated::NAME_HASH_PARAMETERS,
+        result_type: generated::NAME_HASH_RESULT,
+    },
+    MirrorRow {
+        id: "mirror:Lean.Name.hash._override._boxed",
+        name: "Lean.Name.hash._override._boxed",
+        borrowed: generated::NAME_HASH_BOXED_BORROWED,
+        parameters: generated::NAME_HASH_BOXED_PARAMETERS,
+        result_type: generated::NAME_HASH_BOXED_RESULT,
     },
     MirrorRow {
         id: "mirror:Lean.Name.num._override",

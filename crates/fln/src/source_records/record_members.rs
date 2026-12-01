@@ -74,6 +74,13 @@ fn record_metadata(
             {
                 continue;
             }
+            if public
+                && simp::named::supports(&state.descriptor)
+                && !simp::named::source_entry_visible(&target, &entry.payload)
+                    .map_err(|error| frontend(SourceInferenceError::SimpSet(error)))?
+            {
+                continue;
+            }
             match target.extension(name) {
                 Some(existing) if existing.descriptor != state.descriptor => {
                     return Err(EngineExecutionError::UnexpectedPublication {

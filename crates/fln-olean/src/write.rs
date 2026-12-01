@@ -45,6 +45,8 @@ const OLEAN_WRITER_VERSIONS: &[u8] = &[2, 3];
 pub enum WriteResource {
     Objects,
     Bytes,
+    /// Typed IR traversal work when executable meta bodies are embedded.
+    IrNodes,
 }
 
 /// A bounded, typed refusal from fresh region construction.

@@ -214,8 +214,9 @@ fn with_pinned_simp(run: impl FnOnce(&PinnedSimpFixture) + Send + 'static) {
 
 /// Keep the small native fixtures, but give the Reference consumer its genuine
 /// tactic/notation import. Importing Init beside their synthetic root Eq would
-/// collide; rebuild the same user declarations on checked Init instead. The
-/// simp journal must be identical, and Lean still sees only native artifacts.
+/// collide; rebuild the same user declarations on checked Init instead. Both
+/// default and named simp journals must be identical, and Lean still sees only
+/// native artifacts.
 fn reference_simp_artifacts(
     native: &SourceModuleBuild,
     files: &[(&str, &str)],
@@ -224,7 +225,14 @@ fn reference_simp_artifacts(
     let expected: Vec<_> = native
         .artifacts
         .iter()
-        .map(|artifact| (artifact.name.clone(), metadata(&artifact.bytes).simps))
+        .map(|artifact| {
+            let decoded = metadata(&artifact.bytes);
+            (
+                artifact.name.clone(),
+                decoded.simps,
+                decoded.method_specs_simps,
+            )
+        })
         .collect();
     let files: Vec<_> = files
         .iter()
@@ -261,7 +269,14 @@ fn reference_simp_artifacts(
         let actual: Vec<_> = built
             .artifacts
             .iter()
-            .map(|artifact| (artifact.name.clone(), metadata(&artifact.bytes).simps))
+            .map(|artifact| {
+                let decoded = metadata(&artifact.bytes);
+                (
+                    artifact.name.clone(),
+                    decoded.simps,
+                    decoded.method_specs_simps,
+                )
+            })
             .collect();
         assert_eq!(
             actual, expected,
@@ -576,6 +591,44 @@ fn registered_definition_unfolding_survives_physical_import() {
         simp::read(without_rule.engine.environment())
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn pre_theorem_phase_survives_physical_export_and_fresh_import() {
+    let source = format!(
+        "prelude\n{EQUALITY}\
+        axiom N : Type\n\
+        axiom keep : N → N → N\n\
+        axiom slow : N → N\n\
+        axiom eraseLaw (a b : N) : Eq (keep a b) b\n\
+        axiom innerLaw (n : N) : Eq (slow n) n\n\
+        @[simp ↓ 700] theorem erase (a b : N) : Eq (keep a b) b := eraseLaw a b\n\
+        @[simp 2000] theorem inner (n : N) : Eq (slow n) n := innerLaw n\n"
+    );
+    let built = compiled(&[("Main", &source)]);
+    let rows = metadata(&built.artifacts[0].bytes).simps;
+    assert!(rows.iter().any(|row| matches!(&row.kind, SimpKind::Theorem(theorem) if theorem.origin == name("erase") && !theorem.post && theorem.priority == 700)));
+    assert!(rows.iter().any(|row| matches!(&row.kind, SimpKind::Theorem(theorem) if theorem.origin == name("inner") && theorem.post)));
+    let receipt = imported(&built);
+    assert_eq!(receipt.modules[0].deferred_simps, 0);
+    let active = simp::read(receipt.engine.environment()).unwrap();
+    assert!(
+        active
+            .iter()
+            .any(|entry| entry.declaration == name("erase") && !entry.post)
+    );
+    let proof = "theorem downstream (n m : N) : Eq (keep (slow n) m) m := by simp";
+    accepted(&receipt.engine, proof);
+    let erased = format!("attribute [-simp] erase\n{proof}");
+    refused(&receipt.engine, &erased);
+    reference_simp_artifacts(
+        &built,
+        &[("Main", &source)],
+        &[
+            (&format!("prelude\nimport Main\n{proof}"), true),
+            (&format!("prelude\nimport Main\n{erased}"), false),
+        ],
     );
 }
 
@@ -1522,17 +1575,17 @@ fn simp_metadata_obeys_the_module_writer_budget() {
 }
 
 #[test]
-fn method_specs_simp_attribute_validates_targets_without_entering_default_simp() {
+fn method_specs_simp_attribute_persists_without_entering_default_simp() {
     let initial = Engine::builder().build_empty();
     let built = compiled(&[(
         "Main",
         "module\nprelude\npublic section\n\
          inductive N : Type where | z : N | s : N -> N\n\
-         inductive Same {α : Type} (a : α) : α -> Prop where | refl : Same a a\n\
+         inductive Eq.{u} {A : Sort u} : A -> A -> Prop where | refl (a : A) : Eq a a\n\
          def idN (n : N) : N := n\n\
-         @[method_specs_simp] theorem idN_eq (n : N) : Same (idN n) n := Same.refl\n\
-         @[method_specs_simp ← low + 1] theorem idN_eq_rev (n : N) : Same n (idN n) := Same.refl\n\
-         @[local method_specs_simp ↓] theorem idN_eq_pre (n : N) : Same (idN n) n := Same.refl\n",
+         @[method_specs_simp 701] theorem idN_eq (n : N) : Eq (idN n) n := Eq.refl n\n\
+         @[local method_specs_simp ← low + 1] theorem idN_eq_rev (n : N) : Eq n (idN n) := Eq.refl n\n\
+         @[local method_specs_simp ↓] theorem idN_eq_pre (n : N) : Eq (idN n) n := Eq.refl n\n",
     )]);
     assert!(
         built
@@ -1547,20 +1600,32 @@ fn method_specs_simp_attribute_validates_targets_without_entering_default_simp()
         active.is_empty(),
         "method_specs_simp must stay out of the default simp set: {active:?}"
     );
+    let persisted = metadata(&built.artifacts[0].bytes).method_specs_simps;
+    let [entry] = persisted.as_slice() else {
+        panic!("only the global named rule must persist: {persisted:?}");
+    };
+    let SimpKind::Theorem(theorem) = &entry.kind else {
+        panic!("the named rule must retain checked equality evidence");
+    };
+    assert_eq!(theorem.origin, name("idN_eq"));
+    assert_eq!(theorem.priority, 701);
+    assert!(theorem.post);
+    assert!(!theorem.origin_reverse);
+    assert_eq!(entry.scope, None);
     // Also exercise the pre-Init.Tactics `Attr.simple` paths used by `Init/MethodSpecsSimp.lean`
     // and other `prelude` modules that import `Init.Prelude` before `Init.Tactics`.
     let pre_tactics = compiled(&[
         (
             "Main",
             "module\nprelude\npublic import Init.Prelude\npublic section\n\
-             @[method_specs_simp] theorem idN_simple (n : N) : Same (idN n) n := Same.refl\n\
+             @[method_specs_simp] theorem idN_simple (n : N) : Eq (idN n) n := Eq.refl n\n\
              @[expose, simp 123] abbrev idN_simp (n : N) : N := n\n",
         ),
         (
             "Init.Prelude",
             "module\nprelude\npublic section\n\
              inductive N : Type where | z : N | s : N -> N\n\
-             inductive Same {α : Type} (a : α) : α -> Prop where | refl : Same a a\n\
+             inductive Eq.{u} {A : Sort u} : A -> A -> Prop where | refl (a : A) : Eq a a\n\
              @[expose] def idN (n : N) : N := n\n",
         ),
     ]);
@@ -1585,6 +1650,17 @@ fn method_specs_simp_attribute_validates_targets_without_entering_default_simp()
             .any(|entry| entry.declaration == name("idN_simp") && entry.priority == 123),
         "pre-Init.Tactics `@[simp 123]` must register with priority 123: {pre_tactics_simp:?}"
     );
+    let source_named = simp::named::read(
+        pre_tactics.checked.checked.engine.environment(),
+        &fln_elab::source::scope::SourceScope::default(),
+        &name("method_specs_simp"),
+    )
+    .unwrap();
+    assert!(
+        source_named
+            .iter()
+            .any(|entry| entry.rule.declaration == name("idN_simple"))
+    );
     for bad in [
         "prelude\n@[method_specs_simp] inductive Bad where | a\n",
         "prelude\n@[method_specs_simp] structure Bad where\n  x : Prop\n",
@@ -1594,4 +1670,366 @@ fn method_specs_simp_attribute_validates_targets_without_entering_default_simp()
         assert_eq!(err.disposition().2, 1, "must refuse invalid target: {bad}");
     }
     assert!(initial.environment().is_empty());
+}
+
+#[test]
+fn named_simp_rules_survive_source_imports_and_physical_artifacts_with_scope() {
+    // An opaque carrier keeps the proof non-reflexive without introducing
+    // Init-dependent derived SizeOf simp registrations into this fixture.
+    let rules = format!(
+        "prelude\n{EQUALITY}\
+         axiom N : Type\n\
+         axiom f : N -> N\n\
+         axiom g : N -> N\n\
+         axiom f_law (x : N) : Eq (f x) x\n\
+         axiom g_law (x : N) : Eq (g x) x\n\
+         @[method_specs_simp 777] theorem f_rule (x : N) : Eq (f x) x := f_law x\n\
+         namespace Selected\n\
+         @[scoped method_specs_simp 901] theorem g_rule (x : N) : Eq (g x) x := g_law x\n\
+         end Selected\n\
+         section\n\
+         @[local method_specs_simp 1500] theorem local_rule (x : N) : Eq (f x) x := f_law x\n\
+         end\n"
+    );
+    let main = "prelude\nimport Rules\n\
+                theorem source_use (x : N) : Eq (f x) x := by simp only [method_specs_simp]\n\
+                open scoped Selected\n\
+                theorem scoped_use (x : N) : Eq (g x) x := by simp only [method_specs_simp]\n";
+    let built = compiled(&[("Main", main), ("Rules", &rules)]);
+    let rule_artifact = built
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.name == name("Rules"))
+        .unwrap();
+    let decoded = metadata(&rule_artifact.bytes);
+    assert!(
+        decoded.simps.is_empty(),
+        "named rules cannot become default simp rules"
+    );
+    let named = decoded.method_specs_simps;
+    assert_eq!(
+        named.len(),
+        2,
+        "local named entries must never enter an artifact"
+    );
+    assert_eq!(named[0].scope, None);
+    assert_eq!(named[1].scope, Some(name("Selected")));
+    for (row, expected, priority) in [
+        (&named[0], "f_rule", 777),
+        (&named[1], "Selected.g_rule", 901),
+    ] {
+        let SimpKind::Theorem(theorem) = &row.kind else {
+            panic!("expected checked named equality theorem");
+        };
+        assert_eq!(theorem.origin, name(expected));
+        assert_eq!(theorem.priority, priority);
+        assert!(theorem.post);
+        assert!(!theorem.origin_reverse);
+    }
+    let loaded = imported(&built);
+    assert!(simp::read(loaded.engine.environment()).unwrap().is_empty());
+    let active = simp::named::read(
+        loaded.engine.environment(),
+        &fln_elab::source::scope::SourceScope::default(),
+        &name("method_specs_simp"),
+    )
+    .unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].rule.declaration, name("f_rule"));
+    assert_eq!(active[0].rule.priority, 777);
+    accepted(
+        &loaded.engine,
+        "theorem imported_use (x : N) : Eq (f x) x := by simp only [method_specs_simp]",
+    );
+    refused(
+        &loaded.engine,
+        "theorem no_default_leak (x : N) : Eq (f x) x := by simp",
+    );
+    refused(
+        &loaded.engine,
+        "theorem dormant_scope (x : N) : Eq (g x) x := by simp only [method_specs_simp]",
+    );
+    accepted(
+        &loaded.engine,
+        "open scoped Selected\ntheorem opened_scope (x : N) : Eq (g x) x := by simp only [method_specs_simp]",
+    );
+    reference_simp_artifacts(
+        &built,
+        &[("Main", main), ("Rules", &rules)],
+        &[
+            (
+                "prelude\nimport Main\ntheorem imported_use (x : N) : Eq (f x) x := by simp only [method_specs_simp]",
+                true,
+            ),
+            (
+                "prelude\nimport Main\ntheorem no_default_leak (x : N) : Eq (f x) x := by simp",
+                false,
+            ),
+            (
+                "prelude\nimport Main\ntheorem dormant_scope (x : N) : Eq (g x) x := by simp only [method_specs_simp]",
+                false,
+            ),
+            (
+                "prelude\nimport Main\nopen scoped Selected\ntheorem opened_scope (x : N) : Eq (g x) x := by simp only [method_specs_simp]",
+                true,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn named_simp_reversed_rules_survive_native_and_reference_artifacts() {
+    with_pinned_simp(|fixture| {
+        // Reversal must use the genuine checked Eq.symm. The small synthetic
+        // equality fixture intentionally provides no substitute for it.
+        let rules = "prelude\nimport Init.SimpLemmas\n\
+                     axiom N : Type\n\
+                     axiom h : N -> N\n\
+                     axiom h_law (x : N) : Eq x (h x)\n\
+                     @[method_specs_simp ← 850] theorem h_rule (x : N) : Eq x (h x) := h_law x\n\
+                     attribute [method_specs_simp ← 850] h_rule\n";
+        let main = "prelude\nimport Rules\n\
+                    theorem source_reverse_use (x : N) : Eq (h (h x)) x := by simp only [method_specs_simp]\n";
+        let built = build(
+            &fixture.engine,
+            &[("Main", main), ("Rules", rules)],
+            OleanWriteBudget::default(),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+        let rule_artifact = built
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.name == name("Rules"))
+            .unwrap();
+        let decoded = metadata(&rule_artifact.bytes);
+        assert!(decoded.simps.is_empty());
+        let [first, repeated] = decoded.method_specs_simps.as_slice() else {
+            panic!("both reversed named registration events must persist");
+        };
+        let proofs = [first, repeated].map(|entry| {
+            assert_eq!(entry.scope, None);
+            let SimpKind::Theorem(theorem) = &entry.kind else {
+                panic!("reversal must retain an admitted equality proof");
+            };
+            assert_eq!(theorem.origin, name("h_rule"));
+            assert_eq!(theorem.priority, 850);
+            assert!(theorem.origin_reverse);
+            assert!(theorem.post);
+            &theorem.proof
+        });
+        assert_eq!(
+            proofs[0], proofs[1],
+            "repeated registration must reuse the historical oriented proof"
+        );
+
+        let loaded = fixture.import(&built);
+        let active = simp::named::read(
+            loaded.engine.environment(),
+            &fln_elab::source::scope::SourceScope::default(),
+            &name("method_specs_simp"),
+        )
+        .unwrap();
+        let mut matching = active
+            .iter()
+            .filter(|entry| entry.rule.declaration == name("h_rule"));
+        let imported = matching.next().unwrap();
+        assert!(
+            matching.next().is_none(),
+            "repeated registration must retain exactly one active h_rule"
+        );
+        assert_eq!(imported.rule.priority, 850);
+        assert!(imported.post);
+        assert!(imported.rule.proof.is_some());
+        assert!(
+            !imported.rule.reverse,
+            "the imported proof is already oriented and must not be reversed twice"
+        );
+        accepted(
+            &loaded.engine,
+            "theorem imported_reverse_use (x : N) : Eq (h (h x)) x := by simp only [method_specs_simp]",
+        );
+        refused(
+            &loaded.engine,
+            "theorem no_reverse_default_leak (x : N) : Eq (h (h x)) x := by simp",
+        );
+        aliases::reference_import(
+            &built,
+            "prelude\nimport Main\ntheorem reference_reverse_use (x : N) : Eq (h (h x)) x := by simp only [method_specs_simp]",
+            true,
+        );
+    });
+}
+
+#[test]
+fn named_simp_erase_does_not_remove_an_imported_modules_persistent_registration() {
+    let rules = format!(
+        "prelude\n{EQUALITY}\
+         axiom N : Type\n\
+         axiom f : N -> N\n\
+         axiom f_law (x : N) : Eq (f x) x\n\
+         @[method_specs_simp] theorem f_rule (x : N) : Eq (f x) x := f_law x\n"
+    );
+    let built = compiled(&[
+        (
+            "Main",
+            "prelude\nimport Rules\nattribute [-method_specs_simp] f_rule\n",
+        ),
+        ("Rules", &rules),
+    ]);
+    let main = built
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.name == name("Main"))
+        .unwrap();
+    assert!(metadata(&main.bytes).method_specs_simps.is_empty());
+    let loaded = imported(&built);
+    accepted(
+        &loaded.engine,
+        "theorem reimported_rule (x : N) : Eq (f x) x := by simp only [method_specs_simp]",
+    );
+}
+
+#[test]
+fn imported_simp_priority_changes_survive_native_and_reference_artifacts() {
+    with_pinned_simp(|fixture| {
+        let rules = r#"prelude
+import Init.SimpLemmas
+namespace Promoted
+axiom Carrier : Type
+axiom choose : Carrier -> Carrier
+axiom first : Carrier -> Carrier
+axiom second : Carrier -> Carrier
+axiom first_law (x : Carrier) : choose x = first x
+axiom second_law (x : Carrier) : choose x = second x
+@[simp 600, method_specs_simp 600]
+theorem pick_first (x : Carrier) : choose x = first x := first_law x
+@[simp 700, method_specs_simp 700]
+theorem pick_second (x : Carrier) : choose x = second x := second_law x
+private theorem hidden_rule (x : Carrier) : choose x = first x := first_law x
+end Promoted
+"#;
+        // Standalone simp commands currently accept one attribute each. Keep
+        // the registrations ordered exactly as the equivalent inline list.
+        let adapter = "prelude\nimport Rules\n\
+                       attribute [simp 900] Promoted.pick_first\n\
+                       attribute [method_specs_simp 900] Promoted.pick_first\n";
+        let main = "prelude\nimport Adapter\nopen Promoted\n\
+                    theorem source_default (x : Carrier) : choose x = first x := by simp\n\
+                    theorem source_named (x : Carrier) : choose x = first x := by simp only [method_specs_simp]\n";
+        let built = build(
+            &fixture.engine,
+            &[("Main", main), ("Adapter", adapter), ("Rules", rules)],
+            OleanWriteBudget::default(),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+        let adapter_artifact = built
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.name == name("Adapter"))
+            .unwrap();
+        assert_eq!(adapter_artifact.report.constants, 0);
+        let decoded = metadata(&adapter_artifact.bytes);
+        for rows in [&decoded.simps, &decoded.method_specs_simps] {
+            let [entry] = rows.as_slice() else {
+                panic!("the adapter exports only its own fresh registration");
+            };
+            assert_eq!(entry.scope, None);
+            let SimpKind::Theorem(theorem) = &entry.kind else {
+                panic!("an imported equality remains a proof registration");
+            };
+            assert_eq!(theorem.origin, name("Promoted.pick_first"));
+            assert_eq!(
+                theorem.proof,
+                fln::Expr::const_(name("Promoted.pick_first"), vec![])
+            );
+            assert_eq!(theorem.priority, 900);
+            assert!(theorem.post);
+            assert!(!theorem.origin_reverse);
+            assert!(!theorem.reflexive);
+            assert!(!theorem.backward_reflexive);
+        }
+
+        let loaded = fixture.import(&built);
+        let default = simp::read(loaded.engine.environment()).unwrap();
+        assert_eq!(
+            default
+                .iter()
+                .find(|entry| entry.declaration == name("Promoted.pick_first"))
+                .unwrap()
+                .priority,
+            900
+        );
+        let named = simp::named::read(
+            loaded.engine.environment(),
+            &fln_elab::source::scope::SourceScope::default(),
+            &name("method_specs_simp"),
+        )
+        .unwrap();
+        assert_eq!(
+            named
+                .iter()
+                .find(|entry| entry.rule.declaration == name("Promoted.pick_first"))
+                .unwrap()
+                .rule
+                .priority,
+            900
+        );
+        for proof in [
+            "open Promoted\ntheorem imported_default (x : Carrier) : choose x = first x := by simp",
+            "open Promoted\ntheorem imported_named (x : Carrier) : choose x = first x := by simp only [method_specs_simp]",
+        ] {
+            accepted(&loaded.engine, proof);
+            aliases::reference_import(&built, &format!("prelude\nimport Main\n{proof}"), true);
+        }
+
+        // New registrations do not grant access to private names or to an
+        // ambient module omitted from the registering module's import closure.
+        let private = "prelude\nimport Rules\n\
+                       attribute [simp] Promoted.hidden_rule\n\
+                       attribute [method_specs_simp] Promoted.hidden_rule\n";
+        let error = build(
+            &fixture.engine,
+            &[("Main", private), ("Rules", rules)],
+            OleanWriteBudget::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                SourceModuleBuildError::Check(SourceModuleCheckError::Source {
+                    error: fln::source_check::SourceCheckError::Scope { message, .. },
+                    ..
+                }) if message == "unknown simp declaration `Promoted.hidden_rule`"
+            ),
+            "private registration must fail on name visibility: {error:?}"
+        );
+        aliases::reference_import(&built, private, false);
+
+        let detached = name("Detached");
+        let source = "prelude\nimport Init.SimpLemmas\n\
+                      attribute [simp] Promoted.pick_first\n\
+                      attribute [method_specs_simp] Promoted.pick_first\n";
+        let error = loaded
+            .engine
+            .compile_source_modules(
+                &[SourceModuleInput {
+                    name: &detached,
+                    source: source.as_bytes(),
+                }],
+                &detached,
+                &KVMap::new(),
+                limits(),
+                OleanWriteBudget::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SourceModuleBuildError::Check(SourceModuleCheckError::AmbientImport { .. })
+        ));
+        aliases::reference_import(&built, source, false);
+    });
 }

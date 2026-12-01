@@ -29,6 +29,24 @@ pub(super) fn compile(
         Some(IrDecl::Function { params, .. }) => params,
         _ => &[],
     };
+    // Use only the reviewed native row when policy replaces a supplied body.
+    let native_entry = native_row(entry)
+        .map(native_signature::BoxedNative::from_row)
+        .transpose()?
+        .flatten();
+    for (index, argument) in arguments.iter().enumerate() {
+        let parameter = entry_parameters
+            .get(index)
+            .map(|param| &param.ty)
+            .or_else(|| native_entry.and_then(|native| native.parameters.get(index)));
+        if matches!(
+            (parameter, argument),
+            (Some(IrType::Float), EntryArgument::Float32Bits(_))
+                | (Some(IrType::Float32), EntryArgument::FloatBits(_))
+        ) {
+            return Err(unsupported(entry, "entry floating-point argument width"));
+        }
+    }
     if callable
         && (entry_parameters.is_empty()
             || entry_parameters
@@ -57,8 +75,8 @@ pub(super) fn compile(
         }
     }
     for param in entry_parameters {
-        if let Some(wide) = wide_scalar(&param.ty) {
-            insert_helper(&mut helper_natives, wide.of_nat)?;
+        if let Some(of_nat) = word_from_nat(&param.ty) {
+            insert_helper(&mut helper_natives, of_nat)?;
         } else if let Some(float) = floating_scalar(&param.ty) {
             insert_helper(&mut helper_natives, float.to_bits)?;
         }
@@ -95,7 +113,7 @@ pub(super) fn compile(
                                 insert_helper(&mut helper_natives, wide.of_nat)?;
                             } else if let Some(float) = floating_scalar(ty) {
                                 insert_helper(&mut helper_natives, float.to_bits)?;
-                            } else if let Some(name) = unbox_intrinsic(ty) {
+                            } else if let Some(name) = word_from_nat(ty) {
                                 insert_helper(&mut helper_natives, name)?;
                             }
                         }
@@ -110,6 +128,8 @@ pub(super) fn compile(
                         IrExpr::Lit(IrLit::Num(_)) | IrExpr::Ctor { .. } => {
                             if let Some(wide) = wide_scalar(ty) {
                                 insert_helper(&mut helper_natives, wide.of_nat)?;
+                            } else if *ty == IrType::Float {
+                                insert_helper(&mut helper_natives, "UInt64.ofNat")?;
                             }
                         }
                         _ => {}
@@ -251,6 +271,7 @@ pub(super) fn compile(
         capture_operands: 0,
         packed_operands: 0,
         packed_scalar_bytes: 0,
+        floating_literal_bytes: 0,
         global_slots,
         tag_independent_guards: normalization.tag_independent_guards.clone(),
     };
@@ -286,13 +307,13 @@ pub(super) fn compile(
                 .enumerate()
                 .map(|(index, arg)| {
                     let value = wrapper.argument_literal(block, arg)?;
-                    if let Some(wide) = entry_parameters
+                    if let Some(of_nat) = entry_parameters
                         .get(index)
-                        .and_then(|param| wide_scalar(&param.ty))
+                        .and_then(|param| word_from_nat(&param.ty))
                     {
                         wrapper.native_call(
                             block,
-                            &Name::from_components(wide.of_nat.split('.')),
+                            &Name::from_components(of_nat.split('.')),
                             vec![value],
                         )
                     } else if let Some(float) = entry_parameters
@@ -414,8 +435,18 @@ pub(super) fn compile(
     let checked = fir::validate(program, limits.fir).map_err(IrExecutionError::FirValidation)?;
     let program = fir::lower_to_flbc_with_ownership(&checked, limits.ownership)
         .map_err(IrExecutionError::Lowering)?;
+    let result_type = match declarations.get(entry) {
+        Some(IrDecl::Function { result, .. }) => Some(result),
+        _ => native_entry.map(|native| native.result),
+    };
+    let float_result = match (callable, result_type) {
+        (false, Some(IrType::Float)) => Some(crate::FloatWidth::Binary64),
+        (false, Some(IrType::Float32)) => Some(crate::FloatWidth::Binary32),
+        _ => None,
+    };
     Ok(CompiledIr {
         program,
+        float_result,
         reference_functions,
         output_byte_limit: None,
         callable_entry: callable.then_some((flbc::FunctionId::new(callable_entry.get()), expected)),
@@ -435,12 +466,12 @@ fn insert_helper(natives: &mut BTreeMap<Name, Native>, text: &str) -> Result<()>
     Ok(())
 }
 
-fn unbox_intrinsic(ty: &IrType) -> Option<&'static str> {
+fn word_from_nat(ty: &IrType) -> Option<&'static str> {
     match ty {
         IrType::UInt8 => Some("UInt8.ofNat"),
         IrType::UInt16 => Some("UInt16.ofNat"),
         IrType::UInt32 => Some("UInt32.ofNat"),
-        _ => None,
+        _ => wide_scalar(ty).map(|wide| wide.of_nat),
     }
 }
 
@@ -535,6 +566,7 @@ struct Tables {
     capture_operands: usize,
     packed_operands: usize,
     packed_scalar_bytes: usize,
+    floating_literal_bytes: usize,
     global_slots: BTreeMap<Name, usize>,
     tag_independent_guards: BTreeMap<Name, BTreeSet<u64>>,
 }
@@ -709,6 +741,46 @@ impl<'a> Builder<'a> {
             &Name::from_components(wide.of_nat.split('.')),
             vec![value],
         )
+    }
+
+    fn floating_literal(&mut self, block: BlockId, ty: &IrType, n: &IrNat) -> Result<ValueId> {
+        use fln_vm::scientific::{ScientificFloatWidth, scientific_float_bits};
+
+        let limbs = match n {
+            IrNat::Small(value) => std::slice::from_ref(value),
+            IrNat::Big(limbs) => limbs.as_slice(),
+        };
+        self.tables.scope_work(limbs.len().saturating_add(1))?;
+        self.tables.floating_literal_bytes = self
+            .tables
+            .floating_literal_bytes
+            .saturating_add(limbs.len().saturating_mul(std::mem::size_of::<u64>()));
+        let max_bytes = self.tables.limits.fir.max_literal_bytes;
+        if self.tables.floating_literal_bytes > max_bytes {
+            return Err(IrExecutionError::Limit("floating numeric literal bytes"));
+        }
+        let width = if *ty == IrType::Float32 {
+            ScientificFloatWidth::Float32
+        } else {
+            ScientificFloatWidth::Float
+        };
+        // The pinned IR interpreter calls Float[32].ofNat. That definition
+        // retains only the top 64 Nat bits before rounding and scaling; a
+        // direct host cast or decimal parse can therefore give another value.
+        let bits = scientific_float_bits(
+            limbs,
+            false,
+            &[],
+            width,
+            max_bytes / std::mem::size_of::<u64>(),
+        )
+        .map_err(|_| IrExecutionError::Limit("floating numeric literal conversion"))?;
+        let argument = if *ty == IrType::Float32 {
+            EntryArgument::Float32Bits(bits as u32)
+        } else {
+            EntryArgument::FloatBits(bits)
+        };
+        self.argument_literal(block, &argument)
     }
 
     fn canonicalize_wide(
@@ -1132,6 +1204,8 @@ impl<'a> Builder<'a> {
             IrExpr::Lit(IrLit::Num(n)) => {
                 if let Some(wide) = wide_scalar(ty) {
                     self.wide_literal(block, wide, n)?
+                } else if matches!(ty, IrType::Float | IrType::Float32) {
+                    self.floating_literal(block, ty, n)?
                 } else {
                     let mask = match ty {
                         IrType::UInt8 => Some(0xff),
@@ -1240,7 +1314,7 @@ impl<'a> Builder<'a> {
                 } else if let Some(float) = floating_scalar(ty) {
                     self.validate_float(block, float, value)?
                 } else {
-                    let helper = unbox_intrinsic(ty)
+                    let helper = word_from_nat(ty)
                         .ok_or_else(|| unsupported(self.name, "scalar unboxing representation"))?;
                     self.native_call(
                         block,

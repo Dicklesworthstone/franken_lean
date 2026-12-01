@@ -179,6 +179,19 @@ impl EngineBuilder {
                 .map_err(|_| EngineAdmissionError::UnexpectedPublication {
                     detail: "coercion class registration failed",
                 })?;
+            // Seeded class fields carry the same elaboration metadata as the
+            // checked source declarations in Init/Coe: a semireducible field
+            // selected by coe_decl, not a consumer-side spelling exception.
+            let projection = fln_core::name::Name::str(name, "coe");
+            engine.environment =
+                fln_elab::reducibility::register_default(&engine.environment, &projection)
+                    .map_err(|_| EngineAdmissionError::UnexpectedPublication {
+                        detail: "coercion field reducibility registration failed",
+                    })?;
+            engine.environment = fln_elab::coe_decl::register(&engine.environment, &projection)
+                .map_err(|_| EngineAdmissionError::UnexpectedPublication {
+                    detail: "coercion field tag registration failed",
+                })?;
         }
         for name in seed.instances {
             engine.environment =
@@ -421,6 +434,15 @@ impl Engine {
                 // `[macro_inline]` on a member of a recursive group (`isValidMacroInline`);
                 // refuse it on any member here rather than drop it.
                 for member in &members {
+                    if !fln_elab::source::scope::simp::named::registrations(member)
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)?
+                        .is_empty()
+                    {
+                        return Err(EngineExecutionError::NotImplemented {
+                            feature: "named simp registration on a member of a mutual declaration",
+                        });
+                    }
                     if !fln_elab::source::scope::symm::registrations(member)
                         .map_err(DefinitionFrontendError::Elaborate)
                         .map_err(EngineExecutionError::Frontend)?
@@ -495,6 +517,7 @@ impl Engine {
                                 admissions: Vec::new(),
                                 local_instance: None,
                                 local_symm: Vec::new(),
+                                local_named_simp: Vec::new(),
                             })
                         }
                         Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
@@ -644,8 +667,7 @@ impl Engine {
             ScopedCommandSyntax::Definition(parsed)
                 if fln_elab::source::is_theorem(parsed.syntax())
                     || (fln_elab::source::is_definition_body(parsed.syntax())
-                        && !fln_elab::source::partial::is_partial(parsed.syntax())
-                        && !fln_elab::source::partial::is_unsafe_definition(parsed.syntax()))
+                        && !fln_elab::source::partial::is_partial(parsed.syntax()))
                     || fln_elab::source::instance_registration(parsed.syntax())
                         .map_err(DefinitionFrontendError::Elaborate)
                         .map_err(EngineExecutionError::Frontend)?
@@ -721,6 +743,7 @@ impl Engine {
                     options,
                     limits,
                     public_scope,
+                    private_scope,
                 );
             }
             if is_instance
@@ -738,6 +761,7 @@ impl Engine {
                 options,
                 limits,
                 public_scope,
+                private_scope,
             );
         }
         if !matches!(&candidate.declaration, Declaration::Thm(_)) {
@@ -983,6 +1007,34 @@ impl Engine {
         limits: EngineAdmissionLimits,
         scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
+        self.admit_scoped_candidate_with_private_implementations(
+            syntax,
+            declaration,
+            irreducible,
+            equation_info,
+            inferred_noncomputable,
+            local_functions,
+            options,
+            limits,
+            scope,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_scoped_candidate_with_private_implementations(
+        &self,
+        syntax: &fln_syntax::tree::Syntax,
+        declaration: Declaration,
+        irreducible: bool,
+        equation_info: Option<fln_elab::source::equation_theorems::journal::Record>,
+        inferred_noncomputable: bool,
+        local_functions: Vec<Declaration>,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        scope: &fln_elab::source::scope::SourceScope,
+        private: Option<(&Engine, &fln_elab::source::scope::SourceScope)>,
+    ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
         let default_priorities = fln_elab::source::default_instance_registration(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
@@ -997,6 +1049,9 @@ impl Engine {
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
         let simp = fln_elab::source::scope::simp::registration(syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let named_simp = fln_elab::source::scope::simp::named::registrations(syntax)
             .map_err(DefinitionFrontendError::Elaborate)
             .map_err(EngineExecutionError::Frontend)?;
         let reducibility = fln_elab::source::scope::simp::reducibility(syntax)
@@ -1162,7 +1217,32 @@ impl Engine {
                         });
                     };
                     batch.engine.environment =
-                        tag_executable(&batch.engine, &admitted.declaration, scope, &executable)?;
+                        match private {
+                            Some((private, private_scope))
+                                if executable.iter().any(|attribute| {
+                                    matches!(
+                                    attribute,
+                                    fln_elab::source::scope::executable::Attribute::ImplementedBy(_)
+                                )
+                                }) =>
+                            {
+                                tag_public_executable(
+                                    &batch.engine,
+                                    private,
+                                    &admitted.declaration,
+                                    scope,
+                                    private_scope,
+                                    &executable,
+                                    limits,
+                                )?
+                            }
+                            _ => tag_executable(
+                                &batch.engine,
+                                &admitted.declaration,
+                                scope,
+                                &executable,
+                            )?,
+                        };
                     batch.result_logical_root = batch.engine.logical_root(options);
                 }
                 if !symm.is_empty() {
@@ -1211,7 +1291,14 @@ impl Engine {
                     .for_declaration(syntax)
                     .map_err(DefinitionFrontendError::Elaborate)
                     .map_err(EngineExecutionError::Frontend)?;
-                return self.finish_source_simp_batch(batch, simp, &scope, options, limits);
+                return self.finish_source_simp_batch(
+                    batch,
+                    simp,
+                    &named_simp,
+                    &scope,
+                    options,
+                    limits,
+                );
             }
             Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
             Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
@@ -1421,6 +1508,19 @@ impl Engine {
         scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
         if fln_elab::source::partial::is_partial(parsed.syntax()) {
+            if !fln_elab::source::scope::simp::named::registrations(parsed.syntax())
+                .map_err(DefinitionFrontendError::Elaborate)
+                .map_err(EngineExecutionError::Frontend)?
+                .is_empty()
+            {
+                return Err(EngineExecutionError::Frontend(
+                    DefinitionFrontendError::Elaborate(
+                        fln_elab::NatDefinitionElabError::UnexpectedSyntax {
+                            expected: "a named simp attribute on a total definition or proof",
+                        },
+                    ),
+                ));
+            }
             if !fln_elab::source::scope::symm::registrations(parsed.syntax())
                 .map_err(DefinitionFrontendError::Elaborate)
                 .map_err(EngineExecutionError::Frontend)?
@@ -1502,6 +1602,14 @@ impl Engine {
                     .map_err(DefinitionFrontendError::Elaborate)
                     .map_err(EngineExecutionError::Frontend)?
                     .contains(&fln_elab::source::scope::symm::Kind::Local)
+                || fln_elab::source::scope::simp::named::registrations(parsed.syntax())
+                    .map_err(DefinitionFrontendError::Elaborate)
+                    .map_err(EngineExecutionError::Frontend)?
+                    .iter()
+                    .any(|registration| {
+                        registration.scope
+                            == fln_elab::source::scope::simp::named::AttributeScope::Local
+                    })
             {
                 let elaborated = match elaboration_outcome(
                     fln_elab::elaborate_definition_with_effects_in_scope_with_budget(
@@ -1602,6 +1710,7 @@ impl Engine {
                 admissions: Vec::new(),
                 local_instance: None,
                 local_symm: Vec::new(),
+                local_named_simp: Vec::new(),
             },
             (&request.handlers, &request.targets),
             names,
@@ -1630,7 +1739,33 @@ impl Engine {
         // target group. The caller publishes only this complete successor;
         // failure of any later helper, target, or handler drops the prefix.
         for handler in handlers {
+            let size_of =
+                match elaboration_outcome(fln_elab::source::deriving::is_size_of_handler(
+                    handler,
+                    batch.engine.environment(),
+                    limits.kernel,
+                    scope,
+                ))? {
+                    Outcome::Complete(size_of) => size_of,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
             for target in targets {
+                if size_of {
+                    batch = match self.finish_source_inductive_size_of(
+                        batch,
+                        Some(&target.name),
+                        options,
+                        limits,
+                        scope,
+                    )? {
+                        Outcome::Complete(batch) => batch,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    batch.result_logical_root = batch.engine.logical_root(options);
+                    continue;
+                }
                 let derived = match elaboration_outcome(
                     fln_elab::source::deriving::elaborate_handler_with_names(
                         handler,
@@ -2032,6 +2167,51 @@ pub(crate) fn tag_executable(
         .map_err(EngineExecutionError::Frontend)
 }
 
+/// Only compiler replacement targets use the non-exporting source scope. The
+/// public owner and every other attribute retain the ordinary public validator.
+#[allow(clippy::too_many_arguments)]
+fn tag_public_executable(
+    public: &Engine,
+    private: &Engine,
+    declaration: &Declaration,
+    scope: &fln_elab::source::scope::SourceScope,
+    private_scope: &fln_elab::source::scope::SourceScope,
+    rows: &[fln_elab::source::scope::executable::Attribute],
+    limits: EngineAdmissionLimits,
+) -> Result<Environment, EngineExecutionError> {
+    let name = declared_name(declaration).ok_or(EngineExecutionError::UnexpectedPublication {
+        detail: "public executable metadata requires one checked constant",
+    })?;
+    // A prior module's public metadata may name its hidden implementation. Bind
+    // the new exact prefix to the full checked runtime closure, not only this
+    // module's private logical map, so inherited validation remains available.
+    let mut ingress = IngressLimits::default();
+    ingress.max_nodes = ingress
+        .max_nodes
+        .min(usize::try_from(limits.kernel.steps).unwrap_or(usize::MAX));
+    let complete = private
+        .runtime_environment(ingress)
+        .map_err(|error| match error {
+            IngressError::UnsupportedNode { kind } => {
+                EngineExecutionError::NotImplemented { feature: kind }
+            }
+            error => EngineExecutionError::Ingress(error),
+        })?;
+    fln_elab::source::scope::executable::apply_with_private_implementations(
+        public.environment(),
+        scope,
+        name,
+        rows,
+        fln_elab::source::scope::executable::PrivateImplementations {
+            source: private.environment(),
+            complete: &complete.environment,
+            scope: private_scope,
+        },
+    )
+    .map_err(DefinitionFrontendError::Elaborate)
+    .map_err(EngineExecutionError::Frontend)
+}
+
 /// Compile metadata from the exact admitted type. Keep local registrations in
 /// the source receipt so only the caller's successful lexical batch selects them.
 pub(crate) fn tag_symm(
@@ -2184,7 +2364,11 @@ mod tests {
         let mut grammar = SourceGrammar::implicit_init();
         assert!(
             grammar
-                .declare(b"notation \"picked!\" => 7", |_| Resolution::Nothing)
+                .declare(
+                    b"notation \"picked!\" => 7",
+                    |_| Resolution::Nothing,
+                    |_| false,
+                )
                 .unwrap()
         );
         for source in [

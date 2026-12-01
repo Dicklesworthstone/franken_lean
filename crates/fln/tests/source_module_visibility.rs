@@ -9,8 +9,7 @@ use fln::source_check::modules::{
 };
 use fln::{
     Budget, Engine, EngineAdmissionLimits, KVMap, Name, OleanCheckError, OleanCheckLimits,
-    OleanModuleInput, OleanWriteBudget, Outcome, SourceCheckError, SourceCheckLimits,
-    SourceModuleInput,
+    OleanModuleInput, OleanWriteBudget, Outcome, SourceCheckLimits, SourceModuleInput,
 };
 
 fn n(text: &str) -> Name {
@@ -712,18 +711,60 @@ fn cached_module_scopes_and_private_dependency_changes_keep_visibility() {
 }
 
 #[test]
-fn unsupported_import_modifiers_refuse_at_the_original_modifier_before_lookup() {
+fn meta_imports_resolve_their_declared_module_before_source_checking() {
     let initial = Engine::builder().build_empty();
-    for (clause, modifier) in [
-        ("meta import Missing", "meta"),
-        ("public meta import Missing", "meta"),
+    for clause in [
+        "meta import Missing",
+        "public meta import Missing",
+        "meta import all Missing",
     ] {
         let source = format!("\u{feff}module\r\nprelude\r\n{clause}");
         let error = check(&initial, &[("Main", &source)]).unwrap_err();
-        assert_eq!(error.disposition().0, "capability", "{error}");
         assert!(
-            matches!(error, SourceModuleCheckError::Source { error: SourceCheckError::Command { offset, .. }, .. } if offset == source.find(modifier).unwrap())
+            matches!(error, SourceModuleCheckError::MissingModule { importer, module }
+                if importer == n("Main") && module == n("Missing"))
         );
+    }
+    assert!(initial.environment().is_empty());
+}
+
+#[test]
+fn meta_imports_preserve_private_and_public_data_visibility() {
+    for modifier in ["", "meta "] {
+        let wrapper = format!(
+            "module\nprelude\n{modifier}import Secret\npublic {modifier}import Api\n\
+             def localUse.{{u}} {{A : Sort u}} (x : A) : A := hidden (identity x)"
+        );
+        let files = [
+            (
+                "Main",
+                "module\nprelude\npublic meta import Wrapper\n\
+                 public def use.{u} {A : Sort u} (x : A) : A := identity x",
+            ),
+            ("Wrapper", wrapper.as_str()),
+            ("Api", ID),
+            (
+                "Secret",
+                "prelude\ndef hidden.{u} {A : Sort u} (x : A) : A := x",
+            ),
+        ];
+        for result in check_in_both_import_contexts(&files) {
+            let checked = result.unwrap().into_complete().unwrap();
+            let environment = checked.checked.engine.environment();
+            assert!(environment.contains(&n("identity")));
+            assert!(environment.contains(&n("use")));
+            assert!(!environment.contains(&n("hidden")));
+            assert!(!environment.contains(&private("Wrapper", "localUse")));
+        }
+        let mut forbidden = files;
+        forbidden[0].1 = "module\nprelude\npublic meta import Wrapper\n\
+                         public def leak.{u} {A : Sort u} (x : A) : A := hidden x";
+        for result in check_in_both_import_contexts(&forbidden) {
+            assert!(
+                matches!(result, Err(SourceModuleCheckError::Source { module, .. })
+                    if module == n("Main"))
+            );
+        }
     }
 }
 

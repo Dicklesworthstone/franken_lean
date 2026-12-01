@@ -3,6 +3,7 @@
 use super::*;
 use fln_olean::ir::{IrArg, IrBody, IrExpr, IrLit, IrParam, IrTerminal};
 
+mod boxed_library;
 mod mixed_cases;
 mod names;
 
@@ -358,9 +359,13 @@ fn toolchain_api_unknown_names_and_wrappers_cannot_be_reclassified() {
             Err(IrExecutionError::UserOverridesCensus(_))
         ));
     }
+    // A suffix alone grants nothing: an entry without its defining owner
+    // cannot qualify even when that owner is classified as library code.
+    let mut detached = fixture();
+    detached.decls.retain(|d| d.name() != &name("Nat.blt"));
     assert!(matches!(
         compile(
-            &[fixture()],
+            &[detached],
             &name("Nat.blt._boxed"),
             &[nat(2), nat(3)],
             &policy,
@@ -3099,6 +3104,59 @@ fn wide_ir_literals_and_entry_arguments_preserve_high_bits_and_wrap_large_natura
 }
 
 #[test]
+fn narrow_word_entries_wrap_naturals_before_boxing_and_refuse_other_carriers() {
+    for (ty, bits) in [
+        (IrType::UInt8, 8),
+        (IrType::UInt16, 16),
+        (IrType::UInt32, 32),
+    ] {
+        let identity = wide_ir_entry(
+            function(
+                "Word.entry",
+                1,
+                vec![binding(
+                    2,
+                    IrExpr::Box {
+                        ty: ty.clone(),
+                        x: 1,
+                    },
+                )],
+                IrArg::Var(2),
+            ),
+            &ty,
+        );
+        for (value, expected) in [
+            (IrNat::Small((1u64 << bits) - 1), (1u64 << bits) - 1),
+            (IrNat::Small(1u64 << bits), 0),
+            (IrNat::Big(vec![(1u64 << bits) + 3, 9]), 3),
+        ] {
+            let compiled = compile_users(
+                vec![identity.clone()],
+                "Word.entry",
+                &[EntryArgument::Nat(value)],
+                IrExecutionLimits::default(),
+            )
+            .unwrap();
+            assert_wide_ir_result(&compiled, expected);
+        }
+        let compiled = compile_users(
+            vec![identity],
+            "Word.entry",
+            &[EntryArgument::String("x".into())],
+            IrExecutionLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            compiled.execute(ExecutionLimits::default(), None).outcome,
+            Outcome::Complete(VmExit::Refused {
+                refusal: fln_vm::interpreter::VmRefusal::TypeMismatch { .. },
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
 fn boxed_wide_values_survive_constructor_join_and_captured_closure_boundaries() {
     use fln_olean::ir::IrCtorInfo;
 
@@ -3436,6 +3494,46 @@ fn pinned_compiler_float_calls_callbacks_and_packed_records_match_reference() {
         )
         .unwrap();
         assert_float_ir_bits(&compiled, &ty, expected);
+        let Outcome::Complete(exit) = compiled.execute(ExecutionLimits::default(), None).outcome
+        else {
+            panic!("boxed wrapper did not complete");
+        };
+        assert_eq!(compiled.closed_float_value(&exit).unwrap(), None);
+    }
+    for (entry, ty, bits) in [
+        (
+            "float32Add",
+            IrType::Float32,
+            u64::from((-0.0f32).to_bits()),
+        ),
+        ("float64Add", IrType::Float, (-0.0f64).to_bits()),
+        (
+            "Float32.add",
+            IrType::Float32,
+            u64::from((-0.0f32).to_bits()),
+        ),
+        ("Float.add", IrType::Float, (-0.0f64).to_bits()),
+    ] {
+        let arg = float_argument(&ty, bits);
+        let compiled = compile(
+            &modules,
+            &name(entry),
+            &[arg.clone(), arg],
+            &policy,
+            &users,
+            IrExecutionLimits::default(),
+        )
+        .unwrap();
+        let Outcome::Complete(exit) = compiled.execute(ExecutionLimits::default(), None).outcome
+        else {
+            panic!("{entry} did not complete");
+        };
+        let expected = if ty == IrType::Float32 {
+            crate::ClosedFloatValue::Float32(bits as u32)
+        } else {
+            crate::ClosedFloatValue::Float(bits)
+        };
+        assert_eq!(compiled.closed_float_value(&exit).unwrap(), Some(expected));
     }
     for (branch, expected) in [(0, 7.0f64), (1, 5.0f64)] {
         let compiled = compile(
@@ -3662,37 +3760,34 @@ fn imported_public_float_of_bits_still_canonicalizes_nans() {
 }
 
 #[test]
-fn unsupported_floating_literals_constructors_and_cases_never_become_naturals() {
+fn unsupported_floating_constructors_and_cases_never_become_naturals() {
     use fln_olean::ir::IrAlt;
     for ty in [IrType::Float, IrType::Float32] {
-        for (expr, form) in [
-            (
-                IrExpr::Lit(IrLit::Num(IrNat::Small(1))),
-                "floating numeric literal",
-            ),
-            (
-                IrExpr::Ctor {
-                    info: packed_test_info(0, 0, 0),
-                    args: vec![],
-                },
-                "floating constructor",
-            ),
-        ] {
-            let result = compile_users(
-                vec![function(
-                    "Floating.invalid",
-                    0,
-                    vec![wide_ir_binding(1, &ty, expr)],
-                    IrArg::Var(1),
-                )],
+        let result = compile_users(
+            vec![function(
                 "Floating.invalid",
-                &[],
-                IrExecutionLimits::default(),
-            );
-            assert!(
-                matches!(result, Err(IrExecutionError::Unsupported { form: actual, .. }) if actual == form)
-            );
-        }
+                0,
+                vec![wide_ir_binding(
+                    1,
+                    &ty,
+                    IrExpr::Ctor {
+                        info: packed_test_info(0, 0, 0),
+                        args: vec![],
+                    },
+                )],
+                IrArg::Var(1),
+            )],
+            "Floating.invalid",
+            &[],
+            IrExecutionLimits::default(),
+        );
+        assert!(matches!(
+            result,
+            Err(IrExecutionError::Unsupported {
+                form: "floating constructor",
+                ..
+            })
+        ));
         let result = compile_users(
             vec![wide_ir_entry(
                 body_function(
@@ -3722,6 +3817,150 @@ fn unsupported_floating_literals_constructors_and_cases_never_become_naturals() 
                 form: "floating constructor case",
                 ..
             })
+        ));
+    }
+}
+
+#[test]
+fn floating_numeric_literals_follow_pinned_integer_conversion() {
+    let mut overflow64 = vec![0; 17];
+    overflow64[16] = 1;
+    // These constants distinguish numeric conversion from raw bits, retain
+    // the pin's top-64-bit truncation, and detect Float32 double rounding.
+    for (ty, literal, expected) in [
+        (IrType::Float, IrNat::Small(0), 0),
+        (IrType::Float, IrNat::Small(1), 0x3ff0_0000_0000_0000),
+        (
+            IrType::Float,
+            IrNat::Small((1_u64 << 53) + 1),
+            0x4340_0000_0000_0000,
+        ),
+        (
+            IrType::Float,
+            IrNat::Big(vec![2049, 1]),
+            0x43f0_0000_0000_0000,
+        ),
+        (IrType::Float, IrNat::Big(overflow64), 0x7ff0_0000_0000_0000),
+        (IrType::Float32, IrNat::Small(0), 0),
+        (IrType::Float32, IrNat::Small(1), 0x3f80_0000),
+        (
+            IrType::Float32,
+            IrNat::Small((1_u64 << 24) + 1),
+            0x4b80_0000,
+        ),
+        (
+            IrType::Float32,
+            IrNat::Small((1_u64 << 63) + (1_u64 << 39) + 1),
+            0x5f00_0001,
+        ),
+        (IrType::Float32, IrNat::Big(vec![0, 0, 1]), 0x7f80_0000),
+    ] {
+        let mut declaration = function(
+            "Floating.literal",
+            0,
+            vec![wide_ir_binding(1, &ty, IrExpr::Lit(IrLit::Num(literal)))],
+            IrArg::Var(1),
+        );
+        let IrDecl::Function { result, .. } = &mut declaration else {
+            unreachable!()
+        };
+        *result = ty.clone();
+        let compiled = compile_users(
+            vec![declaration],
+            "Floating.literal",
+            &[],
+            IrExecutionLimits::default(),
+        )
+        .expect("typed floating numeric literal");
+        assert_float_ir_bits(&compiled, &ty, expected);
+        let Outcome::Complete(exit) = compiled.execute(ExecutionLimits::default(), None).outcome
+        else {
+            panic!("floating numeric literal did not complete");
+        };
+        assert_eq!(
+            compiled.closed_float_value(&exit).unwrap(),
+            Some(if ty == IrType::Float32 {
+                crate::ClosedFloatValue::Float32(expected as u32)
+            } else {
+                crate::ClosedFloatValue::Float(expected)
+            })
+        );
+    }
+}
+
+#[test]
+fn floating_numeric_literals_feed_native_arithmetic_and_keep_signed_zero() {
+    for (ty, family, negative_zero, quotient) in [
+        (
+            IrType::Float,
+            "Float",
+            0x8000_0000_0000_0000,
+            0x4004_0000_0000_0000,
+        ),
+        (IrType::Float32, "Float32", 0x8000_0000, 0x4020_0000),
+    ] {
+        for (zero, expected) in [(true, negative_zero), (false, quotient)] {
+            let mut stmts = vec![wide_ir_binding(
+                1,
+                &ty,
+                IrExpr::Lit(IrLit::Num(IrNat::Small(if zero { 0 } else { 5 }))),
+            )];
+            if !zero {
+                stmts.push(wide_ir_binding(
+                    2,
+                    &ty,
+                    IrExpr::Lit(IrLit::Num(IrNat::Small(2))),
+                ));
+            }
+            stmts.push(wide_ir_binding(
+                3,
+                &ty,
+                IrExpr::Fap {
+                    function: name(&format!("{family}.{}", if zero { "neg" } else { "div" })),
+                    args: if zero {
+                        vec![IrArg::Var(1)]
+                    } else {
+                        vec![IrArg::Var(1), IrArg::Var(2)]
+                    },
+                },
+            ));
+            let compiled = compile_users(
+                vec![function("Floating.arithmetic", 0, stmts, IrArg::Var(3))],
+                "Floating.arithmetic",
+                &[],
+                IrExecutionLimits::default(),
+            )
+            .unwrap();
+            assert_float_ir_bits(&compiled, &ty, expected);
+        }
+    }
+}
+
+#[test]
+fn floating_numeric_literal_input_bytes_are_bounded_before_conversion() {
+    for ty in [IrType::Float, IrType::Float32] {
+        let declaration = function(
+            "Floating.bounded",
+            0,
+            vec![
+                wide_ir_binding(1, &ty, IrExpr::Lit(IrLit::Num(IrNat::Small(0)))),
+                wide_ir_binding(2, &ty, IrExpr::Lit(IrLit::Num(IrNat::Small(1)))),
+            ],
+            IrArg::Var(2),
+        );
+        for max_literal_bytes in [0, 7, 15] {
+            let mut limits = IrExecutionLimits::default();
+            limits.fir.max_literal_bytes = max_literal_bytes;
+            assert!(matches!(
+                compile_users(vec![declaration.clone()], "Floating.bounded", &[], limits,),
+                Err(IrExecutionError::Limit("floating numeric literal bytes"))
+            ));
+        }
+        let mut limits = IrExecutionLimits::default();
+        limits.ir.max_work = 0;
+        assert!(matches!(
+            compile_users(vec![declaration], "Floating.bounded", &[], limits),
+            Err(IrExecutionError::Limit(_))
         ));
     }
 }

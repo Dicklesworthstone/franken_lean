@@ -1,9 +1,9 @@
-//! Native Name equality and numeric construction, including arbitrary Nat
+//! Native Name equality, hashing and numeric construction, including arbitrary Nat
 //! components. Names are compared structurally, never by cached hash alone.
 //! Validate complete carriers before comparing or using their hashes. Numeric
 //! construction retains the original Compat operands and every numeral limb.
 
-use super::{IntrinsicFailure, IntrinsicResult, Obj, VmRefusal, expect_arity};
+use super::{IntrinsicFailure, IntrinsicResult, Obj, VmRefusal, expect_arity, uint64_result};
 use fln_core::lean_hash::{mix_hash, string_hash};
 use fln_rt::syntax_abi_generated as layout;
 use std::collections::HashSet;
@@ -18,6 +18,8 @@ const WORD_BYTES: usize = std::mem::size_of::<usize>();
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Intrinsic {
     Beq,
+    Hash,
+    HashBoxed,
     Num,
 }
 
@@ -25,6 +27,8 @@ impl Intrinsic {
     pub(super) fn for_row(row: &str) -> Option<Self> {
         match row {
             "extern:Lean.Name.beq" => Some(Self::Beq),
+            "mirror:Lean.Name.hash._override" => Some(Self::Hash),
+            "mirror:Lean.Name.hash._override._boxed" => Some(Self::HashBoxed),
             "mirror:Lean.Name.num._override" => Some(Self::Num),
             _ => None,
         }
@@ -35,12 +39,28 @@ impl Intrinsic {
         row: &str,
         args: &[Obj],
     ) -> Result<IntrinsicResult, IntrinsicFailure> {
-        expect_arity(row, args, 2)?;
+        expect_arity(
+            row,
+            args,
+            match self {
+                Self::Hash | Self::HashBoxed => 1,
+                Self::Beq | Self::Num => 2,
+            },
+        )?;
         match self {
             Self::Beq => {
                 let equal = equal(&args[0], &args[1], &mut Budget::default())?;
                 // lean_name_eq returns a uint8_t in the generated ABI contract.
                 Ok(IntrinsicResult::scalar(Obj::mk_nat(usize::from(equal))))
+            }
+            Self::Hash | Self::HashBoxed => {
+                let name = checked_name(&args[0], &mut Budget::hash())?;
+                let result = uint64_result(name.hash);
+                Ok(if self == Self::HashBoxed {
+                    IntrinsicResult::raw_object(result.into_object())
+                } else {
+                    result
+                })
             }
             Self::Num => numeric(&args[0], &args[1], &mut Budget::constructor())
                 .map(IntrinsicResult::raw_object),
@@ -102,6 +122,14 @@ impl Default for Budget {
 }
 
 impl Budget {
+    fn hash() -> Self {
+        Self {
+            node_resource: "name hash nodes",
+            byte_resource: "name hash bytes",
+            ..Self::default()
+        }
+    }
+
     fn constructor() -> Self {
         Self {
             node_resource: "name constructor nodes",

@@ -941,6 +941,46 @@ impl Context {
         }
     }
 
+    /// Preorder visits shared by theorem matching and conditional pruning.
+    /// Application prefixes are visited without descending a second time:
+    /// argument permissions come from the complete application telescope.
+    pub(in crate::source::tactics::rewrite) fn simp_pre_children<'e>(
+        &self,
+        term: &'e Expr,
+        prefix_only: bool,
+    ) -> Vec<(&'e Expr, bool)> {
+        if prefix_only {
+            return Vec::new();
+        }
+        if !matches!(term.node(), ExprNode::App { .. }) {
+            return self
+                .simp_visited_children(term)
+                .into_iter()
+                .map(|child| (child, false))
+                .collect();
+        }
+        let mut head = term;
+        let mut spine = Vec::new();
+        while let ExprNode::App { f, a } = head.node() {
+            spine.push((head, a));
+            head = f;
+        }
+        let visit = self
+            .simp_application_argument_kinds(head, spine.len())
+            .unwrap_or_else(|| vec![true; spine.len()]);
+        let mut children = Vec::new();
+        children.extend(spine.iter().skip(1).map(|(prefix, _)| (*prefix, true)));
+        children.push((head, false));
+        children.extend(
+            spine
+                .iter()
+                .rev()
+                .zip(visit)
+                .filter_map(|((_, argument), visit)| visit.then_some((*argument, false))),
+        );
+        children
+    }
+
     /// Argument policy for the complete application, shared with theorem
     /// matching. Computing it again at a function prefix would mistake later
     /// proof/instance dependencies for dependencies in the final result.

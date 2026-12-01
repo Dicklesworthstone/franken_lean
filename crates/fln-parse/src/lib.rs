@@ -2133,7 +2133,7 @@ fn bounded_value_syntax_to(
             None => null_node(vec![]),
         };
         let termination = match binding.termination.clone() {
-            Some(range) => termination_suffix(leaves, view, tokens, range)?,
+            Some(range) => termination_suffix(leaves, view, tokens, binding.keyword, range)?,
             None => empty_termination_suffix(),
         };
         value = local_binding_syntax(
@@ -3312,6 +3312,7 @@ fn termination_suffix(
     leaves: &Leaves,
     view: &SourceView,
     tokens: &[LexedToken],
+    saved_position: usize,
     range: std::ops::Range<usize>,
 ) -> Result<Syntax, NatDefinitionParseError> {
     let is = |at: usize, text: &str| matches!(tokens.get(at).map(|t| &t.kind), Some(TokenKind::Symbol(s)) if s == text);
@@ -3378,7 +3379,14 @@ fn termination_suffix(
             parser_kind(&["Termination", "decreasingBy"]),
             vec![
                 leaves.leaf(keyword)?,
-                proofs::tactic_sequence(leaves, view, tokens, keyword, keyword + 1..range.end)?,
+                proofs::tactic_sequence(
+                    leaves,
+                    view,
+                    tokens,
+                    keyword,
+                    saved_position,
+                    keyword + 1..range.end,
+                )?,
             ],
         )]),
         None => null_node(Vec::new()),
@@ -3465,12 +3473,7 @@ fn bounded_term(
     range: std::ops::Range<usize>,
     grammar: DefinitionGrammar,
 ) -> Result<Syntax, NatDefinitionParseError> {
-    if grammar == DefinitionGrammar::Scalar
-        && matches!(tokens.get(range.start).map(|t| &t.kind), Some(TokenKind::Symbol(s)) if s == "open")
-    {
-        return open_term(leaves, view, tokens, range, grammar);
-    }
-    matching::parse(leaves, view, tokens, range, grammar)
+    matching::parse(leaves, view, tokens, range, grammar, None)
 }
 
 /// The bounded descriptor bridge below `arg` precedence. Atom-only operands
@@ -3489,7 +3492,7 @@ fn bounded_term_at_precedence(
     if matches!(tokens.get(range.start).map(|token| &token.kind), Some(TokenKind::Symbol(symbol)) if symbol == "open")
     {
         let end = range.end;
-        return open_term(leaves, view, tokens, range, DefinitionGrammar::Scalar)
+        return open_term(leaves, view, tokens, range, DefinitionGrammar::Scalar, None)
             .map(|syntax| (syntax, end));
     }
     matching::parse_at_precedence(leaves, view, tokens, range, minimum)
@@ -3613,6 +3616,7 @@ fn open_term(
     tokens: &[LexedToken],
     range: std::ops::Range<usize>,
     grammar: DefinitionGrammar,
+    local_column: Option<usize>,
 ) -> Result<Syntax, NatDefinitionParseError> {
     let refuse = |at: usize| NatDefinitionParseError::OutsideSeedGrammar {
         at: original_position(view, tokens, at),
@@ -3625,7 +3629,14 @@ fn open_term(
     let declaration =
         command_scope::trees::open_declaration(leaves, tokens, range.start + 1, in_at)?
             .ok_or_else(|| refuse(range.start + 1))?;
-    let body = bounded_term(leaves, view, tokens, in_at + 1..range.end, grammar)?;
+    let body = matching::parse(
+        leaves,
+        view,
+        tokens,
+        in_at + 1..range.end,
+        grammar,
+        local_column,
+    )?;
     Ok(Syntax::node(
         parser_kind(&["Term", "open"]),
         vec![
@@ -6058,7 +6069,7 @@ fn parse_definition_with_grammar(
         None => null_node(Vec::new()),
     };
     let termination = match termination_at {
-        Some(at) => termination_suffix(&leaves, &view, &tokens, at..value_end)?,
+        Some(at) => termination_suffix(&leaves, &view, &tokens, 0, at..value_end)?,
         None => Syntax::node(
             parser_kind(&["Termination", "suffix"]),
             vec![null_node(Vec::new()), null_node(Vec::new())],

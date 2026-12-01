@@ -71,8 +71,9 @@ fn sequential_open(term: &WireExpr, names: &[&WireName]) -> (WireExpr, u64, usiz
 /// Compare denoted syntax without requiring identical output DAG sharing.
 /// Iterative pair visitation also handles the exponentially shared work case.
 fn assert_same_syntax(left: &WireExpr, right: &WireExpr) {
-    assert_eq!(left.levels(), right.levels());
+    let (left_arena, right_arena) = (left, right);
     let mut pending = vec![(left.root(), right.root())];
+    let mut pending_levels = Vec::new();
     let mut seen = BTreeSet::new();
     while let Some((left_id, right_id)) = pending.pop() {
         if !seen.insert((left_id.index(), right_id.index())) {
@@ -81,6 +82,23 @@ fn assert_same_syntax(left: &WireExpr, right: &WireExpr) {
         let left = left.node(left_id).expect("left node");
         let right = right.node(right_id).expect("right node");
         match (left, right) {
+            (ExprNode::Sort { level: left }, ExprNode::Sort { level: right }) => {
+                pending_levels.push((*left, *right));
+            }
+            (
+                ExprNode::Constant {
+                    name: ln,
+                    levels: ll,
+                },
+                ExprNode::Constant {
+                    name: rn,
+                    levels: rl,
+                },
+            ) => {
+                assert_eq!(ln, rn);
+                assert_eq!(ll.len(), rl.len());
+                pending_levels.extend(ll.iter().copied().zip(rl.iter().copied()));
+            }
             (
                 ExprNode::Apply {
                     function: lf,
@@ -172,6 +190,49 @@ fn assert_same_syntax(left: &WireExpr, right: &WireExpr) {
             _ => assert_eq!(left, right),
         }
     }
+    let mut seen_levels = BTreeSet::new();
+    while let Some((left, right)) = pending_levels.pop() {
+        if !seen_levels.insert((left.index(), right.index())) {
+            continue;
+        }
+        let left = left_arena.level(left).expect("left level");
+        let right = right_arena.level(right).expect("right level");
+        match (left, right) {
+            (LevelNode::Succ(left), LevelNode::Succ(right)) => {
+                pending_levels.push((*left, *right));
+            }
+            (LevelNode::Max(ll, lr), LevelNode::Max(rl, rr))
+            | (LevelNode::IMax(ll, lr), LevelNode::IMax(rl, rr)) => {
+                pending_levels.extend([(*ll, *rl), (*lr, *rr)]);
+            }
+            _ => assert_eq!(left, right),
+        }
+    }
+}
+
+fn sequential_instantiate(
+    term: &WireExpr,
+    arguments: &[(&WireExpr, ExprId)],
+) -> (WireExpr, u64, usize) {
+    let mut result = term.clone();
+    let mut polls = 0;
+    let mut copied_nodes = 0;
+    for (argument, root) in arguments.iter().rev() {
+        result = complete(substitute_bound_subterms_with(
+            &result,
+            result.root(),
+            0,
+            argument,
+            *root,
+            TermBudget::unlimited(),
+            &mut || {
+                polls += 1;
+                false
+            },
+        ));
+        copied_nodes += result.nodes().len() + result.levels().len();
+    }
+    (result, polls, copied_nodes)
 }
 
 /// One open spine appears at depths zero through three, including in binder
@@ -538,4 +599,330 @@ fn open_many_preserves_typed_stops_exact_output_bounds_and_input() {
         open_bound_telescope_with(&malformed, &active, TermBudget::unlimited(), &mut || false,),
         TermOutcome::InternalFault(TermFault::NonBackwardExpressionReference { .. })
     ));
+}
+
+#[test]
+fn concrete_telescope_matches_sequential_substitution_across_scopes_and_universes() {
+    let term = mixed_scopes();
+    let arguments = [
+        WireExpr::from_parts(
+            vec![ExprNode::Constant {
+                name: name("poly"),
+                levels: vec![LevelId::from_index(1).unwrap()],
+            }],
+            vec![
+                LevelNode::Parameter(name("u")),
+                LevelNode::Succ(LevelId::ZERO),
+            ],
+            id(0),
+        ),
+        WireExpr::from_parts(vec![ExprNode::Free { name: local(7) }], vec![], id(0)),
+        WireExpr::from_parts(
+            vec![ExprNode::NatLiteral {
+                limbs_le: vec![17, 2],
+            }],
+            vec![],
+            id(0),
+        ),
+        WireExpr::from_parts(
+            vec![
+                ExprNode::Sort {
+                    level: LevelId::ZERO,
+                },
+                ExprNode::Bound { index: 0 },
+                ExprNode::Lambda {
+                    binder_name: name("kept"),
+                    binder_type: id(0),
+                    body: id(1),
+                    style: BinderStyle::Implicit,
+                },
+            ],
+            vec![LevelNode::Zero],
+            id(2),
+        ),
+        WireExpr::from_parts(
+            vec![ExprNode::StringLiteral("λ concrete".to_owned())],
+            vec![],
+            id(0),
+        ),
+    ];
+    for count in 0..=arguments.len() {
+        let active: Vec<_> = arguments[..count].iter().map(|a| (a, a.root())).collect();
+        let expected = sequential_instantiate(&term, &active).0;
+        let actual = complete(instantiate_bound_telescope_with(
+            &term,
+            &active,
+            TermBudget::unlimited(),
+            &mut || false,
+        ));
+        assert_same_syntax(&actual, &expected);
+    }
+}
+
+#[test]
+fn simultaneous_arguments_are_lifted_without_substituting_into_one_another() {
+    let term = WireExpr::from_parts(
+        vec![
+            ExprNode::Bound { index: 0 },
+            ExprNode::Bound { index: 1 },
+            ExprNode::Bound { index: 2 },
+            ExprNode::Apply {
+                function: id(1),
+                argument: id(2),
+            },
+            ExprNode::Lambda {
+                binder_name: name("x"),
+                binder_type: id(1),
+                body: id(3),
+                style: BinderStyle::Default,
+            },
+            ExprNode::Apply {
+                function: id(0),
+                argument: id(4),
+            },
+        ],
+        vec![],
+        id(5),
+    );
+    let outer = WireExpr::from_parts(vec![ExprNode::Bound { index: 2 }], vec![], id(0));
+    let inner = WireExpr::from_parts(vec![ExprNode::Bound { index: 0 }], vec![], id(0));
+    let actual = complete(instantiate_bound_telescope_with(
+        &term,
+        &[(&outer, id(0)), (&inner, id(0))],
+        TermBudget::unlimited(),
+        &mut || false,
+    ));
+    let expected = WireExpr::from_parts(
+        vec![
+            ExprNode::Bound { index: 0 },
+            ExprNode::Bound { index: 2 },
+            ExprNode::Bound { index: 1 },
+            ExprNode::Bound { index: 3 },
+            ExprNode::Apply {
+                function: id(2),
+                argument: id(3),
+            },
+            ExprNode::Lambda {
+                binder_name: name("x"),
+                binder_type: id(1),
+                body: id(4),
+                style: BinderStyle::Default,
+            },
+            ExprNode::Apply {
+                function: id(0),
+                argument: id(5),
+            },
+        ],
+        vec![],
+        id(6),
+    );
+    assert_same_syntax(&actual, &expected);
+}
+
+#[test]
+fn concrete_telescope_shares_repeated_arena_arguments_and_copies_closed_dags_once() {
+    const BINDERS: usize = 64;
+    const CLOSED_NODES: usize = 4096;
+    let mut nodes = vec![ExprNode::Constant {
+        name: name("closed"),
+        levels: vec![],
+    }];
+    let mut closed = id(0);
+    for _ in 0..CLOSED_NODES {
+        closed = apply(&mut nodes, closed, closed);
+    }
+    let outer = push(
+        &mut nodes,
+        ExprNode::Bound {
+            index: BINDERS as u32 - 1,
+        },
+    );
+    let inner = push(&mut nodes, ExprNode::Bound { index: 0 });
+    let application = apply(&mut nodes, closed, outer);
+    let root = apply(&mut nodes, application, inner);
+    let term = WireExpr::from_parts(nodes, vec![], root);
+    let arguments = vec![(&term, closed); BINDERS];
+    let (expected, old_polls, old_nodes) = sequential_instantiate(&term, &arguments);
+    let mut new_polls = 0;
+    let actual = complete(instantiate_bound_telescope_with(
+        &term,
+        &arguments,
+        TermBudget::unlimited().with_max_arena_nodes((CLOSED_NODES + 3) as u64),
+        &mut || {
+            new_polls += 1;
+            false
+        },
+    ));
+    assert_same_syntax(&actual, &expected);
+    assert_eq!(actual.nodes().len(), CLOSED_NODES + 3);
+    assert!(old_polls >= new_polls * 32, "{old_polls} vs {new_polls}");
+    eprintln!(
+        "64 concrete arguments: sequential {old_nodes} output nodes / {old_polls} polls; one pass {} output nodes / {new_polls} polls",
+        actual.nodes().len()
+    );
+}
+
+#[test]
+fn concrete_telescope_preserves_distinct_cursors_in_the_same_arena() {
+    // The argument cursors are disconnected from, and larger than, the
+    // subject root. Arena identity must not substitute the arena's root for
+    // a selected cursor or assume every argument was visited with the body.
+    let mut nodes = vec![
+        ExprNode::Bound { index: 1 },
+        ExprNode::Bound { index: 0 },
+        ExprNode::Apply {
+            function: id(0),
+            argument: id(1),
+        },
+        ExprNode::Constant {
+            name: name("left"),
+            levels: vec![LevelId::ZERO],
+        },
+        ExprNode::Constant {
+            name: name("right"),
+            levels: vec![LevelId::ZERO],
+        },
+    ];
+    let arena = WireExpr::from_parts(nodes.clone(), vec![LevelNode::Parameter(name("u"))], id(2));
+    let arguments = [(&arena, id(3)), (&arena, id(4))];
+    let expected = sequential_instantiate(&arena, &arguments).0;
+    let actual = complete(instantiate_bound_telescope_with(
+        &arena,
+        &arguments,
+        TermBudget::unlimited(),
+        &mut || false,
+    ));
+    assert_same_syntax(&actual, &expected);
+    assert_eq!(actual.nodes().len(), 3);
+    assert_eq!(actual.levels().len(), 1);
+
+    // A later cursor still receives the same per-node validation even after
+    // another cursor established a shared input/level mapping for its arena.
+    nodes[4] = ExprNode::Apply {
+        function: id(4),
+        argument: id(3),
+    };
+    let malformed = WireExpr::from_parts(nodes, vec![LevelNode::Parameter(name("u"))], id(2));
+    assert!(matches!(
+        instantiate_bound_telescope_with(
+            &malformed,
+            &[(&malformed, id(3)), (&malformed, id(4))],
+            TermBudget::unlimited(),
+            &mut || false,
+        ),
+        TermOutcome::InternalFault(TermFault::NonBackwardExpressionReference {
+            input: TermInput::Subject,
+            parent: 4,
+            child: 4,
+        })
+    ));
+}
+
+#[test]
+fn concrete_telescope_keeps_stops_faults_and_exact_output_budgets() {
+    let term = mixed_scopes();
+    let pristine = term.clone();
+    let first = WireExpr::from_parts(
+        vec![ExprNode::StringLiteral("first".repeat(32))],
+        vec![],
+        id(0),
+    );
+    let second = WireExpr::from_parts(
+        vec![ExprNode::StringLiteral("second".repeat(32))],
+        vec![],
+        id(0),
+    );
+    let arguments = [(&first, first.root()), (&second, second.root())];
+    let mut polls = 0;
+    let expected = complete(instantiate_bound_telescope_with(
+        &term,
+        &arguments,
+        TermBudget::unlimited(),
+        &mut || {
+            polls += 1;
+            false
+        },
+    ));
+    for stop in 1..=polls {
+        let mut observed = 0;
+        let result = instantiate_bound_telescope_with(
+            &term,
+            &arguments,
+            TermBudget::unlimited(),
+            &mut || {
+                observed += 1;
+                observed == stop
+            },
+        );
+        assert!(matches!(
+            result,
+            TermOutcome::Inconclusive(TermStop::Cancelled { .. })
+        ));
+        assert_eq!(term, pristine);
+    }
+    let units = expected
+        .nodes()
+        .iter()
+        .map(expression_owned_units)
+        .sum::<u64>()
+        + expected.levels().iter().map(level_owned_units).sum::<u64>();
+    let nodes = expected.nodes().len() as u64;
+    for (budget, limit) in [
+        (TermBudget::new(0, u64::MAX), TermLimit::Steps),
+        (TermBudget::new(u64::MAX, units - 1), TermLimit::OutputUnits),
+        (
+            TermBudget::unlimited().with_max_arena_nodes(nodes - 1),
+            TermLimit::ArenaNodes,
+        ),
+    ] {
+        let result = instantiate_bound_telescope_with(&term, &arguments, budget, &mut || false);
+        assert!(
+            matches!(result, TermOutcome::Inconclusive(TermStop::Resource { limit: actual, .. }) if actual == limit),
+            "{result:?}"
+        );
+    }
+    assert_eq!(
+        complete(instantiate_bound_telescope_with(
+            &term,
+            &arguments,
+            TermBudget::new(u64::MAX, units).with_max_arena_nodes(nodes),
+            &mut || false,
+        )),
+        expected
+    );
+
+    let malformed = WireExpr::from_parts(
+        vec![ExprNode::Apply {
+            function: id(0),
+            argument: id(0),
+        }],
+        vec![],
+        id(0),
+    );
+    let bound = WireExpr::from_parts(vec![ExprNode::Bound { index: 0 }], vec![], id(0));
+    assert!(matches!(
+        instantiate_bound_telescope_with(
+            &bound,
+            &[(&first, id(0)), (&malformed, id(0))],
+            TermBudget::unlimited(),
+            &mut || false
+        ),
+        TermOutcome::InternalFault(TermFault::NonBackwardExpressionReference {
+            input: TermInput::Replacement,
+            ..
+        })
+    ));
+    assert!(matches!(
+        instantiate_bound_telescope_with(
+            &bound,
+            &[(&first, id(9))],
+            TermBudget::unlimited(),
+            &mut || false
+        ),
+        TermOutcome::InternalFault(TermFault::MissingExpression {
+            input: TermInput::Replacement,
+            index: 9
+        })
+    ));
+    assert_eq!(term, pristine);
 }

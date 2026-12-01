@@ -46,13 +46,14 @@ impl Encoder {
         Ok(true)
     }
 
-    fn declaration_namespaces(
+    fn declaration_namespaces<'a>(
         &self,
         constants: &[ConstantInfo],
         namespaces: &[Name],
         instances: &[InstanceEntry],
-        simp: &[SimpEntry],
+        simp: impl IntoIterator<Item = &'a SimpEntry>,
         symms: &[SymmEntry],
+        parsers: &[ParserEntry],
     ) -> WResult<Vec<Name>> {
         let mut names = HashSet::new();
         for mut namespace in constants
@@ -63,8 +64,9 @@ impl Encoder {
                     .iter()
                     .filter_map(|instance| instance.scope.clone()),
             )
-            .chain(simp.iter().filter_map(|entry| entry.scope.clone()))
+            .chain(simp.into_iter().filter_map(|entry| entry.scope.clone()))
             .chain(symms.iter().filter_map(|entry| entry.scope.clone()))
+            .chain(parsers.iter().filter_map(|entry| entry.scope.clone()))
         {
             while !namespace.is_anonymous() {
                 // Every previous walk finished its ancestor chain. A shared
@@ -110,14 +112,20 @@ pub(super) fn encode(
         input.constants,
         &metadata.namespaces,
         &metadata.instances,
-        &metadata.simp,
+        metadata.simp.iter().chain(&metadata.method_specs_simp),
         &metadata.symms,
+        &metadata.parsers,
     )?;
     if namespaces.is_empty() {
         return if metadata.classes.is_empty()
+            && metadata.parsers.is_empty()
+            && metadata.meta.is_empty()
+            && metadata.decl_meta.is_empty()
+            && metadata.original_const_kinds.is_empty()
             && metadata.instances.is_empty()
             && metadata.defaults.is_empty()
             && metadata.simp.is_empty()
+            && metadata.method_specs_simp.is_empty()
             && metadata.aliases.is_empty()
             && metadata.protected.is_empty()
             && metadata.aux_recursors.is_empty()
@@ -127,6 +135,8 @@ pub(super) fn encode(
             && metadata.computed_fields.is_empty()
             && metadata.unbox.is_empty()
             && metadata.never_extract.is_empty()
+            && metadata.coe_decls.is_empty()
+            && metadata.tagged_returns.is_empty()
             && metadata.match_patterns.is_empty()
             && metadata.symms.is_empty()
             && metadata.grind_patterns.is_empty()
@@ -143,6 +153,7 @@ pub(super) fn encode(
             && metadata.structures.is_empty()
             && metadata.projections.is_empty()
             && metadata.compiler_signatures.is_empty()
+            && metadata.meta_ir.is_empty()
             && metadata.compiler_data.is_empty()
         {
             encode_module(input, header, budget)
@@ -277,7 +288,7 @@ mod tests {
             row(None),
         ];
         let actual = encoder
-            .declaration_namespaces(&[], &[], &rows, &[], &[])
+            .declaration_namespaces(&[], &[], &rows, &[], &[], &[])
             .unwrap();
         let mut expected = vec![
             name("Feature"),
@@ -299,7 +310,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            limited.declaration_namespaces(&[], &[], &rows, &[], &[]),
+            limited.declaration_namespaces(&[], &[], &rows, &[], &[], &[]),
             Err(WriteError::Budget {
                 resource: WriteResource::Objects,
                 ..
@@ -318,7 +329,7 @@ mod tests {
         expected.sort_by(Name::quick_cmp);
         assert_eq!(
             encoder
-                .declaration_namespaces(&constants, &[], &[], &[], &[])
+                .declaration_namespaces(&constants, &[], &[], &[], &[], &[])
                 .unwrap(),
             expected
         );
@@ -326,7 +337,7 @@ mod tests {
         reversed.reverse();
         assert_eq!(
             encoder
-                .declaration_namespaces(&reversed, &[], &[], &[], &[])
+                .declaration_namespaces(&reversed, &[], &[], &[], &[], &[])
                 .unwrap(),
             expected
         );
@@ -338,7 +349,7 @@ mod tests {
         let constants = [constant(Name::str(parent.clone(), "value"))];
         let mut encoder = Encoder::new(WriteBudget::default(), 2).unwrap();
         let namespaces = encoder
-            .declaration_namespaces(&constants, &[], &[], &[], &[])
+            .declaration_namespaces(&constants, &[], &[], &[], &[], &[])
             .unwrap();
         assert!(namespaces.contains(&parent));
         assert!(namespaces.contains(&Name::str(Name::anonymous(), "A.B")));
@@ -500,13 +511,13 @@ mod tests {
         .unwrap();
         assert_eq!(
             encoder
-                .declaration_namespaces(&[], &[Name::anonymous()], &[], &[], &[])
+                .declaration_namespaces(&[], &[Name::anonymous()], &[], &[], &[], &[])
                 .unwrap(),
             vec![Name::anonymous()]
         );
         assert!(
             encoder
-                .declaration_namespaces(&[], &[name("A")], &[], &[], &[])
+                .declaration_namespaces(&[], &[name("A")], &[], &[], &[], &[])
                 .is_err()
         );
     }
@@ -523,7 +534,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            limited.declaration_namespaces(&constants, &[], &[], &[], &[]),
+            limited.declaration_namespaces(&constants, &[], &[], &[], &[], &[]),
             Err(WriteError::Budget {
                 resource: WriteResource::Objects,
                 ..
@@ -532,7 +543,7 @@ mod tests {
         let fresh = Encoder::new(WriteBudget::default(), 2).unwrap();
         assert_eq!(
             fresh
-                .declaration_namespaces(&constants, &[], &[], &[], &[])
+                .declaration_namespaces(&constants, &[], &[], &[], &[], &[])
                 .unwrap()
                 .len(),
             4

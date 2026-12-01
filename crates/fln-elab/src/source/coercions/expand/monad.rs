@@ -1,50 +1,13 @@
-//! The two `@[coe_decl] abbrev` monadic bridges in pinned Init/Coe.lean.
-//! Unfold only their admitted bodies, under instances transparency, followed
-//! by head beta. A general WHNF here would also execute untagged user heads.
+//! Head beta after expanding a tagged helper, including Init/Coe's monadic
+//! bridges. A general WHNF would also unfold untagged user conversion heads.
 use super::*;
 
 impl Context {
-    pub(super) fn expand_monadic_helper(
+    pub(super) fn coercion_head_beta(
         &mut self,
-        name: &Name,
-        levels: &[Level],
-        args: &[Expr],
-    ) -> Result<Option<Expr>, NatDefinitionElabError> {
-        if !matches!(name.leaf_view(), LeafView::Str("coeM" | "liftCoeM")) {
-            return Ok(None);
-        }
-        let internal = name.parent();
-        let lean = internal.parent();
-        if !matches!(internal.leaf_view(), LeafView::Str("Internal"))
-            || !matches!(lean.leaf_view(), LeafView::Str("Lean"))
-            || !lean.parent().is_anonymous()
-        {
-            return Ok(None);
-        }
-        let Some(ConstantInfo::Defn(definition)) = self.txn.env.find(name).cloned() else {
-            return Ok(None);
-        };
-        let statuses = crate::reducibility::table(&self.txn.env).map_err(|error| {
-            failure(SourceInferenceError::Unification(Box::new(
-                UnificationError::Reducibility(error),
-            )))
-        })?;
-        // A recorded status overrides the default, including an explicitly
-        // irreducible abbreviation. Missing metadata falls back to the
-        // abbreviation hint, as it does in the native source reducer.
-        let unfold = match statuses.get(name) {
-            Some(status) => status.unfolds_at_instances(),
-            None => definition.hints == ReducibilityHints::Abbrev,
-        };
-        if !unfold
-            || definition.safety != DefinitionSafety::Safe
-            || definition.base.level_params.len() != levels.len()
-        {
-            return Ok(None);
-        }
-        let mut value =
-            self.instantiate_params(&definition.value, &definition.base.level_params, levels)?;
-        let mut arguments: Vec<_> = args.iter().rev().cloned().collect();
+        mut value: Expr,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let mut arguments = Vec::new();
         loop {
             self.tick()?;
             match value.node() {
@@ -63,6 +26,6 @@ impl Context {
             self.tick()?;
             value = Expr::app(value, argument);
         }
-        Ok(Some(value))
+        Ok(value)
     }
 }

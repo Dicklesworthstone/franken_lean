@@ -54,7 +54,9 @@ fn conversion(
     }
 }
 
-pub(crate) fn check_local_grammar_prerequisites(
+/// Validate the closed data algebra needed by generated parser descriptions.
+/// This does not require or execute any MacroM implementation.
+pub(crate) fn check_parser_description_prerequisites(
     environment: &Environment,
 ) -> Result<(), EngineExecutionError> {
     let families = [
@@ -77,6 +79,10 @@ pub(crate) fn check_local_grammar_prerequisites(
     for (alias, target) in parsers::PARSER_TYPE_ALIASES {
         allowed.extend([name(alias), name(target)]);
     }
+    // The pin retains default-argument annotations in ParserDescr constructor
+    // telescopes. Reduce optParam through its actual admitted safe body, just
+    // like a type alias; never erase the wrapper by its spelling alone.
+    allowed.insert(name("optParam"));
     let mut reader = data::Reader::new(
         environment,
         &allowed,
@@ -105,6 +111,13 @@ pub(crate) fn check_local_grammar_prerequisites(
     reader
         .expected_type(parsers::TRAILING_PARSER_DESCR_TYPE)
         .map_err(data_error)?;
+    Ok(())
+}
+
+pub(crate) fn check_local_grammar_prerequisites(
+    environment: &Environment,
+) -> Result<(), EngineExecutionError> {
+    check_parser_description_prerequisites(environment)?;
 
     // These are abbreviations in Init.Prelude. Require their real safe bodies
     // and check their interfaces against the environment's actual ReaderT and

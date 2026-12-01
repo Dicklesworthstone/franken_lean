@@ -925,6 +925,8 @@ enum IntrinsicImplementation {
     FileRename,
     FileHardLink,
     IoGetEnv,
+    IoMonoMsNow,
+    IoMonoNanosNow,
     IoGetTaskState,
     IoWait,
     IoWaitAny,
@@ -1347,6 +1349,8 @@ impl IntrinsicImplementation {
             "extern:IO.FS.rename" => Self::FileRename,
             "extern:IO.FS.hardLink" => Self::FileHardLink,
             "extern:IO.getEnv" => Self::IoGetEnv,
+            "extern:IO.monoMsNow" => Self::IoMonoMsNow,
+            "extern:IO.monoNanosNow" => Self::IoMonoNanosNow,
             "extern:IO.getTaskState" => Self::IoGetTaskState,
             "extern:IO.wait" => Self::IoWait,
             "extern:IO.waitAny" => Self::IoWaitAny,
@@ -4913,6 +4917,7 @@ fn finish_intrinsic_result(
                 | "extern:ByteArray.usize"
                 | "extern:Array.usize"
                 | "extern:Lean.Expr.data"
+                | "mirror:Lean.Name.hash._override"
         );
     let scalar_kind_matches = if let Some(intrinsic) = floats::Intrinsic::for_row(row) {
         intrinsic.result_kind_matches(&value)
@@ -7879,6 +7884,18 @@ fn dispatch_intrinsic(
                 .map(IntrinsicResult::owned)
                 .map_err(|error| VmRefusal::NativeFileIo { error }.into())
         }
+        IntrinsicImplementation::IoMonoMsNow | IntrinsicImplementation::IoMonoNanosNow => {
+            expect_arity(row, args, 0)?;
+            let world = Obj::mk_nat(0);
+            let result = if matches!(implementation, IntrinsicImplementation::IoMonoMsNow) {
+                Obj::try_mono_ms_now(&world)
+            } else {
+                Obj::try_mono_nanos_now(&world)
+            };
+            result
+                .map(IntrinsicResult::owned)
+                .map_err(|error| VmRefusal::NativeFileIo { error }.into())
+        }
         IntrinsicImplementation::IoGetTaskState => {
             expect_arity(row, args, 1)?;
             expect_value_kind(&args[0], "IO.getTaskState", 0, "Task", ValueKind::Task)?;
@@ -8555,6 +8572,8 @@ fn closure_intrinsic_application(
         | IntrinsicImplementation::FileRename
         | IntrinsicImplementation::FileHardLink
         | IntrinsicImplementation::IoGetEnv
+        | IntrinsicImplementation::IoMonoMsNow
+        | IntrinsicImplementation::IoMonoNanosNow
         | IntrinsicImplementation::IoGetTaskState
         | IntrinsicImplementation::IoWait
         | IntrinsicImplementation::IoWaitAny

@@ -162,7 +162,7 @@ fn parser_dispatch(declaration: &SyntaxDecl) -> Option<ParserDispatch<'_>> {
             operand: *minimum,
         });
     }
-    (*prec >= LEAD_PREC && (ends_with_atom(body, 0) || ends_with_term(body, 0))).then_some(
+    (ends_with_atom(body, 0) || (*prec >= LEAD_PREC && ends_with_term(body, 0))).then_some(
         ParserDispatch::Description {
             precedence: *prec,
             body,
@@ -736,12 +736,12 @@ fn registration(
 }
 
 /// Match the two executable leading-term routes in `ActiveGrammar::new`.
-/// General descriptions at `lead` or above use `Run`, whose final term obeys
-/// its own minimum precedence and the enclosing delimiter. Lower-precedence
-/// nodes must have the exact simple-prefix shape handled by the Pratt stack;
-/// a compound parser at that precedence would otherwise install no dispatch.
+/// Closed descriptions use `Run` at every precedence; the dispatcher applies
+/// the enclosing minimum before reading them. Open-ended descriptions require
+/// `lead` or above, unless they have the exact simple-prefix shape whose operand
+/// is handled by the Pratt stack.
 fn leading_term_supported(precedence: u32, body: &Descr) -> bool {
-    if precedence >= LEAD_PREC && (ends_with_atom(body, 0) || ends_with_term(body, 0)) {
+    if ends_with_atom(body, 0) || (precedence >= LEAD_PREC && ends_with_term(body, 0)) {
         return true;
     }
     matches!(body, Descr::Binary(alias, left, right)

@@ -395,3 +395,22 @@ fn empty_assertion_proofs_retain_the_unsolved_tactic_sequence() {
         assert!(empty, "{source}");
     }
 }
+
+#[test]
+fn decreasing_by_observes_the_saved_declaration_column() {
+    for source in [
+        "def down : Nat → Nat | 0 => 0 | n+1 => down n\ntermination_by n => n\ndecreasing_by\nomega",
+        "  def down : Nat → Nat | 0 => 0 | n+1 => down n\n  decreasing_by\n  omega",
+    ] {
+        assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
+    }
+    for source in [
+        "def down : Nat → Nat | 0 => 0 | n+1 => down n\ndecreasing_by\n omega",
+        "def down : Nat → Nat | 0 => 0 | n+1 => down n\ndecreasing_by\n{ omega }",
+        "def down : Nat → Nat | 0 => 0 | n+1 => down n\n    decreasing_by\n omega",
+    ] {
+        let parsed = parse_definition(source.as_bytes())
+            .unwrap_or_else(|error| panic!("{source}: {error:?}"));
+        assert_eq!(parsed.reconstruct_original(), source.as_bytes());
+    }
+}

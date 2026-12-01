@@ -2267,6 +2267,29 @@ fn small_heap_reentrant_tls_borrow_charges_one_semantic_tick() {
 }
 
 #[test]
+fn native_scaleb_preserves_subnormal_rounding_and_canonicalizes_nan_payloads() {
+    use crate::export::{export_lean_float_scaleb, export_lean_float32_scaleb};
+
+    let exponent = |n: i32| tagged::boxi(n as u32 as usize);
+    assert_eq!(
+        export_lean_float_scaleb(f64::from_bits(1.0_f64.to_bits() + 1), exponent(-1075)).to_bits(),
+        1
+    );
+    assert_eq!(
+        export_lean_float32_scaleb(f32::from_bits(1.0_f32.to_bits() + 1), exponent(-150)).to_bits(),
+        1
+    );
+    assert_eq!(
+        export_lean_float_scaleb(f64::from_bits(0xfff8_0000_0000_1234), exponent(0)).to_bits(),
+        0x7ff8_0000_0000_0000
+    );
+    assert_eq!(
+        export_lean_float32_scaleb(f32::from_bits(0xffc0_1234), exponent(0)).to_bits(),
+        0x7fc0_0000
+    );
+}
+
+#[test]
 fn deterministic_bare_float_exports_route_every_pinned_symbol() {
     use crate::libm_symbols as symbols;
 

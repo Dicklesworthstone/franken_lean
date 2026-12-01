@@ -211,15 +211,19 @@ pub enum IndependentReading {
 /// `fln-rt` or `fln-kernel` function the linker keeps reachable from here.
 pub fn independent_reading(parts: &[&[u8]], limits: OleanDecodeLimits) -> IndependentReading {
     match fln_checker::olean::read_constants(parts, limits.declarations.max_objects) {
-        Ok(reading) => IndependentReading::Read(
-            reading
-                .constants
-                .iter()
-                .map(|constant| (constant.name().clone(), constant.reading_digest()))
-                .collect(),
-        ),
+        Ok(reading) => independent_constant_digests(reading),
         Err(error) => IndependentReading::Unread(error.to_string()),
     }
+}
+
+fn independent_constant_digests(reading: fln_checker::olean::OleanReading) -> IndependentReading {
+    IndependentReading::Read(
+        reading
+            .constants
+            .iter()
+            .map(|constant| (constant.name().clone(), constant.reading_digest()))
+            .collect(),
+    )
 }
 
 /// The checker's own reading of one artifact, by name, as its seat consults it.
@@ -231,6 +235,7 @@ pub struct ArtifactReadings(pub std::collections::HashMap<CheckerName, fln_hash:
 pub enum ArtifactReadingsError {
     Unavailable(String),
     AllocationFailure { requested: usize },
+    InventoryMismatch { name: Name, detail: &'static str },
 }
 
 impl fmt::Display for ArtifactReadingsError {
@@ -239,6 +244,9 @@ impl fmt::Display for ArtifactReadingsError {
             Self::Unavailable(reason) => formatter.write_str(reason),
             Self::AllocationFailure { requested } => {
                 write!(formatter, "could not reserve {requested} checker readings")
+            }
+            Self::InventoryMismatch { name, detail } => {
+                write!(formatter, "{}: {detail}", name.to_display_string())
             }
         }
     }
@@ -254,6 +262,12 @@ impl ArtifactReadingsError {
                 resource: ".olean independent checker readings",
                 requested,
             }),
+            Self::InventoryMismatch { name, detail } => {
+                Err(OleanCheckError::IndependentReadingDiffers {
+                    name,
+                    detail: detail.to_owned(),
+                })
+            }
         }
     }
 }
@@ -295,6 +309,56 @@ pub fn checker_name_text(name: &CheckerName) -> String {
 }
 
 impl ArtifactReadings {
+    /// Before checking any bodies, verify that the independent table covers exactly
+    /// the primary plan's (already unique) names. Walking just the planned units
+    /// cannot catch a declaration omitted by the primary, even under release policy.
+    pub fn for_module(
+        decoded: &DecodedOlean,
+        budget: CheckerDecodeBudget,
+    ) -> Result<Self, ArtifactReadingsError> {
+        let mut readings = Self::new(&decoded.independent)?;
+        let surplus = readings.0.len() > decoded.constants.len();
+        for info in &decoded.constants {
+            let name = decode_checker_name(info.name(), budget)
+                .map_err(ArtifactReadingsError::Unavailable)?;
+            // With a surplus the inventory already disagrees. Remove matches so
+            // we can report an actual omitted name without allocating another index.
+            let present = if surplus {
+                readings.0.remove(&name).is_some()
+            } else {
+                readings.0.contains_key(&name)
+            };
+            if !present {
+                return Err(ArtifactReadingsError::InventoryMismatch {
+                    name: info.name().clone(),
+                    detail: "declaration is absent from the independent reader's table",
+                });
+            }
+        }
+        if surplus && let Some(extra) = readings.0.keys().min() {
+            use fln_checker::wire::NamePart;
+            let name = extra
+                .parts()
+                .iter()
+                .fold(Name::anonymous(), |parent, part| match part {
+                    NamePart::Text(text) => Name::str(parent, text.as_str()),
+                    NamePart::Numeric {
+                        value,
+                        overflowed: false,
+                    } => Name::num(parent, *value),
+                    NamePart::Numeric {
+                        value,
+                        overflowed: true,
+                    } => Name::num_overflowing(parent, *value),
+                });
+            return Err(ArtifactReadingsError::InventoryMismatch {
+                name,
+                detail: "declaration is absent from the primary reader's table",
+            });
+        }
+        Ok(readings)
+    }
+
     /// Index a reading, or say why there is none to consult. An artifact the
     /// checker could not read, or that names one constant twice, gives it no
     /// independent answer about any of its declarations.
@@ -439,6 +503,11 @@ pub enum OleanDecodeError {
         limit: usize,
     },
     UnexpectedCompanionParts,
+    /// The exported module kind or ordered import rows disagree with a
+    /// companion (Some), or with the independent reader (None).
+    ModuleImportsMismatch {
+        part: Option<OleanCompanionPart>,
+    },
     CompanionHeaderMismatch {
         part: OleanCompanionPart,
     },
@@ -481,6 +550,14 @@ impl fmt::Display for OleanDecodeError {
                 f,
                 "standalone .olean artifact must not have module-system companion parts"
             ),
+            Self::ModuleImportsMismatch { part: Some(part) } => write!(
+                f,
+                "{part} module kind or ordered imports differ from the exported .olean"
+            ),
+            Self::ModuleImportsMismatch { part: None } => write!(
+                f,
+                "independent .olean reader disagrees on the module kind or ordered imports"
+            ),
             Self::CompanionHeaderMismatch { part } => write!(
                 f,
                 "{part} identity fields do not match the exported .olean part"
@@ -508,6 +585,19 @@ impl fmt::Display for OleanDecodeError {
 impl std::error::Error for OleanDecodeError {}
 
 impl OleanDecodeError {
+    /// Product diagnostic class and exit code. A disagreement between decoders
+    /// leaves the input inconclusive. Conflicting headers in two actual parts
+    /// remain a malformed artifact.
+    pub const fn disposition(&self) -> (&'static str, u8) {
+        if matches!(self, Self::ModuleImportsMismatch { part: None }) {
+            ("inconclusive", 3)
+        } else if self.is_resource_exhaustion() {
+            ("resource", 3)
+        } else {
+            ("decode", 1)
+        }
+    }
+
     /// Whether this refusal is solely an explicit byte/object budget, or the host
     /// refusing a decode reservation, rather than malformed input or a
     /// companion-chain identity failure.
@@ -715,13 +805,67 @@ const CHECKER_READING_SKIPPED: &str =
 
 fn checker_reading(
     parts: &[&[u8]],
+    module: &OleanModuleData,
     limits: OleanDecodeLimits,
     mode: CheckerReading,
-) -> IndependentReading {
-    match mode {
-        CheckerReading::Read => independent_reading(parts, limits),
-        CheckerReading::Skip => IndependentReading::Unread(CHECKER_READING_SKIPPED.to_owned()),
+) -> Result<IndependentReading, OleanDecodeError> {
+    if mode == CheckerReading::Skip {
+        return Ok(IndependentReading::Unread(
+            CHECKER_READING_SKIPPED.to_owned(),
+        ));
     }
+    let independent =
+        match fln_checker::olean::read_constants(parts, limits.declarations.max_objects) {
+            Ok(reading) => reading,
+            Err(error) => return Ok(IndependentReading::Unread(error.to_string())),
+        };
+    if independent.is_module != module.is_module
+        || independent.imports.len() != module.imports.len()
+        || !module
+            .imports
+            .iter()
+            .zip(&independent.imports)
+            .all(|(a, b)| {
+                a.import_all == b.import_all
+                    && a.is_exported == b.is_exported
+                    && a.is_meta == b.is_meta
+                    && same_import_name(&a.module, &b.module)
+            })
+    {
+        return Err(OleanDecodeError::ModuleImportsMismatch { part: None });
+    }
+    Ok(independent_constant_digests(independent))
+}
+
+// Compare structural components: a numeric suffix and a text suffix
+// can have exactly the same displayed name.
+fn same_import_name(primary: &Name, independent: &CheckerName) -> bool {
+    use fln_checker::wire::NamePart;
+    use fln_core::name::LeafView;
+    let mut primary = primary.clone();
+    for part in independent.parts().iter().rev() {
+        match (primary.leaf_view(), part) {
+            (LeafView::Str(a), NamePart::Text(b)) if a == b => {}
+            (LeafView::Num(a), NamePart::Numeric { value, overflowed })
+                if a == *value && primary.component_overflowed() == *overflowed => {}
+            _ => return false,
+        }
+        primary = primary.parent();
+    }
+    primary.is_anonymous()
+}
+
+fn require_companion_imports(
+    exported: &OleanModuleData,
+    companion: OleanModuleData,
+    part: OleanCompanionPart,
+) -> Result<(), OleanDecodeError> {
+    // The pin's mkModuleData changes constants and extension entries at each
+    // visibility level, but copies env.header at every level.
+    if exported.is_module != companion.is_module || exported.imports != companion.imports {
+        return Err(OleanDecodeError::ModuleImportsMismatch { part: Some(part) });
+    }
+    Ok(())
 }
 
 fn decode_olean_artifact_with(
@@ -746,9 +890,9 @@ fn decode_olean_artifact_with(
     Ok(DecodedOlean {
         header: view.header.clone(),
         walk,
+        independent: checker_reading(&[artifact], &module, limits, reading)?,
         module,
         constants,
-        independent: checker_reading(&[artifact], limits, reading),
         companion_parts_loaded: false,
     })
 }
@@ -869,12 +1013,13 @@ fn decode_olean_module_artifacts_with(
             part: server_part,
             error,
         })?;
-    server_view
-        .module_data(limits.module)
-        .map_err(|error| OleanDecodeError::CompanionRegion {
+    let server_module = server_view.module_data(limits.module).map_err(|error| {
+        OleanDecodeError::CompanionRegion {
             part: server_part,
             error,
-        })?;
+        }
+    })?;
+    require_companion_imports(&module, server_module, server_part)?;
     // The pinned server part points its declaration arrays back into the
     // exported region. Reuse that completed decode only when both arrays name
     // the same immutable objects under an unambiguous dependency map. Equal
@@ -918,12 +1063,13 @@ fn decode_olean_module_artifacts_with(
                 part: private_part,
                 error,
             })?;
-    private_view
-        .module_data(limits.module)
-        .map_err(|error| OleanDecodeError::CompanionRegion {
+    let private_module = private_view.module_data(limits.module).map_err(|error| {
+        OleanDecodeError::CompanionRegion {
             part: private_part,
             error,
-        })?;
+        }
+    })?;
+    require_companion_imports(&module, private_module, private_part)?;
     let constants = DeclDecoder::new(&private_view, limits.declarations)
         .decode_module_constants()
         .map_err(|error| OleanDecodeError::CompanionDeclaration {
@@ -948,13 +1094,14 @@ fn decode_olean_module_artifacts_with(
     Ok(DecodedOlean {
         header: public_view.header.clone(),
         walk,
-        module,
-        constants,
         independent: checker_reading(
             &[artifact, server_artifact, private_artifact],
+            &module,
             limits,
             reading,
-        ),
+        )?,
+        module,
+        constants,
         companion_parts_loaded: true,
     })
 }
@@ -1325,6 +1472,14 @@ pub fn frontier_error_verdict(error: OleanCheckError) -> OleanModuleVerdict {
                 "host memory: {error}"
             )))
         }
+        OleanCheckError::IndependentReadingDiffers { .. }
+        | OleanCheckError::Decode(OleanDecodeError::ModuleImportsMismatch { part: None })
+        | OleanCheckError::ModuleDecode {
+            error: OleanDecodeError::ModuleImportsMismatch { part: None },
+            ..
+        } => OleanModuleVerdict::Inconclusive(Inconclusive::dependency_unavailable(
+            error.to_string(),
+        )),
         // A decode stop is a non-answer when the decoder ran out of an explicit
         // allowance or the host refused it memory (fln-s97y). Malformed input and
         // identity failures stay `Failed`.
@@ -3640,97 +3795,13 @@ impl Admitted {
         options: &KVMap,
         limits: OleanCheckLimits,
     ) -> Result<Outcome<CheckedOleanSet>, OleanCheckError> {
-        self.check_olean_modules_with_cancel(modules, options, limits, None)
-    }
-
-    /// The serial council retains completed modules only in local successors.
-    /// Cancellation at a module boundary or before the final return discards
-    /// those successors; the caller receives no partially admitted import set.
-    fn check_olean_modules_with_cancel(
-        &self,
-        modules: &[OleanModuleInput<'_>],
-        options: &KVMap,
-        limits: OleanCheckLimits,
-        cancellation: Option<&dyn CancellationProbe>,
-    ) -> Result<Outcome<CheckedOleanSet>, OleanCheckError> {
-        if cancellation.is_some_and(CancellationProbe::is_cancelled) {
-            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
-                "olean-modules/before-decode",
-            )));
-        }
-        let ordered = self.decode_olean_module_set(
+        self.check_olean_modules_scheduled(
             modules,
+            options,
             limits,
-            CheckerReading::Read,
             OleanFrontierJobs::SERIAL,
-        )?;
-        let bound_base = (self.environment == Environment::new()
-            || self
-                .imported_environment
-                .as_ref()
-                .is_some_and(|snapshot| snapshot == &self.environment))
-            && modules
-                .iter()
-                .all(|module| !self.imported_modules.contains(module.name));
-        let base_logical_root = self.logical_root(options);
-        let mut engine = self.clone();
-        let mut checked_modules = Vec::new();
-        checked_modules
-            .try_reserve_exact(ordered.len())
-            .map_err(|_| OleanCheckError::AllocationFailure {
-                resource: ".olean checked module records",
-                requested: ordered.len(),
-            })?;
-        for (name, artifact) in ordered {
-            if cancellation.is_some_and(CancellationProbe::is_cancelled) {
-                return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
-                    "olean-modules/before-module",
-                )));
-            }
-            let checked = match engine.check_decoded_olean(artifact, options, limits)? {
-                Outcome::Complete(checked) => checked,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            };
-            engine = checked.engine;
-            checked_modules.push(CheckedOleanModule {
-                name,
-                decoded: checked.decoded,
-                base_logical_root: checked.base_logical_root,
-                result_logical_root: checked.result_logical_root,
-                declarations: checked.declarations,
-            });
-        }
-        let mut imported = (*engine.imported_modules).clone();
-        imported.extend(checked_modules.iter().map(|module| module.name.clone()));
-        engine.imported_modules = std::sync::Arc::new(imported);
-        let mut dependencies = (*self.imported_module_dependencies).clone();
-        for module in &checked_modules {
-            dependencies.insert(
-                module.name.clone(),
-                module
-                    .decoded
-                    .module
-                    .imports
-                    .iter()
-                    .map(|import| import.module.clone())
-                    .collect(),
-            );
-        }
-        engine.imported_module_dependencies = std::sync::Arc::new(dependencies);
-        engine.imported_environment = bound_base.then(|| engine.environment.clone());
-        let result_logical_root = engine.logical_root(options);
-        if cancellation.is_some_and(CancellationProbe::is_cancelled) {
-            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
-                "olean-modules/before-publication",
-            )));
-        }
-        Ok(Outcome::Complete(CheckedOleanSet {
-            engine,
-            base_logical_root,
-            result_logical_root,
-            modules: checked_modules,
-        }))
+            None,
+        )
     }
 
     /// Check a closed set of named `.olean` modules module by module, reporting a
@@ -4699,33 +4770,17 @@ impl Admitted {
         Ok(engine)
     }
 
-    /// [`Engine::check_olean_modules`] over `jobs.threads` modules at once, returning
-    /// what the serial door returns.
+    /// Check a closed module set against the caller's base and each module's
+    /// declared transitive imports. Workers can finish out of order. The first
+    /// failure in import-topological order determines the result; otherwise
+    /// publish one merged environment with cumulative logical roots and rows.
+    /// A sibling's repeated name is reconciled in those rows only after that
+    /// sibling has established its own copy in its own import environment.
     ///
-    /// The set is decoded, refused and ordered by the serial door's own planner, so
-    /// every whole-set refusal is the serial one. Each module then goes through the
-    /// frontier's per-module council ([`Engine::check_olean_frontier_scheduled`])
-    /// against exactly its own import closure, and the serial result is reassembled
-    /// in the serial order: one environment merged from what each module admitted,
-    /// each module's two logical roots over that cumulative environment, its checker
-    /// rows, and the retained checker projection of every admitted declaration. A
-    /// module that repeats a name which an earlier module outside its closure
-    /// declared is re-planned against the cumulative environment, so its rows split
-    /// as the serial planner splits them.
-    ///
-    /// The serial door stops at the first module of that order whose check does not
-    /// complete, and so does this one: it returns that module's error, non-answer or
-    /// fault. Once a module has stopped no later module is dispatched; earlier ones
-    /// still finish, since one of them may be the first to stop.
-    ///
-    /// One thread, or a base engine whose environment is not empty, takes the serial
-    /// door itself: over a nonempty base the serial projection also holds the base
-    /// constants each review covered, which the per-module projections do not
-    /// reproduce. `cancellation` is sampled at module boundaries; a running
-    /// council is not interrupted. The serial fallback also samples before
-    /// decoding and before publishing the completed set, returning no partial
-    /// successor on cancellation. Parallel work whose answer is already fixed
-    /// retains its existing completed-answer precedence.
+    /// One thread, or a nonempty base, checks synchronously on the calling thread.
+    /// Every schedule uses the same per-module import closure. The cumulative
+    /// environment is assembled only after every module has passed. Serial
+    /// cancellation is sampled before decode, between modules and before publication.
     pub fn check_olean_modules_scheduled(
         &self,
         modules: &[OleanModuleInput<'_>],
@@ -4734,8 +4789,16 @@ impl Admitted {
         jobs: OleanFrontierJobs,
         cancellation: Option<&dyn CancellationProbe>,
     ) -> Result<Outcome<CheckedOleanSet>, OleanCheckError> {
-        if jobs.threads.get() == 1 || !self.environment.is_empty() {
-            return self.check_olean_modules_with_cancel(modules, options, limits, cancellation);
+        let jobs = if self.environment.is_empty() {
+            jobs
+        } else {
+            OleanFrontierJobs::SERIAL
+        };
+        let serial = jobs.threads.get() == 1;
+        if serial && cancellation.is_some_and(CancellationProbe::is_cancelled) {
+            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                "olean-modules/before-decode",
+            )));
         }
         let ordered = self.decode_olean_module_set(modules, limits, CheckerReading::Read, jobs)?;
         let bound_base = (self.environment == Environment::new()
@@ -4747,14 +4810,27 @@ impl Admitted {
                 .iter()
                 .all(|module| !self.imported_modules.contains(module.name));
         let names: Vec<Name> = ordered.iter().map(|(name, _)| name.clone()).collect();
-        let scheduled =
-            match self.schedule_olean_module_set(ordered, options, limits, jobs, cancellation)? {
-                Outcome::Complete(scheduled) => scheduled,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            };
-        self.reassemble_olean_module_set(names, scheduled, bound_base, options, limits)
-            .map(Outcome::Complete)
+        let mut publication_base = self.clone();
+        let scheduled = match self.schedule_olean_module_set(
+            ordered,
+            options,
+            limits,
+            jobs,
+            cancellation,
+            &mut publication_base.checker_environment,
+        )? {
+            Outcome::Complete(scheduled) => scheduled,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let checked = publication_base
+            .reassemble_olean_module_set(names, scheduled, bound_base, options, limits)?;
+        if serial && cancellation.is_some_and(CancellationProbe::is_cancelled) {
+            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                "olean-modules/before-publication",
+            )));
+        }
+        Ok(Outcome::Complete(checked))
     }
 
     /// Check a decoded set, in the serial door's order, over `jobs.threads` workers,
@@ -4768,6 +4844,7 @@ impl Admitted {
         limits: OleanCheckLimits,
         jobs: OleanFrontierJobs,
         cancellation: Option<&dyn CancellationProbe>,
+        publication_projection: &mut Option<CheckerConstantEnvironment>,
     ) -> Result<Outcome<Vec<ScheduledOleanModule>>, OleanCheckError> {
         let count = ordered.len();
         let positions: BTreeMap<Name, usize> = ordered
@@ -4799,6 +4876,24 @@ impl Admitted {
             dependencies.push(imports);
         }
 
+        // A nonempty caller base can gain independent checker projections while
+        // a module is reviewed. Keep those for the published successor, without
+        // making any sibling's freshly admitted declarations visible to a check.
+        let mut unprojected_base = Vec::new();
+        if !self.environment.is_empty() {
+            unprojected_base.extend(
+                self.environment
+                    .constants()
+                    .filter_map(|(name, _)| {
+                        decode_checker_name(name, limits.admission.checker.decode).ok()
+                    })
+                    .filter(|name| {
+                        self.checker_environment
+                            .as_ref()
+                            .is_none_or(|env| env.find(name).is_none())
+                    }),
+            );
+        }
         let threads = jobs.threads.get();
         let mut accepted: Vec<Option<std::sync::Arc<FrontierAccepted>>> = vec![None; count];
         let mut engines = FrontierEngines::new(
@@ -4821,7 +4916,8 @@ impl Admitted {
             let (job_sender, job_receiver) = std::sync::mpsc::channel::<FrontierJob>();
             let (done_sender, done_receiver) = std::sync::mpsc::channel::<FrontierDone>();
             let job_receiver = std::sync::Arc::new(std::sync::Mutex::new(job_receiver));
-            for worker in 0..threads {
+            let workers = if threads > 1 { threads } else { 0 };
+            for worker in 0..workers {
                 let job_receiver = std::sync::Arc::clone(&job_receiver);
                 let done_sender = done_sender.clone();
                 let check = &check;
@@ -4847,12 +4943,24 @@ impl Admitted {
             drop(done_sender);
 
             let mut in_flight = 0_usize;
+            let mut next_serial = 0;
             loop {
-                cancelled = cancelled || cancellation.is_some_and(CancellationProbe::is_cancelled);
+                let mut synchronous = None;
+                if threads == 1 {
+                    if stop_at < count || next_serial == count {
+                        break;
+                    }
+                    if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+                        return Ok(());
+                    }
+                } else {
+                    cancelled =
+                        cancelled || cancellation.is_some_and(CancellationProbe::is_cancelled);
+                }
                 // Dispatch in serial order, never past the first stopped module: a
                 // module is ready once every import it names has been accepted.
                 if !cancelled {
-                    for index in 0..stop_at {
+                    for index in next_serial..stop_at {
                         if in_flight >= threads {
                             break;
                         }
@@ -4887,6 +4995,10 @@ impl Admitted {
                             closure,
                             retain: true,
                         };
+                        if threads == 1 {
+                            synchronous = Some(check(job));
+                            break;
+                        }
                         if job_sender.send(job).is_err() {
                             return Err(OleanCheckError::InternalInvariant {
                                 detail: "every module-set worker thread has stopped",
@@ -4903,11 +5015,14 @@ impl Admitted {
                     });
                 }
                 let done =
-                    done_receiver
-                        .recv()
-                        .map_err(|_| OleanCheckError::InternalInvariant {
-                            detail: "every module-set worker thread has stopped",
-                        })?;
+                    match synchronous {
+                        Some(done) => done,
+                        None => done_receiver.recv().map_err(|_| {
+                            OleanCheckError::InternalInvariant {
+                                detail: "every module-set worker thread has stopped",
+                            }
+                        })?,
+                    };
                 in_flight -= 1;
                 let FrontierDone {
                     index,
@@ -4917,11 +5032,42 @@ impl Admitted {
                     retained: kept,
                     ..
                 } = done;
+                if threads == 1 {
+                    next_serial = index + 1;
+                }
                 running[index] = false;
                 decided[index] = true;
                 match (module, kept) {
                     (Some(module), Some(checked @ FrontierRetained::Checked { .. })) => {
                         accepted[index] = Some(std::sync::Arc::new(module));
+                        if !unprojected_base.is_empty()
+                            && let Some(projection) =
+                                engine.as_ref().and_then(|e| e.checker_environment.as_ref())
+                        {
+                            let mut newly_covered = Vec::new();
+                            unprojected_base.retain(|name| match projection.find(name) {
+                                None => true,
+                                Some(declaration) => {
+                                    newly_covered.push(CheckerConstantEntry::new(
+                                        name.clone(),
+                                        declaration.clone(),
+                                    ));
+                                    false
+                                }
+                            });
+                            for entry in newly_covered {
+                                let prior = publication_projection
+                                    .get_or_insert_with(CheckerConstantEnvironment::empty);
+                                let CheckerEnvironmentOutcome::Complete { environment, .. } =
+                                    prior.extend(entry, limits.admission.checker.environment)
+                                else {
+                                    return Err(OleanCheckError::InternalInvariant {
+                                        detail: "a checked caller-base projection could not be reassembled",
+                                    });
+                                };
+                                *prior = environment;
+                            }
+                        }
                         engines.keep(index, engine);
                         retained[index] = Some(checked);
                     }
@@ -4945,7 +5091,11 @@ impl Admitted {
         if !decided[..stop_at].iter().all(|done| *done) {
             // Cancelled before the answer was fixed.
             return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
-                "olean-modules/scheduled",
+                if threads == 1 {
+                    "olean-modules/before-module"
+                } else {
+                    "olean-modules/scheduled"
+                },
             )));
         }
         if let Some((verdict, kept)) = stopped {
@@ -5585,7 +5735,8 @@ impl Admitted {
         // The checker seat judges each declaration against its own reading of the
         // artifact (bead `franken_lean-z8j.1.14`); without one it has no
         // independent answer about any of them.
-        let readings = match ArtifactReadings::new(&decoded.independent) {
+        let readings = match ArtifactReadings::for_module(&decoded, limits.admission.checker.decode)
+        {
             Ok(readings) => readings,
             Err(error) => return error.into_nonanswer(),
         };
@@ -8245,6 +8396,9 @@ impl std::error::Error for EngineAdmissionError {
         }
     }
 }
+
+#[cfg(test)]
+mod module_header_tests;
 
 #[cfg(test)]
 mod tests {

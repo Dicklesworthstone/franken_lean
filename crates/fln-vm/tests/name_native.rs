@@ -1,4 +1,4 @@
-//! Name equality through the generated ABI, ownership insertion and canonical
+//! Name equality and hashing through the generated ABI, ownership insertion and canonical
 //! FLBC replay. These calls exercise the public VM entrypoint with real objects.
 #![forbid(unsafe_code)]
 
@@ -92,6 +92,31 @@ fn programs() -> [ValidatedProgram; 2] {
 }
 
 fn numeric_constructor_programs() -> [ValidatedProgram; 2] {
+    let row = fln_vm::macro_native::row_for_id("mirror:Lean.Name.num._override").unwrap();
+    assert_eq!(row.argument_ownership(), [A::Owned; 2]);
+    assert_eq!(row.result_ownership(), R::RawObject);
+    mirror_programs(row.id)
+}
+
+fn hash_programs() -> [ValidatedProgram; 4] {
+    let row = fln_vm::macro_native::row_for_id("mirror:Lean.Name.hash._override").unwrap();
+    assert_eq!(row.borrowed, [true]);
+    assert_eq!(row.parameters, ["tobj"]);
+    assert_eq!(row.result_type, "u64");
+    assert_eq!(row.result_ownership(), R::Scalar);
+    let [direct, direct_replay] = mirror_programs(row.id);
+    let boxed = fln_vm::macro_native::row_for_id("mirror:Lean.Name.hash._override._boxed").unwrap();
+    assert_eq!(boxed.borrowed, [false]);
+    assert_eq!(boxed.parameters, ["tobj"]);
+    assert_eq!(boxed.result_type, "obj");
+    assert_eq!(boxed.result_ownership(), R::RawObject);
+    let [boxed, boxed_replay] = mirror_programs(boxed.id);
+    [direct, direct_replay, boxed, boxed_replay]
+}
+
+fn mirror_programs(id: &str) -> [ValidatedProgram; 2] {
+    let row = fln_vm::macro_native::row_for_id(id).unwrap();
+    let arity = u16::try_from(row.parameters.len()).unwrap();
     let source = flbc::validate(Program::new(
         FunctionId::new(0),
         vec![
@@ -111,19 +136,21 @@ fn numeric_constructor_programs() -> [ValidatedProgram; 2] {
             },
             Function {
                 id: FunctionId::new(1),
-                arity: 2,
-                parameter_ownership: vec![A::Owned; 2],
+                arity,
+                parameter_ownership: vec![A::Owned; usize::from(arity)],
+                // Both constructors and UInt64 scalar boxes transfer a heap
+                // handle at the FLBC callable boundary.
                 result_ownership: C::Owned,
-                register_count: 3,
+                register_count: arity + 1,
                 code: vec![
                     I::Intrinsic {
-                        dst: r(2),
-                        row: "mirror:Lean.Name.num._override".to_owned(),
-                        args: vec![r(0), r(1)],
-                        argument_ownership: vec![A::Owned; 2],
-                        result_ownership: R::RawObject,
+                        dst: r(arity),
+                        row: row.id.to_owned(),
+                        args: (0..arity).map(r).collect(),
+                        argument_ownership: row.argument_ownership(),
+                        result_ownership: row.result_ownership(),
                     },
-                    I::Return { src: r(2) },
+                    I::Return { src: r(arity) },
                 ],
             },
         ],
@@ -144,6 +171,21 @@ fn numeric_constructor_programs() -> [ValidatedProgram; 2] {
         bytes
     );
     [owned.into_program(), replay]
+}
+
+fn assert_hash(program: &ValidatedProgram, value: &Obj, expected: u64) {
+    let outcome = execute_function(
+        program,
+        FunctionId::new(1),
+        vec![value.clone_ref()],
+        ExecutionLimits::default(),
+        None,
+    );
+    let Outcome::Complete(VmExit::Returned(result)) = outcome else {
+        panic!("{outcome:?}");
+    };
+    // UInt64 preserves all 64 bits in its scalar box, including the high bit.
+    assert_eq!(result.value.try_ctor_scalar_u64(0), Some(expected));
 }
 
 fn assert_equal(program: &ValidatedProgram, left: &Obj, right: &Obj, expected: bool) {
@@ -295,6 +337,58 @@ fn numeric_constructor_preserves_owned_operands_hashes_and_full_naturals_on_repl
 }
 
 #[test]
+fn name_hash_preserves_structure_full_width_and_arbitrary_naturals_on_replay() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    shadow::enable();
+    {
+        for program in hash_programs() {
+            for name in [
+                Name::anonymous(),
+                Name::str(Name::anonymous(), ""),
+                Name::str(Name::anonymous(), "A.B\0🙂"),
+                Name::str(Name::str(Name::anonymous(), "A"), "B"),
+                Name::num(Name::str(Name::anonymous(), "λ"), u64::MAX),
+                Name::num(Name::anonymous(), 1_u64 << 63),
+            ] {
+                let value = inject_name(&name);
+                assert_hash(&program, &value, name.hash());
+                // The borrowed argument survives repeated calls.
+                assert_hash(&program, &value, name.hash());
+            }
+            for limbs in [vec![], vec![u64::MAX], vec![7, 1], vec![8, 1, 3]] {
+                let component = match limbs.as_slice() {
+                    [] => 0,
+                    [value] => *value,
+                    _ => 17,
+                };
+                assert_hash(&program, &numeric(&limbs), mix_hash(1723, component));
+            }
+            // Both converter carriers and the native computed-field layout
+            // must produce the same hash, while checking each cached prefix.
+            for constructor in numeric_constructor_programs() {
+                let parent = inject_name(&Name::str(Name::anonymous(), "root\0λ"));
+                let outcome = execute_function(
+                    &constructor,
+                    FunctionId::new(1),
+                    vec![parent, Obj::mk_mpz(&[7, 1], false)],
+                    ExecutionLimits::default(),
+                    None,
+                );
+                let Outcome::Complete(VmExit::Returned(result)) = outcome else {
+                    panic!("{outcome:?}");
+                };
+                assert_hash(
+                    &program,
+                    &result.value,
+                    mix_hash(Name::str(Name::anonymous(), "root\0λ").hash(), 17),
+                );
+            }
+        }
+    }
+    clean_shadow();
+}
+
+#[test]
 fn colliding_big_natural_hashes_still_compare_every_limb() {
     let _guard = TEST_LOCK.lock().unwrap();
     shadow::enable();
@@ -351,6 +445,20 @@ fn invalid_cached_hashes_layouts_and_naturals_refuse_even_aliases() {
             ),
             Obj::mk_ctor(
                 1,
+                vec![
+                    Obj::mk_ctor(
+                        1,
+                        vec![Obj::mk_nat(0), Obj::mk_string("valid")],
+                        &0u64.to_ne_bytes(),
+                    ),
+                    Obj::mk_string("tail"),
+                ],
+                &Name::str(Name::str(Name::anonymous(), "valid"), "tail")
+                    .hash()
+                    .to_ne_bytes(),
+            ),
+            Obj::mk_ctor(
+                1,
                 vec![Obj::mk_nat(0), Obj::mk_string("valid"), Obj::mk_nat(0)],
                 &[],
             ),
@@ -365,12 +473,34 @@ fn invalid_cached_hashes_layouts_and_naturals_refuse_even_aliases() {
             }
             assert_equal(&program, &valid, &valid, true);
         }
+        for program in hash_programs() {
+            for value in &invalid {
+                assert!(matches!(
+                    execute_function(
+                        &program,
+                        FunctionId::new(1),
+                        vec![value.clone_ref()],
+                        ExecutionLimits::default(),
+                        None,
+                    ),
+                    Outcome::Complete(VmExit::Refused {
+                        refusal: VmRefusal::InvalidCtorObject,
+                        ..
+                    })
+                ));
+            }
+            assert_hash(
+                &program,
+                &valid,
+                Name::str(Name::anonymous(), "valid").hash(),
+            );
+        }
     }
     clean_shadow();
 }
 
 #[test]
-fn name_equality_resource_stops_are_inconclusive_and_do_not_poison_replay() {
+fn name_native_resource_stops_are_inconclusive_and_do_not_poison_replay() {
     let _guard = TEST_LOCK.lock().unwrap();
     shadow::enable();
     {
@@ -421,6 +551,51 @@ fn name_equality_resource_stops_are_inconclusive_and_do_not_poison_replay() {
                 Outcome::Inconclusive(_)
             ));
             assert_equal(&program, &valid, &valid, true);
+        }
+        for program in hash_programs() {
+            let outcome = execute_function(
+                &program,
+                FunctionId::new(1),
+                vec![oversized.clone_ref()],
+                ExecutionLimits::default(),
+                None,
+            );
+            let Outcome::Inconclusive(stop) = outcome else {
+                panic!("{outcome:?}");
+            };
+            assert!(
+                matches!(stop.cause, InconclusiveCause::ResourceExhausted { usage }
+                    if matches!(usage.reason, ResourceReason::Memory { .. })
+                        && usage.observed > usage.allowed)
+            );
+            assert!(matches!(
+                execute_function(
+                    &program,
+                    FunctionId::new(1),
+                    vec![valid.clone_ref()],
+                    ExecutionLimits {
+                        max_steps: 0,
+                        ..ExecutionLimits::default()
+                    },
+                    None,
+                ),
+                Outcome::Inconclusive(_)
+            ));
+            assert!(matches!(
+                execute_function(
+                    &program,
+                    FunctionId::new(1),
+                    vec![valid.clone_ref()],
+                    ExecutionLimits::default(),
+                    Some(&|| true),
+                ),
+                Outcome::Inconclusive(_)
+            ));
+            assert_hash(
+                &program,
+                &valid,
+                Name::str(Name::anonymous(), "retry").hash(),
+            );
         }
     }
     clean_shadow();

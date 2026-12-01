@@ -18,13 +18,14 @@ use std::collections::BTreeSet;
 
 pub use format::{
     ALIAS_EXTENSION, APP_UNEXPANDER_EXTENSION, AUX_RECURSOR_EXTENSION, BACKWARD_DEFEQ_EXTENSION,
-    CLASS_EXTENSION, COE_EXTENSION, COMPUTED_FIELD_EXTENSION, DEFAULT_EXTENSION, DEFEQ_EXTENSION,
-    DEPRECATED_EXTENSION, ELAB_AS_ELIM_EXTENSION, EXTERN_EXTENSION, GRIND_DONT_CARE,
-    GRIND_EXTENSION, GRIND_GROUND_PATTERN_ANNOTATION, IMPLEMENTED_BY_EXTENSION, INLINE_EXTENSION,
-    INSTANCE_EXTENSION, MATCH_PATTERN_EXTENSION, NEVER_EXTRACT_EXTENSION, NONCOMPUTABLE_EXTENSION,
-    PP_ANONYMOUS_CONSTRUCTOR_EXTENSION, PP_NODOT_EXTENSION, PROJECTION_EXTENSION,
-    PROTECTED_EXTENSION, REDUCIBILITY_EXTENSION, REDUCIBILITY_EXTRA_EXTENSION, SIMP_EXTENSION,
-    STRUCTURE_EXTENSION, SYMM_EXTENSION, UNBOX_EXTENSION,
+    CLASS_EXTENSION, COE_DECL_EXTENSION, COE_EXTENSION, COMPUTED_FIELD_EXTENSION,
+    DEFAULT_EXTENSION, DEFEQ_EXTENSION, DEPRECATED_EXTENSION, ELAB_AS_ELIM_EXTENSION,
+    EXTERN_EXTENSION, GRIND_DONT_CARE, GRIND_EXTENSION, GRIND_GROUND_PATTERN_ANNOTATION,
+    IMPLEMENTED_BY_EXTENSION, INLINE_EXTENSION, INSTANCE_EXTENSION, MATCH_PATTERN_EXTENSION,
+    NEVER_EXTRACT_EXTENSION, NONCOMPUTABLE_EXTENSION, PP_ANONYMOUS_CONSTRUCTOR_EXTENSION,
+    PP_NODOT_EXTENSION, PROJECTION_EXTENSION, PROTECTED_EXTENSION, REDUCIBILITY_EXTENSION,
+    REDUCIBILITY_EXTRA_EXTENSION, SIMP_EXTENSION, STRUCTURE_EXTENSION, SYMM_EXTENSION,
+    UNBOX_EXTENSION,
 };
 mod deprecations;
 pub use deprecations::DeprecationEntry;
@@ -33,9 +34,26 @@ pub use externs::{ExternAttribute, ExternEntry};
 mod grind;
 pub use grind::GrindPatternEntry;
 pub mod macros;
+mod original_const_kinds;
 pub mod parsers;
+pub use original_const_kinds::{
+    OriginalConstKind, OriginalConstKindEntry, original_const_kind_extension_name,
+};
 mod simp;
 pub use simp::{SimpEntry, SimpKind, SimpTheorem};
+
+/// The pin's module-private simp-extension identity. The registration initializer
+/// in `stage0/stdlib/Lean/Meta/MethodSpecs.c` passes its `closed__4` name to
+/// `registerSimpAttr`: the private module prefix, a numeric zero, then
+/// `Lean.methodSpecsSimpExtension`. A dotted string would turn that zero into
+/// a string component and name a different extension.
+pub fn method_specs_simp_extension_name() -> Name {
+    Name::num(
+        Name::from_components(["_private", "Lean", "Meta", "MethodSpecs"]),
+        0,
+    )
+    .append_core(&Name::from_components(["Lean", "methodSpecsSimpExtension"]))
+}
 mod projections;
 pub use projections::ProjectionEntry;
 mod structures;
@@ -66,6 +84,34 @@ pub fn namespace_extension_name() -> Name {
     let prefix = Name::from_components([format::STRUCTURE_PRIVATE_HEADER]).append_core(&module);
     Name::num(prefix, format::NAMESPACE_EXTENSION_PRIVATE_INDEX).append_core(
         &Name::from_components(format::NAMESPACE_EXTENSION_DECLARATION.split('.')),
+    )
+}
+
+/// Pin-extracted private identity; the numeric component is a Lean `Name.num`.
+pub fn tagged_return_extension_name() -> Name {
+    let module = Name::from_components(format::TAGGED_RETURN_EXTENSION_MODULE.split('.'));
+    let prefix = Name::from_components([format::STRUCTURE_PRIVATE_HEADER]).append_core(&module);
+    Name::num(prefix, format::TAGGED_RETURN_EXTENSION_PRIVATE_INDEX).append_core(
+        &Name::from_components(format::TAGGED_RETURN_EXTENSION_DECLARATION.split('.')),
+    )
+}
+
+/// The pin's declaration-level `meta` annotations, including its numeric
+/// private-name component. These tags carry phase metadata, not executable code.
+pub fn meta_extension_name() -> Name {
+    let module = Name::from_components(format::META_EXTENSION_MODULE.split('.'));
+    let prefix = Name::from_components([format::STRUCTURE_PRIVATE_HEADER]).append_core(&module);
+    Name::num(prefix, format::META_EXTENSION_PRIVATE_INDEX).append_core(&Name::from_components(
+        format::META_EXTENSION_DECLARATION.split('.'),
+    ))
+}
+
+/// The compiled meta closure recorded only in the pin's private companion.
+pub fn decl_meta_extension_name() -> Name {
+    let module = Name::from_components(format::DECL_META_EXTENSION_MODULE.split('.'));
+    let prefix = Name::from_components([format::STRUCTURE_PRIVATE_HEADER]).append_core(&module);
+    Name::num(prefix, format::DECL_META_EXTENSION_PRIVATE_INDEX).append_core(
+        &Name::from_components(format::DECL_META_EXTENSION_DECLARATION.split('.')),
     )
 }
 
@@ -223,10 +269,20 @@ pub struct SourceExtensions {
     /// Actual namespace registrations, including empty and re-export-only ones.
     /// These are independent of alias names and grant no declaration authority.
     pub namespaces: Vec<Name>,
+    /// Declaration-level meta annotations. Decoding grants no phase authority.
+    pub meta: Vec<Name>,
+    /// Private compiled meta closure, separate from source-level annotations.
+    pub decl_meta: Vec<Name>,
+    /// Original checked declaration kinds, distinct from their exported Axiom interfaces.
+    /// Decoding this compiler metadata supplies neither a body nor admission authority.
+    pub original_const_kinds: Vec<OriginalConstKindEntry>,
     pub classes: Vec<ClassEntry>,
     pub instances: Vec<InstanceEntry>,
     pub defaults: Vec<DefaultEntry>,
     pub simps: Vec<SimpEntry>,
+    /// Named method-specification rules, kept separate from the default set.
+    /// Decoding records metadata; it does not activate or admit these rules.
+    pub method_specs_simps: Vec<SimpEntry>,
     pub aliases: Vec<AliasEntry>,
     /// `protected` declarations (the pin's `protectedExt`): each entry names one
     /// declaration its own module tagged. A name tagged twice is refused.
@@ -244,6 +300,10 @@ pub struct SourceExtensions {
     pub unbox: Vec<Name>,
     /// Owning-module tags preventing closed-call extraction and CSE.
     pub never_extract: Vec<Name>,
+    /// Owning-module coercion expansion tags, separate from coercion printer metadata.
+    pub coe_decls: Vec<Name>,
+    /// Owning-module extern result ABI tags, checked again during compilation.
+    pub tagged_returns: Vec<Name>,
     /// Owning-module computed-field tags, awaiting checked definition validation.
     pub computed_fields: Vec<Name>,
     /// Definitions marked for pattern expansion, still awaiting checked ownership
@@ -805,6 +865,12 @@ fn decode_batch(
         name(format::NEVER_EXTRACT_EXTENSION),
         name(format::COMPUTED_FIELD_EXTENSION),
         name(format::PROJECTION_EXTENSION),
+        method_specs_simp_extension_name(),
+        name(format::COE_DECL_EXTENSION),
+        meta_extension_name(),
+        decl_meta_extension_name(),
+        tagged_return_extension_name(),
+        original_const_kind_extension_name(),
     ];
     let mut seen = BTreeSet::new();
     let mut bytes_left = limits.max_bytes;
@@ -818,6 +884,8 @@ fn decode_batch(
     let mut noncomputable = BTreeSet::new();
     let mut unbox = BTreeSet::new();
     let mut never_extract = BTreeSet::new();
+    let mut coe_decls = BTreeSet::new();
+    let mut tagged_returns = BTreeSet::new();
     let mut computed_fields = BTreeSet::new();
     let mut match_patterns = BTreeSet::new();
     let mut defeq = BTreeSet::new();
@@ -828,6 +896,9 @@ fn decode_batch(
     let mut previous_projection: Option<Name> = None;
     let mut inline = BTreeSet::new();
     let mut deprecated = BTreeSet::new();
+    let mut meta = BTreeSet::new();
+    let mut decl_meta = BTreeSet::new();
+    let mut previous_original_const_kind: Option<Name> = None;
     for block in blocks {
         if !seen.insert(block.name.clone()) {
             return Err(shape("duplicate extension block"));
@@ -1033,7 +1104,49 @@ fn decode_batch(
                     previous_projection = Some(row.declaration.clone());
                     out.projections.push(row);
                 }
-                _ => unreachable!("thirty-three selected extension families"),
+                33 => out.method_specs_simps.push(reader.simp(&obj)?),
+                34 => {
+                    let declaration = reader.name(&obj)?;
+                    if declaration.is_anonymous() || !coe_decls.insert(declaration.clone()) {
+                        return Err(shape(
+                            "anonymous or repeated coercion expansion declaration",
+                        ));
+                    }
+                    out.coe_decls.push(declaration);
+                }
+                35 | 36 => {
+                    let declaration = reader.name(&obj)?;
+                    let (seen, names) = if kind == 35 {
+                        (&mut meta, &mut out.meta)
+                    } else {
+                        (&mut decl_meta, &mut out.decl_meta)
+                    };
+                    if declaration.is_anonymous() || !seen.insert(declaration.clone()) {
+                        return Err(shape("anonymous or repeated meta declaration"));
+                    }
+                    names.push(declaration);
+                }
+                37 => {
+                    let declaration = reader.name(&obj)?;
+                    if declaration.is_anonymous() || !tagged_returns.insert(declaration.clone()) {
+                        return Err(shape("anonymous or repeated tagged-return declaration"));
+                    }
+                    out.tagged_returns.push(declaration);
+                }
+                38 => {
+                    let row = reader.original_const_kind(&obj)?;
+                    if previous_original_const_kind
+                        .as_ref()
+                        .is_some_and(|previous| {
+                            previous.quick_cmp(&row.declaration) != std::cmp::Ordering::Less
+                        })
+                    {
+                        return Err(shape("original constant-kind map is not strictly sorted"));
+                    }
+                    previous_original_const_kind = Some(row.declaration.clone());
+                    out.original_const_kinds.push(row);
+                }
+                _ => unreachable!("thirty-nine selected extension families"),
             }
         }
         if grind_deferred {

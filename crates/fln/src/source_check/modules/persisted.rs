@@ -474,6 +474,8 @@ impl SourceModuleRecord {
             fln_elab::noncomputable::journal_name(),
             fln_elab::unbox::journal_name(),
             fln_elab::never_extract::journal_name(),
+            fln_elab::coe_decl::journal_name(),
+            fln_elab::externs::tagged_return::journal_name(),
             fln_elab::computed_fields::journal_name(),
             fln_elab::computed_fields::tags::journal_name(),
             fln_elab::match_pattern::journal_name(),
@@ -669,7 +671,9 @@ fn readmit_world(
     }
     // The checker seat judges each declaration as it reads the artifact itself
     // (bead `franken_lean-z8j.1.14`); a record it cannot read is not reused.
-    let Ok(readings) = ArtifactReadings::new(&decoded.independent) else {
+    let Ok(readings) =
+        ArtifactReadings::for_module(&decoded, meter.limits.source.admission.checker.decode)
+    else {
         return refuse(ModuleRecordRefusal::Decode);
     };
     let mut engine = imported.clone();

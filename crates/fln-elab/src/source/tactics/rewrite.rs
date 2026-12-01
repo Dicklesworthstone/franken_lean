@@ -69,6 +69,7 @@ impl Context {
             rules.push_back(RewriteRule {
                 syntax: &parts[1],
                 reverse,
+                post: true,
                 global: None,
             });
         }

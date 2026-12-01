@@ -7,8 +7,8 @@
 //! Selected head definitions are exposed before looking for the conditional,
 //! as the pin's `Simp.reduceStep` does before `simpStep`. This matters for
 //! `simp [g, f]` when `g` calls `f` with recursive branches: searching for `g`
-//! through both arguments of `f` first duplicates work exponentially. No rule
-//! is tried in a discarded branch. A symbolic condition leaves the existing
+//! through both arguments of `f` first duplicates work exponentially. No
+//! descendant rewrite is committed in a discarded branch. A symbolic condition leaves the existing
 //! congruence path available, and `simp only` has no default simprocs.
 
 use super::*;
@@ -19,7 +19,7 @@ use fln_env::constants::DefinitionVal;
 const MAX_CONDITION_DEPTH: usize = 64;
 const MAX_HEAD_REDUCTIONS: usize = 64;
 
-pub(super) struct Selections {
+pub(in crate::source::tactics::rewrite) struct Selections {
     definitions: HashMap<Name, DefinitionVal>,
     locals: HashMap<FVarId, Expr>,
 }
@@ -98,42 +98,38 @@ fn conditional(term: &Expr) -> Option<Conditional> {
     })
 }
 
-/// `simp_visited_children` normally visits whole application arguments. An
-/// over-applied conditional has a function prefix that must be simplified
-/// first, before congruence visits either function-valued branch.
-fn conditional_prefix(term: &Expr) -> Option<Expr> {
-    let (_, args) = simp_key_spine(term);
-    if args.len() <= 5 {
-        return None;
-    }
-    let mut prefix = term.clone();
-    for _ in 5..args.len() {
-        let ExprNode::App { f, .. } = prefix.node() else {
-            return None;
-        };
-        prefix = f.clone();
-    }
-    conditional(&prefix).map(|_| prefix)
-}
-
 impl Context {
-    /// Run only the default pre-step, before whole-target normalization or
-    /// post-rule indexing can visit either branch. Its returned index remains
-    /// the rule's index in the full set, as location rewriting requires.
+    /// Run pre theorems and the conditional pre-step before normalization.
+    /// Compare their shared preorder positions; at one node theorems precede
+    /// the conditional procedure. Supported unconditional candidates do not discharge
+    /// premises; a candidate in a discarded branch cannot commit ahead of the
+    /// enclosing conditional, even with a higher theorem priority.
     pub(super) fn simp_pre_rewrite<T>(
         &mut self,
         rules: &[SimpRule<'_>],
+        target: &Expr,
         try_rule: impl FnMut(&mut Self, &SimpRule<'_>) -> Result<SimpRewrite<T>, NatDefinitionElabError>,
     ) -> Result<Option<(usize, T)>, NatDefinitionElabError> {
+        let ordered = rules
+            .iter()
+            .any(|rule| !rule.post() && !matches!(rule, SimpRule::Conditional { .. }));
+        let index = if ordered {
+            self.simp_target_index(target)?
+        } else {
+            None
+        };
         self.simp_first_rewrite(
             rules,
-            false,
-            |_, rule| Ok(matches!(rule, SimpRule::Conditional { .. })),
+            ordered,
+            |this, rule| {
+                Ok(!rule.post()
+                    && this.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Rewrite))
+            },
             try_rule,
         )
     }
 
-    pub(super) fn conditional_selections(
+    pub(in crate::source::tactics::rewrite) fn conditional_selections(
         &mut self,
         rules: &[SimpRule<'_>],
     ) -> Result<Selections, NatDefinitionElabError> {
@@ -231,7 +227,7 @@ impl Context {
 
     /// The binder traversal must respect the same head reductions as the
     /// direct pre-step, or it could reopen a lambda in an erased argument.
-    pub(super) fn simp_conditional_head_exposed(
+    pub(in crate::source::tactics::rewrite) fn simp_conditional_head_exposed(
         &mut self,
         term: &Expr,
         selections: &Selections,
@@ -244,7 +240,8 @@ impl Context {
         target: &Expr,
         rules: &[SimpRule<'_>],
         depth: usize,
-    ) -> Result<Option<(Typed, Expr)>, NatDefinitionElabError> {
+    ) -> Result<Option<(Typed, Expr, usize)>, NatDefinitionElabError> {
+        let reach_limit = self.simp_reach_limit.take();
         // The seed has no imported simproc proof lemmas. It keeps its existing
         // simplification semantics rather than manufacturing their authority.
         if !self
@@ -259,12 +256,17 @@ impl Context {
             return Ok(None);
         }
         let selections = self.conditional_selections(rules)?;
-        let mut stack = vec![target.clone()];
+        let mut stack = vec![(target.clone(), false)];
         let mut seen = HashSet::new();
-        while let Some(term) = stack.pop() {
+        let mut position = 0usize;
+        while let Some((term, prefix_only)) = stack.pop() {
             self.tick()?;
-            if !seen.insert(term.allocation_identity()) {
+            if !seen.insert((term.allocation_identity(), prefix_only)) {
                 continue;
+            }
+            position += 1;
+            if reach_limit.is_some_and(|limit| position > limit) {
+                break;
             }
             // Binder-aware lifting opens these nodes under fresh locals; raw
             // bound variables must not escape into a condition's proof.
@@ -274,7 +276,7 @@ impl Context {
                     let original = self.rewrite_trial();
                     let evidence = self.simp_conditional_node(&term, found, rules, depth)?;
                     if let Some(evidence) = evidence {
-                        return Ok(Some((evidence, term)));
+                        return Ok(Some((evidence, term, position)));
                     }
                     self.restore_simp_trial(original);
                 }
@@ -286,15 +288,12 @@ impl Context {
                     continue;
                 }
             }
-            let children: Vec<Expr> = self
-                .simp_visited_children(&term)
-                .into_iter()
-                .cloned()
-                .collect();
-            stack.extend(children.into_iter().rev());
-            if let Some(prefix) = conditional_prefix(&term) {
-                stack.push(prefix);
-            }
+            stack.extend(
+                self.simp_pre_children(&term, prefix_only)
+                    .into_iter()
+                    .rev()
+                    .map(|(child, prefix)| (child.clone(), prefix)),
+            );
         }
         Ok(None)
     }

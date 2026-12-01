@@ -407,8 +407,9 @@ fn checking_failure(error: fln::OleanCheckError) -> Failure {
     }
     let (code, class) = match &error {
         E::Admission(error) => admission(error),
-        E::Decode(error) | E::ModuleDecode { error, .. } if error.is_resource_exhaustion() => {
-            (3, "resource")
+        E::Decode(error) | E::ModuleDecode { error, .. } => {
+            let (class, code) = error.disposition();
+            (code, if class == "decode" { "check" } else { class })
         }
         E::ModuleLimit { .. }
         | E::TotalBytesLimit { .. }

@@ -9,6 +9,9 @@ use fln_olean::ir::write::{IrWriteError, IrWriteInput, IrWriteLimits, encode_ir}
 #[derive(Debug)]
 pub(super) struct CompilerInput {
     pub engine: Engine,
+    /// The checked downstream interface, including its inherited journals.
+    /// Runtime-only validation witnesses do not make hidden edges visible here.
+    pub public_environment: Environment,
     pub options: KVMap,
     pub name: Name,
     pub is_module: bool,
@@ -16,6 +19,10 @@ pub(super) struct CompilerInput {
     /// world. Inherited families are guarded by each definition's actual ABI
     /// and complete runtime preparation, rather than blocking unrelated code.
     pub owned_computed_family: Option<Name>,
+    /// Compile-time-only names from checked native parser journals and standard
+    /// metaExt import receipts. Types, spellings and caller artifact reports grant
+    /// no phase authority. Only owned parser producers are scheduled specially.
+    pub meta_names: BTreeSet<Name>,
     pub imports: Vec<OleanModuleImport>,
     pub constants: Vec<ConstantInfo>,
     pub public: Arc<ArtifactData>,
@@ -365,6 +372,138 @@ fn logical_inductive_auxiliary(
         && replacements.get(&definition.base.name).is_none())
 }
 
+/// Follow actual computational identities before generic lowering can inline
+/// away a compile-time reference. Checked type/proof erasure omits static slots;
+/// replacement selection and extern precedence match executable scheduling.
+fn check_runtime_phase(
+    input: &CompilerInput,
+    declaration: &Name,
+    replacements: &fln_elab::implemented_by::ImplementedByTable,
+    externs: &fln_elab::externs::ExternTable,
+    ingress_limits: fln_comp::ingress::IngressLimits,
+    limits: &mut CompileLimits,
+) -> Result<(), DefinitionCompileError> {
+    if input.meta_names.is_empty() {
+        return Ok(());
+    }
+    let ingress_error =
+        |error| DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error));
+    let bounded_ingress = |remaining: u64| {
+        let mut bounded = ingress_limits;
+        bounded.max_nodes = bounded
+            .max_nodes
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        bounded
+    };
+    // Hidden imported bodies may use private types in erased arguments. Their
+    // exact checked view is required for the same erasure classification as
+    // execution; the public Axiom view cannot recover that telescope.
+    let (runtime, work) = input
+        .engine
+        .runtime_environment_metered(bounded_ingress(limits.max_work))
+        .map_err(ingress_error)?;
+    limits.max_work = limits
+        .max_work
+        .checked_sub(u64::try_from(work).unwrap_or(u64::MAX))
+        .ok_or(DefinitionCompileError::Ir(CompileError::Limit))?;
+    let mut visited = BTreeSet::new();
+    let mut pending = vec![declaration.clone()];
+    while let Some(name) = pending.pop() {
+        limits.max_work = limits
+            .max_work
+            .checked_sub(1)
+            .ok_or(DefinitionCompileError::Ir(CompileError::Limit))?;
+        if input.meta_names.contains(&name) {
+            return Err(DefinitionCompileError::Ir(CompileError::Unsupported {
+                what: "runtime definition depends on compile-time parser data",
+            }));
+        }
+        let (name, work) = crate::runtime::Preparation::new(
+            &runtime.environment,
+            bounded_ingress(limits.max_work),
+        )
+        .with_executable_opaques(&runtime.executable_opaques)
+        .with_runtime_initializers(&runtime.runtime_initializers)
+        .runtime_phase_reference(&name)
+        .map_err(ingress_error)?;
+        limits.max_work = limits
+            .max_work
+            .checked_sub(u64::try_from(work).unwrap_or(u64::MAX))
+            .ok_or(DefinitionCompileError::Ir(CompileError::Limit))?;
+        if input.meta_names.contains(&name) {
+            return Err(DefinitionCompileError::Ir(CompileError::Unsupported {
+                what: "runtime definition depends on compile-time parser data",
+            }));
+        }
+        if !visited.insert(name.clone()) || externs.get(&name).is_some() {
+            continue;
+        }
+        if let Some(implementation) = replacements.implementation(&name) {
+            pending.push(implementation.clone());
+            continue;
+        }
+        // This lookup also checks the imported public/private identity; an
+        // unrelated local declaration cannot borrow a hidden import's body.
+        let dependency = input
+            .engine
+            .execution_dependency(&name)
+            .map_err(ingress_error)?;
+        let body = match dependency {
+            Some(ConstantInfo::Defn(definition)) => {
+                Some((&definition.value, &definition.base.type_))
+            }
+            Some(ConstantInfo::Opaque(definition)) => {
+                Some((&definition.value, &definition.base.type_))
+            }
+            _ => None,
+        };
+        if let Some((value, type_)) = body {
+            // Source compilation selects a validated recursive companion before
+            // using the logical safe/opaque fallback. Its actual Partial body
+            // must cross the same phase check even though it is not scheduled
+            // as a separate public source export.
+            let (companion, work) = crate::runtime::Preparation::new(
+                &runtime.environment,
+                bounded_ingress(limits.max_work),
+            )
+            .with_executable_opaques(&runtime.executable_opaques)
+            .with_runtime_initializers(&runtime.runtime_initializers)
+            .source_recursive_companion(&name)
+            .map_err(ingress_error)?;
+            limits.max_work = limits
+                .max_work
+                .checked_sub(u64::try_from(work).unwrap_or(u64::MAX))
+                .ok_or(DefinitionCompileError::Ir(CompileError::Limit))?;
+            let (value, type_) = if let Some(companion) = &companion {
+                if input.meta_names.contains(&companion.base.name) {
+                    return Err(DefinitionCompileError::Ir(CompileError::Unsupported {
+                        what: "runtime definition depends on compile-time parser data",
+                    }));
+                }
+                // Analyze this actual body inline, under the visited logical
+                // owner. Recursive references normalize back to that owner;
+                // queueing the companion as a new reference would skip it.
+                (&companion.value, &companion.base.type_)
+            } else {
+                (value, type_)
+            };
+            let (dependencies, work) = crate::runtime::Preparation::runtime_phase_dependencies(
+                &runtime.environment,
+                value,
+                type_,
+                bounded_ingress(limits.max_work),
+            )
+            .map_err(ingress_error)?;
+            limits.max_work = limits
+                .max_work
+                .checked_sub(u64::try_from(work).unwrap_or(u64::MAX))
+                .ok_or(DefinitionCompileError::Ir(CompileError::Limit))?;
+            pending.extend(dependencies);
+        }
+    }
+    Ok(())
+}
+
 impl SourceModuleArtifact {
     /// Compile every computable definition owned by this module and encode the
     /// pinned `.ir` companion. The compiler sees the exact checked implementation
@@ -383,7 +522,13 @@ impl SourceModuleArtifact {
     /// declaration-only constants, tagged auxiliary recursors and exactly
     /// reconstructed logical inductive auxiliaries need no standalone
     /// executable entries; explicit
-    /// `noncomputable` definitions are omitted as at the pin.
+    /// `noncomputable` definitions are omitted as at the pin. A checked extern
+    /// declaration retains its native signature and attribute entries without
+    /// compiling or evaluating its logical body. Externs take precedence over
+    /// `implemented_by`; other replacement owners have no executable entry and
+    /// their owned implementations compile under their own names and conventions.
+    /// An implementation's compiler signatures may be exported without exposing
+    /// its logical declaration.
     /// Ordinary `.olean` compilation does not require this facet.
     pub fn compile_ir(
         &mut self,
@@ -420,6 +565,62 @@ impl SourceModuleArtifact {
         if input.constants.len() > limits.writer.max_entries {
             return Err(limit("source declaration count"));
         }
+        // Replacement selection is part of scheduling, not a reason to
+        // compile the owner's logical body. Validate complete journals before
+        // omitting any owner, including overwritten registrations and cycles.
+        let mut metadata_work = 0_u64;
+        let mut charge_metadata = |work: usize| {
+            metadata_work = metadata_work
+                .checked_add(u64::try_from(work).unwrap_or(u64::MAX))
+                .filter(|work| *work <= limits.compiler.max_work)
+                .ok_or_else(|| limit("executable metadata work"))?;
+            Ok::<_, SourceModuleIrError>(())
+        };
+        let replacements = fln_elab::implemented_by::ImplementedByTable::read_metered(
+            input.engine.environment(),
+            &mut charge_metadata,
+        )
+        .map_err(|error| {
+            use fln_elab::implemented_by::{ImplementedByError, ImplementedByReadError};
+            match error {
+                ImplementedByReadError::Budget(error) => error,
+                ImplementedByReadError::Registry(ImplementedByError::Limit) => {
+                    limit("executable replacement metadata")
+                }
+                ImplementedByReadError::Registry(_) => {
+                    refuse(&input.name, "invalid executable replacement metadata")
+                }
+            }
+        })?;
+        let public_replacements = fln_elab::implemented_by::ImplementedByTable::read_metered(
+            &input.public_environment,
+            &mut charge_metadata,
+        )
+        .map_err(|error| {
+            use fln_elab::implemented_by::{ImplementedByError, ImplementedByReadError};
+            match error {
+                ImplementedByReadError::Budget(error) => error,
+                ImplementedByReadError::Registry(ImplementedByError::Limit) => {
+                    limit("public executable replacement metadata")
+                }
+                ImplementedByReadError::Registry(_) => refuse(
+                    &input.name,
+                    "invalid public executable replacement metadata",
+                ),
+            }
+        })?;
+        let externs = fln_elab::externs::ExternTable::read_metered(
+            input.engine.environment(),
+            &mut charge_metadata,
+        )
+        .map_err(|error| {
+            use fln_elab::externs::{ExternError, ExternReadError};
+            match error {
+                ExternReadError::Budget(error) => error,
+                ExternReadError::Registry(ExternError::Limit) => limit("extern metadata"),
+                ExternReadError::Registry(_) => refuse(&input.name, "invalid extern metadata"),
+            }
+        })?;
         let noncomputable =
             fln_elab::noncomputable::read(input.engine.environment()).map_err(|error| {
                 if matches!(error, fln_elab::noncomputable::NoncomputableError::Limit) {
@@ -438,28 +639,86 @@ impl SourceModuleArtifact {
                 refuse(&input.name, "invalid auxiliary-recursor metadata")
             }
         })?;
-        let mut module = IrModule::default();
+        // The pin's exportIREntries writes every local IR entry, including the
+        // meta closure already retained in .olean. Reuse the dedicated checked
+        // data producers; generic source lowering must not compile them again.
+        let meta_ir = &input.public.metadata.meta_ir;
+        charge_metadata(meta_ir.len())?;
+        if meta_ir.len() > limits.writer.max_entries {
+            return Err(limit("compiled declaration count"));
+        }
+        let own_meta_names: BTreeSet<_> = meta_ir
+            .iter()
+            .map(|declaration| declaration.name().clone())
+            .collect();
+        let mut module = IrModule {
+            decls: meta_ir.clone(),
+            ..IrModule::default()
+        };
         let mut names = std::collections::BTreeSet::new();
-        let public_names: BTreeSet<_> = input
+        for declaration in &module.decls {
+            if !input.meta_names.contains(declaration.name())
+                || !names.insert(declaration.name().clone())
+            {
+                return Err(refuse(
+                    declaration.name(),
+                    "embedded parser IR has no unique checked compile-time owner",
+                ));
+            }
+        }
+        let mut public_names: BTreeSet<_> = input
             .public
             .constants
             .iter()
             .map(ConstantInfo::name)
             .collect();
         let local_names: BTreeSet<_> = input.constants.iter().map(ConstantInfo::name).collect();
-        let mut public_signatures = Vec::new();
+        charge_metadata(input.constants.len())?;
+        // The pin promotes local implementation signatures even for a private
+        // owner. This is compiler visibility only; ArtifactData encodes these
+        // names as extra constants without adding logical declarations.
         for constant in &input.constants {
+            if let Some(target) = replacements.get(constant.name())
+                && local_names.contains(target)
+            {
+                public_names.insert(target);
+            }
+        }
+        let mut public_signatures: Vec<_> = module
+            .decls
+            .iter()
+            .map(|declaration| CompilerSignature::from_ir(declaration, false))
+            .collect();
+        let mut signatures = public_signatures.clone();
+        for constant in &input.constants {
+            // The checked data producers above already supply these entries.
+            // Their presence in .ir grants no permission for runtime references.
+            if own_meta_names.contains(constant.name()) {
+                continue;
+            }
+            if input.meta_names.contains(constant.name()) {
+                return Err(refuse(
+                    constant.name(),
+                    "source declaration collides with an imported compile-time declaration",
+                ));
+            }
             let mut compiler_limits = limits.compiler;
+            compiler_limits.max_work = compiler_limits
+                .max_work
+                .checked_sub(metadata_work)
+                .ok_or_else(|| limit("executable metadata work"))?;
             // The pin's generated auxiliary recursors are logical definitions
             // unfolded into callers, not separately scheduled source exports.
             // Only validated generator/importer tags grant this exemption; a
             // user function named recOn or casesOn still requires executable IR.
-            if noncomputable.contains(constant.name())
-                || auxiliary_recursors.contains(constant.name())
-            {
+            let is_extern = externs.get(constant.name()).is_some();
+            if !is_extern && auxiliary_recursors.contains(constant.name()) {
                 continue;
             }
-            if matches!(constant, ConstantInfo::Defn(_) | ConstantInfo::Opaque(_)) {
+            if matches!(constant, ConstantInfo::Defn(_) | ConstantInfo::Opaque(_))
+                || replacements.get(constant.name()).is_some()
+                || is_extern
+            {
                 let mut ingress = limits.execution.ingress;
                 ingress.max_nodes = ingress
                     .max_nodes
@@ -489,18 +748,82 @@ impl SourceModuleArtifact {
                     continue;
                 }
             }
-            if logical_inductive_auxiliary(input, constant, compiler_limits).map_err(|error| {
-                SourceModuleIrError::Compile {
+            // LCNF.shouldGenerateCode and ToDecl select extern metadata before
+            // implemented_by, auxiliary-recursors or logical body eligibility.
+            // The target still owns its independently scheduled executable entry.
+            if !is_extern && replacements.get(constant.name()).is_some() {
+                check_runtime_phase(
+                    input,
+                    constant.name(),
+                    &replacements,
+                    &externs,
+                    limits.execution.ingress,
+                    &mut compiler_limits,
+                )
+                .map_err(|error| SourceModuleIrError::Compile {
                     module: input.name.clone(),
                     declaration: constant.name().clone(),
-                    error: Box::new(DefinitionCompileError::Ir(error)),
+                    error: Box::new(error),
+                })?;
+                // Resolve in the actual checked public world, including
+                // imports. A validation witness can authorize a hidden target
+                // without publishing an intermediate replacement edge. Such a
+                // chain would call omitted code downstream, even when its
+                // hidden intermediate belongs to a different module.
+                if input.public_environment.contains(constant.name()) {
+                    let implementation =
+                        replacements
+                            .implementation(constant.name())
+                            .ok_or_else(|| {
+                                refuse(constant.name(), "unresolved executable replacement")
+                            })?;
+                    if public_replacements.implementation(constant.name()) != Some(implementation) {
+                        return Err(refuse(
+                            constant.name(),
+                            "private intermediate executable replacement is not exported",
+                        ));
+                    }
+                    if matches!(
+                        input.engine.environment().find(implementation),
+                        Some(ConstantInfo::Defn(definition))
+                            if definition.safety == fln_env::constants::DefinitionSafety::Partial
+                    ) {
+                        return Err(refuse(
+                            implementation,
+                            "standalone partial executable replacement ABI",
+                        ));
+                    }
+                    if !local_names.contains(implementation)
+                        && !input.public_environment.contains(implementation)
+                    {
+                        return Err(refuse(
+                            implementation,
+                            "imported private executable replacement requires compiler signature provenance",
+                        ));
+                    }
                 }
-            })? {
+                // Owner attributes, including noncomputable, do not describe
+                // the selected implementation. It is scheduled independently.
                 continue;
             }
-            if matches!(constant,
-                ConstantInfo::Defn(definition)
-                    if definition.safety == fln_env::constants::DefinitionSafety::Partial)
+            if noncomputable.contains(constant.name()) {
+                continue;
+            }
+            if !is_extern
+                && logical_inductive_auxiliary(input, constant, compiler_limits).map_err(
+                    |error| SourceModuleIrError::Compile {
+                        module: input.name.clone(),
+                        declaration: constant.name().clone(),
+                        error: Box::new(DefinitionCompileError::Ir(error)),
+                    },
+                )?
+            {
+                continue;
+            }
+            if !is_extern
+                && matches!(constant,
+                    ConstantInfo::Defn(definition)
+                        if definition.safety == fln_env::constants::DefinitionSafety::Partial)
                 && local_names.contains(&constant.name().parent())
                 && !noncomputable.contains(&constant.name().parent())
                 && crate::ir::is_checked_recursive_companion(
@@ -520,22 +843,47 @@ impl SourceModuleArtifact {
                 // by runtime preparation, not emitted as an unsafe source API.
                 continue;
             }
-            match constant {
-                ConstantInfo::Defn(_) | ConstantInfo::Opaque(_) => {}
-                ConstantInfo::Thm(_)
-                | ConstantInfo::Axiom(_)
-                | ConstantInfo::Quot(_)
-                | ConstantInfo::Induct(_)
-                | ConstantInfo::Ctor(_)
-                | ConstantInfo::Rec(_) => continue,
+            if !is_extern {
+                match constant {
+                    ConstantInfo::Defn(_) | ConstantInfo::Opaque(_) => {}
+                    ConstantInfo::Thm(_)
+                    | ConstantInfo::Axiom(_)
+                    | ConstantInfo::Quot(_)
+                    | ConstantInfo::Induct(_)
+                    | ConstantInfo::Ctor(_)
+                    | ConstantInfo::Rec(_) => continue,
+                }
             }
-            let compiled = crate::ir::compile_checked_source_definition(
-                &input.engine,
+            check_runtime_phase(
+                input,
                 constant.name(),
-                &input.options,
-                limits.execution,
-                compiler_limits,
+                &replacements,
+                &externs,
+                limits.execution.ingress,
+                &mut compiler_limits,
             )
+            .map_err(|error| SourceModuleIrError::Compile {
+                module: input.name.clone(),
+                declaration: constant.name().clone(),
+                error: Box::new(error),
+            })?;
+            let compiled = if is_extern {
+                crate::ir::compile_checked_source_extern(
+                    &input.engine,
+                    constant.name(),
+                    &input.options,
+                    limits.execution,
+                    compiler_limits,
+                )
+            } else {
+                crate::ir::compile_checked_source_definition(
+                    &input.engine,
+                    constant.name(),
+                    &input.options,
+                    limits.execution,
+                    compiler_limits,
+                )
+            }
             .map_err(|error| SourceModuleIrError::Compile {
                 module: input.name.clone(),
                 declaration: constant.name().clone(),
@@ -565,18 +913,26 @@ impl SourceModuleArtifact {
                 // A generated helper may not replace an unrelated admitted
                 // declaration, even when no body for that declaration is emitted.
                 if declaration.name() != constant.name()
-                    && input.engine.environment().contains(declaration.name())
+                    && (input.engine.environment().contains(declaration.name())
+                        || input.meta_names.contains(declaration.name()))
                 {
                     return Err(refuse(
                         declaration.name(),
                         "compiler helper collides with an admitted declaration",
                     ));
                 }
-                // Export the source-facing ABI and its own generated adapters,
-                // without publishing private source declarations as metadata.
+                // Export the source-facing ABI and its generated adapters.
+                // A replacement target's compiler signatures are public even
+                // when its source declaration remains private.
+                let signature = if is_extern {
+                    CompilerSignature::from_extern_ir(&declaration, false)
+                } else {
+                    CompilerSignature::from_ir(&declaration, false)
+                };
                 if public_names.contains(constant.name()) {
-                    public_signatures.push(CompilerSignature::from_ir(&declaration, false));
+                    public_signatures.push(signature.clone());
                 }
+                signatures.push(signature);
                 module.decls.push(declaration);
             }
         }
@@ -611,11 +967,6 @@ impl SourceModuleArtifact {
             module: input.name.clone(),
             error,
         })?;
-        let signatures: Vec<_> = module
-            .decls
-            .iter()
-            .map(|declaration| CompilerSignature::from_ir(declaration, false))
-            .collect();
         let mut budget = limits.writer.container;
         budget.max_bytes = budget
             .max_bytes
@@ -637,3 +988,7 @@ impl SourceModuleArtifact {
         Ok(Outcome::Complete(encoded))
     }
 }
+
+#[cfg(test)]
+#[path = "ir/phase_tests.rs"]
+mod phase_tests;

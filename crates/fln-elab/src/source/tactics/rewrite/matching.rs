@@ -15,8 +15,13 @@ enum Occurrences<'a> {
     Every,
     /// The target itself only (dsimp's per-node lookup).
     Root,
+    /// An unconditional pre rule at one dsimp node, with no deferred premises.
+    PreRoot,
     /// Every subterm whose own key the rule's key admits (simp's per-node retrieval).
     Admitted(&'a super::simplify::SimpKey),
+    /// Simp theorem matching before children, retaining simp's transparency,
+    /// premise discharge and argument policy rather than `rw`'s matching mode.
+    Pre(Option<&'a super::simplify::SimpKey>),
     /// The target itself only, leaving the rule's propositional premises undischarged and
     /// returned (`simp?`'s model of the pin's `tryTheoremCore`, which discharges after
     /// unification with its own simplifier).
@@ -604,7 +609,7 @@ impl Context {
         )
     }
 
-    /// Simplification's instantiation: inside-out, trying `rule` only at the nodes
+    /// Simplification's instantiation: in its selected phase, trying `rule` only at the nodes
     /// its rewrite key admits (`simp_rule_node_key`), as the pin's discrimination
     /// tree retrieves it.
     pub(super) fn instantiate_simp_rule(
@@ -612,17 +617,79 @@ impl Context {
         rule: Typed,
         target: &Expr,
         reverse: bool,
+        post: bool,
         selected_rules: &[SimpRule<'_>],
         node_key: Option<&super::simplify::SimpKey>,
     ) -> Result<Option<RewriteMatch>, NatDefinitionElabError> {
+        if !post {
+            self.require_unconditional_pre_rule(&rule.type_, reverse)?;
+        }
         self.instantiate_rewrite_rule_with_scope(
             rule,
             target,
             reverse,
             true,
             selected_rules,
-            node_key.map_or(Occurrences::Every, Occurrences::Admitted),
+            if post {
+                node_key.map_or(Occurrences::Every, Occurrences::Admitted)
+            } else {
+                Occurrences::Pre(node_key)
+            },
         )
+    }
+
+    /// A constant applied to every telescope variable exactly once matches
+    /// independently of its children's normal forms. Its checked replacement
+    /// may erase, duplicate or rebuild those arguments: the pin revisits that
+    /// result before descending (`Simp/Main.lean`, `simpLoop`'s `.visit` branch).
+    /// Matching supplies every parameter, so no premise search can run in an
+    /// argument that the replacement discards.
+    /// A structured or nonlinear pattern can start matching only after child
+    /// simplification; it still needs interleaved pre/children/post traversal.
+    pub(super) fn require_unconditional_pre_rule(
+        &mut self,
+        statement: &Expr,
+        reverse: bool,
+    ) -> Result<(), NatDefinitionElabError> {
+        let unsupported = || {
+            error(TacticError::SimpSetUnsupported(
+                "pre-order theorem outside the unconditional linear-pattern profile",
+            ))
+        };
+        let mut body = statement;
+        let mut binders = 0u32;
+        loop {
+            self.tick()?;
+            match body.node() {
+                ExprNode::MData { expr, .. } => body = expr,
+                ExprNode::ForallE { body: next, .. } => {
+                    binders = binders.checked_add(1).ok_or_else(unsupported)?;
+                    body = next;
+                }
+                _ => break,
+            }
+        }
+        let (_, _, left, right) = equality_target(body).ok_or_else(unsupported)?;
+        let pattern = if reverse { right } else { left };
+        let mut head = &pattern;
+        let mut variables = HashSet::new();
+        loop {
+            self.tick()?;
+            match head.node() {
+                ExprNode::MData { expr, .. } => head = expr,
+                ExprNode::App { f, a } => {
+                    let ExprNode::BVar { idx } = a.node() else {
+                        return Err(unsupported());
+                    };
+                    if *idx >= binders || !variables.insert(*idx) {
+                        return Err(unsupported());
+                    }
+                    head = f;
+                }
+                ExprNode::Const { .. } if variables.len() == binders as usize => return Ok(()),
+                _ => return Err(unsupported()),
+            }
+        }
     }
 
     /// Match a simp rule at `target`'s root only, returning its instantiation with its
@@ -649,6 +716,7 @@ impl Context {
         rule: Typed,
         target: &Expr,
         reverse: bool,
+        post: bool,
     ) -> Result<Option<RewriteMatch>, NatDefinitionElabError> {
         self.instantiate_rewrite_rule_with_scope(
             rule,
@@ -656,7 +724,11 @@ impl Context {
             reverse,
             true,
             &[],
-            Occurrences::Root,
+            if post {
+                Occurrences::Root
+            } else {
+                Occurrences::PreRoot
+            },
         )
     }
 
@@ -669,8 +741,13 @@ impl Context {
         selected_rules: &[SimpRule<'_>],
         occurrences: Occurrences<'_>,
     ) -> Result<Option<RewriteMatch>, NatDefinitionElabError> {
-        let root_only = matches!(occurrences, Occurrences::Root | Occurrences::RootDeferred);
+        let root_only = matches!(
+            occurrences,
+            Occurrences::Root | Occurrences::PreRoot | Occurrences::RootDeferred
+        );
         let deferred = matches!(occurrences, Occurrences::RootDeferred);
+        let preorder = matches!(occurrences, Occurrences::Pre(_));
+        let pre_rule = matches!(occurrences, Occurrences::Pre(_) | Occurrences::PreRoot);
         // Read once, so a nested search (a premise's discharge) is never limited by it.
         let reach_limit = self.simp_reach_limit.take();
         self.flush(false)?;
@@ -890,9 +967,14 @@ impl Context {
         // are visited under the complete application's congruence policy.
         // Distinguish that root-only visit from a later ordinary occurrence
         // of the same shared Expr.
+        let selections = if preorder {
+            Some(self.conditional_selections(selected_rules)?)
+        } else {
+            None
+        };
         let mut pending = vec![(target, false, false)];
         let mut visited = HashSet::new();
-        // The post-order ordinal of the node being tried: the same for every rule at one target.
+        // The phase's ordinal is shared by every rule and its conditional pre-step.
         let mut position = 0usize;
         while let Some((term, exit, prefix_only)) = pending.pop() {
             self.tick()?;
@@ -907,7 +989,28 @@ impl Context {
                 if !visited.insert((term.allocation_identity(), prefix_only)) {
                     continue;
                 }
-                if inside_out && !root_only {
+                if preorder {
+                    position += 1;
+                    if reach_limit.is_some_and(|limit| position > limit) {
+                        break;
+                    }
+                    let exposed = if term.has_loose_bvars() {
+                        false
+                    } else {
+                        self.simp_conditional_head_exposed(
+                            term,
+                            selections.as_ref().expect("preorder selections"),
+                        )?
+                    };
+                    if !exposed {
+                        pending.extend(
+                            self.simp_pre_children(term, prefix_only)
+                                .into_iter()
+                                .rev()
+                                .map(|(child, prefix)| (child, false, prefix)),
+                        );
+                    }
+                } else if inside_out && !root_only {
                     pending.push((term, true, prefix_only));
                     if !prefix_only {
                         if matches!(term.node(), ExprNode::App { .. }) {
@@ -945,7 +1048,7 @@ impl Context {
                     }
                     continue;
                 }
-                if !root_only {
+                if !root_only && !preorder {
                     pending.extend(
                         children(term)
                             .into_iter()
@@ -966,7 +1069,7 @@ impl Context {
                 Some(RewriteKey::Head(head)) if &self.rewrite_head_key(term)? != head => continue,
                 _ => {}
             }
-            if let Occurrences::Admitted(key) = occurrences
+            if let Occurrences::Admitted(key) | Occurrences::Pre(Some(key)) = occurrences
                 && !self.simp_node_admits(key, term)?
             {
                 continue;
@@ -995,6 +1098,32 @@ impl Context {
                 };
                 if !matched {
                     return Ok(None);
+                }
+                // The unconditional profile uses every parameter in its pattern.
+                // If unification nevertheless leaves one open (including an
+                // assignment containing another metavariable), do not search
+                // for evidence in an argument this rule is about to discard.
+                if pre_rule {
+                    for id in &holes {
+                        if trial.instantiate(&Expr::mvar(id.clone()))?.has_expr_mvar() {
+                            return Err(error(TacticError::SimpSetUnsupported(
+                                "pre-order theorem left unresolved rule parameters",
+                            )));
+                        }
+                    }
+                    // Rechecking an already matched dictionary is a search,
+                    // too. Preserve this requested option as a capability
+                    // boundary instead of silently ignoring it for pre rules.
+                    if !rule_instances.is_empty()
+                        && !trial.txn.options.get_bool(
+                            &Name::from_components(["tactic", "skipAssignedInstances"]),
+                            true,
+                        )
+                    {
+                        return Err(error(TacticError::SimpSetUnsupported(
+                            "pre-order theorem requires assigned instance rechecking",
+                        )));
+                    }
                 }
                 if inside_out && !trial.synthesize_simp_rule_instances(&holes, &rule_instances)? {
                     return Ok(None);

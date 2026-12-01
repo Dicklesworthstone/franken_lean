@@ -161,7 +161,7 @@ pub(super) struct Intrinsic {
 macro_rules! evaluate {
     ($this:ident, $row:ident, $args:ident, $type:ty, $argument:ident, $result:ident,
      $bits_result:path, $converted:ident, $nan_bits:ident, $unary:ident, $pow:ident,
-     $atan2:ident, $frexp:path) => {{
+     $atan2:ident, $frexp:path, $scalbn:path) => {{
         let operation = $this.operation;
         if let Operation::FromInteger(integer) = operation {
             let value = &$args[0];
@@ -210,9 +210,7 @@ macro_rules! evaluate {
             let negative = super::with_int_view(exponent, "Float.scaleB", 1, |int| int.negative)?;
             let scaled = if exponent.is_scalar() {
                 let exponent = exponent.unbox() as u32 as i32;
-                <$type>::from_bits(
-                    scale_binary_bits(value.to_bits() as u64, exponent, $this.width) as _,
-                )
+                $scalbn(value, exponent)
             } else if value == 0.0 || negative {
                 0.0
             } else {
@@ -374,7 +372,8 @@ impl Intrinsic {
                     unary_math64,
                     pow64,
                     atan2_64,
-                    fln_libm::frexp
+                    fln_libm::frexp,
+                    fln_libm::scalbn
                 )
             }
             Width::Binary32 => {
@@ -391,7 +390,8 @@ impl Intrinsic {
                     unary_math32,
                     pow32,
                     atan2_32,
-                    fln_libm::f32::frexp
+                    fln_libm::f32::frexp,
+                    fln_libm::f32::scalbn
                 )
             }
         }
@@ -427,53 +427,6 @@ impl Intrinsic {
                 value.try_ctor_scalar_u32(0).is_some()
             }
     }
-}
-
-/// Scale an IEEE input by an exact power of two with one ties-to-even
-/// rounding. Splitting a negative exponent across host multiplications can
-/// round twice after the first multiplication enters the subnormal range.
-/// This integer path also handles subnormal inputs, signed zeros and the
-/// complete i32 exponent range without an exponent-sized loop.
-fn scale_binary_bits(bits: u64, exponent: i32, width: Width) -> u64 {
-    let (fraction_bits, exponent_bits, canonical_nan) = match width {
-        Width::Binary64 => (52, 11, QUIET_NAN64_BITS),
-        Width::Binary32 => (23, 8, u64::from(QUIET_NAN32_BITS)),
-    };
-    let sign = bits & (1_u64 << (fraction_bits + exponent_bits));
-    let fraction_mask = (1_u64 << fraction_bits) - 1;
-    let exponent_mask = (1_u64 << exponent_bits) - 1;
-    let fraction = bits & fraction_mask;
-    let encoded_exponent = (bits >> fraction_bits) & exponent_mask;
-    if encoded_exponent == exponent_mask {
-        return if fraction == 0 { bits } else { canonical_nan };
-    }
-    if encoded_exponent == 0 && fraction == 0 {
-        return bits;
-    }
-    let (significand, encoded_exponent) = if encoded_exponent == 0 {
-        let shift = fraction.leading_zeros() - (63 - fraction_bits);
-        (fraction << shift, 1 - i64::from(shift))
-    } else {
-        ((1_u64 << fraction_bits) | fraction, encoded_exponent as i64)
-    };
-    let scaled_exponent = encoded_exponent + i64::from(exponent);
-    if scaled_exponent >= exponent_mask as i64 {
-        return sign | (exponent_mask << fraction_bits);
-    }
-    if scaled_exponent > 0 {
-        return sign | ((scaled_exponent as u64) << fraction_bits) | (significand & fraction_mask);
-    }
-    let shift = 1 - scaled_exponent;
-    if shift > i64::from(fraction_bits + 1) {
-        return sign;
-    }
-    let shift = shift as u32;
-    let quotient = significand >> shift;
-    let remainder = significand & ((1_u64 << shift) - 1);
-    let halfway = 1_u64 << (shift - 1);
-    let rounded =
-        quotient + u64::from(remainder > halfway || (remainder == halfway && quotient & 1 != 0));
-    sign | rounded
 }
 
 fn scalar_box(value: &Obj) -> bool {

@@ -9,6 +9,10 @@ pub struct SimpAttribute {
     pub rule: Option<(u32, bool)>,
     /// `attribute [local simp] x`: a rule for the enclosing scope only, never registered.
     pub local: bool,
+    /// The registered simp extension selected by this attribute.
+    pub set: Name,
+    pub post: bool,
+    pub scoped: bool,
 }
 
 /// One inline attribute list as the pin parses it, held as token indices until the leaves
@@ -834,6 +838,7 @@ pub(super) fn parse_executable(
                         | "never_extract"
                         | "pp_using_anonymous_constructor"
                         | "coe"
+                        | "coe_decl"
                         | "match_pattern"
                         | "weak_specialize"
                         | "nospecialize"
@@ -938,12 +943,29 @@ pub fn parse(source: &[u8]) -> Result<Option<SimpAttribute>, DefinitionParseErro
     at += usize::from(erase);
     // `attrKind`: `local` scopes the rule to the enclosing section or namespace. Erasure takes none.
     let local = !erase && is(at, "local");
-    at += usize::from(local);
-    if !matches!(tokens.get(at).map(|t| &t.kind), Some(TokenKind::Ident(n)) if *n == Name::from_components(["simp"]))
-    {
+    let scoped = !erase && !local && is(at, "scoped");
+    at += usize::from(local || scoped);
+    let set = match tokens.get(at).map(|t| &t.kind) {
+        Some(TokenKind::Ident(name))
+            if *name == Name::from_components(["simp"])
+                || *name == Name::from_components(["method_specs_simp"]) =>
+        {
+            name.clone()
+        }
+        _ => return Err(bad(at)),
+    };
+    let named = set == Name::from_components(["method_specs_simp"]);
+    if scoped && !named {
         return Err(bad(at));
     }
     at += 1;
+    let pre = is(at, "↓");
+    let explicit_post = is(at, "↑");
+    if (pre || explicit_post) && erase {
+        return Err(bad(at));
+    }
+    at += usize::from(pre || explicit_post);
+    let post = !pre;
     let reverse = is(at, "←") || is(at, "<-");
     if reverse && erase {
         return Err(bad(at));
@@ -986,6 +1008,9 @@ pub fn parse(source: &[u8]) -> Result<Option<SimpAttribute>, DefinitionParseErro
         declarations,
         rule: (!erase).then_some((priority, reverse)),
         local,
+        set,
+        post,
+        scoped,
     }))
 }
 
@@ -1001,6 +1026,9 @@ mod tests {
             "attribute [unbox] Prod",
             "attribute [unbox] Prod Option Except",
             "attribute [local unbox] Prod",
+            "attribute [coe_decl] Coe.coe",
+            "attribute [coe_decl] first second",
+            "attribute [local coe_decl] first",
         ] {
             let Some(ScopeCommand::Executable(syntax)) =
                 super::super::parse(source.as_bytes()).unwrap()

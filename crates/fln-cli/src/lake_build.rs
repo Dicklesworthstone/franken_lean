@@ -57,10 +57,10 @@ impl Failure {
         self.render_as(json, "fln.lake-build/2", "lake build")
     }
     fn render_as(self, json: bool, schema: &str, command: &str) -> MultiplexerOutput {
-        // Resource stops and internal faults are nonanswers on both command
-        // surfaces, never ordinary source/build rejection (FL-INV-07).
+        // Cancellation, resource stops and internal faults are nonanswers on
+        // both command surfaces, never ordinary rejection (FL-INV-07).
         let (status, exit) = match self.class {
-            "resource" | "inconclusive" => ("inconclusive", 3),
+            "cancelled" | "resource" | "inconclusive" => ("inconclusive", 3),
             "internal-fault" => ("internal-fault", 4),
             "unsupported" => ("unsupported", 1),
             _ => ("error", 1),
@@ -667,6 +667,132 @@ impl ModuleArtifacts {
     }
 }
 
+fn artifact_part_path(path: &Path, suffix: &str) -> PathBuf {
+    match suffix {
+        "olean" => path.to_path_buf(),
+        "olean.server" | "olean.private" => {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix.strip_prefix("olean").expect("olean companion"));
+            PathBuf::from(name)
+        }
+        _ => path.with_extension(suffix),
+    }
+}
+
+/// The Lean front door shares Lake's bounded, rollback-capable family writer.
+/// Metadata may have a separate destination or be the only requested artifact.
+/// The requested file names never change the checked module's logical name.
+pub(super) fn publish_lean_artifacts(
+    artifact: Option<fln::source_check::modules::SourceModuleArtifact>,
+    olean: Option<&Path>,
+    metadata: Option<(&Path, Vec<u8>)>,
+) -> Result<(), MultiplexerOutput> {
+    let publish = || -> Result<(), Failure> {
+        let family = match (artifact, olean) {
+            (Some(mut artifact), Some(_)) => {
+                let mut limits = fln::source_check::modules::SourceModuleIrLimits::new(
+                    fln::EngineExecutionLimits::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
+                );
+                limits.writer.container.max_bytes = MAX_ARTIFACT_BYTES as u64;
+                let compiled = artifact.compile_ir(limits).map_err(|error| {
+                    let (class, authority, _) = error.disposition();
+                    Failure {
+                        class,
+                        authority,
+                        detail: error.to_string(),
+                    }
+                })?;
+                let ir = match compiled {
+                    Outcome::Complete(encoded) => encoded.bytes,
+                    Outcome::Inconclusive(reason) => {
+                        return Err(Failure::new(
+                            "inconclusive",
+                            format!("module IR compilation exhausted its resources: {reason:?}"),
+                        ));
+                    }
+                    Outcome::InternalFault(fault) => {
+                        return Err(Failure::new(
+                            "internal-fault",
+                            format!("module IR compilation faulted: {fault:?}"),
+                        ));
+                    }
+                };
+                Some(ModuleArtifacts {
+                    exported: artifact.bytes,
+                    companions: artifact.companions.map(|parts| CompanionArtifacts {
+                        server: parts.server,
+                        private: parts.private,
+                    }),
+                    ir: Some(ir),
+                    ilean: None,
+                })
+            }
+            (None, None) => None,
+            _ => {
+                return Err(Failure::new(
+                    "internal-fault",
+                    "Lean logical artifact and output destination disagree",
+                ));
+            }
+        };
+        let mut outputs = Vec::new();
+        let mut public_root = None;
+        let mut unreplaced = Vec::new();
+        if let (Some(family), Some(path)) = (&family, olean) {
+            let (root, path) = lean_output_destination(path)?;
+            for (suffix, bytes) in family.parts() {
+                let output = PublicationOutput {
+                    root: root.clone(),
+                    directory: root.clone(),
+                    path: artifact_part_path(&path, suffix),
+                    bytes,
+                };
+                if suffix == "olean" {
+                    public_root = Some(output);
+                } else {
+                    outputs.push(output);
+                }
+            }
+            for suffix in ["ir", "ilean", "olean.server", "olean.private"] {
+                unreplaced.push((root.clone(), artifact_part_path(&path, suffix)));
+            }
+        }
+        if let Some((path, bytes)) = &metadata {
+            let (root, path) = lean_output_destination(path)?;
+            outputs.push(PublicationOutput {
+                root: root.clone(),
+                directory: root,
+                path,
+                bytes,
+            });
+        }
+        // Install separately named metadata before the family's public root.
+        outputs.extend(public_root);
+        if outputs.is_empty() {
+            return Err(Failure::new(
+                "internal-fault",
+                "Lean artifact publication has no outputs",
+            ));
+        }
+        publish_prepared_paths_with(&outputs, &unreplaced, fln::publish_file_atomic)?;
+        Ok(())
+    };
+    publish().map_err(|error| error.render_as(false, "fln.lean-compile/1", "lean"))
+}
+
+fn lean_output_destination(path: &Path) -> Result<(PathBuf, PathBuf), Failure> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let root = std::fs::canonicalize(parent).map_err(|error| Failure::io(parent, error))?;
+    let file = path
+        .file_name()
+        .ok_or_else(|| Failure::input("output path has no file name"))?;
+    let output = root.join(file);
+    Ok((root, output))
+}
+
 struct Compilation {
     artifacts: BTreeMap<Name, ModuleArtifacts>,
     elaborated_modules: usize,
@@ -1021,6 +1147,66 @@ fn publish_with(
 fn publish_locations_with(
     artifacts: &BTreeMap<Name, ModuleArtifacts>,
     destinations: &BTreeMap<Name, (PathBuf, PathBuf)>,
+    write: impl FnMut(&[u8], &Path) -> std::io::Result<()>,
+) -> Result<Vec<PathBuf>, Failure> {
+    let mut paths = BTreeMap::new();
+    for name in artifacts.keys() {
+        let (root, directory) = destinations.get(name).ok_or_else(|| {
+            Failure::new("internal-fault", "built module has no output destination")
+        })?;
+        paths.insert(
+            name.clone(),
+            (
+                root.clone(),
+                directory.clone(),
+                directory
+                    .join(source_import_relative_path(name)?)
+                    .with_extension("olean"),
+            ),
+        );
+    }
+    publish_artifact_paths_with(artifacts, &paths, write)
+}
+
+fn publish_artifact_paths_with(
+    artifacts: &BTreeMap<Name, ModuleArtifacts>,
+    destinations: &BTreeMap<Name, (PathBuf, PathBuf, PathBuf)>,
+    write: impl FnMut(&[u8], &Path) -> std::io::Result<()>,
+) -> Result<Vec<PathBuf>, Failure> {
+    let mut outputs = Vec::new();
+    let mut unreplaced = Vec::new();
+    for (name, family) in artifacts {
+        let (root, directory, path) = destinations.get(name).ok_or_else(|| {
+            Failure::new("internal-fault", "built module has no output destination")
+        })?;
+        for (suffix, bytes) in family.parts() {
+            outputs.push(PublicationOutput {
+                root: root.clone(),
+                directory: directory.clone(),
+                path: artifact_part_path(path, suffix),
+                bytes,
+            });
+        }
+        for suffix in ["ir", "ilean", "olean.server", "olean.private"] {
+            unreplaced.push((root.clone(), artifact_part_path(path, suffix)));
+        }
+    }
+    publish_prepared_paths_with(&outputs, &unreplaced, write)
+}
+
+struct PublicationOutput<'a> {
+    root: PathBuf,
+    directory: PathBuf,
+    path: PathBuf,
+    bytes: &'a [u8],
+}
+
+/// Publish prepared bytes at their exact requested paths. Both Lake's
+/// conventional families and Lean's separately named editor output use the
+/// same lock ordering, aggregate bounds, old-byte snapshots and rollback.
+fn publish_prepared_paths_with(
+    requested: &[PublicationOutput<'_>],
+    possible_companions: &[(PathBuf, PathBuf)],
     mut write: impl FnMut(&[u8], &Path) -> std::io::Result<()>,
 ) -> Result<Vec<PathBuf>, Failure> {
     struct BuildLock {
@@ -1035,23 +1221,45 @@ fn publish_locations_with(
         }
     }
     let mut directories = BTreeMap::new();
-    for name in artifacts.keys() {
-        let (root, directory) = destinations.get(name).ok_or_else(|| {
-            Failure::new("internal-fault", "built module has no output destination")
-        })?;
-        check_path(root, directory, true)?;
-        if let Some(previous) = directories.insert(directory, root)
-            && previous != root
+    let mut output_paths = BTreeSet::new();
+    let mut artifact_bytes = 0usize;
+    for output in requested {
+        check_path(&output.root, &output.directory, true)?;
+        if let Some(previous) = directories.insert(&output.directory, &output.root)
+            && previous != &output.root
         {
             return Err(Failure::input(format!(
                 "multiple packages share build directory {}",
-                directory.display(),
+                output.directory.display(),
             )));
         }
+        if !output_paths.insert(output.path.clone()) {
+            return Err(Failure::input(format!(
+                "multiple modules publish the same artifact {}",
+                output.path.display(),
+            )));
+        }
+        artifact_bytes = artifact_bytes
+            .checked_add(output.bytes.len())
+            .filter(|total| *total <= MAX_ARTIFACT_BYTES)
+            .ok_or_else(|| {
+                Failure::new("resource", "aggregate module artifact bytes exceed 64 MiB")
+            })?;
     }
-    // Deterministic lock order also covers separate invocations whose root and
-    // dependency roles are reversed. A failed acquisition releases prior locks
-    // before any artifact replacement; a crash during writes retains them all.
+    // A caller-selected output must never replace any publisher's lock.
+    // Otherwise successful lock cleanup would remove the new artifact.
+    for output in requested {
+        if directories
+            .keys()
+            .any(|directory| output.path == directory.join(".fln-olean-build.lock"))
+        {
+            return Err(Failure::input(
+                "module output conflicts with a publisher lock",
+            ));
+        }
+    }
+    // Deterministic lock order covers separately named metadata, separate
+    // invocations and packages whose root/dependency roles are reversed.
     let mut locks = Vec::new();
     for &directory in directories.keys() {
         std::fs::create_dir_all(directory).map_err(|error| Failure::io(directory, error))?;
@@ -1067,66 +1275,51 @@ fn publish_locations_with(
             release: true,
         });
     }
-    let mut outputs = Vec::new();
-    let mut output_paths = BTreeSet::new();
-    let mut previous_bytes = 0usize;
-    // All source checks, encodings and output preflights precede publication.
-    for (name, family) in artifacts {
-        let (root, directory) = destinations
-            .get(name)
-            .expect("every output destination was checked before locking");
-        let mut relative = source_import_relative_path(name)?;
-        relative.set_extension("olean");
-        let path = directory.join(relative);
-        // Never leave an old executable or implementation companion next to a
-        // new public root. Every existing family member must be regenerated.
-        for suffix in ["ir", "ilean", "olean.server", "olean.private"] {
-            if family.parts().any(|(part, _)| part == suffix) {
-                continue;
-            }
-            let existing = path.with_extension(suffix);
-            check_path(root, &existing, true)?;
-            match std::fs::symlink_metadata(&existing) {
-                Ok(_) => {
-                    return Err(Failure::unsupported(format!(
-                        "existing artifact {} requires coordinated replacement",
-                        existing.display()
-                    )));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(Failure::io(&existing, error)),
-            }
+    // Never leave a previous companion beside a newly published public root.
+    // A separate -i path replaces the adjacent .ilean only when it actually
+    // names that file; the existence of metadata elsewhere cannot excuse it.
+    for (root, path) in possible_companions {
+        if output_paths.contains(path) {
+            continue;
         }
-        for (suffix, bytes) in family.parts() {
-            let path = path.with_extension(suffix);
-            if !output_paths.insert(path.clone()) {
-                return Err(Failure::input(format!(
-                    "multiple modules publish the same artifact {}",
-                    path.display(),
+        check_path(root, path, true)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                return Err(Failure::unsupported(format!(
+                    "existing artifact {} requires coordinated replacement",
+                    path.display()
                 )));
             }
-            check_path(root, &path, true)?;
-            let previous = match std::fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_file() => {
-                    let old = read_bounded(
-                        &path,
-                        MAX_ARTIFACT_BYTES - previous_bytes,
-                        "previous Lake artifact",
-                    )?;
-                    previous_bytes += old.len();
-                    Some(old)
-                }
-                Ok(_) => {
-                    return Err(Failure::input(format!(
-                        "output is not a regular file: {}",
-                        path.display()
-                    )));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(Failure::io(&path, error)),
-            };
-            outputs.push((path, bytes, previous));
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Failure::io(path, error)),
         }
+    }
+    let mut outputs = Vec::new();
+    let mut previous_bytes = 0usize;
+    // All source checks, encodings and output preflights precede publication.
+    for output in requested {
+        let path = &output.path;
+        check_path(&output.root, path, true)?;
+        let previous = match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => {
+                let old = read_bounded(
+                    path,
+                    MAX_ARTIFACT_BYTES - previous_bytes,
+                    "previous module artifact",
+                )?;
+                previous_bytes += old.len();
+                Some(old)
+            }
+            Ok(_) => {
+                return Err(Failure::input(format!(
+                    "output is not a regular file: {}",
+                    path.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(Failure::io(path, error)),
+        };
+        outputs.push((path, output.bytes, previous));
     }
     // Once replacements begin, an unwind must leave the same incomplete-build
     // marker as a crash. Only completion or a complete rollback releases it.
@@ -1180,7 +1373,10 @@ fn publish_locations_with(
     for lock in &mut locks {
         lock.release = true;
     }
-    Ok(outputs.into_iter().map(|(path, _, _)| path).collect())
+    Ok(outputs
+        .into_iter()
+        .map(|(path, _, _)| path.clone())
+        .collect())
 }
 
 fn load_configuration(
@@ -1253,6 +1449,63 @@ fn load_configuration(
     })
 }
 
+/// Cancellation and artifact publication share one admission point. Once the
+/// publication transaction starts, it must finish or roll back and report its
+/// actual result; cancelling the region can no longer discard that result.
+#[derive(Default)]
+struct BuildPublication {
+    state: std::sync::atomic::AtomicU8,
+}
+
+impl BuildPublication {
+    const PENDING: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const PUBLISHING: u8 = 2;
+
+    /// Return true only when cancellation wins against publication.
+    fn request_cancel(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.state
+            .compare_exchange(
+                Self::PENDING,
+                Self::CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn publish_with(
+        &self,
+        artifacts: &BTreeMap<Name, ModuleArtifacts>,
+        destinations: &BTreeMap<Name, (PathBuf, PathBuf)>,
+        write: impl FnMut(&[u8], &Path) -> std::io::Result<()>,
+    ) -> Result<Vec<PathBuf>, Failure> {
+        use std::sync::atomic::Ordering;
+        match self.state.compare_exchange(
+            Self::PENDING,
+            Self::PUBLISHING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => publish_locations_with(artifacts, destinations, write),
+            Err(Self::CANCELLED) => Err(Failure::new(
+                "cancelled",
+                "module build cancelled before artifact publication",
+            )),
+            Err(_) => Err(Failure::new(
+                "internal-fault",
+                "module build attempted artifact publication more than once",
+            )),
+        }
+    }
+}
+
+struct BuildControl<'a> {
+    cancellation: Option<&'a dyn fln::CancellationProbe>,
+    publication: &'a BuildPublication,
+}
+
 fn build(
     directory: PathBuf,
     targets: Vec<String>,
@@ -1260,8 +1513,9 @@ fn build(
     jobs: std::num::NonZeroUsize,
     posture: ImportPosture,
     command: BuildCommand,
-    cancellation: Option<&dyn fln::CancellationProbe>,
+    control: BuildControl<'_>,
 ) -> Result<MultiplexerOutput, Failure> {
+    let cancellation = control.cancellation;
     if cancellation.is_some_and(fln::CancellationProbe::is_cancelled) {
         return Err(Failure::new(
             "cancelled",
@@ -1338,7 +1592,10 @@ fn build(
     };
     let requested = requested_outputs(&plan, &artifacts, &destinations)?;
     sources.verify_configurations()?;
-    let paths = publish_locations_with(&artifacts, &destinations, fln::publish_file_atomic)?;
+    let paths =
+        control
+            .publication
+            .publish_with(&artifacts, &destinations, fln::publish_file_atomic)?;
     let snapshot = record_snapshot(
         &root,
         &config,
@@ -1697,6 +1954,8 @@ pub(crate) fn run_in_asupersync_region(
         let (active_regions, _) = counters.on_region_opened();
         let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task_cancel = std::sync::Arc::clone(&cancel_flag);
+        let publication = std::sync::Arc::new(BuildPublication::default());
+        let task_publication = std::sync::Arc::clone(&publication);
         let started_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task_started = std::sync::Arc::clone(&started_flag);
         let live_tasks = counters.on_task_spawned();
@@ -1726,7 +1985,10 @@ pub(crate) fn run_in_asupersync_region(
                 jobs,
                 posture,
                 command,
-                Some(&probe),
+                BuildControl {
+                    cancellation: Some(&probe),
+                    publication: &task_publication,
+                },
             )
         }) {
             Ok(task) => task,
@@ -1757,6 +2019,7 @@ pub(crate) fn run_in_asupersync_region(
         };
 
         let mut cancel_requested = false;
+        let mut cancellation_too_late = false;
         let join_outcome = if let Some(ref mut rx) = cancel_rx {
             let mut join_fut = std::pin::pin!(task.join(&root_cx));
             let mut cancel_fut = std::pin::pin!(rx.recv(&root_cx));
@@ -1775,11 +2038,18 @@ pub(crate) fn run_in_asupersync_region(
             match raced {
                 Some(res) => res,
                 None => {
-                    cancel_requested = true;
-                    cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                    let _ = child.cancel(crate::runtime_plane::cancel_reason(
-                        "lake build cancelled by caller",
-                    ));
+                    if publication.request_cancel() {
+                        cancel_requested = true;
+                        cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let _ = child.cancel(crate::runtime_plane::cancel_reason(
+                            "lake build cancelled by caller",
+                        ));
+                    } else {
+                        // Publication has committed to the existing all-package
+                        // write/rollback transaction. Keep the child alive and
+                        // return its real outcome, including any I/O failure.
+                        cancellation_too_late = true;
+                    }
                     join_fut.await
                 }
             }
@@ -1825,6 +2095,11 @@ pub(crate) fn run_in_asupersync_region(
             ));
         }
 
+        let completion_cancellation = if cancellation_too_late {
+            "too_late_publication"
+        } else {
+            "none"
+        };
         match join_outcome {
             Ok(Ok(output)) => {
                 sink.record(crate::runtime_plane::RuntimeEvent {
@@ -1835,7 +2110,7 @@ pub(crate) fn run_in_asupersync_region(
                     version: None,
                     generation,
                     region_id,
-                    cancellation_outcome: "none",
+                    cancellation_outcome: completion_cancellation,
                     cache_hit: None,
                     active_regions,
                     live_tasks,
@@ -1856,7 +2131,7 @@ pub(crate) fn run_in_asupersync_region(
                     cancellation_outcome: if error.class == "cancelled" {
                         "cancelled_active"
                     } else {
-                        "none"
+                        completion_cancellation
                     },
                     cache_hit: None,
                     active_regions,
@@ -1875,7 +2150,7 @@ pub(crate) fn run_in_asupersync_region(
                     version: None,
                     generation,
                     region_id,
-                    cancellation_outcome: "none",
+                    cancellation_outcome: completion_cancellation,
                     cache_hit: None,
                     active_regions,
                     live_tasks,
@@ -1963,6 +2238,90 @@ mod publication_tests {
             ir: None,
             ilean: None,
         }
+    }
+
+    #[test]
+    fn cancellation_before_publication_preserves_outputs_on_build_and_query() {
+        let directory = Directory::new();
+        let module = Name::from_components(["A"]);
+        let old = family("old");
+        for (part, bytes) in old.parts() {
+            std::fs::write(directory.0.join("A").with_extension(part), bytes).unwrap();
+        }
+        let destinations =
+            BTreeMap::from([(module.clone(), (directory.0.clone(), directory.0.clone()))]);
+        let artifacts = BTreeMap::from([(module, family("new"))]);
+        let publication = BuildPublication::default();
+        assert!(publication.request_cancel());
+        let mut writes = 0;
+        for command in [BuildCommand::Build, BuildCommand::Query] {
+            let error = publication
+                .publish_with(&artifacts, &destinations, |bytes, path| {
+                    writes += 1;
+                    fln::publish_file_atomic(bytes, path)
+                })
+                .unwrap_err();
+            assert_eq!(error.class, "cancelled");
+            let output = command.failure(error, true);
+            assert_eq!(output.exit_code, 3);
+            assert!(output.stdout.is_empty());
+            for field in [
+                "\"status\":\"inconclusive\"",
+                "\"class\":\"cancelled\"",
+                "\"authority\":false",
+            ] {
+                assert!(output.stderr.contains(field), "{}", output.stderr);
+            }
+        }
+        assert_eq!(writes, 0);
+        for (part, bytes) in old.parts() {
+            assert_eq!(
+                std::fs::read(directory.0.join("A").with_extension(part)).unwrap(),
+                bytes,
+            );
+        }
+        assert!(!directory.0.join(".fln-olean-build.lock").exists());
+    }
+
+    #[test]
+    fn cancellation_during_publication_cannot_discard_the_completed_family() {
+        let directory = Directory::new();
+        let artifacts = BTreeMap::from([
+            (Name::from_components(["A"]), family("new A")),
+            (Name::from_components(["B"]), family("new B")),
+        ]);
+        let destinations = artifacts
+            .keys()
+            .map(|name| (name.clone(), (directory.0.clone(), directory.0.clone())))
+            .collect();
+        let publication = BuildPublication::default();
+        let mut cancellation_attempted = false;
+        let paths = publication
+            .publish_with(&artifacts, &destinations, |bytes, path| {
+                if !cancellation_attempted {
+                    cancellation_attempted = true;
+                    assert!(!publication.request_cancel());
+                }
+                fln::publish_file_atomic(bytes, path)
+            })
+            .unwrap_or_else(|error| panic!("{}", error.detail));
+        assert!(cancellation_attempted);
+        assert_eq!(paths.len(), 6);
+        for (name, artifact) in &artifacts {
+            for (part, bytes) in artifact.parts() {
+                assert_eq!(
+                    std::fs::read(
+                        directory
+                            .0
+                            .join(name.to_display_string())
+                            .with_extension(part)
+                    )
+                    .unwrap(),
+                    bytes,
+                );
+            }
+        }
+        assert!(!directory.0.join(".fln-olean-build.lock").exists());
     }
 
     #[test]
@@ -2063,19 +2422,23 @@ mod publication_tests {
         ]);
         let artifacts = BTreeMap::from([(a, family("new A")), (b, family("new B"))]);
         let mut failed = false;
-        let error = publish_locations_with(&artifacts, &destinations, |bytes, path| {
-            for root in [&first, &second] {
-                assert!(root.join(".fln-olean-build.lock").is_file());
-            }
-            fln::publish_file_atomic(bytes, path)?;
-            if path == second.join("B.olean") && !failed {
-                failed = true;
-                return Err(std::io::Error::other("failure after dependent publication"));
-            }
-            Ok(())
-        })
-        .unwrap_err();
+        let publication = BuildPublication::default();
+        let error = publication
+            .publish_with(&artifacts, &destinations, |bytes, path| {
+                for root in [&first, &second] {
+                    assert!(root.join(".fln-olean-build.lock").is_file());
+                }
+                fln::publish_file_atomic(bytes, path)?;
+                if path == second.join("B.olean") && !failed {
+                    failed = true;
+                    assert!(!publication.request_cancel());
+                    return Err(std::io::Error::other("failure after dependent publication"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
         assert!(failed);
+        assert_eq!(error.class, "io");
         assert!(
             error.detail.contains("failure after dependent publication"),
             "{}",
@@ -2286,6 +2649,56 @@ mod publication_tests {
                 std::fs::read(directory.0.join("A.olean").with_extension(part)).unwrap(),
                 bytes,
             );
+        }
+    }
+
+    #[test]
+    fn separately_named_editor_output_rolls_back_across_directories() {
+        let directory = Directory::new();
+        let editor = directory.0.join("editor");
+        std::fs::create_dir(&editor).unwrap();
+        let public = directory.0.join("A.olean");
+        let metadata = editor.join("different-name.ilean");
+        std::fs::write(&public, b"old public").unwrap();
+        std::fs::write(&metadata, b"old editor").unwrap();
+        let outputs = [
+            PublicationOutput {
+                root: editor.clone(),
+                directory: editor.clone(),
+                path: metadata.clone(),
+                bytes: b"new editor",
+            },
+            PublicationOutput {
+                root: directory.0.clone(),
+                directory: directory.0.clone(),
+                path: public.clone(),
+                bytes: b"new public",
+            },
+        ];
+        let mut failed = false;
+        let error = publish_prepared_paths_with(&outputs, &[], |bytes, path| {
+            for root in [&directory.0, &editor] {
+                assert!(root.join(".fln-olean-build.lock").is_file());
+            }
+            fln::publish_file_atomic(bytes, path)?;
+            if path == public && !failed {
+                failed = true;
+                assert_eq!(std::fs::read(&metadata)?, b"new editor");
+                return Err(std::io::Error::other("failure after public publication"));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(failed);
+        assert!(
+            !error.detail.contains("rollback failed"),
+            "{}",
+            error.detail
+        );
+        assert_eq!(std::fs::read(&public).unwrap(), b"old public");
+        assert_eq!(std::fs::read(&metadata).unwrap(), b"old editor");
+        for root in [&directory.0, &editor] {
+            assert!(!root.join(".fln-olean-build.lock").exists());
         }
     }
 

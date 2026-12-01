@@ -5,7 +5,9 @@
 //! grammar of the commands after them, as at the pin. [`SourceGrammar`] keeps that state for one
 //! file: the paths enter it around every parse ([`SourceGrammar::enter`]), advance it on every
 //! scope command ([`SourceGrammar::observe`]), and hand it every command first
-//! ([`SourceGrammar::declare`]), which registers a syntax-declaring one in place of admitting it.
+//! ([`SourceGrammar::declare`]). Explicitly named syntax and parser abbreviations
+//! also produce ordinary checked parser data when the imported algebra is available.
+//!
 //! Native source module boundaries record exact descriptions and quoted templates in an
 //! ordered environment journal. Import replay reconstructs a fresh grammar from only the
 //! module's predecessors; local declarations and scope activation never become exports.
@@ -42,20 +44,27 @@
 //! reach the elaborator unexpanded, and terms the hand grammar reads, such as `{}`, would become
 //! the pin's `choice` between a notation and a structure instance.
 
-use crate::Engine;
-use crate::EngineExecutionError;
-use crate::Environment;
+use crate::{
+    DeclarationBatchAdmission, Engine, EngineAdmissionLimits, EngineExecutionError, Environment,
+    Outcome,
+};
 use fln_core::name::Name;
+use fln_core::options::KVMap;
 use fln_elab::source::scope::SourceScope;
 use fln_parse::command_scope::ScopeCommand;
 use fln_parse::extensions::{
     FileGrammar, GrammarDeclarationError, NotationRule, TemplateSnapshot, with_grammar,
 };
 use fln_syntax::tree::Syntax;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+mod declarations;
+mod export;
+mod ir;
 mod journal;
+pub(in crate::source_check) use ir::{Limits as ParserIrLimits, compile_module_parser_ir};
+pub(in crate::source_check) use journal::artifacts::{artifact_export, supports_artifact_journal};
 mod quotation_scope;
 use quotation_scope::preresolve;
 
@@ -117,15 +126,24 @@ pub(crate) struct SourceGrammar {
     rule_sources: BTreeMap<Name, Arc<[u8]>>,
     macro_warnings: Vec<crate::unused_variables::UnusedBinder>,
     declared_command: Option<fln_parse::ParsedSourceCommand>,
+    declared_parser: Option<Arc<fln_parse::extensions::SyntaxDecl>>,
+    /// Exact public meta parser names from checked native module journals and
+    /// this file's declarations. An arbitrary ParserDescr axiom is not a parser.
+    meta_parsers: BTreeSet<Name>,
     module_system: bool,
     /// The pin's ordinary header imports Init in both runtime and meta phases.
-    /// Explicit meta imports remain a separate, unsupported source capability.
+    /// Local quoted expansions still require that context; pure parser data
+    /// validates its own checked algebra without executing MacroM code.
     implicit_init: bool,
     /// Header-only preflight has no declaration world. Every checking path
     /// records the result from its actual imported environment and consults it
     /// only when a local grammar declaration is encountered.
     local_prerequisites: Option<Result<(), EngineExecutionError>>,
     declared_syntax: bool,
+    /// Every generated declaration must have a checked body and parser metadata
+    /// before this file can publish physical artifacts. Local grammar still has
+    /// native-only companions and therefore leaves this flag false.
+    complete_parser_data: bool,
 }
 
 impl SourceGrammar {
@@ -139,10 +157,13 @@ impl SourceGrammar {
             rule_sources: BTreeMap::new(),
             macro_warnings: Vec::new(),
             declared_command: None,
+            declared_parser: None,
+            meta_parsers: BTreeSet::new(),
             module_system: false,
             implicit_init: true,
             local_prerequisites: None,
             declared_syntax: false,
+            complete_parser_data: true,
         }
     }
 
@@ -170,7 +191,7 @@ impl SourceGrammar {
                 crate::imported_parsers::check_local_grammar_prerequisites(environment),
             );
         }
-        journal::load(environment, &mut grammar.file, module_system)?;
+        grammar.meta_parsers = journal::load(environment, &mut grammar.file, module_system)?;
         reserve_admitted_macro_scopes(environment, &mut grammar.file)?;
         Ok(grammar)
     }
@@ -235,10 +256,13 @@ impl SourceGrammar {
             rule_sources: BTreeMap::new(),
             macro_warnings: Vec::new(),
             declared_command: None,
+            declared_parser: None,
+            meta_parsers: BTreeSet::new(),
             module_system,
             implicit_init: !prelude,
             local_prerequisites: None,
             declared_syntax: false,
+            complete_parser_data: true,
         }
     }
 
@@ -246,6 +270,66 @@ impl SourceGrammar {
         EngineExecutionError::NotImplemented {
             feature: "native source grammar with module-system exports or without implicit Init meta imports",
         }
+    }
+
+    fn is_parser_declaration(syntax: &Syntax) -> bool {
+        ["syntax", "syntaxAbbrev"].iter().any(|leaf| {
+            syntax.kind() == Some(&Name::from_components(["Lean", "Parser", "Command", leaf]))
+        })
+    }
+
+    /// Parser-only exports have no generated MacroM code or category value.
+    /// Those companions need their own checked declarations before publication.
+    fn check_module_export(
+        module: &fln_parse::extensions::NativeSyntaxModule,
+    ) -> Result<(), EngineExecutionError> {
+        if !module.categories.is_empty()
+            || !module.rules.is_empty()
+            || !module.rule_scopes.is_empty()
+        {
+            return Err(Self::module_phase_refusal());
+        }
+        Ok(())
+    }
+
+    fn parser_data_error(feature: &'static str) -> EngineExecutionError {
+        if feature.ends_with("past the budget") {
+            EngineExecutionError::ImportedMacro {
+                disposition: ("resource", false, 3),
+                message: format!("source parser data: {feature}"),
+            }
+        } else {
+            EngineExecutionError::NotImplemented { feature }
+        }
+    }
+
+    /// The active parser expands abbreviations for execution. A generated
+    /// module declaration must retain the pin's constant reference, so its
+    /// admitted body and exported dependency checks see the exact alias.
+    fn parser_declaration(
+        &self,
+        declaration: &Arc<fln_parse::extensions::SyntaxDecl>,
+    ) -> Result<Arc<fln_parse::extensions::SyntaxDecl>, EngineExecutionError> {
+        if !self.module_system {
+            return Ok(Arc::clone(declaration));
+        }
+        self.file
+            .preserve_parser_references(declaration)
+            .map(Arc::new)
+            .map_err(Self::parser_data_error)
+    }
+
+    fn module_descriptions(
+        &self,
+        mut module: fln_parse::extensions::NativeSyntaxModule,
+    ) -> Result<fln_parse::extensions::NativeSyntaxModule, EngineExecutionError> {
+        if self.module_system {
+            for declaration in &mut module.declarations {
+                *declaration = self.parser_declaration(declaration)?;
+            }
+            Self::check_module_export(&module)?;
+        }
+        Ok(module)
     }
 
     /// `visibility.ofAttrKind` makes these declarations private meta definitions
@@ -281,13 +365,22 @@ impl SourceGrammar {
     pub(crate) fn import_native(
         &mut self,
         module: &fln_parse::extensions::NativeSyntaxModule,
+        module_system: bool,
     ) -> Result<(), EngineExecutionError> {
-        if self.module_system && !module.is_empty() {
+        if self.module_system && !module_system && !module.is_empty() {
             return Err(Self::module_phase_refusal());
+        }
+        if module_system {
+            Self::check_module_export(module)?;
         }
         self.file
             .import_native(module)
-            .map_err(|feature| EngineExecutionError::NotImplemented { feature })
+            .map_err(Self::parser_data_error)?;
+        if module_system {
+            self.meta_parsers
+                .extend(module.declarations.iter().map(|decl| decl.decl.clone()));
+        }
+        Ok(())
     }
 
     /// Install the receipt's exact parser projection before parsing this file.
@@ -318,10 +411,7 @@ impl SourceGrammar {
             .file
             .export_native()
             .map_err(|feature| EngineExecutionError::NotImplemented { feature })?;
-        if self.module_system && !exported.is_empty() {
-            return Err(Self::module_phase_refusal());
-        }
-        Ok(exported)
+        self.module_descriptions(exported)
     }
 
     /// Publish only at a successfully completed source-module boundary. The
@@ -334,8 +424,16 @@ impl SourceGrammar {
             .file
             .export_native_for_replay()
             .map_err(|feature| EngineExecutionError::NotImplemented { feature })?;
-        if self.module_system && !exported.is_empty() {
-            return Err(Self::module_phase_refusal());
+        let exported = self.module_descriptions(exported)?;
+        if self.module_system {
+            export::validate_module_parsers(environment, None, &exported)?;
+            return journal::publish_module(
+                environment,
+                &exported,
+                &self.rule_sources,
+                self.declared_syntax,
+                self.complete_parser_data,
+            );
         }
         journal::publish(
             environment,
@@ -344,6 +442,36 @@ impl SourceGrammar {
             self.declared_syntax,
             self.module_system,
         )
+    }
+
+    /// The public grammar is backed by this file's checked private bodies and
+    /// independently admitted public signatures. It carries no private body or
+    /// local activation; physical artifact support remains a separate gate.
+    pub(crate) fn record_public(
+        &self,
+        private: &Environment,
+        public: &Environment,
+    ) -> Result<Environment, EngineExecutionError> {
+        let exported = self
+            .file
+            .export_native_for_replay()
+            .map_err(|feature| EngineExecutionError::NotImplemented { feature })?;
+        let exported = self.module_descriptions(exported)?;
+        if !self.module_system {
+            return Err(Self::module_phase_refusal());
+        }
+        export::validate_module_parsers(private, Some(public), &exported)?;
+        journal::publish_module(
+            public,
+            &exported,
+            &self.rule_sources,
+            self.declared_syntax,
+            self.complete_parser_data,
+        )
+    }
+
+    pub(crate) fn exports_parser(&self) -> bool {
+        self.module_system && self.declared_parser.is_some()
     }
 
     pub(crate) fn extend_scopes(&self, scopes: &mut super::scopes::Scopes) {
@@ -390,16 +518,18 @@ impl SourceGrammar {
         self.file.apply(scope);
     }
 
-    /// Register `command` if it declares syntax: `Ok(true)` then, and the caller admits nothing
-    /// for it. `Ok(false)` for every other command (a parse refusal included: the caller's own
-    /// parse reports it). `resolve` says what a name names in the current scope ([`resolver`]).
+    /// Register `command` if it declares syntax: `Ok(true)` then, and the caller follows
+    /// with [`Self::admit_parser`] for any generated declaration. `Ok(false)` for every other
+    /// command (a parse refusal included: the caller's own parse reports it). `resolve` says what a name names in the current scope ([`resolver`]).
     pub(crate) fn declare(
         &mut self,
         command: &[u8],
         resolve: impl Fn(&Name) -> Resolution,
+        is_declared: impl Fn(&Name) -> bool,
     ) -> Result<bool, EngineExecutionError> {
         self.macro_warnings.clear();
         self.declared_command = None;
+        self.declared_parser = None;
         if !may_declare(command) {
             return Ok(false);
         }
@@ -415,20 +545,32 @@ impl SourceGrammar {
         if !declaring {
             return Ok(false);
         }
-        if self.module_system && (!self.implicit_init || !Self::is_local_declaration(syntax)) {
+        let public_parser =
+            Self::is_parser_declaration(syntax) && !Self::is_local_declaration(syntax);
+        if self.module_system
+            && !public_parser
+            && (!self.implicit_init || !Self::is_local_declaration(syntax))
+        {
             return Err(Self::module_phase_refusal());
         }
-        if let Some(prerequisites) = &self.local_prerequisites {
+        if !public_parser && let Some(prerequisites) = &self.local_prerequisites {
             prerequisites.clone()?;
         }
-        self.file
-            .try_declare_with_macro_pure(syntax, &|name| match resolve(name) {
-                Resolution::Global(resolved) => resolved == Name::from_components(["Pure", "pure"]),
-                Resolution::Unchecked => ["pure", "Pure.pure", "_root_.Pure.pure"]
-                    .into_iter()
-                    .any(|candidate| *name == Name::from_components(candidate.split('.'))),
-                _ => false,
-            })
+        let declaration = self
+            .file
+            .try_declare_with_macro_pure(
+                syntax,
+                &|name| match resolve(name) {
+                    Resolution::Global(resolved) => {
+                        resolved == Name::from_components(["Pure", "pure"])
+                    }
+                    Resolution::Unchecked => ["pure", "Pure.pure", "_root_.Pure.pure"]
+                        .into_iter()
+                        .any(|candidate| *name == Name::from_components(candidate.split('.'))),
+                    _ => false,
+                },
+                &is_declared,
+            )
             .map_err(|error| match error {
                 GrammarDeclarationError::DuplicateCategory(name) => {
                     EngineExecutionError::ScopeTransition {
@@ -438,14 +580,19 @@ impl SourceGrammar {
                         ),
                     }
                 }
+                GrammarDeclarationError::NameSearchLimit { limit } => {
+                    EngineExecutionError::SourceScopeLimit {
+                        resource: "syntax declaration name search",
+                        limit,
+                    }
+                }
                 GrammarDeclarationError::Unsupported(feature) => {
                     EngineExecutionError::NotImplemented { feature }
                 }
             })?;
         if self.module_system {
-            // Local registrations must leave no exported activation, including
-            // rules on inherited kinds. The generated private meta declarations
-            // are still absent, so `record` retains the artifact usage marker.
+            // Only parser data can leave a module. Local expansions must not
+            // turn a public parser into an unchecked exported macro function.
             self.export_native()?;
         }
         let macro_rules = syntax.kind()
@@ -486,8 +633,167 @@ impl SourceGrammar {
             self.rule_sources.insert(kind, Arc::clone(&source));
         }
         self.declared_syntax = true;
+        self.complete_parser_data &= public_parser;
+        // Notation, mixfix and macro commands also create an ordinary syntax
+        // declaration before installing their expansion. Its fresh name was
+        // chosen against this exact declaration world. Local syntax still
+        // needs private source aliases before it can publish logical names.
+        if !Self::is_local_declaration(syntax) {
+            self.declared_parser = declaration
+                .as_ref()
+                .map(|declaration| self.parser_declaration(declaration))
+                .transpose()?;
+            if self.module_system
+                && let Some(declaration) = &self.declared_parser
+            {
+                self.meta_parsers.insert(declaration.decl.clone());
+            }
+        }
         self.declared_command = Some(parsed);
         Ok(true)
+    }
+
+    /// Produce the checked logical definition behind a source syntax declaration.
+    /// Seed worlds without the parser algebra keep their native grammar path.
+    /// Module parsers require the actual checked algebra and explicit meta
+    /// provenance for parser references. Their caller publishes the public
+    /// signature only after this private implementation has passed admission.
+    pub(crate) fn admit_parser(
+        &self,
+        engine: &Engine,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        scope: &SourceScope,
+    ) -> Result<Outcome<Option<DeclarationBatchAdmission>>, EngineExecutionError> {
+        let Some(declaration) = &self.declared_parser else {
+            return Ok(Outcome::Complete(None));
+        };
+        if self.module_system && scope.expose_definitions {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "module parser declarations with inherited exposed-body visibility",
+            });
+        }
+        if !engine
+            .environment()
+            .contains(&Name::from_components(["Lean", "ParserDescr"]))
+        {
+            if self.module_system {
+                return Err(EngineExecutionError::NotImplemented {
+                    feature: "module parser declarations require the checked ParserDescr algebra",
+                });
+            }
+            return Ok(Outcome::Complete(None));
+        }
+        let Some(parsed) = &self.declared_command else {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "a generated parser must retain its declaring syntax",
+            });
+        };
+        let Syntax::Node { kind, args, .. } = parsed.syntax() else {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "a generated parser must come from a syntax command",
+            });
+        };
+        let abbreviation =
+            *kind == Name::from_components(["Lean", "Parser", "Command", "syntaxAbbrev"]);
+        if !abbreviation
+            && !matches!(args.get(1), Some(Syntax::Node { kind, args, .. })
+                if *kind == Name::from_components(["null"]) && args.is_empty())
+        {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "attributes on generated source parser declarations",
+            });
+        }
+        if abbreviation
+            && matches!(args.get(1), Some(Syntax::Node { args, .. })
+                if args.iter().any(|value| value.kind()
+                    == Some(&Name::from_components(["Lean", "Parser", "Command", "private"]))))
+        {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "private source parser abbreviations require private declaration aliases",
+            });
+        }
+        if self.module_system && abbreviation {
+            let explicitly_public = matches!(args.get(1), Some(Syntax::Node { args, .. })
+                if args.iter().any(|value| value.kind()
+                    == Some(&Name::from_components(["Lean", "Parser", "Command", "public"]))));
+            if !explicitly_public && !scope.public_declarations {
+                return Err(EngineExecutionError::NotImplemented {
+                    feature: "private module parser abbreviations require private declaration aliases",
+                });
+            }
+        }
+        let written = if !abbreviation {
+            match args.get(5) {
+                Some(Syntax::Node { args, .. }) => match args.as_slice() {
+                    [Syntax::Node { args, .. }] => args.get(3),
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            args.get(3)
+        };
+        let written = match written {
+            Some(Syntax::Ident { val, .. }) => val.clone(),
+            None if !abbreviation => {
+                // `elabSyntax` makes this generated identifier canonical.
+                // Preserve its already-qualified namespace while applying the
+                // same declaration and equation-name policy as a written name.
+                Name::from_components(["_root_"]).append_core(&declaration.decl)
+            }
+            _ => {
+                return Err(EngineExecutionError::UnexpectedPublication {
+                    detail: "a generated parser must retain its source name",
+                });
+            }
+        };
+        let mut public_scope = scope.clone();
+        public_scope.public_declarations = true;
+        let resolved = match crate::source_records::elaboration_outcome(
+            fln_elab::source::scope::generated_definition_name(
+                &written,
+                engine.environment(),
+                limits.kernel,
+                &public_scope,
+            ),
+        )? {
+            Outcome::Complete(name) => name,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        if resolved != declaration.decl {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "source parser naming that differs from its checked declaration scope",
+            });
+        }
+        let candidate = if self.module_system {
+            let module = fln_parse::extensions::NativeSyntaxModule {
+                declarations: vec![Arc::clone(declaration)],
+                ..Default::default()
+            };
+            if !export::parser_dependencies(&module)?.is_subset(&self.meta_parsers) {
+                return Err(EngineExecutionError::NotImplemented {
+                    feature: "module parser references require checked public meta parser provenance",
+                });
+            }
+            declarations::generate_with_meta(
+                declaration,
+                engine.environment(),
+                declarations::Limits::default(),
+                &self.meta_parsers,
+            )?
+        } else {
+            declarations::generate(
+                declaration,
+                engine.environment(),
+                declarations::Limits::default(),
+            )?
+        };
+        engine
+            .admit_declarations(&[candidate], options, limits)
+            .map(|outcome| outcome.map_complete(Some))
+            .map_err(EngineExecutionError::from)
     }
 
     /// The syntax just registered, parsed before it could change its own grammar. Linters

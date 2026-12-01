@@ -31,20 +31,34 @@ impl Preparation<'_> {
     /// their last use. Proof and type slots are erased in their checked
     /// contexts first; they carry no computed object across the ABI.
     ///
+    /// Return the deterministic first family reached by the interface itself.
+    /// A validated cache used only inside the body has the same private boxed
+    /// layout as ordinary native data; it does not require an exported cached
+    /// representation. Keep this result separate from the model store, which
+    /// later expression preparation also fills for private constructors,
+    /// getters and closures.
+    ///
     /// This follows the closed Const/arrow/metadata profile accepted by the
     /// source IR signature classifier. Other forms retain that classifier's
     /// ordinary refusal; this query grants no additional carrier support.
     pub(crate) fn track_source_abi_computed_fields(
         &mut self,
         input: &Expr,
-    ) -> Result<(), IngressError> {
+    ) -> Result<Option<Name>, IngressError> {
         let erased = self.erase_runtime_type(input)?;
         let mut pending = vec![&erased];
+        let mut first = None;
         while let Some(expression) = pending.pop() {
             self.tick()?;
             match expression.node() {
                 ExprNode::Const { name, .. } => {
-                    self.computed_family_for_type(name)?;
+                    if let Some(model) = self.computed_family_for_type(name)?
+                        && first
+                            .as_ref()
+                            .is_none_or(|previous| model.family.quick_cmp(previous).is_lt())
+                    {
+                        first = Some(model.family);
+                    }
                 }
                 ExprNode::ForallE {
                     binder_type, body, ..
@@ -59,25 +73,6 @@ impl Preparation<'_> {
                     pending.push(expr);
                 }
                 _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    /// Completed representation discovery, constructor/recursor lowering and
-    /// generated replacement selection all validate their computed family in
-    /// this store. Keep the deterministic first family as a conservative IR
-    /// capability requirement, even if later simplification removes its use.
-    pub(crate) fn used_computed_family(&mut self) -> Result<Option<Name>, IngressError> {
-        self.tick()?;
-        let mut first = None;
-        for family in self.computed_fields.families.keys() {
-            charge_catalog_node(&mut self.visited, self.limits)?;
-            if first
-                .as_ref()
-                .is_none_or(|previous| family.quick_cmp(previous).is_lt())
-            {
-                first = Some(family.clone());
             }
         }
         Ok(first)

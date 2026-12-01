@@ -11,13 +11,21 @@ pub(crate) enum Operation {
     CheckCanceled,
     Initializing,
     GetEnv,
+    MonoMsNow,
+    MonoNanosNow,
 }
 
 impl Operation {
     pub(crate) fn from_name(requested: &Name) -> Option<Self> {
-        [Self::CheckCanceled, Self::Initializing, Self::GetEnv]
-            .into_iter()
-            .find(|operation| requested == &operation.source_name())
+        [
+            Self::CheckCanceled,
+            Self::Initializing,
+            Self::GetEnv,
+            Self::MonoMsNow,
+            Self::MonoNanosNow,
+        ]
+        .into_iter()
+        .find(|operation| requested == &operation.source_name())
     }
 
     pub(crate) fn source_name(self) -> Name {
@@ -27,6 +35,8 @@ impl Operation {
                 Self::CheckCanceled => "checkCanceled",
                 Self::Initializing => "initializing",
                 Self::GetEnv => "getEnv",
+                Self::MonoMsNow => "monoMsNow",
+                Self::MonoNanosNow => "monoNanosNow",
             },
         ])
     }
@@ -45,9 +55,15 @@ impl Operation {
     pub(crate) fn result_type(self) -> Expr {
         if self == Self::GetEnv {
             Expr::app(constant("Option", vec![Level::zero()]), c("String"))
+        } else if self.is_clock() {
+            c("Nat")
         } else {
             c("Bool")
         }
+    }
+
+    pub(crate) fn is_clock(self) -> bool {
+        matches!(self, Self::MonoMsNow | Self::MonoNanosNow)
     }
 }
 
@@ -71,6 +87,8 @@ fn model(operation: Operation) -> ConstantInfo {
             constant("instInhabitedOption", vec![Level::zero()]),
             c("String"),
         )
+    } else if operation.is_clock() {
+        c("instInhabitedNat")
     } else {
         c("instInhabitedBool")
     };
@@ -132,7 +150,12 @@ pub(crate) fn primitive_matches(
         );
     }
     let mut comparison = Comparison { visited, limits };
-    if !comparison.declaration(environment, fln_elab::seed::bool_seed_declaration())? {
+    let result_model = if operation.is_clock() {
+        fln_elab::seed::nat_inductive_seed_declaration()
+    } else {
+        fln_elab::seed::bool_seed_declaration()
+    };
+    if !comparison.declaration(environment, result_model)? {
         return Err(IngressError::UnsupportedNode {
             kind: "native BaseIO extern does not match its complete checked contract",
         });

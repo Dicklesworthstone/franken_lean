@@ -863,6 +863,7 @@ impl Context {
                         proof: None,
                         priority: 1000,
                         reverse: false,
+                        post: true,
                         order,
                     }),
                     origin: Used::Decl { name, inv: false },
@@ -977,6 +978,7 @@ impl Context {
                     rule: SimpRule::Explicit(RewriteRule {
                         syntax: term,
                         reverse,
+                        post: true,
                         global: None,
                     }),
                     origin: Used::Stx(if reverse { format!("← {text}") } else { text }),
@@ -1017,6 +1019,7 @@ impl Context {
                         rule: SimpRule::Explicit(RewriteRule {
                             syntax: term,
                             reverse,
+                            post: true,
                             global: Some(name.clone()),
                         }),
                         origin: Used::Decl {
@@ -1264,7 +1267,7 @@ impl Context {
         if expr.has_expr_mvar() || expr.has_level_mvar() || expr.has_loose_bvars() {
             return refuse("an open term");
         }
-        self.simulated_pre(expr)?;
+        self.simulated_pre(simulation, expr)?;
         if let Some(next) = self.simulated_reduce_step(simulation, expr)? {
             let result = self.simulated_simp(simulation, &next)?;
             simulation.cache.insert(expr.clone(), result.clone());
@@ -1287,8 +1290,31 @@ impl Context {
         Ok(result)
     }
 
-    /// `pre`: no pre theorem is in the fragment; a pre procedure's head or a matcher stops it.
-    fn simulated_pre(&mut self, expr: &Expr) -> Result<(), NatDefinitionElabError> {
+    /// Pre theorems are outside the suggestion model. Refuse only at nodes
+    /// their keys admit, so an unrelated imported pre rule does not disable
+    /// suggestions throughout the environment.
+    fn simulated_pre(
+        &mut self,
+        simulation: &Simulation<'_>,
+        expr: &Expr,
+    ) -> Result<(), NatDefinitionElabError> {
+        if simulation
+            .candidates
+            .iter()
+            .any(|candidate| !candidate.rule.post())
+        {
+            let index = self.simp_root_index(expr)?;
+            if simulation.candidates.iter().any(|candidate| {
+                !candidate.rule.post()
+                    && self.simp_rule_admitted(
+                        &candidate.rule,
+                        index.as_ref(),
+                        SimpKeySide::Rewrite,
+                    )
+            }) {
+                return refuse("a pre-order theorem at this node");
+            }
+        }
         let Some(name) = head_name(expr) else {
             return Ok(());
         };
@@ -1753,7 +1779,8 @@ impl Context {
             // default set is thousands of rules at every node.
             let skipped = {
                 let candidate = &simulation.candidates[position];
-                matches!((&candidate.rule, &simulation.excluded),
+                !candidate.rule.post()
+                    || matches!((&candidate.rule, &simulation.excluded),
                     (SimpRule::Local(id), Some(excluded)) if id == excluded)
                     || !self.simp_rule_admitted(
                         &candidate.rule,

@@ -654,13 +654,244 @@ partial def persistentText (n : Nat) (text : String) : String :=
 }
 
 #[test]
+fn recursive_natural_operations_preserve_the_pins_reduced_argument_rules() {
+    // ConstantFold.arithmeticFolders precedes ReduceArity. These pairs separate
+    // mathematical identities from the exact rewrites the pin actually makes.
+    let cases = [
+        ("divideIdentity", "ignored / 1", true),
+        ("divideZero", "ignored / 0", false),
+        ("dividePower", "ignored / 2", false),
+        ("divideWidePower", "ignored / 18446744073709551616", false),
+        ("divideWideOther", "ignored / 18446744073709551617", false),
+        ("moduloZero", "ignored % 0", false),
+        ("moduloOne", "ignored % 1", false),
+        ("maskZero", "ignored &&& 0", true),
+        ("maskZeroLeft", "0 &&& ignored", true),
+        ("maskOne", "ignored &&& 1", false),
+        ("orZero", "ignored ||| 0", true),
+        ("orZeroLeft", "0 ||| ignored", true),
+        ("xorZero", "ignored ^^^ 0", true),
+        ("xorZeroLeft", "0 ^^^ ignored", true),
+        ("leftZero", "ignored <<< 0", true),
+        ("rightZero", "ignored >>> 0", true),
+        ("zeroLeft", "0 <<< ignored", false),
+        ("zeroRight", "0 >>> ignored", false),
+        ("foldDivideZero", "Nat.div 42 0", true),
+        ("foldMask", "Nat.land 42 15", true),
+        ("foldOr", "Nat.lor 40 2", true),
+        ("foldXor", "Nat.xor 40 2", true),
+        ("foldShift127", "Nat.shiftLeft 1 127", true),
+        ("foldRight128", "Nat.shiftRight 42 128", true),
+    ];
+    let mut source = String::new();
+    for (label, operation, _) in cases {
+        source.push_str(&format!(
+            "partial def {label} (n ignored : Nat) : Nat :=\n  \
+             if n == 0 then 7 else {label} (n - 1) ({operation})\n"
+        ));
+    }
+    let engine = checked(&source);
+    let before = engine.environment().clone();
+    for (label, _, reduced) in cases {
+        let module = export(&engine, label)
+            .unwrap_or_else(|error| panic!("{label}: {error:?}"))
+            .into_complete()
+            .unwrap();
+        assert_eq!(
+            module
+                .decls
+                .iter()
+                .any(|decl| decl.name() == &Name::str(name(label), "_redArg")),
+            reduced,
+            "ReduceArity for {label}"
+        );
+        assert_eq!(engine.environment(), &before);
+    }
+}
+
+#[test]
+fn recursive_natural_ir_replays_zero_divisors_and_large_operands_exactly() {
+    use crate::imported_ir::{self, EntryArgument, VerifiedPartition};
+
+    let operations = [
+        ("divide", "/"),
+        ("remainder", "%"),
+        ("mask", "&&&"),
+        ("bitsOr", "|||"),
+        ("bitsXor", "^^^"),
+        ("shiftLeft", "<<<"),
+        ("shiftRight", ">>>"),
+    ];
+    let mut source = String::new();
+    for (label, operation) in operations {
+        source.push_str(&format!(
+            "partial def {label} (n value operand : Nat) : Nat :=\n  \
+             if n == 0 then value else {label} (n - 1) (value {operation} operand) operand\n"
+        ));
+    }
+    let engine = checked(&source);
+    let big = IrNat::Big(vec![42, 0, 1]);
+    let cases = [
+        (
+            "divide",
+            IrNat::Small(2),
+            "170141183460469231731687303715884105749",
+        ),
+        ("divide", IrNat::Small(0), "0"),
+        ("divide", IrNat::Big(vec![1, 1]), "18446744073709551615"),
+        (
+            "remainder",
+            IrNat::Small(0),
+            "340282366920938463463374607431768211498",
+        ),
+        ("remainder", IrNat::Big(vec![1, 1]), "43"),
+        ("mask", IrNat::Small(255), "42"),
+        (
+            "bitsOr",
+            IrNat::Small(5),
+            "340282366920938463463374607431768211503",
+        ),
+        (
+            "bitsXor",
+            IrNat::Small(42),
+            "340282366920938463463374607431768211456",
+        ),
+        (
+            "shiftLeft",
+            IrNat::Small(65),
+            "12554203470773361527671578846415332833754237391119671361536",
+        ),
+        ("shiftRight", IrNat::Small(65), "9223372036854775808"),
+    ];
+    for (label, operand, expected) in cases {
+        // The exporter still has a zero-instruction execution budget. Execution
+        // below happens only after emitted IR is independently revalidated and
+        // lowered back to FLBC; no sampled recursive result supplies the code.
+        let module = export(&engine, label)
+            .unwrap_or_else(|error| panic!("{label}: {error:?}"))
+            .into_complete()
+            .unwrap();
+        let users = module
+            .decls
+            .iter()
+            .map(|decl| decl.name().clone())
+            .collect();
+        let code = imported_ir::compile(
+            &[module],
+            &name(label),
+            &[
+                EntryArgument::Nat(IrNat::Small(1)),
+                EntryArgument::Nat(big.clone()),
+                EntryArgument::Nat(operand),
+            ],
+            &VerifiedPartition::user_fixture(),
+            &users,
+            Default::default(),
+        )
+        .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+        let execution = code.execute(
+            EngineExecutionLimits::new(execution_limits().kernel).vm,
+            None,
+        );
+        let exit = execution.outcome.into_complete().unwrap();
+        let value = match crate::closed_vm_value(&exit).unwrap().unwrap() {
+            crate::ClosedVmValue::Scalar(value) => value.to_string(),
+            crate::ClosedVmValue::NonnegativeMpz(value) => value,
+            other => panic!("{label}: unexpected value {other:?}"),
+        };
+        assert_eq!(value, expected, "{label}");
+        assert!(matches!(
+            code.execute(execution_limits().vm, None).outcome,
+            Outcome::Inconclusive(_)
+        ));
+    }
+}
+
+#[test]
+fn recursive_natural_folding_refuses_overflow_and_effect_erasure() {
+    let source = r#"partial def shift128 (n ignored : Nat) : Nat :=
+  if n == 0 then 7 else shift128 (n - 1) (Nat.shiftLeft 1 128)
+partial def shiftOverflow (n ignored : Nat) : Nat :=
+  if n == 0 then 7 else shiftOverflow (n - 1) (Nat.shiftLeft 2 127)
+partial def discardLeftCall (n ignored : Nat) : Nat :=
+  if n == 0 then 7 else Nat.land 0 (discardLeftCall (n - 1) ignored)
+partial def discardRightCall (n ignored : Nat) : Nat :=
+  if n == 0 then 7 else Nat.land (discardRightCall (n - 1) ignored) 0
+"#;
+    let engine = checked(source);
+    for entry in [
+        "shift128",
+        "shiftOverflow",
+        "discardLeftCall",
+        "discardRightCall",
+    ] {
+        assert_unsupported(&engine, entry);
+    }
+    let before = engine.environment().clone();
+    let mut bounded = CompileLimits::default();
+    bounded.max_work = 0;
+    assert!(matches!(
+        compile_checked_source_definition(
+            &engine,
+            &name("shift128"),
+            &KVMap::new(),
+            execution_limits(),
+            bounded,
+        ),
+        Err(DefinitionCompileError::Ir(CompileError::Limit))
+    ));
+    assert_eq!(engine.environment(), &before);
+}
+
+#[test]
+fn recursive_natural_models_reject_executable_replacements() {
+    let operations = [
+        ("divide", "Nat.div"),
+        ("remainder", "Nat.mod"),
+        ("mask", "Nat.land"),
+        ("bitsOr", "Nat.lor"),
+        ("bitsXor", "Nat.xor"),
+        ("shiftLeft", "Nat.shiftLeft"),
+        ("shiftRight", "Nat.shiftRight"),
+    ];
+    let mut source = String::new();
+    for (label, operation) in operations {
+        source.push_str(&format!(
+            "partial def {label} (n value : Nat) : Nat :=\n  \
+             if n == 0 then value else {label} (n - 1) ({operation} value 2)\n"
+        ));
+    }
+    let engine = checked(&source);
+    let original = engine.environment().clone();
+    for (label, operation) in operations {
+        let replaced = fln_elab::implemented_by::register(
+            engine.environment(),
+            &name(operation),
+            &name("Nat.add"),
+        )
+        .unwrap();
+        assert_unsupported(&Engine::from_environment(replaced), label);
+    }
+    // The division folder introduces a shift that the source did not call.
+    // Its native contract must be checked before it influences source ABI.
+    let replaced = fln_elab::implemented_by::register(
+        engine.environment(),
+        &name("Nat.shiftRight"),
+        &name("Nat.add"),
+    )
+    .unwrap();
+    assert_unsupported(&Engine::from_environment(replaced), "divide");
+    assert_eq!(engine.environment(), &original);
+}
+
+#[test]
 fn source_recursion_refuses_unproved_public_signatures_and_mutual_groups() {
     let engine = checked(
         r#"partial def higherOrder (f : Nat -> Nat) (n : Nat) : Nat :=
   higherOrder f n
 partial def generic (A : Type) (a : A) : A := generic A a
 partial def unknownOperation (n ignored : Nat) : Nat :=
-  if n == 0 then 7 else unknownOperation (n - 1) (ignored % 2)
+  if n == 0 then 7 else unknownOperation (n - 1) (Nat.pred ignored)
 partial def recursiveInitializer (n ignored : Nat) : Nat :=
   let x := recursiveInitializer n ignored
   n

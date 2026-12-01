@@ -146,6 +146,40 @@ pub fn register(
             .ok_or(ImplementedByError::Limit)?;
         Ok::<_, ImplementedByError>(())
     })?;
+    append(env, declaration, implementation)
+}
+
+/// Retain a compiler replacement on an already checked public interface whose
+/// target is available only in its checked complete implementation world.
+///
+/// The caller supplies the complete transitive implementation closure, including
+/// hidden targets of inherited metadata. Both worlds must have passed ordinary
+/// admission. Only the journal changes here: the implementation declarations
+/// remain unavailable to logical lookup, reduction, and source name resolution.
+pub fn register_projected(
+    public: &Environment,
+    checked_complete: &Environment,
+    declaration: &Name,
+    implementation: &Name,
+) -> Result<Environment, ImplementedByError> {
+    let mut remaining = MAX_WORK;
+    let mut spend = |amount| {
+        remaining = remaining
+            .checked_sub(amount)
+            .ok_or(ImplementedByError::Limit)?;
+        Ok::<_, ImplementedByError>(())
+    };
+    signature::validate_projection(public, checked_complete, declaration, &mut spend)?;
+    signature::validate(checked_complete, declaration, implementation, &mut spend)?;
+    Ok(append(public, declaration, implementation)?
+        .with_imported_metadata_validation(checked_complete))
+}
+
+fn append(
+    env: &Environment,
+    declaration: &Name,
+    implementation: &Name,
+) -> Result<Environment, ImplementedByError> {
     let payload = encode_entry(declaration, implementation)?;
     let env = match env.extension(&journal_name()) {
         Some(state) if !supports(&state.descriptor) => return Err(ImplementedByError::Malformed),

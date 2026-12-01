@@ -5,11 +5,13 @@
 //! arrays and records share the module's object and byte budgets.
 use super::*;
 use crate::source_extension_format as layout;
+use crate::source_extensions::parsers::{LeadingIdentBehavior, ParserEntry, ParserEntryKind};
 use crate::source_extensions::{
     AliasEntry, ClassEntry, CoeEntry, DefaultEntry, DeprecationEntry, DiscrTreeKey,
     ExternAttribute, ExternEntry, GrindPatternEntry, ImplementedByEntry, InlineEntry,
-    InstanceEntry, ProjectionEntry, ReducibilityEntry, ReducibilityExtraEntry, SimpEntry, SimpKind,
-    SimpTheorem, StructureEntry, StructureField, StructureParent, SymmEntry,
+    InstanceEntry, OriginalConstKindEntry, ProjectionEntry, ReducibilityEntry,
+    ReducibilityExtraEntry, SimpEntry, SimpKind, SimpTheorem, StructureEntry, StructureField,
+    StructureParent, SymmEntry,
 };
 use std::collections::HashSet;
 
@@ -19,10 +21,12 @@ mod compiler;
 mod defaults;
 mod deprecations;
 mod executable;
+mod grammar;
 mod grind;
 mod inlining;
 mod instances;
 mod namespaces;
+mod original_const_kinds;
 mod projections;
 mod reducibility;
 mod simp;
@@ -35,6 +39,18 @@ pub use compiler::{CompilerData, CompilerSignature};
 pub struct SourceMetadata {
     /// Explicit module-owned namespace registrations, independent of aliases.
     pub namespaces: Vec<Name>,
+    /// Chronological global/scoped parser registrations. This writes data only:
+    /// referenced parser declarations still require checked ownership and code.
+    pub parsers: Vec<ParserEntry>,
+    /// Owned declaration-level `meta` annotations, sorted by Name.quickLt.
+    /// These do not grant code authority or supply an implementation.
+    pub meta: Vec<Name>,
+    /// Compiled meta closure. The caller includes this journal only in the
+    /// private companion, matching the pin's MetaAttr export policy.
+    pub decl_meta: Vec<Name>,
+    /// Exact original kinds for owned declarations whose exported interfaces
+    /// changed kind. Callers retain the same map in all logical companions.
+    pub original_const_kinds: Vec<OriginalConstKindEntry>,
     pub classes: Vec<ClassEntry>,
     /// Chronological global/scoped entries, retaining repeated priority updates.
     pub instances: Vec<InstanceEntry>,
@@ -44,6 +60,9 @@ pub struct SourceMetadata {
     /// Chronological default simp registrations, retaining proof orientation,
     /// scopes, priorities and the pin's discrimination-tree paths.
     pub simp: Vec<SimpEntry>,
+    /// Chronological named method-specification rules. Their separate extension
+    /// preserves scope, phase and ordering without adding them to default simp.
+    pub method_specs_simp: Vec<SimpEntry>,
     /// Chronological module-owned `export` aliases, including imported targets.
     pub aliases: Vec<AliasEntry>,
     /// The module's own `protected` declarations: the pin's `protectedExt`
@@ -64,6 +83,11 @@ pub struct SourceMetadata {
     pub unbox: Vec<Name>,
     /// Owned closed-call extraction/CSE inhibition tags, sorted by Name.quickLt.
     pub never_extract: Vec<Name>,
+    /// Owned `[coe_decl]` elaboration tags, sorted by the pin's Name.quickLt.
+    /// These are independent of the coercion printer's scoped CoeFnInfo rows.
+    pub coe_decls: Vec<Name>,
+    /// Owned extern result ABI tags, sorted by the pin's Name.quickLt.
+    pub tagged_returns: Vec<Name>,
     /// Owned logical computed-field definitions, sorted by the pin's Name.quickLt.
     pub computed_fields: Vec<Name>,
     /// Owned exposed definitions carrying `[match_pattern]`, sorted by `Name.quickLt`.
@@ -115,6 +139,10 @@ pub struct SourceMetadata {
     /// compilation. Empty on declaration-only builds. These are serialized data,
     /// not evidence of admission, termination, or an executable implementation.
     pub compiler_signatures: Vec<CompilerSignature>,
+    /// Full executable meta definitions embedded in the logical declMapExt.
+    /// Each must match a supplied compiler signature. The caller owns checked
+    /// source provenance, phase selection, and the complete executable closure.
+    pub meta_ir: Vec<crate::ir::IrDecl>,
     /// Compiler caches for owned closed nonrecursive data with Nat/String
     /// fields. These describe constructor layouts, not executable function
     /// implementations, and are useful even on declaration-only builds.
@@ -178,6 +206,26 @@ impl Encoder {
 
     fn source_blocks(&mut self, metadata: &SourceMetadata) -> WResult<Vec<Obj>> {
         let mut blocks = Vec::new();
+        if !metadata.parsers.is_empty() {
+            blocks.push(self.parser_block(&metadata.parsers)?);
+        }
+        if !metadata.meta.is_empty() {
+            blocks.push(self.tagged_names_block_named(
+                &crate::source_extensions::meta_extension_name(),
+                &metadata.meta,
+                "anonymous or duplicate meta declaration",
+            )?);
+        }
+        if !metadata.decl_meta.is_empty() {
+            blocks.push(self.tagged_names_block_named(
+                &crate::source_extensions::decl_meta_extension_name(),
+                &metadata.decl_meta,
+                "anonymous or duplicate compiled meta declaration",
+            )?);
+        }
+        if !metadata.original_const_kinds.is_empty() {
+            blocks.push(self.original_const_kinds_block(&metadata.original_const_kinds)?);
+        }
         if !metadata.classes.is_empty() {
             blocks.push(self.class_block(&metadata.classes)?);
         }
@@ -188,7 +236,16 @@ impl Encoder {
             blocks.push(self.default_block(&metadata.defaults)?);
         }
         if !metadata.simp.is_empty() {
-            blocks.push(self.simp_block(&metadata.simp)?);
+            blocks.push(self.simp_block(
+                &Name::from_components(layout::SIMP_EXTENSION.split('.')),
+                &metadata.simp,
+            )?);
+        }
+        if !metadata.method_specs_simp.is_empty() {
+            blocks.push(self.simp_block(
+                &crate::source_extensions::method_specs_simp_extension_name(),
+                &metadata.method_specs_simp,
+            )?);
         }
         if !metadata.symms.is_empty() {
             blocks.push(self.symm_block(&metadata.symms)?);
@@ -211,8 +268,8 @@ impl Encoder {
         if !metadata.projections.is_empty() {
             blocks.push(self.projection_block(&metadata.projections)?);
         }
-        if !metadata.compiler_signatures.is_empty() {
-            blocks.extend(self.compiler_blocks(&metadata.compiler_signatures)?);
+        if !metadata.compiler_signatures.is_empty() || !metadata.meta_ir.is_empty() {
+            blocks.extend(self.compiler_blocks(&metadata.compiler_signatures, &metadata.meta_ir)?);
         }
         if !metadata.compiler_data.is_empty() {
             blocks.extend(self.compiler_data_blocks(&metadata.compiler_data)?);
@@ -279,6 +336,20 @@ impl Encoder {
                 layout::NEVER_EXTRACT_EXTENSION,
                 &metadata.never_extract,
                 "anonymous or duplicate never-extract declaration",
+            )?);
+        }
+        if !metadata.coe_decls.is_empty() {
+            blocks.push(self.tagged_names_block(
+                layout::COE_DECL_EXTENSION,
+                &metadata.coe_decls,
+                "anonymous or duplicate coercion expansion declaration",
+            )?);
+        }
+        if !metadata.tagged_returns.is_empty() {
+            blocks.push(self.tagged_names_block_named(
+                &crate::source_extensions::tagged_return_extension_name(),
+                &metadata.tagged_returns,
+                "anonymous or duplicate tagged-return declaration",
             )?);
         }
         if !metadata.computed_fields.is_empty() {

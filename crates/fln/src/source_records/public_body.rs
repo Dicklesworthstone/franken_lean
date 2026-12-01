@@ -38,6 +38,7 @@ impl Engine {
                 admissions: Vec::new(),
                 local_instance: None,
                 local_symm: Vec::new(),
+                local_named_simp: Vec::new(),
             }));
         }
         self.admit_declarations(declarations, options, limits)
@@ -199,6 +200,7 @@ impl Engine {
             admissions: public_admissions,
             local_instance: None,
             local_symm: Vec::new(),
+            local_named_simp: Vec::new(),
         };
         Ok(Outcome::Complete(PublicAuxiliaries { public, private }))
     }
@@ -206,6 +208,10 @@ impl Engine {
     /// Exposed data keeps its checked value in both worlds. Auxiliary theorem
     /// bodies still remain private: the public owner checks against their
     /// admitted signatures, while private replay retains their actual proofs.
+    /// Executable replacements resolve without exporting even when the logical
+    /// body is exposed, as in the pin's `implementedByAttr.getParam`. This also
+    /// applies to unsafe owners: both admissions retain their exact safety, and
+    /// ordinary references in the exposed body still use the public world.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn admit_exposed_public_candidate(
         &self,
@@ -215,6 +221,7 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
         public_scope: &fln_elab::source::scope::SourceScope,
+        private_scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<PublicSourceAdmission>, EngineExecutionError> {
         let auxiliaries = match self.admit_public_auxiliaries(
             public,
@@ -228,17 +235,34 @@ impl Engine {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        let public = match auxiliaries.public.engine.admit_scoped_candidate(
-            syntax,
-            candidate.declaration,
-            candidate.irreducible,
-            candidate.equation_info,
-            candidate.noncomputable,
-            candidate.local_functions,
+        // Establish the complete checked owner before validating compiler-only
+        // metadata against its private targets. Its logical body still passes
+        // public admission below; this private predecessor grants no additional
+        // names or reduction rules to that check.
+        let private_owner = match auxiliaries.private.engine.admit_declarations(
+            std::slice::from_ref(&candidate.declaration),
             options,
             limits,
-            public_scope,
         )? {
+            Outcome::Complete(checked) => checked,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let public = match auxiliaries
+            .public
+            .engine
+            .admit_scoped_candidate_with_private_implementations(
+                syntax,
+                candidate.declaration,
+                candidate.irreducible,
+                candidate.equation_info,
+                candidate.noncomputable,
+                candidate.local_functions,
+                options,
+                limits,
+                public_scope,
+                Some((&private_owner.engine, private_scope)),
+            )? {
             Outcome::Complete(checked) => checked,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
@@ -246,15 +270,17 @@ impl Engine {
         let declarations: Vec<_> = public
             .admissions
             .iter()
+            .skip(1)
             .map(|admitted| admitted.declaration.clone())
             .collect();
+        // The owner already has its own private receipt. Admit only the later
+        // local helpers and generated equations, keeping their original order.
         let private =
-            match auxiliaries
-                .private
+            match private_owner
                 .engine
-                .admit_declarations(&declarations, options, limits)?
+                .admit_auxiliary_prefix(&declarations, options, limits)?
             {
-                Outcome::Complete(checked) => checked,
+                Outcome::Complete(checked) => prepend_auxiliaries(checked, private_owner),
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
@@ -295,7 +321,15 @@ impl Engine {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        self.admit_hidden_public_candidate(public, syntax, candidate, options, limits, public_scope)
+        self.admit_hidden_public_candidate(
+            public,
+            syntax,
+            candidate,
+            options,
+            limits,
+            public_scope,
+            private_scope,
+        )
     }
 
     fn admit_hidden_public_partial(
@@ -340,6 +374,7 @@ impl Engine {
                 options,
                 limits,
                 worlds.public_scope,
+                worlds.private_scope,
             );
         }
         // Lifted local functions form ordinary dependency-ordered components.
@@ -423,6 +458,7 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
         public_scope: &fln_elab::source::scope::SourceScope,
+        private_scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<PublicSourceAdmission>, EngineExecutionError> {
         let auxiliaries = match self.admit_public_auxiliaries(
             public,
@@ -483,6 +519,7 @@ impl Engine {
         let private_implementation = match self.finish_source_simp_batch(
             private_implementation,
             None,
+            &[],
             &equation_scope,
             options,
             limits,
@@ -520,17 +557,21 @@ impl Engine {
         let private_implementation =
             prepend_auxiliaries(private_implementation, auxiliaries.private);
         Ok(
-            match auxiliaries.public.engine.admit_scoped_candidate(
-                syntax,
-                interface,
-                false,
-                None,
-                candidate.noncomputable,
-                Vec::new(),
-                options,
-                limits,
-                public_scope,
-            )? {
+            match auxiliaries
+                .public
+                .engine
+                .admit_scoped_candidate_with_private_implementations(
+                    syntax,
+                    interface,
+                    false,
+                    None,
+                    candidate.noncomputable,
+                    Vec::new(),
+                    options,
+                    limits,
+                    public_scope,
+                    Some((&private_implementation.engine, private_scope)),
+                )? {
                 Outcome::Complete(public) => Outcome::Complete(PublicSourceAdmission {
                     public: prepend_auxiliaries(public, auxiliaries.public),
                     private_implementation: Some(private_implementation),

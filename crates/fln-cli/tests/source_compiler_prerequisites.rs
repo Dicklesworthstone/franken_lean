@@ -454,6 +454,7 @@ fn a_failed_compilation_publishes_no_requested_artifact() {
     let source = directory.source("Failed", &format!("prelude\n{POLY}"));
     let artifact = directory.0.join("Failed.olean");
     let output = Command::new(env!("CARGO_BIN_EXE_lean"))
+        .current_dir(&directory.0)
         .arg("-o")
         .arg(&artifact)
         .arg(&source)

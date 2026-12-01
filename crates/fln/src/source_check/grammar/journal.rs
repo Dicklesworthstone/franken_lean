@@ -11,6 +11,7 @@ use fln_syntax::pin_syntax::{self, PinTrees};
 use fln_syntax::source::{BytePos, ByteSpan, SourceInfo};
 use std::sync::Arc;
 
+pub(super) mod artifacts;
 mod descriptions;
 
 const MAGIC: &[u8] = b"FLNSOURCEGRAMMAR\x07";
@@ -297,6 +298,44 @@ pub(super) fn publish(
     declared_syntax: bool,
     module_system: bool,
 ) -> Result<Environment, EngineExecutionError> {
+    publish_with_completeness(
+        environment,
+        module,
+        sources,
+        declared_syntax,
+        module_system,
+        None,
+    )
+}
+
+/// Only the source driver can certify that every generated companion in this
+/// module is checked parser data. A local declaration keeps the native journal
+/// usable, but prevents physical publication until its companions are emitted.
+pub(super) fn publish_module(
+    environment: &Environment,
+    module: &NativeSyntaxModule,
+    sources: &BTreeMap<Name, Arc<[u8]>>,
+    declared_syntax: bool,
+    complete_parser_data: bool,
+) -> Result<Environment, EngineExecutionError> {
+    publish_with_completeness(
+        environment,
+        module,
+        sources,
+        declared_syntax,
+        true,
+        Some(complete_parser_data),
+    )
+}
+
+fn publish_with_completeness(
+    environment: &Environment,
+    module: &NativeSyntaxModule,
+    sources: &BTreeMap<Name, Arc<[u8]>>,
+    declared_syntax: bool,
+    module_system: bool,
+    complete_parser_data: Option<bool>,
+) -> Result<Environment, EngineExecutionError> {
     if !declared_syntax {
         return Ok(environment.clone());
     }
@@ -324,13 +363,16 @@ pub(super) fn publish(
     // Even local-only syntax creates parser/macro declarations in the pin.
     // Keep its use visible to the artifact-support gate without exporting any
     // local parser or macro activation to downstream modules.
-    // A module-system marker comes only from local declarations whose implicit
-    // Init import supplied the meta phase. Older, unqualified source usage must
-    // not acquire that provenance merely because it has no exported activation.
-    if module_system && !module.is_empty() {
-        return Err(SourceGrammar::module_phase_refusal());
+    // Module parser rows have their own origin tag. A local-only usage marker
+    // never authorizes legacy declarations or executable macro companions.
+    if module_system {
+        SourceGrammar::check_module_export(module)?;
     }
-    payloads.push(encode(node("usage", vec![atom(module_system)]), &[], &[])?);
+    let mut usage = vec![atom(module_system)];
+    if let Some(complete) = complete_parser_data {
+        usage.push(atom(complete));
+    }
+    payloads.push(encode(node("usage", usage), &[], &[])?);
     for (category, behavior) in &module.categories {
         payloads.push(encode(
             node("category", vec![ident(category), atom(*behavior as u8)]),
@@ -346,7 +388,11 @@ pub(super) fn publish(
             module.rule_scopes.get(&decl.decl),
         )?;
         let header = node(
-            "declaration",
+            if module_system {
+                "moduleParser"
+            } else {
+                "declaration"
+            },
             vec![
                 ident(&decl.module),
                 ident(&decl.decl),
@@ -409,9 +455,10 @@ pub(super) fn load(
     environment: &Environment,
     file: &mut FileGrammar,
     module_system: bool,
-) -> Result<(), EngineExecutionError> {
+) -> Result<BTreeSet<Name>, EngineExecutionError> {
+    let mut meta_parsers = BTreeSet::new();
     let Some(state) = environment.extension(&name()) else {
-        return Ok(());
+        return Ok(meta_parsers);
     };
     if state.descriptor != descriptor() {
         return Err(malformed());
@@ -441,11 +488,18 @@ pub(super) fn load(
         if !trees.messages.is_empty() {
             return Err(malformed());
         }
-        if let Ok([local_meta]) = children(&trees.header, "usage") {
+        if let Ok(usage) = children(&trees.header, "usage") {
             if !trees.commands.is_empty() {
                 return Err(malformed());
             }
-            let local_meta = as_bool(local_meta)?;
+            let (local_meta, complete) = match usage {
+                [local_meta] => (as_bool(local_meta)?, None),
+                [local_meta, complete] => (as_bool(local_meta)?, Some(as_bool(complete)?)),
+                _ => return Err(malformed()),
+            };
+            if complete.is_some() && !local_meta {
+                return Err(malformed());
+            }
             if module_system && !local_meta {
                 return Err(SourceGrammar::module_phase_refusal());
             }
@@ -454,8 +508,10 @@ pub(super) fn load(
         // A usage marker grants no parser or macro activation. It must survive
         // imports (and keep artifact export unsupported), but cannot make an
         // otherwise ordinary module depend on unimplemented grammar phases.
-        // Every other row exports native grammar and retains that boundary.
-        if module_system {
+        // A module parser row comes only from a checked public meta definition;
+        // legacy grammar rows cannot acquire that phase through an importer.
+        let module_parser = trees.header.kind() == Some(&Name::str(name(), "moduleParser"));
+        if module_system && !module_parser {
             return Err(SourceGrammar::module_phase_refusal());
         }
         let mut module = NativeSyntaxModule::default();
@@ -492,7 +548,14 @@ pub(super) fn load(
                 scope,
                 descr,
                 rules,
-            ] = children(&trees.header, "declaration")?
+            ] = children(
+                &trees.header,
+                if module_parser {
+                    "moduleParser"
+                } else {
+                    "declaration"
+                },
+            )?
             else {
                 return Err(malformed());
             };
@@ -517,10 +580,43 @@ pub(super) fn load(
                 module.rule_scopes.insert(name, scopes);
             }
         }
+        if module_parser {
+            SourceGrammar::check_module_export(&module)?;
+            if !export::parser_dependencies(&module)?.is_subset(&meta_parsers) {
+                return Err(malformed());
+            }
+            for declaration in &module.declarations {
+                use fln_env::constants::{ConstantInfo, DefinitionSafety};
+                let base = match environment.find(&declaration.decl) {
+                    Some(ConstantInfo::Axiom(value)) if !value.is_unsafe => &value.base,
+                    Some(ConstantInfo::Defn(value)) if value.safety == DefinitionSafety::Safe => {
+                        &value.base
+                    }
+                    _ => return Err(malformed()),
+                };
+                let expected = crate::Expr::const_(
+                    Name::from_components([
+                        "Lean",
+                        if declaration.leading {
+                            "ParserDescr"
+                        } else {
+                            "TrailingParserDescr"
+                        },
+                    ]),
+                    Vec::new(),
+                );
+                if !base.level_params.is_empty()
+                    || base.type_ != expected
+                    || !meta_parsers.insert(declaration.decl.clone())
+                {
+                    return Err(malformed());
+                }
+            }
+        }
         file.import_native(&module)
-            .map_err(|feature| EngineExecutionError::NotImplemented { feature })?;
+            .map_err(SourceGrammar::parser_data_error)?;
     }
-    Ok(())
+    Ok(meta_parsers)
 }
 
 #[cfg(test)]
@@ -666,9 +762,11 @@ mod tests {
             SourceGrammar::for_header(Some(&Name::from_components(["Lib"])), false, false, &[]);
         assert!(
             library
-                .declare("notation \"quoted\" =>\r\n  α".as_bytes(), |_| {
-                    Resolution::Unchecked
-                })
+                .declare(
+                    "notation \"quoted\" =>\r\n  α".as_bytes(),
+                    |_| Resolution::Unchecked,
+                    |_| false,
+                )
                 .unwrap()
         );
         let expected: Vec<_> = library
@@ -702,7 +800,7 @@ mod tests {
             } else {
                 assert!(
                     library
-                        .declare(command.as_bytes(), |_| Resolution::Unchecked)
+                        .declare(command.as_bytes(), |_| Resolution::Unchecked, |_| false)
                         .unwrap()
                 );
             }

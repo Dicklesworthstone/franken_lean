@@ -145,8 +145,9 @@ fn beta(function: &Expr, args: &[Expr]) -> Option<Expr> {
 /// runs after the rules in that order (`Rewrite.lean:542-546`), last.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(super) enum SimpReach {
-    /// A conditional's default pre-simproc runs before visiting its branches.
-    Conditional,
+    /// A theorem or conditional pre-step before visiting children.
+    PreNode(usize),
+    PreBinder,
     /// `simpUsingDecide`, which runs before a node's other rewrites (`decide.rs`).
     Decide,
     Unfold,
@@ -274,6 +275,15 @@ impl Context {
         &mut self,
         rules: &[SimpRule<'_>],
     ) -> Result<bool, NatDefinitionElabError> {
+        // Named extensions are tried per occurrence, after the initial theorem
+        // set. Even without a permutation rule, trying one whole set across all
+        // occurrences first can select a different rewrite from the pin.
+        if rules
+            .iter()
+            .any(|rule| matches!(rule, SimpRule::SetBoundary(_)))
+        {
+            return Ok(true);
+        }
         let environment = simp_key_environment(&self.txn.env);
         {
             let cache = Arc::clone(&self.simp_key_cache.0);
@@ -303,6 +313,7 @@ impl Context {
         for rule in rules {
             let statement = match rule {
                 SimpRule::Arith
+                | SimpRule::SetBoundary(_)
                 | SimpRule::Discharger(_)
                 | SimpRule::Ac
                 | SimpRule::Decide
@@ -355,7 +366,27 @@ impl Context {
         ) -> Result<SimpRewrite<T>, NatDefinitionElabError>,
     ) -> Result<Option<(usize, T)>, NatDefinitionElabError> {
         let mut chosen: Option<(Self, usize, T, SimpPlace)> = None;
-        for (index, rule) in rules.iter().enumerate() {
+        let mut group = 0;
+        let mut chosen_group = 0;
+        // A conditional may recursively simplify its condition. Find theorem
+        // candidates first, so the reach bound can prevent even attempting a
+        // conditional erased by an earlier or same-node pre theorem.
+        let candidates = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| !matches!(rule, SimpRule::Conditional { .. }))
+            .chain(
+                rules
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, rule)| matches!(rule, SimpRule::Conditional { .. })),
+            );
+        for (index, rule) in candidates {
+            if matches!(rule, SimpRule::SetBoundary(_)) {
+                self.tick()?;
+                group += 1;
+                continue;
+            }
             if !admitted(self, rule)? {
                 continue;
             }
@@ -364,7 +395,12 @@ impl Context {
             // Only an occurrence no later than the chosen one can still be chosen.
             self.simp_reach_limit = match chosen.as_ref().map(|(_, _, _, place)| place.reach) {
                 Some(SimpReach::Unfold) => Some(0),
-                Some(SimpReach::Node(position)) => Some(position),
+                Some(SimpReach::PreNode(position))
+                    if matches!(rule, SimpRule::Conditional { .. }) =>
+                {
+                    Some(position.saturating_sub(1))
+                }
+                Some(SimpReach::Node(position) | SimpReach::PreNode(position)) => Some(position),
                 _ => None,
             };
             let tried = try_rule(self, rule);
@@ -373,16 +409,22 @@ impl Context {
                 self.restore_simp_trial(original);
                 continue;
             };
-            if !permute || place.reach == SimpReach::Conditional {
+            if !permute {
                 return Ok(Some((index, found)));
             }
             let earlier = match &chosen {
                 None => true,
-                Some((_, at, _, other)) => {
-                    self.simp_place_precedes(rules, index, &place, *at, other)?
-                }
+                Some((_, at, _, other)) => self.simp_place_precedes(
+                    rules,
+                    index,
+                    &place,
+                    *at,
+                    other,
+                    (group, chosen_group),
+                )?,
             };
             if earlier {
+                chosen_group = group;
                 chosen = Some((self.rewrite_trial(), index, found, place));
             }
             self.restore_simp_trial(original);
@@ -396,7 +438,8 @@ impl Context {
 
     /// Whether the pin rewrites with `rules[a]` at `at_a` before `rules[b]` at `at_b`: the node
     /// it reaches first, and at one node the candidate `rewrite?` tries first (vendored
-    /// `src/Lean/Meta/Tactic/Simp/Rewrite.lean:226-262`): the higher priority, then the
+    /// `src/Lean/Meta/Tactic/Simp/Rewrite.lean:226-262,395-399`): the earlier theorem set,
+    /// then the higher priority within that set, then the
     /// discrimination tree's order, where at the first place two paths differ a variable key
     /// comes first (`getMatchLoop` visits the star child before the others,
     /// `src/Lean/Meta/DiscrTree/Main.lean`), then insertion order: the registered set, then
@@ -408,9 +451,19 @@ impl Context {
         at_a: &SimpPlace,
         b: usize,
         at_b: &SimpPlace,
+        (group_a, group_b): (usize, usize),
     ) -> Result<bool, NatDefinitionElabError> {
         if at_a.reach != at_b.reach {
             return Ok(at_a.reach < at_b.reach);
+        }
+        // `preDefault` tries rewritePre before its conditional simprocs,
+        // independently of theorem-set boundaries and numeric priorities.
+        let conditional = |index| matches!(rules[index], SimpRule::Conditional { .. });
+        if conditional(a) != conditional(b) {
+            return Ok(!conditional(a));
+        }
+        if group_a != group_b {
+            return Ok(group_a < group_b);
         }
         let priority = |rule: &SimpRule<'_>| match rule {
             SimpRule::Global(entry) => entry.priority,

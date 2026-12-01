@@ -4,6 +4,8 @@ use fln_core::level::Level;
 use fln_core::options::KVMap;
 use fln_env::constants::{AxiomVal, ConstantInfo, ConstantVal};
 
+mod projected;
+
 #[test]
 fn module_export_preserves_final_owned_values_and_enforces_exact_work() {
     let base = register(&simple(), &n("a"), &n("b")).unwrap();

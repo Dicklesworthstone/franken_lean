@@ -411,9 +411,14 @@ fn decode_module_parts(parts: &[&[u8]], max_objects: u64) -> Result<OleanReading
     // All three parts must decode. Public metadata supplies the import graph;
     // the private array supplies the bodies checked by the Judge.
     let server = decode(&parts[..2])?;
-    let mut private = decode(parts)?;
+    let private = decode(parts)?;
     if !server.is_module || !private.is_module {
         return Err(Verdict::Malformed(CapsuleError::Truncated));
+    }
+    if server.imports != public.imports || private.imports != public.imports {
+        return Err(Verdict::Malformed(CapsuleError::ModuleGraph(
+            "companion imports differ from the exported module".to_owned(),
+        )));
     }
     let private_by_name: BTreeMap<_, _> = private
         .constants
@@ -432,7 +437,6 @@ fn decode_module_parts(parts: &[&[u8]], max_objects: u64) -> Result<OleanReading
             return Err(Verdict::Malformed(CapsuleError::Truncated));
         }
     }
-    private.imports = public.imports;
     Ok(private)
 }
 

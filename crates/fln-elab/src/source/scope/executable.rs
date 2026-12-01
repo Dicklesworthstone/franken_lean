@@ -16,6 +16,7 @@ pub enum Attribute {
     NeverExtract,
     AnonymousConstructor,
     Coe,
+    CoeDecl,
     MatchPattern,
     WeakSpecialize,
     NoSpecialize,
@@ -34,6 +35,7 @@ impl Attribute {
                 | Self::NeverExtract
                 | Self::AnonymousConstructor
                 | Self::Coe
+                | Self::CoeDecl
                 | Self::MatchPattern
                 | Self::WeakSpecialize
                 | Self::NoSpecialize
@@ -98,6 +100,28 @@ fn refused(expected: &'static str) -> NatDefinitionElabError {
     NatDefinitionElabError::UnexpectedSyntax { expected }
 }
 
+fn tagged_return_error(error: crate::externs::tagged_return::Error) -> NatDefinitionElabError {
+    match error {
+        crate::externs::tagged_return::Error::Limit => failure(SourceInferenceError::ResourceLimit),
+        crate::externs::tagged_return::Error::UnknownDeclaration(_) => {
+            refused("tagged_return on an admitted declaration")
+        }
+        crate::externs::tagged_return::Error::Malformed => refused("a valid tagged_return journal"),
+    }
+}
+
+pub(in crate::source) fn coe_decl_error(
+    error: crate::coe_decl::CoeDeclError,
+) -> NatDefinitionElabError {
+    match error {
+        crate::coe_decl::CoeDeclError::Limit => failure(SourceInferenceError::ResourceLimit),
+        crate::coe_decl::CoeDeclError::UnknownDeclaration(_) => {
+            refused("coe_decl on an admitted declaration")
+        }
+        crate::coe_decl::CoeDeclError::Malformed => refused("a valid coe_decl journal"),
+    }
+}
+
 pub(in crate::source) fn match_pattern_error(
     error: crate::match_pattern::MatchPatternError,
 ) -> NatDefinitionElabError {
@@ -144,6 +168,9 @@ pub(in crate::source) fn attribute(
                 // `fln-parse` emits `Attr.simple("coe", [])` (as in `Init/Data/Cast.lean`).
                 expect_empty_null(argument, "coe without arguments")?;
                 Attribute::Coe
+            } else if val == &Name::from_components(["coe_decl"]) {
+                expect_empty_null(argument, "coe_decl without arguments")?;
+                Attribute::CoeDecl
             } else if val == &Name::from_components(["pp_using_anonymous_constructor"]) {
                 expect_empty_null(argument, "pp_using_anonymous_constructor without arguments")?;
                 Attribute::AnonymousConstructor
@@ -499,6 +526,43 @@ pub fn apply(
     rows: &[Attribute],
     standalone: bool,
 ) -> Result<Environment, NatDefinitionElabError> {
+    apply_inner(environment, scope, declaration, rows, standalone, None)
+}
+
+/// The pin's `implemented_by` attribute resolves its target `withoutExporting`.
+/// The source world controls name visibility; the complete checked closure is
+/// used only to validate exported metadata that may name hidden implementations.
+pub struct PrivateImplementations<'a> {
+    pub source: &'a Environment,
+    pub complete: &'a Environment,
+    pub scope: &'a SourceScope,
+}
+
+pub fn apply_with_private_implementations(
+    environment: &Environment,
+    scope: &SourceScope,
+    declaration: &Name,
+    rows: &[Attribute],
+    implementations: PrivateImplementations<'_>,
+) -> Result<Environment, NatDefinitionElabError> {
+    apply_inner(
+        environment,
+        scope,
+        declaration,
+        rows,
+        false,
+        Some(implementations),
+    )
+}
+
+fn apply_inner(
+    environment: &Environment,
+    scope: &SourceScope,
+    declaration: &Name,
+    rows: &[Attribute],
+    standalone: bool,
+    implementations: Option<PrivateImplementations<'_>>,
+) -> Result<Environment, NatDefinitionElabError> {
     if standalone {
         let non_tag_count = rows.iter().filter(|row| !row.is_tag()).count();
         if non_tag_count > 0 {
@@ -542,19 +606,45 @@ pub fn apply(
     for row in rows {
         result = match row {
             Attribute::ImplementedBy(requested) => {
-                let target = resolve(&result, scope, requested)?.ok_or_else(|| {
+                let (lookup, target_scope) = implementations
+                    .as_ref()
+                    .map_or((&result, scope), |private| (private.source, private.scope));
+                let target = resolve(lookup, target_scope, requested)?.ok_or_else(|| {
                     failure(SourceInferenceError::ImplementedByJournal(
                         crate::implemented_by::ImplementedByError::UnknownDeclaration(
                             requested.clone(),
                         ),
                     ))
                 })?;
-                crate::implemented_by::register(&result, declaration, &target)
-                    .map_err(implemented_error)?
+                match &implementations {
+                    Some(private) => crate::implemented_by::register_projected(
+                        &result,
+                        private.complete,
+                        declaration,
+                        &target,
+                    ),
+                    None => crate::implemented_by::register(&result, declaration, &target),
+                }
+                .map_err(implemented_error)?
             }
             Attribute::Extern(entries) => {
-                crate::externs::register(&result, declaration, entries.clone())
-                    .map_err(extern_error)?
+                let registered = crate::externs::register(&result, declaration, entries.clone())
+                    .map_err(extern_error)?;
+                if standalone {
+                    // ExternAttr.afterSet compiles constructors/projections at
+                    // this position in the attribute list, before later tags.
+                    if crate::externs::tagged_return::read(&registered)
+                        .map_err(tagged_return_error)?
+                        .contains(declaration)
+                        && is_scalar_return_type(&registered, declaration)?
+                    {
+                        return Err(refused("tagged_return on a non-scalar return type"));
+                    }
+                    crate::externs::tagged_return::record_compilation(&registered, declaration)
+                        .map_err(tagged_return_error)?
+                } else {
+                    registered
+                }
             }
             Attribute::Unbox => {
                 crate::unbox::register(&result, declaration).map_err(|error| match error {
@@ -623,8 +713,14 @@ pub fn apply(
                     },
                 )?
             }
-            Attribute::TaggedReturn
-            | Attribute::WeakSpecialize
+            Attribute::CoeDecl => {
+                crate::coe_decl::register(&result, declaration).map_err(coe_decl_error)?
+            }
+            Attribute::TaggedReturn => {
+                crate::externs::tagged_return::register(&result, declaration)
+                    .map_err(tagged_return_error)?
+            }
+            Attribute::WeakSpecialize
             | Attribute::NoSpecialize
             | Attribute::Export(_)
             | Attribute::SuggestFor(_) => {
@@ -676,6 +772,26 @@ pub fn apply(
             if is_scalar_return_type(&result, declaration)? {
                 return Err(refused("tagged_return on a non-scalar return type"));
             }
+        }
+    }
+    if !standalone
+        && rows.iter().any(|row| matches!(row, Attribute::Extern(_)))
+        && matches!(
+            result.find(declaration),
+            Some(ConstantInfo::Defn(_) | ConstantInfo::Opaque(_) | ConstantInfo::Axiom(_))
+        )
+    {
+        let noncomputable = crate::noncomputable::read(&result).map_err(|error| match error {
+            crate::noncomputable::NoncomputableError::Limit => {
+                failure(SourceInferenceError::ResourceLimit)
+            }
+            error => failure(SourceInferenceError::NoncomputableJournal(error)),
+        })?;
+        if !noncomputable.contains(declaration) {
+            // Declaration attributes finish before the pin compiles its body;
+            // later standalone tags cannot revise this frozen ABI contract.
+            result = crate::externs::tagged_return::record_compilation(&result, declaration)
+                .map_err(tagged_return_error)?;
         }
     }
     Ok(result)

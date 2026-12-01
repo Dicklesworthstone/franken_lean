@@ -19,6 +19,11 @@ impl Context {
             unfold_partial_app: config.unfold_partial_app,
         };
         for rule in rules {
+            // Dsimp retains the sets' sequence while classifying their rules;
+            // the boundary itself carries no theorem or unfolding evidence.
+            if matches!(rule, SimpRule::SetBoundary(_)) {
+                continue;
+            }
             if let SimpRule::AutoUnfold(policy) = rule {
                 set.automatic = Some(policy);
                 continue;
@@ -233,11 +238,23 @@ impl Context {
         &mut self,
         target: &Expr,
         set: &DsimpSet<'_>,
+        post: bool,
     ) -> Result<Expr, NatDefinitionElabError> {
         let index = self.simp_root_index(target)?;
         for (rule, reflexive) in &set.rewrites {
-            if !self.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Rewrite) {
+            if rule.post() != post
+                || !self.simp_rule_admitted(rule, index.as_ref(), SimpKeySide::Rewrite)
+            {
                 continue;
+            }
+            if !post {
+                let mut trial = self.rewrite_trial();
+                let permitted = (|| {
+                    let term = trial.selected_simp_term(rule)?;
+                    trial.require_unconditional_pre_rule(&term.type_, rule.reverse())
+                })();
+                self.charge_rewrite_trial(&trial);
+                permitted?;
             }
             if reflexive.get().is_none() {
                 self.tick()?;
@@ -253,7 +270,8 @@ impl Context {
             let mut trial = self.rewrite_trial();
             let attempt = (|| {
                 let term = trial.selected_simp_term(rule)?;
-                let Some(found) = trial.instantiate_dsimp_rule(term, target, rule.reverse())?
+                let Some(found) =
+                    trial.instantiate_dsimp_rule(term, target, rule.reverse(), rule.post())?
                 else {
                     return Ok(None);
                 };

@@ -13,11 +13,12 @@ use fln_env::{
     environment::Environment,
     extensions::{CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 pub mod defeq;
 pub mod equations;
 pub mod export;
 mod imports;
+pub mod named;
 pub use imports::{
     ImportedSimpRule, import_rules, register_imported_proof, register_unfold_theorems,
 };
@@ -479,7 +480,7 @@ pub fn reducibility(
 /// installed on the successor of ordinary declaration admission, never before.
 pub fn registration(
     syntax: &fln_syntax::tree::Syntax,
-) -> Result<Option<(Name, u32, bool)>, crate::NatDefinitionElabError> {
+) -> Result<Option<(Name, u32, bool, bool)>, crate::NatDefinitionElabError> {
     use super::super::*;
     let declaration = expect_node(
         syntax,
@@ -586,7 +587,7 @@ pub fn registration(
         "attribute scope",
     )?;
     expect_empty_null(&scope[0], "global attribute")?;
-    let (reverse, priority) = if matches!(
+    let (reverse, priority, post) = if matches!(
         &instance[1],
         Syntax::Node { kind, args, .. }
             if kind == &parser_kind(&["Attr", "simple"])
@@ -608,7 +609,7 @@ pub fn registration(
                 });
             }
         };
-        (false, priority)
+        (false, priority, true)
     } else {
         let parts = expect_node(
             &instance[1],
@@ -617,7 +618,7 @@ pub fn registration(
             "simp attribute",
         )?;
         expect_atom(&parts[0], "simp", "simp attribute keyword")?;
-        expect_empty_null(&parts[1], "default simp phase")?;
+        let post = post_phase(&parts[1])?;
         let reverse = match expect_null_args(&parts[2], "simp direction")? {
             [] => false,
             [Syntax::Atom { val, .. }] if val == "←" || val == "<-" => true,
@@ -636,7 +637,7 @@ pub fn registration(
                 });
             }
         };
-        (reverse, priority)
+        (reverse, priority, post)
     };
     if declaration[1].kind() == Some(&parser_kind(&["Command", "instance"])) {
         // The pin applies simp to the admitted constant: proof instances are
@@ -648,7 +649,7 @@ pub fn registration(
                 expected: "simp instance declaration",
             });
         };
-        return Ok(Some((name, priority, reverse)));
+        return Ok(Some((name, priority, reverse, post)));
     }
     let definition = match &declaration[1] {
         Syntax::Node { kind, .. } if kind == &parser_kind(&["Command", "definition"]) => {
@@ -681,7 +682,34 @@ pub fn registration(
     if val.is_anonymous() {
         return Err(NatDefinitionElabError::AnonymousDeclarationName);
     }
-    Ok(Some((val.clone(), priority, reverse)))
+    Ok(Some((val.clone(), priority, reverse, post)))
+}
+
+/// Decode the shared attribute/argument phase syntax without discarding an
+/// explicit marker. The pin defaults theorem registrations to the post tree.
+pub(in crate::source) fn post_phase(
+    syntax: &fln_syntax::tree::Syntax,
+) -> Result<bool, crate::NatDefinitionElabError> {
+    use super::super::*;
+    match expect_null_args(syntax, "simp phase")? {
+        [] => Ok(true),
+        [phase] => {
+            for (kind, marker, post) in [("simpPre", "↓", false), ("simpPost", "↑", true)] {
+                if phase.kind() == Some(&parser_kind(&["Tactic", kind])) {
+                    let parts =
+                        expect_node(phase, &parser_kind(&["Tactic", kind]), 1, "simp phase")?;
+                    expect_atom(&parts[0], marker, "simp phase marker")?;
+                    return Ok(post);
+                }
+            }
+            Err(NatDefinitionElabError::UnexpectedSyntax {
+                expected: "simp phase",
+            })
+        }
+        _ => Err(NatDefinitionElabError::UnexpectedSyntax {
+            expected: "simp phase",
+        }),
+    }
 }
 
 const MAGIC: &[u8] = b"FLNSIMP\x01";
@@ -700,6 +728,9 @@ const UNFOLD_THEOREMS_MAGIC: &[u8] = b"FLNSIMP\x05";
 // Native auxiliary-proof simp entries (e.g. `_simp_1` for `Iff` rules) carry
 // both their checked proof constant and their registration-time export snapshot.
 const PROOF_SNAPSHOT_MAGIC: &[u8] = b"FLNSIMP\x06";
+// A phase envelope preserves every historical row byte-for-byte. It wraps
+// exactly one legacy addition; erasure remains common to both phase trees.
+const PHASE_MAGIC: &[u8] = b"FLNSIMP\x07";
 // A proof's type traversal and an imported library's journal are independent
 // resources. Init alone carries 10,335 simp events.
 const MAX_TYPE_STEPS: usize = 4096;
@@ -797,8 +828,15 @@ pub struct SimpEntry {
     pub proof: Option<Name>,
     pub priority: u32,
     pub reverse: bool,
+    /// The theorem tree: false rewrites before visiting the node's arguments.
+    pub post: bool,
     pub order: usize,
 }
+
+/// Active rules, name-wide erasures, and suppressed `(origin, reverse)` directions.
+/// Directional masks stay separate so erasing one orientation preserves its converse.
+pub(in crate::source) type SimpSelection = (Vec<SimpEntry>, BTreeSet<Name>, BTreeSet<(Name, bool)>);
+
 fn descriptor() -> ExtensionDescriptor {
     ExtensionDescriptor {
         name: Name::from_components(["FrankenLean", "sourceSimp", "v1"]),
@@ -1015,6 +1053,22 @@ fn decode_entry(payload: &[u8], order: usize) -> Result<JournalEntry, SimpSetErr
     if payload.len() > MAX_BYTES {
         return Err(SimpSetError::Limit);
     }
+    if let Some(inner) = payload.strip_prefix(PHASE_MAGIC) {
+        // Nested envelopes and envelopes around erasures are not wire forms.
+        if inner.starts_with(PHASE_MAGIC) {
+            return Err(SimpSetError::Malformed);
+        }
+        return match decode_entry(inner, order)? {
+            JournalEntry::Add {
+                mut entry,
+                snapshot,
+            } => {
+                entry.post = false;
+                Ok(JournalEntry::Add { entry, snapshot })
+            }
+            _ => Err(SimpSetError::Malformed),
+        };
+    }
     let mut bytes = payload;
     let header = take(&mut bytes, MAGIC.len())?;
     let proof_snapshot_row = header == PROOF_SNAPSHOT_MAGIC;
@@ -1100,6 +1154,7 @@ fn decode_entry(payload: &[u8], order: usize) -> Result<JournalEntry, SimpSetErr
                 proof,
                 priority,
                 reverse,
+                post: true,
                 order,
             },
             snapshot,
@@ -1120,11 +1175,13 @@ pub fn read(env: &Environment) -> Result<Vec<SimpEntry>, SimpSetError> {
 /// Active rules and the declaration erasures retained by `SimpTheorems.eraseCore`.
 /// An automatic unfolding must respect an erased definition even when a later entry
 /// selects one of its equation theorems. `simp only` starts with neither part of this set.
+/// Converse masks retain their direction separately: lexical registrations cannot
+/// reactivate a globally suppressed origin or erase its surviving converse.
 pub(in crate::source) fn read_with_erased(
     env: &Environment,
-) -> Result<(Vec<SimpEntry>, std::collections::BTreeSet<Name>), SimpSetError> {
+) -> Result<SimpSelection, SimpSetError> {
     let state = read_state(env)?;
-    Ok((state.rows, state.erased))
+    Ok((state.rows, state.erased, state.suppressed))
 }
 
 #[derive(Default)]
@@ -1132,6 +1189,7 @@ struct SimpState {
     rows: Vec<SimpEntry>,
     unfold_theorems: BTreeMap<Name, Vec<Name>>,
     erased: std::collections::BTreeSet<Name>,
+    suppressed: BTreeSet<(Name, bool)>,
 }
 
 fn read_state(env: &Environment) -> Result<SimpState, SimpSetError> {
@@ -1143,13 +1201,32 @@ fn read_state(env: &Environment) -> Result<SimpState, SimpSetError> {
         return Err(SimpSetError::Malformed);
     }
     check_journal_capacity(extension.len(), extension.payload_bytes())?;
-    let mut active: BTreeMap<Name, BTreeMap<Option<Name>, SimpEntry>> = BTreeMap::new();
+    read_entries(
+        env,
+        env.metadata_validation_entries(&expected.name)
+            .enumerate()
+            .map(|(order, (row, validation))| (order, row.payload.as_ref(), validation)),
+    )
+}
+
+/// Share validated replay, stable priority and equation-origin erasure between
+/// default and named sets while keeping their journals and selection separate.
+fn read_entries<'a>(
+    env: &Environment,
+    entries: impl IntoIterator<Item = (usize, &'a [u8], &'a Environment)>,
+) -> Result<SimpState, SimpSetError> {
+    let mut active: BTreeMap<(Name, bool), BTreeMap<Option<Name>, SimpEntry>> = BTreeMap::new();
     let mut positions = BTreeMap::new();
     let mut unfold_theorems: BTreeMap<Name, Vec<Name>> = BTreeMap::new();
     let mut erased = std::collections::BTreeSet::new();
+    // An origin's direction is shared by the pre and post trees. Adding its
+    // converse suppresses every prior phase, and adding that origin again
+    // does not clear the converse mask (`addSimpTheorem`/`eraseFwdIfBwd`).
+    let mut directions = BTreeSet::new();
+    let mut suppressed = BTreeSet::new();
     let mut erase_work = MAX_JOURNAL_BYTES;
-    for (order, (row, validation)) in env.metadata_validation_entries(&expected.name).enumerate() {
-        match decode_entry(&row.payload, order)? {
+    for (order, payload, validation) in entries {
+        match decode_entry(payload, order)? {
             JournalEntry::Add {
                 mut entry,
                 snapshot,
@@ -1177,12 +1254,27 @@ fn read_state(env: &Environment) -> Result<SimpState, SimpSetError> {
                     }
                     entry.proof = Some(entry.declaration.clone());
                 }
+                if entry.proof.is_none()
+                    && matches!(
+                        validation.find(&entry.declaration),
+                        Some(ConstantInfo::Defn(_))
+                    )
+                {
+                    // Unfolding has no theorem phase, including definitions
+                    // whose export snapshot is unsupported or exhausted.
+                    entry.post = true;
+                } else {
+                    suppress_converse(&entry, &mut directions, &mut suppressed);
+                }
                 entry.order = *positions
-                    .entry((entry.declaration.clone(), entry.reverse))
+                    .entry((entry.declaration.clone(), entry.reverse, entry.post))
                     .or_insert(order);
                 // This remains the ordinary source-origin slot. A later
                 // imported auxiliary group must replace it with remove(None).
-                active.insert(entry.declaration.clone(), BTreeMap::from([(None, entry)]));
+                active.insert(
+                    (entry.declaration.clone(), entry.post),
+                    BTreeMap::from([(None, entry)]),
+                );
             }
             JournalEntry::Erase(declaration) => {
                 if !validation.contains(&declaration) {
@@ -1196,7 +1288,10 @@ fn read_state(env: &Environment) -> Result<SimpState, SimpSetError> {
                         continue;
                     }
                     erased.insert(name.clone());
-                    active.remove(&name);
+                    directions.remove(&(name.clone(), false));
+                    directions.remove(&(name.clone(), true));
+                    active.remove(&(name.clone(), false));
+                    active.remove(&(name.clone(), true));
                     if let Some(theorems) = unfold_theorems.get(&name) {
                         pending.extend(theorems.iter().cloned());
                     }
@@ -1217,15 +1312,18 @@ fn read_state(env: &Environment) -> Result<SimpState, SimpSetError> {
                     return Err(SimpSetError::UnknownDeclaration(entry.declaration));
                 }
                 imports::validate_proof(validation, proof)?;
+                suppress_converse(&entry, &mut directions, &mut suppressed);
                 // The pin compares simp entries by their proof and updates an
                 // existing leaf slot in place. Erasure only hides that slot;
                 // re-adding it at equal priority does not make a newer rule.
                 entry.order = *positions
-                    .entry((proof.clone(), entry.reverse))
+                    .entry((proof.clone(), entry.reverse, entry.post))
                     .or_insert(order);
                 // A persisted theorem group replaces a prior ordinary source
                 // selection, but its auxiliary lemmas coexist with each other.
-                let group = active.entry(entry.declaration.clone()).or_default();
+                let group = active
+                    .entry((entry.declaration.clone(), entry.post))
+                    .or_default();
                 group.remove(&None);
                 group.insert(Some(proof.clone()), entry);
             }
@@ -1237,6 +1335,7 @@ fn read_state(env: &Environment) -> Result<SimpState, SimpSetError> {
         .filter(|entry| {
             env.contains(&entry.declaration)
                 && entry.proof.as_ref().is_none_or(|proof| env.contains(proof))
+                && !suppressed.contains(&(entry.declaration.clone(), entry.reverse))
         })
         .collect();
     unfold_theorems.retain(|name, theorems| {
@@ -1252,7 +1351,20 @@ fn read_state(env: &Environment) -> Result<SimpState, SimpSetError> {
         rows,
         unfold_theorems,
         erased,
+        suppressed,
     })
+}
+
+fn suppress_converse(
+    entry: &SimpEntry,
+    present: &mut BTreeSet<(Name, bool)>,
+    suppressed: &mut BTreeSet<(Name, bool)>,
+) {
+    let converse = (entry.declaration.clone(), !entry.reverse);
+    if present.remove(&converse) {
+        suppressed.insert(converse);
+    }
+    present.insert((entry.declaration.clone(), entry.reverse));
 }
 
 /// Add/update an already admitted rule, or erase it with `None`. The returned
@@ -1262,24 +1374,38 @@ pub fn update(
     declaration: &Name,
     rule: Option<(u32, bool)>,
 ) -> Result<Environment, SimpSetError> {
+    update_in_phase(
+        env,
+        declaration,
+        rule.map(|(priority, reverse)| (priority, reverse, true)),
+    )
+}
+
+/// Register a theorem before (`post = false`) or after simplifying its children.
+/// Erasure removes both phases of an origin, as it does in the imported set.
+pub fn update_in_phase(
+    env: &Environment,
+    declaration: &Name,
+    rule: Option<(u32, bool, bool)>,
+) -> Result<Environment, SimpSetError> {
     let state = read_state(env)?;
     let current = state.rows.iter().find(|r| &r.declaration == declaration);
     if !env.contains(declaration) {
         return Err(SimpSetError::UnknownDeclaration(declaration.clone()));
     }
-    if let Some((priority, reverse)) = rule {
+    if let Some((priority, reverse, post)) = rule {
         validate(env, declaration, reverse)?;
         // A repeat refreshes the persistent path/flags in the pin. Retain the
         // event even when its name, priority and orientation are unchanged.
         return append(
             env,
-            export::snapshot_payload(env, declaration, priority, reverse)?,
+            export::snapshot_payload(env, declaration, priority, reverse, post)?,
         );
     }
     if current.is_none() && !state.unfold_theorems.contains_key(declaration) {
         return Ok(env.clone());
     }
-    append(env, source_payload(declaration, rule)?)
+    append(env, source_payload(declaration, None)?)
 }
 
 /// Record a checked auxiliary proof (such as `<decl>._simp_1` for an `Iff` rule)
@@ -1290,14 +1416,38 @@ pub fn register_proof(
     proof: &Name,
     priority: u32,
 ) -> Result<Environment, SimpSetError> {
+    register_proof_in_phase(env, origin, proof, priority, true)
+}
+
+/// Preserve the phase of a checked auxiliary proof as well as its erase origin.
+pub fn register_proof_in_phase(
+    env: &Environment,
+    origin: &Name,
+    proof: &Name,
+    priority: u32,
+    post: bool,
+) -> Result<Environment, SimpSetError> {
     if !env.contains(origin) {
         return Err(SimpSetError::UnknownDeclaration(origin.clone()));
     }
     imports::validate_proof(env, proof)?;
     append(
         env,
-        export::proof_snapshot_payload(env, origin, proof, priority)?,
+        export::proof_snapshot_payload(env, origin, proof, priority, post)?,
     )
+}
+
+fn in_phase(payload: Vec<u8>, post: bool) -> Result<Vec<u8>, SimpSetError> {
+    if post {
+        return Ok(payload);
+    }
+    if payload.len().saturating_add(PHASE_MAGIC.len()) > MAX_BYTES {
+        return Err(SimpSetError::Limit);
+    }
+    let mut phased = Vec::with_capacity(PHASE_MAGIC.len() + payload.len());
+    phased.extend_from_slice(PHASE_MAGIC);
+    phased.extend(payload);
+    Ok(phased)
 }
 
 fn source_payload(declaration: &Name, rule: Option<(u32, bool)>) -> Result<Vec<u8>, SimpSetError> {
@@ -1392,7 +1542,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             registration(parsed.syntax()).unwrap(),
-            Some((Name::from_components(["x.y"]), 900, true))
+            Some((Name::from_components(["x.y"]), 900, true, true))
         );
         let atom = |val: &str| Syntax::Atom {
             info: fln_syntax::source::SourceInfo::None,

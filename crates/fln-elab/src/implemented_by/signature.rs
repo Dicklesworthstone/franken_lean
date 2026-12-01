@@ -6,6 +6,36 @@ use super::*;
 use fln_core::expr::{Expr, ExprNode};
 use fln_core::level::Level;
 
+/// A public interface may hide a checked body, but it cannot change its header.
+/// Keep the comparison bounded and structural, without unfolding either world.
+pub(super) fn validate_projection<E: From<ImplementedByError>>(
+    public: &Environment,
+    complete: &Environment,
+    declaration: &Name,
+    spend: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<(), E> {
+    spend(1)?;
+    let source = public
+        .find(declaration)
+        .ok_or_else(|| ImplementedByError::UnknownDeclaration(declaration.clone()))?
+        .constant_val();
+    let checked = complete
+        .find(declaration)
+        .ok_or_else(|| ImplementedByError::UnknownDeclaration(declaration.clone()))?
+        .constant_val();
+    spend(source.level_params.len())?;
+    if source.level_params != checked.level_params
+        || !equivalent(&source.type_, &checked.type_, spend)?
+    {
+        return Err(ImplementedByError::InvalidSignature {
+            declaration: declaration.clone(),
+            implementation: declaration.clone(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 pub(super) fn validate<E: From<ImplementedByError>>(
     env: &Environment,
     declaration: &Name,

@@ -213,7 +213,9 @@ impl Context {
                 // An untyped parenthesized global name is a pattern upstream,
                 // not a binder. Do not silently turn a constructor into a local.
                 for id in &ids {
-                    if !id.is_anonymous() && self.resolve_source_name(id)?.is_some() {
+                    if !id.is_anonymous()
+                        && !matches!(self.resolve_global_source_candidates(id)?, Ok(None))
+                    {
                         return Err(invalid());
                     }
                 }

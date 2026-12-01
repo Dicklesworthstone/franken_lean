@@ -4,6 +4,8 @@
 use super::*;
 use fln_elab::source::scope::simp::{self as native, ImportedSimpRule, SimpSetError};
 
+mod named;
+
 pub(super) struct Replay<'a> {
     pub checked: &'a CheckedOleanSet,
     pub origin: &'a Environment,
@@ -114,7 +116,7 @@ fn origin_of(row: &metadata::SimpEntry) -> &Name {
     }
 }
 
-/// Supported entries are global, forward, post-phase, non-permutation rules.
+/// Supported entries are global, forward, non-permutation rules in either phase.
 /// Compact constants omit all universes; explicit constants must be generic,
 /// never specialized or reordered applications of the declaration's universes.
 fn candidate(env: &Environment, row: &metadata::SimpEntry) -> Option<ImportedSimpRule> {
@@ -122,9 +124,7 @@ fn candidate(env: &Environment, row: &metadata::SimpEntry) -> Option<ImportedSim
         return None;
     }
     match &row.kind {
-        metadata::SimpKind::Theorem(theorem)
-            if theorem.post && !theorem.origin_reverse && !theorem.permutation =>
-        {
+        metadata::SimpKind::Theorem(theorem) if !theorem.origin_reverse && !theorem.permutation => {
             let ExprNode::Const { name, levels } = theorem.proof.node() else {
                 return None;
             };
@@ -143,6 +143,7 @@ fn candidate(env: &Environment, row: &metadata::SimpEntry) -> Option<ImportedSim
                 origin: theorem.origin.clone(),
                 proof: name.clone(),
                 priority: theorem.priority,
+                post: theorem.post,
             })
         }
         metadata::SimpKind::Unfold(declaration) => Some(ImportedSimpRule::Unfold {

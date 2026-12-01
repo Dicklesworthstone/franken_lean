@@ -5,8 +5,12 @@
 use super::*;
 use crate::imported_macros::source::FileSession;
 use crate::{EngineExecutionLimits, EvaluationPresentation, SourceCommandBatchExecution};
+use std::sync::Arc;
 
+mod artifacts;
 mod preflight;
+
+pub use artifacts::{SourceProgramArtifactError, SourceProgramArtifacts};
 
 /// A presentation callback borrowing one module's completed command observations.
 pub(super) type SourceModuleObserver<'observer> = dyn for<'module, 'observation> FnMut(&'module Name, crate::SourceCommandObservation<'observation>)
@@ -294,6 +298,7 @@ impl imported::SourceOleanImport {
             &mut |_, _| Ok::<(), std::convert::Infallible>(()),
             None,
             None,
+            None,
         )
         .map_err(SourceProgramExecutionError::into_source_error)
     }
@@ -348,6 +353,7 @@ impl imported::SourceOleanImport {
             &mut |_, _| Ok::<(), std::convert::Infallible>(()),
             None,
             None,
+            None,
         )
         .map_err(SourceProgramExecutionError::into_source_error)
     }
@@ -379,6 +385,7 @@ impl imported::SourceOleanImport {
             validate,
             None,
             None,
+            None,
         )
     }
 
@@ -408,6 +415,7 @@ impl imported::SourceOleanImport {
             validate,
             None,
             Some(observe),
+            None,
         )
     }
 
@@ -424,6 +432,7 @@ impl imported::SourceOleanImport {
         validate: &mut impl FnMut(&Name, &SourceCommandBatchExecution) -> Result<(), E>,
         mut macros: Option<&mut imported_macros::ModuleMacroSession>,
         mut observe: Option<&mut SourceModuleObserver<'_>>,
+        mut artifacts: Option<&mut Vec<Arc<super::artifacts::PendingArtifact>>>,
     ) -> Result<Outcome<SourceProgramExecution>, SourceProgramExecutionError<E>> {
         if cancellation.is_some_and(CancellationProbe::is_cancelled) {
             return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
@@ -614,9 +623,15 @@ impl imported::SourceOleanImport {
             } else {
                 None
             };
+            let public_artifact_base = if artifacts.is_some() {
+                public_imports.clone()
+            } else {
+                None
+            };
             let mut public = public_imports.map(|engine| {
                 visibility::PublicWorld::new(module.name, engine, &mut meter, cancellation)
             });
+            let retain_evaluation_candidates = artifacts.is_none();
             let execute = |session: Option<&mut FileSession<'_>>| {
                 // Binding and complete-journal validation precede even the
                 // first partition, including an empty forwarding module.
@@ -682,6 +697,7 @@ impl imported::SourceOleanImport {
                             observing.then_some(
                                 &mut report as &mut dyn FnMut(crate::SourceCommandObservation<'_>),
                             ),
+                            retain_evaluation_candidates,
                         )
                         .map_err(source_command_error)
                 }
@@ -725,7 +741,7 @@ impl imported::SourceOleanImport {
                 }
             })?;
             let public_export = public.map(visibility::PublicWorld::finish).transpose()?;
-            if index != plan.entry {
+            if index != plan.entry || artifacts.is_some() {
                 let declarations = declarations(&completed, &mut meter)?;
                 let private = replay::Export::capture(
                     module.name,
@@ -738,7 +754,59 @@ impl imported::SourceOleanImport {
                     Some(public) => public.with_private(private),
                     None => private,
                 };
-                exports.insert(index, export.for_source_imports());
+                if let Some(artifacts) = artifacts.as_mut() {
+                    export.require_artifact_support(module.name)?;
+                    // Raw and silent Unit evaluations can retain scratch
+                    // successors in the execution evidence. Rebuild each
+                    // artifact world from the checked source export, which
+                    // excludes those candidates, using the original imports.
+                    let checked = match export.for_import(true).replay(
+                        engine.clone(),
+                        module.name,
+                        options,
+                        &mut meter,
+                        cancellation,
+                    )? {
+                        Outcome::Complete(checked) => checked,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                    let public_checked = if let Some(base) = &public_artifact_base {
+                        match export.replay(
+                            base.clone(),
+                            module.name,
+                            options,
+                            &mut meter,
+                            cancellation,
+                        )? {
+                            Outcome::Complete(checked) => Some(checked),
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let product = super::artifacts::PendingArtifact::capture(
+                        module.name,
+                        header,
+                        engine.environment(),
+                        &checked,
+                        public_artifact_base
+                            .as_ref()
+                            .zip(public_checked.as_ref())
+                            .map(|(base, checked)| (base.environment(), checked.environment())),
+                        options,
+                        &mut meter,
+                    )?;
+                    artifacts.push(Arc::new(product));
+                }
+                if index != plan.entry {
+                    exports.insert(index, export.for_source_imports());
+                }
             }
             completed_modules.push(SourceModuleExecution {
                 module: module.name.clone(),

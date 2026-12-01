@@ -138,6 +138,7 @@ pub struct DescrError(pub &'static str);
 
 /// Descriptions nest no deeper than this; the census's deepest is far shallower.
 const MAX_DESCR_DEPTH: usize = 64;
+const MAX_SYNTAX_NAME_ATTEMPTS: usize = 65_536;
 
 enum Atom<'a> {
     Open,
@@ -811,10 +812,10 @@ pub struct ActiveGrammar {
     overriding: BTreeSet<String>,
     /// Leading `tactic` declarations by the text of their first atom, highest priority first.
     tactics: BTreeMap<String, Vec<usize>>,
-    /// Leading `term` declarations that read as an atom: at `lead` precedence or above, from a
-    /// first atom to a last one (`syntax "⌜" term "⌝"`, `notation "-[" n "+1]"`, `notation "⊤"`),
-    /// or, at `lead` or above, from a first atom to one argument (`prefix:max "√" => f`,
-    /// `syntax "dbl " term:max : term`).
+    /// Leading `term` declarations with a bounded endpoint, including closed
+    /// productions below `lead`. Open-ended descriptions require `lead` or
+    /// above; their final term obeys its own operand precedence. Each selected
+    /// node still obeys the enclosing minimum and application precedence.
     terms: BTreeMap<String, Vec<usize>>,
     /// The atoms an `interpolatedStr` follows (`syntax "s!" interpolatedStr(term) : term`): the
     /// string after one is read by `interpolatedStrFn`, not as one string literal.
@@ -1157,10 +1158,9 @@ impl ActiveGrammar {
                 }
                 (Some(category), true, descr @ Descr::Node { prec, body, .. })
                     if *category == term
-                        && *prec >= LEAD_PREC
                         && (ends_with_atom(body, 0)
-                            || ends_with_term(body, 0)
-                            || symbol_then_argument(body)) =>
+                            || (*prec >= LEAD_PREC
+                                && (ends_with_term(body, 0) || symbol_then_argument(body)))) =>
                 {
                     // A named syntax abbreviation keeps `lead` as the default precedence even
                     // when its resolved description ends in an atom (`elabSyntax`). Its node
@@ -1508,6 +1508,7 @@ impl FileScope {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrammarDeclarationError {
     DuplicateCategory(Name),
+    NameSearchLimit { limit: usize },
     Unsupported(&'static str),
 }
 
@@ -2262,18 +2263,26 @@ impl FileGrammar {
         command: &Syntax,
         is_pure: &dyn Fn(&Name) -> bool,
     ) -> Result<Option<Arc<SyntaxDecl>>, &'static str> {
-        self.try_declare_with_macro_pure(command, is_pure)
+        self.try_declare_with_macro_pure(command, is_pure, &|_| false)
             .map_err(|error| match error {
                 GrammarDeclarationError::DuplicateCategory(_) => "parser category already defined",
+                GrammarDeclarationError::NameSearchLimit { .. } => {
+                    "syntax declaration name search budget"
+                }
                 GrammarDeclarationError::Unsupported(feature) => feature,
             })
     }
 
     /// Register a declaration while preserving semantic errors for the source driver.
+    /// `is_declared` tests exact constant identities in the current environment,
+    /// without namespace resolution or aliases. Anonymous syntax names avoid
+    /// both public and current-module private constants, as `elabSyntax` does.
+    /// Parser-only callers can supply false: their names are not admission authority.
     pub fn try_declare_with_macro_pure(
         &mut self,
         command: &Syntax,
         is_pure: &dyn Fn(&Name) -> bool,
+        is_declared: &dyn Fn(&Name) -> bool,
     ) -> Result<Option<Arc<SyntaxDecl>>, GrammarDeclarationError> {
         let Syntax::Node { kind, args, .. } = command else {
             return Ok(None);
@@ -2541,7 +2550,7 @@ impl FileGrammar {
             && parts.as_slice() == ["Lean", "Parser", "Command", "macro"]
             && !self.runtime_macro_kinds.is_empty()
         {
-            let name = self.syntax_name(&declaration);
+            let name = self.syntax_name(&declaration, is_declared)?;
             let full_name = self.top().namespace.append_core(&name);
             let kind = if declaration.attr_kind == AttrKind::Local {
                 private_name(
@@ -2559,9 +2568,9 @@ impl FileGrammar {
                 );
             }
         }
-        self.generation += 1;
         let local = declaration.attr_kind == AttrKind::Local;
-        let decl = self.elab_syntax(declaration)?;
+        let decl = self.elab_syntax(declaration, is_declared)?;
+        self.generation += 1;
         if let Some(rule) = rule {
             self.rule_scopes.insert(
                 decl.decl.clone(),
@@ -2765,10 +2774,14 @@ impl FileGrammar {
     }
 
     /// `elabSyntax` (`Lean/Elab/Syntax.lean`).
-    fn syntax_name(&self, declaration: &Declaration) -> Name {
+    fn syntax_name(
+        &self,
+        declaration: &Declaration,
+        is_declared: &dyn Fn(&Name) -> bool,
+    ) -> Result<Name, GrammarDeclarationError> {
         let namespace = self.top().namespace.clone();
         match &declaration.name {
-            Some(name) => name.clone(),
+            Some(name) => Ok(name.clone()),
             None => {
                 // mkNameFromParserSyntax prefixes the last string component. The
                 // descriptor still points at the complete category name.
@@ -2777,18 +2790,42 @@ impl FileGrammar {
                     _ => "",
                 };
                 let base = format!("{prefix}{}", name_from_items(&declaration.items));
-                let mut name = Name::str(Name::anonymous(), base.as_str());
-                let mut index = 1;
-                while self.constants.contains(&namespace.append_core(&name)) {
-                    name = Name::str(Name::anonymous(), format!("{base}_{index}"));
-                    index += 1;
+                // The environment callback must not turn a finite source
+                // declaration into an unbounded host loop.
+                for index in 0..MAX_SYNTAX_NAME_ATTEMPTS {
+                    let name = Name::str(
+                        Name::anonymous(),
+                        if index == 0 {
+                            base.clone()
+                        } else {
+                            format!("{base}_{index}")
+                        },
+                    );
+                    let full = namespace.append_core(&name);
+                    let taken = |candidate: &Name| {
+                        self.constants.contains(candidate) || is_declared(candidate)
+                    };
+                    if !taken(&full)
+                        && self
+                            .module
+                            .as_ref()
+                            .is_none_or(|module| !taken(&private_name(module, &full)))
+                    {
+                        return Ok(name);
+                    }
                 }
-                name
+                Err(GrammarDeclarationError::NameSearchLimit {
+                    limit: MAX_SYNTAX_NAME_ATTEMPTS,
+                })
             }
         }
     }
 
-    fn elab_syntax(&mut self, declaration: Declaration) -> Result<Arc<SyntaxDecl>, &'static str> {
+    fn elab_syntax(
+        &mut self,
+        declaration: Declaration,
+        is_declared: &dyn Fn(&Name) -> bool,
+    ) -> Result<Arc<SyntaxDecl>, GrammarDeclarationError> {
         let behavior = *self
             .categories
             .get(&declaration.category)
@@ -2801,7 +2838,7 @@ impl FileGrammar {
             }
         });
         let namespace = self.top().namespace.clone();
-        let name = self.syntax_name(&declaration);
+        let name = self.syntax_name(&declaration, is_declared)?;
         let context = Context {
             category: declaration.category.clone(),
             first: true,

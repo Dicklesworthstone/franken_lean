@@ -7,6 +7,12 @@ fn operations() -> [Operation; 2] {
     [Operation::CheckCanceled, Operation::Initializing]
 }
 
+fn scalar_operations() -> impl Iterator<Item = Operation> {
+    operations()
+        .into_iter()
+        .chain([Operation::MonoMsNow, Operation::MonoNanosNow])
+}
+
 #[test]
 fn environment_observation_requires_complete_option_string_and_native_selection() {
     let Some(raw) = raw_pin_environment() else {
@@ -157,7 +163,7 @@ fn exact_base_io_observation_contracts_require_externs_and_complete_pin_models()
     let Some(raw) = raw_pin_environment() else {
         return;
     };
-    for operation in operations() {
+    for operation in scalar_operations() {
         let name = operation.source_name();
         assert!(
             !primitive_matches(&raw, operation, &mut None, &mut 0, IngressLimits::default(),)
@@ -212,7 +218,10 @@ fn exact_base_io_observation_contracts_require_externs_and_complete_pin_models()
                 };
                 match mutation {
                     0 => value.value = c("Bool.false"),
-                    1 => value.base.type_ = Expr::app(c("BaseIO"), c("Nat")),
+                    1 => {
+                        let other = if operation.is_clock() { "Bool" } else { "Nat" };
+                        value.base.type_ = Expr::app(c("BaseIO"), c(other));
+                    }
                     2 => value.is_unsafe = true,
                     3 => value.all.push(Name::from_components(["foreignMember"])),
                     4 => value.base.level_params.push(Name::from_components(["u"])),
