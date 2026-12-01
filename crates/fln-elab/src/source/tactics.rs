@@ -2264,7 +2264,7 @@ impl Context {
             if !self.txn.env.contains(&macro_syntax) {
                 return Err(failure(SourceInferenceError::UnknownConstant(macro_syntax)));
             }
-            let sorry = self.labeled_sorry(instruction, goal.target.clone())?;
+            let sorry = self.labeled_sorry(instruction, goal.target.clone(), false)?;
             self.close_proof_goal(goal, sorry.value)?;
         } else if kind == &parser_kind(&["Tactic", "tacticRfl"]) {
             let [keyword] = args.as_slice() else {

@@ -4529,8 +4529,13 @@ impl Engine {
                         _ => {}
                     }
                 }
+                let guarded_native_theorem = guarded_error
+                    && scope.private_module.is_none()
+                    && !scope.noncomputable_section
+                    && fln_elab::source::is_direct_native_decision_theorem(parsed.syntax());
                 if guarded_error
                     && guarded_compile_error.is_none()
+                    && !guarded_native_theorem
                     && !(matches!(
                         parsed.kind(),
                         SourceCommandKind::Check | SourceCommandKind::Example
@@ -4944,6 +4949,7 @@ impl Engine {
                 }
                 let mut traces = Vec::new();
                 let mut native_capture = None;
+                let mut guarded_body_error = None;
                 let is_async_theorem = fln_elab::source::is_theorem(parsed.syntax())
                     && scope.options.get_bool(
                         &Name::from_components(["Elab", "async"]),
@@ -5010,12 +5016,26 @@ impl Engine {
                                     )
                                 });
                             native_capture = capture.clone();
-                            fln_elab::elaborate_definition_with_effects_in_scope_with_budget(
-                                parsed.syntax(),
-                                engine.environment(),
-                                limits.kernel,
-                                &native_scope(&scope, &engine, options, limits, capture),
-                            )
+                            let scope = native_scope(&scope, &engine, options, limits, capture);
+                            if guarded_native_theorem {
+                                fln_elab::source::elaborate_guarded_native_decision_theorem(
+                                    parsed.syntax(),
+                                    engine.environment(),
+                                    limits.kernel,
+                                    &scope,
+                                )
+                                .map(|(declaration, error)| {
+                                    guarded_body_error = error;
+                                    declaration
+                                })
+                            } else {
+                                fln_elab::elaborate_definition_with_effects_in_scope_with_budget(
+                                    parsed.syntax(),
+                                    engine.environment(),
+                                    limits.kernel,
+                                    &scope,
+                                )
+                            }
                         }
                         fln_parse::SourceCommandKind::Check
                         | fln_parse::SourceCommandKind::Example
@@ -5028,6 +5048,15 @@ impl Engine {
                     .map(|outcome| outcome.map_complete(|declaration| (declaration, None, None)))
                 }
                 .map_err(|error| {
+                    let error = if guarded_native_theorem && source_check::classify(&error).2 == 1 {
+                        // The scoped recovery handles a single typed false decision.
+                        // Header and auxiliary-name failures still lack pin recovery.
+                        EngineExecutionError::NotImplemented {
+                            feature: "`#guard_msgs` expecting an error or warning message",
+                        }
+                    } else {
+                        error
+                    };
                     batch_command_error(
                         command_index,
                         original_offset,
@@ -5042,6 +5071,36 @@ impl Engine {
                     Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                     Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                 };
+                if let Some(error) = guarded_body_error {
+                    let error =
+                        EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(error));
+                    let message = guarded_elaboration_error(
+                        guards.last(),
+                        command_index,
+                        &error,
+                        engine.environment(),
+                        &scope,
+                        Some(&grammar.notations()),
+                    )
+                    .ok_or_else(|| EngineExecutionError::BatchCommand {
+                        index: command_index,
+                        at: Some(original_offset),
+                        error: Box::new(EngineExecutionError::NotImplemented {
+                            feature: "rendering a guarded theorem's native decision error",
+                        }),
+                    })?;
+                    guarded_errors.push(SourceWarning {
+                        command_index,
+                        at: original_offset,
+                        message,
+                        severity: SourceSeverity::Error,
+                        follows_output: false,
+                    });
+                    // The pin suppresses the synthetic sorry warning after logging the error.
+                    if let Some((_, _, warn_sorry)) = warning_sites.get_mut(&command_index) {
+                        *warn_sorry = false;
+                    }
+                }
                 flush_native_capture(
                     native_capture.as_ref(),
                     &mut evaluation_output_bytes,
@@ -9225,14 +9284,15 @@ fn guarded_elaboration_error(
                     },
                 ),
             ) = error
-                && let Ok(proposition) = pretty::goals::term_in_locals_with_notations(
+            {
+                let proposition = pretty::goals::term_in_locals_with_notations(
                     env,
                     scope,
                     &[],
                     proposition,
                     notations,
                 )
-            {
+                .ok()?;
                 return Some(format!(
                     "Tactic `{}` evaluated that the proposition\n  {}\nis false",
                     tactic.to_display_string(),

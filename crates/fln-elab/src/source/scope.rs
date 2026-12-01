@@ -1356,7 +1356,7 @@ pub(super) fn example_in_context(
         parser_kind(&["Command", "declaration"]),
         vec![declaration[0].clone(), definition],
     );
-    super::definition_in_context_named(&candidate, context, Some(name))
+    super::definition_in_context_named(&candidate, context, Some(name), None)
 }
 
 /// Recognize the canonical command shape; elaboration still validates its body.

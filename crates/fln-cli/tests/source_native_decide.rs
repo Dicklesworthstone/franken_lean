@@ -74,6 +74,14 @@ const ACCEPTED: &[(&str, &str, &str)] = &[
         "",
     ),
     (
+        "guarded_false_theorem",
+        "/--\nerror: Tactic `native_decide` evaluated that the proposition\n  2 + 2 = 5\nis \
+         false\n-/\n#guard_msgs in\ntheorem guardedFalse (unused : Nat) : 2 + 2 = 5 := \
+         by native_decide\n#print axioms guardedFalse\ntheorem following : 2 + 2 = 5 := \
+         guardedFalse 0\n#print axioms following\n",
+        "'guardedFalse' depends on axioms: [sorryAx]\n'following' depends on axioms: [sorryAx]\n",
+    ),
+    (
         "compiled_definition",
         "def d2 : Fin 10 := ⟨3, by native_decide⟩\n#print axioms d2\n",
         "'d2' depends on axioms: [d2._native.native_decide.ax_1]\n",
@@ -130,6 +138,21 @@ const REJECTED: &[(&str, &str, &str)] = &[
 
 /// Accepted by the pin; a typed non-answer here (exit 5), never a verdict.
 const REFUSED: &[(&str, &str, &str, &str)] = &[
+    (
+        "guarded_multi_tactic_theorem",
+        TACTICS,
+        "/--\nerror: Tactic `native_decide` evaluated that the proposition\n  2 + 2 = 5\nis \
+         false\n-/\n#guard_msgs in\ntheorem guardedMulti : 2 + 2 = 5 := by\n  skip\n  native_decide\n",
+        "not implemented: `#guard_msgs`",
+    ),
+    (
+        "guarded_open_decision_theorem",
+        TACTICS,
+        "/--\nerror: Expected type must not contain free variables\n  n = 0\n\nHint: Use the \
+         `+revert` option to automatically clean up and revert free variables\n-/\n#guard_msgs in\n\
+         theorem openDecision (n : Nat) : n = 0 := by native_decide\n",
+        "not implemented: `#guard_msgs`",
+    ),
     // `Array.map` runs code this engine's compiler does not cover.
     (
         "outside_the_compiled_subset",
@@ -278,6 +301,28 @@ fn native_decide_matches_the_pin() {
         if let Some((code, _)) = pinned {
             assert_eq!(code, Some(0), "{name}: the pinned lean rejects it");
         }
+    }
+}
+
+#[test]
+fn an_unguarded_false_theorem_reports_an_error() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace();
+    let ((code, stdout, stderr), pinned) = check(
+        &lib,
+        &root,
+        "unguarded_false_theorem",
+        TACTICS,
+        "theorem unguardedFalse : 2 + 2 = 5 := by native_decide\n",
+    );
+    let message = "Tactic `native_decide` evaluated that the proposition";
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains(message), "{stdout}{stderr}");
+    if let Some((code, stdout)) = pinned {
+        assert_eq!(code, Some(1), "{stdout}");
+        assert!(stdout.contains(message), "{stdout}");
     }
 }
 

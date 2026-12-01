@@ -1285,15 +1285,17 @@ impl Context {
         &mut self,
         syntax: &Syntax,
         type_: Expr,
+        synthetic: bool,
     ) -> Result<Typed, NatDefinitionElabError> {
         let name = |components: &[&str]| Name::from_components(components.iter().copied());
+        let synthetic = name(&["Bool", if synthetic { "true" } else { "false" }]);
         for required in [
             name(&["sorryAx"]),
             name(&["Lean", "Name"]),
             name(&["Lean", "Name", "anonymous"]),
             name(&["Lean", "Name", "str"]),
             name(&["Lean", "Name", "num"]),
-            name(&["Bool", "false"]),
+            synthetic.clone(),
         ] {
             if !self.txn.env.contains(&required) {
                 return Err(failure(SourceInferenceError::UnknownConstant(required)));
@@ -1348,7 +1350,7 @@ impl Context {
                     Expr::const_(name(&["sorryAx"]), vec![level.clone()]),
                     labeled,
                 ),
-                Expr::const_(name(&["Bool", "false"]), Vec::new()),
+                Expr::const_(synthetic, Vec::new()),
             ),
             tag,
         );
@@ -1445,7 +1447,7 @@ impl Context {
                         self.hole(Expr::sort(level))?
                     }
                 };
-                return self.labeled_sorry(syntax, type_);
+                return self.labeled_sorry(syntax, type_, false);
             }
             let level = if kind == &parser_kind(&["Term", "type"]) {
                 Some(self.source_sort(args, true)?)
@@ -7226,6 +7228,72 @@ pub fn is_instance(syntax: &Syntax) -> bool {
             && args[1].kind() == Some(&parser_kind(&["Command", "instance"])))
 }
 
+/// The guarded source route can recover a theorem consisting of one native
+/// decision. A longer proof could leave earlier diagnostics or auxiliaries.
+pub fn is_direct_native_decision_theorem(syntax: &Syntax) -> bool {
+    fn matches(syntax: &Syntax) -> Result<bool, NatDefinitionElabError> {
+        let command = expect_node(
+            syntax,
+            &parser_kind(&["Command", "declaration"]),
+            2,
+            "declaration",
+        )?;
+        let modifiers = expect_node(
+            &command[0],
+            &parser_kind(&["Command", "declModifiers"]),
+            7,
+            "theorem modifiers",
+        )?;
+        for modifier in &modifiers[1..] {
+            expect_empty_null(modifier, "absent theorem modifier")?;
+        }
+        let theorem = expect_node(
+            &command[1],
+            &parser_kind(&["Command", "theorem"]),
+            4,
+            "theorem",
+        )?;
+        let value = expect_node(
+            &theorem[3],
+            &parser_kind(&["Command", "declValSimple"]),
+            4,
+            "theorem value",
+        )?;
+        let suffix = expect_node(
+            &value[2],
+            &parser_kind(&["Termination", "suffix"]),
+            2,
+            "termination suffix",
+        )?;
+        expect_empty_null(&suffix[0], "absent termination hint")?;
+        expect_empty_null(&suffix[1], "absent decreasing proof")?;
+        expect_empty_null(&value[3], "absent where clause")?;
+        let proof = expect_node(
+            &value[1],
+            &parser_kind(&["Term", "byTactic"]),
+            2,
+            "by proof",
+        )?;
+        let sequence = expect_node(
+            &proof[1],
+            &parser_kind(&["Tactic", "tacticSeq"]),
+            1,
+            "tactic sequence",
+        )?;
+        let indented = expect_node(
+            &sequence[0],
+            &parser_kind(&["Tactic", "tacticSeq1Indented"]),
+            1,
+            "indented tactics",
+        )?;
+        let [tactic] = expect_null_args(&indented[0], "tactic sequence rows")? else {
+            return Ok(false);
+        };
+        Ok(tactic.kind() == Some(&parser_kind(&["Tactic", "nativeDecide"])))
+    }
+    matches(syntax).unwrap_or(false)
+}
+
 /// An untrusted instance candidate and the header-selected body visibility.
 /// These flags grant no export authority: the module driver checks the actual
 /// theorem or definition before constructing and admitting its interface.
@@ -7514,7 +7582,7 @@ fn definition_scoped(
     scope: &SourceScope,
 ) -> Result<Declaration, NatDefinitionElabError> {
     // The declaration alone is returned, so no auxiliary effect may be added.
-    definition_scoped_elaboration(syntax, environment, kernel, scope, false)
+    definition_scoped_elaboration(syntax, environment, kernel, scope, false, None)
         .map(|elaborated| elaborated.declaration)
 }
 
@@ -7525,7 +7593,33 @@ fn definition_scoped_with_effects(
     scope: &SourceScope,
 ) -> Result<ElaboratedDeclaration, NatDefinitionElabError> {
     // The result carries every auxiliary candidate on to ordinary admission.
-    definition_scoped_elaboration(syntax, environment, kernel, scope, true)
+    definition_scoped_elaboration(syntax, environment, kernel, scope, true, None)
+}
+
+/// Elaborate a guarded theorem, returning the original proven-false body
+/// diagnostic alongside its candidate with a synthetic `sorryAx` proof.
+/// The caller compares the diagnostic and admits the candidate normally.
+pub fn elaborate_guarded_native_decision_theorem(
+    syntax: &Syntax,
+    environment: &Environment,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<(ElaboratedDeclaration, Option<NatDefinitionElabError>), NatDefinitionElabError> {
+    if scope.exports_declaration() || !is_direct_native_decision_theorem(syntax) {
+        return Err(NatDefinitionElabError::UnexpectedSyntax {
+            expected: "a local theorem with a single native_decide tactic",
+        });
+    }
+    let mut recovered = None;
+    let elaborated = definition_scoped_elaboration(
+        syntax,
+        environment,
+        kernel,
+        scope,
+        true,
+        Some(&mut recovered),
+    )?;
+    Ok((elaborated, recovered))
 }
 
 fn definition_scoped_elaboration(
@@ -7534,6 +7628,7 @@ fn definition_scoped_elaboration(
     kernel: Budget,
     scope: &SourceScope,
     native: bool,
+    recovered: Option<&mut Option<NatDefinitionElabError>>,
 ) -> Result<ElaboratedDeclaration, NatDefinitionElabError> {
     let scope = scope.for_declaration(syntax)?;
     let mut context = Context::scoped(environment, kernel, &scope)?;
@@ -7541,7 +7636,7 @@ fn definition_scoped_elaboration(
     if native {
         context.native = scope.native.clone();
     }
-    let declaration = definition_in_context(syntax, &mut context)?;
+    let declaration = definition_in_context_named(syntax, &mut context, None, recovered)?;
     let local_functions = context.lift_local_functions(&declaration)?;
     Ok(ElaboratedDeclaration {
         declaration,
@@ -8055,7 +8150,7 @@ fn definition_in_context(
     syntax: &Syntax,
     context: &mut Context,
 ) -> Result<Declaration, NatDefinitionElabError> {
-    definition_in_context_named(syntax, context, None)
+    definition_in_context_named(syntax, context, None, None)
 }
 
 /// [`definition_elaboration`], with the pin's deprecation context: a declaration that is itself
@@ -8065,11 +8160,12 @@ fn definition_in_context_named(
     syntax: &Syntax,
     context: &mut Context,
     generated_name: Option<Name>,
+    recovered: Option<&mut Option<NatDefinitionElabError>>,
 ) -> Result<Declaration, NatDefinitionElabError> {
     if deprecated::deprecated_registration(syntax)?.is_some() {
         context.check_deprecated = false;
     }
-    let declaration = definition_elaboration(syntax, context, generated_name);
+    let declaration = definition_elaboration(syntax, context, generated_name, recovered);
     context.equation_pattern_source = None;
     context.equation_patterns = None;
     context.clear_equation_macros();
@@ -8085,6 +8181,7 @@ fn definition_elaboration(
     syntax: &Syntax,
     context: &mut Context,
     generated_name: Option<Name>,
+    recovered: Option<&mut Option<NatDefinitionElabError>>,
 ) -> Result<Declaration, NatDefinitionElabError> {
     context.check_preresolved_syntax(syntax)?;
     let expanded = context.expand_match_alternatives(syntax)?;
@@ -8636,14 +8733,30 @@ fn definition_elaboration(
         body
     };
     context.watch_equation_patterns(body);
-    let mut term = context.definition_body(
+    let body_result = context.definition_body(
         name,
         &parameters,
         body,
         expected.clone(),
         termination.as_ref(),
         header_parameters,
-    )?;
+    );
+    let mut term = match body_result {
+        Err(
+            problem @ NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                TacticError::NativeDecideFalse { .. },
+            )),
+        ) if let Some(recovered) = recovered
+            && let Some(expected) = &expected =>
+        {
+            // definition_body has restored the checked header state and
+            // preserved the work spent by the failed body.
+            let proof = context.labeled_sorry(body, expected.clone(), true)?;
+            *recovered = Some(problem);
+            proof
+        }
+        result => result?,
+    };
     // `shouldGenCodeFor` does not emit recursive executable companions for
     // explicitly noncomputable declarations.
     if is_noncomputable {
@@ -9034,7 +9147,7 @@ fn opaque_without_value(
             ),
         ],
     );
-    definition_in_context_named(&value(term), context, generated_name)
+    definition_in_context_named(&value(term), context, generated_name, None)
 }
 
 pub(super) fn query(
