@@ -812,10 +812,10 @@ pub struct ActiveGrammar {
     overriding: BTreeSet<String>,
     /// Leading `tactic` declarations by the text of their first atom, highest priority first.
     tactics: BTreeMap<String, Vec<usize>>,
-    /// Leading `term` declarations that read as an atom: at `lead` precedence or above, from a
-    /// first atom to a last one (`syntax "⌜" term "⌝"`, `notation "-[" n "+1]"`, `notation "⊤"`),
-    /// or, at `lead` or above, from a first atom to one argument (`prefix:max "√" => f`,
-    /// `syntax "dbl " term:max : term`).
+    /// Leading `term` declarations with a bounded endpoint, including closed
+    /// productions below `lead`. Open-ended descriptions require `lead` or
+    /// above; their final term obeys its own operand precedence. Each selected
+    /// node still obeys the enclosing minimum and application precedence.
     terms: BTreeMap<String, Vec<usize>>,
     /// The atoms an `interpolatedStr` follows (`syntax "s!" interpolatedStr(term) : term`): the
     /// string after one is read by `interpolatedStrFn`, not as one string literal.
@@ -1158,10 +1158,9 @@ impl ActiveGrammar {
                 }
                 (Some(category), true, descr @ Descr::Node { prec, body, .. })
                     if *category == term
-                        && *prec >= LEAD_PREC
                         && (ends_with_atom(body, 0)
-                            || ends_with_term(body, 0)
-                            || symbol_then_argument(body)) =>
+                            || (*prec >= LEAD_PREC
+                                && (ends_with_term(body, 0) || symbol_then_argument(body)))) =>
                 {
                     // A named syntax abbreviation keeps `lead` as the default precedence even
                     // when its resolved description ends in an atom (`elabSyntax`). Its node
