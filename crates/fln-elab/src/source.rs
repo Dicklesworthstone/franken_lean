@@ -7228,9 +7228,10 @@ pub fn is_instance(syntax: &Syntax) -> bool {
             && args[1].kind() == Some(&parser_kind(&["Command", "instance"])))
 }
 
-/// The guarded source route can recover a theorem consisting of one native
-/// decision. A longer proof could leave earlier diagnostics or auxiliaries.
-pub fn is_direct_native_decision_theorem(syntax: &Syntax) -> bool {
+/// The guarded source route can recover a theorem consisting of one decision
+/// tactic that reports a known false result. A longer proof could leave
+/// earlier diagnostics or auxiliaries.
+pub fn is_direct_decision_theorem(syntax: &Syntax) -> bool {
     fn matches(syntax: &Syntax) -> Result<bool, NatDefinitionElabError> {
         let command = expect_node(
             syntax,
@@ -7289,7 +7290,10 @@ pub fn is_direct_native_decision_theorem(syntax: &Syntax) -> bool {
         let [tactic] = expect_null_args(&indented[0], "tactic sequence rows")? else {
             return Ok(false);
         };
-        Ok(tactic.kind() == Some(&parser_kind(&["Tactic", "nativeDecide"])))
+        Ok(
+            tactic.kind() == Some(&parser_kind(&["Tactic", "nativeDecide"]))
+                || tactic.kind() == Some(&parser_kind(&["Tactic", "decide"])),
+        )
     }
     matches(syntax).unwrap_or(false)
 }
@@ -7599,15 +7603,15 @@ fn definition_scoped_with_effects(
 /// Elaborate a guarded theorem, returning the original proven-false body
 /// diagnostic alongside its candidate with a synthetic `sorryAx` proof.
 /// The caller compares the diagnostic and admits the candidate normally.
-pub fn elaborate_guarded_native_decision_theorem(
+pub fn elaborate_guarded_decision_theorem(
     syntax: &Syntax,
     environment: &Environment,
     kernel: Budget,
     scope: &SourceScope,
 ) -> Result<(ElaboratedDeclaration, Option<NatDefinitionElabError>), NatDefinitionElabError> {
-    if scope.exports_declaration() || !is_direct_native_decision_theorem(syntax) {
+    if scope.exports_declaration() || !is_direct_decision_theorem(syntax) {
         return Err(NatDefinitionElabError::UnexpectedSyntax {
-            expected: "a local theorem with a single native_decide tactic",
+            expected: "a local theorem with a single decision tactic",
         });
     }
     let mut recovered = None;
@@ -8742,13 +8746,17 @@ fn definition_elaboration(
         header_parameters,
     );
     let mut term = match body_result {
-        Err(
-            problem @ NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
-                TacticError::NativeDecideFalse { .. },
-            )),
-        ) if let Some(recovered) = recovered
-            && let Some(expected) = &expected =>
+        Err(problem)
+            if matches!(
+                &problem,
+                NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                    TacticError::NativeDecideFalse { .. } | TacticError::KernelDecideFalse { .. },
+                ))
+            ) =>
         {
+            let (Some(recovered), Some(expected)) = (recovered, &expected) else {
+                return Err(problem);
+            };
             // definition_body has restored the checked header state and
             // preserved the work spent by the failed body.
             let proof = context.labeled_sorry(body, expected.clone(), true)?;

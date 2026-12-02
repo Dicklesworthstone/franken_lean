@@ -72,15 +72,22 @@ pub enum TacticError {
     /// pin's `checkTypeIsProp`).
     InvalidSimpTheorem,
     DecisionNotTrue,
+    DecideConflictingModes {
+        native_tactic: bool,
+    },
     /// `decide` on a goal that still mentions a local after its let-bound locals are unfolded
     /// (the pin's `preprocessPropToDecide`; `decide +revert` is not read).
     DecideFreeVariables,
-    /// `native_decide` (or `decide +native`) ran the decision and it returned `false`
-    /// (`elabNativeDecideCore`, vendored Lean/Elab/Tactic/Decide.lean:57-68). The pin's message
-    /// prints the proposition, which needs the printer: the source door renders it.
+    /// Native execution returned `false`. The source door renders the
+    /// proposition in the pin's diagnostic.
     NativeDecideFalse {
         tactic: Name,
         proposition: Expr,
+    },
+    /// A rejected kernel decision whose instance computes `false`.
+    KernelDecideFalse {
+        proposition: Expr,
+        lean_message: Option<String>,
     },
     /// `nativeEqTrue`'s refusal of a decision that still mentions a local or a metavariable,
     /// as an instance found in the local context does (vendored Lean/Meta/Native.lean:38-41).
@@ -312,6 +319,17 @@ impl std::fmt::Display for TacticError {
                 write!(f, "Invalid simp theorem: Expected a proposition")
             }
             Self::DecisionNotTrue => write!(f, "decision did not reduce to a proof of the goal"),
+            Self::DecideConflictingModes { native_tactic } => {
+                let tactic = if *native_tactic {
+                    "native_decide"
+                } else {
+                    "decide"
+                };
+                write!(
+                    f,
+                    "Tactic `{tactic}` failed: Cannot simultaneously set both `+kernel` and `+native`"
+                )
+            }
             // The pin's words.
             Self::DecideFreeVariables => {
                 write!(f, "Expected type must not contain free variables")
@@ -322,6 +340,9 @@ impl std::fmt::Display for TacticError {
                 "Tactic `{}` evaluated that the proposition is false",
                 tactic.to_display_string()
             ),
+            Self::KernelDecideFalse { .. } => {
+                write!(f, "Tactic `decide` proved that the proposition is false")
+            }
             Self::NativeDecideOpen {
                 tactic,
                 metavariables,
@@ -1900,15 +1921,17 @@ impl Context {
                     return Err(failure(SourceInferenceError::UnknownConstant(syntax)));
                 }
             }
-            // Only `native` is read from the configuration; `native_decide` sets it
-            // (`evalNativeDecide`, vendored Lean/Elab/Tactic/Decide.lean:186-189).
-            let native = self.decide_native_config(config)?;
-            if native_tactic {
-                self.native_decide_proof_goal(goal, "native_decide")?;
-            } else if native {
-                self.native_decide_proof_goal(goal, "decide")?;
-            } else {
-                self.decide_proof_goal(goal)?;
+            match self.decide_mode(config, native_tactic)? {
+                decision::DecideMode::Elaboration => self.decide_proof_goal(goal)?,
+                decision::DecideMode::Kernel => self.kernel_decide_proof_goal(goal)?,
+                decision::DecideMode::Native => self.native_decide_proof_goal(
+                    goal,
+                    if native_tactic {
+                        "native_decide"
+                    } else {
+                        "decide"
+                    },
+                )?,
             }
         } else if kind == &parser_kind(&["Tactic", "constructor"])
             || kind == &parser_kind(&["Tactic", "left"])

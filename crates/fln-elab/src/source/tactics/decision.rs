@@ -10,6 +10,12 @@ pub(super) fn apps(head: Expr, arguments: impl IntoIterator<Item = Expr>) -> Exp
     arguments.into_iter().fold(head, Expr::app)
 }
 
+pub(super) enum DecideMode {
+    Elaboration,
+    Kernel,
+    Native,
+}
+
 /// The pin's `DeclNameGenerator` (vendored Lean/CoreM.lean:74-141) for the declaration being
 /// elaborated: `withDeclNameForAuxNaming` sets the prefix to its name
 /// (Lean/Elab/Term/TermElabM.lean:679-683), and a theorem's body runs in the child generator
@@ -118,6 +124,22 @@ impl Context {
         &mut self,
         goal: ProofGoal,
     ) -> Result<(), NatDefinitionElabError> {
+        self.decide_goal(goal, false)
+    }
+
+    pub(super) fn kernel_decide_proof_goal(
+        &mut self,
+        goal: ProofGoal,
+    ) -> Result<(), NatDefinitionElabError> {
+        if !self.allow_auxiliary_declarations || self.aux_names.is_none() {
+            return Err(error(TacticError::UnsupportedTactic(parser_kind(&[
+                "Tactic", "decide",
+            ]))));
+        }
+        self.decide_goal(goal, true)
+    }
+
+    fn decide_goal(&mut self, goal: ProofGoal, kernel: bool) -> Result<(), NatDefinitionElabError> {
         self.txn.lctx = goal.lctx.clone();
         let sort = self
             .known_type(&goal.target)?
@@ -130,15 +152,17 @@ impl Context {
         // The pin's `preprocessPropToDecide` (Lean/Elab/Tactic/Decide.lean): let-bound locals are
         // unfolded, and a goal that still mentions a local is refused, even where a local
         // dictionary would decide it.
-        if self.zeta_locals(&proposition)?.has_fvar() {
+        let unfolded = self.zeta_locals(&proposition)?;
+        if unfolded.has_fvar() {
             return Err(error(TacticError::DecideFreeVariables));
         }
+        let proposition = if kernel { unfolded } else { proposition };
         let dictionary = self.decision_dictionary(&proposition)?;
         let computation = apps(
             self.decide_constant(),
             [proposition.clone(), dictionary.clone()],
         );
-        if !self.decision_computes_true(computation.clone())? {
+        if !kernel && !self.decision_computes_true(computation.clone())? {
             return Err(error(TacticError::DecisionNotTrue));
         }
         let reflexive = apps(
@@ -153,7 +177,7 @@ impl Context {
                 constant("Eq", vec![Level::one()]),
                 [
                     constant("Bool", vec![]),
-                    computation,
+                    computation.clone(),
                     constant("Bool.true", vec![]),
                 ],
             );
@@ -163,8 +187,41 @@ impl Context {
         };
         let value = apps(
             constant("of_decide_eq_true", vec![]),
-            [proposition, dictionary, reflexive],
+            [proposition.clone(), dictionary, reflexive],
         );
+        let value = if kernel {
+            // `doKernel` submits the proof directly to the checker with full kernel
+            // conversion. The enclosing declaration cites the checked theorem.
+            if value.has_fvar() {
+                return Err(error(TacticError::DecisionNotTrue));
+            }
+            let used = level_params_in_order(&proposition, || self.tick())?;
+            let levels: Vec<_> = self
+                .level_params
+                .iter()
+                .filter(|name| used.contains(name))
+                .cloned()
+                .collect();
+            let name =
+                match self.checked_auxiliary_lemma(proposition.clone(), value, levels.clone()) {
+                    Err(NatDefinitionElabError::Inference(
+                        SourceInferenceError::TypeObligation(ref outcome),
+                    )) if matches!(
+                        outcome.as_ref(),
+                        Outcome::Complete(Verdict::Rejected { .. })
+                    ) && self.decision_computes_false(computation)? =>
+                    {
+                        return Err(error(TacticError::KernelDecideFalse {
+                            proposition,
+                            lean_message: None,
+                        }));
+                    }
+                    result => result?,
+                };
+            Expr::const_(name, levels.into_iter().map(Level::param).collect())
+        } else {
+            value
+        };
         // Both checkers must justify the Boolean conversion independently.
         // In particular the actual dictionary and its arguments are retained;
         // successful tactic conversion is not an admission certificate.
@@ -492,12 +549,12 @@ impl Context {
         Ok(())
     }
 
-    /// `decide`'s configuration (`Lean.Parser.Tactic.DecideConfig`): whether it asks for
-    /// `+native`. Only `native` is read; any other item stays the typed refusal it was.
-    pub(super) fn decide_native_config(
+    /// Select the proof mode from `Lean.Parser.Tactic.DecideConfig`.
+    pub(super) fn decide_mode(
         &mut self,
         config: &Syntax,
-    ) -> Result<bool, NatDefinitionElabError> {
+        native_tactic: bool,
+    ) -> Result<DecideMode, NatDefinitionElabError> {
         let [items] = expect_node(
             config,
             &parser_kind(&["Tactic", "optConfig"]),
@@ -508,7 +565,9 @@ impl Context {
             return Err(error(TacticError::MalformedScript));
         };
         let native_field = Name::from_components(["native"]);
+        let kernel_field = Name::from_components(["kernel"]);
         let mut native = false;
+        let mut kernel = false;
         for item in expect_null_args(items, "decide config items")? {
             self.tick()?;
             let [item] = expect_node(
@@ -523,15 +582,14 @@ impl Context {
             let Syntax::Node { kind, args, .. } = item else {
                 return Err(error(TacticError::MalformedScript));
             };
-            native = match args.as_slice() {
+            let (field, enabled) = match args.as_slice() {
                 [
                     Syntax::Atom { val: sign, .. },
                     Syntax::Ident { val: field, .. },
-                ] if field == &native_field
-                    && ((kind == &parser_kind(&["Tactic", "posConfigItem"]) && sign == "+")
-                        || (kind == &parser_kind(&["Tactic", "negConfigItem"]) && sign == "-")) =>
+                ] if (kind == &parser_kind(&["Tactic", "posConfigItem"]) && sign == "+")
+                    || (kind == &parser_kind(&["Tactic", "negConfigItem"]) && sign == "-") =>
                 {
-                    sign == "+"
+                    (field, sign == "+")
                 }
                 [
                     Syntax::Atom { val: open, .. },
@@ -543,16 +601,27 @@ impl Context {
                     && open == "("
                     && assign == ":="
                     && close == ")"
-                    && field == &native_field
                     && (value == &Name::from_components(["true"])
                         || value == &Name::from_components(["false"])) =>
                 {
-                    value == &Name::from_components(["true"])
+                    (field, value == &Name::from_components(["true"]))
                 }
                 _ => return Err(error(TacticError::MalformedScript)),
             };
+            if field == &native_field {
+                native = enabled;
+            } else if field == &kernel_field {
+                kernel = enabled;
+            } else {
+                return Err(error(TacticError::MalformedScript));
+            }
         }
-        Ok(native)
+        match (native || native_tactic, kernel) {
+            (true, true) => Err(error(TacticError::DecideConflictingModes { native_tactic })),
+            (true, false) => Ok(DecideMode::Native),
+            (false, true) => Ok(DecideMode::Kernel),
+            (false, false) => Ok(DecideMode::Elaboration),
+        }
     }
 
     /// `expr` with every let-bound local of the current context replaced by its value (the pin's

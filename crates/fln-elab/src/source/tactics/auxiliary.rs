@@ -177,45 +177,48 @@ impl Context {
         let renamed: Vec<_> = levels.iter().cloned().map(Level::param).collect();
         term.type_ = self.instantiate_params(&term.type_, &parameters, &renamed)?;
         term.value = self.instantiate_params(&term.value, &parameters, &renamed)?;
-        let private = self.auxiliary_declarations_are_private();
-        let mut cached = None;
-        for index in 0..self.aux_lemma_cache.0.len() {
-            self.tick()?;
-            let entry = &self.aux_lemma_cache.0[index];
-            if (!entry.private || private) && entry.type_ == term.type_ && entry.levels == levels {
-                cached = Some(entry.name.clone());
-                break;
-            }
-        }
-        let name = if let Some(name) = cached {
-            name
-        } else {
-            if self.aux_lemma_cache.0.len() >= MAX_AUXILIARY_LEMMAS {
-                return Err(failure(SourceInferenceError::ResourceLimit));
-            }
-            let name = self.aux_decl_name(&Name::from_components(["_proof"]))?;
-            self.expose_auxiliary_declaration(Declaration::Thm(TheoremVal {
-                base: ConstantVal {
-                    name: name.clone(),
-                    level_params: levels.clone(),
-                    type_: term.type_.clone(),
-                },
-                value: term.value,
-                all: vec![name.clone()],
-            }))?;
-            self.aux_lemma_cache.0.push(CachedLemma {
-                type_: term.type_,
-                levels,
-                name: name.clone(),
-                private,
-            });
-            name
-        };
+        let name = self.checked_auxiliary_lemma(term.type_, term.value, levels)?;
         let value = arguments.into_iter().fold(
             Expr::const_(name, parameters.into_iter().map(Level::param).collect()),
             Expr::app,
         );
         self.close_proof_goal(goal, value)
+    }
+
+    pub(super) fn checked_auxiliary_lemma(
+        &mut self,
+        type_: Expr,
+        value: Expr,
+        levels: Vec<Name>,
+    ) -> Result<Name, NatDefinitionElabError> {
+        let private = self.auxiliary_declarations_are_private();
+        for index in 0..self.aux_lemma_cache.0.len() {
+            self.tick()?;
+            let entry = &self.aux_lemma_cache.0[index];
+            if (!entry.private || private) && entry.type_ == type_ && entry.levels == levels {
+                return Ok(entry.name.clone());
+            }
+        }
+        if self.aux_lemma_cache.0.len() >= MAX_AUXILIARY_LEMMAS {
+            return Err(failure(SourceInferenceError::ResourceLimit));
+        }
+        let name = self.aux_decl_name(&Name::from_components(["_proof"]))?;
+        self.expose_auxiliary_declaration(Declaration::Thm(TheoremVal {
+            base: ConstantVal {
+                name: name.clone(),
+                level_params: levels.clone(),
+                type_: type_.clone(),
+            },
+            value,
+            all: vec![name.clone()],
+        }))?;
+        self.aux_lemma_cache.0.push(CachedLemma {
+            type_,
+            levels,
+            name: name.clone(),
+            private,
+        });
+        Ok(name)
     }
 
     /// Enter `private_decl% e` (`elabPrivateDecl`, `Lean/Elab/BuiltinTerm.lean:465-482`):

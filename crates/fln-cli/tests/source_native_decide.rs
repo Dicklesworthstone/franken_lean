@@ -263,6 +263,80 @@ fn check(
 }
 
 #[test]
+fn kernel_decide_matches_the_pin() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace();
+    // Kernel conversion can unfold `two` despite its elaborator transparency.
+    // The failed branch must discard its auxiliary, and the next branch can reuse the name.
+    let program = "@[irreducible] def two : Nat := 2\n\
+        theorem checked : two = 2 := by decide +kernel\n\
+        #print checked\n\
+        #print axioms checked\n\
+        theorem fallback : 3 = 3 := by\n  \
+          first | (decide +kernel; fail) | decide (kernel := true)\n\
+        #print fallback\n";
+    let expected = "theorem checked : two = 2 :=\nchecked._proof_1_1\n\
+        'checked' does not depend on any axioms\n\
+        theorem fallback : 3 = 3 :=\nfallback._proof_1_1\n";
+    let ((code, stdout, stderr), pinned) = check(&lib, &root, "kernel_decide", TACTICS, program);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert_eq!(stdout, expected);
+    if let Some((code, stdout)) = pinned {
+        assert_eq!(code, Some(0), "{stdout}");
+        assert_eq!(stdout, expected);
+    }
+
+    let recovery = "/--\nerror: Tactic `decide` proved that the proposition\n  2 + 2 = 5\nis false\n-/\n\
+        #guard_msgs in\n\
+        theorem kernelFalse : 2 + 2 = 5 := by decide +kernel\n\
+        theorem dependsOnKernelFalse : 2 + 2 = 5 := kernelFalse\n\
+        #print axioms kernelFalse\n\
+        #print axioms dependsOnKernelFalse\n";
+    let expected = "'kernelFalse' depends on axioms: [sorryAx]\n\
+        'dependsOnKernelFalse' depends on axioms: [sorryAx]\n";
+    let ((code, stdout, stderr), pinned) =
+        check(&lib, &root, "kernel_false_guard", TACTICS, recovery);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert_eq!(stdout, expected);
+    if let Some((code, stdout)) = pinned {
+        assert_eq!(code, Some(0), "{stdout}");
+        assert_eq!(stdout, expected);
+    }
+
+    for (name, program, message) in [
+        (
+            "kernel_false",
+            "example : 2 + 2 = 5 := by decide +kernel\n",
+            "Tactic `decide` proved that the proposition\n  2 + 2 = 5\nis false",
+        ),
+        (
+            "kernel_conflict",
+            "example : 2 + 2 = 4 := by native_decide +kernel -native\n",
+            "Tactic `native_decide` failed: Cannot simultaneously set both `+kernel` and `+native`",
+        ),
+    ] {
+        let ((code, stdout, stderr), pinned) = check(&lib, &root, name, TACTICS, program);
+        assert_eq!(code, Some(1), "{name}: {stdout}{stderr}");
+        assert!(stdout.contains(message), "{name}: {stdout}{stderr}");
+        if let Some((code, stdout)) = pinned {
+            assert_eq!(code, Some(1), "{name}: {stdout}");
+            assert!(stdout.contains(message), "{name}: {stdout}");
+        }
+    }
+
+    let stuck = "opaque hidden : Nat := 2\nexample : hidden = 3 := by decide +kernel\n";
+    let ((code, stdout, stderr), pinned) = check(&lib, &root, "kernel_stuck", TACTICS, stuck);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(!stdout.contains("is false") && !stderr.contains("is false"));
+    if let Some((code, stdout)) = pinned {
+        assert_eq!(code, Some(1), "{stdout}");
+        assert!(stdout.contains("did not reduce to `isTrue` or `isFalse`"));
+    }
+}
+
+#[test]
 fn native_decide_matches_the_pin() {
     let Some(lib) = pinned_lib() else {
         return;
@@ -286,9 +360,10 @@ fn native_decide_matches_the_pin() {
         let ((code, stdout, stderr), pinned) = check(&lib, &root, name, TACTICS, program);
         assert_eq!(code, Some(1), "{name}: {program}\n{stdout}{stderr}");
         assert!(
-            stderr.contains(message),
-            "{name}: not the pin's refusal\n{stderr}"
+            stdout.contains(message),
+            "{name}: not the pin's refusal\n{stdout}{stderr}"
         );
+        assert!(stderr.is_empty(), "{name}: {stderr}");
         if let Some((code, stdout)) = pinned {
             assert_eq!(code, Some(1), "{name}: the pinned lean accepts it");
             assert!(stdout.contains(message), "{name}: the pin says\n{stdout}");

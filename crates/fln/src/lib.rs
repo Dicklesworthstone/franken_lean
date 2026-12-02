@@ -4529,13 +4529,13 @@ impl Engine {
                         _ => {}
                     }
                 }
-                let guarded_native_theorem = guarded_error
+                let guarded_decision_theorem = guarded_error
                     && scope.private_module.is_none()
                     && !scope.noncomputable_section
-                    && fln_elab::source::is_direct_native_decision_theorem(parsed.syntax());
+                    && fln_elab::source::is_direct_decision_theorem(parsed.syntax());
                 if guarded_error
                     && guarded_compile_error.is_none()
-                    && !guarded_native_theorem
+                    && !guarded_decision_theorem
                     && !(matches!(
                         parsed.kind(),
                         SourceCommandKind::Check | SourceCommandKind::Example
@@ -5017,8 +5017,8 @@ impl Engine {
                                 });
                             native_capture = capture.clone();
                             let scope = native_scope(&scope, &engine, options, limits, capture);
-                            if guarded_native_theorem {
-                                fln_elab::source::elaborate_guarded_native_decision_theorem(
+                            if guarded_decision_theorem {
+                                fln_elab::source::elaborate_guarded_decision_theorem(
                                     parsed.syntax(),
                                     engine.environment(),
                                     limits.kernel,
@@ -5048,7 +5048,8 @@ impl Engine {
                     .map(|outcome| outcome.map_complete(|declaration| (declaration, None, None)))
                 }
                 .map_err(|error| {
-                    let error = if guarded_native_theorem && source_check::classify(&error).2 == 1 {
+                    let error = if guarded_decision_theorem && source_check::classify(&error).2 == 1
+                    {
                         // The scoped recovery handles a single typed false decision.
                         // Header and auxiliary-name failures still lack pin recovery.
                         EngineExecutionError::NotImplemented {
@@ -5086,7 +5087,7 @@ impl Engine {
                         index: command_index,
                         at: Some(original_offset),
                         error: Box::new(EngineExecutionError::NotImplemented {
-                            feature: "rendering a guarded theorem's native decision error",
+                            feature: "rendering a guarded theorem's decision error",
                         }),
                     })?;
                     guarded_errors.push(SourceWarning {
@@ -9274,35 +9275,42 @@ fn guarded_elaboration_error(
             {
                 return Some(message);
             }
-            // `elabNativeDecideCore`'s message (vendored `Lean/Elab/Tactic/Decide.lean:60-64`),
-            // the proposition on its own indented lines (`indentExpr`).
-            if let fln_elab::NatDefinitionElabError::Inference(
-                fln_elab::source::SourceInferenceError::Tactic(
-                    fln_elab::source::TacticError::NativeDecideFalse {
-                        tactic,
-                        proposition,
-                    },
-                ),
-            ) = error
-            {
-                let proposition = pretty::goals::term_in_locals_with_notations(
-                    env,
-                    scope,
-                    &[],
+            // `elabNativeDecideCore` and `diagnose` print the proposition on
+            // separate indented lines (`Lean/Elab/Tactic/Decide.lean`).
+            use fln_elab::NatDefinitionElabError::Inference;
+            use fln_elab::source::SourceInferenceError::Tactic;
+            use fln_elab::source::TacticError;
+            let (tactic, verb, proposition) = match error {
+                Inference(Tactic(TacticError::NativeDecideFalse {
+                    tactic,
                     proposition,
-                    notations,
-                )
-                .ok()?;
-                return Some(format!(
-                    "Tactic `{}` evaluated that the proposition\n  {}\nis false",
-                    tactic.to_display_string(),
-                    proposition.replace('\n', "\n  ")
-                ));
-            }
-            Some(error.to_string())
+                })) => (tactic.to_display_string(), "evaluated", proposition),
+                Inference(Tactic(TacticError::KernelDecideFalse { proposition, .. })) => {
+                    ("decide".to_owned(), "proved", proposition)
+                }
+                _ => return Some(error.to_string()),
+            };
+            decision_false_message(env, scope, notations, &tactic, verb, proposition)
         }
         _ => None,
     }
+}
+
+fn decision_false_message(
+    env: &Environment,
+    scope: &fln_elab::source::scope::SourceScope,
+    notations: Option<&fln_parse::extensions::Notations>,
+    tactic: &str,
+    verb: &str,
+    proposition: &Expr,
+) -> Option<String> {
+    let proposition =
+        pretty::goals::term_in_locals_with_notations(env, scope, &[], proposition, notations)
+            .ok()?;
+    Some(format!(
+        "Tactic `{tactic}` {verb} that the proposition\n  {}\nis false",
+        proposition.replace('\n', "\n  ")
+    ))
 }
 
 /// The pin's `lean.synthInstanceFailed` message body (vendored
@@ -9366,6 +9374,19 @@ pub(crate) fn attach_lean_elaboration_diagnostics_with_notations(
             ),
         )) if failure.lean_message.is_none() => {
             failure.lean_message = instance_synthesis_message(env, scope, failure, notations);
+        }
+        EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
+            fln_elab::NatDefinitionElabError::Inference(
+                fln_elab::source::SourceInferenceError::Tactic(
+                    fln_elab::source::TacticError::KernelDecideFalse {
+                        proposition,
+                        lean_message,
+                    },
+                ),
+            ),
+        )) if lean_message.is_none() => {
+            *lean_message =
+                decision_false_message(env, scope, notations, "decide", "proved", proposition);
         }
         _ => {}
     }
@@ -10474,6 +10495,13 @@ impl EngineExecutionError {
                 .lean_message
                 .as_deref()
                 .map(|msg| ("error(lean.synthInstanceFailed)", msg)),
+            Self::Frontend(NatDefinitionFrontendError::Elaborate(
+                fln_elab::NatDefinitionElabError::Inference(
+                    fln_elab::source::SourceInferenceError::Tactic(
+                        fln_elab::source::TacticError::KernelDecideFalse { lean_message, .. },
+                    ),
+                ),
+            )) => lean_message.as_deref().map(|message| ("error", message)),
             _ => None,
         }
     }
