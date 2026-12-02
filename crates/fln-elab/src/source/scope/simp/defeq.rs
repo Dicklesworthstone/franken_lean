@@ -19,7 +19,7 @@ const MAGIC: &[u8] = b"FLNDSIMP\x01";
 const BACKWARD_MAGIC: &[u8] = b"FLNDSIMP\x02";
 // The pinned `Init` alone tags 1,559 theorems; `Std` and `Lean` add more.
 /// Maximum number of validated native reflexivity tags.
-pub const MAX_ROWS: usize = 1 << 16;
+pub const MAX_ROWS: usize = 1 << 18;
 const MAX_ENTRY_BYTES: usize = 16 * 1024;
 
 /// Native reflexivity journal name, for artifact export and typed refusals.

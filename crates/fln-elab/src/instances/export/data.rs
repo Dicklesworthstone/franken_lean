@@ -60,7 +60,7 @@ pub fn registrations(
     let mut old_entries = prior.map(|state| state.entries());
     let mut remaining = max_work;
     let mut classes = BTreeSet::new();
-    let mut positions = BTreeMap::<Name, (Name, Option<Name>)>::new();
+    let mut positions = BTreeMap::<Name, Name>::new();
     let mut captured_models = BTreeMap::<Name, Option<DerivedIndex>>::new();
     let mut captured_rows = Vec::new();
     let mut exported = Registrations::default();
@@ -174,12 +174,12 @@ pub fn registrations(
         if !owned && !base.contains(&declaration) && std::ptr::eq(validation, result) {
             return Err(InstanceRegistryError::Malformed);
         }
-        if let Some((old_class, old_scope)) = positions.get(&declaration) {
-            if operation == 1 || old_class != &class || old_scope != &scope {
+        if let Some(old_class) = positions.get(&declaration) {
+            if operation == 1 || old_class != &class {
                 return Err(InstanceRegistryError::Malformed);
             }
         } else {
-            positions.insert(declaration.clone(), (class.clone(), scope.clone()));
+            positions.insert(declaration.clone(), class.clone());
         }
         if !owned {
             continue;
@@ -259,10 +259,7 @@ pub fn registrations(
                 &mut remaining,
                 previous.keys.len() + previous.synth_order.len(),
             )?;
-            if previous.keys != row.keys
-                || previous.synth_order != row.synth_order
-                || previous.scope != row.scope
-            {
+            if previous.keys != row.keys || previous.synth_order != row.synth_order {
                 return Ok(None);
             }
         }

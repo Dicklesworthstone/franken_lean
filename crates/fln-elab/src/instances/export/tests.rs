@@ -800,10 +800,29 @@ fn scoped_export_accepts_imported_updates_without_changing_registration_scope() 
         .unwrap();
     assert_eq!(rows.instances.len(), 1);
     assert_eq!(rows.instances[0].scope, Some(n("First")));
-    for namespace in ["Second", "First.Inner"] {
-        assert!(scoped::register(&scoped, &n(namespace), &n("candidate"), 1000).is_err());
-    }
-    assert!(set_instance(&scoped, &n("candidate"), 1000).is_err());
+    // Lean 4 permits re-scoping an instance across namespaces (e.g. `Std.WP.Assertion`)
+    // and registering a global instance in a namespace as well (e.g. `Pointwise`).
+    let second = scoped::register(&scoped, &n("Second"), &n("candidate"), 1500).unwrap();
+    let (rows, _) = registrations(&scoped, &second, 1_000_000).unwrap().unwrap();
+    assert_eq!(rows.instances.len(), 1);
+    assert_eq!(rows.instances[0].scope, Some(n("Second")));
+    assert_eq!(rows.instances[0].priority, 1500);
+    let mut both_scopes = scoped::ActiveScopes::default();
+    both_scopes.activate(&second, &n("First")).unwrap();
+    both_scopes.activate(&second, &n("Second")).unwrap();
+    let view = InstanceRegistry::read_with_scopes(&second, &both_scopes).unwrap();
+    assert_eq!(view.candidates(&n("Pick")).len(), 1);
+    assert_eq!(view.candidates(&n("Pick"))[0].priority, 1500);
+    let promoted = set_instance(&second, &n("candidate"), 2500).unwrap();
+    let global_view = InstanceRegistry::read(&promoted).unwrap();
+    assert_eq!(global_view.candidates(&n("Pick")).len(), 1);
+    assert_eq!(global_view.candidates(&n("Pick"))[0].priority, 2500);
+    assert_eq!(global_view.native_instances().count(), 1);
+    // Strict tag-1 registration remains refused once registered in any scope.
+    assert!(matches!(
+        register_instance(&scoped, &n("candidate"), 1000),
+        Err(InstanceRegistryError::DuplicateInstance(name)) if name == n("candidate")
+    ));
 }
 
 #[test]

@@ -33,6 +33,7 @@ pub struct InstanceParameters {
 pub(super) struct Metadata {
     pub classes: BTreeMap<Name, ClassParameters>,
     pub instances: BTreeMap<Name, InstanceParameters>,
+    pub scopes: BTreeMap<Name, BTreeSet<Option<Name>>>,
     pub instance_classes: BTreeMap<Name, Name>,
 }
 
@@ -375,6 +376,10 @@ impl Metadata {
                 };
                 let class = validate_order(env, &declaration, &parameters)?;
                 self.instance_classes.insert(declaration.clone(), class);
+                self.scopes
+                    .entry(declaration.clone())
+                    .or_default()
+                    .insert(parameters.scope.clone());
                 self.instances.insert(declaration, parameters);
             }
             _ => return Err(InstanceRegistryError::Malformed),
@@ -558,38 +563,9 @@ impl ImportActivation {
         if !registry.is_class(&class) {
             return Err(InstanceRegistryError::UnknownClass(class));
         }
-        let listed = |registry: &InstanceRegistry| {
-            registry
-                .candidates(&class)
-                .iter()
-                .any(|entry| &entry.declaration == declaration)
-        };
         let (tag, scope) = match &parameters.scope {
-            Some(scope) => {
-                // `register_instance`'s own check, then `scoped::register`'s.
-                if listed(registry)
-                    || registry.scoped.iter().any(|(name, classes)| {
-                        name != scope
-                            && classes
-                                .values()
-                                .any(|rows| rows.iter().any(|row| &row.declaration == declaration))
-                    })
-                {
-                    return Err(InstanceRegistryError::DuplicateInstance(
-                        declaration.clone(),
-                    ));
-                }
-                (3, Some(scope))
-            }
-            // `set_instance`'s check: a global registration may be upserted.
-            None => {
-                if registry.is_scoped_instance(declaration) {
-                    return Err(InstanceRegistryError::DuplicateInstance(
-                        declaration.clone(),
-                    ));
-                }
-                (2, None)
-            }
+            Some(scope) => (3, Some(scope)),
+            None => (2, None),
         };
         let order = ordinary_rows(&self.env);
         let row = super::instance_payload(tag, &class, declaration, parameters.priority, scope)?;

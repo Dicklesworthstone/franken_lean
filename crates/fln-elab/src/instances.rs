@@ -24,7 +24,7 @@ use fln_env::extensions::{
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAGIC: &[u8] = b"FLNINST\x01";
-const MAX_ROWS: usize = 16_384;
+const MAX_ROWS: usize = 262_144;
 const MAX_ENTRY_BYTES: usize = 65_536;
 const MAX_COMPONENTS: usize = 256;
 
@@ -108,8 +108,8 @@ pub struct InstanceEntry {
     pub order: usize,
 }
 
-/// Each registered declaration's scope and slot in its candidate list.
-type Positions = BTreeMap<Name, (Option<Name>, usize)>;
+/// Each `(declaration, scope)` pair's slot in its candidate list.
+type Positions = BTreeMap<(Name, Option<Name>), usize>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InstanceRegistry {
@@ -118,10 +118,10 @@ pub struct InstanceRegistry {
     imported: imported::Metadata,
     /// Dormant namespace registrations, in their original journal order.
     scoped: BTreeMap<Name, BTreeMap<Name, Vec<InstanceEntry>>>,
-    /// Last registration event and persistent scope of each journal instance.
+    /// Last registration event of each `(declaration, persistent scope)` pair.
     /// Priority updates preserve search order but still clear a prior lexical
     /// erasure, so their event position is distinct from `InstanceEntry::order`.
-    updates: BTreeMap<Name, (usize, Option<Name>)>,
+    updates: BTreeMap<(Name, Option<Name>), usize>,
     /// Class identity established while validating each ordinary journal row.
     /// Cross-journal checks must not re-resolve hidden implementation declarations
     /// through the logical environment after validating their imported rows.
@@ -248,12 +248,13 @@ impl InstanceRegistry {
         }
         out.imported.classes.retain(|name, _| env.contains(name));
         out.imported.instances.retain(|name, _| env.contains(name));
+        out.imported.scopes.retain(|name, _| env.contains(name));
         out.imported
             .instance_classes
             .retain(|name, class| env.contains(name) && env.contains(class));
         out.instance_classes
             .retain(|name, class| env.contains(name) && env.contains(class));
-        out.updates.retain(|name, _| env.contains(name));
+        out.updates.retain(|(name, _), _| env.contains(name));
         out.captured_indices.retain(|name, _| env.contains(name));
         for entries in out.instances.values_mut() {
             entries.sort_by(|a, b| {
@@ -310,15 +311,26 @@ impl InstanceRegistry {
             if out.instance_classes.get(name) != Some(class) {
                 return Err(InstanceRegistryError::Malformed);
             }
-            let registered_scope = out.scoped.iter().find_map(|(scope, classes)| {
-                classes.get(class).and_then(|rows| {
-                    rows.iter()
-                        .any(|row| &row.declaration == name)
-                        .then_some(scope)
-                })
-            });
-            if registered_scope != parameters.scope.as_ref() {
-                return Err(InstanceRegistryError::Malformed);
+            let scopes = out
+                .imported
+                .scopes
+                .get(name)
+                .ok_or(InstanceRegistryError::Malformed)?;
+            for scope in scopes {
+                let present = match scope {
+                    Some(namespace) => out
+                        .scoped
+                        .get(namespace)
+                        .and_then(|classes| classes.get(class))
+                        .is_some_and(|rows| rows.iter().any(|row| &row.declaration == name)),
+                    None => out
+                        .instances
+                        .get(class)
+                        .is_some_and(|rows| rows.iter().any(|row| &row.declaration == name)),
+                };
+                if !present {
+                    return Err(InstanceRegistryError::Malformed);
+                }
             }
             if let Some(captured) = out.captured_instance_index(name)
                 && captured.is_none_or(|captured| {
@@ -372,6 +384,9 @@ impl InstanceRegistry {
                 {
                     return Err(InstanceRegistryError::Malformed);
                 }
+                if operation == 1 && self.instance_classes.contains_key(&declaration) {
+                    return Err(InstanceRegistryError::Malformed);
+                }
                 if self
                     .instance_classes
                     .get(&declaration)
@@ -413,21 +428,21 @@ impl InstanceRegistry {
                         .or_default(),
                     None => self.instances.entry(class).or_default(),
                 };
-                self.updates
-                    .insert(declaration.clone(), (order, scope.clone()));
-                if let Some((previous_scope, slot)) = positions.get(&declaration) {
-                    if operation == 1 || previous_scope != &scope {
+                let key = (declaration.clone(), scope);
+                self.updates.insert(key.clone(), order);
+                if let Some(&slot) = positions.get(&key) {
+                    if operation == 1 {
                         return Err(InstanceRegistryError::Malformed);
                     }
                     let previous: &mut InstanceEntry = entries
-                        .get_mut(*slot)
+                        .get_mut(slot)
                         .ok_or(InstanceRegistryError::Malformed)?;
                     if previous.declaration != declaration {
                         return Err(InstanceRegistryError::Malformed);
                     }
                     previous.priority = priority;
                 } else {
-                    positions.insert(declaration.clone(), (scope, entries.len()));
+                    positions.insert(key, entries.len());
                     entries.push(InstanceEntry {
                         declaration,
                         priority,
@@ -500,13 +515,14 @@ impl InstanceRegistry {
     /// (vendored `src/Lean/Meta/Instances.lean`, `addInstance` for the command);
     /// an imported instance's status is its module's own `reducibilityCore` entry.
     pub fn native_instances(&self) -> impl Iterator<Item = &Name> {
+        let mut seen = BTreeSet::new();
         self.instances
             .values()
             .chain(self.scoped.values().flat_map(|classes| classes.values()))
             .flatten()
             .chain(self.inactive.iter())
             .map(|entry| &entry.declaration)
-            .filter(|name| !self.imported.instances.contains_key(*name))
+            .filter(move |name| !self.imported.instances.contains_key(*name) && seen.insert(*name))
     }
 
     /// Namespaces with dormant instances. Opening names and activating scoped
@@ -780,11 +796,6 @@ pub fn set_instance(
     priority: u32,
 ) -> Result<Environment, InstanceRegistryError> {
     let registry = InstanceRegistry::read(env)?;
-    if registry.is_scoped_instance(declaration) {
-        return Err(InstanceRegistryError::DuplicateInstance(
-            declaration.clone(),
-        ));
-    }
     let class = validate_instance(env, declaration)?;
     if !registry.is_class(&class) {
         return Err(InstanceRegistryError::UnknownClass(class));

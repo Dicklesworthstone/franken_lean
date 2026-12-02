@@ -225,7 +225,7 @@ pub(super) fn derive(
         })
     } else if let Some(previous) = registry.captured_instance_index(declaration) {
         matches!((previous, model.as_ref()), (Some(previous), Some(model)) if previous == model)
-    } else if registry.updates.contains_key(declaration) {
+    } else if registry.instance_classes.contains_key(declaration) {
         // Legacy rows have no snapshot. Only their conservative, immutable
         // model can justify an update to a newly captured native registration.
         let previous = export::derive_index(env, registry, declaration, &mut 1_000_000)?;

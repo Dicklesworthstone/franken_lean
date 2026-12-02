@@ -5485,11 +5485,29 @@ pub(super) mod tests {
                 scope: Some(n("Planted.Scope")),
                 ..global.clone()
             };
+            let anonymous_scoped = instances::imported::InstanceParameters {
+                scope: Some(Name::anonymous()),
+                ..global.clone()
+            };
             type Answer = std::result::Result<Environment, InstanceRegistryError>;
             type Case<'a> = Box<dyn Fn(&Environment) -> (Answer, Answer) + 'a>;
             let cases: Vec<(&str, Case<'_>)> = vec![
                 (
-                    "a global instance re-registered as scoped",
+                    "a scoped instance with an anonymous scope",
+                    Box::new(|env: &Environment| {
+                        let declaration = n("instInhabitedNat");
+                        (
+                            outcome::<instances::imported::ImportActivation>(env, |r| {
+                                r.register_instance(&declaration, &anonymous_scoped)
+                            }),
+                            outcome::<Sequential>(env, |r| {
+                                r.register_instance(&declaration, &anonymous_scoped)
+                            }),
+                        )
+                    }),
+                ),
+                (
+                    "a valid global instance additionally registered in a namespace scope",
                     Box::new(|env: &Environment| {
                         let declaration = n("instInhabitedNat");
                         (

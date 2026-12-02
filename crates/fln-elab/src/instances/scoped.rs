@@ -127,7 +127,7 @@ impl ActiveScopes {
                     declaration.clone(),
                 ));
             }
-        } else if registry.updates.contains_key(declaration) {
+        } else if registry.instance_classes.contains_key(declaration) {
             let previous = export::derive_index(env, &registry, declaration, &mut 1_000_000)?;
             if !matches!((&previous, &index), (Some(previous), Some(index)) if previous == index) {
                 return Err(InstanceRegistryError::UnsupportedIndexUpdate(
@@ -302,8 +302,9 @@ impl InstanceRegistry {
             for row in rows {
                 let updated = registry
                     .updates
-                    .get(&row.declaration)
-                    .map_or(row.order, |(at, _)| *at);
+                    .get(&(row.declaration.clone(), None))
+                    .copied()
+                    .unwrap_or(row.order);
                 record_registration(
                     &mut selected,
                     &row.declaration,
@@ -368,8 +369,9 @@ impl InstanceRegistry {
                 for row in rows {
                     let updated = registry
                         .updates
-                        .get(&row.declaration)
-                        .map_or(row.order, |(at, _)| *at);
+                        .get(&(row.declaration.clone(), Some(namespace.clone())))
+                        .copied()
+                        .unwrap_or(row.order);
                     let effect = (updated, 1, 0).max((activation.at, 0, activation_index));
                     record_registration(&mut selected, &row.declaration, effect, row.priority);
                     let key = if row.order < activation.at {
@@ -410,11 +412,7 @@ impl InstanceRegistry {
             {
                 // Dormant scoped rows remain in `registry.scoped`; retaining
                 // them again would duplicate `native_instances` metadata.
-                if !registry
-                    .updates
-                    .get(&row.declaration)
-                    .is_some_and(|(_, scope)| scope.is_some())
-                {
+                if !registry.is_scoped_instance(&row.declaration) {
                     registry.inactive.push(row);
                 }
                 continue;
@@ -466,7 +464,8 @@ impl InstanceRegistry {
 /// Record a namespace registration over an already admitted declaration. The
 /// new tag belongs to the same append-ordered journal as global registrations,
 /// so scope activation and subsequent declarations have one chronology.
-/// Scope changes and global/scoped promotion are refused, not approximated.
+/// Re-registering an existing instance across namespaces or alongside a global
+/// registration is permitted (matching Lean 4's scoped instance semantics).
 pub fn register(
     env: &Environment,
     namespace: &Name,
@@ -477,21 +476,6 @@ pub fn register(
     let class = validate_instance(env, declaration)?;
     if !registry.is_class(&class) {
         return Err(InstanceRegistryError::UnknownClass(class));
-    }
-    if registry
-        .candidates(&class)
-        .iter()
-        .any(|row| &row.declaration == declaration)
-        || registry.scoped.iter().any(|(name, classes)| {
-            name != namespace
-                && classes
-                    .values()
-                    .any(|rows| rows.iter().any(|row| &row.declaration == declaration))
-        })
-    {
-        return Err(InstanceRegistryError::DuplicateInstance(
-            declaration.clone(),
-        ));
     }
     let model = captured::derive(env, &registry, declaration)?;
     captured::validate(env, &class, declaration, model.as_ref())?;
