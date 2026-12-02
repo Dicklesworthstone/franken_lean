@@ -1311,7 +1311,11 @@ fn description_heads(descr: &Descr, depth: usize, allow_non_reserved: bool) -> D
             true,
         ),
         Descr::Const(name) => match simple(name).as_deref() {
-            Some(alias) if no_input(alias) || alias == "noWs" => empty(),
+            Some(alias)
+                if no_input(alias) || matches!(alias, "noWs" | "ws" | "linebreak" | "lineEq") =>
+            {
+                empty()
+            }
             _ => DescriptionHeads::default(),
         },
         Descr::Node { body, .. } | Descr::NodeWithAntiquot(_, _, body) => child(body),
@@ -1323,8 +1327,10 @@ fn description_heads(descr: &Descr, depth: usize, allow_non_reserved: bool) -> D
                 first
             }
             Some("many1") => child(body),
-            // A lookahead never consumes its operand's first atom. Full
-            // descriptor validation still checks the operand at admission.
+            // Lean's lookahead preserves its operand's first-token metadata.
+            // Rewinding successful input does not make it an empty dispatch
+            // prefix, and failures may still consume the operand's input.
+            Some("lookahead") => child(body),
             Some("notFollowedBy") => empty(),
             _ => DescriptionHeads::default(),
         },
@@ -4978,7 +4984,12 @@ impl Run<'_> {
             Descr::Symbol(text) | Descr::NonReservedSymbol(text, _) => texts(&[text], false),
             Descr::UnicodeSymbol(text, ascii, _) => texts(&[text, ascii], false),
             Descr::Const(name) => match simple(name).as_deref() {
-                Some(alias) if no_input(alias) || alias == "noWs" => Follow::End,
+                Some(alias)
+                    if no_input(alias)
+                        || matches!(alias, "noWs" | "ws" | "linebreak" | "lineEq") =>
+                {
+                    Follow::End
+                }
                 _ => Follow::Unknown,
             },
             Descr::Node { body, .. } => self.first(body, depth + 1),
@@ -5003,7 +5014,7 @@ impl Run<'_> {
                     Follow::Unknown => Follow::Unknown,
                 },
                 Some("notFollowedBy") => Follow::End,
-                Some("many1" | "group") => self.first(body, depth + 1),
+                Some("many1" | "group" | "lookahead") => self.first(body, depth + 1),
                 _ if transparent(name) => self.first(body, depth + 1),
                 _ => Follow::Unknown,
             },

@@ -382,7 +382,7 @@ impl FileGrammar {
     /// Custom-category productions may share identical bodies and binding
     /// powers; their distinct root kinds remain available to macro consumers.
     /// Unknown closures/aliases, scoped categories, unproved shared heads,
-    /// contextual column checks and unsupported precedence forms are refused.
+    /// and unsupported precedence forms are refused.
     /// The exact category quotation shape emitted by `declare_syntax_cat` uses
     /// the native quotation parser, with its original envelope and captures.
     /// Scoped tokens/kinds activate lexically and remain independent of their
@@ -827,6 +827,14 @@ fn primitive(descr: &Descr, depth: usize) -> bool {
         Descr::Node { body, .. } | Descr::NodeWithAntiquot(_, _, body) => {
             primitive(body, depth + 1)
         }
+        Descr::Unary(name, body)
+            if matches!(
+                simple(name).as_deref(),
+                Some("atomic" | "withPosition" | "withoutPosition" | "patternIgnore")
+            ) =>
+        {
+            primitive(body, depth + 1)
+        }
         _ => false,
     }
 }
@@ -884,6 +892,12 @@ fn descriptor(
             ) => Ok(false),
             Some(
                 "noWs"
+                | "ws"
+                | "linebreak"
+                | "lineEq"
+                | "colEq"
+                | "colGe"
+                | "colGt"
                 | "ppSpace"
                 | "ppLine"
                 | "ppHardSpace"
@@ -895,7 +909,7 @@ fn descriptor(
         Descr::Unary(name, body) => {
             let nullable = descriptor(body, categories, remaining, depth + 1)?;
             match simple(name).as_deref() {
-                Some("optional" | "notFollowedBy") => Ok(true),
+                Some("optional" | "notFollowedBy" | "lookahead") => Ok(true),
                 Some(alias @ ("many" | "many1")) => {
                     if nullable {
                         return Err("artifact parser repeats a nullable production");
@@ -903,8 +917,9 @@ fn descriptor(
                     Ok(alias == "many")
                 }
                 Some(
-                    "group" | "ppGroup" | "ppIndent" | "ppDedent" | "ppDedentIfGrouped"
-                    | "ppRealFill" | "ppRealGroup",
+                    "group" | "atomic" | "withPosition" | "withoutPosition" | "patternIgnore"
+                    | "ppGroup" | "ppIndent" | "ppDedent" | "ppDedentIfGrouped" | "ppRealFill"
+                    | "ppRealGroup",
                 ) => Ok(nullable),
                 _ => Err("artifact parser uses an unsupported unary alias"),
             }

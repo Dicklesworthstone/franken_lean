@@ -3,7 +3,7 @@
 
 use fln_core::name::Name;
 use fln_parse::command_scope::ScopeCommand;
-use fln_parse::extensions::{FileGrammar, with_grammar};
+use fln_parse::extensions::{FileGrammar, ImportedSyntaxEntry, ImportedSyntaxModule, with_grammar};
 use fln_parse::{DefinitionParseError, parse_definition, parse_source_command};
 use fln_syntax::tree::Syntax;
 
@@ -136,6 +136,313 @@ fn consuming_errors_refuse_but_declared_alternatives_and_atomic_can_backtrack() 
         "syntax (name := committedBinder) \"trial \" orelse(bracketedBinder, (\"(\" ident \":\" \")\")) \" done\" : command",
     ]);
     assert!(parse(&committed, "trial (x :) done").is_err());
+}
+
+const ARTIFACT_COMBINATORS: &[&str] = &[
+    "syntax (name := Library.atomicChoice) \"atomic!\" (atomic(\"a\" \"b\") <|> (\"a\" \"c\")) \"done!\" : term",
+    "syntax (name := Library.committedChoice) \"commit!\" ((\"a\" \"b\") <|> (\"a\" \"c\")) \"done!\" : term",
+    "syntax (name := Library.atomicOptional) \"maybe!\" optional(atomic(\"a\" \"b\")) \"a\" \"c\" \"done!\" : term",
+    "syntax (name := Library.committedOptional) \"must!\" optional(\"a\" \"b\") \"a\" \"c\" \"done!\" : term",
+    "syntax (name := Library.atomicMany) \"repeat!\" many(atomic(\"a\" \"b\")) \"a\" \"c\" \"done!\" : term",
+    "syntax (name := Library.committedMany) \"repeatMust!\" many(\"a\" \"b\") \"a\" \"c\" \"done!\" : term",
+    "syntax (name := Library.indented) \"indent!\" withPosition(\"start\" colGt ident) \"done!\" : term",
+    "syntax (name := Library.unrestricted) \"loose!\" withoutPosition(term) \"done!\" : term",
+    "syntax (name := Library.nested) \"nest!\" withPosition(\"start\" withoutPosition(\"(\" term \")\") colGt ident) \"done!\" : term",
+    "syntax (name := Library.peek) \"peek!\" lookahead(\"go\") \"go\" ident \"done!\" : term",
+    "syntax (name := Library.spacing) \"spacing!\" ws ident linebreak ident \"done!\" : term",
+    "syntax (name := Library.ignored) \"ignore!\" patternIgnore(\"go\") ident \"done!\" : term",
+];
+
+const ARTIFACT_COMBINATOR_CASES: &[(&str, bool)] = &[
+    ("def x := atomic! a c done!", true),
+    ("def x := atomic! a b done!", true),
+    ("def x := commit! a c done!", false),
+    ("def x := commit! a b done!", true),
+    ("def x := maybe! a c done!", true),
+    ("def x := maybe! a b a c done!", true),
+    ("def x := must! a c done!", false),
+    ("def x := must! a b a c done!", true),
+    ("def x := repeat! a b a b a c done!", true),
+    ("def x := repeatMust! a b a b a c done!", false),
+    ("def x := indent! start value done!", true),
+    (
+        "def x := indent! start\n                  value done!",
+        true,
+    ),
+    (
+        "def x := indent! start\n                 value done!",
+        false,
+    ),
+    ("def x := loose! f\nx done!", true),
+    (
+        "def x := nest! start (f\nx)\n                value done!",
+        true,
+    ),
+    (
+        "def x := nest! start (f\nx)\n              value done!",
+        false,
+    ),
+    ("def x := peek! go value done!", true),
+    ("def x := peek! stop value done!", false),
+    ("def x := spacing! value\nnext done!", true),
+    ("def x := spacing! value next done!", false),
+    ("def x := ignore! go value done!", true),
+];
+
+/// The descriptor boundary consumes a source parser's actual data product.
+/// This fixture does not stand in for `.olean` decoding or kernel admission.
+fn combinator_artifact() -> ImportedSyntaxModule {
+    let declarations = grammar(ARTIFACT_COMBINATORS)
+        .export_native()
+        .unwrap()
+        .declarations;
+    let mut entries: Vec<_> = [
+        "atomic!",
+        "commit!",
+        "maybe!",
+        "must!",
+        "repeat!",
+        "repeatMust!",
+        "indent!",
+        "loose!",
+        "nest!",
+        "peek!",
+        "spacing!",
+        "ignore!",
+        "a",
+        "b",
+        "c",
+        "start",
+        "go",
+        "done!",
+        "(",
+        ")",
+    ]
+    .into_iter()
+    .map(|token| ImportedSyntaxEntry::Token {
+        scope: None,
+        token: token.to_owned(),
+    })
+    .collect();
+    entries.extend(declarations.into_iter().map(ImportedSyntaxEntry::Parser));
+    ImportedSyntaxModule { entries }
+}
+
+#[test]
+fn imported_combinators_preserve_backtracking_layout_and_lookahead() {
+    let mut imported = grammar(&[]);
+    imported.import_artifact(&combinator_artifact()).unwrap();
+    let local = grammar(ARTIFACT_COMBINATORS);
+    for &(source, accepts) in ARTIFACT_COMBINATOR_CASES {
+        for source in [source.to_owned(), source.replace('\n', "\r\n")] {
+            for file in [&local, &imported] {
+                let result =
+                    with_grammar(&file.grammar(), || parse_source_command(source.as_bytes()));
+                assert_eq!(result.is_ok(), accepts, "{source}: {result:?}");
+                if let Ok(parsed) = result {
+                    assert_eq!(parsed.reconstruct_original(), source.as_bytes());
+                }
+            }
+        }
+    }
+    let ignored = parse(&imported, "def x := ignore! go value done!").unwrap();
+    assert_eq!(nodes(&ignored, "patternIgnore").len(), 1);
+    let peek = parse(&imported, "def x := peek! go value done!").unwrap();
+    let Syntax::Node { args, .. } = nodes(&peek, "Library.peek")[0] else {
+        unreachable!()
+    };
+    assert_eq!(
+        args.len(),
+        4,
+        "lookahead must not push its operand's syntax"
+    );
+    assert!(imported.export_native().unwrap().is_empty());
+}
+
+#[test]
+fn artifact_zero_width_repetitions_refuse_atomically_and_resource_stops_recover() {
+    for body in ["many(lookahead(\"go\"))", "many1(withPosition(colGt))"] {
+        let source = format!("syntax (name := Bad.loop) \"bad!\" {body} \"done!\" : term");
+        let mut entries = combinator_artifact().entries;
+        entries.push(ImportedSyntaxEntry::Token {
+            scope: None,
+            token: "bad!".into(),
+        });
+        entries.extend(
+            grammar(&[&source])
+                .export_native()
+                .unwrap()
+                .declarations
+                .into_iter()
+                .map(ImportedSyntaxEntry::Parser),
+        );
+        let mut file = grammar(&[]);
+        assert_eq!(
+            file.import_artifact(&ImportedSyntaxModule { entries }),
+            Err("artifact parser repeats a nullable production")
+        );
+        assert!(parse(&file, "def x := bad! done!").is_err());
+        assert!(parse(&file, "def x := atomic! a b done!").is_err());
+        assert!(parse(&file, "def x := 42").is_ok());
+    }
+    let mut file = grammar(&[]);
+    file.import_artifact(&combinator_artifact()).unwrap();
+    let depth = fln_parse::builtin_interpreter::DEFAULT_MAX_DEPTH + 2;
+    let source = format!(
+        "def x := loose! {}42{} done!",
+        "(".repeat(depth),
+        ")".repeat(depth)
+    );
+    assert!(matches!(
+        parse(&file, &source),
+        Err(DefinitionParseError::GeneratedParser {
+            error: fln_parse::builtin_interpreter::ParserFailure::Resource(
+                fln_parse::builtin_interpreter::ParserResourceLimit::Depth
+            ),
+            ..
+        })
+    ));
+    assert!(parse(&file, "def x := loose! 42 done!").is_ok());
+}
+
+#[test]
+fn leading_lookahead_keeps_its_operand_head_for_overlap_admission() {
+    let source = grammar(&[
+        "declare_syntax_cat ahead",
+        "syntax (name := Library.longer) lookahead(\"a\" \"b\" \"z\") \"c\" : ahead",
+        "syntax (name := Library.shorter) \"a\" : ahead",
+    ])
+    .export_native()
+    .unwrap();
+    let mut entries: Vec<_> = source
+        .categories
+        .into_iter()
+        .map(|(category, behavior)| ImportedSyntaxEntry::Category {
+            scope: None,
+            category,
+            declaration: name("Library.ahead"),
+            behavior,
+        })
+        .collect();
+    entries.extend(
+        ["a", "b", "z", "c"]
+            .into_iter()
+            .map(|token| ImportedSyntaxEntry::Token {
+                scope: None,
+                token: token.into(),
+            }),
+    );
+    entries.extend(
+        source
+            .declarations
+            .into_iter()
+            .filter(|declaration| declaration.category.as_ref() == Some(&name("ahead")))
+            .map(ImportedSyntaxEntry::Parser),
+    );
+    let mut file = grammar(&[]);
+    assert_eq!(
+        file.import_artifact(&ImportedSyntaxModule { entries }),
+        Err("overlapping artifact parser productions")
+    );
+    assert!(
+        parse(&file, "def a := 42").is_ok(),
+        "a refused module must not reserve its tokens"
+    );
+}
+
+#[test]
+fn imported_combinator_trees_match_the_pinned_reference() {
+    let Some(reference) = std::env::var_os("FLN_REFERENCE_LEAN") else {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "the imported combinator oracle requires FLN_REFERENCE_LEAN"
+        );
+        eprintln!("SKIP imported combinator oracle: pinned Reference not configured");
+        return;
+    };
+    let pin = include_str!("../../../SUITE.lock")
+        .lines()
+        .find(|line| line.starts_with("reference leanprover/lean4 "))
+        .unwrap()
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("commit="))
+        .unwrap();
+    let identity = std::process::Command::new(&reference)
+        .arg("--githash")
+        .output()
+        .unwrap();
+    assert!(identity.status.success(), "{identity:?}");
+    assert_eq!(String::from_utf8(identity.stdout).unwrap().trim(), pin);
+
+    let directory = std::env::temp_dir().join(format!(
+        "fln-imported-combinator-trees-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let declarations = ARTIFACT_COMBINATORS.join("\n");
+    let queries = ARTIFACT_COMBINATOR_CASES
+        .iter()
+        .map(|(source, _)| format!("{source:?}"))
+        .collect::<Vec<_>>()
+        .join(",\n    ");
+    let producer = format!(
+        r#"import Lean
+open Lean Elab Command
+{declarations}
+private partial def shape : Syntax → String
+  | .missing => "M"
+  | .node _ kind args => "N:" ++ kind.toString ++ "(" ++ String.intercalate "," (args.toList.map shape) ++ ")"
+  | .atom _ value => "A:" ++ reprStr value
+  | .ident _ _ value _ => "I:" ++ value.toString
+run_cmd do
+  for source in #[{queries}] do
+    match Parser.runParserCategory (← getEnv) `command source with
+    | .ok stx => liftIO <| IO.println (shape stx)
+    | .error _ => liftIO <| IO.println "REFUSED"
+"#
+    );
+    let path = directory.join("ImportedCombinatorTrees.lean");
+    std::fs::write(&path, producer).unwrap();
+    let mut command = std::process::Command::new(reference);
+    command.arg("-j1").arg(&path);
+    if let Some(library) = std::env::var_os("FLN_REFERENCE_LIB") {
+        command.env("LEAN_PATH", library);
+    }
+    let output = command.output().unwrap();
+    std::fs::write(directory.join("oracle.stdout"), &output.stdout).unwrap();
+    std::fs::write(directory.join("oracle.stderr"), &output.stderr).unwrap();
+    assert!(output.status.success(), "{directory:?}: {output:?}");
+    assert!(output.stderr.is_empty(), "{directory:?}: {output:?}");
+    let expected = String::from_utf8(output.stdout).unwrap();
+    let expected: Vec<_> = expected.lines().collect();
+    assert_eq!(expected.len(), ARTIFACT_COMBINATOR_CASES.len(), "{directory:?}");
+
+    fn shape(syntax: &Syntax) -> String {
+        match syntax {
+            Syntax::Missing => "M".into(),
+            Syntax::Node { kind, args, .. } => format!(
+                "N:{}({})",
+                kind.to_display_string(),
+                args.iter().map(shape).collect::<Vec<_>>().join(",")
+            ),
+            Syntax::Atom { val, .. } => format!("A:{val:?}"),
+            Syntax::Ident { val, .. } => format!("I:{}", val.to_display_string()),
+        }
+    }
+    let mut file = grammar(&[]);
+    file.import_artifact(&combinator_artifact()).unwrap();
+    for ((source, accepts), oracle_shape) in ARTIFACT_COMBINATOR_CASES.iter().zip(expected) {
+        assert_eq!(oracle_shape != "REFUSED", *accepts, "{source}");
+        let actual = parse(&file, source).map_or_else(|_| "REFUSED".into(), |tree| shape(&tree));
+        assert_eq!(
+            actual, oracle_shape,
+            "{source}; oracle retained at {directory:?}"
+        );
+    }
 }
 
 #[test]

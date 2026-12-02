@@ -156,6 +156,12 @@ pub(super) fn needs(descr: &Descr) -> bool {
     while let Some(descr) = pending.pop() {
         match descr {
             Descr::Const(name) => {
+                if matches!(
+                    simple(name).as_deref(),
+                    Some("colEq" | "colGe" | "colGt" | "lineEq" | "ws" | "linebreak")
+                ) {
+                    return true;
+                }
                 if simple(name).is_some_and(|alias| {
                     extension_census()
                         .aliases
@@ -181,18 +187,36 @@ pub(super) fn needs(descr: &Descr) -> bool {
                     return true;
                 }
             }
-            Descr::Unary(_, body)
-            | Descr::Node { body, .. }
+            Descr::Unary(name, body) => {
+                if matches!(
+                    simple(name).as_deref(),
+                    Some(
+                        "atomic"
+                            | "optional"
+                            | "many"
+                            | "many1"
+                            | "lookahead"
+                            | "notFollowedBy"
+                            | "withPosition"
+                            | "withoutPosition"
+                            | "patternIgnore"
+                    )
+                ) {
+                    return true;
+                }
+                pending.push(body);
+            }
+            Descr::Node { body, .. }
             | Descr::TrailingNode { body, .. }
             | Descr::NodeWithAntiquot(_, _, body) => pending.push(body),
-            Descr::Binary(_, left, right) => {
+            Descr::Binary(name, left, right) => {
+                if simple(name).as_deref() == Some("orelse") {
+                    return true;
+                }
                 pending.push(left);
                 pending.push(right);
             }
-            Descr::SepBy { item, parser, .. } => {
-                pending.push(item);
-                pending.push(parser);
-            }
+            Descr::SepBy { .. } => return true,
             _ => {}
         }
     }
