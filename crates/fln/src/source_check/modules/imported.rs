@@ -842,8 +842,7 @@ impl<'a> SourceImportHost<'a> {
     }
 
     /// Reject malformed or over-budget metadata before paying for a council or
-    /// rebuilding a reused closure. This reads data only: activation still needs
-    /// the council's checked set. Keep the decoded rows for that later step.
+    /// rebuilding a reused closure. Activation still needs the checked set.
     pub(super) fn prepare(
         engine: &'a Engine,
         modules: &[OleanModuleInput<'_>],
@@ -858,6 +857,12 @@ impl<'a> SourceImportHost<'a> {
                 prepared: RefCell::new(Some(prepared)),
             })
         })
+    }
+
+    /// A full recheck can rebuild its metadata from the same immutable parts
+    /// after admission. Release both prepared views before starting the council.
+    pub(super) fn release_prepared(&mut self) {
+        drop(self.prepared.get_mut().take());
     }
 }
 
@@ -874,9 +879,9 @@ impl ImportHost for SourceImportHost<'_> {
     ) -> Result<Outcome<SourceOleanImport>> {
         let prepared = match self.prepared.borrow_mut().take() {
             Some(prepared) => prepared,
-            // A reused closure whose final root fails verification can invoke
-            // the host again after an ordinary council. Re-prepare from the same
-            // immutable inputs under the same bounds; never keep partial state.
+            // Full rechecks release the staging data before admission. A reused
+            // closure whose final root fails verification can also call again.
+            // Re-prepare from the same immutable inputs under the same bounds.
             None => match prepare_source_metadata(modules, roots, self.limits, cancellation)? {
                 Outcome::Complete(prepared) => prepared,
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
@@ -925,11 +930,13 @@ impl Engine {
         limits: SourceOleanImportLimits,
         cancellation: Option<&dyn CancellationProbe>,
     ) -> Result<Outcome<SourceOleanImport>> {
-        let host = match SourceImportHost::prepare(self, modules, roots, limits, cancellation)? {
+        let mut host = match SourceImportHost::prepare(self, modules, roots, limits, cancellation)?
+        {
             Outcome::Complete(host) => host,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
+        host.release_prepared();
         self.admitted().import_olean_modules_for_source_with_cancel(
             &host,
             modules,
@@ -1477,7 +1484,7 @@ impl Engine {
             public,
             exported,
         } = prepared;
-        let public_contexts = if let Some(public) = public {
+        let (checked, public_contexts) = if let Some(public) = public {
             // metaExt is a TagDeclarationExtension with uniform companion
             // export. Inconsistent phase marks must not disappear when the
             // same checked implementation is projected to its public view.
@@ -1499,27 +1506,12 @@ impl Engine {
             }
             // Metadata validates against the same complete checked declarations
             // as the private journals, including compiler-only implementation
-            // targets. Only the actual exported journal suffixes are retained
-            // for public replay; this successor's private constants never become
+            // targets. Move the checked set through public activation and
+            // recover it from the completed receipt rather than cloning all
+            // decoded modules; this successor's private constants never become
             // the source public world.
-            let snapshot = CheckedOleanSet {
-                engine: checked.engine.clone(),
-                base_logical_root: checked.base_logical_root,
-                result_logical_root: checked.result_logical_root,
-                modules: checked
-                    .modules
-                    .iter()
-                    .map(|module| CheckedOleanModule {
-                        name: module.name.clone(),
-                        decoded: module.decoded.clone(),
-                        base_logical_root: module.base_logical_root,
-                        result_logical_root: module.result_logical_root,
-                        declarations: module.declarations.clone(),
-                    })
-                    .collect(),
-            };
             match self.activate_prepared_source_metadata_with::<R>(
-                snapshot,
+                checked,
                 roots,
                 options,
                 limits,
@@ -1549,13 +1541,13 @@ impl Engine {
                             .then_some(name.clone())
                         })
                         .collect();
-                    Some((public.contexts, same_syntax))
+                    (public.checked, Some((public.contexts, same_syntax)))
                 }
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             }
         } else {
-            None
+            (checked, None)
         };
         if reports.len() != order.len()
             || reports

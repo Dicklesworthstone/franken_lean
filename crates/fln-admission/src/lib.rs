@@ -1892,6 +1892,11 @@ pub struct FrontierJob {
     /// Keep what [`Engine::check_olean_modules_scheduled`] reassembles the serial
     /// result from; the frontier itself keeps only verdicts.
     pub retain: bool,
+    /// When `retain` is true, also retain each admitted constant's independent
+    /// checker projection entry for serial `checker_environment` reassembly.
+    /// Cleared under host memory pressure so unshared `WireExpr` slices do not
+    /// accumulate across large module closures.
+    pub retain_checker_entries: bool,
 }
 
 /// Only the already accepted, shared imports survive a failed attempt. The
@@ -1909,6 +1914,21 @@ struct FrontierWork {
     /// Absent only for a retry, whose original artifact was dropped.
     artifact: Option<DecodedOlean>,
     imports: FrontierRetryImports,
+}
+
+enum ScheduledArtifact<'a> {
+    #[cfg(test)]
+    Decoded(Box<DecodedOlean>),
+    OnDemand(&'a OleanModuleInput<'a>),
+}
+
+struct ScheduledJob<'a> {
+    index: usize,
+    name: Name,
+    artifact: ScheduledArtifact<'a>,
+    base: Option<FrontierBase>,
+    closure: Vec<std::sync::Arc<FrontierAccepted>>,
+    retain_checker_entries: bool,
 }
 
 pub struct FrontierDone {
@@ -1941,7 +1961,7 @@ pub enum FrontierRetained {
         decoded: Box<DecodedOlean>,
         declarations: Vec<OleanCheckedDeclaration>,
         closure_digests: Vec<Option<fln_hash::domain::Digest>>,
-        checker_entries: BTreeMap<Name, Result<Option<CheckerConstantEntry>, &'static str>>,
+        checker_entries: Option<BTreeMap<Name, Result<Option<CheckerConstantEntry>, &'static str>>>,
     },
     Failed(OleanCheckError),
 }
@@ -2144,7 +2164,9 @@ pub struct ScheduledOleanModule {
     /// For each of `decoded.constants`, the digest the module's own engine held
     /// under that name after its check.
     pub closure_digests: Vec<Option<fln_hash::domain::Digest>>,
-    pub checker_entries: BTreeMap<Name, Result<Option<CheckerConstantEntry>, &'static str>>,
+    /// Per-constant independent-checker projection entries, or `None` when the
+    /// scheduler shed retained checker projections under host memory pressure.
+    pub checker_entries: Option<BTreeMap<Name, Result<Option<CheckerConstantEntry>, &'static str>>>,
 }
 
 /// The rows the serial planner gives a module checked after `before`, the
@@ -3804,6 +3826,13 @@ impl Admitted {
         )
     }
 
+    fn host_memory_sheds_checker_projections() -> bool {
+        let sample = HostProcessMemorySource.sample();
+        sample
+            .limit_bytes
+            .is_some_and(|limit| sample.rss_bytes >= (limit / 10).saturating_mul(5))
+    }
+
     /// Check a closed set of named `.olean` modules module by module, reporting a
     /// verdict for every one instead of stopping at the first failure.
     ///
@@ -4251,6 +4280,7 @@ impl Admitted {
                             base: imports.base,
                             closure: imports.closure,
                             retain: false,
+                            retain_checker_entries: false,
                         });
                         done.elapsed = started.elapsed();
                         done
@@ -4476,22 +4506,24 @@ impl Admitted {
                         },
                     )?;
                     // Reclaim idle checker projections before running a memory-refused
-                    // module alone; if RSS is already near the ceiling, also trim the
-                    // retrying module's own retained checker projection so it projects
-                    // only what its declarations reference.
+                    // module alone; if RSS is already critically near the ceiling (>=85%),
+                    // also trim the retrying module's own retained checker projection so
+                    // it projects only what its declarations reference.
                     engines.shed_idle_checker_environments(engines.base_of(index));
                     let retry_sample = memory.sample();
                     if retry_sample.limit_bytes.is_some_and(|limit| {
                         retry_sample.rss_bytes >= (limit / 10).saturating_mul(7)
                     }) {
                         engines.shed_idle_checker_environments(None);
-                        if let Some(base) = &mut imports.base
-                            && base.engine.checker_environment.is_some()
-                        {
-                            let mut trimmed = (*base.engine).clone();
-                            trimmed.checker_environment = None;
-                            base.engine = std::sync::Arc::new(trimmed);
-                        }
+                    }
+                    if retry_sample.limit_bytes.is_some_and(|limit| {
+                        retry_sample.rss_bytes >= (limit / 20).saturating_mul(17)
+                    }) && let Some(base) = &mut imports.base
+                        && base.engine.checker_environment.is_some()
+                    {
+                        let mut trimmed = (*base.engine).clone();
+                        trimmed.checker_environment = None;
+                        base.engine = std::sync::Arc::new(trimmed);
                     }
                     on_event(OleanFrontierEvent::Retrying {
                         position: position[index] + 1,
@@ -4546,6 +4578,9 @@ impl Admitted {
                     let high_pressure = sample.limit_bytes.is_some_and(|limit_bytes| {
                         sample.rss_bytes >= (limit_bytes / 10).saturating_mul(7)
                     });
+                    let critical_pressure = sample.limit_bytes.is_some_and(|limit_bytes| {
+                        sample.rss_bytes >= (limit_bytes / 20).saturating_mul(17)
+                    });
                     if high_pressure {
                         engines.shed_idle_checker_environments(None);
                     } else if let Some(limit_bytes) = sample.limit_bytes
@@ -4575,7 +4610,7 @@ impl Admitted {
                         }
                     };
                     let mut base = engines.release_indexed(index, &closures, true)?;
-                    if high_pressure
+                    if critical_pressure
                         && let Some(base) = &mut base
                         && base.engine.checker_environment.is_some()
                     {
@@ -4800,7 +4835,8 @@ impl Admitted {
                 "olean-modules/before-decode",
             )));
         }
-        let ordered = self.decode_olean_module_set(modules, limits, CheckerReading::Read, jobs)?;
+        let (names, artifacts, dependencies, closures) =
+            self.plan_olean_module_headers(modules, limits)?;
         let bound_base = (self.environment == Environment::new()
             || self
                 .imported_environment
@@ -4809,10 +4845,12 @@ impl Admitted {
             && modules
                 .iter()
                 .all(|module| !self.imported_modules.contains(module.name));
-        let names: Vec<Name> = ordered.iter().map(|(name, _)| name.clone()).collect();
         let mut publication_base = self.clone();
-        let scheduled = match self.schedule_olean_module_set(
-            ordered,
+        let scheduled = match self.schedule_olean_module_set_planned(
+            &names,
+            artifacts,
+            dependencies,
+            closures,
             options,
             limits,
             jobs,
@@ -4823,8 +4861,13 @@ impl Admitted {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        let checked = publication_base
-            .reassemble_olean_module_set(names, scheduled, bound_base, options, limits)?;
+        let checked = match publication_base.reassemble_olean_module_set_with_jobs(
+            names, scheduled, bound_base, options, limits, jobs, None,
+        )? {
+            Outcome::Complete(checked) => checked,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
         if serial && cancellation.is_some_and(CancellationProbe::is_cancelled) {
             return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
                 "olean-modules/before-publication",
@@ -4833,10 +4876,132 @@ impl Admitted {
         Ok(Outcome::Complete(checked))
     }
 
+    /// Plan a closed module set from headers and `ModuleData.imports` alone so
+    /// scheduled checking decodes each module's constants on demand rather than
+    /// pinning every decoded module in RAM before module 0 starts.
+    #[allow(clippy::type_complexity)]
+    fn plan_olean_module_headers<'a>(
+        &self,
+        modules: &'a [OleanModuleInput<'a>],
+        limits: OleanCheckLimits,
+    ) -> Result<
+        (
+            Vec<Name>,
+            Vec<Option<ScheduledArtifact<'a>>>,
+            Vec<BTreeSet<usize>>,
+            Vec<ImportClosure>,
+        ),
+        OleanCheckError,
+    > {
+        let owners = olean_module_owners(modules, limits)?;
+        let count = modules.len();
+        let mut remaining = vec![0_usize; count];
+        let mut dependents = vec![Vec::new(); count];
+        let mut raw_imports: Vec<BTreeSet<usize>> = Vec::with_capacity(count);
+        for (index, module) in modules.iter().enumerate() {
+            let imports = olean_module_input_imports(module, limits)?;
+            let mut missing = BTreeSet::new();
+            let mut deps = BTreeSet::new();
+            for import in imports {
+                match owners.get(&import).copied() {
+                    Some(owner) if owner != index => {
+                        deps.insert(owner);
+                    }
+                    Some(_) => {
+                        deps.insert(index);
+                    }
+                    None => {
+                        missing.insert(import);
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                return Err(OleanCheckError::MissingModuleImports {
+                    module: module.name.clone(),
+                    imports: missing.into_iter().collect(),
+                });
+            }
+            remaining[index] = deps.len();
+            for dependency in &deps {
+                dependents[*dependency].push(index);
+            }
+            raw_imports.push(deps);
+        }
+
+        let mut ready: BTreeSet<Name> = modules
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| remaining[*index] == 0)
+            .map(|(_, module)| module.name.clone())
+            .collect();
+        let mut order = Vec::new();
+        order
+            .try_reserve_exact(count)
+            .map_err(|_| OleanCheckError::AllocationFailure {
+                resource: ".olean module order",
+                requested: count,
+            })?;
+        while let Some(name) = ready.pop_first() {
+            let Some(&index) = owners.get(&name) else {
+                return Err(OleanCheckError::InternalInvariant {
+                    detail: "ready module has no owner",
+                });
+            };
+            order.push(index);
+            for dependent in &dependents[index] {
+                remaining[*dependent] = remaining[*dependent].checked_sub(1).ok_or(
+                    OleanCheckError::InternalInvariant {
+                        detail: "module dependency count underflowed",
+                    },
+                )?;
+                if remaining[*dependent] == 0 {
+                    ready.insert(modules[*dependent].name.clone());
+                }
+            }
+        }
+        if order.len() != count {
+            return Err(OleanCheckError::ModuleImportCycle {
+                modules: modules
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| remaining[*index] != 0)
+                    .map(|(_, module)| module.name.clone())
+                    .collect(),
+            });
+        }
+
+        let mut serial_position = vec![0_usize; count];
+        for (position, &orig_index) in order.iter().enumerate() {
+            serial_position[orig_index] = position;
+        }
+        let mut names = Vec::with_capacity(count);
+        let mut artifacts = Vec::with_capacity(count);
+        let mut dependencies: Vec<BTreeSet<usize>> = Vec::with_capacity(count);
+        let mut closures = Vec::with_capacity(count);
+        for (position, orig_index) in order.into_iter().enumerate() {
+            let mut deps = BTreeSet::new();
+            for &dep_orig in &raw_imports[orig_index] {
+                let dep_pos = serial_position[dep_orig];
+                if dep_pos >= position {
+                    return Err(OleanCheckError::InternalInvariant {
+                        detail: "a serially ordered module imports a module that is not before it",
+                    });
+                }
+                deps.insert(dep_pos);
+            }
+            closures.push(ImportClosure::new(position, &deps, &closures));
+            names.push(modules[orig_index].name.clone());
+            artifacts.push(Some(ScheduledArtifact::OnDemand(&modules[orig_index])));
+            dependencies.push(deps);
+        }
+        Ok((names, artifacts, dependencies, closures))
+    }
+
     /// Check a decoded set, in the serial door's order, over `jobs.threads` workers,
     /// each module against its own import closure, keeping what the serial result
     /// is reassembled from. The answer is the serial one: the first module of the
     /// order whose check did not complete decides it.
+    #[cfg(test)]
     fn schedule_olean_module_set(
         &self,
         ordered: Vec<(Name, DecodedOlean)>,
@@ -4872,10 +5037,36 @@ impl Admitted {
             }
             closures.push(ImportClosure::new(position, &imports, &closures));
             names.push(name);
-            artifacts.push(Some(artifact));
+            artifacts.push(Some(ScheduledArtifact::Decoded(Box::new(artifact))));
             dependencies.push(imports);
         }
+        self.schedule_olean_module_set_planned(
+            &names,
+            artifacts,
+            dependencies,
+            closures,
+            options,
+            limits,
+            jobs,
+            cancellation,
+            publication_projection,
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_olean_module_set_planned<'a>(
+        &self,
+        names: &[Name],
+        mut artifacts: Vec<Option<ScheduledArtifact<'a>>>,
+        dependencies: Vec<BTreeSet<usize>>,
+        closures: Vec<ImportClosure>,
+        options: &KVMap,
+        limits: OleanCheckLimits,
+        jobs: OleanFrontierJobs,
+        cancellation: Option<&dyn CancellationProbe>,
+        publication_projection: &mut Option<CheckerConstantEnvironment>,
+    ) -> Result<Outcome<Vec<ScheduledOleanModule>>, OleanCheckError> {
+        let count = names.len();
         // A nonempty caller base can gain independent checker projections while
         // a module is reviewed. Keep those for the published successor, without
         // making any sibling's freshly admitted declarations visible to a check.
@@ -4910,10 +5101,51 @@ impl Admitted {
         let mut stop_at = count;
         let mut stopped: Option<(OleanModuleVerdict, Option<FrontierRetained>)> = None;
         let mut cancelled = false;
+        let mut shed_retained_checker_entries = Self::host_memory_sheds_checker_projections();
         let base = self;
-        let check = |job: FrontierJob| base.frontier_check_module(job, options, limits);
+        let check = |job: ScheduledJob<'a>| {
+            let started = std::time::Instant::now();
+            let artifact = match job.artifact {
+                #[cfg(test)]
+                ScheduledArtifact::Decoded(decoded) => *decoded,
+                ScheduledArtifact::OnDemand(input) => {
+                    match decode_olean_module_input(input, limits) {
+                        Ok(decoded) => decoded,
+                        Err(error) => {
+                            return FrontierDone {
+                                index: job.index,
+                                verdict: frontier_error_verdict(error.clone()),
+                                host_memory_refusal: olean_host_memory_refusal(&error),
+                                accepted: None,
+                                engine: None,
+                                elapsed: started.elapsed(),
+                                retained: Some(FrontierRetained::Failed(error)),
+                                memory: OleanFrontierMemoryAttribution::default(),
+                                policy_summary: CheckerPolicySummary::empty(
+                                    limits.admission.policy,
+                                ),
+                            };
+                        }
+                    }
+                }
+            };
+            base.frontier_check_module(
+                FrontierJob {
+                    index: job.index,
+                    position: job.index,
+                    name: job.name,
+                    artifact,
+                    base: job.base,
+                    closure: job.closure,
+                    retain: true,
+                    retain_checker_entries: job.retain_checker_entries,
+                },
+                options,
+                limits,
+            )
+        };
         std::thread::scope(|scope| -> Result<(), OleanCheckError> {
-            let (job_sender, job_receiver) = std::sync::mpsc::channel::<FrontierJob>();
+            let (job_sender, job_receiver) = std::sync::mpsc::channel::<ScheduledJob<'a>>();
             let (done_sender, done_receiver) = std::sync::mpsc::channel::<FrontierDone>();
             let job_receiver = std::sync::Arc::new(std::sync::Mutex::new(job_receiver));
             let workers = if threads > 1 { threads } else { 0 };
@@ -4957,43 +5189,106 @@ impl Admitted {
                     cancelled =
                         cancelled || cancellation.is_some_and(CancellationProbe::is_cancelled);
                 }
-                // Dispatch in serial order, never past the first stopped module: a
-                // module is ready once every import it names has been accepted.
-                if !cancelled {
-                    for index in next_serial..stop_at {
+                // Dispatch ready modules before `stop_at`, preferring modules
+                // that drain a single-user cached base engine when running
+                // multiple workers so frontier memory stays bounded (same
+                // release-aware key as streaming frontier; logical verdicts
+                // and reassembly order stay serial, FL-INV-01).
+                if !cancelled && in_flight < threads {
+                    let start = if threads == 1 { next_serial } else { 0 };
+                    let mut ready: Vec<usize> = (start..stop_at)
+                        .filter(|&index| {
+                            !decided[index]
+                                && !running[index]
+                                && dependencies[index]
+                                    .iter()
+                                    .all(|dependency| accepted[*dependency].is_some())
+                        })
+                        .collect();
+                    if threads > 1 && ready.len() > 1 {
+                        ready.sort_by_key(|&index| {
+                            let base_users = engines.base_users(index).unwrap_or(usize::MAX);
+                            (
+                                base_users != 1,
+                                base_users,
+                                std::cmp::Reverse(closures[index].len()),
+                                index,
+                            )
+                        });
+                    }
+                    for index in ready {
                         if in_flight >= threads {
                             break;
                         }
-                        if decided[index]
-                            || running[index]
-                            || !dependencies[index]
-                                .iter()
-                                .all(|dependency| accepted[*dependency].is_some())
-                        {
-                            continue;
-                        }
                         let Some(artifact) = artifacts[index].take() else {
                             return Err(OleanCheckError::InternalInvariant {
-                                detail: "a ready module-set member has no decoded artifact",
+                                detail: "a ready module-set member has no artifact input",
                             });
                         };
-                        let base = engines.release_indexed(index, &closures, true)?;
+                        // Source import retains checked records for serial
+                        // reassembly. Above 50% RSS, drop per-module retained
+                        // checker entries and shed idle base projections while
+                        // keeping the active base's checker projection intact.
+                        // Above 70% RSS, shed all idle base projections. Only
+                        // trim active base projections above 85% RSS so pillar-A
+                        // elided checker environments are reused instead of
+                        // rebuilding from scratch on every module.
+                        let sample = HostProcessMemorySource.sample();
+                        let high_pressure = sample.limit_bytes.is_some_and(|limit| {
+                            sample.rss_bytes >= (limit / 10).saturating_mul(7)
+                        });
+                        let critical_pressure = sample.limit_bytes.is_some_and(|limit| {
+                            sample.rss_bytes >= (limit / 20).saturating_mul(17)
+                        });
+                        if let Some(limit) = sample.limit_bytes
+                            && sample.rss_bytes >= (limit / 10).saturating_mul(5)
+                        {
+                            if !shed_retained_checker_entries {
+                                shed_retained_checker_entries = true;
+                                for slot in retained.iter_mut().flatten() {
+                                    if let FrontierRetained::Checked {
+                                        checker_entries, ..
+                                    } = slot
+                                    {
+                                        *checker_entries = None;
+                                    }
+                                }
+                            }
+                            if high_pressure {
+                                engines.shed_idle_checker_environments(None);
+                            } else {
+                                engines.shed_idle_checker_environments(engines.base_of(index));
+                            }
+                        }
+                        let mut base = engines.release_indexed(index, &closures, true)?;
+                        if critical_pressure
+                            && let Some(frontier_base) = &mut base
+                            && frontier_base.engine.checker_environment.is_some()
+                        {
+                            let mut trimmed = (*frontier_base.engine).clone();
+                            trimmed.checker_environment = None;
+                            frontier_base.engine = std::sync::Arc::new(trimmed);
+                        }
                         let mut closure: Vec<_> = closures[index]
                             .iter()
-                            .filter(|member| *member != index)
+                            .filter(|member| {
+                                *member != index
+                                    && !base
+                                        .as_ref()
+                                        .is_some_and(|base| base.closure.contains(member))
+                            })
                             .filter_map(|member| accepted[member].clone())
                             .collect();
                         closure.sort_by_key(|module| module.position);
                         running[index] = true;
                         in_flight += 1;
-                        let job = FrontierJob {
+                        let job = ScheduledJob {
                             index,
-                            position: index,
                             name: names[index].clone(),
                             artifact,
                             base,
                             closure,
-                            retain: true,
+                            retain_checker_entries: !shed_retained_checker_entries,
                         };
                         if threads == 1 {
                             synchronous = Some(check(job));
@@ -5038,7 +5333,22 @@ impl Admitted {
                 running[index] = false;
                 decided[index] = true;
                 match (module, kept) {
-                    (Some(module), Some(checked @ FrontierRetained::Checked { .. })) => {
+                    (Some(module), Some(mut checked @ FrontierRetained::Checked { .. })) => {
+                        let mut engine = engine;
+                        if shed_retained_checker_entries
+                            && let FrontierRetained::Checked {
+                                checker_entries, ..
+                            } = &mut checked
+                        {
+                            *checker_entries = None;
+                        }
+                        let post_sample = HostProcessMemorySource.sample();
+                        if post_sample.limit_bytes.is_some_and(|limit| {
+                            post_sample.rss_bytes >= (limit / 20).saturating_mul(17)
+                        }) && let Some(eng) = &mut engine
+                        {
+                            eng.checker_environment = None;
+                        }
                         accepted[index] = Some(std::sync::Arc::new(module));
                         if !unprojected_base.is_empty()
                             && let Some(projection) =
@@ -5147,11 +5457,42 @@ impl Admitted {
         options: &KVMap,
         limits: OleanCheckLimits,
     ) -> Result<CheckedOleanSet, OleanCheckError> {
+        match self.reassemble_olean_module_set_with_jobs(
+            names,
+            scheduled,
+            bound_base,
+            options,
+            limits,
+            OleanFrontierJobs::SERIAL,
+            None,
+        )? {
+            Outcome::Complete(checked) => Ok(checked),
+            Outcome::Inconclusive(_) | Outcome::InternalFault(_) => {
+                Err(OleanCheckError::InternalInvariant {
+                    detail: "uncancelled .olean reassembly returned non-complete outcome",
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reassemble_olean_module_set_with_jobs(
+        &self,
+        names: Vec<Name>,
+        scheduled: Vec<ScheduledOleanModule>,
+        bound_base: bool,
+        options: &KVMap,
+        limits: OleanCheckLimits,
+        jobs: OleanFrontierJobs,
+        cancellation: Option<&dyn CancellationProbe>,
+    ) -> Result<Outcome<CheckedOleanSet>, OleanCheckError> {
         let invariant = |detail| OleanCheckError::InternalInvariant { detail };
         let base_logical_root = self.logical_root(options);
+        let empty_base = self.environment.is_empty();
         let mut environment = self.environment.clone();
         let mut root = base_logical_root;
         let mut admitted_any = false;
+        let mut checker_projections_complete = true;
         let mut candidates = Vec::new();
         let mut checked_modules = Vec::new();
         checked_modules
@@ -5160,7 +5501,24 @@ impl Admitted {
                 resource: ".olean checked module records",
                 requested: scheduled.len(),
             })?;
-        for (name, scheduled) in names.into_iter().zip(scheduled) {
+        // For the empty-base scheduled path, collect every newly added declaration
+        // once with its owner module index so per-module LogicalRoots are computed
+        // via a single O(N log N) sort and parallel slab hashing instead of
+        // re-encoding and re-sorting the entire environment on every module.
+        let mut added_records: Vec<(Vec<u8>, Digest, u32)> = Vec::new();
+        let mut module_decl_counts: Vec<usize> = if empty_base {
+            Vec::with_capacity(scheduled.len())
+        } else {
+            Vec::new()
+        };
+        let mut changed_modules: Vec<usize> = Vec::new();
+
+        for (module_index, (name, scheduled)) in names.into_iter().zip(scheduled).enumerate() {
+            if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+                return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                    "olean-modules/reassemble",
+                )));
+            }
             let ScheduledOleanModule {
                 module,
                 decoded,
@@ -5197,6 +5555,7 @@ impl Admitted {
                 declarations
             };
             let mut added = Vec::new();
+            let owner_tag = u32::try_from(module_index).unwrap_or(u32::MAX);
             for entry in &module.admitted {
                 let name = entry.declaration().name();
                 if environment.contains(name) {
@@ -5205,24 +5564,44 @@ impl Admitted {
                     environment = environment
                         .with_entry(entry.clone())
                         .map_err(|_| invariant("an absent admitted constant could not be added"))?;
+                    if empty_base {
+                        added_records.push((name.to_canonical_bytes(), entry.digest(), owner_tag));
+                    }
                     added.push(name.clone());
                 }
             }
             if !added.is_empty() {
                 admitted_any = true;
-                root = environment.logical_root(options);
-                for name in added {
-                    match checker_entries.get(&name) {
-                        Some(Ok(Some(entry))) => candidates.push(entry.clone()),
-                        Some(Ok(None)) => {}
-                        Some(Err(detail)) => return Err(invariant(detail)),
-                        None => {
-                            return Err(invariant(
-                                "an admitted constant is missing from its checker projection",
-                            ));
+                if empty_base {
+                    changed_modules.push(module_index);
+                } else {
+                    root = environment.logical_root(options);
+                }
+                if let Some(checker_entries) = checker_entries {
+                    if checker_projections_complete {
+                        for name in added {
+                            match checker_entries.get(&name) {
+                                Some(Ok(Some(entry))) => candidates.push(entry.clone()),
+                                Some(Ok(None)) => {}
+                                Some(Err(detail)) => return Err(invariant(detail)),
+                                None => {
+                                    return Err(invariant(
+                                        "an admitted constant is missing from its checker projection",
+                                    ));
+                                }
+                            }
                         }
                     }
+                } else {
+                    checker_projections_complete = false;
+                    candidates.clear();
                 }
+            } else if checker_entries.is_none() {
+                checker_projections_complete = false;
+                candidates.clear();
+            }
+            if empty_base {
+                module_decl_counts.push(added_records.len());
             }
             checked_modules.push(CheckedOleanModule {
                 name,
@@ -5233,21 +5612,195 @@ impl Admitted {
             });
         }
 
-        // Serially, every admission extends the retained projection with its own
-        // candidate; over an empty base nothing else is ever covered.
-        let checker_environment = if admitted_any && !candidates.is_empty() {
-            let mut projection = self.checker_environment.clone().unwrap_or_default();
-            for entry in candidates {
-                projection = match projection.extend(entry, limits.admission.checker.environment) {
-                    CheckerEnvironmentOutcome::Complete { environment, .. } => environment,
-                    _ => {
-                        return Err(invariant(
-                            "the admitted checker entries could not be reassembled",
-                        ));
-                    }
-                };
+        if empty_base && !changed_modules.is_empty() {
+            added_records.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+            let total_name_bytes: usize = added_records.iter().map(|(n, _, _)| n.len()).sum();
+            let mut name_slab = Vec::new();
+            name_slab.try_reserve_exact(total_name_bytes).map_err(|_| {
+                OleanCheckError::AllocationFailure {
+                    resource: ".olean reassembly canonical name slab",
+                    requested: total_name_bytes,
+                }
+            })?;
+            let mut sorted_meta: Vec<(u64, u32, u32, Digest)> = Vec::new();
+            sorted_meta
+                .try_reserve_exact(added_records.len())
+                .map_err(|_| OleanCheckError::AllocationFailure {
+                    resource: ".olean reassembly sorted declaration metadata",
+                    requested: added_records.len(),
+                })?;
+            for (name_bytes, digest, owner) in added_records {
+                let offset = name_slab.len() as u64;
+                let len = u32::try_from(name_bytes.len())
+                    .map_err(|_| invariant("canonical name length exceeded u32"))?;
+                name_slab.extend_from_slice(&name_bytes);
+                sorted_meta.push((offset, len, owner, digest));
             }
-            Some(projection)
+            let workers = jobs.threads.get().min(changed_modules.len()).max(1);
+            let next_pos = std::sync::atomic::AtomicUsize::new(0);
+            let stopped = std::sync::atomic::AtomicBool::new(false);
+            let computed: Vec<std::sync::Mutex<Option<LogicalRoot>>> = (0..changed_modules.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            let name_slab_ref = name_slab.as_slice();
+            let sorted_meta_ref = sorted_meta.as_slice();
+            let changed_ref = changed_modules.as_slice();
+            let counts_ref = module_decl_counts.as_slice();
+            let compute_one = |pos: usize| -> bool {
+                if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                let module_index = changed_ref[pos];
+                let owner_limit = u32::try_from(module_index).unwrap_or(u32::MAX);
+                let mut local_stopped = false;
+                let mut seen = 0_usize;
+                let computed_root = fln_hash::root::declaration_root(
+                    counts_ref[module_index],
+                    sorted_meta_ref
+                        .iter()
+                        .take_while(|_| {
+                            seen += 1;
+                            if (seen & 4095) == 0
+                                && stopped.load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                local_stopped = true;
+                                false
+                            } else {
+                                true
+                            }
+                        })
+                        .filter(|(_, _, owner, _)| *owner <= owner_limit)
+                        .map(|(off, len, _, digest)| {
+                            let start = *off as usize;
+                            (&name_slab_ref[start..start + *len as usize], digest)
+                        }),
+                    Some(options),
+                );
+                if !local_stopped && let Ok(mut slot) = computed[pos].lock() {
+                    *slot = Some(computed_root);
+                    true
+                } else {
+                    false
+                }
+            };
+            if workers == 1 {
+                for pos in 0..changed_ref.len() {
+                    if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+                        stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                    compute_one(pos);
+                    if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            } else {
+                let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let tx = done_tx.clone();
+                        let next_pos = &next_pos;
+                        let stopped = &stopped;
+                        let compute_one = &compute_one;
+                        scope.spawn(move || {
+                            loop {
+                                let pos =
+                                    next_pos.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if pos >= changed_ref.len()
+                                    || stopped.load(std::sync::atomic::Ordering::Relaxed)
+                                {
+                                    break;
+                                }
+                                if !compute_one(pos) {
+                                    stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                            let _ = tx.send(());
+                        });
+                    }
+                    drop(done_tx);
+                    loop {
+                        if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+                            stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let wait = if cancellation.is_some() {
+                            done_rx.recv_timeout(std::time::Duration::from_millis(10))
+                        } else {
+                            done_rx
+                                .recv()
+                                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+                        };
+                        match wait {
+                            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                });
+            }
+            if stopped.load(std::sync::atomic::Ordering::Relaxed)
+                || cancellation.is_some_and(CancellationProbe::is_cancelled)
+            {
+                return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                    "olean-modules/reassemble-roots",
+                )));
+            }
+            let mut module_roots_by_idx: Vec<Option<LogicalRoot>> =
+                vec![None; checked_modules.len()];
+            for (pos, &module_index) in changed_ref.iter().enumerate() {
+                let Some(computed_root) =
+                    computed[pos].lock().ok().and_then(|mut slot| slot.take())
+                else {
+                    return Err(invariant(
+                        "parallel .olean reassembly omitted a module logical root",
+                    ));
+                };
+                module_roots_by_idx[module_index] = Some(computed_root);
+            }
+            let mut current_root = base_logical_root;
+            for (module_index, checked) in checked_modules.iter_mut().enumerate() {
+                checked.base_logical_root = current_root;
+                if let Some(next_root) = module_roots_by_idx[module_index] {
+                    current_root = next_root;
+                }
+                checked.result_logical_root = current_root;
+            }
+            root = current_root;
+        }
+
+        // Serially, every admission extends the retained projection with its own
+        // candidate; over an empty base nothing else is ever covered. When host
+        // memory pressure shed retained checker entries, or when the closure
+        // exceeds the optional retained projection's EnvironmentBudget, omit the
+        // optional projection cache so downstream checks re-project only their
+        // own cone.
+        let checker_environment = if !checker_projections_complete {
+            None
+        } else if admitted_any && !candidates.is_empty() {
+            let mut projection = self.checker_environment.clone().unwrap_or_default();
+            let total_constants = projection.len().saturating_add(candidates.len());
+            let mut complete = u64::try_from(total_constants)
+                .is_ok_and(|count| count <= limits.admission.checker.environment.max_constants);
+            if complete {
+                for entry in candidates {
+                    match projection.extend(entry, limits.admission.checker.environment) {
+                        CheckerEnvironmentOutcome::Complete { environment, .. } => {
+                            projection = environment;
+                        }
+                        CheckerEnvironmentOutcome::Inconclusive(_) => {
+                            complete = false;
+                            break;
+                        }
+                        CheckerEnvironmentOutcome::Refused { .. }
+                        | CheckerEnvironmentOutcome::InternalFault { .. } => {
+                            return Err(invariant(
+                                "the admitted checker entries could not be reassembled",
+                            ));
+                        }
+                    }
+                }
+            }
+            complete.then_some(projection)
         } else {
             self.checker_environment.clone()
         };
@@ -5281,12 +5834,12 @@ impl Admitted {
                 self.options.clone()
             },
         };
-        Ok(CheckedOleanSet {
+        Ok(Outcome::Complete(CheckedOleanSet {
             engine,
             base_logical_root,
             result_logical_root: root,
             modules: checked_modules,
-        })
+        }))
     }
 
     /// Check one frontier module against its import closure's environment.
@@ -5312,8 +5865,15 @@ impl Admitted {
     ) -> FrontierDone {
         let index = job.index;
         let retain = job.retain;
-        let decoded_bytes = decoded_olean_image_bytes(&job.artifact);
-        let closure_delta_bytes = frontier_closure_merge_delta_bytes(&job);
+        let retain_checker_entries = job.retain_checker_entries;
+        let (decoded_bytes, closure_delta_bytes) = if retain {
+            (0, 0)
+        } else {
+            (
+                decoded_olean_image_bytes(&job.artifact),
+                frontier_closure_merge_delta_bytes(&job),
+            )
+        };
         let finish = |verdict: OleanModuleVerdict,
                       accepted: Option<(FrontierAccepted, Admitted)>,
                       retained: Option<FrontierRetained>,
@@ -5378,10 +5938,18 @@ impl Admitted {
                     .filter(|info| !start.contains(info.name()))
                     .filter_map(|info| checked.engine.environment.entry(info.name()))
                     .collect();
-                let admitted_bytes = environment_entries_bytes(&admitted);
-                let k1_delta_bytes = closure_delta_bytes.saturating_add(
-                    admitted_bytes.saturating_add((admitted.len() as u64).saturating_mul(64)),
-                );
+                let (admitted_bytes, k1_delta_bytes) = if retain {
+                    (0, 0)
+                } else {
+                    let admitted_bytes = environment_entries_bytes(&admitted);
+                    (
+                        admitted_bytes,
+                        closure_delta_bytes.saturating_add(
+                            admitted_bytes
+                                .saturating_add((admitted.len() as u64).saturating_mul(64)),
+                        ),
+                    )
+                };
                 let mut engine = checked.engine;
                 let mut imported = (*engine.imported_modules).clone();
                 imported.insert(job.name.clone());
@@ -5393,7 +5961,8 @@ impl Admitted {
                         .iter()
                         .map(|info| engine.environment.entry(info.name()).map(|e| e.digest()))
                         .collect(),
-                    checker_entries: frontier_checker_entries(&engine, &admitted, limits),
+                    checker_entries: retain_checker_entries
+                        .then(|| frontier_checker_entries(&engine, &admitted, limits)),
                     decoded: Box::new(checked.decoded),
                     declarations: checked.declarations,
                 });
@@ -5812,11 +6381,12 @@ impl Admitted {
         }
         let (engine, checkers) = match self
             .admit_declarations_unrooted_measured(
-                &declarations,
+                declarations.into_iter(),
                 options,
                 limits.admission,
                 reading,
                 checker_bytes,
+                None,
             )
             .map_err(OleanCheckError::Admission)?
         {
@@ -6314,35 +6884,105 @@ impl Admitted {
     ) -> Result<Outcome<(Admitted, Vec<DeclarationPolicyOutcome>)>, EngineAdmissionError> {
         let mut checker_bytes = 0_u64;
         self.admit_declarations_unrooted_measured(
-            declarations,
+            declarations.iter().cloned(),
             options,
             limits,
             reading,
             &mut checker_bytes,
+            None,
+        )
+    }
+
+    /// Consume owned declarations progressively while observing the zero-based
+    /// batch index and total immediately before checking each unit.
+    pub fn admit_declarations_unrooted_owned_with_progress(
+        &self,
+        declarations: Vec<Declaration>,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        reading: ReadingCheck<'_>,
+        on_start: Option<&mut dyn FnMut(usize, usize)>,
+    ) -> Result<Outcome<(Admitted, Vec<DeclarationPolicyOutcome>)>, EngineAdmissionError> {
+        let mut checker_bytes = 0_u64;
+        self.admit_declarations_unrooted_measured(
+            declarations.into_iter(),
+            options,
+            limits,
+            reading,
+            &mut checker_bytes,
+            on_start,
         )
     }
 
     fn admit_declarations_unrooted_measured(
         &self,
-        declarations: &[Declaration],
+        declarations: impl ExactSizeIterator<Item = Declaration>,
         options: &KVMap,
         limits: EngineAdmissionLimits,
         reading: ReadingCheck<'_>,
         checker_bytes: &mut u64,
+        on_start: Option<&mut dyn FnMut(usize, usize)>,
     ) -> Result<Outcome<(Admitted, Vec<DeclarationPolicyOutcome>)>, EngineAdmissionError> {
-        if declarations.is_empty() {
+        self.admit_declarations_unrooted_measured_with_hooks(
+            declarations,
+            options,
+            limits,
+            reading,
+            checker_bytes,
+            BatchAdmissionHooks {
+                memory: &HostProcessMemorySource,
+                on_start,
+            },
+        )
+    }
+
+    fn admit_declarations_unrooted_measured_with_hooks(
+        &self,
+        declarations: impl ExactSizeIterator<Item = Declaration>,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        reading: ReadingCheck<'_>,
+        checker_bytes: &mut u64,
+        mut hooks: BatchAdmissionHooks<'_>,
+    ) -> Result<Outcome<(Admitted, Vec<DeclarationPolicyOutcome>)>, EngineAdmissionError> {
+        const CHECKER_ENV_SHED_PROBE_BYTES: u64 = 64 * 1024 * 1024;
+        let total = declarations.len();
+        if total == 0 {
             return Err(EngineAdmissionError::EmptyBatch);
         }
         let mut checkers = Vec::new();
         checkers
-            .try_reserve_exact(declarations.len())
+            .try_reserve_exact(total)
             .map_err(|_| EngineAdmissionError::AllocationFailure {
                 resource: "declaration batch results",
-                requested: declarations.len(),
+                requested: total,
             })?;
         let mut engine = self.clone();
         let mut batch_bytes = (0_u64, 0_u64);
-        for (index, declaration) in declarations.iter().cloned().enumerate() {
+        let mut peak_checker_bytes = 0_u64;
+        let mut retained_bytes_since_rebuild = 0_u64;
+        let mut bytes_since_probe = 0_u64;
+        for (index, declaration) in declarations.enumerate() {
+            if let Some(on_start) = &mut hooks.on_start {
+                on_start(index, total);
+            }
+            if engine.checker_environment.is_some()
+                && (index == 1
+                    || index.is_multiple_of(64)
+                    || bytes_since_probe >= CHECKER_ENV_SHED_PROBE_BYTES)
+            {
+                bytes_since_probe = 0;
+                let sample = hooks.memory.sample();
+                if should_shed_batch_checker_environment(sample, retained_bytes_since_rebuild) {
+                    peak_checker_bytes =
+                        peak_checker_bytes.max(batch_bytes.0.saturating_add(batch_bytes.1));
+                    engine.checker_environment = None;
+                    batch_bytes.0 = 0;
+                    retained_bytes_since_rebuild = 0;
+                }
+            }
+            let was_empty = engine.checker_environment.is_none();
+            let prev_retained = batch_bytes.0;
             let admitted = match engine.admit_declaration_unrooted_measured(
                 declaration,
                 options,
@@ -6353,24 +6993,32 @@ impl Admitted {
             ) {
                 Ok(Outcome::Complete(admitted)) => admitted,
                 Ok(Outcome::Inconclusive(reason)) => {
-                    *checker_bytes =
-                        (*checker_bytes).max(batch_bytes.0.saturating_add(batch_bytes.1));
+                    *checker_bytes = (*checker_bytes)
+                        .max(peak_checker_bytes)
+                        .max(batch_bytes.0.saturating_add(batch_bytes.1));
                     return Ok(Outcome::Inconclusive(reason));
                 }
                 Ok(Outcome::InternalFault(fault)) => {
-                    *checker_bytes =
-                        (*checker_bytes).max(batch_bytes.0.saturating_add(batch_bytes.1));
+                    *checker_bytes = (*checker_bytes)
+                        .max(peak_checker_bytes)
+                        .max(batch_bytes.0.saturating_add(batch_bytes.1));
                     return Ok(Outcome::InternalFault(fault));
                 }
                 Err(error) => {
-                    *checker_bytes =
-                        (*checker_bytes).max(batch_bytes.0.saturating_add(batch_bytes.1));
+                    *checker_bytes = (*checker_bytes)
+                        .max(peak_checker_bytes)
+                        .max(batch_bytes.0.saturating_add(batch_bytes.1));
                     return Err(EngineAdmissionError::BatchDeclaration {
                         index,
                         error: Box::new(error),
                     });
                 }
             };
+            let delta = batch_bytes.0.saturating_sub(prev_retained);
+            if !was_empty {
+                retained_bytes_since_rebuild = retained_bytes_since_rebuild.saturating_add(delta);
+                bytes_since_probe = bytes_since_probe.saturating_add(delta);
+            }
             engine = admitted.engine;
             checkers.push(DeclarationPolicyOutcome {
                 checker: admitted.checker,
@@ -6378,9 +7026,43 @@ impl Admitted {
                 k1_step_floor: admitted.k1_step_floor,
             });
         }
-        *checker_bytes = (*checker_bytes).max(batch_bytes.0.saturating_add(batch_bytes.1));
+        *checker_bytes = (*checker_bytes)
+            .max(peak_checker_bytes)
+            .max(batch_bytes.0.saturating_add(batch_bytes.1));
         Ok(Outcome::Complete((engine, checkers)))
     }
+}
+
+struct BatchAdmissionHooks<'a> {
+    memory: &'a dyn FrontierMemorySource,
+    on_start: Option<&'a mut dyn FnMut(usize, usize)>,
+}
+
+/// Decide whether a sequential unrooted admission loop should drop its
+/// retained `checker_environment` projection cache under host memory pressure.
+///
+/// The projection is purely a cache rebuilt on demand from the authoritative K1
+/// `Environment` for the next declaration's transitive cone, so dropping it
+/// cannot change any logical verdict. Requiring meaningful checker-projection
+/// growth since the previous rebuild prevents thrashing when OS/allocator heap
+/// arenas (e.g. glibc `brk`) stay mapped above the high-water mark after free.
+fn should_shed_batch_checker_environment(
+    sample: FrontierMemorySample,
+    retained_bytes_since_rebuild: u64,
+) -> bool {
+    let Some(limit) = sample.limit_bytes else {
+        return false;
+    };
+    let high_water = (limit / 10).saturating_mul(6);
+    if sample.rss_bytes < high_water {
+        return false;
+    }
+    let min_growth = if sample.rss_bytes >= (limit / 4).saturating_mul(3) {
+        (limit / 64).min(256 * 1024 * 1024)
+    } else {
+        (limit / 32).min(1024 * 1024 * 1024)
+    };
+    retained_bytes_since_rebuild >= min_growth
 }
 
 const PARANOID_WITNESS_UNAVAILABLE_REASON: &str = "paranoid policy requires an independent second kernel lane (K2) or external witness, which is not available in this build";
@@ -7249,9 +7931,10 @@ fn collect_constant_names(
     }
 }
 
-/// Queue what the checker can reach through one projected base constant.
-/// Theorem and opaque bodies are never unfolded by the checker, so they are
-/// not followed (and [`checker_base_entry`] does not project them).
+/// Queue base dependencies for independent-checker projection. Base theorems
+/// are projected header-only and hydrated on demand if eager WHNF ever demands
+/// unfolding one (e.g., as a recursor major premise), so their proof bodies are
+/// not walked eagerly here. Opaque values stay folded.
 fn queue_base_dependencies(
     info: &ConstantInfo,
     seen: &mut std::collections::HashSet<*const ExprNode>,
@@ -7277,36 +7960,40 @@ fn queue_base_dependencies(
                 .iter()
                 .map(|parts| Name::from_components(parts.iter().copied())),
         ),
-        ConstantInfo::Axiom(_) | ConstantInfo::Thm(_) | ConstantInfo::Opaque(_) => {}
+        ConstantInfo::Axiom(_) | ConstantInfo::Opaque(_) | ConstantInfo::Thm(_) => {}
     }
 }
 
-/// A base constant as the checker sees it: theorem and opaque bodies are
-/// dropped because the checker only delta-unfolds safe definitions, which keeps
-/// proof terms whose tree encoding runs to hundreds of megabytes out of every
-/// check that merely cites them.
+/// Rebuild the reducible values available in a retained checker environment.
+/// Opaque and Theorem headers suffice by default: opaques cannot unfold, and
+/// theorems are hydrated on demand if eager WHNF demands unfolding one.
 fn checker_base_entry(
     info: &ConstantInfo,
     budget: CheckerDecodeBudget,
 ) -> Result<CheckerConstantEntry, String> {
-    let (kind, safety) = match info {
-        ConstantInfo::Thm(_) => (CheckerConstantKind::Theorem, CheckerConstantSafety::Safe),
-        ConstantInfo::Opaque(value) => (
-            CheckerConstantKind::Opaque,
-            checker_constant_safety(value.is_unsafe),
-        ),
-        _ => return checker_entry(info, budget),
-    };
-    let base = info.constant_val();
-    Ok(CheckerConstantEntry::new(
-        decode_checker_name(&base.name, budget)?,
-        CheckerConstantDeclaration::header(
-            decode_checker_names(&base.level_params, budget)?,
-            decode_checker_expr(&base.type_, budget)?,
-            kind,
-            safety,
-        ),
-    ))
+    match info {
+        ConstantInfo::Opaque(value) => {
+            let base = &value.base;
+            Ok(CheckerConstantEntry::new(
+                decode_checker_name(&base.name, budget)?,
+                CheckerConstantDeclaration::header(
+                    decode_checker_names(&base.level_params, budget)?,
+                    decode_checker_expr(&base.type_, budget)?,
+                    CheckerConstantKind::Opaque,
+                    checker_constant_safety(value.is_unsafe),
+                ),
+            ))
+        }
+        ConstantInfo::Thm(value) => {
+            let base = &value.base;
+            Ok(CheckerConstantEntry::elided_theorem(
+                decode_checker_name(&base.name, budget)?,
+                decode_checker_names(&base.level_params, budget)?,
+                decode_checker_expr(&base.type_, budget)?,
+            ))
+        }
+        _ => checker_entry(info, budget),
+    }
 }
 
 /// The checker environment a candidate is reviewed against: `retained` (or an
@@ -7543,6 +8230,16 @@ fn checker_entries_bytes(entries: &[CheckerConstantEntry]) -> u64 {
     total
 }
 
+fn checker_builtin_names() -> &'static [Name] {
+    static NAMES: std::sync::OnceLock<Vec<Name>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        CHECKER_BUILTIN_NAMES
+            .iter()
+            .map(|parts| Name::from_components(parts.iter().copied()))
+            .collect()
+    })
+}
+
 fn checker_environment_covering(
     environment: &Environment,
     retained: Option<&CheckerConstantEnvironment>,
@@ -7554,11 +8251,7 @@ fn checker_environment_covering(
     for root in roots {
         collect_constant_names(root, &mut seen, &mut pending);
     }
-    pending.extend(
-        CHECKER_BUILTIN_NAMES
-            .iter()
-            .map(|parts| Name::from_components(parts.iter().copied())),
-    );
+    pending.extend(checker_builtin_names().iter().cloned());
     let mut visited = BTreeSet::new();
     let mut entries = Vec::new();
     while let Some(name) = pending.pop() {
@@ -7595,7 +8288,9 @@ fn checker_environment_covering(
                     CheckerEnvironmentOutcome::Complete { environment, .. } => {
                         projected = environment;
                     }
-                    other => return checker_projection_failure(other).map(|e| (e, covered_bytes)),
+                    other => {
+                        return checker_projection_failure(other).map(|e| (e, covered_bytes));
+                    }
                 }
             }
             return Ok((projected, covered_bytes));
@@ -7659,7 +8354,7 @@ fn review_mutual_with_independent_checker(
         .iter()
         .flat_map(|definition| [&definition.base.type_, &definition.value])
         .collect();
-    let (environment, covered_bytes) =
+    let (projected, covered_bytes) =
         match checker_environment_covering(environment, retained_environment, &roots, limits) {
             Ok(covered) => covered,
             Err(detail) => {
@@ -7670,13 +8365,32 @@ fn review_mutual_with_independent_checker(
             }
         };
 
-    match fln_checker::admit::admit_block(&environment, &candidates, limits.admission) {
+    let (verdict, work_env, hydrated_bytes) = match retry_with_theorem_hydration(
+        environment,
+        projected,
+        limits,
+        |checker_env| fln_checker::admit::admit_block(checker_env, &candidates, limits.admission),
+        |verdict| match verdict {
+            CheckerBlockVerdict::MemberInconclusive { stop, .. } => stop.missing_theorem_body(),
+            _ => None,
+        },
+    ) {
+        Ok(result) => result,
+        Err(detail) => {
+            return CheckerReview::no_answer(format!(
+                "on-demand theorem hydration into fln-checker failed: {detail}"
+            ))
+            .with_memory(covered_bytes, candidate_bytes);
+        }
+    };
+    let covered_bytes = covered_bytes.saturating_add(hydrated_bytes);
+    match verdict {
         CheckerBlockVerdict::Admitted(admission) => {
             let agreement = CheckerAgreement {
                 schema: admission.schema(),
                 ground: admission.ground(),
             };
-            let mut successor = environment;
+            let mut successor = work_env;
             for candidate in candidates {
                 let member = candidate.name().clone();
                 match successor.extend(candidate, limits.environment) {
@@ -7914,7 +8628,7 @@ fn review_inductive_with_independent_checker(
         roots.push(&recursor.base.type_);
         roots.extend(recursor.rules.iter().map(|rule| &rule.rhs));
     }
-    let (environment, covered_bytes) =
+    let (projected, covered_bytes) =
         match checker_environment_covering(environment, retained_environment, &roots, limits) {
             Ok(covered) => covered,
             Err(detail) => {
@@ -7925,18 +8639,39 @@ fn review_inductive_with_independent_checker(
             }
         };
 
-    match fln_checker::admit::admit_inductive(
-        &environment,
-        &candidates,
-        limits.admission,
-        limits.environment,
+    let (verdict, work_env, hydrated_bytes) = match retry_with_theorem_hydration(
+        environment,
+        projected,
+        limits,
+        |checker_env| {
+            fln_checker::admit::admit_inductive(
+                checker_env,
+                &candidates,
+                limits.admission,
+                limits.environment,
+            )
+        },
+        |verdict| match verdict {
+            CheckerInductiveVerdict::Inconclusive(stop) => stop.missing_theorem_body(),
+            _ => None,
+        },
     ) {
+        Ok(result) => result,
+        Err(detail) => {
+            return CheckerReview::no_answer(format!(
+                "on-demand theorem hydration into fln-checker failed: {detail}"
+            ))
+            .with_memory(covered_bytes, candidate_bytes);
+        }
+    };
+    let covered_bytes = covered_bytes.saturating_add(hydrated_bytes);
+    match verdict {
         CheckerInductiveVerdict::Admitted(admission) => {
             let agreement = CheckerAgreement {
                 schema: admission.schema(),
                 ground: admission.ground(),
             };
-            let mut successor = environment;
+            let mut successor = work_env;
             for candidate in candidates {
                 let member = candidate.name().clone();
                 match successor.extend(candidate, limits.environment) {
@@ -8076,7 +8811,7 @@ fn review_with_independent_checker(
         Declaration::Opaque(opaque) => vec![&opaque.base.type_, &opaque.value],
         _ => Vec::new(),
     };
-    let (environment, covered_bytes) =
+    let (projected, covered_bytes) =
         match checker_environment_covering(environment, retained_environment, &roots, limits) {
             Ok(covered) => covered,
             Err(detail) => {
@@ -8096,13 +8831,34 @@ fn review_with_independent_checker(
         _ => candidate_bytes,
     };
 
-    match fln_checker::admit::admit(&environment, &candidate, limits.admission) {
+    let (verdict, work_env, hydrated_bytes) = match retry_with_theorem_hydration(
+        environment,
+        projected,
+        limits,
+        |checker_env| fln_checker::admit::admit(checker_env, &candidate, limits.admission),
+        |verdict| match verdict {
+            CheckerVerdict::Inconclusive(stop) => stop.missing_theorem_body(),
+            _ => None,
+        },
+    ) {
+        Ok(result) => result,
+        Err(detail) => {
+            return CheckerReview::no_answer(format!(
+                "on-demand theorem hydration into fln-checker failed: {detail}"
+            ))
+            .with_memory(covered_bytes, candidate_bytes);
+        }
+    };
+    let covered_bytes = covered_bytes.saturating_add(hydrated_bytes);
+    match verdict {
         CheckerVerdict::Admitted(admission) => {
             let agreement = CheckerAgreement {
                 schema: admission.schema(),
                 ground: admission.ground(),
             };
-            match environment.extend(candidate, limits.environment) {
+            let retained_candidate = candidate.into_header_if_non_definition_body();
+            let ext_res = work_env.extend(retained_candidate, limits.environment);
+            match ext_res {
                 CheckerEnvironmentOutcome::Complete {
                     environment: successor,
                     ..
@@ -8158,6 +8914,82 @@ fn review_with_independent_checker(
     }
 }
 
+const MAX_ON_DEMAND_THEOREM_HYDRATIONS: usize = 4096;
+
+fn wire_name_to_core(wire: &fln_checker::wire::WireName) -> Option<Name> {
+    let mut name = Name::anonymous();
+    for part in wire.parts() {
+        match part {
+            fln_checker::wire::NamePart::Text(text) => name = Name::str(name, text.as_str()),
+            fln_checker::wire::NamePart::Numeric {
+                value,
+                overflowed: false,
+            } => name = Name::num(name, *value),
+            fln_checker::wire::NamePart::Numeric {
+                overflowed: true, ..
+            } => return None,
+        }
+    }
+    Some(name)
+}
+
+fn hydrate_checker_theorem(
+    source_environment: &Environment,
+    work_env: &CheckerConstantEnvironment,
+    missing: &fln_checker::wire::WireName,
+    limits: CheckerExecutionLimits,
+) -> Result<(CheckerConstantEnvironment, u64), String> {
+    let core_name = wire_name_to_core(missing)
+        .ok_or_else(|| format!("theorem name {missing:?} cannot be converted to a core Name"))?;
+    let info = source_environment
+        .find(&core_name)
+        .ok_or_else(|| format!("missing theorem {core_name:?} not found in base environment"))?;
+    let ConstantInfo::Thm(thm) = info else {
+        return Err(format!(
+            "hydration requested for non-theorem constant {core_name:?}"
+        ));
+    };
+    let (covered_env, dep_bytes) =
+        checker_environment_covering(source_environment, Some(work_env), &[&thm.value], limits)?;
+    let full_entry = checker_entry(info, limits.decode)?;
+    let entry_bytes = checker_entries_bytes(std::slice::from_ref(&full_entry));
+    let outcome = if covered_env.find(missing).is_some() {
+        covered_env.hydrate_theorem(full_entry, limits.environment)
+    } else {
+        covered_env.extend(full_entry, limits.environment)
+    };
+    match outcome {
+        CheckerEnvironmentOutcome::Complete { environment, .. } => {
+            Ok((environment, dep_bytes.saturating_add(entry_bytes)))
+        }
+        other => checker_projection_failure(other)
+            .map(|environment| (environment, dep_bytes.saturating_add(entry_bytes))),
+    }
+}
+
+fn retry_with_theorem_hydration<V>(
+    source_environment: &Environment,
+    mut work_env: CheckerConstantEnvironment,
+    limits: CheckerExecutionLimits,
+    mut run: impl FnMut(&CheckerConstantEnvironment) -> V,
+    missing_theorem: impl Fn(&V) -> Option<&fln_checker::wire::WireName>,
+) -> Result<(V, CheckerConstantEnvironment, u64), String> {
+    let mut hydrated = BTreeSet::new();
+    let mut extra_bytes = 0_u64;
+    loop {
+        let verdict = run(&work_env);
+        let Some(missing) = missing_theorem(&verdict).cloned() else {
+            return Ok((verdict, work_env, extra_bytes));
+        };
+        if hydrated.len() >= MAX_ON_DEMAND_THEOREM_HYDRATIONS || !hydrated.insert(missing.clone()) {
+            return Ok((verdict, work_env, extra_bytes));
+        }
+        let (next_env, added_bytes) =
+            hydrate_checker_theorem(source_environment, &work_env, &missing, limits)?;
+        work_env = next_env;
+        extra_bytes = extra_bytes.saturating_add(added_bytes);
+    }
+}
 /// Independent checker bounds for one facade execution.
 ///
 /// These defaults are finite and deliberately separate from K1's calibrated
@@ -8183,7 +9015,11 @@ impl Default for CheckerExecutionLimits {
         // unit bound below it would refuse inputs the byte bound admits: at
         // 1_000_000 it stopped five whole-Init frontier modules on proofs well
         // under 16 MiB.
-        let decode_bytes = 16 * 1024 * 1024;
+        // Large Mathlib/GRH proof DAGs (e.g. >2M shared App nodes) can exceed
+        // 16 MiB in SCHEMA_EXPR_DAG while remaining well within host memory;
+        // 64 MiB bounds internal projection transport without relaxing checker
+        // step, environment, or memory limits.
+        let decode_bytes = 64 * 1024 * 1024;
         Self {
             decode: CheckerDecodeBudget::new(decode_bytes, decode_bytes),
             environment: CheckerEnvironmentBudget::new(
@@ -8554,6 +9390,146 @@ mod tests {
     }
 
     #[test]
+    fn rebuilt_projection_retains_theorem_reduction_and_its_dependencies() {
+        use fln_checker::whnf::{WhnfBudget, WhnfContext, WhnfOutcome, whnf};
+        use fln_core::options::KVMap;
+        use fln_core::outcome::Outcome;
+        use fln_env::constants::{AxiomVal, ConstantVal, OpaqueVal, TheoremVal};
+        use fln_kernel::Declaration;
+
+        let options = KVMap::new();
+        let limits = super::EngineAdmissionLimits::for_stack_bytes(8 * 1024 * 1024);
+        let constant = |name| Expr::const_(Name::from_components([name]), Vec::new());
+        let base = |name, type_| ConstantVal {
+            name: Name::from_components([name]),
+            level_params: Vec::new(),
+            type_,
+        };
+        let proof = constant("recordProof");
+        let witness = constant("witness");
+        let hidden = constant("hiddenValue");
+        let declarations = [
+            Declaration::Axiom(AxiomVal {
+                base: base("P", Expr::sort(Level::zero())),
+                is_unsafe: false,
+            }),
+            Declaration::Axiom(AxiomVal {
+                base: base("witness", constant("P")),
+                is_unsafe: false,
+            }),
+            Declaration::Thm(TheoremVal {
+                base: base("recordProof", constant("P")),
+                value: witness.clone(),
+                all: vec![Name::from_components(["recordProof"])],
+            }),
+            Declaration::Opaque(OpaqueVal {
+                base: base("hiddenValue", constant("P")),
+                value: witness.clone(),
+                is_unsafe: false,
+                all: vec![Name::from_components(["hiddenValue"])],
+            }),
+        ];
+        let mut admitted = empty_admitted();
+        for declaration in declarations {
+            let result = admitted
+                .admit_declaration_unrooted(
+                    declaration,
+                    &options,
+                    limits,
+                    super::ReadingCheck::Unread,
+                )
+                .expect("both checker seats admit the fixture");
+            let Outcome::Complete(result) = result else {
+                panic!("fixture declaration did not settle");
+            };
+            admitted = result.engine;
+        }
+        let decode = |expr: &Expr| super::decode_checker_expr(expr, limits.checker.decode).unwrap();
+        let check = |term: &Expr, environment| {
+            let context = WhnfContext::new(Vec::new(), Vec::new(), environment);
+            let WhnfOutcome::Complete(result) =
+                whnf(&decode(term), &context, WhnfBudget::unlimited())
+            else {
+                panic!("fixture reduction did not settle");
+            };
+            result.term
+        };
+        let proof_name = super::decode_checker_name(
+            &Name::from_components(["recordProof"]),
+            limits.checker.decode,
+        )
+        .unwrap();
+        let witness_name =
+            super::decode_checker_name(&Name::from_components(["witness"]), limits.checker.decode)
+                .unwrap();
+        let retained = admitted.checker_environment.as_ref().unwrap();
+        assert!(
+            retained
+                .find(&proof_name)
+                .expect("recordProof retained")
+                .has_elided_theorem_body()
+        );
+        let retained_ctx = WhnfContext::new(Vec::new(), Vec::new(), retained.clone());
+        match whnf(&decode(&proof), &retained_ctx, WhnfBudget::unlimited()) {
+            WhnfOutcome::Inconclusive(stop) => {
+                assert_eq!(stop.missing_theorem_body(), Some(&proof_name));
+            }
+            other => {
+                panic!("expected MissingTheoremBody on elided retained theorem, got {other:?}")
+            }
+        }
+        let (hydrated_retained, _) = super::hydrate_checker_theorem(
+            &admitted.environment,
+            retained,
+            &proof_name,
+            limits.checker,
+        )
+        .expect("hydrate retained theorem on demand");
+        assert_eq!(check(&proof, hydrated_retained), decode(&witness));
+
+        let (cold, _) = super::checker_environment_covering(
+            &admitted.environment,
+            None,
+            &[&proof],
+            limits.checker,
+        )
+        .expect("rebuild the theorem's header projection");
+        assert!(
+            cold.find(&witness_name).is_none(),
+            "unused proof witness is deferred until hydration"
+        );
+        let cold_ctx = WhnfContext::new(Vec::new(), Vec::new(), cold.clone());
+        match whnf(&decode(&proof), &cold_ctx, WhnfBudget::unlimited()) {
+            WhnfOutcome::Inconclusive(stop) => {
+                assert_eq!(stop.missing_theorem_body(), Some(&proof_name));
+            }
+            other => panic!("expected MissingTheoremBody on elided cold theorem, got {other:?}"),
+        }
+        let (hydrated_cold, _) = super::hydrate_checker_theorem(
+            &admitted.environment,
+            &cold,
+            &proof_name,
+            limits.checker,
+        )
+        .expect("hydrate cold theorem and its dependencies on demand");
+        assert!(
+            hydrated_cold.find(&witness_name).is_some(),
+            "the hydrated proof's dependency must be present"
+        );
+        assert_eq!(check(&proof, hydrated_cold), decode(&witness));
+
+        let (opaque_only, _) = super::checker_environment_covering(
+            &admitted.environment,
+            None,
+            &[&hidden],
+            limits.checker,
+        )
+        .expect("rebuild the opaque header");
+        assert!(opaque_only.find(&witness_name).is_none());
+        assert_eq!(check(&hidden, opaque_only), decode(&hidden));
+    }
+
+    #[test]
     fn frontier_engines_shed_idle_checker_environments_preserves_env_and_kept_base() {
         let mut engines = super::FrontierEngines::new(vec![None, Some(0), Some(1), Some(0)]);
         assert_eq!(engines.base_of(1), Some(0));
@@ -8789,6 +9765,976 @@ mod tests {
                     ),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn reassemble_with_shed_checker_entries_preserves_root_and_downstream_admission() {
+        use fln_core::expr::Expr;
+        use fln_core::level::Level;
+        use fln_core::options::KVMap;
+        use fln_env::constants::{AxiomVal, ConstantInfo, ConstantVal, TheoremVal};
+        use fln_kernel::verdict::Budget;
+        use fln_olean::region::ModuleImport;
+        use fln_olean::write::{ModuleWriteInput, OleanWriteHeader, WriteBudget, encode_module};
+        use std::num::NonZeroUsize;
+
+        let n = |text: &str| Name::from_components(text.split('.'));
+        let header = OleanWriteHeader {
+            version: 2,
+            flags: 1,
+            lean_version: fln_olean::format::PIN_TAG.trim_start_matches('v'),
+            githash: fln_olean::format::PIN_COMMIT,
+            base_addr: 0x20_000,
+        };
+        let prop = Expr::sort(Level::zero());
+        let p_const = Expr::const_(n("Shed.P"), Vec::new());
+        let p_proof = Expr::const_(n("Shed.hp"), Vec::new());
+        let mod_a = encode_module(
+            ModuleWriteInput {
+                is_module: false,
+                imports: &[],
+                constants: &[
+                    ConstantInfo::Axiom(AxiomVal {
+                        base: ConstantVal {
+                            name: n("Shed.P"),
+                            level_params: Vec::new(),
+                            type_: prop,
+                        },
+                        is_unsafe: false,
+                    }),
+                    ConstantInfo::Axiom(AxiomVal {
+                        base: ConstantVal {
+                            name: n("Shed.hp"),
+                            level_params: Vec::new(),
+                            type_: p_const.clone(),
+                        },
+                        is_unsafe: false,
+                    }),
+                ],
+                extra_const_names: &[],
+            },
+            header,
+            WriteBudget::default(),
+        )
+        .expect("encode Shed.A")
+        .bytes;
+        let mod_b = encode_module(
+            ModuleWriteInput {
+                is_module: false,
+                imports: &[ModuleImport {
+                    module: n("Shed.A"),
+                    import_all: false,
+                    is_exported: true,
+                    is_meta: false,
+                }],
+                constants: &[ConstantInfo::Thm(TheoremVal {
+                    base: ConstantVal {
+                        name: n("Shed.tb"),
+                        level_params: Vec::new(),
+                        type_: p_const.clone(),
+                    },
+                    value: p_proof,
+                    all: vec![n("Shed.tb")],
+                })],
+                extra_const_names: &[],
+            },
+            header,
+            WriteBudget::default(),
+        )
+        .expect("encode Shed.B")
+        .bytes;
+        let name_a = n("Shed.A");
+        let name_b = n("Shed.B");
+        let inputs = [
+            super::OleanModuleInput {
+                name: &name_a,
+                artifact: &mod_a,
+                server_artifact: None,
+                private_artifact: None,
+            },
+            super::OleanModuleInput {
+                name: &name_b,
+                artifact: &mod_b,
+                server_artifact: None,
+                private_artifact: None,
+            },
+        ];
+        let total_bytes = mod_a.len() + mod_b.len();
+        let budget = Budget::for_stack_bytes(2 * 1024 * 1024);
+        let limits = super::OleanCheckLimits::new(total_bytes, budget);
+        let options = KVMap::new();
+        let jobs = super::OleanFrontierJobs {
+            threads: NonZeroUsize::new(2).unwrap(),
+            worker_stack_bytes: 8 * 1024 * 1024,
+        };
+        let admitted = empty_admitted();
+        let ordered = admitted
+            .decode_olean_module_set(&inputs, limits, super::CheckerReading::Read, jobs)
+            .expect("decode set");
+        let names: Vec<Name> = ordered.iter().map(|(name, _)| name.clone()).collect();
+        let scheduled = admitted
+            .schedule_olean_module_set(ordered, &options, limits, jobs, None, &mut None)
+            .expect("schedule")
+            .into_complete()
+            .expect("complete");
+        let full = admitted
+            .reassemble_olean_module_set(names.clone(), scheduled, true, &options, limits)
+            .expect("full reassembly");
+
+        let ordered_shed = admitted
+            .decode_olean_module_set(&inputs, limits, super::CheckerReading::Read, jobs)
+            .expect("decode set");
+        let mut scheduled_shed = admitted
+            .schedule_olean_module_set(ordered_shed, &options, limits, jobs, None, &mut None)
+            .expect("schedule")
+            .into_complete()
+            .expect("complete");
+        for item in &mut scheduled_shed {
+            item.checker_entries = None;
+        }
+        let shed = admitted
+            .reassemble_olean_module_set(names, scheduled_shed, true, &options, limits)
+            .expect("shed reassembly");
+
+        assert_eq!(shed.base_logical_root, full.base_logical_root);
+        assert_eq!(shed.result_logical_root, full.result_logical_root);
+        assert!(shed.engine.environment == full.engine.environment);
+        assert!(shed.engine.checker_environment.is_none());
+
+        let followup = super::Declaration::Thm(TheoremVal {
+            base: ConstantVal {
+                name: n("Shed.tc"),
+                level_params: Vec::new(),
+                type_: p_const,
+            },
+            value: Expr::const_(n("Shed.tb"), Vec::new()),
+            all: vec![n("Shed.tc")],
+        });
+        let after = shed
+            .engine
+            .admit_declaration(followup, &options, limits.admission)
+            .expect("admit after shed")
+            .into_complete()
+            .expect("complete downstream admission");
+        assert!(after.engine.environment.contains(&n("Shed.tc")));
+    }
+
+    #[test]
+    fn scheduled_on_demand_decode_matches_serial_and_handles_refusals() {
+        use fln_core::expr::Expr;
+        use fln_core::level::Level;
+        use fln_core::options::KVMap;
+        use fln_env::constants::{AxiomVal, ConstantInfo, ConstantVal, TheoremVal};
+        use fln_kernel::verdict::Budget;
+        use fln_olean::region::ModuleImport;
+        use fln_olean::write::{ModuleWriteInput, OleanWriteHeader, WriteBudget, encode_module};
+        use std::num::NonZeroUsize;
+
+        let n = |text: &str| Name::from_components(text.split('.'));
+        let header = OleanWriteHeader {
+            version: 2,
+            flags: 1,
+            lean_version: fln_olean::format::PIN_TAG.trim_start_matches('v'),
+            githash: fln_olean::format::PIN_COMMIT,
+            base_addr: 0x20_000,
+        };
+        let prop = Expr::sort(Level::zero());
+        let p_const = Expr::const_(n("OnDemand.P"), Vec::new());
+        let p_proof = Expr::const_(n("OnDemand.p"), Vec::new());
+
+        let encode = |imports: &[&str], constants: &[ConstantInfo]| -> Vec<u8> {
+            let imports: Vec<ModuleImport> = imports
+                .iter()
+                .map(|m| ModuleImport {
+                    module: n(m),
+                    import_all: false,
+                    is_exported: true,
+                    is_meta: false,
+                })
+                .collect();
+            encode_module(
+                ModuleWriteInput {
+                    is_module: false,
+                    imports: &imports,
+                    constants,
+                    extra_const_names: &[],
+                },
+                header,
+                WriteBudget::default(),
+            )
+            .expect("encode fixture module")
+            .bytes
+        };
+
+        let mod_a = encode(
+            &[],
+            &[
+                ConstantInfo::Axiom(AxiomVal {
+                    base: ConstantVal {
+                        name: n("OnDemand.P"),
+                        level_params: Vec::new(),
+                        type_: prop,
+                    },
+                    is_unsafe: false,
+                }),
+                ConstantInfo::Axiom(AxiomVal {
+                    base: ConstantVal {
+                        name: n("OnDemand.p"),
+                        level_params: Vec::new(),
+                        type_: p_const.clone(),
+                    },
+                    is_unsafe: false,
+                }),
+            ],
+        );
+        let mod_b = encode(
+            &["OnDemand.A"],
+            &[ConstantInfo::Thm(TheoremVal {
+                base: ConstantVal {
+                    name: n("OnDemand.tb"),
+                    level_params: Vec::new(),
+                    type_: p_const.clone(),
+                },
+                value: p_proof.clone(),
+                all: vec![n("OnDemand.tb")],
+            })],
+        );
+        let mod_c = encode(
+            &["OnDemand.A"],
+            &[ConstantInfo::Thm(TheoremVal {
+                base: ConstantVal {
+                    name: n("OnDemand.tc"),
+                    level_params: Vec::new(),
+                    type_: p_const.clone(),
+                },
+                value: p_proof,
+                all: vec![n("OnDemand.tc")],
+            })],
+        );
+        let mod_d = encode(
+            &["OnDemand.B", "OnDemand.C"],
+            &[ConstantInfo::Thm(TheoremVal {
+                base: ConstantVal {
+                    name: n("OnDemand.td"),
+                    level_params: Vec::new(),
+                    type_: p_const,
+                },
+                value: Expr::const_(n("OnDemand.tb"), Vec::new()),
+                all: vec![n("OnDemand.td")],
+            })],
+        );
+
+        let name_a = n("OnDemand.A");
+        let name_b = n("OnDemand.B");
+        let name_c = n("OnDemand.C");
+        let name_d = n("OnDemand.D");
+        let inputs = [
+            super::OleanModuleInput {
+                name: &name_d,
+                artifact: &mod_d,
+                server_artifact: None,
+                private_artifact: None,
+            },
+            super::OleanModuleInput {
+                name: &name_c,
+                artifact: &mod_c,
+                server_artifact: None,
+                private_artifact: None,
+            },
+            super::OleanModuleInput {
+                name: &name_b,
+                artifact: &mod_b,
+                server_artifact: None,
+                private_artifact: None,
+            },
+            super::OleanModuleInput {
+                name: &name_a,
+                artifact: &mod_a,
+                server_artifact: None,
+                private_artifact: None,
+            },
+        ];
+        let total_bytes = mod_a.len() + mod_b.len() + mod_c.len() + mod_d.len();
+        let limits =
+            super::OleanCheckLimits::new(total_bytes, Budget::for_stack_bytes(2 * 1024 * 1024));
+        let options = KVMap::new();
+        let admitted = empty_admitted();
+        let serial = admitted
+            .check_olean_modules(&inputs, &options, limits)
+            .expect("serial check")
+            .into_complete()
+            .expect("serial complete");
+        for threads in [2_usize, 3] {
+            let jobs = super::OleanFrontierJobs {
+                threads: NonZeroUsize::new(threads).unwrap(),
+                worker_stack_bytes: 8 * 1024 * 1024,
+            };
+            let scheduled = admitted
+                .check_olean_modules_scheduled(&inputs, &options, limits, jobs, None)
+                .expect("scheduled check")
+                .into_complete()
+                .expect("scheduled complete");
+            assert_eq!(scheduled.base_logical_root, serial.base_logical_root);
+            assert_eq!(scheduled.result_logical_root, serial.result_logical_root);
+            assert!(scheduled.engine.environment == serial.engine.environment);
+            assert_eq!(scheduled.modules.len(), serial.modules.len());
+            for (lhs, rhs) in scheduled.modules.iter().zip(&serial.modules) {
+                assert_eq!(lhs.name, rhs.name);
+                assert_eq!(lhs.base_logical_root, rhs.base_logical_root);
+                assert_eq!(lhs.result_logical_root, rhs.result_logical_root);
+                assert_eq!(lhs.declarations, rhs.declarations);
+            }
+        }
+
+        // Missing import refusal matches serial upfront.
+        let jobs = super::OleanFrontierJobs {
+            threads: NonZeroUsize::new(2).unwrap(),
+            worker_stack_bytes: 8 * 1024 * 1024,
+        };
+        let without_a = &inputs[..3];
+        assert!(matches!(
+            admitted.check_olean_modules_scheduled(without_a, &options, limits, jobs, None),
+            Err(super::OleanCheckError::MissingModuleImports { .. })
+        ));
+
+        // Bad magic refusal matches serial upfront.
+        let mut bad_c = mod_c.clone();
+        bad_c[0] ^= u8::MAX;
+        let bad_inputs = [
+            inputs[0],
+            super::OleanModuleInput {
+                name: &name_c,
+                artifact: &bad_c,
+                server_artifact: None,
+                private_artifact: None,
+            },
+            inputs[2],
+            inputs[3],
+        ];
+        assert!(matches!(
+            admitted.check_olean_modules_scheduled(&bad_inputs, &options, limits, jobs, None),
+            Err(super::OleanCheckError::ModuleDecode { .. })
+        ));
+    }
+
+    #[test]
+    fn batch_checker_environment_shedding_matches_untrimmed_and_avoids_thrash() {
+        use fln_core::expr::Expr;
+        use fln_core::level::Level;
+        use fln_core::name::Name;
+        use fln_core::options::KVMap;
+        use fln_env::constants::{AxiomVal, ConstantVal, TheoremVal};
+        use fln_kernel::verdict::Budget;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let n = |s: &str| Name::from_components(s.split('.'));
+        let gib: u64 = 1024 * 1024 * 1024;
+        let limit = 30 * gib;
+
+        assert!(!super::should_shed_batch_checker_environment(
+            super::FrontierMemorySample {
+                rss_bytes: 17 * gib,
+                limit_bytes: Some(limit),
+            },
+            10 * gib,
+        ));
+        assert!(!super::should_shed_batch_checker_environment(
+            super::FrontierMemorySample {
+                rss_bytes: 19 * gib,
+                limit_bytes: Some(limit),
+            },
+            512 * 1024 * 1024,
+        ));
+        assert!(super::should_shed_batch_checker_environment(
+            super::FrontierMemorySample {
+                rss_bytes: 19 * gib,
+                limit_bytes: Some(limit),
+            },
+            limit / 32,
+        ));
+        assert!(super::should_shed_batch_checker_environment(
+            super::FrontierMemorySample {
+                rss_bytes: 23 * gib,
+                limit_bytes: Some(limit),
+            },
+            256 * 1024 * 1024,
+        ));
+        assert!(!super::should_shed_batch_checker_environment(
+            super::FrontierMemorySample {
+                rss_bytes: 25 * gib,
+                limit_bytes: None,
+            },
+            10 * gib,
+        ));
+        assert!(super::should_shed_batch_checker_environment(
+            super::FrontierMemorySample {
+                rss_bytes: 1,
+                limit_bytes: Some(1),
+            },
+            0,
+        ));
+
+        struct CountingMemory {
+            sample: super::FrontierMemorySample,
+            calls: AtomicUsize,
+        }
+        impl super::FrontierMemorySource for CountingMemory {
+            fn sample(&self) -> super::FrontierMemorySample {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.sample
+            }
+        }
+
+        let prop = Expr::sort(Level::zero());
+        let p_name = n("BatchShed.P");
+        let p_const = Expr::const_(p_name.clone(), Vec::new());
+        let declarations = vec![
+            super::Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("BatchShed.unrelated"),
+                    level_params: Vec::new(),
+                    type_: prop.clone(),
+                },
+                is_unsafe: false,
+            }),
+            super::Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: p_name,
+                    level_params: Vec::new(),
+                    type_: prop,
+                },
+                is_unsafe: false,
+            }),
+            super::Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("BatchShed.p"),
+                    level_params: Vec::new(),
+                    type_: p_const.clone(),
+                },
+                is_unsafe: false,
+            }),
+            super::Declaration::Thm(TheoremVal {
+                base: ConstantVal {
+                    name: n("BatchShed.t1"),
+                    level_params: Vec::new(),
+                    type_: p_const.clone(),
+                },
+                value: Expr::const_(n("BatchShed.p"), Vec::new()),
+                all: vec![n("BatchShed.t1")],
+            }),
+            super::Declaration::Thm(TheoremVal {
+                base: ConstantVal {
+                    name: n("BatchShed.t2"),
+                    level_params: Vec::new(),
+                    type_: p_const,
+                },
+                value: Expr::const_(n("BatchShed.t1"), Vec::new()),
+                all: vec![n("BatchShed.t2")],
+            }),
+        ];
+
+        let admitted = empty_admitted();
+        let options = KVMap::new();
+        let limits = super::EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024))
+            .with_policy(super::VerificationPolicy::Release);
+        let relaxed = CountingMemory {
+            sample: super::FrontierMemorySample {
+                rss_bytes: 0,
+                limit_bytes: Some(limit),
+            },
+            calls: AtomicUsize::new(0),
+        };
+        let pressured = CountingMemory {
+            sample: super::FrontierMemorySample {
+                rss_bytes: 1,
+                limit_bytes: Some(1),
+            },
+            calls: AtomicUsize::new(0),
+        };
+
+        let mut relaxed_bytes = 0_u64;
+        let mut relaxed_progress = Vec::new();
+        let (relaxed_engine, relaxed_outcomes) = admitted
+            .admit_declarations_unrooted_measured_with_hooks(
+                declarations.clone().into_iter(),
+                &options,
+                limits,
+                super::ReadingCheck::Unread,
+                &mut relaxed_bytes,
+                super::BatchAdmissionHooks {
+                    memory: &relaxed,
+                    on_start: Some(&mut |index, total| relaxed_progress.push((index, total))),
+                },
+            )
+            .expect("relaxed batch")
+            .into_complete()
+            .expect("relaxed complete");
+
+        let mut pressured_bytes = 0_u64;
+        let mut pressured_progress = Vec::new();
+        let (pressured_engine, pressured_outcomes) = admitted
+            .admit_declarations_unrooted_measured_with_hooks(
+                declarations.into_iter(),
+                &options,
+                limits,
+                super::ReadingCheck::Unread,
+                &mut pressured_bytes,
+                super::BatchAdmissionHooks {
+                    memory: &pressured,
+                    on_start: Some(&mut |index, total| pressured_progress.push((index, total))),
+                },
+            )
+            .expect("pressured batch")
+            .into_complete()
+            .expect("pressured complete");
+
+        assert!(pressured.calls.load(Ordering::Relaxed) >= 1);
+        assert!(pressured_bytes > 0);
+        assert_eq!(
+            relaxed_engine
+                .checker_environment
+                .as_ref()
+                .expect("relaxed checker env")
+                .len(),
+            5
+        );
+        let pressured_env = pressured_engine
+            .checker_environment
+            .as_ref()
+            .expect("pressured checker env");
+        assert_eq!(pressured_env.len(), 4);
+        let unrelated_wire =
+            super::decode_checker_name(&n("BatchShed.unrelated"), limits.checker.decode)
+                .expect("encode BatchShed.unrelated");
+        let t1_wire = super::decode_checker_name(&n("BatchShed.t1"), limits.checker.decode)
+            .expect("encode BatchShed.t1");
+        assert!(pressured_env.find(&unrelated_wire).is_none());
+        assert!(
+            pressured_env
+                .find(&t1_wire)
+                .expect("t1 retained as elided theorem header")
+                .has_elided_theorem_body()
+        );
+        assert_eq!(pressured_progress, relaxed_progress);
+        assert!(pressured_engine.environment == relaxed_engine.environment);
+        assert_eq!(pressured_outcomes.len(), relaxed_outcomes.len());
+        for (lhs, rhs) in pressured_outcomes.iter().zip(&relaxed_outcomes) {
+            assert_eq!(lhs.checker, rhs.checker);
+            assert_eq!(lhs.policy_decision, rhs.policy_decision);
+            assert_eq!(lhs.k1_step_floor, rhs.k1_step_floor);
+        }
+    }
+
+    #[test]
+    fn reassemble_parallel_roots_match_serial_and_budget_omits_optional_cache() {
+        use fln_core::expr::Expr;
+        use fln_core::level::Level;
+        use fln_core::options::KVMap;
+        use fln_env::constants::{AxiomVal, ConstantInfo, ConstantVal, TheoremVal};
+        use fln_kernel::verdict::Budget;
+        use fln_olean::region::ModuleImport;
+        use fln_olean::write::{ModuleWriteInput, OleanWriteHeader, WriteBudget, encode_module};
+        use std::num::NonZeroUsize;
+
+        let n = |text: &str| Name::from_components(text.split('.'));
+        let header = OleanWriteHeader {
+            version: 2,
+            flags: 1,
+            lean_version: fln_olean::format::PIN_TAG.trim_start_matches('v'),
+            githash: fln_olean::format::PIN_COMMIT,
+            base_addr: 0x20_000,
+        };
+        let prop = Expr::sort(Level::zero());
+        let p_const = Expr::const_(n("ParReasm.P"), Vec::new());
+        let p_proof = Expr::const_(n("ParReasm.hp"), Vec::new());
+        let mod_a = encode_module(
+            ModuleWriteInput {
+                is_module: false,
+                imports: &[],
+                constants: &[
+                    ConstantInfo::Axiom(AxiomVal {
+                        base: ConstantVal {
+                            name: n("ParReasm.P"),
+                            level_params: Vec::new(),
+                            type_: prop,
+                        },
+                        is_unsafe: false,
+                    }),
+                    ConstantInfo::Axiom(AxiomVal {
+                        base: ConstantVal {
+                            name: n("ParReasm.hp"),
+                            level_params: Vec::new(),
+                            type_: p_const.clone(),
+                        },
+                        is_unsafe: false,
+                    }),
+                ],
+                extra_const_names: &[],
+            },
+            header,
+            WriteBudget::default(),
+        )
+        .expect("encode ParReasm.A")
+        .bytes;
+        let mod_b = encode_module(
+            ModuleWriteInput {
+                is_module: false,
+                imports: &[ModuleImport {
+                    module: n("ParReasm.A"),
+                    import_all: false,
+                    is_exported: true,
+                    is_meta: false,
+                }],
+                constants: &[ConstantInfo::Thm(TheoremVal {
+                    base: ConstantVal {
+                        name: n("ParReasm.t1"),
+                        level_params: Vec::new(),
+                        type_: p_const.clone(),
+                    },
+                    value: p_proof,
+                    all: vec![n("ParReasm.t1")],
+                })],
+                extra_const_names: &[],
+            },
+            header,
+            WriteBudget::default(),
+        )
+        .expect("encode ParReasm.B")
+        .bytes;
+        let mod_c = encode_module(
+            ModuleWriteInput {
+                is_module: false,
+                imports: &[ModuleImport {
+                    module: n("ParReasm.B"),
+                    import_all: false,
+                    is_exported: true,
+                    is_meta: false,
+                }],
+                constants: &[ConstantInfo::Thm(TheoremVal {
+                    base: ConstantVal {
+                        name: n("ParReasm.t2"),
+                        level_params: Vec::new(),
+                        type_: p_const,
+                    },
+                    value: Expr::const_(n("ParReasm.t1"), Vec::new()),
+                    all: vec![n("ParReasm.t2")],
+                })],
+                extra_const_names: &[],
+            },
+            header,
+            WriteBudget::default(),
+        )
+        .expect("encode ParReasm.C")
+        .bytes;
+
+        let (na, nb, nc) = (n("ParReasm.A"), n("ParReasm.B"), n("ParReasm.C"));
+        let inputs = [
+            super::OleanModuleInput {
+                name: &na,
+                artifact: &mod_a,
+                server_artifact: None,
+                private_artifact: None,
+            },
+            super::OleanModuleInput {
+                name: &nb,
+                artifact: &mod_b,
+                server_artifact: None,
+                private_artifact: None,
+            },
+            super::OleanModuleInput {
+                name: &nc,
+                artifact: &mod_c,
+                server_artifact: None,
+                private_artifact: None,
+            },
+        ];
+        let total_bytes = mod_a.len() + mod_b.len() + mod_c.len();
+        let limits =
+            super::OleanCheckLimits::new(total_bytes, Budget::for_stack_bytes(2 * 1024 * 1024));
+        let options = KVMap::new();
+        let jobs = super::OleanFrontierJobs {
+            threads: NonZeroUsize::new(2).unwrap(),
+            worker_stack_bytes: 8 * 1024 * 1024,
+        };
+        let admitted = empty_admitted();
+        let serial = admitted
+            .check_olean_modules(&inputs, &options, limits)
+            .expect("serial")
+            .into_complete()
+            .expect("serial complete");
+        let parallel = admitted
+            .check_olean_modules_scheduled(&inputs, &options, limits, jobs, None)
+            .expect("parallel")
+            .into_complete()
+            .expect("parallel complete");
+        assert_eq!(parallel.base_logical_root, serial.base_logical_root);
+        assert_eq!(parallel.result_logical_root, serial.result_logical_root);
+        assert_eq!(parallel.modules.len(), serial.modules.len());
+        for (p, s) in parallel.modules.iter().zip(&serial.modules) {
+            assert_eq!(p.name, s.name);
+            assert_eq!(p.base_logical_root, s.base_logical_root);
+            assert_eq!(p.result_logical_root, s.result_logical_root);
+        }
+
+        // Tightening the optional retained checker environment budget omits the
+        // optional cache cleanly instead of failing with InternalInvariant.
+        let ordered = admitted
+            .decode_olean_module_set(&inputs, limits, super::CheckerReading::Read, jobs)
+            .expect("decode");
+        let names: Vec<Name> = ordered.iter().map(|(name, _)| name.clone()).collect();
+        let scheduled = admitted
+            .schedule_olean_module_set(ordered, &options, limits, jobs, None, &mut None)
+            .expect("schedule")
+            .into_complete()
+            .expect("complete");
+        let mut tight_limits = limits;
+        tight_limits.admission.checker.environment.max_constants = 2;
+        let omitted = admitted
+            .reassemble_olean_module_set(names, scheduled, true, &options, tight_limits)
+            .expect("tight optional cache budget must omit cache cleanly");
+        assert!(omitted.engine.checker_environment.is_none());
+        assert_eq!(omitted.result_logical_root, serial.result_logical_root);
+    }
+
+    #[test]
+    fn elided_theorem_proof_irrelevance_skips_hydration_on_application_domain() {
+        use fln_core::expr::{BinderInfo, Expr};
+        use fln_core::level::Level;
+        use fln_core::options::KVMap;
+        use fln_core::outcome::Outcome;
+        use fln_env::constants::{AxiomVal, ConstantVal, TheoremVal};
+        use fln_kernel::Declaration;
+
+        let n = |text: &str| Name::from_components(text.split('.'));
+        let prop = Expr::sort(Level::zero());
+        let p = Expr::const_(n("ElidedIrrel.P"), Vec::new());
+        let witness = Expr::const_(n("ElidedIrrel.witness"), Vec::new());
+        let f_type = Expr::forall_e(
+            Name::from_components(["_"]),
+            p.clone(),
+            prop.clone(),
+            BinderInfo::Default,
+        );
+        let fam = Expr::const_(n("ElidedIrrel.F"), Vec::new());
+        let p1 = Expr::const_(n("ElidedIrrel.p1"), Vec::new());
+        let p2 = Expr::const_(n("ElidedIrrel.p2"), Vec::new());
+        let fp1 = Expr::app(fam.clone(), p1);
+        let fp2 = Expr::app(fam, p2);
+        let f = Expr::const_(n("ElidedIrrel.f"), Vec::new());
+        let x = Expr::const_(n("ElidedIrrel.x"), Vec::new());
+
+        let limits = super::EngineAdmissionLimits::for_stack_bytes(8 * 1024 * 1024);
+        let options = KVMap::new();
+        let mut admitted = empty_admitted();
+        for decl in [
+            Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("ElidedIrrel.P"),
+                    level_params: Vec::new(),
+                    type_: prop,
+                },
+                is_unsafe: false,
+            }),
+            Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("ElidedIrrel.witness"),
+                    level_params: Vec::new(),
+                    type_: p.clone(),
+                },
+                is_unsafe: false,
+            }),
+            Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("ElidedIrrel.F"),
+                    level_params: Vec::new(),
+                    type_: f_type,
+                },
+                is_unsafe: false,
+            }),
+            Declaration::Thm(TheoremVal {
+                base: ConstantVal {
+                    name: n("ElidedIrrel.p1"),
+                    level_params: Vec::new(),
+                    type_: p.clone(),
+                },
+                value: witness.clone(),
+                all: vec![n("ElidedIrrel.p1")],
+            }),
+            Declaration::Thm(TheoremVal {
+                base: ConstantVal {
+                    name: n("ElidedIrrel.p2"),
+                    level_params: Vec::new(),
+                    type_: p.clone(),
+                },
+                value: witness,
+                all: vec![n("ElidedIrrel.p2")],
+            }),
+            Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("ElidedIrrel.f"),
+                    level_params: Vec::new(),
+                    type_: Expr::forall_e(
+                        Name::from_components(["_"]),
+                        fp1,
+                        p.clone(),
+                        BinderInfo::Default,
+                    ),
+                },
+                is_unsafe: false,
+            }),
+            Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("ElidedIrrel.x"),
+                    level_params: Vec::new(),
+                    type_: fp2,
+                },
+                is_unsafe: false,
+            }),
+        ] {
+            let Outcome::Complete(result) = admitted
+                .admit_declaration_unrooted(decl, &options, limits, super::ReadingCheck::Unread)
+                .expect("fixture declaration admitted")
+            else {
+                panic!("fixture declaration did not settle");
+            };
+            admitted = result.engine;
+        }
+
+        let use_f = Declaration::Thm(TheoremVal {
+            base: ConstantVal {
+                name: n("ElidedIrrel.use_f"),
+                level_params: Vec::new(),
+                type_: p,
+            },
+            value: Expr::app(f, x),
+            all: vec![n("ElidedIrrel.use_f")],
+        });
+        let Outcome::Complete(result) = admitted
+            .admit_declaration_unrooted(use_f, &options, limits, super::ReadingCheck::Unread)
+            .expect("use_f admitted")
+        else {
+            panic!("use_f did not settle");
+        };
+        assert!(result.checker.is_some());
+        let retained = result
+            .engine
+            .checker_environment
+            .as_ref()
+            .expect("retained checker env");
+        let p1_wire = super::decode_checker_name(&n("ElidedIrrel.p1"), limits.checker.decode)
+            .expect("p1 wire");
+        let p2_wire = super::decode_checker_name(&n("ElidedIrrel.p2"), limits.checker.decode)
+            .expect("p2 wire");
+        assert!(
+            retained
+                .find(&p1_wire)
+                .expect("p1 retained")
+                .has_elided_theorem_body(),
+            "proof irrelevance must settle F p2 == F p1 without hydrating p1"
+        );
+        assert!(
+            retained
+                .find(&p2_wire)
+                .expect("p2 retained")
+                .has_elided_theorem_body(),
+            "proof irrelevance must settle F p2 == F p1 without hydrating p2"
+        );
+    }
+
+    #[test]
+    fn retry_with_theorem_hydration_handles_more_than_64_theorems() {
+        use fln_core::expr::Expr;
+        use fln_core::level::Level;
+        use fln_core::options::KVMap;
+        use fln_core::outcome::Outcome;
+        use fln_env::constants::{AxiomVal, ConstantVal, TheoremVal};
+        use fln_kernel::Declaration;
+
+        let n = |text: &str| Name::from_components(text.split('.'));
+        let prop = Expr::sort(Level::zero());
+        let p = Expr::const_(n("ManyHydrate.P"), Vec::new());
+        let witness = Expr::const_(n("ManyHydrate.witness"), Vec::new());
+        let limits = super::EngineAdmissionLimits::for_stack_bytes(8 * 1024 * 1024);
+        let options = KVMap::new();
+        let mut admitted = empty_admitted();
+        for decl in [
+            Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("ManyHydrate.P"),
+                    level_params: Vec::new(),
+                    type_: prop,
+                },
+                is_unsafe: false,
+            }),
+            Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("ManyHydrate.witness"),
+                    level_params: Vec::new(),
+                    type_: p.clone(),
+                },
+                is_unsafe: false,
+            }),
+        ] {
+            let Outcome::Complete(result) = admitted
+                .admit_declaration_unrooted(decl, &options, limits, super::ReadingCheck::Unread)
+                .expect("base axiom admitted")
+            else {
+                panic!("base axiom did not settle");
+            };
+            admitted = result.engine;
+        }
+        let mut wire_names = Vec::new();
+        for idx in 0..70_usize {
+            let name = n(&format!("ManyHydrate.t{idx}"));
+            let decl = Declaration::Thm(TheoremVal {
+                base: ConstantVal {
+                    name: name.clone(),
+                    level_params: Vec::new(),
+                    type_: p.clone(),
+                },
+                value: witness.clone(),
+                all: vec![name.clone()],
+            });
+            let Outcome::Complete(result) = admitted
+                .admit_declaration_unrooted(decl, &options, limits, super::ReadingCheck::Unread)
+                .expect("theorem admitted")
+            else {
+                panic!("theorem did not settle");
+            };
+            admitted = result.engine;
+            wire_names.push(
+                super::decode_checker_name(&name, limits.checker.decode).expect("theorem wire"),
+            );
+        }
+        let initial = admitted
+            .checker_environment
+            .clone()
+            .expect("retained checker env");
+        let (done, final_env, _) = super::retry_with_theorem_hydration(
+            &admitted.environment,
+            initial,
+            limits.checker,
+            |env| {
+                wire_names
+                    .iter()
+                    .find(|wire| env.find(wire).is_none_or(|c| c.has_elided_theorem_body()))
+                    .cloned()
+            },
+            |missing| missing.as_ref(),
+        )
+        .expect("hydration loop completes");
+        assert!(
+            done.is_none(),
+            "all 70 theorems must hydrate without hitting cap"
+        );
+        for wire in &wire_names {
+            assert!(
+                !final_env
+                    .find(wire)
+                    .expect("hydrated theorem present")
+                    .has_elided_theorem_body()
+            );
         }
     }
 }

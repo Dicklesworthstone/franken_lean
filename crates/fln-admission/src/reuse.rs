@@ -1172,7 +1172,7 @@ impl ComposedModuleContext {
                 decoded: checked.decoded,
                 declarations: checked.declarations,
                 closure_digests,
-                checker_entries,
+                checker_entries: Some(checker_entries),
             },
             engine,
             record,
@@ -1598,6 +1598,7 @@ impl Admitted {
                     base,
                     closure,
                     retain: true,
+                    retain_checker_entries: true,
                 };
                 let engine = self.frontier_closure_engine(&job)?;
                 let decoded = job.artifact;

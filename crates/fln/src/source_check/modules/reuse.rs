@@ -42,11 +42,18 @@ impl Engine {
         posture: ImportPostureRequest<'_>,
         cancellation: Option<&dyn CancellationProbe>,
     ) -> ImportResult<Outcome<(SourceOleanImport, ImportPostureReport)>> {
-        let host = match SourceImportHost::prepare(self, modules, roots, limits, cancellation)? {
+        let mut host = match SourceImportHost::prepare(self, modules, roots, limits, cancellation)?
+        {
             Outcome::Complete(host) => host,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
+        if matches!(
+            &posture,
+            ImportPostureRequest::Recheck | ImportPostureRequest::ReuseUnavailable(_)
+        ) {
+            host.release_prepared();
+        }
         self.admitted().import_olean_modules_with_posture(
             &host,
             modules,
