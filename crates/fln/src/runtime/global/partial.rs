@@ -440,6 +440,7 @@ impl Preparation<'_> {
         Ok(())
     }
 
+    #[allow(clippy::boxed_local)]
     pub(in crate::runtime) fn finish_partial_stage(
         &mut self,
         plan: Box<PartialCallPlan>,

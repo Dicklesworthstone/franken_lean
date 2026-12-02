@@ -4,7 +4,7 @@
 //! `Name.Internal.Meta.toString` used by `mkIdent` / `mkCIdent`. This is not
 //! the unescaped diagnostic display form and does not consult parser tokens.
 
-use super::{Name, Repr};
+use super::{Name, NameKind, NameNode};
 
 /// A spelling cannot silently replace a lost numeric component or exceed its
 /// caller's output budget. Neither condition is a successful partial spelling.
@@ -22,24 +22,23 @@ pub enum NameRenderError {
 /// escaping for the whole name. Walking both the name and its output is bounded
 /// and iterative, so a deep input does not consume the host call stack.
 pub fn to_identifier_string(name: &Name, max_bytes: usize) -> Result<String, NameRenderError> {
-    let mut parts = Vec::new();
-    let mut cursor = name;
+    let mut parts: Vec<&NameNode> = Vec::new();
+    let mut cursor = name.0.as_deref();
     let mut last_string = None;
-    while !cursor.is_anonymous() {
-        match &cursor.0 {
-            Repr::Str(node) => {
-                last_string.get_or_insert(node.component.as_str());
-                parts.push(cursor);
-                cursor = &node.pre;
+    while let Some(node) = cursor {
+        match &node.kind {
+            NameKind::Str(component) => {
+                last_string.get_or_insert(component.as_ref());
+                parts.push(node);
+                cursor = node.pre.0.as_deref();
             }
-            Repr::Num(node) => {
-                if node.overflowed {
+            NameKind::Num { overflowed, .. } => {
+                if *overflowed {
                     return Err(NameRenderError::OverflowedComponent);
                 }
-                parts.push(cursor);
-                cursor = &node.pre;
+                parts.push(node);
+                cursor = node.pre.0.as_deref();
             }
-            Repr::Anonymous => unreachable!("the loop excludes anonymous"),
         }
         // Every component contributes at least one byte, including its
         // separator (except a single empty component, which renders as «»).
@@ -50,11 +49,11 @@ pub fn to_identifier_string(name: &Name, max_bytes: usize) -> Result<String, Nam
             });
         }
     }
-    let pseudo = parts.last().is_some_and(|root| match &root.0 {
-        Repr::Str(node) => {
-            node.component.starts_with('#')
-                || node.component.starts_with('?')
-                || (parts.len() == 1 && node.component == "_")
+    let pseudo = parts.last().is_some_and(|root| match &root.kind {
+        NameKind::Str(component) => {
+            component.starts_with('#')
+                || component.starts_with('?')
+                || (parts.len() == 1 && component.as_ref() == "_")
         }
         _ => false,
     });
@@ -69,9 +68,8 @@ pub fn to_identifier_string(name: &Name, max_bytes: usize) -> Result<String, Nam
         if index > 0 {
             append_bounded(&mut result, ".", max_bytes)?;
         }
-        match &part.0 {
-            Repr::Str(node) => {
-                let text = &node.component;
+        match &part.kind {
+            NameKind::Str(text) => {
                 let mut chars = text.chars();
                 let plain = chars.next().is_some_and(is_id_first) && chars.all(is_id_rest);
                 let quote = escape && !plain && !text.contains(ID_END_ESCAPE);
@@ -83,10 +81,9 @@ pub fn to_identifier_string(name: &Name, max_bytes: usize) -> Result<String, Nam
                     append_bounded(&mut result, "»", max_bytes)?;
                 }
             }
-            Repr::Num(node) => {
-                append_bounded(&mut result, &node.component.to_string(), max_bytes)?;
+            NameKind::Num { component, .. } => {
+                append_bounded(&mut result, &component.to_string(), max_bytes)?;
             }
-            Repr::Anonymous => unreachable!("only name components are retained"),
         }
     }
     Ok(result)

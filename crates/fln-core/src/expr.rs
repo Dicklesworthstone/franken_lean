@@ -380,15 +380,20 @@ pub enum ExprNode {
     },
 }
 
+struct ExprInner {
+    data: ExprData,
+    node: ExprNode,
+}
+
 /// A kernel expression carrying its computed observable data word.
 #[derive(Clone)]
 pub struct Expr {
     // `Option` is a drop-state marker, not a semantic state: live values always
     // contain `Some`.  It lets `Drop` take ownership of the root `Arc` in safe
     // Rust and drain uniquely owned descendants with an explicit heap worklist.
-    // `Option<Arc<_>>` has the same pointer-sized representation as `Arc<_>`.
-    node: Option<Arc<ExprNode>>,
-    data: ExprData,
+    // `Option<Arc<_>>` keeps `Expr` pointer-sized (8 bytes) and `Arc<ExprInner>`
+    // exactly 64 bytes (one cache line).
+    inner: Option<Arc<ExprInner>>,
 }
 
 impl std::fmt::Debug for Expr {
@@ -415,7 +420,7 @@ impl std::fmt::Debug for Expr {
                 Task::Expr(expr) => {
                     out.open_struct("Expr")?;
                     tasks.push(Task::Close);
-                    tasks.push(Task::Leaf(&expr.data));
+                    tasks.push(Task::Leaf(&expr.node_arc().data));
                     tasks.push(Task::Field("data"));
                     tasks.push(Task::Node(expr.node()));
                     tasks.push(Task::Field("node"));
@@ -574,11 +579,11 @@ impl Expr {
     }
 
     fn expr_eq_impl(&self, other: &Expr, compare_binder_info: bool) -> bool {
-        if self.data != other.data {
-            return false;
-        }
         if Arc::ptr_eq(self.node_arc(), other.node_arc()) {
             return true;
+        }
+        if self.data() != other.data() {
+            return false;
         }
         // Data word first (hash and packed flags reject fast), then structure.
         //
@@ -606,11 +611,11 @@ impl Expr {
         while small_len > 0 && small_steps < SMALL_STEP_BUDGET && small_len + 3 <= SMALL_CAP {
             small_len -= 1;
             let (left, right) = small[small_len];
-            if left.data != right.data {
-                return false;
-            }
             if Arc::ptr_eq(left.node_arc(), right.node_arc()) {
                 continue;
+            }
+            if left.data() != right.data() {
+                return false;
             }
             small_steps += 1;
             match (left.node(), right.node()) {
@@ -758,15 +763,15 @@ impl Expr {
             return true;
         }
 
-        let mut visited: HashSet<(*const ExprNode, *const ExprNode), FastHashBuild> =
+        let mut visited: HashSet<(*const ExprInner, *const ExprInner), FastHashBuild> =
             HashSet::with_hasher(FastHashBuild::default());
         let mut pending: Vec<(&Expr, &Expr)> = Vec::from(&small[..small_len]);
         while let Some((left, right)) = pending.pop() {
-            if left.data != right.data {
-                return false;
-            }
             if Arc::ptr_eq(left.node_arc(), right.node_arc()) {
                 continue;
+            }
+            if left.data() != right.data() {
+                return false;
             }
             let pair = (Arc::as_ptr(left.node_arc()), Arc::as_ptr(right.node_arc()));
             if !visited.insert(pair) {
@@ -919,7 +924,7 @@ impl Expr {
 
 impl std::hash::Hash for Expr {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::hash::Hash::hash(&self.data.0, state);
+        std::hash::Hash::hash(&self.data().0, state);
     }
 }
 
@@ -941,17 +946,18 @@ fn list_level_hash(levels: &[Level]) -> u64 {
 impl Expr {
     fn with(node: ExprNode, data: ExprData) -> Expr {
         Expr {
-            node: Some(Arc::new(node)),
-            data,
+            inner: Some(Arc::new(ExprInner { data, node })),
         }
     }
 
-    fn node_arc(&self) -> &Arc<ExprNode> {
-        self.node.as_ref().expect("a live Expr always owns a node")
+    #[inline]
+    fn node_arc(&self) -> &Arc<ExprInner> {
+        self.inner.as_ref().expect("a live Expr always owns a node")
     }
 
-    fn take_node_for_drop(&mut self) -> Option<Arc<ExprNode>> {
-        self.node.take()
+    #[inline]
+    fn take_inner_for_drop(&mut self) -> Option<Arc<ExprInner>> {
+        self.inner.take()
     }
 
     /// `.bvar idx`. The only constructor that can exceed the 20-bit range covenant
@@ -1031,23 +1037,23 @@ impl Expr {
 
     /// `.app f a`.
     pub fn app(f: Expr, a: Expr) -> Expr {
-        let data = ExprData::pack_app(f.data, a.data);
+        let data = ExprData::pack_app(f.data(), a.data());
         Expr::with(ExprNode::App { f, a }, data)
     }
 
     fn binder_data(t: &Expr, b: &Expr) -> ExprData {
-        let d = t.data.approx_depth_u32().max(b.data.approx_depth_u32()) + 1;
+        let d = t.data().approx_depth_u32().max(b.data().approx_depth_u32()) + 1;
         ExprData::pack(
             // The hash uses the UNCAPPED d (it can be 256); only the stored depth caps.
-            mix_hash(u64::from(d), mix_hash(t.data.hash(), b.data.hash())),
-            t.data
+            mix_hash(u64::from(d), mix_hash(t.data().hash(), b.data().hash())),
+            t.data()
                 .loose_bvar_range()
-                .max(b.data.loose_bvar_range().saturating_sub(1)),
+                .max(b.data().loose_bvar_range().saturating_sub(1)),
             d,
-            t.data.has_fvar() || b.data.has_fvar(),
-            t.data.has_expr_mvar() || b.data.has_expr_mvar(),
-            t.data.has_level_mvar() || b.data.has_level_mvar(),
-            t.data.has_level_param() || b.data.has_level_param(),
+            t.data().has_fvar() || b.data().has_fvar(),
+            t.data().has_expr_mvar() || b.data().has_expr_mvar(),
+            t.data().has_level_mvar() || b.data().has_level_mvar(),
+            t.data().has_level_param() || b.data().has_level_param(),
         )
         .expect("max of child ranges packs")
     }
@@ -1089,33 +1095,35 @@ impl Expr {
     /// `.letE declName type value body nonDep`.
     pub fn let_e(decl_name: Name, type_: Expr, value: Expr, body: Expr, non_dep: bool) -> Expr {
         let d = type_
-            .data
+            .data()
             .approx_depth_u32()
-            .max(value.data.approx_depth_u32())
-            .max(body.data.approx_depth_u32())
+            .max(value.data().approx_depth_u32())
+            .max(body.data().approx_depth_u32())
             + 1;
         let data = ExprData::pack(
             mix_hash(
                 u64::from(d),
                 mix_hash(
-                    type_.data.hash(),
-                    mix_hash(value.data.hash(), body.data.hash()),
+                    type_.data().hash(),
+                    mix_hash(value.data().hash(), body.data().hash()),
                 ),
             ),
             type_
-                .data
+                .data()
                 .loose_bvar_range()
-                .max(value.data.loose_bvar_range())
-                .max(body.data.loose_bvar_range().saturating_sub(1)),
+                .max(value.data().loose_bvar_range())
+                .max(body.data().loose_bvar_range().saturating_sub(1)),
             d,
-            type_.data.has_fvar() || value.data.has_fvar() || body.data.has_fvar(),
-            type_.data.has_expr_mvar() || value.data.has_expr_mvar() || body.data.has_expr_mvar(),
-            type_.data.has_level_mvar()
-                || value.data.has_level_mvar()
-                || body.data.has_level_mvar(),
-            type_.data.has_level_param()
-                || value.data.has_level_param()
-                || body.data.has_level_param(),
+            type_.data().has_fvar() || value.data().has_fvar() || body.data().has_fvar(),
+            type_.data().has_expr_mvar()
+                || value.data().has_expr_mvar()
+                || body.data().has_expr_mvar(),
+            type_.data().has_level_mvar()
+                || value.data().has_level_mvar()
+                || body.data().has_level_mvar(),
+            type_.data().has_level_param()
+                || value.data().has_level_param()
+                || body.data().has_level_param(),
         )
         .expect("max of child ranges packs");
         Expr::with(
@@ -1147,15 +1155,15 @@ impl Expr {
 
     /// `.mdata data expr`.
     pub fn mdata(data: KVMap, expr: Expr) -> Expr {
-        let d = expr.data.approx_depth_u32() + 1;
+        let d = expr.data().approx_depth_u32() + 1;
         let word = ExprData::pack(
-            mix_hash(u64::from(d), expr.data.hash()),
-            expr.data.loose_bvar_range(),
+            mix_hash(u64::from(d), expr.data().hash()),
+            expr.data().loose_bvar_range(),
             d,
-            expr.data.has_fvar(),
-            expr.data.has_expr_mvar(),
-            expr.data.has_level_mvar(),
-            expr.data.has_level_param(),
+            expr.data().has_fvar(),
+            expr.data().has_expr_mvar(),
+            expr.data().has_level_mvar(),
+            expr.data().has_level_param(),
         )
         .expect("child range packs");
         Expr::with(ExprNode::MData { data, expr }, word)
@@ -1163,18 +1171,18 @@ impl Expr {
 
     /// `.proj structName idx expr`.
     pub fn proj(struct_name: Name, idx: u64, expr: Expr) -> Expr {
-        let d = expr.data.approx_depth_u32() + 1;
+        let d = expr.data().approx_depth_u32() + 1;
         let word = ExprData::pack(
             mix_hash(
                 u64::from(d),
-                mix_hash(struct_name.hash(), mix_hash(idx, expr.data.hash())),
+                mix_hash(struct_name.hash(), mix_hash(idx, expr.data().hash())),
             ),
-            expr.data.loose_bvar_range(),
+            expr.data().loose_bvar_range(),
             d,
-            expr.data.has_fvar(),
-            expr.data.has_expr_mvar(),
-            expr.data.has_level_mvar(),
-            expr.data.has_level_param(),
+            expr.data().has_fvar(),
+            expr.data().has_expr_mvar(),
+            expr.data().has_level_mvar(),
+            expr.data().has_level_param(),
         )
         .expect("child range packs");
         Expr::with(
@@ -1190,38 +1198,46 @@ impl Expr {
     // ---- observables -------------------------------------------------------------------
 
     /// `Expr.hash` — the stored 32-bit hash, zero-extended.
+    #[inline]
     pub fn hash(&self) -> u64 {
-        self.data.hash()
+        self.data().hash()
     }
 
     /// The packed data word.
+    #[inline]
     pub fn data(&self) -> ExprData {
-        self.data
+        self.node_arc().data
     }
 
     /// `Expr.looseBVarRange`: bvars with de Bruijn index below this are loose.
+    #[inline]
     pub fn loose_bvar_range(&self) -> u32 {
-        self.data.loose_bvar_range()
+        self.data().loose_bvar_range()
     }
 
+    #[inline]
     pub fn approx_depth(&self) -> u8 {
-        self.data.approx_depth()
+        self.data().approx_depth()
     }
 
+    #[inline]
     pub fn has_fvar(&self) -> bool {
-        self.data.has_fvar()
+        self.data().has_fvar()
     }
 
+    #[inline]
     pub fn has_expr_mvar(&self) -> bool {
-        self.data.has_expr_mvar()
+        self.data().has_expr_mvar()
     }
 
+    #[inline]
     pub fn has_level_mvar(&self) -> bool {
-        self.data.has_level_mvar()
+        self.data().has_level_mvar()
     }
 
+    #[inline]
     pub fn has_level_param(&self) -> bool {
-        self.data.has_level_param()
+        self.data().has_level_param()
     }
 
     /// `Expr.hasLooseBVars`.
@@ -1662,8 +1678,9 @@ impl Expr {
     }
 
     /// The structural node (metaprograms pattern-match on the inventory).
+    #[inline]
     pub fn node(&self) -> &ExprNode {
-        self.node_arc()
+        &self.node_arc().node
     }
 
     /// Process-local identity of this immutable node allocation.
@@ -1691,78 +1708,242 @@ fn lifted_child<S: std::hash::BuildHasher>(
         .ok_or(TooManyBoundVars { range: u32::MAX })
 }
 
+#[cold]
+#[inline(never)]
+fn drop_unique_expr_node(mut root_node: ExprNode) {
+    // Fast linear peel for the common case where dropping an `Expr` frees
+    // at most one unique child at each step (shared sibling subterms),
+    // avoiding the 128-byte `inline_stack` initialization and teardown.
+    let mut drained = 0usize;
+    loop {
+        drained += 1;
+        if drained.is_multiple_of(4096) {
+            std::thread::yield_now();
+        }
+        match root_node {
+            ExprNode::App { mut f, mut a } => {
+                let a_node = a.take_inner_for_drop().and_then(Arc::into_inner);
+                let f_node = f.take_inner_for_drop().and_then(Arc::into_inner);
+                match (a_node, f_node) {
+                    (None, None) => return,
+                    (Some(next), None) | (None, Some(next)) => root_node = next.node,
+                    (Some(a_n), Some(f_n)) => {
+                        drop_unique_expr_node_branching(a_n.node, f_n.node, drained);
+                        return;
+                    }
+                }
+            }
+            ExprNode::Lam {
+                mut binder_type,
+                mut body,
+                ..
+            }
+            | ExprNode::ForallE {
+                mut binder_type,
+                mut body,
+                ..
+            } => {
+                let b_node = body.take_inner_for_drop().and_then(Arc::into_inner);
+                let t_node = binder_type.take_inner_for_drop().and_then(Arc::into_inner);
+                match (b_node, t_node) {
+                    (None, None) => return,
+                    (Some(next), None) | (None, Some(next)) => root_node = next.node,
+                    (Some(b_n), Some(t_n)) => {
+                        drop_unique_expr_node_branching(b_n.node, t_n.node, drained);
+                        return;
+                    }
+                }
+            }
+            ExprNode::MData { mut expr, .. } | ExprNode::Proj { mut expr, .. } => {
+                if let Some(next) = expr.take_inner_for_drop().and_then(Arc::into_inner) {
+                    root_node = next.node;
+                } else {
+                    return;
+                }
+            }
+            ExprNode::LetE { .. } => {
+                drop_unique_expr_node_branching_one(root_node, drained);
+                return;
+            }
+            ExprNode::BVar { .. }
+            | ExprNode::FVar { .. }
+            | ExprNode::MVar { .. }
+            | ExprNode::Sort { .. }
+            | ExprNode::Const { .. }
+            | ExprNode::Lit { .. } => return,
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drop_unique_expr_node_branching(first: ExprNode, second: ExprNode, drained: usize) {
+    let mut inline_nodes: Vec<ExprNode> = Vec::with_capacity(8);
+    inline_nodes.push(second);
+    drop_unique_expr_node_branching_impl(first, inline_nodes, drained);
+}
+
+#[cold]
+#[inline(never)]
+fn drop_unique_expr_node_branching_one(root_node: ExprNode, drained: usize) {
+    drop_unique_expr_node_branching_impl(root_node, Vec::new(), drained);
+}
+
+#[cold]
+#[inline(never)]
+fn drop_unique_expr_node_branching_impl(
+    root_node: ExprNode,
+    mut extra_nodes: Vec<ExprNode>,
+    mut drained: usize,
+) {
+    let mut inline_stack: [Option<Arc<ExprInner>>; 16] = [const { None }; 16];
+    let mut inline_len = 0usize;
+    let mut overflow: Vec<Arc<ExprInner>> = Vec::new();
+    let mut current_node = Some(root_node);
+
+    let push_child = |child: Option<Arc<ExprInner>>,
+                      inline_stack: &mut [Option<Arc<ExprInner>>; 16],
+                      inline_len: &mut usize,
+                      overflow: &mut Vec<Arc<ExprInner>>| {
+        if let Some(arc) = child {
+            if *inline_len < inline_stack.len() {
+                inline_stack[*inline_len] = Some(arc);
+                *inline_len += 1;
+            } else {
+                overflow.push(arc);
+            }
+        }
+    };
+
+    loop {
+        let node = match current_node.take() {
+            Some(node) => node,
+            None => {
+                if let Some(extra) = extra_nodes.pop() {
+                    current_node = Some(extra);
+                    continue;
+                }
+                let next_arc = if let Some(arc) = overflow.pop() {
+                    arc
+                } else if inline_len > 0 {
+                    inline_len -= 1;
+                    inline_stack[inline_len]
+                        .take()
+                        .expect("inline slot occupied")
+                } else {
+                    break;
+                };
+                match Arc::into_inner(next_arc) {
+                    Some(inner) => inner.node,
+                    None => continue,
+                }
+            }
+        };
+        drained += 1;
+        if drained.is_multiple_of(4096) {
+            std::thread::yield_now();
+        }
+        match node {
+            ExprNode::App { mut f, mut a } => {
+                if let Some(a_arc) = a.take_inner_for_drop() {
+                    if let Some(a_inner) = Arc::into_inner(a_arc) {
+                        push_child(
+                            f.take_inner_for_drop(),
+                            &mut inline_stack,
+                            &mut inline_len,
+                            &mut overflow,
+                        );
+                        current_node = Some(a_inner.node);
+                    } else if let Some(f_arc) = f.take_inner_for_drop() {
+                        current_node = Arc::into_inner(f_arc).map(|i| i.node);
+                    }
+                } else if let Some(f_arc) = f.take_inner_for_drop() {
+                    current_node = Arc::into_inner(f_arc).map(|i| i.node);
+                }
+            }
+            ExprNode::Lam {
+                mut binder_type,
+                mut body,
+                ..
+            }
+            | ExprNode::ForallE {
+                mut binder_type,
+                mut body,
+                ..
+            } => {
+                if let Some(b_arc) = body.take_inner_for_drop() {
+                    if let Some(b_inner) = Arc::into_inner(b_arc) {
+                        push_child(
+                            binder_type.take_inner_for_drop(),
+                            &mut inline_stack,
+                            &mut inline_len,
+                            &mut overflow,
+                        );
+                        current_node = Some(b_inner.node);
+                    } else if let Some(t_arc) = binder_type.take_inner_for_drop() {
+                        current_node = Arc::into_inner(t_arc).map(|i| i.node);
+                    }
+                } else if let Some(t_arc) = binder_type.take_inner_for_drop() {
+                    current_node = Arc::into_inner(t_arc).map(|i| i.node);
+                }
+            }
+            ExprNode::LetE {
+                mut type_,
+                mut value,
+                mut body,
+                ..
+            } => {
+                push_child(
+                    type_.take_inner_for_drop(),
+                    &mut inline_stack,
+                    &mut inline_len,
+                    &mut overflow,
+                );
+                push_child(
+                    value.take_inner_for_drop(),
+                    &mut inline_stack,
+                    &mut inline_len,
+                    &mut overflow,
+                );
+                if let Some(b_arc) = body.take_inner_for_drop() {
+                    current_node = Arc::into_inner(b_arc).map(|i| i.node);
+                }
+            }
+            ExprNode::MData { mut expr, .. } | ExprNode::Proj { mut expr, .. } => {
+                if let Some(e_arc) = expr.take_inner_for_drop() {
+                    current_node = Arc::into_inner(e_arc).map(|i| i.node);
+                }
+            }
+            // `Level` has its own stack-safe last-reference drain.  All other
+            // payloads are non-recursive with respect to `Expr`.
+            ExprNode::BVar { .. }
+            | ExprNode::FVar { .. }
+            | ExprNode::MVar { .. }
+            | ExprNode::Sort { .. }
+            | ExprNode::Const { .. }
+            | ExprNode::Lit { .. } => {}
+        }
+    }
+}
+
 impl Drop for Expr {
+    #[inline]
     fn drop(&mut self) {
-        let Some(root) = self.take_node_for_drop() else {
+        let Some(root) = self.take_inner_for_drop() else {
             return;
         };
-
-        // A last-reference cascade through `Arc<ExprNode>` would normally recurse
-        // through one Rust destructor frame per input node.  Drain unique nodes on
-        // an explicit heap stack instead.  A shared node is only decremented;
-        // whichever `Expr` later owns its final reference will perform the drain.
-        //
-        // The worklist starts EMPTY and the root is consumed through the same
-        // loop head, so the two overwhelmingly common cases allocate nothing at
-        // all: dropping a shared reference (the decrement in `Arc::into_inner`
-        // is the whole story) and dropping a last-reference LEAF (no children
-        // to push, `Vec::new` never allocates until first push). The previous
-        // `vec![root]` paid one heap allocation and free on EVERY `Expr` drop,
-        // measured at 12.4% of kernel replay wall in drop alone plus its share
-        // of the allocator bucket (bead `franken_lean-z8j.1.13`, the slice-C
-        // profile); clones outnumber cascades by orders of magnitude, so the
-        // fast path is the common path.
-        let mut first = Some(root);
-        let mut pending: Vec<Arc<ExprNode>> = Vec::new();
-        let mut drained = 0usize;
-        while let Some(node) = first.take().or_else(|| pending.pop()) {
-            let Some(node) = Arc::into_inner(node) else {
-                continue;
-            };
-            drained += 1;
-            if drained.is_multiple_of(4096) {
-                std::thread::yield_now();
-            }
-            match node {
-                ExprNode::App { mut f, mut a } => {
-                    pending.extend(f.take_node_for_drop());
-                    pending.extend(a.take_node_for_drop());
-                }
-                ExprNode::Lam {
-                    mut binder_type,
-                    mut body,
-                    ..
-                }
-                | ExprNode::ForallE {
-                    mut binder_type,
-                    mut body,
-                    ..
-                } => {
-                    pending.extend(binder_type.take_node_for_drop());
-                    pending.extend(body.take_node_for_drop());
-                }
-                ExprNode::LetE {
-                    mut type_,
-                    mut value,
-                    mut body,
-                    ..
-                } => {
-                    pending.extend(type_.take_node_for_drop());
-                    pending.extend(value.take_node_for_drop());
-                    pending.extend(body.take_node_for_drop());
-                }
-                ExprNode::MData { mut expr, .. } | ExprNode::Proj { mut expr, .. } => {
-                    pending.extend(expr.take_node_for_drop());
-                }
-                // `Level` has its own stack-safe last-reference drain.  All other
-                // payloads are non-recursive with respect to `Expr`.
+        if let Some(inner) = Arc::into_inner(root)
+            && !matches!(
+                inner.node,
                 ExprNode::BVar { .. }
-                | ExprNode::FVar { .. }
-                | ExprNode::MVar { .. }
-                | ExprNode::Sort { .. }
-                | ExprNode::Const { .. }
-                | ExprNode::Lit { .. } => {}
-            }
+                    | ExprNode::FVar { .. }
+                    | ExprNode::MVar { .. }
+                    | ExprNode::Sort { .. }
+                    | ExprNode::Const { .. }
+                    | ExprNode::Lit { .. }
+            )
+        {
+            drop_unique_expr_node(inner.node);
         }
     }
 }
@@ -1770,6 +1951,16 @@ impl Drop for Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expr_handle_and_inner_fit_one_cache_line() {
+        assert_eq!(std::mem::size_of::<Expr>(), std::mem::size_of::<usize>());
+        assert!(
+            std::mem::size_of::<ExprInner>() <= 48,
+            "ExprInner grew beyond 48 bytes (Arc<ExprInner> > 64 B): {}",
+            std::mem::size_of::<ExprInner>()
+        );
+    }
 
     fn name(s: &str) -> Name {
         Name::str(Name::anonymous(), s)
@@ -2284,7 +2475,7 @@ mod tests {
     /// test-only oracle: on shallow terms recursion is safe, so it pins the exact
     /// verdict the iterative predicate must reproduce.
     fn recursive_expr_eq(left: &Expr, right: &Expr) -> bool {
-        if left.data != right.data {
+        if left.data() != right.data() {
             return false;
         }
         if Arc::ptr_eq(left.node_arc(), right.node_arc()) {

@@ -159,10 +159,76 @@ pub struct DomainHasher {
     inner: blake3::Hasher,
 }
 
+impl Domain {
+    #[inline]
+    const fn key_words(self) -> [u32; 8] {
+        const DECL_CONTENT: [u32; 8] = blake3::derive_key_words_short(Domain::DeclContent.tag());
+        const EXPR_NODE: [u32; 8] = blake3::derive_key_words_short(Domain::ExprNode.tag());
+        const LOGICAL_ROOT: [u32; 8] = blake3::derive_key_words_short(Domain::LogicalRoot.tag());
+        const EXTENSION_DELTA: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ExtensionDelta.tag());
+        const OPTIONS_SET: [u32; 8] = blake3::derive_key_words_short(Domain::OptionsSet.tag());
+        const RECEIPT: [u32; 8] = blake3::derive_key_words_short(Domain::Receipt.tag());
+        const TRANSPARENCY_LEAF: [u32; 8] =
+            blake3::derive_key_words_short(Domain::TransparencyLeaf.tag());
+        const TRANSPARENCY_NODE: [u32; 8] =
+            blake3::derive_key_words_short(Domain::TransparencyNode.tag());
+        const CACHE_KEY: [u32; 8] = blake3::derive_key_words_short(Domain::CacheKey.tag());
+        const OPERATIONAL_META: [u32; 8] =
+            blake3::derive_key_words_short(Domain::OperationalMeta.tag());
+        const CANONICAL_SCHEMA: [u32; 8] =
+            blake3::derive_key_words_short(Domain::CanonicalSchema.tag());
+        const MODULE_PROVENANCE: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ModuleProvenance.tag());
+        const SHADOW_SEMANTIC: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ShadowSemantic.tag());
+        const SHADOW_TELEMETRY: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ShadowTelemetry.tag());
+        const SHADOW_PUBLICATION: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ShadowPublication.tag());
+        const SHADOW_SAMPLING: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ShadowSampling.tag());
+        const ARTIFACT_CLOSURE_COMPONENT: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ArtifactClosureComponent.tag());
+        const ARTIFACT_CLOSURE: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ArtifactClosure.tag());
+        const ARTIFACT_PRODUCT: [u32; 8] =
+            blake3::derive_key_words_short(Domain::ArtifactProduct.tag());
+        const IR_CALL_GRAPH: [u32; 8] = blake3::derive_key_words_short(Domain::IrCallGraph.tag());
+        const IR_PARTITION: [u32; 8] = blake3::derive_key_words_short(Domain::IrPartition.tag());
+        const FIXTURE: [u32; 8] = blake3::derive_key_words_short(Domain::Fixture.tag());
+        match self {
+            Domain::DeclContent => DECL_CONTENT,
+            Domain::ExprNode => EXPR_NODE,
+            Domain::LogicalRoot => LOGICAL_ROOT,
+            Domain::ExtensionDelta => EXTENSION_DELTA,
+            Domain::OptionsSet => OPTIONS_SET,
+            Domain::Receipt => RECEIPT,
+            Domain::TransparencyLeaf => TRANSPARENCY_LEAF,
+            Domain::TransparencyNode => TRANSPARENCY_NODE,
+            Domain::CacheKey => CACHE_KEY,
+            Domain::OperationalMeta => OPERATIONAL_META,
+            Domain::CanonicalSchema => CANONICAL_SCHEMA,
+            Domain::ModuleProvenance => MODULE_PROVENANCE,
+            Domain::ShadowSemantic => SHADOW_SEMANTIC,
+            Domain::ShadowTelemetry => SHADOW_TELEMETRY,
+            Domain::ShadowPublication => SHADOW_PUBLICATION,
+            Domain::ShadowSampling => SHADOW_SAMPLING,
+            Domain::ArtifactClosureComponent => ARTIFACT_CLOSURE_COMPONENT,
+            Domain::ArtifactClosure => ARTIFACT_CLOSURE,
+            Domain::ArtifactProduct => ARTIFACT_PRODUCT,
+            Domain::IrCallGraph => IR_CALL_GRAPH,
+            Domain::IrPartition => IR_PARTITION,
+            Domain::Fixture => FIXTURE,
+        }
+    }
+}
+
 impl DomainHasher {
+    #[inline]
     pub fn new(domain: Domain) -> DomainHasher {
         DomainHasher {
-            inner: blake3::Hasher::new_derive_key(domain.tag()),
+            inner: blake3::Hasher::new_with_derived_key(domain.key_words()),
         }
     }
 

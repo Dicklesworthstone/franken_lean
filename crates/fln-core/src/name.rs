@@ -35,37 +35,42 @@ const MACRO_SCOPES_SEPARATOR: &str = "_@";
 
 /// A hierarchical name. Immutable and cheaply clonable; component sharing mirrors the
 /// upstream persistent structure (a name is its parent plus one component).
+///
+/// Stored as `Option<Arc<NameNode>>` (8 bytes via null-pointer niche) so every
+/// `ExprNode` binder/const/proj name stays pointer-sized.
 #[derive(Clone)]
-pub struct Name(Repr);
+pub struct Name(Option<Arc<NameNode>>);
 
-#[derive(Clone)]
-enum Repr {
+struct NameNode {
+    pre: Name,
+    hash: u64,
+    kind: NameKind,
+}
+
+enum NameKind {
+    Str(Box<str>),
+    Num {
+        component: u64,
+        /// `true` when the source literal exceeded `u64` — upstream `Nat` is unbounded and
+        /// such names hash with the 17 fallback; we preserve the observable and record the
+        /// saturation honestly rather than silently wrapping.
+        overflowed: bool,
+    },
+}
+
+/// Tag-only mirror of the 3-constructor `Name` enum so `std::hash::Hash` writes
+/// the exact same discriminant sequence as derived `Hash`.
+enum NameHashTag {
     Anonymous,
-    Str(Arc<StrNode>),
-    Num(Arc<NumNode>),
-}
-
-struct StrNode {
-    pre: Name,
-    component: String,
-    hash: u64,
-}
-
-struct NumNode {
-    pre: Name,
-    component: u64,
-    /// `true` when the source literal exceeded `u64` — upstream `Nat` is unbounded and
-    /// such names hash with the 17 fallback; we preserve the observable and record the
-    /// saturation honestly rather than silently wrapping.
-    overflowed: bool,
-    hash: u64,
+    Str,
+    Num,
 }
 
 enum NameDebugTask<'a> {
     Name(&'a Name, usize),
-    Repr(&'a Repr, usize),
-    StrNode(&'a StrNode, usize),
-    NumNode(&'a NumNode, usize),
+    Node(Option<&'a NameNode>, usize),
+    StrNode(&'a NameNode, &'a str, usize),
+    NumNode(&'a NameNode, u64, bool, usize),
     Text(&'static str),
     Indent(usize),
     Str(&'a str),
@@ -76,17 +81,17 @@ enum NameDebugTask<'a> {
 impl Name {
     /// `Name.anonymous`.
     pub const fn anonymous() -> Name {
-        Name(Repr::Anonymous)
+        Name(None)
     }
 
     /// `Name.str pre s`.
     pub fn str(pre: Name, component: impl Into<String>) -> Name {
-        let component = component.into();
+        let component: Box<str> = component.into().into_boxed_str();
         let hash = mix_hash(pre.hash(), string_hash(&component));
-        Name(Repr::Str(Arc::new(StrNode {
+        Name(Some(Arc::new(NameNode {
             pre,
-            component,
             hash,
+            kind: NameKind::Str(component),
         })))
     }
 
@@ -94,11 +99,13 @@ impl Name {
     /// itself generates does).
     pub fn num(pre: Name, component: u64) -> Name {
         let hash = mix_hash(pre.hash(), component);
-        Name(Repr::Num(Arc::new(NumNode {
+        Name(Some(Arc::new(NameNode {
             pre,
-            component,
-            overflowed: false,
             hash,
+            kind: NameKind::Num {
+                component,
+                overflowed: false,
+            },
         })))
     }
 
@@ -107,47 +114,63 @@ impl Name {
     /// retained for display; `component_overflowed` reports the loss.
     pub fn num_overflowing(pre: Name, saturated: u64) -> Name {
         let hash = mix_hash(pre.hash(), NUM_OVERFLOW_HASH);
-        Name(Repr::Num(Arc::new(NumNode {
+        Name(Some(Arc::new(NameNode {
             pre,
-            component: saturated,
-            overflowed: true,
             hash,
+            kind: NameKind::Num {
+                component: saturated,
+                overflowed: true,
+            },
         })))
     }
 
     /// The Reference-observable hash (`Name.hash`), O(1).
     pub fn hash(&self) -> u64 {
         match &self.0 {
-            Repr::Anonymous => ANONYMOUS_HASH,
-            Repr::Str(node) => node.hash,
-            Repr::Num(node) => node.hash,
+            None => ANONYMOUS_HASH,
+            Some(node) => node.hash,
         }
     }
 
     pub fn is_anonymous(&self) -> bool {
-        matches!(self.0, Repr::Anonymous)
+        self.0.is_none()
     }
 
-    /// The parent name (`Name.getPrefix`); anonymous for the root.
+    /// The parent prefix (`Name.getPrefix`); `anonymous` is its own prefix.
     pub fn parent(&self) -> Name {
         match &self.0 {
-            Repr::Anonymous => Name::anonymous(),
-            Repr::Str(node) => node.pre.clone(),
-            Repr::Num(node) => node.pre.clone(),
+            None => Name::anonymous(),
+            Some(node) => node.pre.clone(),
         }
     }
 
+    /// `true` iff the leaf is a `.num` whose literal exceeded `u64` and fell back to 17.
     pub fn component_overflowed(&self) -> bool {
-        matches!(&self.0, Repr::Num(node) if node.overflowed)
+        matches!(
+            self.0.as_deref(),
+            Some(NameNode {
+                kind: NameKind::Num {
+                    overflowed: true,
+                    ..
+                },
+                ..
+            })
+        )
     }
 
     /// Borrowed view of the leaf component — the structural access canonical codecs
-    /// and pretty-printers need without exposing the internal representation.
+    /// (fln-hash) and serialization layers use without cloning strings.
     pub fn leaf_view(&self) -> LeafView<'_> {
-        match &self.0 {
-            Repr::Anonymous => LeafView::Anonymous,
-            Repr::Str(node) => LeafView::Str(&node.component),
-            Repr::Num(node) => LeafView::Num(node.component),
+        match self.0.as_deref() {
+            None => LeafView::Anonymous,
+            Some(NameNode {
+                kind: NameKind::Str(s),
+                ..
+            }) => LeafView::Str(s),
+            Some(NameNode {
+                kind: NameKind::Num { component, .. },
+                ..
+            }) => LeafView::Num(*component),
         }
     }
 
@@ -164,24 +187,25 @@ impl Name {
     /// franken_lean-p8a.1): a name's component chain is unbounded and attacker-
     /// reachable, and a recursive walk of a deep one aborts the process.
     pub fn append_core(&self, other: &Name) -> Name {
-        let mut components: Vec<&Name> = Vec::new();
-        let mut cursor = other;
-        while !cursor.is_anonymous() {
-            components.push(cursor);
-            cursor = match &cursor.0 {
-                Repr::Str(node) => &node.pre,
-                Repr::Num(node) => &node.pre,
-                Repr::Anonymous => unreachable!("loop guard excludes anonymous"),
-            };
+        let mut components: Vec<&NameNode> = Vec::new();
+        let mut cursor = other.0.as_deref();
+        while let Some(node) = cursor {
+            components.push(node);
+            cursor = node.pre.0.as_deref();
         }
         let mut out = self.clone();
         // Root-to-leaf, so `a` ++ `b.c` is `a.b.c` and not `a.c.b`.
-        for component in components.iter().rev() {
-            out = match &component.0 {
-                Repr::Str(node) => Name::str(out, node.component.as_str()),
-                Repr::Num(node) if node.overflowed => Name::num_overflowing(out, node.component),
-                Repr::Num(node) => Name::num(out, node.component),
-                Repr::Anonymous => unreachable!("anonymous was excluded above"),
+        for node in components.into_iter().rev() {
+            out = match &node.kind {
+                NameKind::Str(s) => Name::str(out, s.as_ref()),
+                NameKind::Num {
+                    component,
+                    overflowed: true,
+                } => Name::num_overflowing(out, *component),
+                NameKind::Num {
+                    component,
+                    overflowed: false,
+                } => Name::num(out, *component),
             };
         }
         out
@@ -191,32 +215,32 @@ impl Name {
     /// `_hyg` followed by numeric scopes, so the check walks the numeric tail and
     /// then tests the first string component it meets.
     pub fn has_macro_scopes(&self) -> bool {
-        let mut cursor = self;
-        loop {
-            match &cursor.0 {
-                Repr::Str(node) => return node.component == MACRO_SCOPES_MARKER,
-                Repr::Num(node) => cursor = &node.pre,
-                Repr::Anonymous => return false,
+        let mut cursor = self.0.as_deref();
+        while let Some(node) = cursor {
+            match &node.kind {
+                NameKind::Str(s) => return s.as_ref() == MACRO_SCOPES_MARKER,
+                NameKind::Num { .. } => cursor = node.pre.0.as_deref(),
             }
         }
+        false
     }
 
     /// `eraseMacroScopesAux` (Init/Prelude.lean:5603-5608): walk toward the root
     /// until the `_@` separator, and return what preceded it.
     fn erase_macro_scopes_aux(&self) -> Name {
-        let mut cursor = self;
-        loop {
-            match &cursor.0 {
-                Repr::Str(node) => {
-                    if node.component == MACRO_SCOPES_SEPARATOR {
+        let mut cursor = self.0.as_deref();
+        while let Some(node) = cursor {
+            match &node.kind {
+                NameKind::Str(s) => {
+                    if s.as_ref() == MACRO_SCOPES_SEPARATOR {
                         return node.pre.clone();
                     }
-                    cursor = &node.pre;
+                    cursor = node.pre.0.as_deref();
                 }
-                Repr::Num(node) => cursor = &node.pre,
-                Repr::Anonymous => return Name::anonymous(),
+                NameKind::Num { .. } => cursor = node.pre.0.as_deref(),
             }
         }
+        Name::anonymous()
     }
 
     /// `Name.eraseMacroScopes` (Init/Prelude.lean:5610-5615). A name without macro
@@ -241,10 +265,18 @@ impl Name {
         let mut numeric: Vec<(u64, bool)> = Vec::new();
         let mut cursor = self;
         let base = loop {
-            match &cursor.0 {
-                Repr::Num(node) => {
-                    numeric.push((node.component, node.overflowed));
-                    cursor = &node.pre;
+            match cursor.0.as_deref() {
+                Some(NameNode {
+                    pre,
+                    kind:
+                        NameKind::Num {
+                            component,
+                            overflowed,
+                        },
+                    ..
+                }) => {
+                    numeric.push((*component, *overflowed));
+                    cursor = pre;
                 }
                 _ => break cursor.erase_macro_scopes_aux(),
             }
@@ -263,24 +295,19 @@ impl Name {
     /// Dot-rendered form; anonymous renders as `[anonymous]` (upstream convention).
     pub fn to_display_string(&self) -> String {
         let mut chain = Vec::new();
-        let mut cursor = self;
-        while !cursor.is_anonymous() {
-            chain.push(cursor);
-            cursor = match &cursor.0 {
-                Repr::Str(node) => &node.pre,
-                Repr::Num(node) => &node.pre,
-                Repr::Anonymous => unreachable!("loop excludes anonymous"),
-            };
+        let mut cursor = self.0.as_deref();
+        while let Some(node) = cursor {
+            chain.push(node);
+            cursor = node.pre.0.as_deref();
         }
         let mut out = String::new();
-        for name in chain.into_iter().rev() {
+        for node in chain.into_iter().rev() {
             if !out.is_empty() {
                 out.push('.');
             }
-            match &name.0 {
-                Repr::Str(node) => out.push_str(&node.component),
-                Repr::Num(node) => out.push_str(&node.component.to_string()),
-                Repr::Anonymous => unreachable!("chain excludes anonymous"),
+            match &node.kind {
+                NameKind::Str(s) => out.push_str(s),
+                NameKind::Num { component, .. } => out.push_str(&component.to_string()),
             }
         }
         if out.is_empty() {
@@ -302,45 +329,95 @@ impl std::fmt::Debug for Name {
                     tasks.push(NameDebugTask::Text(")"));
                     tasks.push(NameDebugTask::Indent(indent));
                     tasks.push(NameDebugTask::Text(",\n"));
-                    tasks.push(NameDebugTask::Repr(&name.0, indent + 1));
+                    tasks.push(NameDebugTask::Node(name.0.as_deref(), indent + 1));
                     tasks.push(NameDebugTask::Indent(indent + 1));
                     tasks.push(NameDebugTask::Text("Name(\n"));
                 }
                 NameDebugTask::Name(name, indent) => {
                     tasks.push(NameDebugTask::Text(")"));
-                    tasks.push(NameDebugTask::Repr(&name.0, indent));
+                    tasks.push(NameDebugTask::Node(name.0.as_deref(), indent));
                     tasks.push(NameDebugTask::Text("Name("));
                 }
-                NameDebugTask::Repr(Repr::Anonymous, _) => {
+                NameDebugTask::Node(None, _) => {
                     formatter.write_str("Anonymous")?;
                 }
-                NameDebugTask::Repr(Repr::Str(node), indent) if pretty => {
+                NameDebugTask::Node(
+                    Some(
+                        node @ NameNode {
+                            kind: NameKind::Str(s),
+                            ..
+                        },
+                    ),
+                    indent,
+                ) if pretty => {
                     tasks.push(NameDebugTask::Text(")"));
                     tasks.push(NameDebugTask::Indent(indent));
                     tasks.push(NameDebugTask::Text(",\n"));
-                    tasks.push(NameDebugTask::StrNode(node, indent + 1));
+                    tasks.push(NameDebugTask::StrNode(node, s, indent + 1));
                     tasks.push(NameDebugTask::Indent(indent + 1));
                     tasks.push(NameDebugTask::Text("Str(\n"));
                 }
-                NameDebugTask::Repr(Repr::Str(node), indent) => {
+                NameDebugTask::Node(
+                    Some(
+                        node @ NameNode {
+                            kind: NameKind::Str(s),
+                            ..
+                        },
+                    ),
+                    indent,
+                ) => {
                     tasks.push(NameDebugTask::Text(")"));
-                    tasks.push(NameDebugTask::StrNode(node, indent));
+                    tasks.push(NameDebugTask::StrNode(node, s, indent));
                     tasks.push(NameDebugTask::Text("Str("));
                 }
-                NameDebugTask::Repr(Repr::Num(node), indent) if pretty => {
+                NameDebugTask::Node(
+                    Some(
+                        node @ NameNode {
+                            kind:
+                                NameKind::Num {
+                                    component,
+                                    overflowed,
+                                },
+                            ..
+                        },
+                    ),
+                    indent,
+                ) if pretty => {
                     tasks.push(NameDebugTask::Text(")"));
                     tasks.push(NameDebugTask::Indent(indent));
                     tasks.push(NameDebugTask::Text(",\n"));
-                    tasks.push(NameDebugTask::NumNode(node, indent + 1));
+                    tasks.push(NameDebugTask::NumNode(
+                        node,
+                        *component,
+                        *overflowed,
+                        indent + 1,
+                    ));
                     tasks.push(NameDebugTask::Indent(indent + 1));
                     tasks.push(NameDebugTask::Text("Num(\n"));
                 }
-                NameDebugTask::Repr(Repr::Num(node), indent) => {
+                NameDebugTask::Node(
+                    Some(
+                        node @ NameNode {
+                            kind:
+                                NameKind::Num {
+                                    component,
+                                    overflowed,
+                                },
+                            ..
+                        },
+                    ),
+                    indent,
+                ) => {
                     tasks.push(NameDebugTask::Text(")"));
-                    tasks.push(NameDebugTask::NumNode(node, indent));
+                    tasks.push(NameDebugTask::NumNode(
+                        node,
+                        *component,
+                        *overflowed,
+                        indent,
+                    ));
                     tasks.push(NameDebugTask::Text("Num("));
                 }
-                NameDebugTask::StrNode(node, indent) if pretty => {
+                NameDebugTask::StrNode(node, component, indent) if pretty => {
                     tasks.push(NameDebugTask::Text("}"));
                     tasks.push(NameDebugTask::Indent(indent));
                     tasks.push(NameDebugTask::Text(",\n"));
@@ -348,7 +425,7 @@ impl std::fmt::Debug for Name {
                     tasks.push(NameDebugTask::Text("hash: "));
                     tasks.push(NameDebugTask::Indent(indent + 1));
                     tasks.push(NameDebugTask::Text(",\n"));
-                    tasks.push(NameDebugTask::Str(&node.component));
+                    tasks.push(NameDebugTask::Str(component));
                     tasks.push(NameDebugTask::Text("component: "));
                     tasks.push(NameDebugTask::Indent(indent + 1));
                     tasks.push(NameDebugTask::Text(",\n"));
@@ -357,16 +434,16 @@ impl std::fmt::Debug for Name {
                     tasks.push(NameDebugTask::Indent(indent + 1));
                     tasks.push(NameDebugTask::Text("StrNode {\n"));
                 }
-                NameDebugTask::StrNode(node, _) => {
+                NameDebugTask::StrNode(node, component, _) => {
                     tasks.push(NameDebugTask::Text(" }"));
                     tasks.push(NameDebugTask::U64(node.hash));
                     tasks.push(NameDebugTask::Text(", hash: "));
-                    tasks.push(NameDebugTask::Str(&node.component));
+                    tasks.push(NameDebugTask::Str(component));
                     tasks.push(NameDebugTask::Text(", component: "));
                     tasks.push(NameDebugTask::Name(&node.pre, 0));
                     tasks.push(NameDebugTask::Text("StrNode { pre: "));
                 }
-                NameDebugTask::NumNode(node, indent) if pretty => {
+                NameDebugTask::NumNode(node, component, overflowed, indent) if pretty => {
                     tasks.push(NameDebugTask::Text("}"));
                     tasks.push(NameDebugTask::Indent(indent));
                     tasks.push(NameDebugTask::Text(",\n"));
@@ -374,11 +451,11 @@ impl std::fmt::Debug for Name {
                     tasks.push(NameDebugTask::Text("hash: "));
                     tasks.push(NameDebugTask::Indent(indent + 1));
                     tasks.push(NameDebugTask::Text(",\n"));
-                    tasks.push(NameDebugTask::Bool(node.overflowed));
+                    tasks.push(NameDebugTask::Bool(overflowed));
                     tasks.push(NameDebugTask::Text("overflowed: "));
                     tasks.push(NameDebugTask::Indent(indent + 1));
                     tasks.push(NameDebugTask::Text(",\n"));
-                    tasks.push(NameDebugTask::U64(node.component));
+                    tasks.push(NameDebugTask::U64(component));
                     tasks.push(NameDebugTask::Text("component: "));
                     tasks.push(NameDebugTask::Indent(indent + 1));
                     tasks.push(NameDebugTask::Text(",\n"));
@@ -387,13 +464,13 @@ impl std::fmt::Debug for Name {
                     tasks.push(NameDebugTask::Indent(indent + 1));
                     tasks.push(NameDebugTask::Text("NumNode {\n"));
                 }
-                NameDebugTask::NumNode(node, _) => {
+                NameDebugTask::NumNode(node, component, overflowed, _) => {
                     tasks.push(NameDebugTask::Text(" }"));
                     tasks.push(NameDebugTask::U64(node.hash));
                     tasks.push(NameDebugTask::Text(", hash: "));
-                    tasks.push(NameDebugTask::Bool(node.overflowed));
+                    tasks.push(NameDebugTask::Bool(overflowed));
                     tasks.push(NameDebugTask::Text(", overflowed: "));
-                    tasks.push(NameDebugTask::U64(node.component));
+                    tasks.push(NameDebugTask::U64(component));
                     tasks.push(NameDebugTask::Text(", component: "));
                     tasks.push(NameDebugTask::Name(&node.pre, 0));
                     tasks.push(NameDebugTask::Text("NumNode { pre: "));
@@ -421,26 +498,35 @@ impl PartialEq for Name {
 
         loop {
             match (left, right) {
-                (Repr::Anonymous, Repr::Anonymous) => return true,
-                (Repr::Str(a), Repr::Str(b)) => {
+                (None, None) => return true,
+                (Some(a), Some(b)) => {
                     if Arc::ptr_eq(a, b) {
                         return true;
                     }
-                    if a.component != b.component || a.hash != b.hash {
+                    if a.hash != b.hash {
                         return false;
                     }
-                    left = &a.pre.0;
-                    right = &b.pre.0;
-                }
-                (Repr::Num(a), Repr::Num(b)) => {
-                    if Arc::ptr_eq(a, b) {
-                        return true;
-                    }
-                    if a.component != b.component
-                        || a.overflowed != b.overflowed
-                        || a.hash != b.hash
-                    {
-                        return false;
+                    match (&a.kind, &b.kind) {
+                        (NameKind::Str(sa), NameKind::Str(sb)) => {
+                            if sa != sb {
+                                return false;
+                            }
+                        }
+                        (
+                            NameKind::Num {
+                                component: ca,
+                                overflowed: oa,
+                            },
+                            NameKind::Num {
+                                component: cb,
+                                overflowed: ob,
+                            },
+                        ) => {
+                            if ca != cb || oa != ob {
+                                return false;
+                            }
+                        }
+                        _ => return false,
                     }
                     left = &a.pre.0;
                     right = &b.pre.0;
@@ -459,87 +545,87 @@ impl std::hash::Hash for Name {
         // component payloads on the way back up — bit-identical to derived
         // `Hash`, with zero heap allocation for names of depth <= 32.
         const INLINE_CAP: usize = 32;
-        let mut inline: [&Repr; INLINE_CAP] = [&Repr::Anonymous; INLINE_CAP];
+        let mut inline: [Option<&NameNode>; INLINE_CAP] = [None; INLINE_CAP];
         let mut inline_len = 0usize;
-        let mut overflow: Vec<&Repr> = Vec::new();
-        let mut cur = &self.0;
+        let mut overflow: Vec<&NameNode> = Vec::new();
+        let mut cur = self.0.as_deref();
         loop {
-            std::hash::Hash::hash(&std::mem::discriminant(cur), state);
             match cur {
-                Repr::Anonymous => break,
-                Repr::Str(node) => {
-                    if inline_len < INLINE_CAP {
-                        inline[inline_len] = cur;
-                        inline_len += 1;
-                    } else {
-                        overflow.push(cur);
-                    }
-                    cur = &node.pre.0;
+                None => {
+                    std::hash::Hash::hash(&std::mem::discriminant(&NameHashTag::Anonymous), state);
+                    break;
                 }
-                Repr::Num(node) => {
+                Some(node) => {
+                    let tag = match &node.kind {
+                        NameKind::Str(_) => NameHashTag::Str,
+                        NameKind::Num { .. } => NameHashTag::Num,
+                    };
+                    std::hash::Hash::hash(&std::mem::discriminant(&tag), state);
                     if inline_len < INLINE_CAP {
-                        inline[inline_len] = cur;
+                        inline[inline_len] = Some(node);
                         inline_len += 1;
                     } else {
-                        overflow.push(cur);
+                        overflow.push(node);
                     }
-                    cur = &node.pre.0;
+                    cur = node.pre.0.as_deref();
                 }
             }
         }
-        let mut hash_node = |repr: &Repr| match repr {
-            Repr::Anonymous => {}
-            Repr::Str(node) => {
-                std::hash::Hash::hash(&node.component, state);
+        let mut hash_node = |node: &NameNode| match &node.kind {
+            NameKind::Str(component) => {
+                std::hash::Hash::hash(component.as_ref(), state);
                 std::hash::Hash::hash(&node.hash, state);
             }
-            Repr::Num(node) => {
-                std::hash::Hash::hash(&node.component, state);
-                std::hash::Hash::hash(&node.overflowed, state);
+            NameKind::Num {
+                component,
+                overflowed,
+            } => {
+                std::hash::Hash::hash(component, state);
+                std::hash::Hash::hash(overflowed, state);
                 std::hash::Hash::hash(&node.hash, state);
             }
         };
-        while let Some(repr) = overflow.pop() {
-            hash_node(repr);
+        while let Some(node) = overflow.pop() {
+            hash_node(node);
         }
         while inline_len > 0 {
             inline_len -= 1;
-            hash_node(inline[inline_len]);
+            if let Some(node) = inline[inline_len] {
+                hash_node(node);
+            }
         }
     }
 }
 
+#[cold]
+#[inline(never)]
+fn drop_unique_name_tail(mut tail: Arc<NameNode>) {
+    let mut drained = 1usize;
+    loop {
+        let Some(NameNode { mut pre, .. }) = Arc::into_inner(tail) else {
+            break;
+        };
+        drained += 1;
+        if drained.is_multiple_of(4096) {
+            std::thread::yield_now();
+        }
+        let Some(next) = pre.0.take() else {
+            break;
+        };
+        tail = next;
+    }
+}
+
 impl Drop for Name {
+    #[inline]
     fn drop(&mut self) {
-        // `Name` is itself a persistent Arc chain.  An Expr/Level node containing
-        // one deeply qualified name must not reintroduce a recursive destructor
-        // cascade after those outer structures have been drained iteratively.
-        let mut repr = std::mem::replace(&mut self.0, Repr::Anonymous);
-        let mut drained = 0usize;
-        loop {
-            repr = match repr {
-                Repr::Anonymous => break,
-                Repr::Str(node) => {
-                    let Some(StrNode { mut pre, .. }) = Arc::into_inner(node) else {
-                        break;
-                    };
-                    drained += 1;
-                    if drained.is_multiple_of(4096) {
-                        std::thread::yield_now();
-                    }
-                    std::mem::replace(&mut pre.0, Repr::Anonymous)
-                }
-                Repr::Num(node) => {
-                    let Some(NumNode { mut pre, .. }) = Arc::into_inner(node) else {
-                        break;
-                    };
-                    drained += 1;
-                    if drained.is_multiple_of(4096) {
-                        std::thread::yield_now();
-                    }
-                    std::mem::replace(&mut pre.0, Repr::Anonymous)
-                }
-            };
+        let Some(node) = self.0.take() else {
+            return;
+        };
+        if let Some(NameNode { mut pre, .. }) = Arc::into_inner(node)
+            && let Some(tail) = pre.0.take()
+        {
+            drop_unique_name_tail(tail);
         }
     }
 }
@@ -570,43 +656,62 @@ impl Ord for Name {
     fn cmp(&self, other: &Name) -> std::cmp::Ordering {
         use std::cmp::Ordering;
 
+        const INLINE_CAP: usize = 16;
         let mut left = &self.0;
         let mut right = &other.0;
-        let mut equal_constructor_pairs = Vec::new();
+        let mut inline_pairs: [Option<(&NameNode, &NameNode)>; INLINE_CAP] = [None; INLINE_CAP];
+        let mut inline_len = 0usize;
+        let mut overflow_pairs: Vec<(&NameNode, &NameNode)> = Vec::new();
         loop {
             match (left, right) {
-                (Repr::Anonymous, Repr::Anonymous) => break,
-                (Repr::Anonymous, _) => return Ordering::Less,
-                (_, Repr::Anonymous) => return Ordering::Greater,
-                (Repr::Num(a), Repr::Num(b)) => {
+                (None, None) => break,
+                (None, Some(_)) => return Ordering::Less,
+                (Some(_), None) => return Ordering::Greater,
+                (Some(a), Some(b)) => {
                     if Arc::ptr_eq(a, b) {
                         break;
                     }
-                    equal_constructor_pairs.push((left, right));
-                    left = &a.pre.0;
-                    right = &b.pre.0;
-                }
-                (Repr::Num(_), Repr::Str(_)) => return Ordering::Less,
-                (Repr::Str(_), Repr::Num(_)) => return Ordering::Greater,
-                (Repr::Str(a), Repr::Str(b)) => {
-                    if Arc::ptr_eq(a, b) {
-                        break;
+                    match (&a.kind, &b.kind) {
+                        (NameKind::Num { .. }, NameKind::Str(_)) => return Ordering::Less,
+                        (NameKind::Str(_), NameKind::Num { .. }) => return Ordering::Greater,
+                        _ => {
+                            if inline_len < INLINE_CAP {
+                                inline_pairs[inline_len] = Some((a.as_ref(), b.as_ref()));
+                                inline_len += 1;
+                            } else {
+                                overflow_pairs.push((a.as_ref(), b.as_ref()));
+                            }
+                            left = &a.pre.0;
+                            right = &b.pre.0;
+                        }
                     }
-                    equal_constructor_pairs.push((left, right));
-                    left = &a.pre.0;
-                    right = &b.pre.0;
                 }
             }
         }
 
-        for (left, right) in equal_constructor_pairs.into_iter().rev() {
-            let order = match (left, right) {
-                (Repr::Num(a), Repr::Num(b)) => {
-                    (a.component, a.overflowed).cmp(&(b.component, b.overflowed))
-                }
-                (Repr::Str(a), Repr::Str(b)) => a.component.cmp(&b.component),
-                _ => unreachable!("the descent records only equal constructors"),
-            };
+        let cmp_pair = |(a, b): (&NameNode, &NameNode)| match (&a.kind, &b.kind) {
+            (
+                NameKind::Num {
+                    component: ca,
+                    overflowed: oa,
+                },
+                NameKind::Num {
+                    component: cb,
+                    overflowed: ob,
+                },
+            ) => (ca, oa).cmp(&(cb, ob)),
+            (NameKind::Str(sa), NameKind::Str(sb)) => sa.cmp(sb),
+            _ => unreachable!("the descent records only equal constructors"),
+        };
+
+        for &pair in overflow_pairs.iter().rev() {
+            let order = cmp_pair(pair);
+            if order != Ordering::Equal {
+                return order;
+            }
+        }
+        for pair in inline_pairs[..inline_len].iter().rev().flatten() {
+            let order = cmp_pair(*pair);
             if order != Ordering::Equal {
                 return order;
             }
@@ -632,27 +737,28 @@ impl Name {
         let mut right = &other.0;
         loop {
             match (left, right) {
-                (Repr::Anonymous, Repr::Anonymous) => return Ordering::Equal,
-                (Repr::Anonymous, _) => return Ordering::Less,
-                (_, Repr::Anonymous) => return Ordering::Greater,
-                (Repr::Num(a), Repr::Num(b)) => {
+                (None, None) => return Ordering::Equal,
+                (None, Some(_)) => return Ordering::Less,
+                (Some(_), None) => return Ordering::Greater,
+                (Some(a), Some(b)) => {
                     if Arc::ptr_eq(a, b) {
                         return Ordering::Equal;
                     }
-                    let order = (a.component, a.overflowed).cmp(&(b.component, b.overflowed));
-                    if order != Ordering::Equal {
-                        return order;
-                    }
-                    left = &a.pre.0;
-                    right = &b.pre.0;
-                }
-                (Repr::Num(_), Repr::Str(_)) => return Ordering::Less,
-                (Repr::Str(_), Repr::Num(_)) => return Ordering::Greater,
-                (Repr::Str(a), Repr::Str(b)) => {
-                    if Arc::ptr_eq(a, b) {
-                        return Ordering::Equal;
-                    }
-                    let order = a.component.cmp(&b.component);
+                    let order = match (&a.kind, &b.kind) {
+                        (
+                            NameKind::Num {
+                                component: ca,
+                                overflowed: oa,
+                            },
+                            NameKind::Num {
+                                component: cb,
+                                overflowed: ob,
+                            },
+                        ) => (ca, oa).cmp(&(cb, ob)),
+                        (NameKind::Num { .. }, NameKind::Str(_)) => return Ordering::Less,
+                        (NameKind::Str(_), NameKind::Num { .. }) => return Ordering::Greater,
+                        (NameKind::Str(sa), NameKind::Str(sb)) => sa.cmp(sb),
+                    };
                     if order != Ordering::Equal {
                         return order;
                     }
@@ -979,36 +1085,61 @@ mod tests {
 
     fn recursive_cmp(left: &Name, right: &Name) -> std::cmp::Ordering {
         use std::cmp::Ordering;
-        match (&left.0, &right.0) {
-            (Repr::Anonymous, Repr::Anonymous) => Ordering::Equal,
-            (Repr::Anonymous, _) => Ordering::Less,
-            (_, Repr::Anonymous) => Ordering::Greater,
-            (Repr::Num(a), Repr::Num(b)) => recursive_cmp(&a.pre, &b.pre)
-                .then_with(|| (a.component, a.overflowed).cmp(&(b.component, b.overflowed))),
-            (Repr::Num(_), Repr::Str(_)) => Ordering::Less,
-            (Repr::Str(_), Repr::Num(_)) => Ordering::Greater,
-            (Repr::Str(a), Repr::Str(b)) => {
-                recursive_cmp(&a.pre, &b.pre).then_with(|| a.component.cmp(&b.component))
-            }
+        match (left.0.as_deref(), right.0.as_deref()) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(a), Some(b)) => match (&a.kind, &b.kind) {
+                (
+                    NameKind::Num {
+                        component: ca,
+                        overflowed: oa,
+                    },
+                    NameKind::Num {
+                        component: cb,
+                        overflowed: ob,
+                    },
+                ) => recursive_cmp(&a.pre, &b.pre).then_with(|| (ca, oa).cmp(&(cb, ob))),
+                (NameKind::Num { .. }, NameKind::Str(_)) => Ordering::Less,
+                (NameKind::Str(_), NameKind::Num { .. }) => Ordering::Greater,
+                (NameKind::Str(sa), NameKind::Str(sb)) => {
+                    recursive_cmp(&a.pre, &b.pre).then_with(|| sa.cmp(sb))
+                }
+            },
         }
     }
 
     fn recursive_quick_cmp_aux(left: &Name, right: &Name) -> std::cmp::Ordering {
         use std::cmp::Ordering;
-        match (&left.0, &right.0) {
-            (Repr::Anonymous, Repr::Anonymous) => Ordering::Equal,
-            (Repr::Anonymous, _) => Ordering::Less,
-            (_, Repr::Anonymous) => Ordering::Greater,
-            (Repr::Num(a), Repr::Num(b)) => (a.component, a.overflowed)
-                .cmp(&(b.component, b.overflowed))
-                .then_with(|| recursive_quick_cmp_aux(&a.pre, &b.pre)),
-            (Repr::Num(_), Repr::Str(_)) => Ordering::Less,
-            (Repr::Str(_), Repr::Num(_)) => Ordering::Greater,
-            (Repr::Str(a), Repr::Str(b)) => a
-                .component
-                .cmp(&b.component)
-                .then_with(|| recursive_quick_cmp_aux(&a.pre, &b.pre)),
+        match (left.0.as_deref(), right.0.as_deref()) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(a), Some(b)) => match (&a.kind, &b.kind) {
+                (
+                    NameKind::Num {
+                        component: ca,
+                        overflowed: oa,
+                    },
+                    NameKind::Num {
+                        component: cb,
+                        overflowed: ob,
+                    },
+                ) => (ca, oa)
+                    .cmp(&(cb, ob))
+                    .then_with(|| recursive_quick_cmp_aux(&a.pre, &b.pre)),
+                (NameKind::Num { .. }, NameKind::Str(_)) => Ordering::Less,
+                (NameKind::Str(_), NameKind::Num { .. }) => Ordering::Greater,
+                (NameKind::Str(sa), NameKind::Str(sb)) => sa
+                    .cmp(sb)
+                    .then_with(|| recursive_quick_cmp_aux(&a.pre, &b.pre)),
+            },
         }
+    }
+
+    #[test]
+    fn name_handle_is_pointer_sized() {
+        assert_eq!(std::mem::size_of::<Name>(), std::mem::size_of::<usize>());
     }
 
     fn mixed_name(depth: usize) -> Name {

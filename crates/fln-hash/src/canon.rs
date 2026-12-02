@@ -1347,13 +1347,52 @@ impl Canonical for Expr {
     const SCHEMA: SchemaId = SCHEMA_EXPR;
 
     fn write_body(&self, w: &mut CanonWriter) {
+        #[derive(Clone, Copy)]
         enum WriteTask<'a> {
             Expr(&'a Expr),
             BinderInfo(BinderInfo),
             NonDep(bool),
         }
 
-        let mut pending = vec![WriteTask::Expr(self)];
+        struct SmallWriteStack<'a> {
+            inline: [WriteTask<'a>; 32],
+            inline_len: usize,
+            spill: Vec<WriteTask<'a>>,
+        }
+        impl<'a> SmallWriteStack<'a> {
+            #[inline]
+            fn new(first: WriteTask<'a>) -> Self {
+                let mut inline = [WriteTask::NonDep(false); 32];
+                inline[0] = first;
+                Self {
+                    inline,
+                    inline_len: 1,
+                    spill: Vec::new(),
+                }
+            }
+            #[inline]
+            fn push(&mut self, task: WriteTask<'a>) {
+                if self.spill.is_empty() && self.inline_len < self.inline.len() {
+                    self.inline[self.inline_len] = task;
+                    self.inline_len += 1;
+                } else {
+                    self.spill.push(task);
+                }
+            }
+            #[inline]
+            fn pop(&mut self) -> Option<WriteTask<'a>> {
+                if let Some(task) = self.spill.pop() {
+                    return Some(task);
+                }
+                if self.inline_len > 0 {
+                    self.inline_len -= 1;
+                    return Some(self.inline[self.inline_len]);
+                }
+                None
+            }
+        }
+
+        let mut pending = SmallWriteStack::new(WriteTask::Expr(self));
         while let Some(task) = pending.pop() {
             // A bounded writer that has overflowed stores nothing more; stop
             // walking so an oversized term costs time bounded by the limit too.

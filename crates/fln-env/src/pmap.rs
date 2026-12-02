@@ -632,11 +632,16 @@ impl<K: Clone + Eq + Ord, V: Clone> CollisionBucket<K, V> {
 
     fn get(&self, key: &K) -> Option<&V> {
         match self {
-            CollisionBucket::Inline(entries) => entries
-                .binary_search_by(|entry| entry.key.cmp(key))
-                .ok()
-                .and_then(|index| entries.get(index))
-                .map(|entry| &entry.value),
+            CollisionBucket::Inline(entries) => {
+                if let [entry] = entries.as_slice() {
+                    return (entry.key == *key).then_some(&entry.value);
+                }
+                entries
+                    .binary_search_by(|entry| entry.key.cmp(key))
+                    .ok()
+                    .and_then(|index| entries.get(index))
+                    .map(|entry| &entry.value)
+            }
             CollisionBucket::Tree { root, .. } => {
                 collision_find_unprofiled(root, key).map(|entry| &entry.value)
             }

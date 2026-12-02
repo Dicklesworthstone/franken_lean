@@ -38,11 +38,20 @@ const IV: [u32; 8] = [
     0x5BE0_CD19,
 ];
 
-/// Message-word permutation applied between rounds (spec §2.2, table 2).
-const MSG_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+/// Precomputed message-word schedule across all 7 rounds (spec §2.2, table 2).
+const MSG_SCHEDULE: [[usize; 16]; 7] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
+    [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1],
+    [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6],
+    [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4],
+    [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7],
+    [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13],
+];
 
 /// The quarter-round mixing function G (spec §2.2, fig. 2).
-fn g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+#[inline(always)]
+const fn g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
     state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
     state[d] = (state[d] ^ state[a]).rotate_right(16);
     state[c] = state[c].wrapping_add(state[d]);
@@ -54,28 +63,22 @@ fn g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my:
 }
 
 /// One full round: G over the four columns, then the four diagonals.
-fn round(state: &mut [u32; 16], m: &[u32; 16]) {
-    g(state, 0, 4, 8, 12, m[0], m[1]);
-    g(state, 1, 5, 9, 13, m[2], m[3]);
-    g(state, 2, 6, 10, 14, m[4], m[5]);
-    g(state, 3, 7, 11, 15, m[6], m[7]);
-    g(state, 0, 5, 10, 15, m[8], m[9]);
-    g(state, 1, 6, 11, 12, m[10], m[11]);
-    g(state, 2, 7, 8, 13, m[12], m[13]);
-    g(state, 3, 4, 9, 14, m[14], m[15]);
-}
-
-fn permute(m: &mut [u32; 16]) {
-    let mut permuted = [0u32; 16];
-    for (dst, &src) in permuted.iter_mut().zip(MSG_PERMUTATION.iter()) {
-        *dst = m[src];
-    }
-    *m = permuted;
+#[inline(always)]
+const fn round(state: &mut [u32; 16], m: &[u32; 16], schedule: &[usize; 16]) {
+    g(state, 0, 4, 8, 12, m[schedule[0]], m[schedule[1]]);
+    g(state, 1, 5, 9, 13, m[schedule[2]], m[schedule[3]]);
+    g(state, 2, 6, 10, 14, m[schedule[4]], m[schedule[5]]);
+    g(state, 3, 7, 11, 15, m[schedule[6]], m[schedule[7]]);
+    g(state, 0, 5, 10, 15, m[schedule[8]], m[schedule[9]]);
+    g(state, 1, 6, 11, 12, m[schedule[10]], m[schedule[11]]);
+    g(state, 2, 7, 8, 13, m[schedule[12]], m[schedule[13]]);
+    g(state, 3, 4, 9, 14, m[schedule[14]], m[schedule[15]]);
 }
 
 /// The 7-round compression function (spec §2.2), returning the full 16-word
 /// output state (the low 8 words are the chaining value; all 16 feed the XOF).
-fn compress(
+#[inline]
+const fn compress(
     chaining_value: &[u32; 8],
     block_words: &[u32; 16],
     counter: u64,
@@ -100,27 +103,55 @@ fn compress(
         block_len,
         flags,
     ];
-    let mut block = *block_words;
 
-    round(&mut state, &block); // round 1
-    permute(&mut block);
-    round(&mut state, &block); // round 2
-    permute(&mut block);
-    round(&mut state, &block); // round 3
-    permute(&mut block);
-    round(&mut state, &block); // round 4
-    permute(&mut block);
-    round(&mut state, &block); // round 5
-    permute(&mut block);
-    round(&mut state, &block); // round 6
-    permute(&mut block);
-    round(&mut state, &block); // round 7
+    round(&mut state, block_words, &MSG_SCHEDULE[0]);
+    round(&mut state, block_words, &MSG_SCHEDULE[1]);
+    round(&mut state, block_words, &MSG_SCHEDULE[2]);
+    round(&mut state, block_words, &MSG_SCHEDULE[3]);
+    round(&mut state, block_words, &MSG_SCHEDULE[4]);
+    round(&mut state, block_words, &MSG_SCHEDULE[5]);
+    round(&mut state, block_words, &MSG_SCHEDULE[6]);
 
-    for i in 0..8 {
+    let mut i = 0;
+    while i < 8 {
         state[i] ^= state[i + 8];
         state[i + 8] ^= chaining_value[i];
+        i += 1;
     }
     state
+}
+
+/// Compile-time derivation of the 8 key words for a short (<= 64 B) `derive_key`
+/// context string (spec §2.6).
+pub(crate) const fn derive_key_words_short(context: &str) -> [u32; 8] {
+    let bytes = context.as_bytes();
+    assert!(
+        bytes.len() <= BLOCK_LEN,
+        "derive_key context exceeds one block"
+    );
+    let mut block = [0u8; BLOCK_LEN];
+    let mut i = 0;
+    while i < bytes.len() {
+        block[i] = bytes[i];
+        i += 1;
+    }
+    let mut words = [0u32; 16];
+    let mut w = 0;
+    while w < 16 {
+        let b = w * 4;
+        words[w] = u32::from_le_bytes([block[b], block[b + 1], block[b + 2], block[b + 3]]);
+        w += 1;
+    }
+    let out = compress(
+        &IV,
+        &words,
+        0,
+        bytes.len() as u32,
+        DERIVE_KEY_CONTEXT | CHUNK_START | CHUNK_END | ROOT,
+    );
+    [
+        out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
+    ]
 }
 
 fn first_8_words(compression_output: [u32; 16]) -> [u32; 8] {
@@ -302,20 +333,24 @@ const MAX_STACK_DEPTH: usize = 54;
 pub struct Hasher {
     chunk_state: ChunkState,
     key_words: [u32; 8],
-    cv_stack: [[u32; 8]; MAX_STACK_DEPTH],
-    cv_stack_len: u8,
+    cv_stack: Vec<[u32; 8]>,
     flags: u32,
 }
 
 impl Hasher {
+    #[inline]
     fn new_internal(key_words: [u32; 8], flags: u32) -> Hasher {
         Hasher {
             chunk_state: ChunkState::new(&key_words, 0, flags),
             key_words,
-            cv_stack: [[0; 8]; MAX_STACK_DEPTH],
-            cv_stack_len: 0,
+            cv_stack: Vec::new(),
             flags,
         }
+    }
+
+    #[inline]
+    pub(crate) fn new_with_derived_key(key_words: [u32; 8]) -> Hasher {
+        Hasher::new_internal(key_words, DERIVE_KEY_MATERIAL)
     }
 
     /// Regular hash mode: key words are the IV, no mode flag (spec §2.4).
@@ -341,6 +376,7 @@ impl Hasher {
     /// Key derivation mode (spec §2.6): hash the context string under
     /// DERIVE_KEY_CONTEXT with the IV key, then use its 32-byte output as the
     /// key words under DERIVE_KEY_MATERIAL.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new_derive_key(context: &str) -> Hasher {
         let mut context_hasher = Hasher::new_internal(IV, DERIVE_KEY_CONTEXT);
         context_hasher.update(context.as_bytes());
@@ -349,15 +385,12 @@ impl Hasher {
     }
 
     fn push_stack(&mut self, cv: [u32; 8]) {
-        debug_assert!((self.cv_stack_len as usize) < MAX_STACK_DEPTH);
-        self.cv_stack[self.cv_stack_len as usize] = cv;
-        self.cv_stack_len += 1;
+        debug_assert!(self.cv_stack.len() < MAX_STACK_DEPTH);
+        self.cv_stack.push(cv);
     }
 
     fn pop_stack(&mut self) -> [u32; 8] {
-        debug_assert!(self.cv_stack_len > 0);
-        self.cv_stack_len -= 1;
-        self.cv_stack[self.cv_stack_len as usize]
+        self.cv_stack.pop().expect("cv_stack non-empty")
     }
 
     /// Left-full subtree merging (spec §2.1): after completing chunk number
@@ -405,7 +438,7 @@ impl Hasher {
         // Fold the stack right-to-left into a chain of parent Outputs; the
         // topmost (final) Output gets the ROOT flag inside root_output_bytes.
         let mut output = self.chunk_state.output();
-        let mut parent_nodes_remaining = self.cv_stack_len as usize;
+        let mut parent_nodes_remaining = self.cv_stack.len();
         while parent_nodes_remaining > 0 {
             parent_nodes_remaining -= 1;
             output = parent_output(

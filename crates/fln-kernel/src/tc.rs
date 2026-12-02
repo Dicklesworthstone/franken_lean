@@ -149,8 +149,54 @@ pub(crate) type KMap<K, V> = HashMap<K, V, DetHashState>;
 /// The table lives and dies with one `TypeChecker`: nothing it retains
 /// outlives the check, and growth is bounded by the step budget every
 /// constructing operation already charges (§8.2c).
+enum SmallBucket<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T> SmallBucket<T> {
+    fn as_slice(&self) -> &[T] {
+        match self {
+            SmallBucket::One(x) => std::slice::from_ref(x),
+            SmallBucket::Many(v) => v.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            SmallBucket::One(x) => std::slice::from_mut(x),
+            SmallBucket::Many(v) => v.as_mut_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            SmallBucket::One(_) => 1,
+            SmallBucket::Many(v) => v.len(),
+        }
+    }
+
+    fn push(&mut self, value: T) {
+        match self {
+            SmallBucket::Many(v) => v.push(value),
+            SmallBucket::One(_) => {
+                let placeholder = SmallBucket::Many(Vec::with_capacity(2));
+                let old = std::mem::replace(self, placeholder);
+                let SmallBucket::One(first) = old else {
+                    unreachable!()
+                };
+                let SmallBucket::Many(v) = self else {
+                    unreachable!()
+                };
+                v.push(first);
+                v.push(value);
+            }
+        }
+    }
+}
+
 struct Interner {
-    table: KMap<u64, Vec<Expr>>,
+    table: KMap<u64, SmallBucket<Expr>>,
     hits: u64,
     misses: u64,
 }
@@ -166,16 +212,26 @@ impl Interner {
 
     /// The retained representative of `e`'s structural identity class.
     fn intern(&mut self, e: Expr) -> Expr {
-        let bucket = self.table.entry(e.data().0).or_default();
-        for candidate in bucket.iter() {
-            if *candidate == e {
-                self.hits += 1;
-                return candidate.clone();
+        use std::collections::hash_map::Entry;
+        match self.table.entry(e.data().0) {
+            Entry::Vacant(slot) => {
+                self.misses += 1;
+                slot.insert(SmallBucket::One(e.clone()));
+                e
+            }
+            Entry::Occupied(mut slot) => {
+                let bucket = slot.get_mut();
+                for candidate in bucket.as_slice() {
+                    if *candidate == e {
+                        self.hits += 1;
+                        return candidate.clone();
+                    }
+                }
+                self.misses += 1;
+                bucket.push(e.clone());
+                e
             }
         }
-        self.misses += 1;
-        bucket.push(e.clone());
-        e
     }
 
     #[cfg(test)]
@@ -300,12 +356,12 @@ fn clear_whnf_head(stop: Stop) -> Stop {
 /// same code paths with room to keep hits. 16x is a first tuning, not a sweep.
 const TYPE_CHECKER_CACHE_MAX_ENTRIES: usize = 1_048_576;
 const TYPE_CHECKER_CACHE_MAX_BUCKET_ENTRIES: usize = 64;
-const TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCY_CELLS: usize = 262_144;
+const TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCY_CELLS: usize = 8_388_608;
 const TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCIES_PER_ENTRY: usize = 256;
-const TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCY_SCAN_NODES: usize = 33_554_432;
+const TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCY_SCAN_NODES: usize = 536_870_912;
 const TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCY_SCAN_NODES_PER_ENTRY: usize = 65_536;
 /// Rows a `FreeVars` memo holds before the next scan starts it over.
-const FREE_VARS_MAX_ROWS: usize = 262_144;
+const FREE_VARS_MAX_ROWS: usize = 1_048_576;
 /// Bounded outcome memo for the lazy-delta loop (bead `fln-4hol` item 2):
 /// verbatim pair re-entry inside one checker — measured at 26,583 revisits
 /// of six pairs in a single invocation on Vector.swap_swap while the pin
@@ -316,7 +372,7 @@ const FREE_VARS_MAX_ROWS: usize = 262_144;
 const TYPE_CHECKER_LAZY_DELTA_OUTCOME_MAX_ROWS: usize = 262_144;
 /// Dedicated visit allowance for discovering a row's dependency slice, so
 /// memo bookkeeping can never starve the caches' own 33,554,432-visit pool.
-const TYPE_CHECKER_LAZY_DELTA_OUTCOME_SCAN_NODES: u64 = 4_194_304;
+const TYPE_CHECKER_LAZY_DELTA_OUTCOME_SCAN_NODES: u64 = 67_108_864;
 const TYPE_CHECKER_CACHE_MAX_PRIORITY_RESULTS: usize = 16;
 const TYPE_CHECKER_CACHE_MAX_PRIORITY_SCAN_NODES: usize = 4_194_304;
 /// Bounded outcome memo for the K-recursor major coercion (bead `fln-4hol`
@@ -381,19 +437,18 @@ struct LocalDecl {
 /// comment 3336). Capacity, fill order and the degraded transition are
 /// unchanged: a bucket at the cap flips `degraded` exactly where a fully
 /// occupied array did.
+#[derive(Default)]
 struct DependencyScanSeen {
-    structural: KMap<u64, Vec<Expr>>,
+    structural: KMap<u64, SmallBucket<Expr>>,
     allocations: KMap<usize, ()>,
     degraded: bool,
 }
 
 impl DependencyScanSeen {
-    fn new() -> Self {
-        Self {
-            structural: KMap::default(),
-            allocations: KMap::default(),
-            degraded: false,
-        }
+    fn clear(&mut self) {
+        self.structural.clear();
+        self.allocations.clear();
+        self.degraded = false;
     }
 
     /// The identical subterm already recorded, if any: `None` when the subterm
@@ -401,13 +456,22 @@ impl DependencyScanSeen {
     /// hash bucket ran out of slots.
     fn admit(&mut self, current: &Expr) -> Option<Expr> {
         if !self.degraded {
-            let bucket = self.structural.entry(current.data().0).or_default();
-            if let Some(earlier) = bucket.iter().find(|candidate| *candidate == current) {
-                return Some(earlier.clone());
-            }
-            if bucket.len() < TYPE_CHECKER_CACHE_MAX_BUCKET_ENTRIES {
-                bucket.push(current.clone());
-                return None;
+            use std::collections::hash_map::Entry;
+            match self.structural.entry(current.data().0) {
+                Entry::Vacant(slot) => {
+                    slot.insert(SmallBucket::One(current.clone()));
+                    return None;
+                }
+                Entry::Occupied(mut slot) => {
+                    let bucket = slot.get_mut();
+                    if let Some(earlier) = bucket.as_slice().iter().find(|c| *c == current) {
+                        return Some(earlier.clone());
+                    }
+                    if bucket.len() < TYPE_CHECKER_CACHE_MAX_BUCKET_ENTRIES {
+                        bucket.push(current.clone());
+                        return None;
+                    }
+                }
             }
             self.degraded = true;
         }
@@ -445,6 +509,9 @@ struct FreeVars {
     rows: KMap<usize, (Expr, Rc<[u32]>)>,
     index: KMap<FVarId, u32>,
     ids: Vec<FVarId>,
+    seen: DependencyScanSeen,
+    scan_ids: Vec<FVarId>,
+    scan_seen_ids: Vec<u32>,
 }
 
 impl FreeVars {
@@ -452,6 +519,10 @@ impl FreeVars {
     fn start_scan(&mut self) {
         if self.rows.len() >= FREE_VARS_MAX_ROWS {
             *self = FreeVars::default();
+        } else {
+            self.seen.clear();
+            self.scan_ids.clear();
+            self.scan_seen_ids.clear();
         }
     }
 
@@ -490,7 +561,14 @@ impl FreeVars {
         seen: &mut DependencyScanSeen,
         nodes_left: &mut usize,
     ) -> Option<Rc<[u32]>> {
-        let mut pending = vec![(root.clone(), false)];
+        if self.rows.contains_key(&root.allocation_identity()) {
+            let earlier = seen.admit(root);
+            if earlier.is_none() {
+                *nodes_left = nodes_left.checked_sub(1)?;
+            }
+            return self.get(root);
+        }
+        let mut pending: Vec<(&Expr, bool)> = vec![(root, false)];
         while let Some((current, built)) = pending.pop() {
             // In the order the walk before this memo met them.
             let children: [Option<&Expr>; 3] = match current.node() {
@@ -511,23 +589,23 @@ impl FreeVars {
             };
             let children = children.into_iter().flatten();
             if !built {
-                let earlier = seen.admit(&current);
+                let earlier = seen.admit(current);
                 if earlier.is_none() {
                     *nodes_left = nodes_left.checked_sub(1)?;
                 }
-                if self.get(&current).is_some() {
+                if self.rows.contains_key(&current.allocation_identity()) {
                     continue;
                 }
                 // An equal term met earlier in this scan has the same free
                 // variables; keep them for this allocation too.
                 if let Some(set) = earlier.as_ref().and_then(|earlier| self.get(earlier)) {
-                    self.record(&current, &set);
+                    self.record(current, &set);
                     continue;
                 }
-                pending.push((current.clone(), true));
+                pending.push((current, true));
                 for child in children.rev() {
                     if child.has_fvar() {
-                        pending.push((child.clone(), false));
+                        pending.push((child, false));
                     } else if seen.admit(child).is_none() {
                         *nodes_left = nodes_left.checked_sub(1)?;
                     }
@@ -537,28 +615,42 @@ impl FreeVars {
             let set: Rc<[u32]> = match current.node() {
                 ExprNode::FVar { id } => Rc::from([self.intern(id)?]),
                 _ => {
-                    let mut parts = Vec::new();
+                    let mut parts: [Option<Rc<[u32]>>; 3] = [None, None, None];
+                    let mut count = 0usize;
                     for child in children.filter(|child| child.has_fvar()) {
-                        parts.push(self.get(child)?);
+                        parts[count] = Some(self.get(child)?);
+                        count += 1;
                     }
-                    let (first, rest) = parts.split_first()?;
-                    let mut merged = first.to_vec();
-                    for &index in rest.iter().flat_map(|part| part.iter()) {
-                        if !merged.contains(&index) {
-                            merged.push(index);
-                            if merged.len() > TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCIES_PER_ENTRY {
-                                return None;
+                    if count == 0 {
+                        return None;
+                    }
+                    let first = parts[0].take()?;
+                    if count == 1
+                        || parts[1..count]
+                            .iter()
+                            .flatten()
+                            .all(|part| part.iter().all(|index| first.contains(index)))
+                    {
+                        first
+                    } else {
+                        let mut merged = first.to_vec();
+                        for part in parts[1..count].iter().flatten() {
+                            for &index in part.iter() {
+                                if !merged.contains(&index) {
+                                    merged.push(index);
+                                    if merged.len()
+                                        > TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCIES_PER_ENTRY
+                                    {
+                                        return None;
+                                    }
+                                }
                             }
                         }
-                    }
-                    if merged.len() == first.len() {
-                        Rc::clone(first)
-                    } else {
                         Rc::from(merged)
                     }
                 }
             };
-            self.record(&current, &set);
+            self.record(current, &set);
         }
         self.get(root)
     }
@@ -602,7 +694,7 @@ impl DependencyScanRefusal {
 fn collect_fvar_ids(
     expr: &Expr,
     ids: &mut Vec<FVarId>,
-    seen_ids: &mut KMap<u32, ()>,
+    seen_ids: &mut Vec<u32>,
     scan: (&mut FreeVars, &mut DependencyScanSeen),
     nodes_left: &mut usize,
 ) -> bool {
@@ -614,7 +706,8 @@ fn collect_fvar_ids(
         return false;
     };
     for &index in set.iter() {
-        if seen_ids.insert(index, ()).is_none() {
+        if !seen_ids.contains(&index) {
+            seen_ids.push(index);
             let Some(id) = free_vars.ids.get(index as usize) else {
                 return false;
             };
@@ -634,59 +727,64 @@ fn local_dependencies(
     free_vars: &mut FreeVars,
     nodes_left: &mut usize,
 ) -> Result<Vec<LocalDependency>, DependencyScanRefusal> {
+    if expressions.iter().all(|expr| !expr.has_fvar()) {
+        return Ok(Vec::new());
+    }
     free_vars.start_scan();
-    let mut ids = Vec::new();
-    let mut seen_ids = KMap::default();
-    let mut seen_nodes = DependencyScanSeen::new();
-    for expression in expressions {
-        let scan = (&mut *free_vars, &mut seen_nodes);
-        if !collect_fvar_ids(expression, &mut ids, &mut seen_ids, scan, nodes_left) {
-            return Err(DependencyScanRefusal::Permanent);
-        }
-    }
-    if ids.len() > TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCIES_PER_ENTRY {
-        return Err(DependencyScanRefusal::Permanent);
-    }
-    let mut next = 0;
-    let mut dependencies = Vec::new();
-    while let Some(id) = ids.get(next).cloned() {
-        next += 1;
-        // The one retryable refusal: this binder is absent from the current
-        // position map. A different context holding the same packed key may
-        // resolve it, so the caller records the blocker instead of a
-        // permanent row.
-        let Some(&position) = local_positions.get(&id) else {
-            return Err(DependencyScanRefusal::MissingFvar(id));
-        };
-        let local = locals
-            .get(position)
-            .ok_or(DependencyScanRefusal::Permanent)?;
-        let scan = (&mut *free_vars, &mut seen_nodes);
-        if !collect_fvar_ids(&local.type_, &mut ids, &mut seen_ids, scan, nodes_left) {
-            return Err(DependencyScanRefusal::Permanent);
-        }
-        if let Some(value) = &local.value
-            && !collect_fvar_ids(
-                value,
-                &mut ids,
-                &mut seen_ids,
-                (&mut *free_vars, &mut seen_nodes),
-                nodes_left,
-            )
-        {
-            return Err(DependencyScanRefusal::Permanent);
+    let mut seen_nodes = std::mem::take(&mut free_vars.seen);
+    let mut ids = std::mem::take(&mut free_vars.scan_ids);
+    let mut seen_ids = std::mem::take(&mut free_vars.scan_seen_ids);
+    let result = (|| {
+        for expression in expressions {
+            let scan = (&mut *free_vars, &mut seen_nodes);
+            if !collect_fvar_ids(expression, &mut ids, &mut seen_ids, scan, nodes_left) {
+                return Err(DependencyScanRefusal::Permanent);
+            }
         }
         if ids.len() > TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCIES_PER_ENTRY {
             return Err(DependencyScanRefusal::Permanent);
         }
-        dependencies.push(LocalDependency {
-            id,
-            generation: local.generation.ok_or(DependencyScanRefusal::Permanent)?,
-            position,
-        });
-    }
-    dependencies.sort_by(|left, right| left.id.0.cmp(&right.id.0));
-    Ok(dependencies)
+        let mut next = 0;
+        let mut dependencies = Vec::with_capacity(ids.len());
+        while let Some(id) = ids.get(next).cloned() {
+            next += 1;
+            let Some(&position) = local_positions.get(&id) else {
+                return Err(DependencyScanRefusal::MissingFvar(id));
+            };
+            let local = locals
+                .get(position)
+                .ok_or(DependencyScanRefusal::Permanent)?;
+            let scan = (&mut *free_vars, &mut seen_nodes);
+            if !collect_fvar_ids(&local.type_, &mut ids, &mut seen_ids, scan, nodes_left) {
+                return Err(DependencyScanRefusal::Permanent);
+            }
+            if let Some(value) = &local.value
+                && !collect_fvar_ids(
+                    value,
+                    &mut ids,
+                    &mut seen_ids,
+                    (&mut *free_vars, &mut seen_nodes),
+                    nodes_left,
+                )
+            {
+                return Err(DependencyScanRefusal::Permanent);
+            }
+            if ids.len() > TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCIES_PER_ENTRY {
+                return Err(DependencyScanRefusal::Permanent);
+            }
+            dependencies.push(LocalDependency {
+                id,
+                generation: local.generation.ok_or(DependencyScanRefusal::Permanent)?,
+                position,
+            });
+        }
+        dependencies.sort_by(|left, right| left.id.0.cmp(&right.id.0));
+        Ok(dependencies)
+    })();
+    free_vars.seen = seen_nodes;
+    free_vars.scan_ids = ids;
+    free_vars.scan_seen_ids = seen_ids;
+    result
 }
 
 fn dependencies_are_live(
@@ -2383,7 +2481,7 @@ struct InstantiateRevContext {
 struct InstantiateRevContextCache {
     contexts: KMap<(u64, usize), Vec<InstantiateRevContext>>,
     context_count: usize,
-    results: KMap<(u32, u64, u32), Vec<(Expr, Expr)>>,
+    results: KMap<(u32, u64, u32), SmallBucket<(Expr, Expr)>>,
     entries: usize,
     argument_cells: usize,
     max_contexts: usize,
@@ -2424,7 +2522,7 @@ impl InstantiateRevContextCache {
         (hash, values.len())
     }
 
-    fn context_id(&mut self, values: &[Expr]) -> Option<u32> {
+    fn context_id(&mut self, values: &[Expr]) -> Option<(u32, bool)> {
         if values.is_empty() || values.len() > TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCIES_PER_ENTRY {
             return None;
         }
@@ -2434,7 +2532,7 @@ impl InstantiateRevContextCache {
                 .iter()
                 .find_map(|context| (context.values == values).then_some(context.id))
         }) {
-            return Some(id);
+            return Some((id, false));
         }
         if self.context_count >= self.max_contexts
             || self.max_bucket_entries == 0
@@ -2459,23 +2557,28 @@ impl InstantiateRevContextCache {
             });
         self.context_count += 1;
         self.argument_cells += values.len();
-        Some(id)
+        Some((id, true))
     }
 
     fn get(&self, context: u32, source: &Expr, bound: u32) -> Option<Expr> {
         self.results
             .get(&(context, source.data().0, bound))?
+            .as_slice()
             .iter()
-            .find_map(|(candidate, result)| (candidate == source).then(|| result.clone()))
+            .find_map(|(candidate, result)| {
+                (candidate.allocation_identity() == source.allocation_identity()
+                    || candidate == source)
+                    .then(|| result.clone())
+            })
     }
 
     fn insert(&mut self, context: u32, source: Expr, bound: u32, result: Expr) {
         let packed = (context, source.data().0, bound);
         if let Some(bucket) = self.results.get_mut(&packed) {
-            if let Some((_, existing)) = bucket
-                .iter_mut()
-                .find(|(candidate, _)| candidate == &source)
-            {
+            if let Some((_, existing)) = bucket.as_mut_slice().iter_mut().find(|(candidate, _)| {
+                candidate.allocation_identity() == source.allocation_identity()
+                    || candidate == &source
+            }) {
                 *existing = result;
                 return;
             }
@@ -2489,7 +2592,8 @@ impl InstantiateRevContextCache {
         if self.entries >= self.max_entries || self.max_bucket_entries == 0 {
             return;
         }
-        self.results.insert(packed, vec![(source, result)]);
+        self.results
+            .insert(packed, SmallBucket::One((source, result)));
         self.entries += 1;
     }
 }
@@ -2763,6 +2867,8 @@ pub(crate) struct TypeChecker<'a> {
     instantiate_cache: InstantiateCache,
     instantiate_rev_context_cache: InstantiateRevContextCache,
     instantiate_lparams_cache: InstantiateLParamsCache,
+    inst_rev_done: KMap<(usize, u32), Expr>,
+    inst_lparams_done: KMap<usize, Expr>,
     recursor_major_cache: RecursorMajorCache,
     /// Set by `whnf_recursor_chain` around its own whnf: the local depth at
     /// which a recursor it meets is handed back as `Stop::DeferredRecursor`,
@@ -2830,6 +2936,8 @@ impl<'a> TypeChecker<'a> {
             instantiate_cache: InstantiateCache::new(),
             instantiate_rev_context_cache: InstantiateRevContextCache::new(),
             instantiate_lparams_cache: InstantiateLParamsCache::new(),
+            inst_rev_done: KMap::default(),
+            inst_lparams_done: KMap::default(),
             recursor_major_cache: RecursorMajorCache::new(),
             defer_recursor_major: None,
             recursor_chain_cache: None,
@@ -3048,12 +3156,13 @@ impl<'a> TypeChecker<'a> {
                 .ok_or(Stop::Exhausted(ExhaustionReason::Depth))
         };
         let mut done: KMap<(usize, u32, usize), Expr> = KMap::default();
-        let mut stack = vec![Op::Enter {
+        let mut stack = Vec::with_capacity(32);
+        stack.push(Op::Enter {
             e: e.clone(),
             k,
             subst: subst.clone(),
             depth,
-        }];
+        });
         while let Some(op) = stack.pop() {
             match op {
                 Op::Enter { e, k, subst, depth } => {
@@ -3286,9 +3395,36 @@ impl<'a> TypeChecker<'a> {
         bound: u32,
         depth: u32,
     ) -> KResult<Expr> {
+        if e.loose_bvar_range() <= bound || fvars.is_empty() {
+            self.step(depth)?;
+            return Ok(e.clone());
+        }
+        if let ExprNode::BVar { idx } = e.node() {
+            self.step(depth)?;
+            let count =
+                u32::try_from(fvars.len()).map_err(|_| Stop::Exhausted(ExhaustionReason::Depth))?;
+            let rel = *idx - bound;
+            let res = if rel < count {
+                let replacement = &fvars[fvars.len() - 1 - rel as usize];
+                if bound == 0 {
+                    replacement.clone()
+                } else {
+                    replacement
+                        .lift_loose(0, bound)
+                        .map_err(|_| Stop::Exhausted(ExhaustionReason::Depth))?
+                }
+            } else {
+                Expr::bvar(*idx - count).map_err(|_| Stop::Exhausted(ExhaustionReason::Depth))?
+            };
+            return Ok(res);
+        }
         let context = self.instantiate_rev_context_cache.context_id(fvars);
-        let mut cache = InstantiateRevCache::new();
-        self.instantiate_rev_cached(e, fvars, bound, depth, &mut cache, context)
+        let mut fallback = if context.is_none() {
+            Some(InstantiateRevCache::new())
+        } else {
+            None
+        };
+        self.instantiate_rev_cached(e, fvars, bound, depth, fallback.as_mut(), context)
     }
 
     fn instantiate_rev_cached(
@@ -3297,258 +3433,318 @@ impl<'a> TypeChecker<'a> {
         fvars: &[Expr],
         bound: u32,
         depth: u32,
-        cache: &mut InstantiateRevCache,
-        context: Option<u32>,
+        mut cache: Option<&mut InstantiateRevCache>,
+        context: Option<(u32, bool)>,
     ) -> KResult<Expr> {
         // Post-order heap walk. Batched beta and telescope opening feed this
         // the same deep spines `instantiate` just stopped recursing on
         // (FL-INV-07). Persistent cache still stores every computed node so a
         // repeated call pays only the entry `step`.
-        enum Op {
-            Enter { e: Expr, bound: u32, depth: u32 },
-            Finish { e: Expr, bound: u32 },
+        enum Op<'a> {
+            Enter { e: &'a Expr, bound: u32, depth: u32 },
+            Finish { e: &'a Expr, bound: u32 },
         }
-        let lookup = |done: &KMap<(usize, u32), Expr>, child: &Expr, bound: u32| -> KResult<Expr> {
-            done.get(&(child.allocation_identity(), bound))
-                .cloned()
-                .ok_or(Stop::Exhausted(ExhaustionReason::Depth))
-        };
         let count =
             u32::try_from(fvars.len()).map_err(|_| Stop::Exhausted(ExhaustionReason::Depth))?;
         if e.loose_bvar_range() <= bound || fvars.is_empty() {
             self.step(depth)?;
             return Ok(e.clone());
         }
+        let lookup = |done: &KMap<(usize, u32), Expr>, child: &Expr, bound: u32| -> KResult<Expr> {
+            if child.loose_bvar_range() <= bound {
+                return Ok(child.clone());
+            }
+            if let ExprNode::BVar { idx } = child.node() {
+                let relative = *idx - bound;
+                return if relative < count {
+                    let replacement = &fvars[(count - 1 - relative) as usize];
+                    if bound == 0 {
+                        Ok(replacement.clone())
+                    } else {
+                        replacement
+                            .lift_loose(0, bound)
+                            .map_err(|_| Stop::Exhausted(ExhaustionReason::Depth))
+                    }
+                } else {
+                    Expr::bvar(*idx - count).map_err(|_| Stop::Exhausted(ExhaustionReason::Depth))
+                };
+            }
+            done.get(&(child.allocation_identity(), bound))
+                .cloned()
+                .ok_or(Stop::Exhausted(ExhaustionReason::Depth))
+        };
         let entry_cached = match context {
-            Some(context) => self.instantiate_rev_context_cache.get(context, e, bound),
-            None => cache.get(e, bound),
+            Some((_, true)) => None,
+            Some((ctx, false)) => self.instantiate_rev_context_cache.get(ctx, e, bound),
+            None => cache.as_ref().and_then(|c| c.get(e, bound)),
         };
         if let Some(cached) = entry_cached {
             self.step(depth)?;
             return Ok(cached);
         }
-        let mut done: KMap<(usize, u32), Expr> = KMap::default();
-        let mut stack = vec![Op::Enter {
-            e: e.clone(),
-            bound,
-            depth,
-        }];
-        while let Some(op) = stack.pop() {
-            match op {
-                Op::Enter { e, bound, depth } => {
-                    self.step(depth)?;
-                    let key = (e.allocation_identity(), bound);
-                    if done.contains_key(&key) {
-                        continue;
-                    }
-                    let cached = match context {
-                        Some(context) => self.instantiate_rev_context_cache.get(context, &e, bound),
-                        None => cache.get(&e, bound),
-                    };
-                    if let Some(cached) = cached {
-                        done.insert(key, cached);
-                        continue;
-                    }
-                    if e.loose_bvar_range() <= bound || fvars.is_empty() {
-                        done.insert(key, e);
-                        continue;
-                    }
-                    match e.node() {
-                        ExprNode::BVar { idx } if *idx >= bound => {
-                            let relative = *idx - bound;
-                            let result = if relative < count {
-                                fvars[(count - 1 - relative) as usize]
-                                    .lift_loose(0, bound)
-                                    .map_err(|_| Stop::Exhausted(ExhaustionReason::Depth))?
-                            } else {
-                                Expr::bvar(idx - count)
-                                    .map_err(|_| Stop::Exhausted(ExhaustionReason::Depth))?
-                            };
-                            match context {
-                                Some(context) => self.instantiate_rev_context_cache.insert(
-                                    context,
-                                    e.clone(),
-                                    bound,
-                                    result.clone(),
-                                ),
-                                None => cache.insert(e.clone(), bound, result.clone()),
+        if let ExprNode::App { f, a } = e.node()
+            && !(f.loose_bvar_range() > bound && !matches!(f.node(), ExprNode::BVar { .. }))
+            && !(a.loose_bvar_range() > bound && !matches!(a.node(), ExprNode::BVar { .. }))
+        {
+            self.step(depth)?;
+            let empty = KMap::default();
+            let result = self.interner.intern(Expr::app(
+                lookup(&empty, f, bound)?,
+                lookup(&empty, a, bound)?,
+            ));
+            if let Some((ctx, _)) = context {
+                self.instantiate_rev_context_cache
+                    .insert(ctx, e.clone(), bound, result.clone());
+            }
+            return Ok(result);
+        }
+        let mut done = std::mem::take(&mut self.inst_rev_done);
+        done.clear();
+        let outcome: KResult<Expr> = (|| {
+            let mut stack = Vec::with_capacity(32);
+            stack.push(Op::Enter { e, bound, depth });
+            while let Some(op) = stack.pop() {
+                match op {
+                    Op::Enter { e, bound, depth } => {
+                        self.step(depth)?;
+                        if e.loose_bvar_range() <= bound {
+                            continue;
+                        }
+                        let key = (e.allocation_identity(), bound);
+                        if done.contains_key(&key) {
+                            continue;
+                        }
+                        let cached = match context {
+                            Some((_, true)) => None,
+                            Some((ctx, false)) => {
+                                self.instantiate_rev_context_cache.get(ctx, e, bound)
                             }
-                            done.insert(key, result);
+                            None => cache.as_ref().and_then(|c| c.get(e, bound)),
+                        };
+                        if let Some(cached) = cached {
+                            done.insert(key, cached);
+                            continue;
                         }
-                        ExprNode::BVar { .. }
-                        | ExprNode::FVar { .. }
-                        | ExprNode::MVar { .. }
-                        | ExprNode::Sort { .. }
-                        | ExprNode::Const { .. }
-                        | ExprNode::Lit { .. } => {
-                            match context {
-                                Some(context) => self.instantiate_rev_context_cache.insert(
-                                    context,
-                                    e.clone(),
-                                    bound,
-                                    e.clone(),
-                                ),
-                                None => cache.insert(e.clone(), bound, e.clone()),
+                        match e.node() {
+                            ExprNode::BVar { idx } if *idx >= bound => {
+                                let relative = *idx - bound;
+                                let result = if relative < count {
+                                    fvars[(count - 1 - relative) as usize]
+                                        .lift_loose(0, bound)
+                                        .map_err(|_| Stop::Exhausted(ExhaustionReason::Depth))?
+                                } else {
+                                    Expr::bvar(idx - count)
+                                        .map_err(|_| Stop::Exhausted(ExhaustionReason::Depth))?
+                                };
+                                done.insert(key, result);
                             }
-                            done.insert(key, e);
-                        }
-                        ExprNode::App { f, a } => {
-                            let (f, a) = (f.clone(), a.clone());
-                            stack.push(Op::Finish { e, bound });
-                            stack.push(Op::Enter {
-                                e: a,
-                                bound,
-                                depth: depth + 1,
-                            });
-                            stack.push(Op::Enter {
-                                e: f,
-                                bound,
-                                depth: depth + 1,
-                            });
-                        }
-                        ExprNode::Lam {
-                            binder_type, body, ..
-                        }
-                        | ExprNode::ForallE {
-                            binder_type, body, ..
-                        } => {
-                            let next_bound = bound
-                                .checked_add(1)
-                                .ok_or(Stop::Exhausted(ExhaustionReason::Depth))?;
-                            let (ty, body) = (binder_type.clone(), body.clone());
-                            stack.push(Op::Finish { e, bound });
-                            stack.push(Op::Enter {
-                                e: body,
-                                bound: next_bound,
-                                depth: depth + 1,
-                            });
-                            stack.push(Op::Enter {
-                                e: ty,
-                                bound,
-                                depth: depth + 1,
-                            });
-                        }
-                        ExprNode::LetE {
-                            type_, value, body, ..
-                        } => {
-                            let next_bound = bound
-                                .checked_add(1)
-                                .ok_or(Stop::Exhausted(ExhaustionReason::Depth))?;
-                            let (ty, value, body) = (type_.clone(), value.clone(), body.clone());
-                            stack.push(Op::Finish { e, bound });
-                            stack.push(Op::Enter {
-                                e: body,
-                                bound: next_bound,
-                                depth: depth + 1,
-                            });
-                            stack.push(Op::Enter {
-                                e: value,
-                                bound,
-                                depth: depth + 1,
-                            });
-                            stack.push(Op::Enter {
-                                e: ty,
-                                bound,
-                                depth: depth + 1,
-                            });
-                        }
-                        ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
-                            let inner = expr.clone();
-                            stack.push(Op::Finish { e, bound });
-                            stack.push(Op::Enter {
-                                e: inner,
-                                bound,
-                                depth: depth + 1,
-                            });
+                            ExprNode::BVar { .. }
+                            | ExprNode::FVar { .. }
+                            | ExprNode::MVar { .. }
+                            | ExprNode::Sort { .. }
+                            | ExprNode::Const { .. }
+                            | ExprNode::Lit { .. } => {
+                                done.insert(key, e.clone());
+                            }
+                            ExprNode::App { f, a } => {
+                                let (f_need, a_need) = (
+                                    f.loose_bvar_range() > bound
+                                        && !matches!(f.node(), ExprNode::BVar { .. }),
+                                    a.loose_bvar_range() > bound
+                                        && !matches!(a.node(), ExprNode::BVar { .. }),
+                                );
+                                stack.push(Op::Finish { e, bound });
+                                if a_need {
+                                    stack.push(Op::Enter {
+                                        e: a,
+                                        bound,
+                                        depth: depth + 1,
+                                    });
+                                }
+                                if f_need {
+                                    stack.push(Op::Enter {
+                                        e: f,
+                                        bound,
+                                        depth: depth + 1,
+                                    });
+                                }
+                            }
+                            ExprNode::Lam {
+                                binder_type, body, ..
+                            }
+                            | ExprNode::ForallE {
+                                binder_type, body, ..
+                            } => {
+                                let next_bound = bound
+                                    .checked_add(1)
+                                    .ok_or(Stop::Exhausted(ExhaustionReason::Depth))?;
+                                let (ty_need, body_need) = (
+                                    binder_type.loose_bvar_range() > bound
+                                        && !matches!(binder_type.node(), ExprNode::BVar { .. }),
+                                    body.loose_bvar_range() > next_bound
+                                        && !matches!(body.node(), ExprNode::BVar { .. }),
+                                );
+                                stack.push(Op::Finish { e, bound });
+                                if body_need {
+                                    stack.push(Op::Enter {
+                                        e: body,
+                                        bound: next_bound,
+                                        depth: depth + 1,
+                                    });
+                                }
+                                if ty_need {
+                                    stack.push(Op::Enter {
+                                        e: binder_type,
+                                        bound,
+                                        depth: depth + 1,
+                                    });
+                                }
+                            }
+                            ExprNode::LetE {
+                                type_, value, body, ..
+                            } => {
+                                let next_bound = bound
+                                    .checked_add(1)
+                                    .ok_or(Stop::Exhausted(ExhaustionReason::Depth))?;
+                                let (ty_need, val_need, body_need) = (
+                                    type_.loose_bvar_range() > bound
+                                        && !matches!(type_.node(), ExprNode::BVar { .. }),
+                                    value.loose_bvar_range() > bound
+                                        && !matches!(value.node(), ExprNode::BVar { .. }),
+                                    body.loose_bvar_range() > next_bound
+                                        && !matches!(body.node(), ExprNode::BVar { .. }),
+                                );
+                                stack.push(Op::Finish { e, bound });
+                                if body_need {
+                                    stack.push(Op::Enter {
+                                        e: body,
+                                        bound: next_bound,
+                                        depth: depth + 1,
+                                    });
+                                }
+                                if val_need {
+                                    stack.push(Op::Enter {
+                                        e: value,
+                                        bound,
+                                        depth: depth + 1,
+                                    });
+                                }
+                                if ty_need {
+                                    stack.push(Op::Enter {
+                                        e: type_,
+                                        bound,
+                                        depth: depth + 1,
+                                    });
+                                }
+                            }
+                            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                                let need = expr.loose_bvar_range() > bound
+                                    && !matches!(expr.node(), ExprNode::BVar { .. });
+                                stack.push(Op::Finish { e, bound });
+                                if need {
+                                    stack.push(Op::Enter {
+                                        e: expr,
+                                        bound,
+                                        depth: depth + 1,
+                                    });
+                                }
+                            }
                         }
                     }
-                }
-                Op::Finish { e, bound } => {
-                    let key = (e.allocation_identity(), bound);
-                    if done.contains_key(&key) {
-                        continue;
+                    Op::Finish { e, bound } => {
+                        let key = (e.allocation_identity(), bound);
+                        if done.contains_key(&key) {
+                            continue;
+                        }
+                        let result = match e.node() {
+                            ExprNode::App { f, a } => {
+                                Expr::app(lookup(&done, f, bound)?, lookup(&done, a, bound)?)
+                            }
+                            ExprNode::Lam {
+                                binder_name,
+                                binder_type,
+                                body,
+                                binder_info,
+                            } => {
+                                let next_bound = bound
+                                    .checked_add(1)
+                                    .ok_or(Stop::Exhausted(ExhaustionReason::Depth))?;
+                                Expr::lam(
+                                    binder_name.clone(),
+                                    lookup(&done, binder_type, bound)?,
+                                    lookup(&done, body, next_bound)?,
+                                    *binder_info,
+                                )
+                            }
+                            ExprNode::ForallE {
+                                binder_name,
+                                binder_type,
+                                body,
+                                binder_info,
+                            } => {
+                                let next_bound = bound
+                                    .checked_add(1)
+                                    .ok_or(Stop::Exhausted(ExhaustionReason::Depth))?;
+                                Expr::forall_e(
+                                    binder_name.clone(),
+                                    lookup(&done, binder_type, bound)?,
+                                    lookup(&done, body, next_bound)?,
+                                    *binder_info,
+                                )
+                            }
+                            ExprNode::LetE {
+                                decl_name,
+                                type_,
+                                value,
+                                body,
+                                non_dep,
+                            } => {
+                                let next_bound = bound
+                                    .checked_add(1)
+                                    .ok_or(Stop::Exhausted(ExhaustionReason::Depth))?;
+                                Expr::let_e(
+                                    decl_name.clone(),
+                                    lookup(&done, type_, bound)?,
+                                    lookup(&done, value, bound)?,
+                                    lookup(&done, body, next_bound)?,
+                                    *non_dep,
+                                )
+                            }
+                            ExprNode::MData { data, expr } => {
+                                Expr::mdata(data.clone(), lookup(&done, expr, bound)?)
+                            }
+                            ExprNode::Proj {
+                                struct_name,
+                                idx,
+                                expr,
+                            } => Expr::proj(struct_name.clone(), *idx, lookup(&done, expr, bound)?),
+                            _ => e.clone(),
+                        };
+                        let result = self.interner.intern(result);
+                        match context {
+                            Some((ctx, _)) => self.instantiate_rev_context_cache.insert(
+                                ctx,
+                                e.clone(),
+                                bound,
+                                result.clone(),
+                            ),
+                            None => {
+                                if let Some(c) = cache.as_deref_mut() {
+                                    c.insert(e.clone(), bound, result.clone());
+                                }
+                            }
+                        }
+                        done.insert(key, result);
                     }
-                    let result = match e.node() {
-                        ExprNode::App { f, a } => {
-                            Expr::app(lookup(&done, f, bound)?, lookup(&done, a, bound)?)
-                        }
-                        ExprNode::Lam {
-                            binder_name,
-                            binder_type,
-                            body,
-                            binder_info,
-                        } => {
-                            let next_bound = bound
-                                .checked_add(1)
-                                .ok_or(Stop::Exhausted(ExhaustionReason::Depth))?;
-                            Expr::lam(
-                                binder_name.clone(),
-                                lookup(&done, binder_type, bound)?,
-                                lookup(&done, body, next_bound)?,
-                                *binder_info,
-                            )
-                        }
-                        ExprNode::ForallE {
-                            binder_name,
-                            binder_type,
-                            body,
-                            binder_info,
-                        } => {
-                            let next_bound = bound
-                                .checked_add(1)
-                                .ok_or(Stop::Exhausted(ExhaustionReason::Depth))?;
-                            Expr::forall_e(
-                                binder_name.clone(),
-                                lookup(&done, binder_type, bound)?,
-                                lookup(&done, body, next_bound)?,
-                                *binder_info,
-                            )
-                        }
-                        ExprNode::LetE {
-                            decl_name,
-                            type_,
-                            value,
-                            body,
-                            non_dep,
-                        } => {
-                            let next_bound = bound
-                                .checked_add(1)
-                                .ok_or(Stop::Exhausted(ExhaustionReason::Depth))?;
-                            Expr::let_e(
-                                decl_name.clone(),
-                                lookup(&done, type_, bound)?,
-                                lookup(&done, value, bound)?,
-                                lookup(&done, body, next_bound)?,
-                                *non_dep,
-                            )
-                        }
-                        ExprNode::MData { data, expr } => {
-                            Expr::mdata(data.clone(), lookup(&done, expr, bound)?)
-                        }
-                        ExprNode::Proj {
-                            struct_name,
-                            idx,
-                            expr,
-                        } => Expr::proj(struct_name.clone(), *idx, lookup(&done, expr, bound)?),
-                        _ => e.clone(),
-                    };
-                    let result = self.interner.intern(result);
-                    match context {
-                        Some(context) => self.instantiate_rev_context_cache.insert(
-                            context,
-                            e.clone(),
-                            bound,
-                            result.clone(),
-                        ),
-                        None => cache.insert(e.clone(), bound, result.clone()),
-                    }
-                    done.insert(key, result);
                 }
             }
-        }
-        done.get(&(e.allocation_identity(), bound))
-            .cloned()
-            .ok_or(Stop::Exhausted(ExhaustionReason::Depth))
+            done.get(&(e.allocation_identity(), bound))
+                .cloned()
+                .ok_or(Stop::Exhausted(ExhaustionReason::Depth))
+        })();
+        done.clear();
+        self.inst_rev_done = done;
+        outcome
     }
 
     /// Substitute declared level parameters by concrete levels throughout a type
@@ -3566,9 +3762,9 @@ impl<'a> TypeChecker<'a> {
         // legal deep type with universe parameters before `step` could turn
         // it into Inconclusive if the host stack is smaller than
         // Budget::depth (FL-INV-07).
-        enum Op {
-            Enter { e: Expr, depth: u32 },
-            Finish { e: Expr },
+        enum Op<'a> {
+            Enter { e: &'a Expr, depth: u32 },
+            Finish { e: &'a Expr },
         }
         let lookup = |done: &KMap<usize, Expr>, child: &Expr| -> KResult<Expr> {
             done.get(&child.allocation_identity())
@@ -3591,183 +3787,189 @@ impl<'a> TypeChecker<'a> {
             self.step(depth)?;
             return Ok(cached);
         }
-        let mut done: KMap<usize, Expr> = KMap::default();
-        let mut stack = vec![Op::Enter {
-            e: e.clone(),
-            depth,
-        }];
-        while let Some(op) = stack.pop() {
-            match op {
-                Op::Enter { e, depth } => {
-                    self.step(depth)?;
-                    let key = e.allocation_identity();
-                    if done.contains_key(&key) {
-                        continue;
-                    }
-                    if !e.has_level_param() {
-                        done.insert(key, e);
-                        continue;
-                    }
-                    if let Some(cached) = self.instantiate_lparams_cache.get(&e, params, levels) {
-                        done.insert(key, cached);
-                        continue;
-                    }
-                    match e.node() {
-                        ExprNode::Sort { level } => {
-                            let new_level = substitute_level(level, params, levels);
-                            let result = if new_level == *level {
-                                e.clone()
-                            } else {
-                                Expr::sort(new_level)
-                            };
-                            self.instantiate_lparams_cache.insert(
-                                e,
-                                params,
-                                levels,
-                                result.clone(),
-                            );
-                            done.insert(key, result);
+        let mut done = std::mem::take(&mut self.inst_lparams_done);
+        done.clear();
+        let outcome: KResult<Expr> = (|| {
+            let mut stack = vec![Op::Enter { e, depth }];
+            while let Some(op) = stack.pop() {
+                match op {
+                    Op::Enter { e, depth } => {
+                        self.step(depth)?;
+                        let key = e.allocation_identity();
+                        if done.contains_key(&key) {
+                            continue;
                         }
-                        ExprNode::Const { name, levels: ls } => {
-                            let new_levels: Vec<Level> = ls
-                                .iter()
-                                .map(|level| substitute_level(level, params, levels))
-                                .collect();
-                            let result = if new_levels == *ls {
-                                e.clone()
-                            } else {
-                                self.interner.intern(Expr::const_(name.clone(), new_levels))
-                            };
-                            self.instantiate_lparams_cache.insert(
-                                e,
-                                params,
-                                levels,
-                                result.clone(),
-                            );
-                            done.insert(key, result);
+                        if !e.has_level_param() {
+                            done.insert(key, e.clone());
+                            continue;
                         }
-                        ExprNode::App { f, a } => {
-                            let (f, a) = (f.clone(), a.clone());
-                            stack.push(Op::Finish { e });
-                            stack.push(Op::Enter {
-                                e: a,
-                                depth: depth + 1,
-                            });
-                            stack.push(Op::Enter {
-                                e: f,
-                                depth: depth + 1,
-                            });
+                        if let Some(cached) = self.instantiate_lparams_cache.get(e, params, levels)
+                        {
+                            done.insert(key, cached);
+                            continue;
                         }
-                        ExprNode::Lam {
-                            binder_type, body, ..
-                        }
-                        | ExprNode::ForallE {
-                            binder_type, body, ..
-                        } => {
-                            let (ty, body) = (binder_type.clone(), body.clone());
-                            stack.push(Op::Finish { e });
-                            stack.push(Op::Enter {
-                                e: body,
-                                depth: depth + 1,
-                            });
-                            stack.push(Op::Enter {
-                                e: ty,
-                                depth: depth + 1,
-                            });
-                        }
-                        ExprNode::LetE {
-                            type_, value, body, ..
-                        } => {
-                            let (ty, value, body) = (type_.clone(), value.clone(), body.clone());
-                            stack.push(Op::Finish { e });
-                            stack.push(Op::Enter {
-                                e: body,
-                                depth: depth + 1,
-                            });
-                            stack.push(Op::Enter {
-                                e: value,
-                                depth: depth + 1,
-                            });
-                            stack.push(Op::Enter {
-                                e: ty,
-                                depth: depth + 1,
-                            });
-                        }
-                        ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
-                            let inner = expr.clone();
-                            stack.push(Op::Finish { e });
-                            stack.push(Op::Enter {
-                                e: inner,
-                                depth: depth + 1,
-                            });
-                        }
-                        _ => {
-                            done.insert(key, e);
+                        match e.node() {
+                            ExprNode::Sort { level } => {
+                                let new_level = substitute_level(level, params, levels);
+                                let result = if new_level == *level {
+                                    e.clone()
+                                } else {
+                                    Expr::sort(new_level)
+                                };
+                                self.instantiate_lparams_cache.insert(
+                                    e.clone(),
+                                    params,
+                                    levels,
+                                    result.clone(),
+                                );
+                                done.insert(key, result);
+                            }
+                            ExprNode::Const { name, levels: ls } => {
+                                let new_levels: Vec<Level> = ls
+                                    .iter()
+                                    .map(|level| substitute_level(level, params, levels))
+                                    .collect();
+                                let result = if new_levels == *ls {
+                                    e.clone()
+                                } else {
+                                    self.interner.intern(Expr::const_(name.clone(), new_levels))
+                                };
+                                self.instantiate_lparams_cache.insert(
+                                    e.clone(),
+                                    params,
+                                    levels,
+                                    result.clone(),
+                                );
+                                done.insert(key, result);
+                            }
+                            ExprNode::App { f, a } => {
+                                stack.push(Op::Finish { e });
+                                stack.push(Op::Enter {
+                                    e: a,
+                                    depth: depth + 1,
+                                });
+                                stack.push(Op::Enter {
+                                    e: f,
+                                    depth: depth + 1,
+                                });
+                            }
+                            ExprNode::Lam {
+                                binder_type, body, ..
+                            }
+                            | ExprNode::ForallE {
+                                binder_type, body, ..
+                            } => {
+                                stack.push(Op::Finish { e });
+                                stack.push(Op::Enter {
+                                    e: body,
+                                    depth: depth + 1,
+                                });
+                                stack.push(Op::Enter {
+                                    e: binder_type,
+                                    depth: depth + 1,
+                                });
+                            }
+                            ExprNode::LetE {
+                                type_, value, body, ..
+                            } => {
+                                stack.push(Op::Finish { e });
+                                stack.push(Op::Enter {
+                                    e: body,
+                                    depth: depth + 1,
+                                });
+                                stack.push(Op::Enter {
+                                    e: value,
+                                    depth: depth + 1,
+                                });
+                                stack.push(Op::Enter {
+                                    e: type_,
+                                    depth: depth + 1,
+                                });
+                            }
+                            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                                stack.push(Op::Finish { e });
+                                stack.push(Op::Enter {
+                                    e: expr,
+                                    depth: depth + 1,
+                                });
+                            }
+                            _ => {
+                                done.insert(key, e.clone());
+                            }
                         }
                     }
-                }
-                Op::Finish { e } => {
-                    let key = e.allocation_identity();
-                    if done.contains_key(&key) {
-                        continue;
-                    }
-                    let result = match e.node() {
-                        ExprNode::App { f, a } => Expr::app(lookup(&done, f)?, lookup(&done, a)?),
-                        ExprNode::Lam {
-                            binder_name,
-                            binder_type,
-                            body,
-                            binder_info,
-                        } => Expr::lam(
-                            binder_name.clone(),
-                            lookup(&done, binder_type)?,
-                            lookup(&done, body)?,
-                            *binder_info,
-                        ),
-                        ExprNode::ForallE {
-                            binder_name,
-                            binder_type,
-                            body,
-                            binder_info,
-                        } => Expr::forall_e(
-                            binder_name.clone(),
-                            lookup(&done, binder_type)?,
-                            lookup(&done, body)?,
-                            *binder_info,
-                        ),
-                        ExprNode::LetE {
-                            decl_name,
-                            type_,
-                            value,
-                            body,
-                            non_dep,
-                        } => Expr::let_e(
-                            decl_name.clone(),
-                            lookup(&done, type_)?,
-                            lookup(&done, value)?,
-                            lookup(&done, body)?,
-                            *non_dep,
-                        ),
-                        ExprNode::MData { data, expr } => {
-                            Expr::mdata(data.clone(), lookup(&done, expr)?)
+                    Op::Finish { e } => {
+                        let key = e.allocation_identity();
+                        if done.contains_key(&key) {
+                            continue;
                         }
-                        ExprNode::Proj {
-                            struct_name,
-                            idx,
-                            expr,
-                        } => Expr::proj(struct_name.clone(), *idx, lookup(&done, expr)?),
-                        _ => e.clone(),
-                    };
-                    let result = self.interner.intern(result);
-                    self.instantiate_lparams_cache
-                        .insert(e, params, levels, result.clone());
-                    done.insert(key, result);
+                        let result = match e.node() {
+                            ExprNode::App { f, a } => {
+                                Expr::app(lookup(&done, f)?, lookup(&done, a)?)
+                            }
+                            ExprNode::Lam {
+                                binder_name,
+                                binder_type,
+                                body,
+                                binder_info,
+                            } => Expr::lam(
+                                binder_name.clone(),
+                                lookup(&done, binder_type)?,
+                                lookup(&done, body)?,
+                                *binder_info,
+                            ),
+                            ExprNode::ForallE {
+                                binder_name,
+                                binder_type,
+                                body,
+                                binder_info,
+                            } => Expr::forall_e(
+                                binder_name.clone(),
+                                lookup(&done, binder_type)?,
+                                lookup(&done, body)?,
+                                *binder_info,
+                            ),
+                            ExprNode::LetE {
+                                decl_name,
+                                type_,
+                                value,
+                                body,
+                                non_dep,
+                            } => Expr::let_e(
+                                decl_name.clone(),
+                                lookup(&done, type_)?,
+                                lookup(&done, value)?,
+                                lookup(&done, body)?,
+                                *non_dep,
+                            ),
+                            ExprNode::MData { data, expr } => {
+                                Expr::mdata(data.clone(), lookup(&done, expr)?)
+                            }
+                            ExprNode::Proj {
+                                struct_name,
+                                idx,
+                                expr,
+                            } => Expr::proj(struct_name.clone(), *idx, lookup(&done, expr)?),
+                            _ => e.clone(),
+                        };
+                        let result = self.interner.intern(result);
+                        self.instantiate_lparams_cache.insert(
+                            e.clone(),
+                            params,
+                            levels,
+                            result.clone(),
+                        );
+                        done.insert(key, result);
+                    }
                 }
             }
-        }
-        done.get(&e.allocation_identity())
-            .cloned()
-            .ok_or(Stop::Exhausted(ExhaustionReason::Depth))
+            done.get(&e.allocation_identity())
+                .cloned()
+                .ok_or(Stop::Exhausted(ExhaustionReason::Depth))
+        })();
+        done.clear();
+        self.inst_lparams_done = done;
+        outcome
     }
 
     // ---- whnf (KR-200..204) ------------------------------------------------------------
@@ -3795,6 +3997,18 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn whnf(&mut self, e: &Expr, depth: u32) -> KResult<Expr> {
+        if matches!(
+            e.node(),
+            ExprNode::Sort { .. }
+                | ExprNode::ForallE { .. }
+                | ExprNode::Lam { .. }
+                | ExprNode::Lit { .. }
+                | ExprNode::BVar { .. }
+                | ExprNode::MVar { .. }
+        ) {
+            self.step(depth)?;
+            return Ok(e.clone());
+        }
         if let Some(cached) = self.chain_cached_whnf(e) {
             return Ok(cached);
         }
@@ -3836,6 +4050,49 @@ impl<'a> TypeChecker<'a> {
 
     fn whnf_core_mode(&mut self, e: &Expr, depth: u32, cheap_proj: bool) -> KResult<Expr> {
         self.step(depth)?;
+        if matches!(
+            e.node(),
+            ExprNode::Sort { .. }
+                | ExprNode::ForallE { .. }
+                | ExprNode::Lam { .. }
+                | ExprNode::Lit { .. }
+                | ExprNode::BVar { .. }
+                | ExprNode::MVar { .. }
+                | ExprNode::Const { .. }
+        ) {
+            return Ok(e.clone());
+        }
+        if matches!(e.node(), ExprNode::App { .. }) {
+            let mut spine_head = e;
+            while let ExprNode::App { f, .. } = spine_head.node() {
+                spine_head = f;
+            }
+            let trivially_stuck = match spine_head.node() {
+                ExprNode::Const { name, .. } => match self.env.find(name) {
+                    Some(ConstantInfo::Rec(_)) => false,
+                    Some(ConstantInfo::Quot(q)) => {
+                        !matches!(q.kind, QuotKind::Lift | QuotKind::Ind)
+                    }
+                    _ => true,
+                },
+                ExprNode::FVar { id } => {
+                    self.find_local(id).and_then(|d| d.value.as_ref()).is_none()
+                }
+                ExprNode::Sort { .. }
+                | ExprNode::ForallE { .. }
+                | ExprNode::Lit { .. }
+                | ExprNode::BVar { .. }
+                | ExprNode::MVar { .. } => true,
+                ExprNode::Lam { .. }
+                | ExprNode::LetE { .. }
+                | ExprNode::MData { .. }
+                | ExprNode::Proj { .. }
+                | ExprNode::App { .. } => false,
+            };
+            if trivially_stuck {
+                return Ok(e.clone());
+            }
+        }
         if !cheap_proj && let Some(cached) = self.chain_cached_core(e) {
             return Ok(cached);
         }
@@ -3977,7 +4234,7 @@ impl<'a> TypeChecker<'a> {
                     // and `(((mdata f) a) a)` used to re-enter this arm once
                     // per layer (FL-INV-07). Skip them here; rebuild if that
                     // dropped a wrapper even when the inner head is stable.
-                    let (head0, args) = app_spine_skipping_mdata(&current);
+                    let (head0, args, skipped_mdata) = app_spine_skipping_mdata_flag(&current);
                     let head = self
                         .whnf_core_mode(&head0, depth + 1, cheap_proj)
                         .map_err(clear_whnf_head)?;
@@ -4003,73 +4260,71 @@ impl<'a> TypeChecker<'a> {
                         current = reduced;
                         depth += 1;
                         self.step(depth)?;
-                    } else {
-                        let mut rebuilt = head.clone();
-                        for arg in &args {
-                            rebuilt = Expr::app(rebuilt, arg.clone());
-                        }
-                        if head == head0 && rebuilt == current {
-                            // KR-205: the head is stable and no wrapper was
-                            // dropped. Recursor and quotient reduction dispatch
-                            // exclusively by the application head's environment
-                            // kind; every other head is a known miss. Avoiding
-                            // that futile governed step also lets a pending
-                            // constructor projection extract its field directly.
-                            let recursor_head = match head.node() {
-                                ExprNode::Const { name, .. } => match self.env.find(name) {
-                                    Some(ConstantInfo::Rec(_)) => Some(name.clone()),
-                                    Some(ConstantInfo::Quot(quot))
-                                        if matches!(quot.kind, QuotKind::Lift | QuotKind::Ind) =>
-                                    {
-                                        Some(name.clone())
-                                    }
-                                    _ => None,
-                                },
-                                _ => None,
-                            };
-                            if let Some(rec_name) = recursor_head {
-                                let reduced =
-                                    self.reduce_recursor(&current, depth + 1).map_err(|stop| {
-                                        if pending_projs.is_empty() {
-                                            stop
-                                        } else {
-                                            clear_whnf_head(stop)
-                                        }
-                                    })?;
-                                match reduced {
-                                    Some(reduced) => {
-                                        self.record_unfold(&rec_name);
-                                        current = reduced;
-                                        depth += 1;
-                                        self.step(depth)?;
-                                    }
-                                    None => match self.finish_pending_projs(
-                                        current.clone(),
-                                        &mut pending_projs,
-                                        &mut depth,
-                                    )? {
-                                        PendingProj::Done(value) => break value,
-                                        PendingProj::Continue(field) => current = field,
-                                    },
+                    } else if !skipped_mdata && head == head0 {
+                        // KR-205: the head is stable and no wrapper was
+                        // dropped. Recursor and quotient reduction dispatch
+                        // exclusively by the application head's environment
+                        // kind; every other head is a known miss. Avoiding
+                        // that futile governed step also lets a pending
+                        // constructor projection extract its field directly.
+                        let recursor_head = match head.node() {
+                            ExprNode::Const { name, .. } => match self.env.find(name) {
+                                Some(ConstantInfo::Rec(_)) => Some(name.clone()),
+                                Some(ConstantInfo::Quot(quot))
+                                    if matches!(quot.kind, QuotKind::Lift | QuotKind::Ind) =>
+                                {
+                                    Some(name.clone())
                                 }
-                            } else {
-                                match self.finish_pending_projs(
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(rec_name) = recursor_head {
+                            let reduced =
+                                self.reduce_recursor(&current, depth + 1).map_err(|stop| {
+                                    if pending_projs.is_empty() {
+                                        stop
+                                    } else {
+                                        clear_whnf_head(stop)
+                                    }
+                                })?;
+                            match reduced {
+                                Some(reduced) => {
+                                    self.record_unfold(&rec_name);
+                                    current = reduced;
+                                    depth += 1;
+                                    self.step(depth)?;
+                                }
+                                None => match self.finish_pending_projs(
                                     current.clone(),
                                     &mut pending_projs,
                                     &mut depth,
                                 )? {
                                     PendingProj::Done(value) => break value,
                                     PendingProj::Continue(field) => current = field,
-                                }
+                                },
                             }
                         } else {
-                            // The head changed (let-fvar zeta, mdata strip):
-                            // rebuild and continue, as the pin re-enters
-                            // whnf_core on the update.
-                            current = rebuilt;
-                            depth += 1;
-                            self.step(depth)?;
+                            match self.finish_pending_projs(
+                                current.clone(),
+                                &mut pending_projs,
+                                &mut depth,
+                            )? {
+                                PendingProj::Done(value) => break value,
+                                PendingProj::Continue(field) => current = field,
+                            }
                         }
+                    } else {
+                        // The head changed (let-fvar zeta, mdata strip):
+                        // rebuild and continue, as the pin re-enters
+                        // whnf_core on the update.
+                        let mut rebuilt = head;
+                        for arg in &args {
+                            rebuilt = Expr::app(rebuilt, arg.clone());
+                        }
+                        current = rebuilt;
+                        depth += 1;
+                        self.step(depth)?;
                     }
                 }
                 ExprNode::Proj {
@@ -4216,15 +4471,13 @@ impl<'a> TypeChecker<'a> {
     /// covers theorem bodies; opaque unfolding is a follow-up refinement) — an
     /// under-unfolding can only under-accept, never over-accept.
     fn unfold_definition(&mut self, e: &Expr, depth: u32) -> KResult<Option<Expr>> {
-        let mut args: Vec<Expr> = Vec::new();
-        let mut head = e.clone();
-        while let ExprNode::App { f, a } = head.node() {
-            args.push(a.clone());
-            let next = f.clone();
-            head = next;
+        let mut peek = e;
+        let mut arity = 0usize;
+        while let ExprNode::App { f, .. } = peek.node() {
+            peek = f;
+            arity += 1;
         }
-        args.reverse();
-        let ExprNode::Const { name, levels } = head.node() else {
+        let ExprNode::Const { name, levels } = peek.node() else {
             return Ok(None);
         };
         // KR-307 delta gate. Pin `type_checker.cpp` `is_delta` admits whatever
@@ -4277,8 +4530,41 @@ impl<'a> TypeChecker<'a> {
         self.record_unfold(name);
         let levels = levels.clone();
         let mut unfolded = self.instantiate_lparams(&value, &params, &levels, depth + 1)?;
-        for arg in args {
-            unfolded = self.interner.intern(Expr::app(unfolded, arg));
+        if arity == 0 {
+            return Ok(Some(unfolded));
+        }
+        let mut args: Vec<Expr> = Vec::with_capacity(arity);
+        let mut cur = e;
+        while let ExprNode::App { f, a } = cur.node() {
+            args.push(a.clone());
+            cur = f;
+        }
+        args.reverse();
+        // Fuse immediate batched beta-reduction right here instead of building
+        // `arity` intermediate `Expr::app` + interner entries only for the caller's
+        // `whnf_core` to peel them straight back off.
+        if matches!(unfolded.node(), ExprNode::Lam { .. }) {
+            let mut body = unfolded;
+            let mut consumed = 0usize;
+            while consumed < args.len() {
+                self.step(depth)?;
+                let ExprNode::Lam {
+                    body: next_body, ..
+                } = body.node()
+                else {
+                    break;
+                };
+                body = next_body.clone();
+                consumed += 1;
+            }
+            unfolded = self.instantiate_rev(&body, &args[..consumed], 0, depth + 1)?;
+            for arg in &args[consumed..] {
+                unfolded = self.interner.intern(Expr::app(unfolded, arg.clone()));
+            }
+        } else {
+            for arg in args {
+                unfolded = self.interner.intern(Expr::app(unfolded, arg));
+            }
         }
         Ok(Some(unfolded))
     }
@@ -5040,6 +5326,9 @@ impl<'a> TypeChecker<'a> {
         depth: u32,
         use_hash: bool,
     ) -> KResult<Option<bool>> {
+        if t.is_alpha_equiv(s) {
+            return Ok(Some(true));
+        }
         // KR-301 positive equivalence cache + congruence-closed `equiv_manager`.
         if self
             .positive_def_eq_cache
@@ -5089,23 +5378,15 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn is_def_eq(&mut self, t: &Expr, s: &Expr, depth: u32) -> KResult<bool> {
-        // A comparison is a judgment of its own, not a step of the reduction
-        // that started it, so a recursor chain's deferral does not reach into
-        // it. The chain replays its whnf once a deferred major is normalized
-        // and relies on the whnf caches to answer that recursor the second
-        // time; lazy delta's cheap `whnf_core` consults no cache, so a
-        // recursor met inside a comparison deferred again on every replay.
-        // `Raw₀.Const.get_eq_getValue` retried one stuck `List.rec` until the
-        // budget ran out. A recursor met here starts its own chain instead,
-        // as it does outside any chain.
+        if t.is_alpha_equiv(s) {
+            self.step(depth)?;
+            return Ok(true);
+        }
         let deferral = self.defer_recursor_major.take();
         let chain_cache = self.recursor_chain_cache.take();
         let result = self.is_def_eq_core(t, s, depth);
         self.defer_recursor_major = deferral;
         self.recursor_chain_cache = chain_cache;
-        if matches!(result, Ok(true)) {
-            self.cache_positive_defeq(t, s);
-        }
         result
     }
 
@@ -5174,7 +5455,7 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn cache_positive_defeq(&mut self, t: &Expr, s: &Expr) {
-        if self.eager_reduction && (t.has_fvar() || s.has_fvar()) {
+        if (self.eager_reduction && (t.has_fvar() || s.has_fvar())) || t.is_alpha_equiv(s) {
             return;
         }
         self.positive_def_eq_cache.insert(
@@ -5194,7 +5475,8 @@ impl<'a> TypeChecker<'a> {
         let mut s = s.clone();
         loop {
             self.step(depth)?; // KR-300 resource hook
-            if let Some(decided) = self.quick_def_eq_rules(&t, &s, depth, true)? {
+            let q = self.quick_def_eq_rules(&t, &s, depth, true)?;
+            if let Some(decided) = q {
                 return Ok(DefeqReduced::Decided(decided));
             }
             // KR-313's reflection fast path (pin type_checker.cpp:1096): `t`
@@ -5229,7 +5511,8 @@ impl<'a> TypeChecker<'a> {
             // Decisive in both directions: unequal proposition types return `false`
             // immediately instead of falling through into `lazy_delta` and unfolding
             // theorem proofs (`fln-kernel-unfold-differential-tfvw`).
-            if let Some(decided) = self.proof_irrel_eq(&tn, &sn, depth + 1)? {
+            let irrel = self.proof_irrel_eq(&tn, &sn, depth + 1)?;
+            if let Some(decided) = irrel {
                 return Ok(DefeqReduced::Decided(decided));
             }
             // KR-307/309 lazy delta by definitional height — with the KR-313
@@ -5237,7 +5520,8 @@ impl<'a> TypeChecker<'a> {
             // iteration, as at the pin — then the head rules once more:
             // delta is exactly how an abbrev (`outParam`, `ReaderT`, `Not`)
             // exposes its Sort or Π structure.
-            let (tn, sn) = match self.lazy_delta(tn, sn, depth + 1)? {
+            let ld = self.lazy_delta(tn, sn, depth + 1)?;
+            let (tn, sn) = match ld {
                 LazyDelta::Decided(decided) => return Ok(DefeqReduced::Decided(decided)),
                 LazyDelta::Stuck(t, s) => (t, s),
             };
@@ -5285,9 +5569,18 @@ impl<'a> TypeChecker<'a> {
             // short of full WHNF. Retry both sides with the ordinary reducer
             // only after the scrutinee-level shortcut above has had its
             // chance, exactly as at the pin. A changed pair restarts the
-            // complete ladder.
-            let tn_full = self.whnf_core(&tn, depth + 1)?;
-            let sn_full = self.whnf_core(&sn, depth + 1)?;
+            // complete ladder. Only a projection-headed term can differ
+            // between `cheap_proj = true` and `cheap_proj = false`.
+            let tn_full = if Self::head_is_proj(&tn) {
+                self.whnf_core(&tn, depth + 1)?
+            } else {
+                tn.clone()
+            };
+            let sn_full = if Self::head_is_proj(&sn) {
+                self.whnf_core(&sn, depth + 1)?
+            } else {
+                sn.clone()
+            };
             if tn_full != tn || sn_full != sn {
                 t = tn_full;
                 s = sn_full;
@@ -5614,7 +5907,36 @@ impl<'a> TypeChecker<'a> {
     /// if `t`'s type is a `Prop`, `t ≟ s` is decided by `infer_type(t) ≟ infer_type(s)`
     /// in both directions (`Some(true)` or `Some(false)`). Returns `None` (`l_undef`)
     /// when `t` is not in `Prop` or typing rejects an operand.
+    fn head_is_proj(mut e: &Expr) -> bool {
+        loop {
+            match e.node() {
+                ExprNode::MData { expr, .. } | ExprNode::App { f: expr, .. } => e = expr,
+                ExprNode::Proj { .. } => return true,
+                _ => return false,
+            }
+        }
+    }
+
+    fn cannot_be_proof(&self, e: &Expr) -> bool {
+        let mut cur = e;
+        loop {
+            match cur.node() {
+                ExprNode::MData { expr, .. } | ExprNode::App { f: expr, .. } => cur = expr,
+                ExprNode::Sort { .. } | ExprNode::ForallE { .. } | ExprNode::Lit { .. } => {
+                    return true;
+                }
+                ExprNode::Const { name, .. } => {
+                    return matches!(self.env.find(name), Some(ConstantInfo::Induct(_)));
+                }
+                _ => return false,
+            }
+        }
+    }
+
     fn proof_irrel_eq(&mut self, t: &Expr, s: &Expr, depth: u32) -> KResult<Option<bool>> {
+        if self.cannot_be_proof(t) || self.cannot_be_proof(s) {
+            return Ok(None);
+        }
         let t_type = match self.infer_only(t, depth) {
             Ok(ty) => ty,
             // A term that fails to type here cannot claim irrelevance; let the
@@ -5636,7 +5958,13 @@ impl<'a> TypeChecker<'a> {
     /// Is `type_` a proposition — i.e., does it live in `Sort 0`? (The pin's
     /// `is_prop(e)` = `whnf(infer_type(e)) == Prop`.)
     fn is_prop(&mut self, type_: &Expr, depth: u32) -> KResult<bool> {
+        if matches!(type_.node(), ExprNode::Sort { .. }) {
+            return Ok(false);
+        }
         let sort = self.infer_only_core(type_, depth)?;
+        if let ExprNode::Sort { level } = sort.node() {
+            return Ok(level.is_equiv(&Level::zero()));
+        }
         let sort = self.whnf(&sort, depth)?;
         Ok(matches!(sort.node(), ExprNode::Sort { level } if level.is_equiv(&Level::zero())))
     }
@@ -6430,15 +6758,19 @@ impl<'a> TypeChecker<'a> {
                 let frame = stack
                     .pop()
                     .ok_or_else(|| Stop::Fault("application frame vanished".into()))?;
-                if frame.cache_key != frame.prefix {
-                    self.infer_cache.insert(
-                        frame.cache_key,
-                        frame.function_type.clone(),
-                        &self.locals,
-                        &self.local_positions,
-                    );
-                }
-                completed = Some(frame.function_type);
+                let result_type = self.instantiate_rev(
+                    &frame.function_type,
+                    &frame.args[frame.pending_start..],
+                    0,
+                    frame.depth,
+                )?;
+                self.infer_cache.insert(
+                    frame.cache_key,
+                    result_type.clone(),
+                    &self.locals,
+                    &self.local_positions,
+                );
+                completed = Some(result_type);
                 continue;
             }
             let (argument, arg_depth) = {
@@ -6446,9 +6778,18 @@ impl<'a> TypeChecker<'a> {
                     .last_mut()
                     .ok_or_else(|| Stop::Fault("application frame vanished".into()))?;
                 self.step(frame.depth)?;
-                frame.function_type = self.whnf(&frame.function_type, frame.depth)?;
                 if !matches!(frame.function_type.node(), ExprNode::ForallE { .. }) {
-                    return reject(RejectClass::FunctionExpected, "function expected");
+                    frame.function_type = self.instantiate_rev(
+                        &frame.function_type,
+                        &frame.args[frame.pending_start..frame.idx],
+                        0,
+                        frame.depth,
+                    )?;
+                    frame.function_type = self.whnf(&frame.function_type, frame.depth)?;
+                    frame.pending_start = frame.idx;
+                    if !matches!(frame.function_type.node(), ExprNode::ForallE { .. }) {
+                        return reject(RejectClass::FunctionExpected, "function expected");
+                    }
                 }
                 (frame.args[frame.idx].clone(), frame.depth)
             };
@@ -6491,7 +6832,7 @@ impl<'a> TypeChecker<'a> {
         Ok(CheckedAppFrame {
             args,
             idx: 0,
-            prefix: head,
+            pending_start: 0,
             function_type,
             depth,
             cache_key,
@@ -6510,6 +6851,17 @@ impl<'a> TypeChecker<'a> {
             return reject(RejectClass::FunctionExpected, "function expected");
         };
         let (binder_type, body) = (binder_type.clone(), body.clone());
+        let expected_domain =
+            if frame.pending_start < frame.idx && binder_type.loose_bvar_range() > 0 {
+                self.instantiate_rev(
+                    &binder_type,
+                    &frame.args[frame.pending_start..frame.idx],
+                    0,
+                    frame.depth,
+                )?
+            } else {
+                binder_type
+            };
         let argument = frame.args[frame.idx].clone();
         // Pin `infer_app`: `eagerReduce` affects this argument's domain
         // conversion only. It permits literal Nat reduction after open terms
@@ -6519,7 +6871,7 @@ impl<'a> TypeChecker<'a> {
         if is_eager_reduce_argument(&argument) {
             self.eager_reduction = true;
         }
-        let domain_matches = self.is_def_eq(&argument_type, &binder_type, frame.depth);
+        let domain_matches = self.is_def_eq(&argument_type, &expected_domain, frame.depth);
         self.eager_reduction = previous_eager_reduction;
         if !domain_matches? {
             return reject(
@@ -6528,22 +6880,15 @@ impl<'a> TypeChecker<'a> {
                     "application type mismatch: argument `{}` has type `{}` but the function expects `{}`{}",
                     brief_expr(&argument, 4),
                     brief_expr(&argument_type, 5),
-                    brief_expr(&binder_type, 5),
-                    match first_divergence(&argument_type, &binder_type) {
+                    brief_expr(&expected_domain, 5),
+                    match first_divergence(&argument_type, &expected_domain) {
                         Some(divergence) => format!(" (first structural divergence: {divergence})"),
                         None => String::new(),
                     }
                 ),
             );
         }
-        frame.function_type = self.instantiate(&body, 0, &argument, frame.depth)?;
-        frame.prefix = Expr::app(frame.prefix.clone(), argument);
-        self.infer_cache.insert(
-            frame.prefix.clone(),
-            frame.function_type.clone(),
-            &self.locals,
-            &self.local_positions,
-        );
+        frame.function_type = body;
         frame.idx += 1;
         Ok(())
     }
@@ -7857,20 +8202,29 @@ fn app_spine(e: &Expr) -> (Expr, Vec<Expr>) {
 /// Like [`app_spine`], but KR-111 wrappers in function position are
 /// skipped. They are WHNF-identity and do not change an inferred type;
 /// leaving them in the head re-enters WHNF / infer once per layer.
-fn app_spine_skipping_mdata(e: &Expr) -> (Expr, Vec<Expr>) {
+fn app_spine_skipping_mdata_flag(e: &Expr) -> (Expr, Vec<Expr>, bool) {
     let mut args: Vec<Expr> = Vec::new();
     let mut head = e.clone();
+    let mut skipped_mdata = false;
     loop {
         match head.node() {
             ExprNode::App { f, a } => {
                 args.push(a.clone());
                 head = f.clone();
             }
-            ExprNode::MData { expr, .. } => head = expr.clone(),
+            ExprNode::MData { expr, .. } => {
+                skipped_mdata = true;
+                head = expr.clone();
+            }
             _ => break,
         }
     }
     args.reverse();
+    (head, args, skipped_mdata)
+}
+
+fn app_spine_skipping_mdata(e: &Expr) -> (Expr, Vec<Expr>) {
+    let (head, args, _) = app_spine_skipping_mdata_flag(e);
     (head, args)
 }
 
@@ -7942,7 +8296,7 @@ enum PendingProj {
 struct CheckedAppFrame {
     args: Vec<Expr>,
     idx: usize,
-    prefix: Expr,
+    pending_start: usize,
     function_type: Expr,
     depth: u32,
     /// Original term this frame types, including any MData wrappers peeled
@@ -9458,7 +9812,7 @@ mod tests {
         let make_frame = |argument: Expr| CheckedAppFrame {
             args: vec![argument],
             idx: 0,
-            prefix: Expr::const_(Name::str(Name::anonymous(), "consume"), Vec::new()),
+            pending_start: 0,
             function_type: Expr::forall_e(
                 Name::str(Name::anonymous(), "value"),
                 two.clone(),
@@ -11452,7 +11806,7 @@ mod tests {
     fn memo_set(memo: &mut FreeVars, term: &Expr) -> Vec<FVarId> {
         let mut nodes_left = TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCY_SCAN_NODES_PER_ENTRY;
         let set = memo
-            .of(term, &mut DependencyScanSeen::new(), &mut nodes_left)
+            .of(term, &mut DependencyScanSeen::default(), &mut nodes_left)
             .expect("a small term is scanned");
         set.iter()
             .map(|&index| memo.ids.get(index as usize).cloned())

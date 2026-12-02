@@ -354,8 +354,12 @@ pub fn expanded_weight(root: &Expr, budget: &WeightBudget) -> Outcome<WeightRepo
     }
 
     // Phase 2: fold weights in post-order, so every child is already resolved.
-    // Checked u128 throughout: a bomb must stop AT THE BUDGET, never wrap into a
-    // small number that then passes.
+    // Checked u128 for any explicit finite budget: a bomb must stop AT THE BUDGET,
+    // never wrap into a small number that then passes. When `max_expanded_weight == u64::MAX`
+    // (unbounded denoted tree size, with `max_distinct_nodes` still bounding the DAG
+    // traversal itself), saturate in u128 so legitimate shared-DAG Lean 4 proof terms
+    // (e.g. `cbv` proofs whose denoted tree exceeds 2^64) are not falsely refused.
+    let unbounded_weight = budget.max_expanded_weight == u64::MAX;
     let allowed = u128::from(budget.max_expanded_weight);
     let mut weights: HashMap<*const ExprNode, u128> = HashMap::with_capacity(order.len());
     // Depth folds beside the weight, over the same post-order, so it costs one `u64` per
@@ -371,18 +375,22 @@ pub fn expanded_weight(root: &Expr, budget: &WeightBudget) -> Outcome<WeightRepo
             edges = edges.saturating_add(1);
             deepest_child = deepest_child.max(depths.get(&node_key(child)).copied().unwrap_or(1));
             let child_weight = weights.get(&node_key(child)).copied().unwrap_or(1);
-            match weight.checked_add(child_weight) {
-                Some(next) => weight = next,
-                None => {
-                    return Outcome::Inconclusive(exhausted(
-                        StructuralUnit::ExpandedWeight,
-                        budget.max_expanded_weight,
-                        u64::MAX,
-                    ));
+            if unbounded_weight {
+                weight = weight.saturating_add(child_weight);
+            } else {
+                match weight.checked_add(child_weight) {
+                    Some(next) => weight = next,
+                    None => {
+                        return Outcome::Inconclusive(exhausted(
+                            StructuralUnit::ExpandedWeight,
+                            budget.max_expanded_weight,
+                            u64::MAX,
+                        ));
+                    }
                 }
             }
         }
-        if weight > allowed {
+        if !unbounded_weight && weight > allowed {
             return Outcome::Inconclusive(exhausted(
                 StructuralUnit::ExpandedWeight,
                 budget.max_expanded_weight,
@@ -827,5 +835,40 @@ mod tests {
             renamed = Expr::lam(n("y"), ty(), renamed, BinderInfo::Default);
         }
         assert_eq!(digest, alpha_canonical_digest(&renamed));
+    }
+
+    /// A legitimate shared-DAG proof term whose denoted tree exceeds 2^64 (and 2^128),
+    /// such as Lean 4.35's `cbv` tactic output, succeeds under an unbounded weight budget
+    /// (`max_expanded_weight == u64::MAX`) while still refusing any finite weight budget.
+    #[test]
+    fn deep_shared_dag_completes_when_weight_unbounded_and_refuses_when_bounded() {
+        let mut dag = c("leaf");
+        for _ in 0..272 {
+            dag = Expr::app(dag.clone(), dag);
+        }
+        let report = weight_of(&dag);
+        assert_eq!(report.distinct_nodes, 273);
+        assert_eq!(report.max_logical_depth, 273);
+        assert_eq!(report.expanded_weight, u128::MAX);
+
+        for limit in [100_000_u64, u64::MAX - 1] {
+            let outcome = expanded_weight(&dag, &WeightBudget::new(limit, u64::MAX));
+            match &outcome {
+                Outcome::Inconclusive(inconclusive) => match &inconclusive.cause {
+                    InconclusiveCause::ResourceExhausted { usage } => {
+                        assert_eq!(usage.allowed, limit);
+                        assert!(usage.is_genuine_exhaustion());
+                        assert_eq!(
+                            usage.reason,
+                            ResourceReason::StructuralBudget {
+                                unit: StructuralUnit::ExpandedWeight
+                            }
+                        );
+                    }
+                    other => panic!("expected resource exhaustion, got {other:?}"),
+                },
+                other => panic!("expected inconclusive under limit {limit}, got {other:?}"),
+            }
+        }
     }
 }

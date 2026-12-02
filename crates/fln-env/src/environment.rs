@@ -709,12 +709,20 @@ fn preflight_declaration_expressions(
         }
 
         // What is left, so the limit is over the declaration rather than over each
-        // expression independently.
+        // expression independently. Keep `DeclarationBudget::UNBOUNDED`
+        // (`max_expanded_weight == u64::MAX`) unbounded across expressions so shared
+        // Lean 4 DAG proofs whose denoted tree exceeds 2^64 remain admissible while
+        // any finite budget enforces exact declaration-wide limits.
+        let unbounded_weight = budget.max_expanded_weight == u64::MAX;
         let remaining_nodes = budget.max_expr_nodes.saturating_sub(usage.expr_nodes);
-        let remaining_weight = u64::try_from(
-            u128::from(budget.max_expanded_weight).saturating_sub(usage.expanded_weight),
-        )
-        .unwrap_or(u64::MAX);
+        let remaining_weight = if unbounded_weight {
+            u64::MAX
+        } else {
+            u64::try_from(
+                u128::from(budget.max_expanded_weight).saturating_sub(usage.expanded_weight),
+            )
+            .unwrap_or(u64::MAX)
+        };
         let measured = crate::terms::expanded_weight(
             expr,
             &WeightBudget::new(remaining_weight, remaining_nodes),
@@ -724,11 +732,47 @@ fn preflight_declaration_expressions(
             Err(report) => report,
         };
 
-        if let Err(fault) = add_expression_usage(usage, report) {
+        let fold = if unbounded_weight {
+            add_expression_usage_unbounded_weight(usage, report)
+        } else {
+            add_expression_usage(usage, report)
+        };
+        if let Err(fault) = fold {
             return Some(Outcome::InternalFault(fault));
         }
     }
     None
+}
+
+/// Fold one completed term measurement under an unbounded expanded-weight budget.
+///
+/// Expressions and distinct-node counts stay strictly checked; denoted expanded weight
+/// saturates conservatively at `u128::MAX` (so downstream collision accounting charges
+/// the maximum representable `u64::MAX` weight).
+fn add_expression_usage_unbounded_weight(
+    usage: &mut DeclarationUsage,
+    report: crate::terms::WeightReport,
+) -> Result<(), InternalFault> {
+    let expressions = usage.expressions.checked_add(1).ok_or_else(|| {
+        InternalFault::new(
+            "fln-env.declaration-usage.expression-total-overflow",
+            "declaration expression total overflowed u64",
+        )
+    })?;
+    let nodes = usage
+        .expr_nodes
+        .checked_add(report.distinct_nodes)
+        .ok_or_else(|| {
+            InternalFault::new(
+                "fln-env.declaration-usage.node-total-overflow",
+                "declaration expression node total overflowed u64",
+            )
+        })?;
+    usage.expressions = expressions;
+    usage.expr_nodes = nodes;
+    usage.expanded_weight = usage.expanded_weight.saturating_add(report.expanded_weight);
+    usage.max_logical_depth = usage.max_logical_depth.max(report.max_logical_depth);
+    Ok(())
 }
 
 /// Fold one completed term measurement into declaration-wide usage.
