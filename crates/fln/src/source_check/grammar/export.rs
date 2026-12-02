@@ -1,9 +1,10 @@
 //! Bind module-native parser registrations to checked logical declarations.
 //!
-//! A public `syntax` declaration generates a private `meta def` body and an
-//! opaque public signature. The native journal can retain its exact description
-//! without exposing that body. This boundary validates the two checked worlds;
-//! it does not authorize a phase, execute a parser, or publish a Lean artifact.
+//! A public `syntax` declaration generates a private `meta def` body and,
+//! ordinarily, an opaque public signature. An exposed section exports that
+//! exact checked definition instead. The native journal retains the description
+//! in either case. This boundary validates the two checked worlds; it does not
+//! authorize a phase, execute a parser, or publish a Lean artifact.
 //! The source driver must independently establish public-meta provenance for
 //! every name returned by `parser_dependencies` before activation or admission.
 
@@ -70,11 +71,20 @@ pub(super) fn validate_module_parsers(
             let Some(ConstantInfo::Defn(implementation)) = private.find(&declaration.decl) else {
                 unreachable!("validate_admitted established the exact private definition")
             };
-            if !matches!(public.find(&declaration.decl), Some(ConstantInfo::Axiom(signature))
-                if !signature.is_unsafe && signature.base == implementation.base)
-            {
+            let matches = match public.find(&declaration.decl) {
+                Some(ConstantInfo::Axiom(signature)) => {
+                    !signature.is_unsafe && signature.base == implementation.base
+                }
+                // Exposure is decided and independently admitted by the source
+                // driver. A same-typed public definition is insufficient: its
+                // body, safety and reducibility must be the exact generated
+                // implementation already validated against the registration.
+                Some(ConstantInfo::Defn(definition)) => definition == implementation,
+                _ => false,
+            };
+            if !matches {
                 return Err(unsupported(
-                    "a module parser registration without its independently checked public signature",
+                    "a module parser registration without its independently checked public interface",
                 ));
             }
         }

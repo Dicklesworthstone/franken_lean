@@ -1049,7 +1049,6 @@ fn module_parser_exports_refuse_private_dependencies_and_unsupported_visibility(
             r#"@[simp] syntax (name := attributedParser) "attributed%" : term"#,
             r#"declare_syntax_cat generatedCategory"#,
             r#"macro "exportedMacro%" : term => `(1)"#,
-            "@[expose] public section\nsyntax (name := exposedParser) \"exposed%\" : term\nend",
         ] {
             let source = format!(
                 "module\nprelude\npublic import Init.Prelude\nsyntax (name := pendingParser) \"pending%\" : term\n{unsupported}\n"

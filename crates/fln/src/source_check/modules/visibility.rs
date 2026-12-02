@@ -81,10 +81,10 @@ impl<'a> PublicWorld<'a> {
         self.scope = scope;
     }
 
-    /// A syntax command generates a hidden public meta definition at the pin.
-    /// Its implementation has already passed ordinary private admission. Check
-    /// its exact safe signature again in the public predecessor, without making
-    /// the parser body logically reducible to importing modules.
+    /// A syntax command generates a public meta definition at the pin. Its
+    /// implementation has already passed ordinary private admission. Check its
+    /// exact signature, or its complete body under inherited `expose` visibility,
+    /// again in the public predecessor before making it available to importers.
     pub(crate) fn admit_parser_interface(
         &mut self,
         private: &Engine,
@@ -116,10 +116,14 @@ impl<'a> PublicWorld<'a> {
                 "source-module/public-parser",
             )));
         }
-        let interface = Declaration::Axiom(fln_env::constants::AxiomVal {
-            base: definition.base.clone(),
-            is_unsafe: false,
-        });
+        let interface = if scope.expose_definitions {
+            Declaration::Defn(definition.clone())
+        } else {
+            Declaration::Axiom(fln_env::constants::AxiomVal {
+                base: definition.base.clone(),
+                is_unsafe: false,
+            })
+        };
         let checked = match self.engine.admit_declarations(
             std::slice::from_ref(&interface),
             options,

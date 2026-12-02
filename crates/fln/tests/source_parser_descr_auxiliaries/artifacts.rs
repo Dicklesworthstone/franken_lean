@@ -504,3 +504,221 @@ fn runtime_parser_references_and_incomplete_grammar_exports_remain_typed_refusal
         assert_eq!(error.disposition(), ("inconclusive", false, 3), "{error:?}");
     });
 }
+
+#[test]
+fn exposed_parser_bodies_survive_source_and_physical_module_boundaries() {
+    on_stack(|| {
+        let imported = prelude_import();
+        let original = imported.engine.clone();
+        let original_root = original.logical_root(&KVMap::new());
+        let mut session = parser_module_session(imported);
+        let library = r#"module
+prelude
+public import Init.Prelude
+namespace Exposed
+@[expose] public section
+public syntax token := "exposedToken%"
+syntax:37 (name := atom) "exposed%" : term
+syntax:63 (name := binary) term:63 " <exposed> " term:64 : term
+syntax (name := wrapper) "exposedWrapper% " token : term
+end
+syntax (name := opaqueAtom) "opaque%" : term
+end Exposed
+"#;
+        let consumer = r#"module
+prelude
+public import Library
+namespace Consumer
+@[expose] public section
+public syntax inherited := Exposed.token
+syntax:51 (name := wrapper) "consumerExposed% " inherited : term
+end
+end Consumer
+"#;
+        let files = [("Main", consumer), ("Library", library)];
+        let mut built = compile(&mut session, &files)
+            .expect("exposed parser declarations retain checked public definitions")
+            .into_complete()
+            .unwrap();
+        let expected = BTreeSet::from([
+            name("Exposed.token"),
+            name("Exposed.atom"),
+            name("Exposed.binary"),
+            name("Exposed.wrapper"),
+            name("Consumer.inherited"),
+            name("Consumer.wrapper"),
+        ]);
+        let opaque = name("Exposed.opaqueAtom");
+        for artifact in &mut built.artifacts {
+            let decoded =
+                fln::decode_olean_artifact(&artifact.bytes, fln::OleanDecodeLimits::new(16 << 20))
+                    .unwrap();
+            let parts = artifact.companions.as_ref().unwrap();
+            let private =
+                fln::decode_olean_artifact(&parts.private, fln::OleanDecodeLimits::new(16 << 20))
+                    .unwrap();
+            let mut own_parsers = BTreeSet::new();
+            for declaration in decoded
+                .constants
+                .iter()
+                .filter(|constant| expected.contains(constant.name()) || *constant.name() == opaque)
+            {
+                let owner = declaration.name();
+                own_parsers.insert(owner.clone());
+                let implementation = private
+                    .constants
+                    .iter()
+                    .find(|candidate| candidate.name() == owner)
+                    .expect("every parser retains its checked private implementation");
+                let ConstantInfo::Defn(implementation) = implementation else {
+                    panic!("private parser implementations remain definitions: {owner:?}");
+                };
+                if *owner == opaque {
+                    assert!(
+                        matches!(declaration, ConstantInfo::Axiom(signature)
+                            if !signature.is_unsafe && signature.base == implementation.base),
+                        "ending the exposed section restores opaque public parser signatures",
+                    );
+                } else {
+                    assert!(
+                        matches!(declaration, ConstantInfo::Defn(definition)
+                            if definition == implementation),
+                        "the exposed public body must be the exact checked generated definition",
+                    );
+                }
+            }
+            assert_eq!(
+                own_parsers.len(),
+                if artifact.name == name("Library") {
+                    5
+                } else {
+                    2
+                },
+            );
+            let public_metadata = metadata(&artifact.bytes);
+            assert_eq!(
+                public_metadata
+                    .meta
+                    .iter()
+                    .cloned()
+                    .collect::<BTreeSet<_>>(),
+                own_parsers,
+                "logical body exposure never changes the compile-time phase",
+            );
+            let before_meta = embedded_ir(&artifact.bytes);
+            let executable = artifact
+                .compile_ir(SourceModuleIrLimits::new(EngineExecutionLimits::new(
+                    limits().kernel,
+                )))
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            let code = fln::decode_ir_artifact(&executable.bytes, 16 << 20).unwrap();
+            assert_eq!(code.decls, before_meta.decls);
+            assert_eq!(
+                code.decls
+                    .iter()
+                    .map(|declaration| declaration.name().clone())
+                    .collect::<BTreeSet<_>>(),
+                own_parsers,
+            );
+            assert!(code.initializers.is_empty());
+        }
+
+        let cached = compile(&mut session, &files)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert_eq!(cached.reused_modules, 2);
+        for (artifact, reused) in built.artifacts.iter().zip(&cached.artifacts) {
+            assert_eq!(artifact.bytes, reused.bytes);
+            assert_eq!(
+                artifact.companions.as_ref().unwrap().private,
+                reused.companions.as_ref().unwrap().private,
+            );
+        }
+
+        // Fresh admission consumes only the produced artifact families and the
+        // Prelude fixture. Source bytes and the producing session grant nothing.
+        let mut imported = load(&built);
+        imported
+            .enable_imported_syntax(
+                &[name("Library"), name("Main")],
+                ParserRegistryLimits::default(),
+            )
+            .unwrap();
+        let prepared = imported
+            .prepare_imported_parsers(ParserRegistryLimits::default())
+            .unwrap();
+        let syntax = prepared
+            .project_imports(
+                &[name("Init.Prelude"), name("Library"), name("Main")],
+                &imported.engine,
+            )
+            .unwrap();
+        let mut grammar = FileGrammar::new(false, &[], Some(name("FreshConsumer")))
+            .unwrap()
+            .own_syntax_only();
+        grammar.import_artifact(&syntax).unwrap();
+        for (source, kind) in [
+            ("def value := (exposed%)", "Exposed.atom"),
+            ("def value := (2 <exposed> 3)", "Exposed.binary"),
+            (
+                "def value := (exposedWrapper% exposedToken%)",
+                "Exposed.wrapper",
+            ),
+            (
+                "def value := (consumerExposed% exposedToken%)",
+                "Consumer.wrapper",
+            ),
+            ("def value := (opaque%)", "Exposed.opaqueAtom"),
+        ] {
+            assert!(
+                contains(&parse(&grammar, source).unwrap(), kind),
+                "{source}"
+            );
+        }
+        let mut fresh = parser_module_session(imported);
+        let checked = checked_modules(
+            &mut fresh,
+            &[("FreshConsumer", "module\nprelude\npublic import Main")],
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+        for declaration in &expected {
+            assert!(
+                matches!(
+                    checked.checked.engine.environment().find(declaration),
+                    Some(ConstantInfo::Defn(_))
+                ),
+                "fresh consumers retain only the explicitly exposed parser bodies: {declaration:?}",
+            );
+        }
+        assert!(matches!(
+            checked.checked.engine.environment().find(&opaque),
+            Some(ConstantInfo::Axiom(_)),
+        ));
+
+        let mut invalid = compile(
+            &mut fresh,
+            &[(
+                "RuntimeConsumer",
+                "module\nprelude\npublic import Main\npublic def copiedParser : Lean.ParserDescr := Exposed.token",
+            )],
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+        let artifact = invalid.artifacts.last_mut().unwrap();
+        let before = artifact.bytes.clone();
+        let error = artifact
+            .compile_ir(SourceModuleIrLimits::new(EngineExecutionLimits::new(
+                limits().kernel,
+            )))
+            .expect_err("an exposed logical parser body is still not runtime code");
+        assert_meta_phase_refusal(&error, "copiedParser");
+        assert_eq!(artifact.bytes, before);
+        assert_eq!(original.logical_root(&KVMap::new()), original_root);
+    });
+}

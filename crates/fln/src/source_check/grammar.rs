@@ -668,11 +668,6 @@ impl SourceGrammar {
         let Some(declaration) = &self.declared_parser else {
             return Ok(Outcome::Complete(None));
         };
-        if self.module_system && scope.expose_definitions {
-            return Err(EngineExecutionError::NotImplemented {
-                feature: "module parser declarations with inherited exposed-body visibility",
-            });
-        }
         if !engine
             .environment()
             .contains(&Name::from_components(["Lean", "ParserDescr"]))

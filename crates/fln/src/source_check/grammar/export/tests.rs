@@ -107,11 +107,6 @@ fn registration_requires_the_exact_private_body_and_public_signature() {
         validate_module_parsers(private.environment(), Some(base().environment()), &module)
             .unwrap_err(),
     );
-    capability(
-        validate_module_parsers(private.environment(), Some(private.environment()), &module)
-            .unwrap_err(),
-    );
-
     let mut different = module.clone();
     Arc::make_mut(&mut different.declarations[0]).descr = Descr::Node {
         kind: name("Library.atom"),
@@ -127,6 +122,67 @@ fn registration_requires_the_exact_private_body_and_public_signature() {
         .unwrap_err(),
     );
     validate_module_parsers(private.environment(), Some(public.environment()), &module).unwrap();
+}
+
+#[test]
+fn exposed_parser_interfaces_require_the_exact_checked_generated_definition() {
+    let declaration = parser("Library", "Library.atom", Descr::Symbol("atom%".into()));
+    let generated = declarations::generate(
+        &declaration,
+        base().environment(),
+        declarations::Limits::default(),
+    )
+    .unwrap();
+    let private = admit(base(), generated.clone());
+    let exposed = admit(base(), generated.clone());
+    let module = module(vec![declaration.clone()]);
+    validate_module_parsers(private.environment(), Some(exposed.environment()), &module).unwrap();
+
+    let mut other = declaration;
+    other.descr = Descr::Node {
+        kind: other.decl.clone(),
+        prec: 37,
+        body: Box::new(Descr::Symbol("different%".into())),
+    };
+    let different = declarations::generate(
+        &other,
+        base().environment(),
+        declarations::Limits::default(),
+    )
+    .unwrap();
+    let wrong_body = admit(base(), different);
+    let Some(ConstantInfo::Defn(original)) = private.environment().find(&other.decl) else {
+        panic!("the real generated implementation was admitted");
+    };
+    let Some(ConstantInfo::Defn(wrong)) = wrong_body.environment().find(&other.decl) else {
+        panic!("the changed body independently passed both checking seats");
+    };
+    assert_eq!(wrong.base, original.base);
+    assert_ne!(wrong.value, original.value);
+    for (private, public) in [
+        (private.environment(), wrong_body.environment()),
+        (wrong_body.environment(), wrong_body.environment()),
+        (wrong_body.environment(), exposed.environment()),
+    ] {
+        capability(validate_module_parsers(private, Some(public), &module).unwrap_err());
+    }
+
+    let Declaration::Defn(mut changed_hints) = generated else {
+        panic!("a generated parser is a definition");
+    };
+    changed_hints.hints = fln_env::constants::ReducibilityHints::Abbrev;
+    let wrong_hints = admit(base(), Declaration::Defn(changed_hints));
+    capability(
+        validate_module_parsers(
+            private.environment(),
+            Some(wrong_hints.environment()),
+            &module,
+        )
+        .unwrap_err(),
+    );
+    validate_module_parsers(private.environment(), Some(exposed.environment()), &module).unwrap();
+    let opaque = admit(base(), signature(&Declaration::Defn(original.clone())));
+    validate_module_parsers(private.environment(), Some(opaque.environment()), &module).unwrap();
 }
 
 #[test]
