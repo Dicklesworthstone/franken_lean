@@ -3883,8 +3883,15 @@ impl Engine {
                             }
                         }));
                     }
+                    let parser_scope = grammar.parser_scope(&scopes.current).map_err(|error| {
+                        EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        }
+                    })?;
                     match grammar
-                        .admit_parser(&engine, options, limits.admission(), &scopes.current)
+                        .admit_parser(&engine, options, limits.admission(), &parser_scope)
                         .map_err(|error| EngineExecutionError::BatchCommand {
                             index: command_index,
                             error: Box::new(error),
@@ -3897,11 +3904,13 @@ impl Engine {
                                         detail: "a module parser requires its checked public predecessor",
                                     });
                                 };
+                                let mut public_scope = scopes.public_scope();
+                                public_scope.expose_definitions = parser_scope.expose_definitions;
                                 match public
                                     .admit_parser_interface(
                                         &engine,
                                         &admission,
-                                        &scopes.public_scope(),
+                                        &public_scope,
                                         options,
                                         limits.admission(),
                                     )

@@ -653,6 +653,55 @@ impl SourceGrammar {
         Ok(true)
     }
 
+    /// Apply a generated meta definition's explicit exposure attributes without
+    /// changing the enclosing section. Both checked worlds must use this scope.
+    pub(crate) fn parser_scope(
+        &self,
+        scope: &SourceScope,
+    ) -> Result<SourceScope, EngineExecutionError> {
+        if self.declared_parser.is_none() {
+            return Ok(scope.clone());
+        }
+        let Some(parsed) = &self.declared_command else {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "a generated parser must retain its declaring syntax",
+            });
+        };
+        let Syntax::Node { kind, args, .. } = parsed.syntax() else {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "a generated parser must come from a syntax command",
+            });
+        };
+        // The pin's generated `meta def` does not inherit exposure from an
+        // ordinary section. Meta sections are still refused by the source scope
+        // parser, so only an explicit attribute can expose a parser body here.
+        let mut effective = scope.clone();
+        effective.expose_definitions = false;
+        if *kind == Name::from_components(["Lean", "Parser", "Command", "syntaxAbbrev"]) {
+            return Ok(effective);
+        }
+        let attributes = args
+            .get(1)
+            .ok_or(EngineExecutionError::UnexpectedPublication {
+                detail: "a generated parser must retain its declaring attributes",
+            })?;
+        if *kind == Name::from_components(["Lean", "Parser", "Command", "syntax"]) {
+            return scope.for_parser_attributes(attributes).map_err(|_| {
+                EngineExecutionError::NotImplemented {
+                    feature: "only global expose or no_expose attributes without arguments on generated source parser declarations",
+                }
+            });
+        }
+        if !matches!(attributes, Syntax::Node { kind, args, .. }
+            if *kind == Name::from_components(["null"]) && args.is_empty())
+        {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "attributes on generated source parser declarations",
+            });
+        }
+        Ok(effective)
+    }
+
     /// Produce the checked logical definition behind a source syntax declaration.
     /// Seed worlds without the parser algebra keep their native grammar path.
     /// Module parsers require the actual checked algebra and explicit meta
@@ -691,14 +740,6 @@ impl SourceGrammar {
         };
         let abbreviation =
             *kind == Name::from_components(["Lean", "Parser", "Command", "syntaxAbbrev"]);
-        if !abbreviation
-            && !matches!(args.get(1), Some(Syntax::Node { kind, args, .. })
-                if *kind == Name::from_components(["null"]) && args.is_empty())
-        {
-            return Err(EngineExecutionError::NotImplemented {
-                feature: "attributes on generated source parser declarations",
-            });
-        }
         if abbreviation
             && matches!(args.get(1), Some(Syntax::Node { args, .. })
                 if args.iter().any(|value| value.kind()

@@ -518,10 +518,13 @@ public import Init.Prelude
 namespace Exposed
 @[expose] public section
 public syntax token := "exposedToken%"
-syntax:37 (name := atom) "exposed%" : term
-syntax:63 (name := binary) term:63 " <exposed> " term:64 : term
-syntax (name := wrapper) "exposedWrapper% " token : term
+syntax (name := sectionAtom) "section%" : term
+@[expose] syntax:37 (name := atom) "exposed%" : term
+@[expose] syntax:63 (name := binary) term:63 " <exposed> " term:64 : term
+@[expose] syntax (name := wrapper) "exposedWrapper% " token : term
+@[no_expose] syntax (name := hiddenAtom) "hidden%" : term
 end
+@[expose] syntax (name := explicitAtom) "explicitExposed%" : term
 syntax (name := opaqueAtom) "opaque%" : term
 end Exposed
 "#;
@@ -531,7 +534,7 @@ public import Library
 namespace Consumer
 @[expose] public section
 public syntax inherited := Exposed.token
-syntax:51 (name := wrapper) "consumerExposed% " inherited : term
+@[expose] syntax:51 (name := wrapper) "consumerExposed% " inherited : term
 end
 end Consumer
 "#;
@@ -541,14 +544,58 @@ end Consumer
             .into_complete()
             .unwrap();
         let expected = BTreeSet::from([
-            name("Exposed.token"),
             name("Exposed.atom"),
             name("Exposed.binary"),
             name("Exposed.wrapper"),
-            name("Consumer.inherited"),
+            name("Exposed.explicitAtom"),
             name("Consumer.wrapper"),
         ]);
-        let opaque = name("Exposed.opaqueAtom");
+        let opaque = BTreeSet::from([
+            name("Exposed.token"),
+            name("Exposed.sectionAtom"),
+            name("Exposed.hiddenAtom"),
+            name("Exposed.opaqueAtom"),
+            name("Consumer.inherited"),
+        ]);
+        // Observe Main through another source module's imports: Main's own
+        // private world still retains the implementation of Consumer.inherited.
+        let execution_files = [
+            ("ExecutionConsumer", "module\nprelude\npublic import Main"),
+            ("Main", consumer),
+            ("Library", library),
+        ];
+        let execution = with_parser_modules(&execution_files, |inputs, entry| {
+            prelude_import().execute_lean_source_modules(
+                inputs,
+                entry,
+                &KVMap::new(),
+                SourceProgramLimits::new(EngineExecutionLimits::new(limits().kernel)),
+                None,
+            )
+        })
+        .unwrap()
+        .into_complete()
+        .expect("mixed source execution uses the same generated parser visibility");
+        let consumer_world = execution
+            .modules
+            .last()
+            .unwrap()
+            .commands
+            .batch
+            .engine
+            .environment();
+        for declaration in &expected {
+            assert!(matches!(
+                consumer_world.find(declaration),
+                Some(ConstantInfo::Defn(_))
+            ));
+        }
+        for declaration in &opaque {
+            assert!(matches!(
+                consumer_world.find(declaration),
+                Some(ConstantInfo::Axiom(_))
+            ));
+        }
         for artifact in &mut built.artifacts {
             let decoded =
                 fln::decode_olean_artifact(&artifact.bytes, fln::OleanDecodeLimits::new(16 << 20))
@@ -558,11 +605,9 @@ end Consumer
                 fln::decode_olean_artifact(&parts.private, fln::OleanDecodeLimits::new(16 << 20))
                     .unwrap();
             let mut own_parsers = BTreeSet::new();
-            for declaration in decoded
-                .constants
-                .iter()
-                .filter(|constant| expected.contains(constant.name()) || *constant.name() == opaque)
-            {
+            for declaration in decoded.constants.iter().filter(|constant| {
+                expected.contains(constant.name()) || opaque.contains(constant.name())
+            }) {
                 let owner = declaration.name();
                 own_parsers.insert(owner.clone());
                 let implementation = private
@@ -573,11 +618,11 @@ end Consumer
                 let ConstantInfo::Defn(implementation) = implementation else {
                     panic!("private parser implementations remain definitions: {owner:?}");
                 };
-                if *owner == opaque {
+                if opaque.contains(owner) {
                     assert!(
                         matches!(declaration, ConstantInfo::Axiom(signature)
                             if !signature.is_unsafe && signature.base == implementation.base),
-                        "ending the exposed section restores opaque public parser signatures",
+                        "generated meta definitions do not inherit non-meta section exposure",
                     );
                 } else {
                     assert!(
@@ -590,7 +635,7 @@ end Consumer
             assert_eq!(
                 own_parsers.len(),
                 if artifact.name == name("Library") {
-                    5
+                    8
                 } else {
                     2
                 },
@@ -671,7 +716,10 @@ end Consumer
                 "def value := (consumerExposed% exposedToken%)",
                 "Consumer.wrapper",
             ),
+            ("def value := (section%)", "Exposed.sectionAtom"),
             ("def value := (opaque%)", "Exposed.opaqueAtom"),
+            ("def value := (hidden%)", "Exposed.hiddenAtom"),
+            ("def value := (explicitExposed%)", "Exposed.explicitAtom"),
         ] {
             assert!(
                 contains(&parse(&grammar, source).unwrap(), kind),
@@ -695,16 +743,18 @@ end Consumer
                 "fresh consumers retain only the explicitly exposed parser bodies: {declaration:?}",
             );
         }
-        assert!(matches!(
-            checked.checked.engine.environment().find(&opaque),
-            Some(ConstantInfo::Axiom(_)),
-        ));
+        for declaration in &opaque {
+            assert!(matches!(
+                checked.checked.engine.environment().find(declaration),
+                Some(ConstantInfo::Axiom(_)),
+            ));
+        }
 
         let mut invalid = compile(
             &mut fresh,
             &[(
                 "RuntimeConsumer",
-                "module\nprelude\npublic import Main\npublic def copiedParser : Lean.ParserDescr := Exposed.token",
+                "module\nprelude\npublic import Main\npublic def copiedParser : Lean.ParserDescr := Exposed.atom",
             )],
         )
         .unwrap()

@@ -83,7 +83,7 @@ impl<'a> PublicWorld<'a> {
 
     /// A syntax command generates a public meta definition at the pin. Its
     /// implementation has already passed ordinary private admission. Check its
-    /// exact signature, or its complete body under inherited `expose` visibility,
+    /// exact signature, or its complete body under explicit `expose` visibility,
     /// again in the public predecessor before making it available to importers.
     pub(crate) fn admit_parser_interface(
         &mut self,

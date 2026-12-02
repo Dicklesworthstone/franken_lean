@@ -1,7 +1,7 @@
 //! Bind module-native parser registrations to checked logical declarations.
 //!
 //! A public `syntax` declaration generates a private `meta def` body and,
-//! ordinarily, an opaque public signature. An exposed section exports that
+//! ordinarily, an opaque public signature. Explicit exposure exports that
 //! exact checked definition instead. The native journal retains the description
 //! in either case. This boundary validates the two checked worlds; it does not
 //! authorize a phase, execute a parser, or publish a Lean artifact.

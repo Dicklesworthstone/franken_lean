@@ -99,6 +99,32 @@ pub(in crate::source) fn exposure_attribute(
     Ok(Some(expose))
 }
 
+/// Shared exposure selection for ordinary and generated definitions.
+#[derive(Default)]
+struct ExposureAttributes {
+    expose: bool,
+    no_expose: bool,
+    has_other: bool,
+}
+
+impl ExposureAttributes {
+    fn parse(syntax: &Syntax) -> Result<Self, NatDefinitionElabError> {
+        let mut result = Self::default();
+        for attribute in attributes(syntax)? {
+            match exposure_attribute(attribute)? {
+                Some(true) => result.expose = true,
+                Some(false) => result.no_expose = true,
+                None => result.has_other = true,
+            }
+        }
+        Ok(result)
+    }
+
+    fn exposed(&self, inherited: bool) -> bool {
+        !self.no_expose && (self.expose || inherited)
+    }
+}
+
 /// Top-level data modifiers, distinct from constructor/field modifiers whose
 /// individual visibility semantics are not implemented by this source door.
 /// Returns whether the top-level data declaration is `protected`.
@@ -134,6 +160,25 @@ impl SourceScope {
         self.private_module.is_some() && self.public_declarations
     }
 
+    /// Select a generated parser's exposure from its optional inline attributes.
+    /// The pin forwards these attributes to an ordinary meta definition. Other
+    /// attributes require their own checked elaboration before this door can
+    /// support them. Generated meta definitions inherit an expose section only
+    /// inside a meta section (`MutualDef.finishElab`); the supported source scopes
+    /// currently refuse meta sections. Exposure therefore requires an explicit
+    /// tag here. The returned scope does not change the section defaults.
+    pub fn for_parser_attributes(&self, syntax: &Syntax) -> Result<Self, NatDefinitionElabError> {
+        let exposure = ExposureAttributes::parse(syntax)?;
+        if exposure.has_other {
+            return Err(refused(
+                "only expose or no_expose attributes on generated source parser declarations",
+            ));
+        }
+        let mut effective = self.clone();
+        effective.expose_definitions = exposure.exposed(false);
+        Ok(effective)
+    }
+
     /// Compute one declaration's visibility without mutating section defaults.
     /// The caller must choose the corresponding environment *before* elaboration.
     /// This native slice exports fully exposed definitions, data instances and
@@ -157,15 +202,9 @@ impl SourceScope {
         if explicit == Some(false) && self.private_identity().is_none() {
             return Err(refused("a module identity for private declarations"));
         }
-        let mut expose = false;
-        let mut no_expose = false;
-        for attribute in attributes(&modifiers[1])? {
-            match exposure_attribute(attribute)? {
-                Some(true) => expose = true,
-                Some(false) => no_expose = true,
-                None => {}
-            }
-        }
+        let exposure = ExposureAttributes::parse(&modifiers[1])?;
+        let expose = exposure.expose;
+        let no_expose = exposure.no_expose;
         let mut effective = self.clone();
         effective.public_declarations =
             explicit.unwrap_or(self.public_declarations || self.private_module.is_none());
@@ -173,7 +212,7 @@ impl SourceScope {
         if explicit == Some(false) && effective.private_module.is_none() {
             effective.private_module = self.source_module.clone();
         }
-        effective.expose_definitions = !no_expose && (expose || self.expose_definitions);
+        effective.expose_definitions = exposure.exposed(self.expose_definitions);
         let kind = declaration[1].kind();
         if kind == Some(&parser_kind(&["Command", "example"])) {
             if explicit == Some(true) && self.private_module.is_some() {
@@ -332,4 +371,116 @@ pub fn command_scope(
     enclosing: &SourceScope,
 ) -> Result<SourceScope, NatDefinitionFrontendError> {
     enclosing.for_command_source(source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parser_attributes(tags: &str) -> Syntax {
+        let source = format!("{tags}syntax (name := selected) \"selected%\" : term");
+        let parsed = fln_parse::parse_source_command(source.as_bytes()).unwrap();
+        let command = expect_node(
+            parsed.syntax(),
+            &parser_kind(&["Command", "syntax"]),
+            10,
+            "syntax declaration",
+        )
+        .unwrap();
+        command[1].clone()
+    }
+
+    #[test]
+    fn parser_exposure_is_explicit_even_inside_ordinary_exposed_sections() {
+        for inherited in [false, true] {
+            let scope = SourceScope {
+                private_module: Some(Name::from_components(["Library"])),
+                public_declarations: true,
+                expose_definitions: inherited,
+                namespace: Name::from_components(["Parsers"]),
+                ..SourceScope::default()
+            };
+            for (tags, expected_exposure) in [
+                ("", false),
+                ("@[expose] ", true),
+                ("@[no_expose] ", false),
+                ("@[expose, no_expose] ", false),
+                ("@[no_expose, expose] ", false),
+                ("@[expose, expose] ", true),
+                ("@[no_expose, no_expose] ", false),
+            ] {
+                let effective = scope
+                    .for_parser_attributes(&parser_attributes(tags))
+                    .unwrap();
+                let mut expected = scope.clone();
+                expected.expose_definitions = expected_exposure;
+                assert_eq!(effective, expected, "{tags:?}, inherited={inherited}");
+
+                let definition = format!("{tags}def selected : Nat := 0");
+                let parsed = fln_parse::parse_source_command(definition.as_bytes()).unwrap();
+                let mut ordinary = scope.clone();
+                ordinary.expose_definitions = false;
+                assert_eq!(
+                    effective,
+                    ordinary.for_declaration(parsed.syntax()).unwrap(),
+                    "parser and definition must share explicit attribute semantics: {tags:?}",
+                );
+                assert_eq!(scope.expose_definitions, inherited);
+            }
+            let ordinary = fln_parse::parse_source_command(b"def selected : Nat := 0").unwrap();
+            assert_eq!(
+                scope
+                    .for_declaration(ordinary.syntax())
+                    .unwrap()
+                    .expose_definitions,
+                inherited,
+                "ordinary definitions still inherit the enclosing exposure default",
+            );
+        }
+    }
+
+    #[test]
+    fn parser_attributes_refuse_unhandled_tags_and_malformed_exposure() {
+        let scope = SourceScope {
+            private_module: Some(Name::from_components(["Library"])),
+            expose_definitions: true,
+            ..SourceScope::default()
+        };
+        for tags in [
+            "@[simp] ",
+            "@[expose, simp] ",
+            "@[simp, no_expose] ",
+            "@[Other.expose] ",
+            "@[Other.no_expose] ",
+        ] {
+            assert!(
+                matches!(
+                    scope.for_parser_attributes(&parser_attributes(tags)),
+                    Err(NatDefinitionElabError::UnexpectedSyntax {
+                        expected: "only expose or no_expose attributes on generated source parser declarations",
+                    })
+                ),
+                "{tags}"
+            );
+        }
+        for (tags, expected) in [
+            ("@[local expose] ", "global exposure attribute"),
+            ("@[scoped expose] ", "global exposure attribute"),
+            ("@[local no_expose] ", "global exposure attribute"),
+            ("@[scoped no_expose] ", "global exposure attribute"),
+            ("@[expose 1] ", "exposure attribute without arguments"),
+            ("@[no_expose 1] ", "exposure attribute without arguments"),
+        ] {
+            assert!(
+                matches!(
+                    scope.for_parser_attributes(&parser_attributes(tags)),
+                    Err(NatDefinitionElabError::UnexpectedSyntax { expected: actual })
+                        if actual == expected
+                ),
+                "{tags}"
+            );
+        }
+        assert!(scope.expose_definitions);
+        assert!(!scope.public_declarations);
+    }
 }

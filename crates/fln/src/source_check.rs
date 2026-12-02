@@ -1554,8 +1554,11 @@ impl Engine {
                             .export_native()
                             .map_err(|error| command_error(file, count, start, error))?;
                     }
+                    let parser_scope = grammar
+                        .parser_scope(&scopes.current)
+                        .map_err(|error| command_error(file, count, start, error))?;
                     match grammar
-                        .admit_parser(&engine, options, limits.admission, &scopes.current)
+                        .admit_parser(&engine, options, limits.admission, &parser_scope)
                         .map_err(|error| command_error(file, count, start, error))?
                     {
                         Outcome::Complete(Some(admitted)) => {
@@ -1570,11 +1573,13 @@ impl Engine {
                                         },
                                     ));
                                 };
+                                let mut public_scope = scopes.public_scope();
+                                public_scope.expose_definitions = parser_scope.expose_definitions;
                                 match public
                                     .admit_parser_interface(
                                         &engine,
                                         &admitted,
-                                        &scopes.public_scope(),
+                                        &public_scope,
                                         options,
                                         limits.admission,
                                     )
