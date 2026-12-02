@@ -331,6 +331,11 @@ enum ConstantBody {
         value: WireExpr,
         mutual: Vec<WireName>,
     },
+    /// Theorem whose proof body was intentionally elided by header-only base
+    /// projection; WHNF delta raises `MissingTheoremBody` for on-demand hydration,
+    /// whereas `ConstantDeclaration::header(..., ConstantKind::Theorem, ...)`
+    /// (`body: None`) remains an ordinary stuck header.
+    ElidedTheorem,
     Opaque {
         value: WireExpr,
         mutual: Vec<WireName>,
@@ -347,17 +352,19 @@ enum ConstantMetadata {
 }
 
 impl ConstantBody {
-    fn value(&self) -> &WireExpr {
+    fn value(&self) -> Option<&WireExpr> {
         match self {
-            Self::Definition(body) => body.value(),
-            Self::Theorem { value, .. } | Self::Opaque { value, .. } => value,
+            Self::Definition(body) => Some(body.value()),
+            Self::Theorem { value, .. } | Self::Opaque { value, .. } => Some(value),
+            Self::ElidedTheorem => None,
         }
     }
 
-    fn mutual(&self) -> &[WireName] {
+    fn mutual(&self) -> Option<&[WireName]> {
         match self {
-            Self::Definition(body) => body.mutual(),
-            Self::Theorem { mutual, .. } | Self::Opaque { mutual, .. } => mutual,
+            Self::Definition(body) => Some(body.mutual()),
+            Self::Theorem { mutual, .. } | Self::Opaque { mutual, .. } => Some(mutual),
+            Self::ElidedTheorem => None,
         }
     }
 }
@@ -520,20 +527,31 @@ impl ConstantDeclaration {
     pub fn definition_body(&self) -> Option<&DefinitionBody> {
         match self.body.as_ref() {
             Some(ConstantBody::Definition(body)) => Some(body),
-            Some(ConstantBody::Theorem { .. } | ConstantBody::Opaque { .. }) | None => None,
+            Some(
+                ConstantBody::Theorem { .. }
+                | ConstantBody::ElidedTheorem
+                | ConstantBody::Opaque { .. },
+            )
+            | None => None,
         }
     }
 
     /// Return the value carried by any body-bearing declaration kind.
     pub fn body_value(&self) -> Option<&WireExpr> {
-        self.body.as_ref().map(ConstantBody::value)
+        self.body.as_ref().and_then(ConstantBody::value)
+    }
+
+    /// Whether this declaration is a theorem whose proof body was elided by
+    /// header-only projection and can be hydrated on demand.
+    pub fn has_elided_theorem_body(&self) -> bool {
+        matches!(self.body, Some(ConstantBody::ElidedTheorem))
     }
 
     /// The original mutual-name metadata of a body-bearing declaration.
     /// Import-time theorem repeats preserve this list while checking their
     /// proof under a fresh scratch identity.
     pub fn body_mutual(&self) -> Option<&[WireName]> {
-        self.body.as_ref().map(ConstantBody::mutual)
+        self.body.as_ref().and_then(ConstantBody::mutual)
     }
 
     /// Return the body only when every schema dimension permits delta
@@ -584,6 +602,7 @@ impl ConstantDeclaration {
     pub fn unfold_value_in(&self, scope: DefinitionSafety) -> Option<&WireExpr> {
         match self.body.as_ref()? {
             ConstantBody::Theorem { value, .. } => Some(value),
+            ConstantBody::ElidedTheorem => None,
             ConstantBody::Definition(_) | ConstantBody::Opaque { .. } => {
                 self.delta_body_in(scope).map(DefinitionBody::value)
             }
@@ -635,6 +654,27 @@ impl ConstantEntry {
         ConstantEntry { name, declaration }
     }
 
+    /// Construct a theorem entry whose proof body was intentionally elided by
+    /// header-only base projection (`ConstantBody::ElidedTheorem`). Eager WHNF
+    /// raises `WhnfStop::MissingTheoremBody` if unfolding is ever demanded.
+    pub fn elided_theorem(
+        name: WireName,
+        level_parameters: Vec<WireName>,
+        type_: WireExpr,
+    ) -> ConstantEntry {
+        ConstantEntry {
+            name,
+            declaration: ConstantDeclaration {
+                level_parameters,
+                type_,
+                kind: ConstantKind::Theorem,
+                safety: ConstantSafety::Safe,
+                body: Some(ConstantBody::ElidedTheorem),
+                metadata: ConstantMetadata::None,
+            },
+        }
+    }
+
     pub fn name(&self) -> &WireName {
         &self.name
     }
@@ -647,222 +687,292 @@ impl ConstantEntry {
         (self.name, self.declaration)
     }
 
+    /// Retain only the header of a `Theorem` or `Opaque` entry (dropping its
+    /// proof/opaque body while preserving its exact kind, safety, universe
+    /// parameters, and type). Definitions, axioms, inductives, constructors,
+    /// recursors, and quotients are returned unchanged.
+    ///
+    /// A retained header-only theorem triggers [`crate::whnf::WhnfStop::MissingTheoremBody`]
+    /// if eager WHNF ever demands unfolding it, letting callers hydrate that
+    /// specific theorem on demand without keeping every base proof body resident.
+    pub fn into_header_if_non_definition_body(mut self) -> ConstantEntry {
+        if self.declaration.body.is_some() {
+            match self.declaration.kind {
+                ConstantKind::Theorem => {
+                    self.declaration.body = Some(ConstantBody::ElidedTheorem);
+                }
+                ConstantKind::Opaque => {
+                    self.declaration.body = None;
+                }
+                _ => {}
+            }
+        }
+        self
+    }
+
     /// The identity of this reading of a declaration, modulo term sharing (bead
     /// `franken_lean-z8j.1.14`). Two readings of one `.olean` declaration, the one
     /// K1 judges and the checker's own, agree exactly when their digests do: every
     /// field a declaration carries is covered.
     pub fn reading_digest(&self) -> fln_hash::domain::Digest {
-        use crate::reading;
+        use crate::reading::{BodyDigest, ConstantDigest, RecursorDigest, expr_digest};
         let declaration = &self.declaration;
-        let mut h = reading::start(b"constant");
-        reading::name(&mut h, &self.name);
-        reading::names(&mut h, &declaration.level_parameters);
-        h.update(&reading::expr_digest(&declaration.type_).0);
-        h.update(&[
-            match declaration.kind {
-                ConstantKind::Axiom => 0,
-                ConstantKind::Theorem => 1,
-                ConstantKind::Opaque => 2,
-                ConstantKind::Definition => 3,
-                ConstantKind::Inductive => 4,
-                ConstantKind::Constructor => 5,
-                ConstantKind::Recursor => 6,
-                ConstantKind::Quotient => 7,
-            },
-            match declaration.safety {
-                ConstantSafety::Safe => 0,
-                ConstantSafety::Unsafe => 1,
-            },
-        ]);
-        match &declaration.body {
-            None => {
-                h.update(&[0]);
-            }
-            Some(ConstantBody::Definition(body)) => {
-                h.update(&[1]).update(&reading::expr_digest(&body.value).0);
-                match body.hint {
-                    ReducibilityHint::Opaque => h.update(&[0]),
-                    ReducibilityHint::Abbrev => h.update(&[1]),
-                    ReducibilityHint::Regular(height) => {
-                        h.update(&[2]).update(&height.to_le_bytes())
-                    }
-                };
-                h.update(&[match body.safety {
-                    DefinitionSafety::Unsafe => 0,
-                    DefinitionSafety::Safe => 1,
-                    DefinitionSafety::Partial => 2,
-                }]);
-                reading::names(&mut h, &body.mutual);
-            }
+        let body = match &declaration.body {
+            None => BodyDigest::None,
+            Some(ConstantBody::Definition(body)) => BodyDigest::Definition(
+                expr_digest(&body.value),
+                body.hint,
+                body.safety,
+                &body.mutual,
+            ),
             Some(ConstantBody::Theorem { value, mutual }) => {
-                h.update(&[2]).update(&reading::expr_digest(value).0);
-                reading::names(&mut h, mutual);
+                BodyDigest::Theorem(expr_digest(value), mutual)
             }
+            Some(ConstantBody::ElidedTheorem) => BodyDigest::None,
             Some(ConstantBody::Opaque { value, mutual }) => {
-                h.update(&[3]).update(&reading::expr_digest(value).0);
-                reading::names(&mut h, mutual);
+                BodyDigest::Opaque(expr_digest(value), mutual)
             }
-        }
+        };
+        let digest = ConstantDigest::new(
+            &self.name,
+            &declaration.level_parameters,
+            expr_digest(&declaration.type_),
+            declaration.kind,
+            declaration.safety,
+            body,
+        );
         match &declaration.metadata {
-            ConstantMetadata::None => {
-                h.update(&[0]);
-            }
-            ConstantMetadata::Inductive(inductive) => {
-                h.update(&[1])
-                    .update(&inductive.num_parameters.to_le_bytes())
-                    .update(&inductive.num_indices.to_le_bytes())
-                    .update(&inductive.num_nested.to_le_bytes())
-                    .update(&[u8::from(inductive.recursive), u8::from(inductive.reflexive)]);
-                reading::names(&mut h, &inductive.mutual);
-                reading::names(&mut h, &inductive.constructors);
-            }
-            ConstantMetadata::Constructor(constructor) => {
-                h.update(&[2]);
-                reading::name(&mut h, &constructor.inductive);
-                h.update(&constructor.index.to_le_bytes())
-                    .update(&constructor.num_parameters.to_le_bytes())
-                    .update(&constructor.num_fields.to_le_bytes());
-            }
-            ConstantMetadata::Recursor(recursor) => {
-                h.update(&[3])
-                    .update(&recursor.num_parameters.to_le_bytes())
-                    .update(&recursor.num_indices.to_le_bytes())
-                    .update(&recursor.num_motives.to_le_bytes())
-                    .update(&recursor.num_minors.to_le_bytes())
-                    .update(&[u8::from(recursor.k)])
-                    .update(&(recursor.rules.len() as u64).to_le_bytes());
-                reading::names(&mut h, &recursor.mutual);
-                for rule in &recursor.rules {
-                    reading::name(&mut h, &rule.constructor);
-                    h.update(&rule.num_fields.to_le_bytes())
-                        .update(&reading::expr_digest(&rule.rhs).0);
-                }
-            }
-            ConstantMetadata::Quotient(kind) => {
-                h.update(&[
-                    4,
-                    match kind {
-                        QuotientKind::Type => 0,
-                        QuotientKind::Constructor => 1,
-                        QuotientKind::Lift => 2,
-                        QuotientKind::Induction => 3,
-                    },
-                ]);
-            }
+            ConstantMetadata::None => digest.plain(),
+            ConstantMetadata::Inductive(fields) => digest.inductive(fields),
+            ConstantMetadata::Constructor(fields) => digest.constructor(fields),
+            ConstantMetadata::Recursor(fields) => digest.recursor(
+                RecursorDigest {
+                    parameters: fields.num_parameters,
+                    indices: fields.num_indices,
+                    motives: fields.num_motives,
+                    minors: fields.num_minors,
+                    k: fields.k,
+                    mutual: &fields.mutual,
+                },
+                fields
+                    .rules
+                    .iter()
+                    .map(|rule| (&rule.constructor, rule.num_fields, expr_digest(&rule.rhs))),
+            ),
+            ConstantMetadata::Quotient(kind) => digest.quotient(*kind),
         }
-        h.finalize()
     }
 }
 
 #[derive(Clone)]
-struct ConstantNode {
-    name: WireName,
-    declaration: Arc<ConstantDeclaration>,
-    left: Option<Arc<ConstantNode>>,
-    right: Option<Arc<ConstantNode>>,
-    height: u32,
-    len: usize,
+enum ConstantNode {
+    Leaf {
+        hash: u64,
+        name: WireName,
+        declaration: Arc<ConstantDeclaration>,
+    },
+    Collision {
+        hash: u64,
+        entries: Vec<(WireName, Arc<ConstantDeclaration>)>,
+    },
+    Branch {
+        bitmap: u64,
+        children: Box<[Arc<ConstantNode>]>,
+    },
 }
 
-fn node_height(node: &Option<Arc<ConstantNode>>) -> u32 {
-    node.as_ref().map_or(0, |node| node.height)
+#[inline]
+fn hamt_bit(hash: u64, shift: u32) -> u64 {
+    1u64 << ((hash >> shift) & 0x3F)
 }
 
-fn node_len(node: &Option<Arc<ConstantNode>>) -> usize {
-    node.as_ref().map_or(0, |node| node.len)
+#[inline]
+fn hamt_index(bitmap: u64, bit: u64) -> usize {
+    (bitmap & (bit - 1)).count_ones() as usize
 }
 
-fn constant_node(
-    name: WireName,
-    declaration: Arc<ConstantDeclaration>,
-    left: Option<Arc<ConstantNode>>,
-    right: Option<Arc<ConstantNode>>,
-) -> Arc<ConstantNode> {
-    Arc::new(ConstantNode {
-        name,
-        declaration,
-        height: node_height(&left)
-            .max(node_height(&right))
-            .saturating_add(1),
-        len: node_len(&left)
-            .saturating_add(node_len(&right))
-            .saturating_add(1),
-        left,
-        right,
-    })
+enum HamtParent<'a> {
+    Replace {
+        bitmap: u64,
+        children: &'a [Arc<ConstantNode>],
+        idx: usize,
+    },
+    Single {
+        bit: u64,
+    },
 }
 
-fn rotate_constant_left(root: Arc<ConstantNode>) -> Arc<ConstantNode> {
-    let Some(right) = root.right.as_ref() else {
-        return root;
-    };
-    let new_left = constant_node(
-        root.name.clone(),
-        Arc::clone(&root.declaration),
-        root.left.clone(),
-        right.left.clone(),
-    );
-    constant_node(
-        right.name.clone(),
-        Arc::clone(&right.declaration),
-        Some(new_left),
-        right.right.clone(),
-    )
-}
-
-fn rotate_constant_right(root: Arc<ConstantNode>) -> Arc<ConstantNode> {
-    let Some(left) = root.left.as_ref() else {
-        return root;
-    };
-    let new_right = constant_node(
-        root.name.clone(),
-        Arc::clone(&root.declaration),
-        left.right.clone(),
-        root.right.clone(),
-    );
-    constant_node(
-        left.name.clone(),
-        Arc::clone(&left.declaration),
-        left.left.clone(),
-        Some(new_right),
-    )
-}
-
-fn balance_constant_node(root: Arc<ConstantNode>) -> Arc<ConstantNode> {
-    let balance = i64::from(node_height(&root.left)) - i64::from(node_height(&root.right));
-    if balance > 1 {
-        let Some(left) = root.left.as_ref() else {
-            return root;
+fn unwind_hamt(mut rebuilt: Arc<ConstantNode>, path: Vec<HamtParent<'_>>) -> Arc<ConstantNode> {
+    for parent in path.into_iter().rev() {
+        rebuilt = match parent {
+            HamtParent::Replace {
+                bitmap,
+                children,
+                idx,
+            } => {
+                let mut next = children.to_vec();
+                next[idx] = rebuilt;
+                Arc::new(ConstantNode::Branch {
+                    bitmap,
+                    children: next.into_boxed_slice(),
+                })
+            }
+            HamtParent::Single { bit } => Arc::new(ConstantNode::Branch {
+                bitmap: bit,
+                children: vec![rebuilt].into_boxed_slice(),
+            }),
         };
-        let root = if node_height(&left.right) > node_height(&left.left) {
-            constant_node(
-                root.name.clone(),
-                Arc::clone(&root.declaration),
-                Some(rotate_constant_left(Arc::clone(left))),
-                root.right.clone(),
-            )
-        } else {
-            root
-        };
-        rotate_constant_right(root)
-    } else if balance < -1 {
-        let Some(right) = root.right.as_ref() else {
-            return root;
-        };
-        let root = if node_height(&right.left) > node_height(&right.right) {
-            constant_node(
-                root.name.clone(),
-                Arc::clone(&root.declaration),
-                root.left.clone(),
-                Some(rotate_constant_right(Arc::clone(right))),
-            )
-        } else {
-            root
-        };
-        rotate_constant_left(root)
-    } else {
-        root
     }
+    rebuilt
+}
+
+fn insert_hamt(
+    node: &Option<Arc<ConstantNode>>,
+    hash: u64,
+    name: WireName,
+    declaration: Arc<ConstantDeclaration>,
+) -> Result<Option<Arc<ConstantNode>>, WireName> {
+    let Some(mut current) = node.as_ref() else {
+        return Ok(Some(Arc::new(ConstantNode::Leaf {
+            hash,
+            name,
+            declaration,
+        })));
+    };
+    let mut path: Vec<HamtParent<'_>> = Vec::new();
+    let mut shift = 0u32;
+    let rebuilt = loop {
+        match current.as_ref() {
+            ConstantNode::Branch { bitmap, children } => {
+                let bit = hamt_bit(hash, shift);
+                let idx = hamt_index(*bitmap, bit);
+                if (*bitmap & bit) != 0 {
+                    path.push(HamtParent::Replace {
+                        bitmap: *bitmap,
+                        children,
+                        idx,
+                    });
+                    current = &children[idx];
+                    shift += 6;
+                } else {
+                    let new_leaf = Arc::new(ConstantNode::Leaf {
+                        hash,
+                        name,
+                        declaration,
+                    });
+                    let mut next = Vec::with_capacity(children.len() + 1);
+                    next.extend_from_slice(&children[..idx]);
+                    next.push(new_leaf);
+                    next.extend_from_slice(&children[idx..]);
+                    break Arc::new(ConstantNode::Branch {
+                        bitmap: *bitmap | bit,
+                        children: next.into_boxed_slice(),
+                    });
+                }
+            }
+            ConstantNode::Leaf {
+                hash: existing_hash,
+                name: existing_name,
+                declaration: existing_decl,
+            } => {
+                if *existing_hash == hash && existing_name == &name {
+                    return Err(name);
+                }
+                if *existing_hash == hash {
+                    break Arc::new(ConstantNode::Collision {
+                        hash: *existing_hash,
+                        entries: vec![
+                            (existing_name.clone(), Arc::clone(existing_decl)),
+                            (name, declaration),
+                        ],
+                    });
+                }
+                while shift < 64 {
+                    let existing_bit = hamt_bit(*existing_hash, shift);
+                    let new_bit = hamt_bit(hash, shift);
+                    if existing_bit != new_bit {
+                        let new_leaf = Arc::new(ConstantNode::Leaf {
+                            hash,
+                            name,
+                            declaration,
+                        });
+                        let children = if existing_bit < new_bit {
+                            vec![Arc::clone(current), new_leaf]
+                        } else {
+                            vec![new_leaf, Arc::clone(current)]
+                        };
+                        return Ok(Some(unwind_hamt(
+                            Arc::new(ConstantNode::Branch {
+                                bitmap: existing_bit | new_bit,
+                                children: children.into_boxed_slice(),
+                            }),
+                            path,
+                        )));
+                    }
+                    path.push(HamtParent::Single { bit: existing_bit });
+                    shift += 6;
+                }
+                break Arc::new(ConstantNode::Collision {
+                    hash: *existing_hash,
+                    entries: vec![
+                        (existing_name.clone(), Arc::clone(existing_decl)),
+                        (name, declaration),
+                    ],
+                });
+            }
+            ConstantNode::Collision {
+                hash: existing_hash,
+                entries,
+            } => {
+                if *existing_hash == hash {
+                    if entries.iter().any(|(n, _)| n == &name) {
+                        return Err(name);
+                    }
+                    let mut next = entries.clone();
+                    next.push((name, declaration));
+                    break Arc::new(ConstantNode::Collision {
+                        hash,
+                        entries: next,
+                    });
+                }
+                while shift < 64 {
+                    let existing_bit = hamt_bit(*existing_hash, shift);
+                    let new_bit = hamt_bit(hash, shift);
+                    if existing_bit != new_bit {
+                        let new_leaf = Arc::new(ConstantNode::Leaf {
+                            hash,
+                            name,
+                            declaration,
+                        });
+                        let children = if existing_bit < new_bit {
+                            vec![Arc::clone(current), new_leaf]
+                        } else {
+                            vec![new_leaf, Arc::clone(current)]
+                        };
+                        return Ok(Some(unwind_hamt(
+                            Arc::new(ConstantNode::Branch {
+                                bitmap: existing_bit | new_bit,
+                                children: children.into_boxed_slice(),
+                            }),
+                            path,
+                        )));
+                    }
+                    path.push(HamtParent::Single { bit: existing_bit });
+                    shift += 6;
+                }
+                if entries.iter().any(|(n, _)| n == &name) {
+                    return Err(name);
+                }
+                let mut next = entries.clone();
+                next.push((name, declaration));
+                break Arc::new(ConstantNode::Collision {
+                    hash: *existing_hash,
+                    entries: next,
+                });
+            }
+        }
+    };
+    Ok(Some(unwind_hamt(rebuilt, path)))
 }
 
 fn insert_constant(
@@ -870,62 +980,120 @@ fn insert_constant(
     name: WireName,
     declaration: Arc<ConstantDeclaration>,
 ) -> Result<Option<Arc<ConstantNode>>, WireName> {
-    let Some(current) = root else {
-        return Ok(Some(constant_node(name, declaration, None, None)));
+    let hash = name.cached_hash();
+    insert_hamt(root, hash, name, declaration)
+}
+
+fn replace_hamt(
+    node: &Option<Arc<ConstantNode>>,
+    hash: u64,
+    name: WireName,
+    declaration: Arc<ConstantDeclaration>,
+) -> Result<Option<Arc<ConstantNode>>, WireName> {
+    let Some(mut current) = node.as_ref() else {
+        return Err(name);
     };
-    match name.cmp(&current.name) {
-        std::cmp::Ordering::Less => {
-            let left = insert_constant(&current.left, name, declaration)?;
-            Ok(Some(balance_constant_node(constant_node(
-                current.name.clone(),
-                Arc::clone(&current.declaration),
-                left,
-                current.right.clone(),
-            ))))
+    let mut path: Vec<HamtParent<'_>> = Vec::new();
+    let mut shift = 0u32;
+    let rebuilt = loop {
+        match current.as_ref() {
+            ConstantNode::Leaf {
+                hash: existing_hash,
+                name: existing_name,
+                ..
+            } => {
+                if *existing_hash == hash && existing_name == &name {
+                    break Arc::new(ConstantNode::Leaf {
+                        hash,
+                        name,
+                        declaration,
+                    });
+                }
+                return Err(name);
+            }
+            ConstantNode::Collision {
+                hash: existing_hash,
+                entries,
+            } => {
+                if *existing_hash != hash && shift < 64 {
+                    return Err(name);
+                }
+                let Some(pos) = entries.iter().position(|(n, _)| n == &name) else {
+                    return Err(name);
+                };
+                let mut next = entries.clone();
+                next[pos] = (name, declaration);
+                break Arc::new(ConstantNode::Collision {
+                    hash: *existing_hash,
+                    entries: next,
+                });
+            }
+            ConstantNode::Branch { bitmap, children } => {
+                let bit = hamt_bit(hash, shift);
+                if (*bitmap & bit) == 0 {
+                    return Err(name);
+                }
+                let idx = hamt_index(*bitmap, bit);
+                path.push(HamtParent::Replace {
+                    bitmap: *bitmap,
+                    children,
+                    idx,
+                });
+                current = &children[idx];
+                shift += 6;
+            }
         }
-        std::cmp::Ordering::Greater => {
-            let right = insert_constant(&current.right, name, declaration)?;
-            Ok(Some(balance_constant_node(constant_node(
-                current.name.clone(),
-                Arc::clone(&current.declaration),
-                current.left.clone(),
-                right,
-            ))))
+    };
+    Ok(Some(unwind_hamt(rebuilt, path)))
+}
+
+fn replace_constant(
+    root: &Option<Arc<ConstantNode>>,
+    name: WireName,
+    declaration: Arc<ConstantDeclaration>,
+) -> Result<Option<Arc<ConstantNode>>, WireName> {
+    let hash = name.cached_hash();
+    replace_hamt(root, hash, name, declaration)
+}
+
+fn collect_hamt<'a>(
+    root: &'a ConstantNode,
+    out: &mut Vec<(&'a WireName, &'a ConstantDeclaration)>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            ConstantNode::Leaf {
+                name, declaration, ..
+            } => out.push((name, declaration.as_ref())),
+            ConstantNode::Collision { entries, .. } => {
+                for (name, declaration) in entries {
+                    out.push((name, declaration.as_ref()));
+                }
+            }
+            ConstantNode::Branch { children, .. } => {
+                for child in children.iter() {
+                    stack.push(child.as_ref());
+                }
+            }
         }
-        std::cmp::Ordering::Equal => Err(name),
     }
 }
 
 /// Canonically ordered traversal over an immutable checker environment.
 pub struct ConstantIter<'a> {
-    front: Vec<&'a ConstantNode>,
-    back: Vec<&'a ConstantNode>,
-    remaining: usize,
+    inner: std::vec::IntoIter<(&'a WireName, &'a ConstantDeclaration)>,
 }
 
 impl<'a> ConstantIter<'a> {
-    fn new(root: &'a Option<Arc<ConstantNode>>) -> ConstantIter<'a> {
-        let mut iter = ConstantIter {
-            front: Vec::new(),
-            back: Vec::new(),
-            remaining: node_len(root),
-        };
-        iter.push_left(root.as_deref());
-        iter.push_right(root.as_deref());
-        iter
-    }
-
-    fn push_left(&mut self, mut node: Option<&'a ConstantNode>) {
-        while let Some(current) = node {
-            self.front.push(current);
-            node = current.left.as_deref();
+    fn new(root: &'a Option<Arc<ConstantNode>>, len: usize) -> ConstantIter<'a> {
+        let mut items = Vec::with_capacity(len);
+        if let Some(node) = root.as_deref() {
+            collect_hamt(node, &mut items);
         }
-    }
-
-    fn push_right(&mut self, mut node: Option<&'a ConstantNode>) {
-        while let Some(current) = node {
-            self.back.push(current);
-            node = current.right.as_deref();
+        items.sort_unstable_by_key(|(a, _)| *a);
+        ConstantIter {
+            inner: items.into_iter(),
         }
     }
 }
@@ -934,29 +1102,17 @@ impl<'a> Iterator for ConstantIter<'a> {
     type Item = (&'a WireName, &'a ConstantDeclaration);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return None;
-        }
-        let node = self.front.pop()?;
-        self.push_left(node.right.as_deref());
-        self.remaining -= 1;
-        Some((&node.name, node.declaration.as_ref()))
+        self.inner.next()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
+        self.inner.size_hint()
     }
 }
 
 impl DoubleEndedIterator for ConstantIter<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return None;
-        }
-        let node = self.back.pop()?;
-        self.push_right(node.left.as_deref());
-        self.remaining -= 1;
-        Some((&node.name, node.declaration.as_ref()))
+        self.inner.next_back()
     }
 }
 
@@ -964,11 +1120,12 @@ impl ExactSizeIterator for ConstantIter<'_> {}
 
 /// Persistent, deterministic name resolution for checker-owned constants.
 ///
-/// Each successful extension path-copies only one balanced-tree search path;
+/// Each successful extension path-copies only one HAMT path;
 /// prior snapshots and every untouched declaration remain shared by `Arc`.
 #[derive(Clone, Default)]
 pub struct ConstantEnvironment {
     constants: Option<Arc<ConstantNode>>,
+    len: usize,
     /// Names occurring as free variables in any constant's type or body, kept
     /// incrementally so fresh local names can avoid them without walking every
     /// constant for every declaration. Empty whenever the constants are closed.
@@ -989,33 +1146,135 @@ impl PartialEq for ConstantEnvironment {
 
 impl Eq for ConstantEnvironment {}
 
+/// Lazy 128-slot direct-mapped lookup cache bound to one immutable
+/// [`ConstantEnvironment`] for the life of a single checker engine/reducer.
+/// Allocates nothing until 4 probes occur; hits skip the 64-way HAMT walk
+/// and fast-path identical `WireName` `Arc` slices without `memcmp`.
+type ConstantLookupSlot = (u64, WireName, Option<Arc<ConstantDeclaration>>);
+
+#[derive(Default)]
+pub(crate) struct ConstantLookupCache {
+    slots: Option<Box<[Option<ConstantLookupSlot>]>>,
+    probes: u32,
+}
+
+impl ConstantLookupCache {
+    const SLOT_COUNT: usize = 128;
+    const SLOT_MASK: usize = Self::SLOT_COUNT - 1;
+    const ALLOC_THRESHOLD: u32 = 4;
+
+    #[inline]
+    pub(crate) fn find<'a>(
+        &'a mut self,
+        env: &'a ConstantEnvironment,
+        name: &WireName,
+    ) -> Option<&'a ConstantDeclaration> {
+        if self.slots.is_none() {
+            self.probes = self.probes.saturating_add(1);
+            if self.probes < Self::ALLOC_THRESHOLD {
+                return env.find(name);
+            }
+            self.slots = Some(vec![None; Self::SLOT_COUNT].into_boxed_slice());
+        }
+        let hash = name.cached_hash();
+        let idx = (hash as usize) & Self::SLOT_MASK;
+        let slots = self.slots.as_mut().expect("allocated above");
+        let slot = &mut slots[idx];
+        let hit = slot
+            .as_ref()
+            .is_some_and(|(h, cached_name, _)| *h == hash && cached_name == name);
+        if !hit {
+            let decl = env.find_arc(name).cloned();
+            *slot = Some((hash, name.clone(), decl));
+        }
+        slot.as_ref().and_then(|(_, _, decl)| decl.as_deref())
+    }
+
+    #[inline]
+    pub(crate) fn find_cloned(
+        &mut self,
+        env: &ConstantEnvironment,
+        name: &WireName,
+    ) -> Option<Arc<ConstantDeclaration>> {
+        if self.slots.is_none() {
+            self.probes = self.probes.saturating_add(1);
+            if self.probes < Self::ALLOC_THRESHOLD {
+                return env.find_arc(name).cloned();
+            }
+            self.slots = Some(vec![None; Self::SLOT_COUNT].into_boxed_slice());
+        }
+        let hash = name.cached_hash();
+        let idx = (hash as usize) & Self::SLOT_MASK;
+        let slots = self.slots.as_mut().expect("allocated above");
+        let slot = &mut slots[idx];
+        let hit = slot
+            .as_ref()
+            .is_some_and(|(h, cached_name, _)| *h == hash && cached_name == name);
+        if !hit {
+            let decl = env.find_arc(name).cloned();
+            *slot = Some((hash, name.clone(), decl));
+        }
+        slot.as_ref().and_then(|(_, _, decl)| decl.clone())
+    }
+}
+
 impl ConstantEnvironment {
     pub fn empty() -> ConstantEnvironment {
         ConstantEnvironment::default()
     }
 
     pub fn len(&self) -> usize {
-        node_len(&self.constants)
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.constants.is_none()
+        self.len == 0
     }
 
     pub fn find(&self, name: &WireName) -> Option<&ConstantDeclaration> {
-        let mut current = self.constants.as_deref();
-        while let Some(node) = current {
-            match name.cmp(&node.name) {
-                std::cmp::Ordering::Less => current = node.left.as_deref(),
-                std::cmp::Ordering::Greater => current = node.right.as_deref(),
-                std::cmp::Ordering::Equal => return Some(node.declaration.as_ref()),
+        self.find_arc(name).map(Arc::as_ref)
+    }
+
+    pub(crate) fn find_arc(&self, name: &WireName) -> Option<&Arc<ConstantDeclaration>> {
+        let hash = name.cached_hash();
+        let mut shift = 0u32;
+        let mut current = self.constants.as_deref()?;
+        loop {
+            match current {
+                ConstantNode::Leaf {
+                    hash: existing_hash,
+                    name: existing_name,
+                    declaration,
+                } => {
+                    return (*existing_hash == hash && existing_name == name)
+                        .then_some(declaration);
+                }
+                ConstantNode::Collision {
+                    hash: existing_hash,
+                    entries,
+                } => {
+                    if *existing_hash != hash && shift < 64 {
+                        return None;
+                    }
+                    return entries
+                        .iter()
+                        .find(|(existing_name, _)| existing_name == name)
+                        .map(|(_, decl)| decl);
+                }
+                ConstantNode::Branch { bitmap, children } => {
+                    let bit = hamt_bit(hash, shift);
+                    if (*bitmap & bit) == 0 {
+                        return None;
+                    }
+                    current = children[hamt_index(*bitmap, bit)].as_ref();
+                    shift += 6;
+                }
             }
         }
-        None
     }
 
     pub fn constants(&self) -> ConstantIter<'_> {
-        ConstantIter::new(&self.constants)
+        ConstantIter::new(&self.constants, self.len)
     }
 
     /// Whether `name` occurs as a free variable in any constant's type or body.
@@ -1051,6 +1310,26 @@ impl ConstantEnvironment {
         mut cancelled: impl FnMut() -> bool,
     ) -> EnvironmentOutcome {
         extend_environment(self, entry, budget, &mut cancelled)
+    }
+
+    /// Upgrade an existing header-only `Theorem` entry in this environment to
+    /// carry its validated proof body, verifying that the header (kind, safety,
+    /// universe parameters, and type) matches the retained header exactly.
+    pub fn hydrate_theorem(
+        &self,
+        entry: ConstantEntry,
+        budget: EnvironmentBudget,
+    ) -> EnvironmentOutcome {
+        self.hydrate_theorem_with(entry, budget, || false)
+    }
+
+    pub fn hydrate_theorem_with(
+        &self,
+        entry: ConstantEntry,
+        budget: EnvironmentBudget,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> EnvironmentOutcome {
+        hydrate_theorem_environment(self, entry, budget, &mut cancelled)
     }
 }
 
@@ -1162,6 +1441,9 @@ pub enum EnvironmentRefusal {
         constant: usize,
         first: usize,
         second: usize,
+    },
+    HydrationMismatch {
+        name: WireName,
     },
 }
 
@@ -1590,8 +1872,8 @@ fn validate_constant(
     )
     .map_err(ValidationFailure::Halt)?;
 
-    if let Some(body) = declaration.body.as_ref() {
-        for (member_index, member) in body.mutual().iter().enumerate() {
+    if let Some(mutual) = declaration.body_mutual() {
+        for (member_index, member) in mutual.iter().enumerate() {
             validate_metadata_name(
                 control,
                 constant_index,
@@ -1600,14 +1882,10 @@ fn validate_constant(
                 member,
             )?;
         }
-
-        validate_term(
-            control,
-            constant_index,
-            EnvironmentTerm::Value,
-            body.value(),
-        )
-        .map_err(ValidationFailure::Halt)?;
+    }
+    if let Some(value) = declaration.body_value() {
+        validate_term(control, constant_index, EnvironmentTerm::Value, value)
+            .map_err(ValidationFailure::Halt)?;
     }
 
     match &declaration.metadata {
@@ -1748,6 +2026,78 @@ fn extend_environment(
     EnvironmentOutcome::Complete {
         environment: ConstantEnvironment {
             constants,
+            len: environment.len.saturating_add(1),
+            free_names,
+        },
+        progress: control.progress,
+    }
+}
+
+fn hydrate_theorem_environment(
+    environment: &ConstantEnvironment,
+    entry: ConstantEntry,
+    budget: EnvironmentBudget,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> EnvironmentOutcome {
+    let mut control = Control::new(budget, cancelled);
+    let at = EnvironmentPosition {
+        constant: 0,
+        field: EnvironmentField::Name,
+        index: 0,
+    };
+    if let Err(stop) = control.step(at) {
+        return EnvironmentOutcome::Inconclusive(stop);
+    }
+    if let Err(stop) = control.constant(at) {
+        return EnvironmentOutcome::Inconclusive(stop);
+    }
+    let (name, declaration) = entry.into_parts();
+    if let Err(stop) = control.owned_units(name_owned_units(&name), at) {
+        return EnvironmentOutcome::Inconclusive(stop);
+    }
+    let Some(existing) = environment.find(&name) else {
+        return EnvironmentOutcome::Refused {
+            refusal: EnvironmentRefusal::HydrationMismatch { name },
+            progress: control.progress,
+        };
+    };
+    let header_matches = existing.kind == ConstantKind::Theorem
+        && existing.body_value().is_none()
+        && declaration.kind == ConstantKind::Theorem
+        && declaration.body_value().is_some()
+        && existing.safety == declaration.safety
+        && existing.level_parameters == declaration.level_parameters
+        && existing.type_ == declaration.type_;
+    if !header_matches {
+        return EnvironmentOutcome::Refused {
+            refusal: EnvironmentRefusal::HydrationMismatch { name },
+            progress: control.progress,
+        };
+    }
+    if let Err(failure) = validate_constant(&mut control, 0, &declaration) {
+        return validation_outcome(failure, control.progress);
+    }
+    let added = declaration_free_names(&declaration);
+    let free_names = if added.is_empty() {
+        Arc::clone(&environment.free_names)
+    } else {
+        let mut names = (*environment.free_names).clone();
+        names.extend(added);
+        Arc::new(names)
+    };
+    let constants = match replace_constant(&environment.constants, name, Arc::new(declaration)) {
+        Ok(constants) => constants,
+        Err(name) => {
+            return EnvironmentOutcome::Refused {
+                refusal: EnvironmentRefusal::HydrationMismatch { name },
+                progress: control.progress,
+            };
+        }
+    };
+    EnvironmentOutcome::Complete {
+        environment: ConstantEnvironment {
+            constants,
+            len: environment.len,
             free_names,
         },
         progress: control.progress,
@@ -1806,6 +2156,7 @@ fn build_environment(
     for declaration in constants.values() {
         free_names.extend(declaration_free_names(declaration));
     }
+    let len = constants.len();
     let mut persistent = None;
     for (name, declaration) in constants {
         persistent = match insert_constant(&persistent, name, Arc::new(declaration)) {
@@ -1822,6 +2173,7 @@ fn build_environment(
     EnvironmentOutcome::Complete {
         environment: ConstantEnvironment {
             constants: persistent,
+            len,
             free_names: Arc::new(free_names),
         },
         progress: control.progress,
@@ -1875,29 +2227,66 @@ mod tests {
         environment: &ConstantEnvironment,
         name: &WireName,
     ) -> Option<Arc<ConstantDeclaration>> {
+        let hash = name.cached_hash();
+        let mut shift = 0u32;
         let mut current = environment.constants.as_deref();
         while let Some(node) = current {
-            match name.cmp(&node.name) {
-                std::cmp::Ordering::Less => current = node.left.as_deref(),
-                std::cmp::Ordering::Greater => current = node.right.as_deref(),
-                std::cmp::Ordering::Equal => return Some(Arc::clone(&node.declaration)),
+            match node {
+                ConstantNode::Leaf {
+                    hash: leaf_hash,
+                    name: leaf_name,
+                    declaration,
+                } => {
+                    return (*leaf_hash == hash && leaf_name == name)
+                        .then(|| Arc::clone(declaration));
+                }
+                ConstantNode::Collision { entries, .. } => {
+                    return entries
+                        .iter()
+                        .find(|(entry_name, _)| entry_name == name)
+                        .map(|(_, declaration)| Arc::clone(declaration));
+                }
+                ConstantNode::Branch { bitmap, children } => {
+                    let bit = hamt_bit(hash, shift);
+                    if (*bitmap & bit) == 0 {
+                        return None;
+                    }
+                    let idx = hamt_index(*bitmap, bit);
+                    current = Some(children[idx].as_ref());
+                    shift += 6;
+                }
             }
         }
         None
     }
 
-    fn assert_balanced(node: &Option<Arc<ConstantNode>>) -> (u32, usize) {
+    fn assert_hamt_invariants(node: &Option<Arc<ConstantNode>>, depth: u32) -> (u32, usize) {
         let Some(node) = node else {
-            return (0, 0);
+            return (depth, 0);
         };
-        let (left_height, left_len) = assert_balanced(&node.left);
-        let (right_height, right_len) = assert_balanced(&node.right);
-        assert!(left_height.abs_diff(right_height) <= 1);
-        let height = left_height.max(right_height).saturating_add(1);
-        let len = left_len.saturating_add(right_len).saturating_add(1);
-        assert_eq!(node.height, height);
-        assert_eq!(node.len, len);
-        (height, len)
+        assert!(
+            depth <= 16,
+            "HAMT depth must stay bounded by 64-bit hash nibbles"
+        );
+        match node.as_ref() {
+            ConstantNode::Leaf { .. } => (depth + 1, 1),
+            ConstantNode::Collision { entries, .. } => {
+                assert!(entries.len() >= 2);
+                (depth + 1, entries.len())
+            }
+            ConstantNode::Branch { bitmap, children } => {
+                assert_eq!(bitmap.count_ones() as usize, children.len());
+                assert!(!children.is_empty());
+                let mut max_depth = depth + 1;
+                let mut total = 0usize;
+                for child in children.iter() {
+                    let (d, n) = assert_hamt_invariants(&Some(Arc::clone(child)), depth + 1);
+                    max_depth = max_depth.max(d);
+                    total += n;
+                }
+                (max_depth, total)
+            }
+        }
     }
 
     #[test]
@@ -1922,7 +2311,9 @@ mod tests {
             environment = successor;
         }
 
-        assert_eq!(assert_balanced(&environment.constants), (7, 127));
+        let (max_depth, count) = assert_hamt_invariants(&environment.constants, 0);
+        assert_eq!(count, 127);
+        assert!(max_depth <= 16);
         let names = environment
             .constants()
             .map(|(name, _)| name.parts().last().cloned())
@@ -2034,5 +2425,103 @@ mod tests {
             ConstantEnvironment::build(vec![entry(leaf())], EnvironmentBudget::unlimited()),
             EnvironmentOutcome::Complete { .. }
         ));
+    }
+
+    #[test]
+    fn theorem_header_projection_and_on_demand_hydration_validate_header_and_upgrade() {
+        let thm_name = WireName::from_parts(vec![NamePart::Text("ThmHydrate".to_owned())]);
+        let def_name = WireName::from_parts(vec![NamePart::Text("DefHydrate".to_owned())]);
+        let prop_ty = WireExpr::from_parts(
+            vec![ExprNode::Sort {
+                level: LevelId::ZERO,
+            }],
+            vec![LevelNode::Zero],
+            ExprId::ZERO,
+        );
+        let alt_ty = WireExpr::from_parts(
+            vec![ExprNode::Constant {
+                name: WireName::from_parts(vec![NamePart::Text("Other".to_owned())]),
+                levels: Vec::new(),
+            }],
+            Vec::new(),
+            ExprId::ZERO,
+        );
+        let body = leaf();
+        let full_thm = ConstantEntry::new(
+            thm_name.clone(),
+            ConstantDeclaration::theorem(Vec::new(), prop_ty.clone(), body.clone(), Vec::new()),
+        );
+        let header_thm = full_thm.clone().into_header_if_non_definition_body();
+        assert_eq!(header_thm.declaration().kind(), ConstantKind::Theorem);
+        assert!(header_thm.declaration().body_value().is_none());
+
+        let def_entry = ConstantEntry::new(
+            def_name.clone(),
+            ConstantDeclaration::definition(
+                Vec::new(),
+                prop_ty.clone(),
+                ConstantSafety::Safe,
+                DefinitionBody::new(
+                    body.clone(),
+                    ReducibilityHint::Regular(0),
+                    DefinitionSafety::Safe,
+                    Vec::new(),
+                ),
+            ),
+        );
+        // Definitions must keep their body under into_header_if_non_definition_body.
+        assert!(
+            def_entry
+                .clone()
+                .into_header_if_non_definition_body()
+                .declaration()
+                .body_value()
+                .is_some()
+        );
+
+        let EnvironmentOutcome::Complete {
+            environment: base, ..
+        } = ConstantEnvironment::build(vec![header_thm, def_entry], EnvironmentBudget::unlimited())
+        else {
+            panic!("base environment must build");
+        };
+        assert!(base.find(&thm_name).unwrap().body_value().is_none());
+
+        // Negative control 1: mismatched type must be refused.
+        let wrong_type = ConstantEntry::new(
+            thm_name.clone(),
+            ConstantDeclaration::theorem(Vec::new(), alt_ty, body.clone(), Vec::new()),
+        );
+        assert!(matches!(
+            base.hydrate_theorem(wrong_type, EnvironmentBudget::unlimited()),
+            EnvironmentOutcome::Refused {
+                refusal: EnvironmentRefusal::HydrationMismatch { .. },
+                ..
+            }
+        ));
+
+        // Negative control 2: hydrating a definition slot must be refused.
+        let wrong_kind = ConstantEntry::new(
+            def_name,
+            ConstantDeclaration::theorem(Vec::new(), prop_ty, body.clone(), Vec::new()),
+        );
+        assert!(matches!(
+            base.hydrate_theorem(wrong_kind, EnvironmentBudget::unlimited()),
+            EnvironmentOutcome::Refused {
+                refusal: EnvironmentRefusal::HydrationMismatch { .. },
+                ..
+            }
+        ));
+
+        // Positive case: matching header upgrades in place and exposes the body.
+        let EnvironmentOutcome::Complete {
+            environment: hydrated,
+            ..
+        } = base.hydrate_theorem(full_thm, EnvironmentBudget::unlimited())
+        else {
+            panic!("matching theorem hydration must succeed");
+        };
+        assert_eq!(hydrated.len(), base.len());
+        assert_eq!(hydrated.find(&thm_name).unwrap().body_value(), Some(&body));
     }
 }

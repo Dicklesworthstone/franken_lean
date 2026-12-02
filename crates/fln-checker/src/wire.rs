@@ -55,47 +55,67 @@ pub enum NamePart {
     Text(String),
 }
 
-/// Checker-owned name representation: root-to-leaf components, no cached hash.
-///
-/// The components are shared, so copying a term copies its names by reference
-/// count rather than by string. Rewrites copy constant nodes constantly, and deep
-/// name clones were a third of the checker's time on real Init modules.
-#[derive(Debug, Clone, Default, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+struct WireNameInner {
+    hash: u64,
+    owned_units: u32,
+    retained_bytes: u32,
+    parts: Box<[NamePart]>,
+}
+
+/// Checker-owned name representation: thin 8-byte `Arc` to pre-hashed
+/// root-to-leaf components, keeping `ExprNode` and `LevelNode` compact in
+/// cache while making clones a single atomic increment + 8-byte copy.
+#[derive(Debug, Clone, Eq)]
 pub struct WireName {
-    parts: std::sync::Arc<[NamePart]>,
+    inner: std::sync::Arc<WireNameInner>,
+}
+
+impl Default for WireName {
+    #[inline]
+    fn default() -> WireName {
+        static ANONYMOUS: std::sync::OnceLock<std::sync::Arc<WireNameInner>> =
+            std::sync::OnceLock::new();
+        WireName {
+            inner: std::sync::Arc::clone(ANONYMOUS.get_or_init(|| {
+                std::sync::Arc::new(WireNameInner {
+                    hash: WireName::compute_hash(&[]),
+                    owned_units: 0,
+                    retained_bytes: u32::try_from(2 * std::mem::size_of::<usize>())
+                        .unwrap_or(u32::MAX),
+                    parts: Vec::new().into_boxed_slice(),
+                })
+            })),
+        }
+    }
 }
 
 impl PartialEq for WireName {
     #[inline]
     fn eq(&self, other: &WireName) -> bool {
-        std::sync::Arc::ptr_eq(&self.parts, &other.parts) || *self.parts == *other.parts
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner)
+            || (self.inner.hash == other.inner.hash && *self.inner.parts == *other.inner.parts)
     }
 }
 
 impl std::hash::Hash for WireName {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.parts.hash(state);
+        state.write_u64(self.inner.hash);
     }
 }
 
 impl WireName {
-    pub fn parts(&self) -> &[NamePart] {
-        &self.parts
+    fn compute_hash(parts: &[NamePart]) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = WireExprHasher::default();
+        parts.hash(&mut hasher);
+        hasher.finish()
     }
 
-    pub fn is_anonymous(&self) -> bool {
-        self.parts.is_empty()
-    }
-
-    /// Storage kept alive by this name, including unused string capacity.
-    /// Shared names are deliberately charged in full at each occurrence.
-    pub(crate) fn retained_bytes(&self) -> usize {
-        let part_bytes = self
-            .parts
-            .len()
-            .saturating_mul(std::mem::size_of::<NamePart>());
-        self.parts.iter().fold(
+    fn compute_retained_bytes(parts: &[NamePart]) -> usize {
+        let part_bytes = parts.len().saturating_mul(std::mem::size_of::<NamePart>());
+        parts.iter().fold(
             (2 * std::mem::size_of::<usize>()).saturating_add(part_bytes),
             |bytes, part| {
                 bytes.saturating_add(match part {
@@ -106,9 +126,66 @@ impl WireName {
         )
     }
 
+    fn compute_owned_units(parts: &[NamePart]) -> u64 {
+        parts.iter().fold(0u64, |units, part| {
+            let payload = match part {
+                NamePart::Numeric { .. } => 0,
+                NamePart::Text(text) => usize_units(text.len()),
+            };
+            units.saturating_add(1).saturating_add(payload)
+        })
+    }
+
+    #[inline]
+    pub fn parts(&self) -> &[NamePart] {
+        &self.inner.parts
+    }
+
+    #[inline]
+    pub(crate) fn cached_hash(&self) -> u64 {
+        self.inner.hash
+    }
+
+    #[inline]
+    pub fn is_anonymous(&self) -> bool {
+        self.inner.parts.is_empty()
+    }
+
+    /// Storage kept alive by this name, including unused string capacity.
+    /// Shared names are deliberately charged in full at each occurrence.
+    #[inline]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        if self.inner.retained_bytes != u32::MAX {
+            self.inner.retained_bytes as usize
+        } else {
+            Self::compute_retained_bytes(&self.inner.parts)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn owned_units(&self) -> u64 {
+        if self.inner.owned_units != u32::MAX {
+            u64::from(self.inner.owned_units)
+        } else {
+            Self::compute_owned_units(&self.inner.parts)
+        }
+    }
+
     pub(crate) fn from_parts(parts: Vec<NamePart>) -> WireName {
+        if parts.is_empty() {
+            return WireName::default();
+        }
+        let hash = Self::compute_hash(&parts);
+        let owned_units = u32::try_from(Self::compute_owned_units(&parts)).unwrap_or(u32::MAX);
+        let retained_bytes =
+            u32::try_from(Self::compute_retained_bytes(&parts)).unwrap_or(u32::MAX);
         WireName {
-            parts: parts.into(),
+            inner: std::sync::Arc::new(WireNameInner {
+                hash,
+                owned_units,
+                retained_bytes,
+                parts: parts.into_boxed_slice(),
+            }),
         }
     }
 }
@@ -124,13 +201,15 @@ impl Ord for WireName {
     fn cmp(&self, other: &WireName) -> std::cmp::Ordering {
         use std::cmp::Ordering;
 
-        if std::sync::Arc::ptr_eq(&self.parts, &other.parts) {
+        if std::sync::Arc::ptr_eq(&self.inner, &other.inner) {
             return Ordering::Equal;
         }
-        let mut left = self.parts.len();
-        let mut right = other.parts.len();
+        let left_parts = &*self.inner.parts;
+        let right_parts = &*other.inner.parts;
+        let mut left = left_parts.len();
+        let mut right = right_parts.len();
         while left > 0 && right > 0 {
-            match (&self.parts[left - 1], &other.parts[right - 1]) {
+            match (&left_parts[left - 1], &right_parts[right - 1]) {
                 (NamePart::Numeric { .. }, NamePart::Text(_)) => return Ordering::Less,
                 (NamePart::Text(_), NamePart::Numeric { .. }) => return Ordering::Greater,
                 (NamePart::Numeric { .. }, NamePart::Numeric { .. })
@@ -141,7 +220,7 @@ impl Ord for WireName {
             }
         }
         match left.cmp(&right) {
-            Ordering::Equal => self.parts.iter().cmp(other.parts.iter()),
+            Ordering::Equal => left_parts.iter().cmp(right_parts.iter()),
             order => order,
         }
     }
@@ -296,18 +375,158 @@ pub enum ExprNode {
     },
 }
 
+impl ExprNode {
+    /// Structural node equality ignoring binder names, binder styles, let
+    /// declaration names, and metadata payloads (Lean 4 alpha-equivalence).
+    #[inline]
+    pub(crate) fn alpha_eq(&self, other: &ExprNode) -> bool {
+        match (self, other) {
+            (ExprNode::Bound { index: a }, ExprNode::Bound { index: b }) => a == b,
+            (ExprNode::Free { name: a }, ExprNode::Free { name: b }) => a == b,
+            (ExprNode::Meta { name: a }, ExprNode::Meta { name: b }) => a == b,
+            (ExprNode::Sort { level: a }, ExprNode::Sort { level: b }) => a == b,
+            (
+                ExprNode::Constant {
+                    name: na,
+                    levels: la,
+                },
+                ExprNode::Constant {
+                    name: nb,
+                    levels: lb,
+                },
+            ) => na == nb && la == lb,
+            (
+                ExprNode::Apply {
+                    function: fa,
+                    argument: aa,
+                },
+                ExprNode::Apply {
+                    function: fb,
+                    argument: ab,
+                },
+            ) => fa == fb && aa == ab,
+            (
+                ExprNode::Lambda {
+                    binder_type: ta,
+                    body: ba,
+                    ..
+                },
+                ExprNode::Lambda {
+                    binder_type: tb,
+                    body: bb,
+                    ..
+                },
+            )
+            | (
+                ExprNode::Forall {
+                    binder_type: ta,
+                    body: ba,
+                    ..
+                },
+                ExprNode::Forall {
+                    binder_type: tb,
+                    body: bb,
+                    ..
+                },
+            ) => ta == tb && ba == bb,
+            (
+                ExprNode::Let {
+                    type_: ta,
+                    value: va,
+                    body: ba,
+                    non_dependent: na,
+                    ..
+                },
+                ExprNode::Let {
+                    type_: tb,
+                    value: vb,
+                    body: bb,
+                    non_dependent: nb,
+                    ..
+                },
+            ) => ta == tb && va == vb && ba == bb && na == nb,
+            (ExprNode::NatLiteral { limbs_le: a }, ExprNode::NatLiteral { limbs_le: b }) => a == b,
+            (ExprNode::StringLiteral(a), ExprNode::StringLiteral(b)) => a == b,
+            (
+                ExprNode::Metadata { expression: a, .. },
+                ExprNode::Metadata { expression: b, .. },
+            ) => a == b,
+            (
+                ExprNode::Projection {
+                    structure_name: sa,
+                    index: ia,
+                    expression: ea,
+                },
+                ExprNode::Projection {
+                    structure_name: sb,
+                    index: ib,
+                    expression: eb,
+                },
+            ) => sa == sb && ia == ib && ea == eb,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn alpha_hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash as _;
+        std::mem::discriminant(self).hash(state);
+        match self {
+            ExprNode::Bound { index } => index.hash(state),
+            ExprNode::Free { name } | ExprNode::Meta { name } => name.hash(state),
+            ExprNode::Sort { level } => level.hash(state),
+            ExprNode::Constant { name, levels } => {
+                name.hash(state);
+                levels.hash(state);
+            }
+            ExprNode::Apply { function, argument } => {
+                function.hash(state);
+                argument.hash(state);
+            }
+            ExprNode::Lambda {
+                binder_type, body, ..
+            }
+            | ExprNode::Forall {
+                binder_type, body, ..
+            } => {
+                binder_type.hash(state);
+                body.hash(state);
+            }
+            ExprNode::Let {
+                type_,
+                value,
+                body,
+                non_dependent,
+                ..
+            } => {
+                type_.hash(state);
+                value.hash(state);
+                body.hash(state);
+                non_dependent.hash(state);
+            }
+            ExprNode::NatLiteral { limbs_le } => limbs_le.hash(state),
+            ExprNode::StringLiteral(s) => s.hash(state),
+            ExprNode::Metadata { expression, .. } => expression.hash(state),
+            ExprNode::Projection {
+                structure_name,
+                index,
+                expression,
+            } => {
+                structure_name.hash(state);
+                index.hash(state);
+                expression.hash(state);
+            }
+        }
+    }
+}
+
 pub(crate) fn usize_units(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
+#[inline]
 pub(crate) fn name_owned_units(name: &WireName) -> u64 {
-    name.parts().iter().fold(0u64, |units, part| {
-        let payload = match part {
-            NamePart::Numeric { .. } => 0,
-            NamePart::Text(text) => usize_units(text.len()),
-        };
-        units.saturating_add(1).saturating_add(payload)
-    })
+    name.owned_units()
 }
 
 fn metadata_owned_units(value: &MetadataValue) -> u64 {
@@ -321,6 +540,7 @@ fn metadata_owned_units(value: &MetadataValue) -> u64 {
     }
 }
 
+#[inline]
 pub(crate) fn level_owned_units(node: &LevelNode) -> u64 {
     1u64.saturating_add(match node {
         LevelNode::Parameter(name) | LevelNode::Meta(name) => name_owned_units(name),
@@ -328,6 +548,7 @@ pub(crate) fn level_owned_units(node: &LevelNode) -> u64 {
     })
 }
 
+#[inline]
 pub(crate) fn expression_owned_units(node: &ExprNode) -> u64 {
     let payload = match node {
         ExprNode::Bound { .. } | ExprNode::Sort { .. } | ExprNode::Apply { .. } => 0,
@@ -445,22 +666,136 @@ fn expression_retained_bytes(node: &ExprNode) -> usize {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ExpressionSpineHeads {
+    pub(crate) direct: ExprId,
+    pub(crate) unwrapped: ExprId,
+}
+
+fn index_expression_spines(nodes: &[ExprNode]) -> Option<Vec<ExpressionSpineHeads>> {
+    let mut heads: Vec<ExpressionSpineHeads> = Vec::new();
+    heads.try_reserve_exact(nodes.len()).ok()?;
+    for (index, node) in nodes.iter().enumerate() {
+        let id = ExprId::from_index(index)?;
+        let head = match node {
+            ExprNode::Apply { function, .. } => *heads.get(function.index())?,
+            ExprNode::Metadata { expression, .. } => ExpressionSpineHeads {
+                direct: id,
+                unwrapped: heads.get(expression.index())?.unwrapped,
+            },
+            _ => ExpressionSpineHeads {
+                direct: id,
+                unwrapped: id,
+            },
+        };
+        heads.push(head);
+    }
+    Some(heads)
+}
+
 struct WireExprData {
     nodes: Vec<ExprNode>,
     levels: Vec<LevelNode>,
-    /// Immutable precomputed structural hash of `(nodes, levels)`.
-    hash: u64,
-    /// Owned storage estimate for optional retention policies, never identity
-    /// or semantic fuel. Allocator metadata is not included; shared payloads
-    /// are conservatively charged at every occurrence.
-    retained_bytes: usize,
+    /// Lazily computed index of application heads with and without metadata peeling.
+    /// Arenas with forward spine edges yield `None` and use the walked lookup.
+    spine_heads: std::sync::OnceLock<Option<Vec<ExpressionSpineHeads>>>,
+    /// Lazily computed structural hash of `(nodes, levels)` (`0` = uncomputed;
+    /// computed hashes are mapped to non-zero via `h | 1` when zero).
+    hash: std::sync::atomic::AtomicU64,
+    /// Lazily computed alpha-structural hash ignoring binder names/styles (`0` = uncomputed).
+    alpha_hash: std::sync::atomic::AtomicU64,
+    /// Lazily computed owned storage estimate for optional retention policies,
+    /// never identity or semantic fuel (`0` = uncomputed).
+    retained_bytes: std::sync::atomic::AtomicUsize,
+    /// Lazily computed total owned units (`expression_owned_units` + `level_owned_units`)
+    /// for O(1) materialization-budget fit checks (`0` = uncomputed for non-empty arenas).
+    owned_units: std::sync::atomic::AtomicU64,
+    /// True when constructed by a canonical compact copier/composer whose output
+    /// is idempotent under `copy_subterm_with` (strictly backward-only, no dead nodes).
+    compact: bool,
+}
+
+impl WireExprData {
+    #[inline]
+    fn cached_hash(&self) -> u64 {
+        use std::sync::atomic::Ordering;
+        let existing = self.hash.load(Ordering::Relaxed);
+        if existing != 0 {
+            return existing;
+        }
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = WireExprHasher::default();
+        self.nodes.hash(&mut hasher);
+        self.levels.hash(&mut hasher);
+        let h = hasher.finish();
+        let non_zero = if h == 0 { 1 } else { h };
+        self.hash.store(non_zero, Ordering::Relaxed);
+        non_zero
+    }
+
+    #[inline]
+    fn alpha_cached_hash(&self) -> u64 {
+        use std::sync::atomic::Ordering;
+        let existing = self.alpha_hash.load(Ordering::Relaxed);
+        if existing != 0 {
+            return existing;
+        }
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = WireExprHasher::default();
+        self.nodes.len().hash(&mut hasher);
+        for node in &self.nodes {
+            node.alpha_hash(&mut hasher);
+        }
+        self.levels.hash(&mut hasher);
+        let h = hasher.finish();
+        let non_zero = if h == 0 { 1 } else { h };
+        self.alpha_hash.store(non_zero, Ordering::Relaxed);
+        non_zero
+    }
+
+    fn compute_retained_bytes(&self) -> usize {
+        let node_bytes = self
+            .nodes
+            .capacity()
+            .saturating_mul(std::mem::size_of::<ExprNode>());
+        let level_bytes = self
+            .levels
+            .capacity()
+            .saturating_mul(std::mem::size_of::<LevelNode>());
+        let spine_bytes = self
+            .spine_heads
+            .get()
+            .and_then(Option::as_ref)
+            .map_or(0, |heads| {
+                heads
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ExpressionSpineHeads>())
+            });
+        let arena_bytes = std::mem::size_of::<WireExprData>()
+            .saturating_add(2 * std::mem::size_of::<usize>())
+            .saturating_add(node_bytes)
+            .saturating_add(level_bytes)
+            .saturating_add(spine_bytes);
+        let retained_bytes = self.nodes.iter().fold(arena_bytes, |bytes, node| {
+            bytes.saturating_add(expression_retained_bytes(node))
+        });
+        self.levels.iter().fold(retained_bytes, |bytes, level| {
+            bytes.saturating_add(match level {
+                LevelNode::Parameter(name) | LevelNode::Meta(name) => name.retained_bytes(),
+                LevelNode::Zero
+                | LevelNode::Succ(_)
+                | LevelNode::Max(_, _)
+                | LevelNode::IMax(_, _) => 0,
+            })
+        })
+    }
 }
 
 /// One independently decoded expression and all levels embedded in it.
 ///
 /// Immutable arenas share their storage on clone through a single `Arc`.
 /// Equality and hashing remain strictly structural while short-circuiting on
-/// pointer identity and the precomputed arena hash.
+/// pointer identity and the lazily cached arena hash.
 #[derive(Clone)]
 pub struct WireExpr {
     data: std::sync::Arc<WireExprData>,
@@ -485,10 +820,12 @@ impl PartialEq for WireExpr {
         if std::sync::Arc::ptr_eq(&self.data, &other.data) {
             return true;
         }
-        if self.data.hash != other.data.hash
-            || self.data.nodes.len() != other.data.nodes.len()
+        if self.data.nodes.len() != other.data.nodes.len()
             || self.data.levels.len() != other.data.levels.len()
         {
+            return false;
+        }
+        if self.data.cached_hash() != other.data.cached_hash() {
             return false;
         }
         self.data.nodes == other.data.nodes && self.data.levels == other.data.levels
@@ -501,7 +838,7 @@ impl std::hash::Hash for WireExpr {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.root.hash(state);
-        self.data.hash.hash(state);
+        self.data.cached_hash().hash(state);
     }
 }
 
@@ -518,14 +855,122 @@ impl WireExpr {
         self.root
     }
 
+    #[inline]
+    pub(crate) fn cached_hash(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = WireExprHasher::default();
+        self.root.hash(&mut hasher);
+        self.data.cached_hash().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[inline]
+    pub(crate) fn data_addr(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.data).addr()
+    }
+
+    #[inline]
+    pub(crate) fn alpha_cached_hash(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = WireExprHasher::default();
+        self.root.hash(&mut hasher);
+        self.data.alpha_cached_hash().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Arena-layout alpha equality: ignores binder names, binder styles, let
+    /// declaration names, and metadata payloads while short-circuiting on
+    /// pointer identity and cached alpha hash.
+    #[inline]
+    pub(crate) fn alpha_eq(&self, other: &WireExpr) -> bool {
+        if self.root != other.root {
+            return false;
+        }
+        if std::sync::Arc::ptr_eq(&self.data, &other.data) {
+            return true;
+        }
+        if self.data.nodes.len() != other.data.nodes.len()
+            || self.data.levels.len() != other.data.levels.len()
+        {
+            return false;
+        }
+        if self.data.alpha_cached_hash() != other.data.alpha_cached_hash() {
+            return false;
+        }
+        self.data.levels == other.data.levels
+            && self
+                .data
+                .nodes
+                .iter()
+                .zip(&other.data.nodes)
+                .all(|(a, b)| a.alpha_eq(b))
+    }
+
     /// Storage retained by the immutable arena, including universe nodes,
-    /// payloads, and spare vector capacity. Reading this never walks the term.
+    /// payloads, and spare vector capacity. Computed lazily on first query.
+    #[inline]
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.data.retained_bytes
+        use std::sync::atomic::Ordering;
+        let cached = self.data.retained_bytes.load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        let bytes = self.data.compute_retained_bytes().max(1);
+        self.data.retained_bytes.store(bytes, Ordering::Relaxed);
+        bytes
+    }
+
+    /// Total owned units (`expression_owned_units` + `level_owned_units`), cached lazily.
+    #[inline]
+    pub(crate) fn owned_units(&self) -> u64 {
+        use std::sync::atomic::Ordering;
+        if self.data.nodes.is_empty() && self.data.levels.is_empty() {
+            return 0;
+        }
+        let cached = self.data.owned_units.load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        let units = self
+            .data
+            .nodes
+            .iter()
+            .map(expression_owned_units)
+            .chain(self.data.levels.iter().map(level_owned_units))
+            .fold(0_u64, u64::saturating_add)
+            .max(1);
+        self.data.owned_units.store(units, Ordering::Relaxed);
+        units
+    }
+
+    #[inline]
+    pub(crate) fn is_compact(&self) -> bool {
+        self.data.compact
     }
 
     pub fn node(&self, id: ExprId) -> Option<&ExprNode> {
         self.data.nodes.get(id.index())
+    }
+
+    pub(crate) fn spine_heads(&self, id: ExprId) -> Option<ExpressionSpineHeads> {
+        self.data
+            .spine_heads
+            .get_or_init(|| index_expression_spines(&self.data.nodes))
+            .as_ref()?
+            .get(id.index())
+            .copied()
+    }
+
+    /// Return cached spine heads only when already indexed, without triggering
+    /// an O(arena) table build on ephemeral one-shot delta-step arenas.
+    #[inline]
+    pub(crate) fn spine_heads_if_indexed(&self, id: ExprId) -> Option<ExpressionSpineHeads> {
+        self.data
+            .spine_heads
+            .get()?
+            .as_ref()?
+            .get(id.index())
+            .copied()
     }
 
     pub fn level(&self, id: LevelId) -> Option<&LevelNode> {
@@ -537,40 +982,62 @@ impl WireExpr {
         levels: Vec<LevelNode>,
         root: ExprId,
     ) -> WireExpr {
-        use std::hash::{Hash as _, Hasher as _};
+        Self::from_parts_inner(nodes, levels, root, false, 0)
+    }
 
-        let mut hasher = WireExprHasher::default();
-        nodes.hash(&mut hasher);
-        levels.hash(&mut hasher);
-        let hash = hasher.finish();
-        let node_bytes = nodes
-            .capacity()
-            .saturating_mul(std::mem::size_of::<ExprNode>());
-        let level_bytes = levels
-            .capacity()
-            .saturating_mul(std::mem::size_of::<LevelNode>());
-        let arena_bytes = std::mem::size_of::<WireExprData>()
-            .saturating_add(2 * std::mem::size_of::<usize>())
-            .saturating_add(node_bytes)
-            .saturating_add(level_bytes);
-        let retained_bytes = nodes.iter().fold(arena_bytes, |bytes, node| {
-            bytes.saturating_add(expression_retained_bytes(node))
-        });
-        let retained_bytes = levels.iter().fold(retained_bytes, |bytes, level| {
-            bytes.saturating_add(match level {
-                LevelNode::Parameter(name) | LevelNode::Meta(name) => name.retained_bytes(),
-                LevelNode::Zero
-                | LevelNode::Succ(_)
-                | LevelNode::Max(_, _)
-                | LevelNode::IMax(_, _) => 0,
-            })
-        });
+    pub(crate) fn from_parts_with_units(
+        nodes: Vec<ExprNode>,
+        levels: Vec<LevelNode>,
+        root: ExprId,
+        owned_units: u64,
+    ) -> WireExpr {
+        let cached = if nodes.is_empty() && levels.is_empty() {
+            0
+        } else {
+            owned_units.max(1)
+        };
+        Self::from_parts_inner(nodes, levels, root, false, cached)
+    }
+
+    pub(crate) fn from_compact_parts(
+        nodes: Vec<ExprNode>,
+        levels: Vec<LevelNode>,
+        root: ExprId,
+    ) -> WireExpr {
+        Self::from_parts_inner(nodes, levels, root, true, 0)
+    }
+
+    pub(crate) fn from_compact_parts_with_units(
+        nodes: Vec<ExprNode>,
+        levels: Vec<LevelNode>,
+        root: ExprId,
+        owned_units: u64,
+    ) -> WireExpr {
+        let cached = if nodes.is_empty() && levels.is_empty() {
+            0
+        } else {
+            owned_units.max(1)
+        };
+        Self::from_parts_inner(nodes, levels, root, true, cached)
+    }
+
+    fn from_parts_inner(
+        nodes: Vec<ExprNode>,
+        levels: Vec<LevelNode>,
+        root: ExprId,
+        compact: bool,
+        owned_units: u64,
+    ) -> WireExpr {
         WireExpr {
             data: std::sync::Arc::new(WireExprData {
                 nodes,
                 levels,
-                hash,
-                retained_bytes,
+                spine_heads: std::sync::OnceLock::new(),
+                hash: std::sync::atomic::AtomicU64::new(0),
+                alpha_hash: std::sync::atomic::AtomicU64::new(0),
+                retained_bytes: std::sync::atomic::AtomicUsize::new(0),
+                owned_units: std::sync::atomic::AtomicU64::new(owned_units),
+                compact,
             }),
             root,
         }
@@ -855,9 +1322,7 @@ fn decode_name_value(reader: &mut Reader<'_, '_>) -> Result<WireName, StepError>
         };
         parts.push(part);
     }
-    Ok(WireName {
-        parts: parts.into(),
-    })
+    Ok(WireName::from_parts(parts))
 }
 
 struct LevelBuilder {
@@ -1437,7 +1902,7 @@ fn run_expr_dag(
     let mut levels = LevelBuilder::new();
     let (nodes, root) = decode_expr_dag_value(&mut reader, &mut levels)?;
     reader.finish()?;
-    Ok(WireExpr::from_parts(nodes, levels.nodes, root))
+    Ok(WireExpr::from_compact_parts(nodes, levels.nodes, root))
 }
 
 fn run_name(
@@ -1481,7 +1946,7 @@ fn run_expr(
     let mut levels = LevelBuilder::new();
     let (nodes, root) = decode_expr_value(&mut reader, &mut levels)?;
     reader.finish()?;
-    Ok(WireExpr::from_parts(nodes, levels.nodes, root))
+    Ok(WireExpr::from_compact_parts(nodes, levels.nodes, root))
 }
 
 pub fn decode_name(bytes: &[u8], budget: DecodeBudget) -> DecodeOutcome<WireName> {
@@ -1556,6 +2021,56 @@ mod tests {
     }
 
     #[test]
+    fn spine_index_preserves_metadata_barriers_and_leaves_forward_edges_to_the_walk() {
+        let local = ExprId(0);
+        let projection = ExprId(1);
+        let metadata = ExprId(2);
+        let raw_application = ExprId(3);
+        let wrapped_application = ExprId(4);
+        let expr = WireExpr::from_parts(
+            vec![
+                ExprNode::StringLiteral("argument".to_owned()),
+                ExprNode::Projection {
+                    structure_name: padded_name(1),
+                    index: 0,
+                    expression: local,
+                },
+                ExprNode::Metadata {
+                    entries: Vec::new(),
+                    expression: projection,
+                },
+                ExprNode::Apply {
+                    function: projection,
+                    argument: local,
+                },
+                ExprNode::Apply {
+                    function: metadata,
+                    argument: local,
+                },
+            ],
+            Vec::new(),
+            wrapped_application,
+        );
+        let raw = expr.spine_heads(raw_application).unwrap();
+        let wrapped = expr.spine_heads(wrapped_application).unwrap();
+        assert_eq!((raw.direct, raw.unwrapped), (projection, projection));
+        assert_eq!((wrapped.direct, wrapped.unwrapped), (metadata, projection));
+
+        let forward = WireExpr::from_parts(
+            vec![
+                ExprNode::Apply {
+                    function: ExprId(1),
+                    argument: ExprId(1),
+                },
+                ExprNode::StringLiteral("head".to_owned()),
+            ],
+            Vec::new(),
+            local,
+        );
+        assert!(forward.spine_heads(forward.root()).is_none());
+    }
+
+    #[test]
     fn spare_storage_changes_retention_but_not_expression_identity() {
         let tight = WireExpr::from_parts(
             vec![ExprNode::StringLiteral("x".to_owned())],
@@ -1627,5 +2142,75 @@ mod tests {
             ExprId::from_index(1).expect("small index"),
         );
         assert!(metadata.retained_bytes() >= 4 * CAPACITY);
+    }
+
+    #[test]
+    fn alpha_eq_ignores_binder_names_styles_and_metadata_while_preserving_structure() {
+        let name = |s: &str| WireName::from_parts(vec![NamePart::Text(s.to_owned())]);
+        let id = |n: usize| ExprId::from_index(n).expect("small id");
+        let a_ty = ExprNode::Constant {
+            name: name("A"),
+            levels: Vec::new(),
+        };
+        let b0 = ExprNode::Bound { index: 0 };
+        let lam_x = WireExpr::from_parts(
+            vec![
+                a_ty.clone(),
+                b0.clone(),
+                ExprNode::Metadata {
+                    entries: vec![(name("m1"), MetadataValue::Bool(true))],
+                    expression: id(1),
+                },
+                ExprNode::Lambda {
+                    binder_name: name("x"),
+                    binder_type: id(0),
+                    body: id(2),
+                    style: BinderStyle::Default,
+                },
+            ],
+            Vec::new(),
+            id(3),
+        );
+        let lam_y = WireExpr::from_parts(
+            vec![
+                a_ty.clone(),
+                b0,
+                ExprNode::Metadata {
+                    entries: vec![(name("m2"), MetadataValue::Nat(99))],
+                    expression: id(1),
+                },
+                ExprNode::Lambda {
+                    binder_name: name("y"),
+                    binder_type: id(0),
+                    body: id(2),
+                    style: BinderStyle::Implicit,
+                },
+            ],
+            Vec::new(),
+            id(3),
+        );
+        assert_ne!(lam_x, lam_y);
+        assert!(lam_x.alpha_eq(&lam_y));
+        assert_eq!(lam_x.alpha_cached_hash(), lam_y.alpha_cached_hash());
+
+        let lam_other_bvar = WireExpr::from_parts(
+            vec![
+                a_ty,
+                ExprNode::Bound { index: 1 },
+                ExprNode::Metadata {
+                    entries: vec![(name("m2"), MetadataValue::Nat(99))],
+                    expression: id(1),
+                },
+                ExprNode::Lambda {
+                    binder_name: name("y"),
+                    binder_type: id(0),
+                    body: id(2),
+                    style: BinderStyle::Implicit,
+                },
+            ],
+            Vec::new(),
+            id(3),
+        );
+        assert!(!lam_x.alpha_eq(&lam_other_bvar));
     }
 }

@@ -8,6 +8,7 @@
 
 mod replacements;
 
+#[cfg(test)]
 use std::collections::BTreeSet;
 
 use super::*;
@@ -51,7 +52,7 @@ impl Instantiator<'_, '_> {
         &mut self,
         source: &[LevelNode],
         root: LevelId,
-        mapping: &mut BTreeMap<usize, MappedLevel>,
+        mapping: &mut FastHashMap<usize, MappedLevel>,
     ) -> Result<LevelId, Halt> {
         self.map_subject_root_cached(source, root, mapping, &mut ReplacementCopies::default())
     }
@@ -60,7 +61,7 @@ impl Instantiator<'_, '_> {
         &mut self,
         source: &[LevelNode],
         root: LevelId,
-        mapping: &mut BTreeMap<usize, MappedLevel>,
+        mapping: &mut FastHashMap<usize, MappedLevel>,
         replacements: &mut ReplacementCopies,
     ) -> Result<LevelId, Halt> {
         let input = InstantiationInput::Subject;
@@ -70,12 +71,27 @@ impl Instantiator<'_, '_> {
             return Ok(mapped.root);
         }
 
-        let mut needed = BTreeSet::new();
+        let mut needed: Vec<usize> = Vec::with_capacity(4);
+        let mut needed_set: Option<FastHashSet<usize>> = None;
         let mut work = vec![root.index()];
         while let Some(index) = work.pop() {
-            if mapping.contains_key(&index) || !needed.insert(index) {
+            if mapping.contains_key(&index) {
                 continue;
             }
+            if let Some(set) = needed_set.as_mut() {
+                if !set.insert(index) {
+                    continue;
+                }
+            } else if needed.contains(&index) {
+                continue;
+            } else if needed.len() == 16 {
+                let mut set = FastHashSet::default();
+                set.reserve(32);
+                set.extend(needed.iter().copied());
+                set.insert(index);
+                needed_set = Some(set);
+            }
+            needed.push(index);
             self.control.step(index)?;
             let node = source.get(index).ok_or_else(|| missing(index))?;
             for child in level_children(node).into_iter().flatten() {
@@ -89,6 +105,7 @@ impl Instantiator<'_, '_> {
                 work.push(child.index());
             }
         }
+        needed.sort_unstable();
 
         // Backward edges make ascending source IDs a deterministic topological
         // order. Only this root's missing nodes are sorted, not the whole arena.
@@ -98,7 +115,7 @@ impl Instantiator<'_, '_> {
             self.control.poll(index)?;
             let node = source.get(index).ok_or_else(|| missing(index))?;
             if let LevelNode::Parameter(name) = node
-                && let Some(value_index) = self.parameters.get(name).copied()
+                && let Some(value_index) = self.parameters.get(name)
             {
                 mapping.insert(
                     index,
@@ -171,31 +188,89 @@ impl Instantiator<'_, '_> {
         term: &WireExpr,
     ) -> Result<(Vec<ExprNode>, ExprId), Halt> {
         let missing = |index| Halt::Fault(InstantiationFault::MissingExpression { index });
-        let mut needed = BTreeSet::new();
-        let mut work = vec![term.root().index()];
-        while let Some(index) = work.pop() {
-            if !needed.insert(index) {
-                continue;
+        let root_idx = term.root().index();
+        let source_nodes = term.nodes();
+        let mut needed: Vec<usize> = Vec::with_capacity(root_idx.saturating_add(1).min(64));
+        let mut work = vec![root_idx];
+        if root_idx < 512 {
+            let mut seen = vec![false; root_idx + 1];
+            while let Some(index) = work.pop() {
+                if let Some(slot) = seen.get_mut(index) {
+                    if *slot {
+                        continue;
+                    }
+                    *slot = true;
+                }
+                needed.push(index);
+                self.control.step(index)?;
+                let node = source_nodes.get(index).ok_or_else(|| missing(index))?;
+                Self::validate_expression(index, node)?;
+                for child in expression_children(node).into_iter().flatten() {
+                    work.push(child.index());
+                }
             }
-            self.control.step(index)?;
-            let node = term.nodes().get(index).ok_or_else(|| missing(index))?;
-            Self::validate_expression(index, node)?;
-            work.extend(
-                expression_children(node)
-                    .into_iter()
-                    .flatten()
-                    .map(ExprId::index),
-            );
+        } else {
+            let mut seen = FastHashSet::default();
+            while let Some(index) = work.pop() {
+                if !seen.insert(index) {
+                    continue;
+                }
+                needed.push(index);
+                self.control.step(index)?;
+                let node = source_nodes.get(index).ok_or_else(|| missing(index))?;
+                Self::validate_expression(index, node)?;
+                for child in expression_children(node).into_iter().flatten() {
+                    work.push(child.index());
+                }
+            }
         }
+        needed.sort_unstable();
 
-        let mut mapping = BTreeMap::<usize, ExprId>::new();
-        let mut level_map = BTreeMap::new();
+        let is_identity = needed.len() == root_idx.saturating_add(1);
+        let mut level_map: FastHashMap<usize, MappedLevel> = FastHashMap::default();
         // One cache spans every universe-bearing expression in this subject,
         // but never outlives the instantiation or crosses source arenas.
         let mut replacements = ReplacementCopies::default();
-        let mut nodes = Vec::new();
+        let mut nodes = Vec::with_capacity(needed.len());
+        if is_identity {
+            for index in 0..=root_idx {
+                let source = source_nodes.get(index).ok_or_else(|| missing(index))?;
+                self.control.output(expression_owned_units(source), index)?;
+                let observed = usize_units(nodes.len()).saturating_add(1);
+                self.control.admit_arena_node(observed, index)?;
+                ExprId::from_index(nodes.len())
+                    .ok_or_else(|| self.control.arena_nodes(observed, index))?;
+                let mut node = source.clone();
+                match &mut node {
+                    ExprNode::Sort { level } => {
+                        *level = self.map_subject_root_cached(
+                            term.levels(),
+                            *level,
+                            &mut level_map,
+                            &mut replacements,
+                        )?;
+                    }
+                    ExprNode::Constant { levels, .. } => {
+                        for level in levels {
+                            *level = self.map_subject_root_cached(
+                                term.levels(),
+                                *level,
+                                &mut level_map,
+                                &mut replacements,
+                            )?;
+                        }
+                    }
+                    _ => {}
+                }
+                nodes.push(node);
+            }
+            return Ok((nodes, term.root()));
+        }
+
+        let mut mapping: FastHashMap<usize, ExprId> = FastHashMap::default();
+        mapping.reserve(needed.len());
         for index in needed {
-            let source = term.nodes().get(index).ok_or_else(|| missing(index))?;
+            let source = source_nodes.get(index).ok_or_else(|| missing(index))?;
             self.control.output(expression_owned_units(source), index)?;
             let observed = usize_units(nodes.len()).saturating_add(1);
             self.control.admit_arena_node(observed, index)?;
@@ -260,9 +335,9 @@ impl Instantiator<'_, '_> {
             mapping.insert(index, id);
         }
         let root = mapping
-            .get(&term.root().index())
+            .get(&root_idx)
             .copied()
-            .ok_or_else(|| missing(term.root().index()))?;
+            .ok_or_else(|| missing(root_idx))?;
         Ok((nodes, root))
     }
 }

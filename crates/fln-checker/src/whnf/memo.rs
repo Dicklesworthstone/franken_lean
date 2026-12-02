@@ -33,6 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Zero-overhead pass-through hasher for tables whose keys are already
 /// 64-bit fingerprints mixed by `Fingerprinter` (never iterated for semantics).
@@ -93,7 +94,30 @@ impl Entry {
             && self.head_nat == head_nat
             && self.materialization == materialization
             && same_bindings(&self.bindings, bindings)
-            && *self.input == *input
+            && (std::ptr::eq(self.input.as_ref(), input) || *self.input == *input)
+    }
+}
+
+enum SmallBucket<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T> SmallBucket<T> {
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::One(item) => std::slice::from_ref(item),
+            Self::Many(items) => items.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(items) => items.len(),
+        }
     }
 }
 
@@ -124,20 +148,35 @@ fn admits(
 
 /// Reserve optional cache storage before publishing an entry. In particular,
 /// a failed bucket allocation must not accumulate uncharged empty buckets.
-fn try_push_bucket<T>(map: &mut PrehashedMap<Vec<T>>, key: u64, entry: T) -> bool {
+fn try_push_bucket<T>(map: &mut PrehashedMap<SmallBucket<T>>, key: u64, entry: T) -> bool {
     if let Some(bucket) = map.get_mut(&key) {
-        if bucket.try_reserve(1).is_err() {
-            return false;
+        match bucket {
+            SmallBucket::One(_) => {
+                let mut vec = Vec::new();
+                if vec.try_reserve_exact(2).is_err() {
+                    return false;
+                }
+                let prev = std::mem::replace(bucket, SmallBucket::Many(Vec::new()));
+                if let SmallBucket::One(first) = prev {
+                    vec.push(first);
+                }
+                vec.push(entry);
+                *bucket = SmallBucket::Many(vec);
+                return true;
+            }
+            SmallBucket::Many(vec) => {
+                if vec.try_reserve(1).is_err() {
+                    return false;
+                }
+                vec.push(entry);
+                return true;
+            }
         }
-        bucket.push(entry);
-        return true;
     }
-    let mut bucket = Vec::new();
-    if bucket.try_reserve_exact(1).is_err() || map.try_reserve(1).is_err() {
+    if map.try_reserve(1).is_err() {
         return false;
     }
-    bucket.push(entry);
-    map.insert(key, bucket);
+    map.insert(key, SmallBucket::One(entry));
     true
 }
 
@@ -148,7 +187,7 @@ fn try_push_bucket<T>(map: &mut PrehashedMap<Vec<T>>, key: u64, entry: T) -> boo
 /// payloads and spare capacities; allocator metadata and bounded table overhead
 /// are additional. It is not a process RSS limit.
 const MAX_ENTRIES: usize = 1 << 16;
-const MAX_STORED_NODES: usize = 1 << 20;
+const MAX_STORED_NODES: usize = 4 << 20;
 const MAX_STORED_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Default)]
@@ -209,6 +248,38 @@ fn entry_size(
     Some(size)
 }
 
+/// Incremental retention cost of an entry in an existing generation table.
+/// Distinct `Arc<WireExpr>` binding values already held alive by an earlier
+/// entry in the SAME generation table are not re-charged on every subsequent
+/// entry sharing those exact `Arc`s (e.g. a deep `let` telescope), while any
+/// newly-seen binding `Arc` is charged in full — and rotation into a fresh
+/// generation always starts with an empty accounted set.
+fn incremental_entry_size(
+    input: &WireExpr,
+    result: &WireExpr,
+    bindings: &[FreeBinding],
+    accounted: &FastHashSet<usize>,
+    extra_binding_bytes: usize,
+) -> RetainedSize {
+    let mut size = RetainedSize::pair(input, result, std::mem::size_of::<Entry>());
+    size.bytes = size
+        .bytes
+        .saturating_add(
+            bindings
+                .len()
+                .saturating_mul(std::mem::size_of::<FreeBinding>()),
+        )
+        .saturating_add(extra_binding_bytes);
+    for binding in bindings {
+        let addr = Arc::as_ptr(&binding.value).addr();
+        if !accounted.contains(&addr) {
+            size.add_term(&binding.value);
+        }
+        size.bytes = size.bytes.saturating_add(binding.name.retained_bytes());
+    }
+    size
+}
+
 /// A full bucket takes no more entries, so no input, however it collides, makes
 /// a lookup compare more than this many terms.
 const MAX_BUCKET_ENTRIES: usize = 8;
@@ -231,23 +302,52 @@ struct GateEntry {
     value: RememberedKGate,
 }
 
+struct InstantiatedEntry {
+    subject_addr: usize,
+    spelled_levels: String,
+    materialization: TermBudget,
+    term: Arc<WireExpr>,
+}
+
 #[derive(Default)]
 struct Table {
     /// Keyed by a fixed fingerprint, so the order of results never depends on the
     /// process; entries in a bucket are compared exactly.
-    buckets: PrehashedMap<Vec<Entry>>,
+    buckets: PrehashedMap<SmallBucket<Entry>>,
     /// KR-317 gate outcomes by conversion, keyed the same way (see
     /// `WhnfMemo::recall_k_gate`). They share all retention bounds.
-    k_gate: PrehashedMap<Vec<GateEntry>>,
+    k_gate: PrehashedMap<SmallBucket<GateEntry>>,
+    /// Environment-owned definition bodies instantiated at concrete universe levels.
+    instantiated: PrehashedMap<SmallBucket<InstantiatedEntry>>,
+    /// Addresses of `Arc<WireExpr>` free-binding values already charged into
+    /// `stored_nodes` / `stored_bytes` for this generation. Every recorded
+    /// `Arc` remains owned by at least one `Entry` in `buckets` until the
+    /// entire `Table` is replaced on rotation, so addresses cannot be reused.
+    binding_values_accounted: FastHashSet<usize>,
     entries: usize,
     stored_nodes: usize,
     stored_bytes: usize,
+}
+
+/// Large comparand lazy-delta/proj-core arenas live in a separate two-generation
+/// table so 5K-8K node intermediate conversion states never evict `k_gate`,
+/// `instantiated` bodies, `Eager` WHNF results, or small/medium terms.
+const LARGE_COMPARAND_NODE_THRESHOLD: usize = 2048;
+
+#[inline]
+fn is_large_comparand(input: &WireExpr, delta_mode: DeltaMode) -> bool {
+    matches!(
+        delta_mode,
+        DeltaMode::Once | DeltaMode::ProjCore | DeltaMode::AbbrevAndProj | DeltaMode::OnceAndProj
+    ) && input.nodes().len() > LARGE_COMPARAND_NODE_THRESHOLD
 }
 
 #[derive(Default)]
 struct MemoTables {
     current: Table,
     previous: Table,
+    large_comparand_current: Table,
+    large_comparand_previous: Table,
 }
 
 #[derive(Clone, Copy)]
@@ -275,6 +375,7 @@ impl Table {
     fn recall(&self, key: LookupKey<'_>, budget: &WhnfBudget) -> Option<(WhnfResult, bool)> {
         self.buckets
             .get(&key.fp)?
+            .as_slice()
             .iter()
             .find(|entry| {
                 entry.matches(
@@ -297,6 +398,7 @@ impl Table {
     ) -> Option<(WhnfResult, WhnfNatProgress, bool)> {
         self.buckets
             .get(&key.fp)?
+            .as_slice()
             .iter()
             .find(|entry| {
                 entry.matches(
@@ -325,11 +427,12 @@ impl Table {
     ) -> Option<RememberedKGate> {
         self.k_gate
             .get(&fp)?
+            .as_slice()
             .iter()
             .find(|entry| {
                 entry.materialization == materialization
-                    && *entry.domain == *domain
-                    && *entry.result == *result
+                    && (std::ptr::eq(entry.domain.as_ref(), domain) || *entry.domain == *domain)
+                    && (std::ptr::eq(entry.result.as_ref(), result) || *entry.result == *result)
             })
             .map(|entry| entry.value)
     }
@@ -338,8 +441,16 @@ impl Table {
 /// Shared by a context and its clones. It carries no meaning of its own: two
 /// contexts that are otherwise equal reduce alike whatever their memos hold, so
 /// every memo compares equal.
+#[derive(Default)]
+struct WhnfMemoInner {
+    non_empty: AtomicBool,
+    k_gate_non_empty: AtomicBool,
+    instantiated_non_empty: AtomicBool,
+    tables: Mutex<MemoTables>,
+}
+
 #[derive(Clone, Default)]
-pub(super) struct WhnfMemo(Arc<Mutex<MemoTables>>);
+pub(super) struct WhnfMemo(Arc<WhnfMemoInner>);
 
 impl PartialEq for WhnfMemo {
     fn eq(&self, _: &WhnfMemo) -> bool {
@@ -453,7 +564,10 @@ impl WhnfMemo {
         budget: &WhnfBudget,
         bindings: &[FreeBinding],
     ) -> Option<(WhnfResult, bool)> {
-        let tables = self.0.lock().ok()?;
+        if !self.0.non_empty.load(Ordering::Relaxed) {
+            return None;
+        }
+        let tables = self.0.tables.lock().ok()?;
         let key = LookupKey {
             fp: fingerprint(
                 input,
@@ -467,10 +581,17 @@ impl WhnfMemo {
             head_nat,
             bindings,
         };
-        tables
-            .current
-            .recall(key, budget)
-            .or_else(|| tables.previous.recall(key, budget))
+        if is_large_comparand(input, delta_mode) {
+            tables
+                .large_comparand_current
+                .recall(key, budget)
+                .or_else(|| tables.large_comparand_previous.recall(key, budget))
+        } else {
+            tables
+                .current
+                .recall(key, budget)
+                .or_else(|| tables.previous.recall(key, budget))
+        }
     }
 
     pub(super) fn recall_eager_nat(
@@ -482,7 +603,10 @@ impl WhnfMemo {
         numeric_budget: NatBudget,
         bindings: &[FreeBinding],
     ) -> Option<(WhnfResult, WhnfNatProgress, bool)> {
-        let tables = self.0.lock().ok()?;
+        if !self.0.non_empty.load(Ordering::Relaxed) {
+            return None;
+        }
+        let tables = self.0.tables.lock().ok()?;
         let key = LookupKey {
             fp: fingerprint(
                 input,
@@ -520,16 +644,26 @@ impl WhnfMemo {
         if value.result.reductions == 0 && value.result.delta_reductions == 0 {
             return;
         }
-        let Some(mut size) = entry_size(&input, &value.result.term, bindings) else {
+        let Some(mut full_size) = entry_size(&input, &value.result.term, bindings) else {
             return;
         };
-        let Ok(mut tables) = self.0.lock() else {
+        let large_comparand = is_large_comparand(&input, delta_mode);
+        let Ok(mut tables) = self.0.tables.lock() else {
             return;
+        };
+        let tables = &mut *tables;
+        let (current, previous) = if large_comparand {
+            (
+                &mut tables.large_comparand_current,
+                &mut tables.large_comparand_previous,
+            )
+        } else {
+            (&mut tables.current, &mut tables.previous)
         };
         let fp = fingerprint(&input, delta_mode, head_nat, materialization, bindings);
-        if tables.current.buckets.get(&fp).is_some_and(|bucket| {
+        if current.buckets.get(&fp).is_some_and(|bucket| {
             !admits(
-                bucket,
+                bucket.as_slice(),
                 &input,
                 delta_mode,
                 head_nat,
@@ -545,21 +679,38 @@ impl WhnfMemo {
         if retained_bindings.try_reserve_exact(bindings.len()).is_err() {
             return;
         }
-        size.bytes = size.bytes.saturating_add(
-            retained_bindings
-                .capacity()
-                .saturating_sub(bindings.len())
-                .saturating_mul(std::mem::size_of::<FreeBinding>()),
-        );
-        if !size.fits() {
+        let extra_binding_bytes = retained_bindings
+            .capacity()
+            .saturating_sub(bindings.len())
+            .saturating_mul(std::mem::size_of::<FreeBinding>());
+        full_size.bytes = full_size.bytes.saturating_add(extra_binding_bytes);
+        if !full_size.fits() {
             return;
         }
-        if !tables.current.fits(size) {
-            tables.previous = std::mem::take(&mut tables.current);
+        let inc_size = incremental_entry_size(
+            &input,
+            &value.result.term,
+            bindings,
+            &current.binding_values_accounted,
+            extra_binding_bytes,
+        );
+        let charged_size = if current.fits(inc_size) {
+            inc_size
+        } else {
+            *previous = std::mem::take(current);
+            full_size
+        };
+        if !bindings.is_empty()
+            && current
+                .binding_values_accounted
+                .try_reserve(bindings.len())
+                .is_err()
+        {
+            return;
         }
         retained_bindings.extend_from_slice(bindings);
         if try_push_bucket(
-            &mut tables.current.buckets,
+            &mut current.buckets,
             fp,
             Entry {
                 input,
@@ -572,7 +723,13 @@ impl WhnfMemo {
                 copied: value.copied,
             },
         ) {
-            tables.current.retained(size);
+            for binding in bindings {
+                current
+                    .binding_values_accounted
+                    .insert(Arc::as_ptr(&binding.value).addr());
+            }
+            current.retained(charged_size);
+            self.0.non_empty.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -588,7 +745,10 @@ impl WhnfMemo {
         result: &WireExpr,
         materialization: TermBudget,
     ) -> Option<RememberedKGate> {
-        let tables = self.0.lock().ok()?;
+        if !self.0.k_gate_non_empty.load(Ordering::Relaxed) {
+            return None;
+        }
+        let tables = self.0.tables.lock().ok()?;
         let fp = pair_fingerprint(domain, result, materialization);
         tables
             .current
@@ -613,13 +773,13 @@ impl WhnfMemo {
         if !size.fits() {
             return;
         }
-        let Ok(mut tables) = self.0.lock() else {
+        let Ok(mut tables) = self.0.tables.lock() else {
             return;
         };
         let fp = pair_fingerprint(&domain, &result, materialization);
         if tables.current.k_gate.get(&fp).is_some_and(|bucket| {
             bucket.len() >= MAX_BUCKET_ENTRIES
-                || bucket.iter().any(|entry| {
+                || bucket.as_slice().iter().any(|entry| {
                     entry.materialization == materialization
                         && entry.domain == domain
                         && entry.result == result
@@ -641,8 +801,98 @@ impl WhnfMemo {
             },
         ) {
             tables.current.retained(size);
+            self.0.k_gate_non_empty.store(true, Ordering::Relaxed);
         }
     }
+
+    pub(super) fn recall_instantiated(
+        &self,
+        subject_addr: usize,
+        spelled_levels: &str,
+        materialization: TermBudget,
+    ) -> Option<Arc<WireExpr>> {
+        if !self.0.instantiated_non_empty.load(Ordering::Relaxed) {
+            return None;
+        }
+        let tables = self.0.tables.lock().ok()?;
+        let fp = instantiated_fingerprint(subject_addr, spelled_levels, materialization);
+        let find = |table: &Table| {
+            table
+                .instantiated
+                .get(&fp)?
+                .as_slice()
+                .iter()
+                .find_map(|entry| {
+                    (entry.subject_addr == subject_addr
+                        && entry.materialization == materialization
+                        && entry.spelled_levels == spelled_levels)
+                        .then(|| Arc::clone(&entry.term))
+                })
+        };
+        find(&tables.current).or_else(|| find(&tables.previous))
+    }
+
+    pub(super) fn remember_instantiated(
+        &self,
+        subject_addr: usize,
+        spelled_levels: String,
+        materialization: TermBudget,
+        term: Arc<WireExpr>,
+    ) {
+        let Some(nodes) = term.nodes().len().checked_add(term.levels().len()) else {
+            return;
+        };
+        let bytes = term
+            .retained_bytes()
+            .saturating_add(spelled_levels.capacity())
+            .saturating_add(std::mem::size_of::<InstantiatedEntry>());
+        let size = RetainedSize { nodes, bytes };
+        if !size.fits() {
+            return;
+        }
+        let Ok(mut tables) = self.0.tables.lock() else {
+            return;
+        };
+        let fp = instantiated_fingerprint(subject_addr, &spelled_levels, materialization);
+        if tables.current.instantiated.get(&fp).is_some_and(|bucket| {
+            bucket.len() >= MAX_BUCKET_ENTRIES
+                || bucket.as_slice().iter().any(|entry| {
+                    entry.subject_addr == subject_addr
+                        && entry.materialization == materialization
+                        && entry.spelled_levels == spelled_levels
+                })
+        }) {
+            return;
+        }
+        if !tables.current.fits(size) {
+            tables.previous = std::mem::take(&mut tables.current);
+        }
+        if try_push_bucket(
+            &mut tables.current.instantiated,
+            fp,
+            InstantiatedEntry {
+                subject_addr,
+                spelled_levels,
+                materialization,
+                term,
+            },
+        ) {
+            tables.current.retained(size);
+            self.0.instantiated_non_empty.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn instantiated_fingerprint(
+    subject_addr: usize,
+    spelled_levels: &str,
+    materialization: TermBudget,
+) -> u64 {
+    let mut hasher = Fingerprinter::default();
+    subject_addr.hash(&mut hasher);
+    spelled_levels.hash(&mut hasher);
+    materialization.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn pair_fingerprint(domain: &WireExpr, result: &WireExpr, materialization: TermBudget) -> u64 {
@@ -841,7 +1091,7 @@ mod tests {
     }
 
     fn remembered(context: &WhnfContext) -> usize {
-        let tables = context.memo.0.lock().expect("the memo lock");
+        let tables = context.memo.0.tables.lock().expect("the memo lock");
         tables.current.entries + tables.previous.entries
     }
 
@@ -967,7 +1217,7 @@ mod tests {
         }
         assert!(oldest.unwrap().upgrade().is_none());
         assert_eq!(remembered(&context), 2, "only two generations survive");
-        let tables = context.memo.0.lock().expect("the memo lock");
+        let tables = context.memo.0.tables.lock().expect("the memo lock");
         for table in [&tables.current, &tables.previous] {
             assert!(table.stored_nodes <= MAX_STORED_NODES);
             assert!(table.stored_bytes <= MAX_STORED_BYTES);
@@ -1015,6 +1265,59 @@ mod tests {
         context.push_scoped_binding(FreeBinding::new(name("x"), constant("a")));
         assert_eq!(normal_form(&term, &context), constant("a").nodes()[0]);
         assert_eq!(remembered(&context), 2);
+    }
+
+    #[test]
+    fn shared_let_bindings_do_not_thrash_memo_across_entries() {
+        const NODES: usize = 4096;
+        // 32 bindings of 4096 nodes = 131,072 nodes (~1/8 of MAX_STORED_NODES).
+        // Charging all 131,072 nodes on every entry would rotate after 8 entries;
+        // deduplicating shared Arcs across entries in one generation keeps all
+        // 30 distinct entries cached without rotation.
+        let value = Arc::new(unused_value("shared_let", NODES));
+        let mut context = WhnfContext::default();
+        bind_unused(&mut context, &value, 32);
+        for idx in 0..30usize {
+            let term = WireExpr::from_parts(
+                vec![
+                    ExprNode::Sort {
+                        level: LevelId::ZERO,
+                    },
+                    ExprNode::Bound { index: 0 },
+                    ExprNode::Lambda {
+                        binder_name: name("y"),
+                        binder_type: ExprId::ZERO,
+                        body: id(1),
+                        style: BinderStyle::Default,
+                    },
+                    ExprNode::Free {
+                        name: name(&format!("arg{idx}")),
+                    },
+                    ExprNode::Apply {
+                        function: id(2),
+                        argument: id(3),
+                    },
+                ],
+                vec![LevelNode::Zero],
+                id(4),
+            );
+            assert_eq!(
+                normal_form(&term, &context),
+                ExprNode::Free {
+                    name: name(&format!("arg{idx}")),
+                }
+            );
+        }
+        assert_eq!(
+            remembered(&context),
+            30,
+            "shared let bindings must not cause premature memo rotation"
+        );
+        let tables = context.memo.0.tables.lock().expect("the memo lock");
+        assert_eq!(tables.current.entries, 30);
+        assert_eq!(tables.previous.entries, 0);
+        assert!(tables.current.stored_nodes <= MAX_STORED_NODES);
+        assert!(tables.current.stored_bytes <= MAX_STORED_BYTES);
     }
 
     /// The closed type-level beta redex `(fun X : Sort 1 => X) (Sort 0)`.
@@ -1082,6 +1385,7 @@ mod tests {
             nat_progress: WhnfNatProgress::default(),
             nat_pow_cap: None,
             delta_reductions: 0,
+            top_delta_unfolds: 0,
             discarded_reductions: 0,
             discarded_delta_reductions: 0,
             has_auxiliary_work: false,
@@ -1094,18 +1398,30 @@ mod tests {
             keyed_thunks: FastHashMap::default(),
             entry: None,
             copied_result: false,
+            constant_lookup: crate::environment::ConstantLookupCache::default(),
         };
         let answer = match reducer.k_constructor_types_convert(domain, result, 0) {
-            Ok(equal) => Ok(equal),
+            Ok(KGateConversion::Decided(equal)) => Ok(equal),
+            Ok(KGateConversion::Undecided | KGateConversion::Reentrant) => Ok(false),
             Err(halt) => Err(outcome(Err(halt))),
         };
         (answer, reducer.control.steps, reducer.control.reductions)
     }
 
     fn remembered_gates(context: &WhnfContext) -> usize {
-        let tables = context.memo.0.lock().expect("unpoisoned test memo");
-        tables.current.k_gate.values().map(Vec::len).sum::<usize>()
-            + tables.previous.k_gate.values().map(Vec::len).sum::<usize>()
+        let tables = context.memo.0.tables.lock().expect("unpoisoned test memo");
+        tables
+            .current
+            .k_gate
+            .values()
+            .map(SmallBucket::len)
+            .sum::<usize>()
+            + tables
+                .previous
+                .k_gate
+                .values()
+                .map(SmallBucket::len)
+                .sum::<usize>()
     }
 
     #[test]

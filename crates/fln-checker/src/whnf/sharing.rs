@@ -78,6 +78,11 @@ pub(super) fn fingerprint(node: &impl Hash) -> u64 {
 }
 
 impl Interned {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries == 0
+    }
+
     /// Hashes select candidates only. Compare all shallow payloads and mapped
     /// children exactly. The caller has already charged the node's owned units;
     /// the fixed bucket cap bounds hashing/comparison work per charged payload.

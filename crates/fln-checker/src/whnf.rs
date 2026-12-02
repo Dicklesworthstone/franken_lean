@@ -110,6 +110,10 @@ impl FreeBinding {
     pub fn value(&self) -> &WireExpr {
         &self.value
     }
+
+    pub(crate) fn value_arc(&self) -> &Arc<WireExpr> {
+        &self.value
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,9 +387,27 @@ pub enum WhnfStop {
         completed_steps: u64,
         completed_reductions: u64,
     },
+    /// Eager WHNF demanded the body of a base theorem projected header-only.
+    /// Callers can hydrate that single theorem on demand and retry without
+    /// altering checker semantics or limits.
+    MissingTheoremBody {
+        name: WireName,
+        completed_steps: u64,
+        completed_reductions: u64,
+    },
 }
 
 impl WhnfStop {
+    /// If this stop was caused by attempting to unfold a header-only theorem,
+    /// returns that theorem's name so the admission host can hydrate it.
+    pub fn missing_theorem_body(&self) -> Option<&WireName> {
+        match self {
+            WhnfStop::MissingTheoremBody { name, .. } => Some(name),
+            WhnfStop::NatReduction { stop, .. } => stop.missing_theorem_body(),
+            _ => None,
+        }
+    }
+
     /// The steps and reductions the stopped run had completed.
     pub(crate) const fn completed_work(&self) -> (u64, u64) {
         match self {
@@ -415,6 +437,11 @@ impl WhnfStop {
                 ..
             }
             | WhnfStop::StringExpansion {
+                completed_steps,
+                completed_reductions,
+                ..
+            }
+            | WhnfStop::MissingTheoremBody {
                 completed_steps,
                 completed_reductions,
                 ..
@@ -650,10 +677,17 @@ impl Control {
     }
 }
 
+const SMALL_CONTEXT_INDEX_LIMIT: usize = 8;
+
+enum NameIndex<'a> {
+    Small,
+    Large(BTreeMap<&'a WireName, usize>),
+}
+
 struct PreparedContext<'a> {
     source: &'a WhnfContext,
-    free_bindings: BTreeMap<&'a WireName, usize>,
-    projection_rules: BTreeMap<&'a WireName, usize>,
+    free_bindings: NameIndex<'a>,
+    projection_rules: NameIndex<'a>,
 }
 
 impl<'a> PreparedContext<'a> {
@@ -662,33 +696,89 @@ impl<'a> PreparedContext<'a> {
         control: &mut Control,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<PreparedContext<'a>, Halt> {
-        let mut free_bindings = BTreeMap::new();
-        for (index, binding) in source.free_bindings.iter().enumerate() {
-            control.step(index, cancelled)?;
-            if let Some(first) = free_bindings.insert(&binding.name, index) {
-                return Err(Halt::Refusal(WhnfRefusal::DuplicateFreeBinding {
-                    first,
-                    second: index,
-                }));
+        let free_bindings = if source.free_bindings.len() <= SMALL_CONTEXT_INDEX_LIMIT {
+            for (index, binding) in source.free_bindings.iter().enumerate() {
+                control.step(index, cancelled)?;
+                for (first, prior) in source.free_bindings[..index].iter().enumerate() {
+                    if prior.name == binding.name {
+                        return Err(Halt::Refusal(WhnfRefusal::DuplicateFreeBinding {
+                            first,
+                            second: index,
+                        }));
+                    }
+                }
             }
-        }
+            NameIndex::Small
+        } else {
+            let mut map = BTreeMap::new();
+            for (index, binding) in source.free_bindings.iter().enumerate() {
+                control.step(index, cancelled)?;
+                if let Some(first) = map.insert(&binding.name, index) {
+                    return Err(Halt::Refusal(WhnfRefusal::DuplicateFreeBinding {
+                        first,
+                        second: index,
+                    }));
+                }
+            }
+            NameIndex::Large(map)
+        };
 
-        let mut projection_rules = BTreeMap::new();
-        for (index, rule) in source.projection_rules.iter().enumerate() {
-            control.step(index, cancelled)?;
-            if let Some(first) = projection_rules.insert(&rule.structure_name, index) {
-                return Err(Halt::Refusal(WhnfRefusal::DuplicateProjectionRule {
-                    first,
-                    second: index,
-                }));
+        let projection_rules = if source.projection_rules.len() <= SMALL_CONTEXT_INDEX_LIMIT {
+            for (index, rule) in source.projection_rules.iter().enumerate() {
+                control.step(index, cancelled)?;
+                for (first, prior) in source.projection_rules[..index].iter().enumerate() {
+                    if prior.structure_name == rule.structure_name {
+                        return Err(Halt::Refusal(WhnfRefusal::DuplicateProjectionRule {
+                            first,
+                            second: index,
+                        }));
+                    }
+                }
             }
-        }
+            NameIndex::Small
+        } else {
+            let mut map = BTreeMap::new();
+            for (index, rule) in source.projection_rules.iter().enumerate() {
+                control.step(index, cancelled)?;
+                if let Some(first) = map.insert(&rule.structure_name, index) {
+                    return Err(Halt::Refusal(WhnfRefusal::DuplicateProjectionRule {
+                        first,
+                        second: index,
+                    }));
+                }
+            }
+            NameIndex::Large(map)
+        };
 
         Ok(PreparedContext {
             source,
             free_bindings,
             projection_rules,
         })
+    }
+
+    #[inline]
+    fn find_free_binding(&self, name: &WireName) -> Option<usize> {
+        match &self.free_bindings {
+            NameIndex::Small => self
+                .source
+                .free_bindings
+                .iter()
+                .position(|binding| binding.name == *name),
+            NameIndex::Large(map) => map.get(name).copied(),
+        }
+    }
+
+    #[inline]
+    fn find_projection_rule(&self, structure_name: &WireName) -> Option<usize> {
+        match &self.projection_rules {
+            NameIndex::Small => self
+                .source
+                .projection_rules
+                .iter()
+                .position(|rule| rule.structure_name == *structure_name),
+            NameIndex::Large(map) => map.get(structure_name).copied(),
+        }
     }
 }
 
@@ -729,8 +819,10 @@ impl Cursor {
 
     /// `root` in `arena` under `env`, with a root bound by `env` replaced by its
     /// value. Values are stored resolved, so one lookup suffices.
+    #[inline]
     fn resolved(arena: Arc<WireExpr>, root: ExprId, env: Env) -> Cursor {
-        if let Some(ExprNode::Bound { index }) = arena.node(root)
+        if !env.is_empty()
+            && let Some(ExprNode::Bound { index }) = arena.node(root)
             && let Some(value) = env.get(*index)
         {
             return value.clone();
@@ -744,8 +836,23 @@ impl Cursor {
     }
 
     /// A subterm of this cursor's term, in the same environment.
+    #[inline]
     fn child(&self, root: ExprId) -> Cursor {
         Cursor::resolved(Arc::clone(&self.arena), root, self.env.clone())
+    }
+
+    /// Advance this cursor in place to a subterm without cloning/dropping `arena` or `env`.
+    #[inline]
+    fn into_child(mut self, root: ExprId) -> Cursor {
+        if !self.env.is_empty()
+            && let Some(ExprNode::Bound { index }) = self.arena.node(root)
+            && let Some(value) = self.env.get(*index)
+        {
+            return value.clone();
+        }
+        self.root = root;
+        self.thunk = None;
+        self
     }
 
     /// This cursor, sharing one evaluation among its copies when it is a
@@ -926,6 +1033,16 @@ impl Env {
         })))
     }
 
+    #[inline]
+    fn push_owned(self, value: Cursor) -> Env {
+        let len = self.len().saturating_add(1);
+        Env(Some(Arc::new(EnvCell {
+            value,
+            next: self,
+            len,
+        })))
+    }
+
     fn get(&self, index: u32) -> Option<&Cursor> {
         let mut cell = self.0.as_deref()?;
         for _ in 0..index {
@@ -940,9 +1057,39 @@ impl Env {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn release_env_cell(mut cell: EnvCell) {
+    let mut cells = Vec::new();
+    let mut thunks = Vec::new();
+    loop {
+        if let Some(v_env) = cell.value.env.0.take() {
+            cells.push(v_env);
+        }
+        if let Some(v_thunk) = cell.value.thunk.take() {
+            thunks.push(v_thunk);
+        }
+        if let Some(next) = cell.next.0.take()
+            && let Some(inner) = Arc::into_inner(next)
+        {
+            cell = inner;
+            continue;
+        }
+        break;
+    }
+    if !cells.is_empty() || !thunks.is_empty() {
+        release(cells, thunks);
+    }
+}
+
 impl Drop for Env {
+    #[inline]
     fn drop(&mut self) {
-        release(self.0.take().into_iter().collect(), Vec::new());
+        if let Some(cell) = self.0.take()
+            && let Some(inner) = Arc::into_inner(cell)
+        {
+            release_env_cell(inner);
+        }
     }
 }
 
@@ -1073,7 +1220,15 @@ struct RecursorFrame {
     unfolded_bindings: BTreeSet<usize>,
     force_string_delta: bool,
     expanded_string_major: bool,
+    k_gate_checked: bool,
     progress: ProgressMark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KGateConversion {
+    Decided(bool),
+    Undecided,
+    Reentrant,
 }
 
 enum RecursorStep {
@@ -1115,11 +1270,18 @@ enum DeltaMode {
     /// on zero-copy cursors and restores the original projection if stuck.
     ProjCore,
     Once,
-    /// Unfold at least once, and keep unfolding top-level definitions whose
-    /// `delta_priority` stays strictly greater than `floor` without
-    /// materializing intermediate arenas.
-    AbovePriority((u8, u32)),
+    /// Unfold consecutive top-level `Abbrev` constants and reduce any exposed
+    /// top-level `Projection` via eager scrutinee reduction (`ProjCore`) in one
+    /// zero-copy `Cursor` pass, stopping before any `Regular` definition,
+    /// mid-chain `Nat.*` head, or stuck projection.
+    AbbrevAndProj,
+    /// Unfold one top-level definition (typically `Regular`), then continue
+    /// unfolding any immediately exposed `Abbrev` constants and reducible
+    /// top-level `Projection`s in the same zero-copy `Cursor` pass.
+    OnceAndProj,
 }
+
+const MAX_ABBREV_CHAIN_DELTAS: u64 = 16;
 
 impl DeltaMode {
     const fn is_eager(self) -> bool {
@@ -1137,7 +1299,8 @@ impl DeltaMode {
             | DeltaMode::Disabled
             | DeltaMode::ProjCore
             | DeltaMode::Once
-            | DeltaMode::AbovePriority(_) => DeltaMode::Eager,
+            | DeltaMode::AbbrevAndProj
+            | DeltaMode::OnceAndProj => DeltaMode::Eager,
         }
     }
 }
@@ -1167,6 +1330,11 @@ struct Reducer<'a, 'c> {
     nat_progress: WhnfNatProgress,
     nat_pow_cap: Option<u64>,
     delta_reductions: u64,
+    /// Top-level constant unfolds performed directly under `AbbrevAndProj` or
+    /// `OnceAndProj` (`frames.is_empty()`), kept separate from `delta_reductions`
+    /// so eager unfolds inside a projection scrutinee do not exhaust
+    /// `MAX_ABBREV_CHAIN_DELTAS`.
+    top_delta_unfolds: u64,
     /// Reductions spent normalizing the major of a recursor that then stayed
     /// stuck. Its application is returned with the major it had, so this work
     /// changed nothing in the result and is not reported as progress. The
@@ -1196,6 +1364,8 @@ struct Reducer<'a, 'c> {
     entry: Option<Arc<WireExpr>>,
     /// Whether the result is this module's own copy of a term (`WhnfInput::Copied`).
     copied_result: bool,
+    /// Direct-mapped constant lookup cache for this reducer's immutable environment.
+    constant_lookup: crate::environment::ConstantLookupCache,
 }
 
 /// The reported-progress counters when a recursor frame starts normalizing
@@ -1342,9 +1512,11 @@ impl<'a, 'c> Reducer<'a, 'c> {
     /// The head and arguments of an application spine. A function position
     /// bound by the environment continues the spine in its value, which may
     /// live in another arena.
-    fn peel_application(&mut self, cursor: &Cursor) -> Result<(Cursor, VecDeque<Cursor>), Halt> {
-        let mut head = cursor.clone();
-        let mut arguments = VecDeque::new();
+    fn peel_application_into(
+        &mut self,
+        mut head: Cursor,
+        arguments: &mut VecDeque<Cursor>,
+    ) -> Result<Cursor, Halt> {
         loop {
             self.control.step(head.root.index(), self.cancelled)?;
             let node =
@@ -1357,31 +1529,68 @@ impl<'a, 'c> Reducer<'a, 'c> {
             let ExprNode::Apply { function, argument } = node else {
                 break;
             };
-            Self::validate_child(head.root, *function)?;
-            Self::validate_child(head.root, *argument)?;
-            arguments.push_front(head.child(*argument).shared());
-            head = head.child(*function);
+            let (function, argument) = (*function, *argument);
+            Self::validate_child(head.root, function)?;
+            Self::validate_child(head.root, argument)?;
+            let arg_cursor = if self.delta_mode.is_eager() {
+                head.child(argument).shared()
+            } else {
+                head.child(argument)
+            };
+            arguments.push_front(arg_cursor);
+            head = head.into_child(function);
         }
+        Ok(head)
+    }
+
+    fn peel_application(&mut self, cursor: &Cursor) -> Result<(Cursor, VecDeque<Cursor>), Halt> {
+        let mut arguments = VecDeque::new();
+        let head = self.peel_application_into(cursor.clone(), &mut arguments)?;
         Ok((head, arguments))
     }
 
-    fn compose_application<'b, I>(
+    fn compose_application(
         &mut self,
         function: &Cursor,
-        arguments: I,
-    ) -> Result<Cursor, Halt>
-    where
-        I: IntoIterator<Item = &'b Cursor>,
-    {
+        arguments: &VecDeque<Cursor>,
+    ) -> Result<Cursor, Halt> {
         self.control.step(function.root.index(), self.cancelled)?;
-        let args: Vec<&'b Cursor> = arguments.into_iter().collect();
         // Cross-source sharing can only ever match nodes from two distinct
         // source arenas; skip the sharing table when every input lives in one
-        // closed arena.
-        let single_closed_source = function.env.is_empty()
-            && args
-                .iter()
-                .all(|arg| arg.env.is_empty() && Arc::ptr_eq(&arg.arena, &function.arena));
+        // closed arena. For the overwhelmingly common 2-source closed case
+        // (unfolded constant body + closed args all from one input arena),
+        // the second source never needs to record into the sharing table.
+        let (enable_sharing, skip_record_after_first) = if !function.env.is_empty() {
+            (true, false)
+        } else {
+            let mut other_arena: Option<&Arc<WireExpr>> = None;
+            let mut multi_or_open = false;
+            for arg in arguments {
+                if !arg.env.is_empty() {
+                    multi_or_open = true;
+                    break;
+                }
+                if Arc::ptr_eq(&arg.arena, &function.arena) {
+                    continue;
+                }
+                match other_arena {
+                    None => other_arena = Some(&arg.arena),
+                    Some(prev) if Arc::ptr_eq(prev, &arg.arena) => {}
+                    Some(_) => {
+                        multi_or_open = true;
+                        break;
+                    }
+                }
+            }
+            if multi_or_open {
+                (true, false)
+            } else {
+                // Every cursor is closed and belongs to at most two arenas
+                // (function + one shared argument arena), so per-source `SlotMap`
+                // preserves all internal DAG sharing in O(N) without hashing.
+                (false, false)
+            }
+        };
         let mut composer = Composer::new(
             self.control.budget.materialization,
             WhnfPhase::RebuildApplication,
@@ -1389,9 +1598,12 @@ impl<'a, 'c> Reducer<'a, 'c> {
             self.control.reductions,
             self.cancelled,
         )
-        .with_sharing(!single_closed_source);
+        .with_sharing(enable_sharing);
         let mut root = composer.copy_cursor(function, 0)?;
-        for (index, argument) in args.into_iter().enumerate() {
+        if skip_record_after_first {
+            composer.record_sharing = false;
+        }
+        for (index, argument) in arguments.iter().enumerate() {
             let argument = composer.copy_cursor(argument, index.saturating_add(1))?;
             root = composer.push_expression(
                 ExprNode::Apply {
@@ -1454,6 +1666,13 @@ impl<'a, 'c> Reducer<'a, 'c> {
         frame: &ProjectionFrame,
         scrutinee: &Spine,
     ) -> Result<Option<Cursor>, Halt> {
+        let ExprNode::Constant {
+            name: scrutinee_ctor_name,
+            ..
+        } = self.node(&scrutinee.head)?
+        else {
+            return Ok(None);
+        };
         let (rule, rule_index, field_index) = {
             let node = self.node(&frame.projection)?;
             let ExprNode::Projection {
@@ -1471,7 +1690,7 @@ impl<'a, 'c> Reducer<'a, 'c> {
             // miss, KR-112's condition is derivable from the environment for
             // a single-constructor inductive (`derive_projection_rule`).
             let (rule, rule_index) =
-                match self.context.projection_rules.get(structure_name).copied() {
+                match self.context.find_projection_rule(structure_name) {
                     Some(rule_index) => {
                         let rule = self.context.source.projection_rules.get(rule_index).ok_or(
                             Halt::Fault(WhnfFault::MissingExpression {
@@ -1496,11 +1715,7 @@ impl<'a, 'c> Reducer<'a, 'c> {
         };
 
         let arguments = &scrutinee.args;
-        let constructor_matches = matches!(
-            self.node(&scrutinee.head)?,
-            ExprNode::Constant { name, .. } if name == &rule.constructor_name
-        );
-        if !constructor_matches {
+        if scrutinee_ctor_name != &rule.constructor_name {
             return Ok(None);
         }
 
@@ -1521,29 +1736,8 @@ impl<'a, 'c> Reducer<'a, 'c> {
         Ok(arguments.get(target).cloned())
     }
 
-    fn current_constant_priority(&self, current: &Cursor) -> Option<(u8, u32)> {
-        let ExprNode::Constant { name, .. } = self.node(current).ok()? else {
-            return None;
-        };
-        self.context
-            .source
-            .constants()
-            .find(name)
-            .and_then(|constant| self.context.source.delta_body(constant))
-            .map(|definition| definition.hint().delta_priority())
-    }
-
-    fn is_nat_operation_head(&self, current: &Cursor, pending_args: usize) -> bool {
-        let Ok(ExprNode::Constant { name, levels }) = self.node(current) else {
-            return false;
-        };
-        levels.is_empty()
-            && crate::nat_reduce::operation_for_name(name)
-                .is_some_and(|op| pending_args >= usize::from(op.arity()))
-    }
-
     /// Whether a stuck projection scrutinee `spine` has a K-like recursor
-    /// (such as `Eq.rec`) at its head or beneath a short chain of projections
+    /// (such as `Eq.rec`) at its head or beneath a chain of projections
     /// and recursor majors. When `DeltaMode::ProjCore` exposes such a stuck
     /// K-recursor inside a projection (e.g. `(eqToHom h).hom.right` in
     /// `OpensLeCover`), preserving the unfolded scrutinee lets the typed
@@ -1551,7 +1745,8 @@ impl<'a, 'c> Reducer<'a, 'c> {
     fn stuck_reaches_k_recursor(&mut self, spine: &Spine) -> Result<bool, Halt> {
         let mut head = spine.head.clone();
         let mut args = spine.args.clone();
-        for _ in 0..8 {
+        loop {
+            self.control.step(head.root.index(), self.cancelled)?;
             match self.node(&head)? {
                 ExprNode::Projection { expression, .. } => {
                     let inner = head.child(*expression);
@@ -1561,10 +1756,8 @@ impl<'a, 'c> Reducer<'a, 'c> {
                 }
                 ExprNode::Constant { name, .. } => {
                     let Some(recursor) = self
-                        .context
-                        .source
-                        .constants()
-                        .find(name)
+                        .constant_lookup
+                        .find(self.context.source.constants(), name)
                         .and_then(|d| d.recursor_metadata())
                     else {
                         return Ok(false);
@@ -1593,7 +1786,29 @@ impl<'a, 'c> Reducer<'a, 'c> {
                 _ => return Ok(false),
             }
         }
-        Ok(false)
+    }
+
+    fn constant_is_abbrev(&mut self, current: &Cursor) -> Result<bool, Halt> {
+        let name = match self.node(current)? {
+            ExprNode::Constant { name, .. } => name,
+            _ => return Ok(false),
+        };
+        if self.delta_reductions > 0
+            && matches!(name.parts().first(), Some(NamePart::Text(root)) if root == "Nat")
+        {
+            return Ok(false);
+        }
+        let Some(constant) = self
+            .constant_lookup
+            .find(self.context.source.constants(), name)
+        else {
+            return Ok(false);
+        };
+        Ok(self
+            .context
+            .source
+            .delta_body(constant)
+            .is_some_and(|def| matches!(def.hint(), crate::environment::ReducibilityHint::Abbrev)))
     }
 
     fn unfold_definition(&mut self, current: &Cursor) -> Result<Option<Cursor>, Halt> {
@@ -1606,10 +1821,20 @@ impl<'a, 'c> Reducer<'a, 'c> {
                 }));
             }
         };
-        let Some(constant) = self.context.source.constants().find(name) else {
+        let Some(constant) = self
+            .constant_lookup
+            .find_cloned(self.context.source.constants(), name)
+        else {
             return Ok(None);
         };
-        let Some(value) = self.context.source.unfold_value(constant) else {
+        let Some(value) = self.context.source.unfold_value(&constant) else {
+            if constant.has_elided_theorem_body() {
+                return Err(Halt::Stop(Box::new(WhnfStop::MissingTheoremBody {
+                    name: name.clone(),
+                    completed_steps: self.control.steps,
+                    completed_reductions: self.control.reductions,
+                })));
+            }
             return Ok(None);
         };
         if constant.level_parameters().len() != levels.len() {
@@ -1654,10 +1879,52 @@ impl<'a, 'c> Reducer<'a, 'c> {
         let key = level_key(source.levels(), levels)
             .filter(|_| cacheable)
             .map(|spelled| (std::ptr::from_ref(subject).addr(), spelled));
-        if let Some(key) = &key
-            && let Some(term) = self.bodies.get(key)
+        if let Some(key) = &key {
+            if let Some(term) = self.bodies.get(key) {
+                return Ok(Arc::clone(term));
+            }
+            let (memo, _) = self.context.source.whnf_memo();
+            if let Some(term) =
+                memo.recall_instantiated(key.0, &key.1, self.control.budget.materialization)
+            {
+                if self.bodies.len() < 1 << 16 {
+                    self.bodies.insert(key.clone(), Arc::clone(&term));
+                }
+                return Ok(term);
+            }
+        }
+        if cacheable
+            && parameters.is_empty()
+            && levels.is_empty()
+            && subject.is_compact()
+            && copy_cannot_stop(subject, self.control.budget.materialization)
         {
-            return Ok(Arc::clone(term));
+            if (self.cancelled)() {
+                return Err(Halt::Stop(Box::new(WhnfStop::DefinitionInstantiation {
+                    at,
+                    stop: TermStop::Cancelled {
+                        at: subject.root().index(),
+                        polls: 1,
+                        completed_steps: 0,
+                    },
+                    completed_steps: self.control.steps,
+                    completed_reductions: self.control.reductions,
+                })));
+            }
+            let term = Arc::new(subject.clone());
+            if let Some(key) = key {
+                let (memo, _) = self.context.source.whnf_memo();
+                memo.remember_instantiated(
+                    key.0,
+                    key.1.clone(),
+                    self.control.budget.materialization,
+                    Arc::clone(&term),
+                );
+                if self.bodies.len() < 1 << 16 {
+                    self.bodies.insert(key, Arc::clone(&term));
+                }
+            }
+            return Ok(term);
         }
         match instantiate_term_parameters_from_level_roots_with(
             subject,
@@ -1669,11 +1936,18 @@ impl<'a, 'c> Reducer<'a, 'c> {
         ) {
             InstantiationOutcome::Complete(term) => {
                 let term = Arc::new(term);
-                if let Some(key) = key {
+                if let Some((addr, spelled)) = key {
+                    let (memo, _) = self.context.source.whnf_memo();
+                    memo.remember_instantiated(
+                        addr,
+                        spelled.clone(),
+                        self.control.budget.materialization,
+                        Arc::clone(&term),
+                    );
                     if self.bodies.len() >= 1 << 16 {
                         self.bodies.clear();
                     }
-                    self.bodies.insert(key, Arc::clone(&term));
+                    self.bodies.insert((addr, spelled), Arc::clone(&term));
                 }
                 Ok(term)
             }
@@ -1814,6 +2088,9 @@ impl<'a, 'c> Reducer<'a, 'c> {
             }
             WhnfOutcome::Refused(refusal) => Err(Halt::Refusal(refusal)),
             WhnfOutcome::Inconclusive(stop @ WhnfStop::Cancelled { .. }) => {
+                Err(Halt::Stop(Box::new(stop)))
+            }
+            WhnfOutcome::Inconclusive(stop) if stop.missing_theorem_body().is_some() => {
                 Err(Halt::Stop(Box::new(stop)))
             }
             WhnfOutcome::Inconclusive(stop) => {
@@ -2229,9 +2506,9 @@ impl<'a, 'c> Reducer<'a, 'c> {
         domain: &Arc<WireExpr>,
         result: &Arc<WireExpr>,
         at: usize,
-    ) -> Result<bool, Halt> {
+    ) -> Result<KGateConversion, Halt> {
         if K_GATE_CONVERTING.with(Cell::get) {
-            return Ok(false);
+            return Ok(KGateConversion::Reentrant);
         }
         let materialization = self.control.budget.materialization;
         let memo = self.context.source.memo().cloned();
@@ -2241,8 +2518,11 @@ impl<'a, 'c> Reducer<'a, 'c> {
         {
             self.control.steps = self.control.steps.saturating_add(value.steps);
             self.control.reductions = self.control.reductions.saturating_add(value.reductions);
+            if value.reductions > 0 {
+                self.has_auxiliary_work = true;
+            }
             self.control.step(at, self.cancelled)?;
-            return Ok(value.equal);
+            return Ok(KGateConversion::Decided(value.equal));
         }
         let budget = k_gate_conversion_budget(materialization);
         let context = self.context.source;
@@ -2255,13 +2535,13 @@ impl<'a, 'c> Reducer<'a, 'c> {
             stop
         });
         K_GATE_CONVERTING.with(|converting| converting.set(false));
-        let (mut equal, progress, mut remember) = match &outcome {
-            crate::defeq::DefEqOutcome::Equal(progress) => (true, *progress, true),
-            crate::defeq::DefEqOutcome::NotEqual { progress, .. } => (false, *progress, true),
+        let (mut decided, progress) = match &outcome {
+            crate::defeq::DefEqOutcome::Equal(progress) => (Some(true), *progress),
+            crate::defeq::DefEqOutcome::NotEqual { progress, .. } => (Some(false), *progress),
             crate::defeq::DefEqOutcome::Deferred { progress, .. }
-            | crate::defeq::DefEqOutcome::Refused { progress, .. } => (false, *progress, false),
+            | crate::defeq::DefEqOutcome::Refused { progress, .. } => (None, *progress),
             crate::defeq::DefEqOutcome::Inconclusive(stop) => {
-                (false, crate::defeq::stop_progress(stop), false)
+                (None, crate::defeq::stop_progress(stop))
             }
             crate::defeq::DefEqOutcome::InternalFault(fault) => {
                 return Err(Halt::Fault(WhnfFault::KGateConversion {
@@ -2286,16 +2566,31 @@ impl<'a, 'c> Reducer<'a, 'c> {
             .control
             .reductions
             .saturating_add(progress.whnf_reductions);
-        if matches!(outcome, crate::defeq::DefEqOutcome::Deferred { .. })
+        if progress.whnf_reductions > 0 {
+            self.has_auxiliary_work = true;
+        }
+        let missing_theorem = match &outcome {
+            crate::defeq::DefEqOutcome::Inconclusive(stop) => stop.missing_theorem_body().cloned(),
+            _ => None,
+        };
+        if (matches!(outcome, crate::defeq::DefEqOutcome::Deferred { .. })
+            || missing_theorem.is_some())
             && let Some((typed_equal, polls)) =
                 self.k_constructor_types_proof_convert(domain, result, at)?
         {
-            equal = typed_equal;
+            decided = Some(typed_equal);
             steps = steps.saturating_add(polls);
             self.control.steps = self.control.steps.saturating_add(polls);
-            remember = true;
+        } else if let Some(name) = missing_theorem {
+            return Err(Halt::Stop(Box::new(WhnfStop::MissingTheoremBody {
+                name,
+                completed_steps: self.control.steps,
+                completed_reductions: self.control.reductions,
+            })));
         }
-        if remember && let Some(memo) = memo {
+        if let Some(equal) = decided
+            && let Some(memo) = memo
+        {
             memo.remember_k_gate(
                 Arc::clone(domain),
                 Arc::clone(result),
@@ -2308,7 +2603,10 @@ impl<'a, 'c> Reducer<'a, 'c> {
             );
         }
         self.control.step(at, self.cancelled)?;
-        Ok(equal)
+        Ok(match decided {
+            Some(equal) => KGateConversion::Decided(equal),
+            None => KGateConversion::Undecided,
+        })
     }
 
     /// The KR-317 gate's conversion, typed, for a pair the untyped conversion
@@ -2387,6 +2685,19 @@ impl<'a, 'c> Reducer<'a, 'c> {
                 Ok(Some((equal, polls)))
             }
             crate::infer::ProofConversionOutcome::Halted(outcome) => match *outcome {
+                crate::infer::InferenceOutcome::Inconclusive(stop)
+                    if stop.missing_theorem_body().is_some() =>
+                {
+                    let name = stop
+                        .missing_theorem_body()
+                        .expect("checked Some above")
+                        .clone();
+                    Err(Halt::Stop(Box::new(WhnfStop::MissingTheoremBody {
+                        name,
+                        completed_steps: self.control.steps,
+                        completed_reductions: self.control.reductions,
+                    })))
+                }
                 crate::infer::InferenceOutcome::InternalFault { fault, .. } => {
                     Err(Halt::Fault(WhnfFault::KGateProofConversion {
                         at,
@@ -2443,24 +2754,22 @@ impl<'a, 'c> Reducer<'a, 'c> {
                 pending.extend(fields);
                 continue;
             }
-            match (self.node(&left)?, self.node(&right)?) {
-                (
-                    ExprNode::Apply {
-                        function: lf,
-                        argument: la,
-                    },
-                    ExprNode::Apply {
-                        function: rf,
-                        argument: ra,
-                    },
-                ) => {
-                    for (l, r) in [(*lf, *rf), (*la, *ra)] {
-                        Self::validate_child(left.root, l)?;
-                        Self::validate_child(right.root, r)?;
-                        pending.push((left.child(l), right.child(r)));
-                    }
-                }
-                _ => return Ok(false),
+            if !matches!(
+                (self.node(&left)?, self.node(&right)?),
+                (ExprNode::Apply { .. }, ExprNode::Apply { .. })
+            ) {
+                return Ok(false);
+            }
+            let (left_head, left_args) = self.peel_application(&left)?;
+            let (right_head, right_args) = self.peel_application(&right)?;
+            if left_args.is_empty()
+                || left_args.len() != right_args.len()
+                || !self.structural_cursors_equal(&left_head, &right_head)?
+            {
+                return Ok(false);
+            }
+            for (l, r) in left_args.into_iter().zip(right_args) {
+                pending.push((l, r));
             }
         }
         Ok(true)
@@ -2712,13 +3021,21 @@ impl<'a, 'c> Reducer<'a, 'c> {
         // `c.val + ('A'.val - 'a'.val)` with `c.val + 4294967264`: the walk spent
         // the whole 100,000,000-step budget, where the conversion passes the gate
         // in about 4,000 steps.
-        let gate_passes = self.structural_cursors_equal(&domain_cursor, &result_cursor)?
-            || self.k_constructor_types_convert(
+        let gate_passes = if self.structural_cursors_equal(&domain_cursor, &result_cursor)? {
+            true
+        } else {
+            match self.k_constructor_types_convert(
                 &domain_cursor.arena,
                 &result_cursor.arena,
                 current.root.index(),
-            )?
-            || self.k_constructor_types_equal(&domain_cursor, &result_cursor)?;
+            )? {
+                KGateConversion::Decided(equal) => equal,
+                KGateConversion::Reentrant => false,
+                KGateConversion::Undecided => {
+                    self.k_constructor_types_equal(&domain_cursor, &result_cursor)?
+                }
+            }
+        };
         if !gate_passes {
             return Ok(None);
         }
@@ -2764,6 +3081,79 @@ impl<'a, 'c> Reducer<'a, 'c> {
     /// fields (like PUnit), it simplifies directly to `mk params`. Any gate
     /// failure returns `Ok(None)` leaving the recursor major unchanged.
     #[allow(clippy::too_many_arguments)]
+    /// Fast O(spine) pre-check for `recursor_major_to_structure_constructor` without
+    /// building the reduced major spine or instantiating the recursor type's universes.
+    /// Returns `false` only when structure-eta is provably inapplicable.
+    fn recursor_major_may_be_structure(
+        &self,
+        recursor_type: &WireExpr,
+        major_index: usize,
+    ) -> bool {
+        let mut root = recursor_type.root();
+        for _ in 0..major_index {
+            let Some(ExprNode::Forall { body, .. }) = recursor_type.node(root) else {
+                return false;
+            };
+            if body.index() >= root.index() {
+                return true;
+            }
+            root = *body;
+        }
+        let Some(ExprNode::Forall { binder_type, .. }) = recursor_type.node(root) else {
+            return false;
+        };
+        if binder_type.index() >= root.index() {
+            return true;
+        }
+        let mut head = *binder_type;
+        loop {
+            match recursor_type.node(head) {
+                Some(ExprNode::Apply { function, .. }) if function.index() < head.index() => {
+                    head = *function;
+                }
+                Some(ExprNode::Metadata { expression, .. })
+                    if expression.index() < head.index() =>
+                {
+                    head = *expression;
+                }
+                Some(ExprNode::Constant { name, .. }) => {
+                    let Some(inductive_entry) = self.context.source.constants().find(name) else {
+                        return false;
+                    };
+                    let Some(inductive_metadata) = inductive_entry.inductive_metadata() else {
+                        return false;
+                    };
+                    if inductive_metadata.constructors().len() != 1
+                        || inductive_metadata.num_indices() != 0
+                        || inductive_metadata.is_recursive()
+                    {
+                        return false;
+                    }
+                    let mut ind_type_root = inductive_entry.type_().root();
+                    for _ in 0..inductive_metadata.num_parameters() {
+                        let Some(ExprNode::Forall { body, .. }) =
+                            inductive_entry.type_().node(ind_type_root)
+                        else {
+                            break;
+                        };
+                        ind_type_root = *body;
+                    }
+                    if let Some(ExprNode::Sort { level }) =
+                        inductive_entry.type_().node(ind_type_root)
+                        && matches!(inductive_entry.type_().level(*level), Some(LevelNode::Zero))
+                    {
+                        return false;
+                    }
+                    return true;
+                }
+                // A bound variable or other term could substitute to a structure after
+                // `instantiate_k_slots` — stay conservative and run the full path.
+                Some(ExprNode::Bound { .. }) => return true,
+                _ => return false,
+            }
+        }
+    }
+
     fn recursor_major_to_structure_constructor(
         &mut self,
         level_parameters: &[WireName],
@@ -3036,14 +3426,12 @@ impl<'a, 'c> Reducer<'a, 'c> {
         if predecessor.last() == Some(&0) {
             predecessor.pop();
         }
+        let nat_node = ExprNode::NatLiteral {
+            limbs_le: predecessor,
+        };
+        let nat_units = expression_owned_units(&nat_node);
         let root = composer
-            .push_expression_charged(
-                ExprNode::NatLiteral {
-                    limbs_le: predecessor,
-                },
-                major.root.index(),
-                None,
-            )
+            .push_expression_charged(nat_node, nat_units, major.root.index(), None)
             .map_err(|halt| composer.map_halt(halt))?;
         let term = composer.finish(root);
         Ok(Some((
@@ -3157,12 +3545,35 @@ impl<'a, 'c> Reducer<'a, 'c> {
         current: &Cursor,
         arguments: &mut VecDeque<Cursor>,
     ) -> Result<Option<RecursorStep>, Halt> {
-        let (name, levels) = match self.node(current)? {
-            ExprNode::Constant { name, levels } => (name.clone(), levels.clone()),
-            _ => return Ok(None),
-        };
-        let Some(entry) = self.context.source.constants().find(&name) else {
-            return Ok(None);
+        let (entry, levels) = {
+            let ExprNode::Constant { name, levels } = self.node(current)? else {
+                return Ok(None);
+            };
+            let Some(entry) = self
+                .constant_lookup
+                .find(self.context.source.constants(), name)
+            else {
+                return Ok(None);
+            };
+            let Some(metadata) = entry.recursor_metadata() else {
+                return Ok(None);
+            };
+            let parameter_count = usize::try_from(metadata.num_parameters()).unwrap_or(usize::MAX);
+            let Some(major_index) = parameter_count
+                .checked_add(usize::try_from(metadata.num_motives()).unwrap_or(usize::MAX))
+                .and_then(|value| {
+                    value.checked_add(usize::try_from(metadata.num_minors()).unwrap_or(usize::MAX))
+                })
+                .and_then(|value| {
+                    value.checked_add(usize::try_from(metadata.num_indices()).unwrap_or(usize::MAX))
+                })
+            else {
+                return Ok(None);
+            };
+            if arguments.len() <= major_index {
+                return Ok(None);
+            }
+            (entry, levels.clone())
         };
         let Some(metadata) = entry.recursor_metadata().cloned() else {
             return Ok(None);
@@ -3170,23 +3581,15 @@ impl<'a, 'c> Reducer<'a, 'c> {
         let level_parameters = entry.level_parameters().to_vec();
         let recursor_type = entry.type_().clone();
         let parameter_count = usize::try_from(metadata.num_parameters()).unwrap_or(usize::MAX);
-        let Some(major_index) = parameter_count
-            .checked_add(usize::try_from(metadata.num_motives()).unwrap_or(usize::MAX))
-            .and_then(|value| {
-                value.checked_add(usize::try_from(metadata.num_minors()).unwrap_or(usize::MAX))
-            })
-            .and_then(|value| {
-                value.checked_add(usize::try_from(metadata.num_indices()).unwrap_or(usize::MAX))
-            })
-        else {
-            return Ok(None);
-        };
-        if arguments.len() <= major_index {
-            return Ok(None);
-        }
+        let major_index = parameter_count
+            .saturating_add(usize::try_from(metadata.num_motives()).unwrap_or(usize::MAX))
+            .saturating_add(usize::try_from(metadata.num_minors()).unwrap_or(usize::MAX))
+            .saturating_add(usize::try_from(metadata.num_indices()).unwrap_or(usize::MAX));
         let mut major = arguments[major_index].clone();
-        if metadata.k()
-            && let Some(replacement) = self.recursor_major_to_nullary_constructor(
+        let mut k_gate_checked = false;
+        if metadata.k() && !self.major_is_constructor_application(&arguments[major_index])? {
+            k_gate_checked = true;
+            if let Some(replacement) = self.recursor_major_to_nullary_constructor(
                 &level_parameters,
                 &recursor_type,
                 current,
@@ -3194,9 +3597,9 @@ impl<'a, 'c> Reducer<'a, 'c> {
                 arguments,
                 major_index,
                 parameter_count,
-            )?
-        {
-            major = replacement;
+            )? {
+                major = replacement;
+            }
         }
         // Structure eta follows major normalization at the pin. In particular,
         // a let, beta redex, or definition may expose a String literal whose
@@ -3240,6 +3643,7 @@ impl<'a, 'c> Reducer<'a, 'c> {
             unfolded_bindings: self.unfolded_bindings.clone(),
             force_string_delta: self.force_string_delta,
             expanded_string_major: false,
+            k_gate_checked,
             progress: ProgressMark {
                 reductions: self.control.reductions,
                 delta_reductions: self.delta_reductions,
@@ -3371,7 +3775,7 @@ impl<'a, 'c> Reducer<'a, 'c> {
                     index: root.index(),
                 }))?;
             if let ExprNode::Free { name } = node {
-                let Some(&binding) = self.context.free_bindings.get(name) else {
+                let Some(binding) = self.context.find_free_binding(name) else {
                     return Ok(false);
                 };
                 if followed.insert(binding) {
@@ -3546,9 +3950,7 @@ impl<'a, 'c> Reducer<'a, 'c> {
                     body: *body,
                 })
             }
-            ExprNode::Free { name } => Ok(HeadAction::Free(
-                self.context.free_bindings.get(name).copied(),
-            )),
+            ExprNode::Free { name } => Ok(HeadAction::Free(self.context.find_free_binding(name))),
             ExprNode::Constant { .. } => Ok(HeadAction::Constant),
             ExprNode::Apply { .. } => Ok(HeadAction::Apply),
             ExprNode::Projection { expression, .. } => {
@@ -3589,7 +3991,17 @@ impl<'a, 'c> Reducer<'a, 'c> {
             WhnfInput::CopiedWithinBudget(arena) | WhnfInput::Copied(arena) => {
                 self.materialize_term(arena, root, WhnfPhase::Initial)?
             }
-            WhnfInput::Borrowed(term) => self.materialize_term(term, root, WhnfPhase::Initial)?,
+            WhnfInput::Compact(term)
+                if root == term.root()
+                    && term.is_compact()
+                    && copy_cannot_stop(term, self.control.budget.materialization) =>
+            {
+                self.control.step(root.index(), self.cancelled)?;
+                Cursor::closed(Arc::new(term.clone()), root)
+            }
+            WhnfInput::Compact(term) | WhnfInput::Borrowed(term) => {
+                self.materialize_term(term, root, WhnfPhase::Initial)?
+            }
         };
         self.entry = Some(Arc::clone(&current.arena));
         let (memo, bindings) = self.context.source.whnf_memo();
@@ -3639,7 +4051,15 @@ impl<'a, 'c> Reducer<'a, 'c> {
                 self.materialize_term(arena, root, WhnfPhase::Initial)?,
                 false,
             ),
-            WhnfInput::Borrowed(term) => (
+            WhnfInput::Compact(term)
+                if root == term.root()
+                    && term.is_compact()
+                    && copy_cannot_stop(term, self.control.budget.materialization) =>
+            {
+                self.control.step(root.index(), self.cancelled)?;
+                (Cursor::closed(Arc::new(term.clone()), root), true)
+            }
+            WhnfInput::Compact(term) | WhnfInput::Borrowed(term) => (
                 self.materialize_term(term, root, WhnfPhase::Initial)?,
                 false,
             ),
@@ -3724,7 +4144,17 @@ impl<'a, 'c> Reducer<'a, 'c> {
             WhnfInput::CopiedWithinBudget(arena) | WhnfInput::Copied(arena) => {
                 self.materialize_term(arena, root, WhnfPhase::Initial)?
             }
-            WhnfInput::Borrowed(term) => self.materialize_term(term, root, WhnfPhase::Initial)?,
+            WhnfInput::Compact(term)
+                if root == term.root()
+                    && term.is_compact()
+                    && copy_cannot_stop(term, self.control.budget.materialization) =>
+            {
+                self.control.step(root.index(), self.cancelled)?;
+                Cursor::closed(Arc::new(term.clone()), root)
+            }
+            WhnfInput::Compact(term) | WhnfInput::Borrowed(term) => {
+                self.materialize_term(term, root, WhnfPhase::Initial)?
+            }
         };
         self.entry = Some(Arc::clone(&current.arena));
         let (memo, bindings) = self.context.source.whnf_memo();
@@ -3837,15 +4267,16 @@ impl<'a, 'c> Reducer<'a, 'c> {
                 HeadAction::Metadata(expression) => {
                     self.control
                         .reduction(current.root.index(), self.cancelled)?;
-                    current = current.child(expression);
+                    current = current.into_child(expression);
                     continue;
                 }
                 HeadAction::Let { value, body } => {
                     self.control
                         .reduction(current.root.index(), self.cancelled)?;
                     self.control.step(body.index(), self.cancelled)?;
-                    let env = current.env.push(current.child(value).shared());
-                    current = Cursor::resolved(Arc::clone(&current.arena), body, env);
+                    let val_cursor = current.child(value).shared();
+                    let env = current.env.push_owned(val_cursor);
+                    current = Cursor::resolved(current.arena, body, env);
                     continue;
                 }
                 HeadAction::Free(Some(binding)) => {
@@ -3886,16 +4317,16 @@ impl<'a, 'c> Reducer<'a, 'c> {
                             DeltaMode::Eager | DeltaMode::EagerNat(_) => true,
                             DeltaMode::Disabled | DeltaMode::ProjCore => false,
                             DeltaMode::Once => self.delta_reductions == 0,
-                            DeltaMode::AbovePriority(floor) => {
-                                self.delta_reductions == 0
-                                    || (frames.is_empty()
-                                        && !self.is_nat_operation_head(
-                                            &current,
-                                            pending_arguments.len(),
-                                        )
-                                        && self
-                                            .current_constant_priority(&current)
-                                            .is_some_and(|priority| priority > floor))
+                            DeltaMode::AbbrevAndProj => {
+                                frames.is_empty()
+                                    && self.top_delta_unfolds < MAX_ABBREV_CHAIN_DELTAS
+                                    && self.constant_is_abbrev(&current)?
+                            }
+                            DeltaMode::OnceAndProj => {
+                                frames.is_empty()
+                                    && (self.top_delta_unfolds == 0
+                                        || (self.top_delta_unfolds < MAX_ABBREV_CHAIN_DELTAS
+                                            && self.constant_is_abbrev(&current)?))
                             }
                         };
                     if self.delta_mode.is_eager()
@@ -3906,13 +4337,25 @@ impl<'a, 'c> Reducer<'a, 'c> {
                         current = first;
                         continue;
                     }
-                    if may_unfold && let Some(unfolded) = self.unfold_definition(&current)? {
-                        if forced {
-                            self.force_string_delta = false;
+                    if may_unfold {
+                        let unfolded = self.unfold_definition(&current)?;
+                        if let Some(unfolded) = unfolded {
+                            if forced {
+                                self.force_string_delta = false;
+                            }
+                            self.delta_reductions = self.delta_reductions.saturating_add(1);
+                            if !forced
+                                && frames.is_empty()
+                                && matches!(
+                                    self.delta_mode,
+                                    DeltaMode::AbbrevAndProj | DeltaMode::OnceAndProj
+                                )
+                            {
+                                self.top_delta_unfolds = self.top_delta_unfolds.saturating_add(1);
+                            }
+                            current = unfolded;
+                            continue;
                         }
-                        self.delta_reductions = self.delta_reductions.saturating_add(1);
-                        current = unfolded;
-                        continue;
                     }
                     // A constant with a collected spine that did not delta-unfold
                     // may be a recursor: iota (KR-316) and the K corner
@@ -3933,35 +4376,36 @@ impl<'a, 'c> Reducer<'a, 'c> {
                         current = next;
                         continue;
                     }
-                    if !pending_arguments.is_empty()
-                        && let Some(step) =
-                            self.step_recursor_reduction(&current, &mut pending_arguments)?
-                    {
-                        match step {
-                            RecursorStep::Reduced(reduced) => {
-                                current = reduced.head;
-                                pending_arguments = reduced.args;
-                                continue;
-                            }
-                            RecursorStep::NormalizeMajor { frame, major } => {
-                                frames.push(ReductionFrame::Recursor(frame));
-                                self.delta_mode = self.delta_mode.eager_child();
-                                self.force_string_delta = false;
-                                current = major;
-                                continue;
+                    if !pending_arguments.is_empty() {
+                        let step =
+                            self.step_recursor_reduction(&current, &mut pending_arguments)?;
+                        if let Some(step) = step {
+                            match step {
+                                RecursorStep::Reduced(reduced) => {
+                                    current = reduced.head;
+                                    pending_arguments = reduced.args;
+                                    continue;
+                                }
+                                RecursorStep::NormalizeMajor { frame, major } => {
+                                    frames.push(ReductionFrame::Recursor(frame));
+                                    self.delta_mode = self.delta_mode.eager_child();
+                                    self.force_string_delta = false;
+                                    current = major;
+                                    continue;
+                                }
                             }
                         }
                     }
                 }
                 HeadAction::Apply => {
-                    let (head, mut arguments) = self.peel_application(&current)?;
-                    arguments.append(&mut pending_arguments);
-                    pending_arguments = arguments;
-                    current = head;
+                    current = self.peel_application_into(current, &mut pending_arguments)?;
                     continue;
                 }
                 HeadAction::Projection { expression } => {
-                    let proj_core = if self.delta_mode == DeltaMode::ProjCore {
+                    let proj_core = if matches!(
+                        self.delta_mode,
+                        DeltaMode::ProjCore | DeltaMode::AbbrevAndProj | DeltaMode::OnceAndProj
+                    ) {
                         let saved = Box::new(ProjCoreState {
                             delta_mode: self.delta_mode,
                             unfolded_bindings: self.unfolded_bindings.clone(),
@@ -4026,8 +4470,8 @@ impl<'a, 'c> Reducer<'a, 'c> {
                     };
                     Self::validate_child(current.root, body)?;
                     self.control.step(body.index(), self.cancelled)?;
-                    let env = current.env.push(argument);
-                    current = Cursor::resolved(Arc::clone(&current.arena), body, env);
+                    let env = current.env.push_owned(argument);
+                    current = Cursor::resolved(current.arena, body, env);
                 }
                 continue 'normalize;
             }
@@ -4039,7 +4483,8 @@ impl<'a, 'c> Reducer<'a, 'c> {
                 head: current,
                 args: std::mem::take(&mut pending_arguments),
             };
-            match self.resume(stuck, &mut frames)? {
+            let resumed = self.resume(stuck, &mut frames)?;
+            match resumed {
                 Resumed::Continue(next) => {
                     current = next.head;
                     pending_arguments = next.args;
@@ -4202,52 +4647,73 @@ impl<'a, 'c> Reducer<'a, 'c> {
                     )? {
                         return Ok(Resumed::Continue(reduced));
                     }
-                    // The K and structure-eta conversions read the major as
-                    // one term, from the spine.
-                    let reduced_major = self.build_spine(reduced_major)?;
-                    let original_major =
-                        std::mem::replace(&mut frame.arguments[frame.major_index], reduced_major);
-
-                    let mut alt_major = None;
-                    if !frame.expanded_string_major && frame.metadata.k() {
-                        if let Some(replacement) = self.recursor_major_to_nullary_constructor(
-                            &frame.level_parameters,
+                    let want_k_gate =
+                        !frame.expanded_string_major && frame.metadata.k() && !frame.k_gate_checked;
+                    let want_struct_eta = !want_k_gate
+                        && !frame.expanded_string_major
+                        && self.recursor_major_may_be_structure(
                             &frame.recursor_type,
-                            &frame.head,
-                            &frame.levels,
-                            &frame.arguments,
                             frame.major_index,
-                            frame.parameter_count,
-                        )? {
-                            alt_major = Some(replacement);
-                        }
-                    } else if !frame.expanded_string_major
-                        && let Some(replacement) = self.recursor_major_to_structure_constructor(
-                            &frame.level_parameters,
-                            &frame.recursor_type,
-                            &frame.head,
-                            &frame.levels,
-                            &frame.arguments,
-                            frame.major_index,
-                        )?
-                    {
-                        alt_major = Some(replacement);
-                    }
+                        );
+                    if want_k_gate || want_struct_eta {
+                        // The K and structure-eta conversions read the major as
+                        // one term, from the spine. Reuse the original cursor when
+                        // the normalized major stayed syntactically identical.
+                        let original = &frame.arguments[frame.major_index];
+                        let reduced_major_cursor = if original.env.is_empty()
+                            && Self::spine_is(&reduced_major, &original.arena, original.root)?
+                        {
+                            if !reduced_major.args.is_empty() {
+                                self.control
+                                    .step(reduced_major.head.root.index(), self.cancelled)?;
+                            }
+                            original.clone()
+                        } else {
+                            self.build_spine(reduced_major)?
+                        };
+                        let original_major = std::mem::replace(
+                            &mut frame.arguments[frame.major_index],
+                            reduced_major_cursor,
+                        );
 
-                    if let Some(alt_major) = alt_major {
-                        let (head, args) = self.peel_application(&alt_major)?;
-                        if let Some(reduced) = self.apply_recursor_rule(
-                            &frame.metadata,
-                            &frame.level_parameters,
-                            &frame.head,
-                            &frame.levels,
-                            &frame.arguments,
-                            frame.major_index,
-                            &Spine { head, args },
-                            frame.prefix,
-                        )? {
-                            return Ok(Resumed::Continue(reduced));
+                        let alt_major = if want_k_gate {
+                            self.recursor_major_to_nullary_constructor(
+                                &frame.level_parameters,
+                                &frame.recursor_type,
+                                &frame.head,
+                                &frame.levels,
+                                &frame.arguments,
+                                frame.major_index,
+                                frame.parameter_count,
+                            )?
+                        } else {
+                            self.recursor_major_to_structure_constructor(
+                                &frame.level_parameters,
+                                &frame.recursor_type,
+                                &frame.head,
+                                &frame.levels,
+                                &frame.arguments,
+                                frame.major_index,
+                            )?
+                        };
+
+                        if let Some(alt_major) = alt_major {
+                            let (head, args) = self.peel_application(&alt_major)?;
+                            if let Some(reduced) = self.apply_recursor_rule(
+                                &frame.metadata,
+                                &frame.level_parameters,
+                                &frame.head,
+                                &frame.levels,
+                                &frame.arguments,
+                                frame.major_index,
+                                &Spine { head, args },
+                                frame.prefix,
+                            )? {
+                                return Ok(Resumed::Continue(reduced));
+                            }
                         }
+
+                        frame.arguments[frame.major_index] = original_major;
                     }
 
                     // No rule fires: the application is stuck, and it is
@@ -4263,7 +4729,6 @@ impl<'a, 'c> Reducer<'a, 'c> {
                     // reported as progress (the budget still counts them):
                     // callers read a nonzero count as change, and would
                     // resubmit the same term forever.
-                    frame.arguments[frame.major_index] = original_major;
                     let mark = frame.progress;
                     self.discarded_reductions = mark
                         .discarded_reductions
@@ -4485,29 +4950,86 @@ impl<'c> Materialization<'c> {
     }
 }
 
-const DENSE_SOURCE_MAX_NODES: usize = 256;
+const DENSE_SOURCE_MAX_NODES: usize = 512;
 
 /// Per-source node/level translation table: dense `Vec` for small arenas,
 /// sparse `FastHashMap` for large arenas so copying a small subterm from a
 /// large proof arena never allocates and zeroes hundreds of kilobytes.
-enum SlotMap<T: Copy> {
-    Dense(Vec<Option<T>>),
+trait CompactSlot: Copy {
+    fn to_raw(self) -> Option<u32>;
+    fn from_raw(raw: u32) -> Option<Self>;
+}
+
+impl CompactSlot for ExprId {
+    #[inline]
+    fn to_raw(self) -> Option<u32> {
+        let idx = self.index();
+        (idx < u32::MAX as usize).then_some(idx as u32)
+    }
+
+    #[inline]
+    fn from_raw(raw: u32) -> Option<Self> {
+        (raw != u32::MAX)
+            .then(|| ExprId::from_index(raw as usize))
+            .flatten()
+    }
+}
+
+impl CompactSlot for LevelId {
+    #[inline]
+    fn to_raw(self) -> Option<u32> {
+        let idx = self.index();
+        (idx < u32::MAX as usize).then_some(idx as u32)
+    }
+
+    #[inline]
+    fn from_raw(raw: u32) -> Option<Self> {
+        (raw != u32::MAX)
+            .then(|| LevelId::from_index(raw as usize))
+            .flatten()
+    }
+}
+
+impl CompactSlot for u32 {
+    #[inline]
+    fn to_raw(self) -> Option<u32> {
+        (self != u32::MAX).then_some(self)
+    }
+
+    #[inline]
+    fn from_raw(raw: u32) -> Option<Self> {
+        (raw != u32::MAX).then_some(raw)
+    }
+}
+
+enum SlotMap<T: CompactSlot> {
+    Dense(Vec<u32>),
     Sparse(FastHashMap<usize, T>),
 }
 
-impl<T: Copy> SlotMap<T> {
+impl<T: CompactSlot> SlotMap<T> {
     fn for_len(len: usize) -> Self {
         if len <= DENSE_SOURCE_MAX_NODES {
-            Self::Dense(vec![None; len])
+            Self::Dense(Vec::new())
         } else {
             Self::Sparse(FastHashMap::default())
         }
     }
 
     #[inline]
+    fn ensure_dense(&mut self, max_index: usize) {
+        if let Self::Dense(slots) = self {
+            let needed = max_index.saturating_add(1);
+            if slots.len() < needed {
+                slots.resize(needed, u32::MAX);
+            }
+        }
+    }
+
+    #[inline]
     fn get(&self, index: usize) -> Option<T> {
         match self {
-            Self::Dense(slots) => slots.get(index).copied().flatten(),
+            Self::Dense(slots) => slots.get(index).copied().and_then(T::from_raw),
             Self::Sparse(map) => map.get(&index).copied(),
         }
     }
@@ -4516,8 +5038,20 @@ impl<T: Copy> SlotMap<T> {
     fn insert(&mut self, index: usize, value: T) {
         match self {
             Self::Dense(slots) => {
-                if let Some(slot) = slots.get_mut(index) {
-                    *slot = Some(value);
+                if let Some(raw) = value.to_raw() {
+                    if index >= slots.len() {
+                        slots.resize(index.saturating_add(1), u32::MAX);
+                    }
+                    slots[index] = raw;
+                } else {
+                    let mut map = FastHashMap::default();
+                    for (i, &r) in slots.iter().enumerate() {
+                        if let Some(v) = T::from_raw(r) {
+                            map.insert(i, v);
+                        }
+                    }
+                    map.insert(index, value);
+                    *self = Self::Sparse(map);
                 }
             }
             Self::Sparse(map) => {
@@ -4534,6 +5068,7 @@ struct Composer<'c> {
     outer_reductions: u64,
     levels: Vec<LevelNode>,
     expressions: Vec<ExprNode>,
+    emitted_owned_units: u64,
     sources: Vec<SourceCopy>,
     /// `sources` by arena address.
     source_lookup: FastHashMap<usize, usize>,
@@ -4541,7 +5076,12 @@ struct Composer<'c> {
     /// closure reached from two arguments is copied once.
     open_contexts: OpenContexts,
     open_memo: FastHashMap<OpenKey, ExprId>,
+    open_work: Vec<OpenWork>,
+    plain_work: Vec<(ExprId, bool)>,
+    level_work: Vec<(LevelId, bool)>,
+    loose_work: Vec<(ExprId, bool)>,
     enable_sharing: bool,
+    record_sharing: bool,
     shared_levels: sharing::Interned,
     shared_expressions: sharing::Interned,
 }
@@ -4552,8 +5092,9 @@ struct SourceCopy {
     expressions: SlotMap<ExprId>,
     /// Loose bound-variable range of each node reached by an environment copy:
     /// a node below that many binders is closed there, so its copy is the plain
-    /// one whatever the environment.
-    loose: FastHashMap<usize, u32>,
+    /// one whatever the environment. Lazily allocated only when an open closure
+    /// queries this source.
+    loose: Option<SlotMap<u32>>,
 }
 
 /// One node of an environment copy: `node` of `context`'s arena, at `depth`
@@ -4641,11 +5182,17 @@ impl<'c> Composer<'c> {
             outer_reductions,
             levels: Vec::new(),
             expressions: Vec::new(),
+            emitted_owned_units: 0,
             sources: Vec::new(),
             source_lookup: FastHashMap::default(),
             open_contexts: OpenContexts::default(),
             open_memo: FastHashMap::default(),
+            open_work: Vec::new(),
+            plain_work: Vec::new(),
+            level_work: Vec::new(),
+            loose_work: Vec::new(),
             enable_sharing: true,
+            record_sharing: true,
             shared_levels: sharing::Interned::default(),
             shared_expressions: sharing::Interned::default(),
         }
@@ -4653,6 +5200,7 @@ impl<'c> Composer<'c> {
 
     fn with_sharing(mut self, enable_sharing: bool) -> Self {
         self.enable_sharing = enable_sharing;
+        self.record_sharing = enable_sharing;
         self
     }
 
@@ -4707,15 +5255,21 @@ impl<'c> Composer<'c> {
         source: usize,
     ) -> Result<LevelId, ComposeHalt> {
         let hash = if self.enable_sharing {
-            let hash = sharing::fingerprint(&node);
-            if let Some(id) = self
-                .shared_levels
-                .find(hash, &node, &self.levels, source)
-                .and_then(LevelId::from_index)
-            {
-                return Ok(id);
+            let can_find = !self.shared_levels.is_empty();
+            if can_find || self.record_sharing {
+                let hash = sharing::fingerprint(&node);
+                if can_find
+                    && let Some(id) = self
+                        .shared_levels
+                        .find(hash, &node, &self.levels, source)
+                        .and_then(LevelId::from_index)
+                {
+                    return Ok(id);
+                }
+                self.record_sharing.then_some(hash)
+            } else {
+                None
             }
-            Some(hash)
         } else {
             None
         };
@@ -4730,6 +5284,9 @@ impl<'c> Composer<'c> {
                 completed_steps: self.control.steps,
             },
         ))?;
+        self.emitted_owned_units = self
+            .emitted_owned_units
+            .saturating_add(level_owned_units(&node));
         self.levels.push(node);
         if let Some(hash) = hash {
             self.shared_levels.record(hash, id.index(), source);
@@ -4742,13 +5299,14 @@ impl<'c> Composer<'c> {
         self.control
             .output(units, at)
             .map_err(|halt| self.map_halt(halt))?;
-        self.push_expression_charged(node, at, None)
+        self.push_expression_charged(node, units, at, None)
             .map_err(|halt| self.map_halt(halt))
     }
 
     fn push_expression_charged(
         &mut self,
         node: ExprNode,
+        units: u64,
         at: usize,
         source: Option<usize>,
     ) -> Result<ExprId, ComposeHalt> {
@@ -4758,15 +5316,21 @@ impl<'c> Composer<'c> {
         // The payload was charged before cloning, even on a sharing hit.
         let hash = if self.enable_sharing {
             if let Some(source_id) = source {
-                let hash = sharing::fingerprint(&node);
-                if let Some(id) = self
-                    .shared_expressions
-                    .find(hash, &node, &self.expressions, source_id)
-                    .and_then(ExprId::from_index)
-                {
-                    return Ok(id);
+                let can_find = !self.shared_expressions.is_empty();
+                if can_find || self.record_sharing {
+                    let hash = sharing::fingerprint(&node);
+                    if can_find
+                        && let Some(id) = self
+                            .shared_expressions
+                            .find(hash, &node, &self.expressions, source_id)
+                            .and_then(ExprId::from_index)
+                    {
+                        return Ok(id);
+                    }
+                    self.record_sharing.then_some((hash, source_id))
+                } else {
+                    None
                 }
-                Some((hash, source_id))
             } else {
                 None
             }
@@ -4784,6 +5348,7 @@ impl<'c> Composer<'c> {
                 completed_steps: self.control.steps,
             },
         ))?;
+        self.emitted_owned_units = self.emitted_owned_units.saturating_add(units);
         self.expressions.push(node);
         if let Some((hash, source_id)) = hash {
             self.shared_expressions.record(hash, id.index(), source_id);
@@ -4794,6 +5359,27 @@ impl<'c> Composer<'c> {
     fn source_index(&mut self, arena: &Arc<WireExpr>) -> usize {
         // Every source is held in `sources`, so its address stays unique here.
         let address = Arc::as_ptr(arena).addr();
+        if self.sources.len() <= 8 {
+            for (index, existing) in self.sources.iter().enumerate() {
+                if Arc::as_ptr(&existing.arena).addr() == address {
+                    return index;
+                }
+            }
+            let index = self.sources.len();
+            self.sources.push(SourceCopy {
+                arena: Arc::clone(arena),
+                levels: SlotMap::for_len(arena.levels().len()),
+                expressions: SlotMap::for_len(arena.nodes().len()),
+                loose: None,
+            });
+            if self.sources.len() > 8 {
+                for (i, existing) in self.sources.iter().enumerate() {
+                    self.source_lookup
+                        .insert(Arc::as_ptr(&existing.arena).addr(), i);
+                }
+            }
+            return index;
+        }
         if let Some(index) = self.source_lookup.get(&address) {
             return *index;
         }
@@ -4802,7 +5388,7 @@ impl<'c> Composer<'c> {
             arena: Arc::clone(arena),
             levels: SlotMap::for_len(arena.levels().len()),
             expressions: SlotMap::for_len(arena.nodes().len()),
-            loose: FastHashMap::default(),
+            loose: None,
         });
         self.source_lookup.insert(address, index);
         index
@@ -4811,52 +5397,74 @@ impl<'c> Composer<'c> {
     /// The loose bound-variable range of `root` in `source`: the least number
     /// of binders under which it is closed.
     fn loose_range(&mut self, source: usize, root: ExprId, input: usize) -> Result<u32, Halt> {
-        if let Some(range) = self.sources[source].loose.get(&root.index()) {
-            return Ok(*range);
+        if let Some(range) = self.sources[source]
+            .loose
+            .as_ref()
+            .and_then(|loose| loose.get(root.index()))
+        {
+            return Ok(range);
         }
         let arena = Arc::clone(&self.sources[source].arena);
-        let mut work = vec![(root, false)];
-        while let Some((id, built)) = work.pop() {
-            let index = id.index();
-            if self.sources[source].loose.contains_key(&index) {
-                continue;
-            }
-            let node = arena
-                .node(id)
-                .ok_or(Halt::Fault(WhnfFault::MissingExpression { input, index }))?;
-            let children = expression_children(node);
-            if !built {
-                self.control
-                    .step(index)
-                    .map_err(|halt| self.map_halt(halt))?;
-                work.push((id, true));
-                for (child, _) in children.into_iter().flatten() {
-                    if child.index() >= index {
-                        return Err(Halt::Fault(WhnfFault::NonBackwardExpressionReference {
-                            input,
-                            parent: index,
-                            child: child.index(),
-                        }));
-                    }
-                    work.push((child, false));
-                }
-                continue;
-            }
-            let loose = &self.sources[source].loose;
-            let mut range = match node {
-                ExprNode::Bound { index } => index.saturating_add(1),
-                _ => 0,
-            };
-            for (child, binders) in children.into_iter().flatten() {
-                let child_range = loose.get(&child.index()).copied().unwrap_or(0);
-                range = range.max(child_range.saturating_sub(binders));
-            }
-            self.sources[source].loose.insert(index, range);
+        if self.sources[source].loose.is_none() {
+            self.sources[source].loose = Some(SlotMap::for_len(arena.nodes().len()));
         }
+        let mut work = std::mem::take(&mut self.loose_work);
+        work.clear();
+        work.push((root, false));
+        let loop_res: Result<(), Halt> = (|| {
+            while let Some((id, built)) = work.pop() {
+                let index = id.index();
+                if self.sources[source]
+                    .loose
+                    .as_ref()
+                    .is_some_and(|loose| loose.get(index).is_some())
+                {
+                    continue;
+                }
+                let node = arena
+                    .node(id)
+                    .ok_or(Halt::Fault(WhnfFault::MissingExpression { input, index }))?;
+                let children = expression_children(node);
+                if !built {
+                    self.control
+                        .step(index)
+                        .map_err(|halt| self.map_halt(halt))?;
+                    work.push((id, true));
+                    for (child, _) in children.into_iter().flatten() {
+                        if child.index() >= index {
+                            return Err(Halt::Fault(WhnfFault::NonBackwardExpressionReference {
+                                input,
+                                parent: index,
+                                child: child.index(),
+                            }));
+                        }
+                        work.push((child, false));
+                    }
+                    continue;
+                }
+                let mut range = match node {
+                    ExprNode::Bound { index } => index.saturating_add(1),
+                    _ => 0,
+                };
+                if let Some(loose) = self.sources[source].loose.as_ref() {
+                    for (child, binders) in children.into_iter().flatten() {
+                        let child_range = loose.get(child.index()).unwrap_or(0);
+                        range = range.max(child_range.saturating_sub(binders));
+                    }
+                }
+                if let Some(loose) = self.sources[source].loose.as_mut() {
+                    loose.insert(index, range);
+                }
+            }
+            Ok(())
+        })();
+        work.clear();
+        self.loose_work = work;
+        loop_res?;
         Ok(self.sources[source]
             .loose
-            .get(&root.index())
-            .copied()
+            .as_ref()
+            .and_then(|loose| loose.get(root.index()))
             .unwrap_or(0))
     }
 
@@ -4868,7 +5476,11 @@ impl<'c> Composer<'c> {
     fn copy_open(&mut self, cursor: &Cursor, input: usize) -> Result<ExprId, Halt> {
         let mut contexts = std::mem::take(&mut self.open_contexts);
         let mut memo = std::mem::take(&mut self.open_memo);
-        let copied = self.copy_open_with(cursor, input, &mut contexts, &mut memo);
+        let mut work = std::mem::take(&mut self.open_work);
+        work.clear();
+        let copied = self.copy_open_with(cursor, input, &mut contexts, &mut memo, &mut work);
+        work.clear();
+        self.open_work = work;
         self.open_contexts = contexts;
         self.open_memo = memo;
         copied
@@ -4880,6 +5492,7 @@ impl<'c> Composer<'c> {
         input: usize,
         contexts: &mut OpenContexts,
         memo: &mut FastHashMap<OpenKey, ExprId>,
+        work: &mut Vec<OpenWork>,
     ) -> Result<ExprId, Halt> {
         let root = OpenKey {
             context: contexts.of(self.source_index(&cursor.arena), &cursor.env),
@@ -4887,14 +5500,14 @@ impl<'c> Composer<'c> {
             depth: 0,
             shift: 0,
         };
-        let mut work = vec![OpenWork::Visit(root)];
+        work.push(OpenWork::Visit(root));
         while let Some(item) = work.pop() {
             match item {
                 OpenWork::Visit(key) => {
                     if memo.contains_key(&key) {
                         continue;
                     }
-                    let (source, env) = contexts.list[key.context].clone();
+                    let source = contexts.list[key.context].0;
                     let id = ExprId::from_index(key.node).ok_or(Halt::Fault(
                         WhnfFault::MissingExpression {
                             input,
@@ -4904,28 +5517,32 @@ impl<'c> Composer<'c> {
                     if self.loose_range(source, id, input)? <= key.depth {
                         // Closed where it sits: the plain copy, shared by every
                         // environment and depth that reaches it.
-                        let arena = Arc::clone(&self.sources[source].arena);
-                        let copied = self.copy_plain(&Cursor::closed(arena, id), input)?;
+                        let copied = self.copy_plain_indexed(source, id, input)?;
                         memo.insert(key, copied);
                         continue;
                     }
                     self.control
                         .step(key.node)
                         .map_err(|halt| self.map_halt(halt))?;
-                    let arena = Arc::clone(&self.sources[source].arena);
-                    let node = arena
-                        .node(id)
-                        .ok_or(Halt::Fault(WhnfFault::MissingExpression {
+                    let node = self.sources[source].arena.node(id).ok_or(Halt::Fault(
+                        WhnfFault::MissingExpression {
                             input,
                             index: key.node,
-                        }))?;
+                        },
+                    ))?;
                     if let ExprNode::Bound { index } = node {
+                        let index = *index;
                         // Not closed here, so the index reaches past `depth`.
                         let outer = index.saturating_sub(key.depth);
-                        if let Some(value) = env.get(outer) {
+                        let env_len = contexts.list[key.context].1.len();
+                        let bound_value = contexts.list[key.context]
+                            .1
+                            .get(outer)
+                            .map(|value| (Arc::clone(&value.arena), value.root, value.env.clone()));
+                        if let Some((val_arena, val_root, val_env)) = bound_value {
                             let value = OpenKey {
-                                context: contexts.of(self.source_index(&value.arena), &value.env),
-                                node: value.root.index(),
+                                context: contexts.of(self.source_index(&val_arena), &val_env),
+                                node: val_root.index(),
                                 depth: 0,
                                 shift: key.shift.saturating_add(key.depth),
                             };
@@ -4933,7 +5550,7 @@ impl<'c> Composer<'c> {
                             work.push(OpenWork::Visit(value));
                             continue;
                         }
-                        let lowered = u64::from(outer) - u64::from(env.len())
+                        let lowered = u64::from(outer) - u64::from(env_len)
                             + u64::from(key.depth)
                             + u64::from(key.shift);
                         let index = u32::try_from(lowered).map_err(|_| {
@@ -4949,13 +5566,14 @@ impl<'c> Composer<'c> {
                             .output(1, key.node)
                             .map_err(|halt| self.map_halt(halt))?;
                         let copied = self
-                            .push_expression_charged(ExprNode::Bound { index }, key.node, None)
+                            .push_expression_charged(ExprNode::Bound { index }, 1, key.node, None)
                             .map_err(|halt| self.map_halt(halt))?;
                         memo.insert(key, copied);
                         continue;
                     }
+                    let children = expression_children(node);
                     work.push(OpenWork::Build(key));
-                    for (child, binders) in expression_children(node).into_iter().flatten() {
+                    for (child, binders) in children.into_iter().flatten() {
                         if child.index() >= key.node {
                             return Err(Halt::Fault(WhnfFault::NonBackwardExpressionReference {
                                 input,
@@ -4982,16 +5600,24 @@ impl<'c> Composer<'c> {
                 }
                 OpenWork::Build(key) => {
                     let source = contexts.list[key.context].0;
-                    let arena = Arc::clone(&self.sources[source].arena);
+                    let owned_units = {
+                        let node = ExprId::from_index(key.node)
+                            .and_then(|id| self.sources[source].arena.node(id))
+                            .ok_or(Halt::Fault(WhnfFault::MissingExpression {
+                                input,
+                                index: key.node,
+                            }))?;
+                        expression_owned_units(node)
+                    };
+                    self.control
+                        .output(owned_units, key.node)
+                        .map_err(|halt| self.map_halt(halt))?;
                     let node = ExprId::from_index(key.node)
-                        .and_then(|id| arena.node(id))
+                        .and_then(|id| self.sources[source].arena.node(id))
                         .ok_or(Halt::Fault(WhnfFault::MissingExpression {
                             input,
                             index: key.node,
                         }))?;
-                    self.control
-                        .output(expression_owned_units(node), key.node)
-                        .map_err(|halt| self.map_halt(halt))?;
                     let child = |child: &ExprId, binders: u32| -> Result<ExprId, Halt> {
                         memo.get(&OpenKey {
                             node: child.index(),
@@ -5070,8 +5696,9 @@ impl<'c> Composer<'c> {
                             }));
                         }
                     };
+                    let mapped_units = expression_owned_units(&mapped);
                     let copied = self
-                        .push_expression_charged(mapped, key.node, None)
+                        .push_expression_charged(mapped, mapped_units, key.node, None)
                         .map_err(|halt| self.map_halt(halt))?;
                     memo.insert(key, copied);
                 }
@@ -5094,8 +5721,24 @@ impl<'c> Composer<'c> {
         if let Some(mapped) = self.sources[source_index].levels.get(root.index()) {
             return Ok(mapped);
         }
+        self.sources[source_index].levels.ensure_dense(root.index());
+        let mut work = std::mem::take(&mut self.level_work);
+        work.clear();
+        let result = self.copy_level_root_with(source_index, root, input, &mut work);
+        work.clear();
+        self.level_work = work;
+        result
+    }
+
+    fn copy_level_root_with(
+        &mut self,
+        source_index: usize,
+        root: LevelId,
+        input: usize,
+        work: &mut Vec<(LevelId, bool)>,
+    ) -> Result<LevelId, Halt> {
         let source = Arc::clone(&self.sources[source_index].arena);
-        let mut work = vec![(root, false)];
+        work.push((root, false));
         while let Some((level_id, built)) = work.pop() {
             let index = level_id.index();
             if self.sources[source_index].levels.get(index).is_some() {
@@ -5119,7 +5762,13 @@ impl<'c> Composer<'c> {
                                 child: child.index(),
                             }));
                         }
-                        work.push((*child, false));
+                        if self.sources[source_index]
+                            .levels
+                            .get(child.index())
+                            .is_none()
+                        {
+                            work.push((*child, false));
+                        }
                     }
                     LevelNode::Max(left, right) | LevelNode::IMax(left, right) => {
                         for child in [right, left] {
@@ -5130,7 +5779,13 @@ impl<'c> Composer<'c> {
                                     child: child.index(),
                                 }));
                             }
-                            work.push((*child, false));
+                            if self.sources[source_index]
+                                .levels
+                                .get(child.index())
+                                .is_none()
+                            {
+                                work.push((*child, false));
+                            }
                         }
                     }
                     LevelNode::Zero | LevelNode::Parameter(_) | LevelNode::Meta(_) => {}
@@ -5178,7 +5833,19 @@ impl<'c> Composer<'c> {
 
     /// Copy a cursor's term into this arena with its environment substituted.
     fn copy_cursor(&mut self, cursor: &Cursor, input: usize) -> Result<ExprId, Halt> {
-        if cursor.env.is_empty() {
+        if cursor.env.is_empty()
+            || matches!(
+                cursor.arena.node(cursor.root),
+                Some(
+                    ExprNode::Free { .. }
+                        | ExprNode::Meta { .. }
+                        | ExprNode::Sort { .. }
+                        | ExprNode::Constant { .. }
+                        | ExprNode::NatLiteral { .. }
+                        | ExprNode::StringLiteral(_)
+                )
+            )
+        {
             return self.copy_plain(cursor, input);
         }
         self.copy_open(cursor, input)
@@ -5187,14 +5854,42 @@ impl<'c> Composer<'c> {
     /// Copy a subterm as written: loose indices stay as they are.
     fn copy_plain(&mut self, cursor: &Cursor, input: usize) -> Result<ExprId, Halt> {
         let source_index = self.source_index(&cursor.arena);
-        if let Some(mapped) = self.sources[source_index]
-            .expressions
-            .get(cursor.root.index())
-        {
+        self.copy_plain_indexed(source_index, cursor.root, input)
+    }
+
+    fn copy_plain_indexed(
+        &mut self,
+        source_index: usize,
+        root: ExprId,
+        input: usize,
+    ) -> Result<ExprId, Halt> {
+        if let Some(mapped) = self.sources[source_index].expressions.get(root.index()) {
             return Ok(mapped);
         }
+        if self.expressions.is_empty() {
+            self.expressions
+                .reserve(root.index().saturating_add(1).min(64));
+        }
+        self.sources[source_index]
+            .expressions
+            .ensure_dense(root.index());
+        let mut work = std::mem::take(&mut self.plain_work);
+        work.clear();
+        let result = self.copy_plain_indexed_with(source_index, root, input, &mut work);
+        work.clear();
+        self.plain_work = work;
+        result
+    }
+
+    fn copy_plain_indexed_with(
+        &mut self,
+        source_index: usize,
+        root: ExprId,
+        input: usize,
+        work: &mut Vec<(ExprId, bool)>,
+    ) -> Result<ExprId, Halt> {
         let source = Arc::clone(&self.sources[source_index].arena);
-        let mut work = vec![(cursor.root, false)];
+        work.push((root, false));
         while let Some((expression_id, built)) = work.pop() {
             let index = expression_id.index();
             if self.sources[source_index].expressions.get(index).is_some() {
@@ -5207,55 +5902,65 @@ impl<'c> Composer<'c> {
                 self.control
                     .step(index)
                     .map_err(|halt| self.map_halt(halt))?;
-                work.push((expression_id, true));
-                let mut push_child = |child: ExprId| -> Result<(), Halt> {
-                    if child.index() >= index {
-                        return Err(Halt::Fault(WhnfFault::NonBackwardExpressionReference {
-                            input,
-                            parent: index,
-                            child: child.index(),
-                        }));
-                    }
-                    work.push((child, false));
-                    Ok(())
-                };
-                match node {
-                    ExprNode::Apply { function, argument } => {
-                        push_child(*argument)?;
-                        push_child(*function)?;
-                    }
-                    ExprNode::Lambda {
-                        binder_type, body, ..
-                    }
-                    | ExprNode::Forall {
-                        binder_type, body, ..
-                    } => {
-                        push_child(*body)?;
-                        push_child(*binder_type)?;
-                    }
-                    ExprNode::Let {
-                        type_, value, body, ..
-                    } => {
-                        push_child(*body)?;
-                        push_child(*value)?;
-                        push_child(*type_)?;
-                    }
-                    ExprNode::Metadata { expression, .. }
-                    | ExprNode::Projection { expression, .. } => {
-                        push_child(*expression)?;
-                    }
+                let is_leaf = matches!(
+                    node,
                     ExprNode::Bound { .. }
-                    | ExprNode::Free { .. }
-                    | ExprNode::Meta { .. }
-                    | ExprNode::Sort { .. }
-                    | ExprNode::Constant { .. }
-                    | ExprNode::NatLiteral { .. }
-                    | ExprNode::StringLiteral(_) => {}
+                        | ExprNode::Free { .. }
+                        | ExprNode::Meta { .. }
+                        | ExprNode::Sort { .. }
+                        | ExprNode::Constant { .. }
+                        | ExprNode::NatLiteral { .. }
+                        | ExprNode::StringLiteral(_)
+                );
+                if !is_leaf {
+                    work.push((expression_id, true));
+                    let expr_map = &self.sources[source_index].expressions;
+                    let mut push_child = |child: ExprId| -> Result<(), Halt> {
+                        if child.index() >= index {
+                            return Err(Halt::Fault(WhnfFault::NonBackwardExpressionReference {
+                                input,
+                                parent: index,
+                                child: child.index(),
+                            }));
+                        }
+                        if expr_map.get(child.index()).is_none() {
+                            work.push((child, false));
+                        }
+                        Ok(())
+                    };
+                    match node {
+                        ExprNode::Apply { function, argument } => {
+                            push_child(*argument)?;
+                            push_child(*function)?;
+                        }
+                        ExprNode::Lambda {
+                            binder_type, body, ..
+                        }
+                        | ExprNode::Forall {
+                            binder_type, body, ..
+                        } => {
+                            push_child(*body)?;
+                            push_child(*binder_type)?;
+                        }
+                        ExprNode::Let {
+                            type_, value, body, ..
+                        } => {
+                            push_child(*body)?;
+                            push_child(*value)?;
+                            push_child(*type_)?;
+                        }
+                        ExprNode::Metadata { expression, .. }
+                        | ExprNode::Projection { expression, .. } => {
+                            push_child(*expression)?;
+                        }
+                        _ => {}
+                    }
+                    continue;
                 }
-                continue;
             }
+            let node_units = expression_owned_units(node);
             self.control
-                .output(expression_owned_units(node), index)
+                .output(node_units, index)
                 .map_err(|halt| self.map_halt(halt))?;
             let expression_mapping = &self.sources[source_index].expressions;
             let map_expr = |child| Self::prior_expression(expression_mapping, input, index, child);
@@ -5267,7 +5972,7 @@ impl<'c> Composer<'c> {
                     level: self.copy_level_root(source_index, *level, input)?,
                 },
                 ExprNode::Constant { name, levels } => {
-                    let mut mapped_levels = Vec::new();
+                    let mut mapped_levels = Vec::with_capacity(levels.len());
                     for level in levels {
                         mapped_levels.push(self.copy_level_root(source_index, *level, input)?);
                     }
@@ -5337,17 +6042,17 @@ impl<'c> Composer<'c> {
                 },
             };
             let id = self
-                .push_expression_charged(mapped, index, Some(source_index))
+                .push_expression_charged(mapped, node_units, index, Some(source_index))
                 .map_err(|halt| self.map_halt(halt))?;
             self.sources[source_index].expressions.insert(index, id);
         }
 
         self.sources[source_index]
             .expressions
-            .get(cursor.root.index())
+            .get(root.index())
             .ok_or(Halt::Fault(WhnfFault::MissingExpression {
                 input,
-                index: cursor.root.index(),
+                index: root.index(),
             }))
     }
 
@@ -5364,7 +6069,12 @@ impl<'c> Composer<'c> {
     }
 
     fn finish(self, root: ExprId) -> WireExpr {
-        WireExpr::from_parts(self.expressions, self.levels, root)
+        WireExpr::from_compact_parts_with_units(
+            self.expressions,
+            self.levels,
+            root,
+            self.emitted_owned_units,
+        )
     }
 
     fn finish_cursor(self, root: ExprId) -> Cursor {
@@ -5471,7 +6181,7 @@ pub(crate) fn whnf_comparand_proj_core_of_with(
         Err(Halt::Fault(fault)) => return WhnfCoreOutcome::InternalFault(fault),
     };
     let arena: &WireExpr = match input {
-        WhnfInput::Borrowed(term) => term,
+        WhnfInput::Borrowed(term) | WhnfInput::Compact(term) => term,
         WhnfInput::Copied(term) | WhnfInput::CopiedWithinBudget(term) => term,
     };
     match projection_may_reduce(arena, root, &prepared, &mut control, cancelled) {
@@ -5501,6 +6211,7 @@ pub(crate) fn whnf_comparand_proj_core_of_with(
         nat_progress: WhnfNatProgress::default(),
         nat_pow_cap: None,
         delta_reductions: 0,
+        top_delta_unfolds: 0,
         discarded_reductions: 0,
         discarded_delta_reductions: 0,
         has_auxiliary_work: false,
@@ -5513,6 +6224,7 @@ pub(crate) fn whnf_comparand_proj_core_of_with(
         keyed_thunks: FastHashMap::default(),
         entry: None,
         copied_result: false,
+        constant_lookup: crate::environment::ConstantLookupCache::default(),
     };
     match reducer.run_core_step(input, root) {
         Ok(outcome) => outcome,
@@ -5526,6 +6238,7 @@ pub(crate) fn whnf_comparand_proj_core_of_with(
 /// keeping `NatReductionScope::ClosedPair` so open Nat applications are never
 /// reduced by comparand normalization, and returning whether the output arena
 /// is this module's own copy (`WhnfInput::Copied`).
+#[allow(dead_code)]
 pub(crate) fn whnf_comparand_delta_step_of_with(
     input: WhnfInput<'_>,
     root: ExprId,
@@ -5544,15 +6257,11 @@ pub(crate) fn whnf_comparand_delta_step_of_with(
     )
 }
 
-/// Multi-step lazy delta catch-up (`DeltaMode::AbovePriority(floor)`) for a
-/// comparand whose head priority strictly exceeds the peer's priority `floor`:
-/// unfolds in-place on zero-copy `Cursor`s while top-level priority remains
-/// strictly above `floor`, materializing only once when priority reaches
-/// `<= floor` or a non-delta head.
-pub(crate) fn whnf_comparand_delta_above_of_with(
+/// Unfold consecutive top-level `Abbrev` constants and any exposed reducible
+/// top-level `Projection`s in one zero-copy `Cursor` pass (`DeltaMode::AbbrevAndProj`).
+pub(crate) fn whnf_comparand_delta_abbrev_of_with(
     input: WhnfInput<'_>,
     root: ExprId,
-    floor: (u8, u32),
     context: &WhnfContext,
     budget: WhnfBudget,
     cancelled: &mut dyn FnMut() -> bool,
@@ -5562,7 +6271,28 @@ pub(crate) fn whnf_comparand_delta_above_of_with(
         root,
         context,
         budget,
-        DeltaMode::AbovePriority(floor),
+        DeltaMode::AbbrevAndProj,
+        NatReductionScope::ClosedPair,
+        cancelled,
+    )
+}
+
+/// Unfold one top-level definition (e.g. `Regular`) and then collapse any
+/// immediately exposed `Abbrev` + reducible `Projection` tail in one pass
+/// (`DeltaMode::OnceAndProj`).
+pub(crate) fn whnf_comparand_delta_once_and_proj_of_with(
+    input: WhnfInput<'_>,
+    root: ExprId,
+    context: &WhnfContext,
+    budget: WhnfBudget,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> (WhnfOutcome, bool) {
+    whnf_input_at_mode_with(
+        input,
+        root,
+        context,
+        budget,
+        DeltaMode::OnceAndProj,
         NatReductionScope::ClosedPair,
         cancelled,
     )
@@ -5612,13 +6342,26 @@ fn whnf_at_mode_with(
 /// such an arena from its root reproduces it node for node, so `Reducer::run`
 /// takes it as is when the copy could not have stopped. `CopiedWithinBudget`
 /// additionally asserts that the arena was produced under the caller's exact
-/// `TermBudget`, skipping the O(N) `copy_cannot_stop` unit rescan. Only a flag
-/// this module returned may mark a term copied.
+/// `TermBudget`, skipping the O(N) `copy_cannot_stop` unit rescan. The copied
+/// arena must be a result flagged by this module or a direct output of
+/// `copy_subterm_with`, the same copier used for input materialization here.
 #[derive(Clone, Copy)]
 pub(crate) enum WhnfInput<'a> {
     Borrowed(&'a WireExpr),
+    Compact(&'a WireExpr),
+    #[cfg_attr(not(test), allow(dead_code))]
     Copied(&'a Arc<WireExpr>),
     CopiedWithinBudget(&'a Arc<WireExpr>),
+}
+
+impl<'a> WhnfInput<'a> {
+    pub(crate) fn from_term(term: &'a WireExpr) -> Self {
+        if term.is_compact() {
+            Self::Compact(term)
+        } else {
+            Self::Borrowed(term)
+        }
+    }
 }
 
 /// Whether copying `arena` from its root is sure to complete under `budget`.
@@ -5635,13 +6378,7 @@ fn copy_cannot_stop(arena: &WireExpr, budget: TermBudget) -> bool {
     if budget.max_output_units == u64::MAX {
         return true;
     }
-    let units = arena
-        .nodes()
-        .iter()
-        .map(expression_owned_units)
-        .chain(arena.levels().iter().map(level_owned_units))
-        .fold(0_u64, u64::saturating_add);
-    units <= budget.max_output_units
+    arena.owned_units() <= budget.max_output_units
 }
 
 /// The weak head normal form without delta (`whnf_core_at_with`), and whether
@@ -5737,12 +6474,17 @@ fn is_already_whnf_core(
             | ExprNode::NatLiteral { .. } => return Ok(true),
             ExprNode::StringLiteral(_) => return Ok(!inside_projection),
             ExprNode::Lambda { .. } => return Ok(arg_count == 0),
-            ExprNode::Free { name } => return Ok(!prepared.free_bindings.contains_key(name)),
+            ExprNode::Free { name } => return Ok(prepared.find_free_binding(name).is_none()),
             ExprNode::Constant { name, .. } => {
+                if !inside_projection && arg_count == 0 {
+                    return Ok(true);
+                }
+                if inside_projection && !prepared.source.projection_rules.is_empty() {
+                    return Ok(false);
+                }
                 let entry = prepared.source.constants().find(name);
                 if inside_projection
-                    && (!prepared.projection_rules.is_empty()
-                        || entry.is_none()
+                    && (entry.is_none()
                         || entry.is_some_and(|e| {
                             e.kind() == crate::environment::ConstantKind::Constructor
                         }))
@@ -5844,13 +6586,13 @@ fn projection_may_reduce(
             | ExprNode::NatLiteral { .. } => return Ok(false),
             ExprNode::StringLiteral(_) => return Ok(inside_projection),
             ExprNode::Lambda { .. } => return Ok(arg_count > 0),
-            ExprNode::Free { name } => return Ok(prepared.free_bindings.contains_key(name)),
+            ExprNode::Free { name } => return Ok(prepared.find_free_binding(name).is_some()),
             ExprNode::Metadata { .. } | ExprNode::Let { .. } => return Ok(true),
             ExprNode::Constant { name, .. } => {
                 if !inside_projection {
                     return Ok(false);
                 }
-                if !prepared.projection_rules.is_empty() {
+                if !prepared.source.projection_rules.is_empty() {
                     return Ok(true);
                 }
                 let Some(entry) = prepared.source.constants().find(name) else {
@@ -5905,7 +6647,7 @@ fn whnf_core_step_scoped_with(
         Err(Halt::Fault(fault)) => return WhnfCoreOutcome::InternalFault(fault),
     };
     let arena: &WireExpr = match input {
-        WhnfInput::Borrowed(term) => term,
+        WhnfInput::Borrowed(term) | WhnfInput::Compact(term) => term,
         WhnfInput::Copied(term) | WhnfInput::CopiedWithinBudget(term) => term,
     };
     match is_already_whnf_core(arena, root, &prepared, &mut control, cancelled) {
@@ -5935,6 +6677,7 @@ fn whnf_core_step_scoped_with(
         nat_progress: WhnfNatProgress::default(),
         nat_pow_cap: None,
         delta_reductions: 0,
+        top_delta_unfolds: 0,
         discarded_reductions: 0,
         discarded_delta_reductions: 0,
         has_auxiliary_work: false,
@@ -5947,6 +6690,7 @@ fn whnf_core_step_scoped_with(
         keyed_thunks: FastHashMap::default(),
         entry: None,
         copied_result: false,
+        constant_lookup: crate::environment::ConstantLookupCache::default(),
     };
     match reducer.run_core_step(input, root) {
         Ok(outcome) => outcome,
@@ -5988,6 +6732,7 @@ pub(crate) fn whnf_eager_nat_at_with(
         nat_progress: WhnfNatProgress::default(),
         nat_pow_cap: None,
         delta_reductions: 0,
+        top_delta_unfolds: 0,
         discarded_reductions: 0,
         discarded_delta_reductions: 0,
         has_auxiliary_work: false,
@@ -6000,8 +6745,9 @@ pub(crate) fn whnf_eager_nat_at_with(
         keyed_thunks: FastHashMap::default(),
         entry: None,
         copied_result: false,
+        constant_lookup: crate::environment::ConstantLookupCache::default(),
     };
-    match reducer.run_eager_nat(WhnfInput::Borrowed(term), root, numeric_budget) {
+    match reducer.run_eager_nat(WhnfInput::from_term(term), root, numeric_budget) {
         Ok(outcome) => outcome,
         Err(Halt::Refusal(refusal)) => WhnfEagerNatOutcome::Refused(refusal),
         Err(Halt::Stop(stop)) => WhnfEagerNatOutcome::Inconclusive(*stop),
@@ -6037,6 +6783,7 @@ fn whnf_input_at_mode_with(
         nat_progress: WhnfNatProgress::default(),
         nat_pow_cap: None,
         delta_reductions: 0,
+        top_delta_unfolds: 0,
         discarded_reductions: 0,
         discarded_delta_reductions: 0,
         has_auxiliary_work: false,
@@ -6049,6 +6796,7 @@ fn whnf_input_at_mode_with(
         keyed_thunks: FastHashMap::default(),
         entry: None,
         copied_result: false,
+        constant_lookup: crate::environment::ConstantLookupCache::default(),
     };
     match reducer.run(input, root) {
         Ok((result, copied)) => (outcome(Ok(result)), copied),
@@ -6344,5 +7092,936 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn k_gate_conversion_distinguishes_decided_not_equal_from_undecided_and_reentrant() {
+        let mut nodes_l = Vec::new();
+        let zero = LevelId::from_index(0).expect("small level");
+        let sort0 = push(&mut nodes_l, ExprNode::Sort { level: zero });
+        let sort0_expr = Arc::new(WireExpr::from_parts(nodes_l, vec![LevelNode::Zero], sort0));
+
+        let mut nodes_r = Vec::new();
+        let one = LevelId::from_index(1).expect("small level");
+        let sort1 = push(&mut nodes_r, ExprNode::Sort { level: one });
+        let sort1_expr = Arc::new(WireExpr::from_parts(
+            nodes_r,
+            vec![LevelNode::Zero, LevelNode::Succ(zero)],
+            sort1,
+        ));
+
+        let mut app_l_nodes = Vec::new();
+        let f_l = push(&mut app_l_nodes, ExprNode::Free { name: text("f") });
+        let a_l = push(&mut app_l_nodes, ExprNode::Free { name: text("a") });
+        let fa = push(
+            &mut app_l_nodes,
+            ExprNode::Apply {
+                function: f_l,
+                argument: a_l,
+            },
+        );
+        let fa_expr = Arc::new(WireExpr::from_parts(app_l_nodes, Vec::new(), fa));
+
+        let mut app_r_nodes = Vec::new();
+        let f_r = push(&mut app_r_nodes, ExprNode::Free { name: text("f") });
+        let b_r = push(&mut app_r_nodes, ExprNode::Free { name: text("b") });
+        let fb = push(
+            &mut app_r_nodes,
+            ExprNode::Apply {
+                function: f_r,
+                argument: b_r,
+            },
+        );
+        let fb_expr = Arc::new(WireExpr::from_parts(app_r_nodes, Vec::new(), fb));
+
+        let context = WhnfContext::default();
+        let run_once = |left: &Arc<WireExpr>, right: &Arc<WireExpr>| {
+            let mut cancelled = || false;
+            let mut control = Control::new(WhnfBudget::unlimited());
+            let prepared = match PreparedContext::prepare(&context, &mut control, &mut cancelled) {
+                Ok(prepared) => prepared,
+                Err(halt) => panic!("prepare halted: {:?}", outcome(Err(halt))),
+            };
+            let mut reducer = Reducer {
+                context: prepared,
+                control,
+                cancelled: &mut cancelled,
+                unfolded_bindings: BTreeSet::new(),
+                acyclic_bindings: BTreeSet::new(),
+                delta_mode: DeltaMode::Eager,
+                head_nat: NatReductionScope::WhnfHead,
+                numeric_budget: None,
+                nat_progress: WhnfNatProgress::default(),
+                nat_pow_cap: None,
+                delta_reductions: 0,
+                top_delta_unfolds: 0,
+                discarded_reductions: 0,
+                discarded_delta_reductions: 0,
+                has_auxiliary_work: false,
+                string_progress: StringExpansionProgress::default(),
+                force_string_delta: false,
+                skip_nat: false,
+                facts: FastHashMap::default(),
+                string_expansions: FastHashMap::default(),
+                bodies: FastHashMap::default(),
+                keyed_thunks: FastHashMap::default(),
+                entry: None,
+                copied_result: false,
+                constant_lookup: crate::environment::ConstantLookupCache::default(),
+            };
+            match reducer.k_constructor_types_convert(left, right, 0) {
+                Ok(verdict) => verdict,
+                Err(halt) => panic!("gate conversion halted: {:?}", outcome(Err(halt))),
+            }
+        };
+
+        // Cold and memoized NotEqual both return Decided(false), never falling
+        // through to the eager walk.
+        assert_eq!(
+            run_once(&sort0_expr, &sort1_expr),
+            KGateConversion::Decided(false)
+        );
+        assert_eq!(
+            run_once(&sort0_expr, &sort1_expr),
+            KGateConversion::Decided(false)
+        );
+        // Nested mismatch under a free head defers to Undecided.
+        assert_eq!(run_once(&fa_expr, &fb_expr), KGateConversion::Undecided);
+        // Re-entrant conversion reports Reentrant so nested gates stay structural.
+        K_GATE_CONVERTING.with(|flag| flag.set(true));
+        let reentrant = run_once(&fa_expr, &fb_expr);
+        K_GATE_CONVERTING.with(|flag| flag.set(false));
+        assert_eq!(reentrant, KGateConversion::Reentrant);
+    }
+
+    #[test]
+    fn k_gate_decided_not_equal_with_reductions_marks_auxiliary_work() {
+        // `(fun _ => Prop) a` vs `(fun _ => Type) a`: def_eq performs beta
+        // reductions before deciding NotEqual. Both cold and memoized gate
+        // calls must mark `has_auxiliary_work` when adding those reductions so
+        // callers never mistake auxiliary gate work for real progress on a
+        // stuck recursor.
+        let make_beta_sort = |succ: bool| {
+            let mut nodes = Vec::new();
+            let levels = if succ {
+                vec![
+                    LevelNode::Zero,
+                    LevelNode::Succ(LevelId::from_index(0).expect("lvl 0")),
+                ]
+            } else {
+                vec![LevelNode::Zero]
+            };
+            let lvl = LevelId::from_index(usize::from(succ)).expect("small level");
+            let body = push(&mut nodes, ExprNode::Sort { level: lvl });
+            let domain = push(&mut nodes, ExprNode::Free { name: text("A") });
+            let lam = push(
+                &mut nodes,
+                ExprNode::Lambda {
+                    binder_name: text("x"),
+                    binder_type: domain,
+                    body,
+                    style: BinderStyle::Default,
+                },
+            );
+            let arg = push(&mut nodes, ExprNode::Free { name: text("a") });
+            let app = push(
+                &mut nodes,
+                ExprNode::Apply {
+                    function: lam,
+                    argument: arg,
+                },
+            );
+            Arc::new(WireExpr::from_parts(nodes, levels, app))
+        };
+
+        let left = make_beta_sort(false);
+        let right = make_beta_sort(true);
+        let context = WhnfContext::default();
+
+        for pass in ["cold", "memoized"] {
+            let mut cancelled = || false;
+            let mut control = Control::new(WhnfBudget::unlimited());
+            let prepared = match PreparedContext::prepare(&context, &mut control, &mut cancelled) {
+                Ok(prepared) => prepared,
+                Err(halt) => panic!("prepare halted ({pass}): {:?}", outcome(Err(halt))),
+            };
+            let mut reducer = Reducer {
+                context: prepared,
+                control,
+                cancelled: &mut cancelled,
+                unfolded_bindings: BTreeSet::new(),
+                acyclic_bindings: BTreeSet::new(),
+                delta_mode: DeltaMode::Eager,
+                head_nat: NatReductionScope::WhnfHead,
+                numeric_budget: None,
+                nat_progress: WhnfNatProgress::default(),
+                nat_pow_cap: None,
+                delta_reductions: 0,
+                top_delta_unfolds: 0,
+                discarded_reductions: 0,
+                discarded_delta_reductions: 0,
+                has_auxiliary_work: false,
+                string_progress: StringExpansionProgress::default(),
+                force_string_delta: false,
+                skip_nat: false,
+                facts: FastHashMap::default(),
+                string_expansions: FastHashMap::default(),
+                bodies: FastHashMap::default(),
+                keyed_thunks: FastHashMap::default(),
+                entry: None,
+                copied_result: false,
+                constant_lookup: crate::environment::ConstantLookupCache::default(),
+            };
+            let verdict = match reducer.k_constructor_types_convert(&left, &right, 0) {
+                Ok(verdict) => verdict,
+                Err(halt) => panic!("gate conversion halted ({pass}): {:?}", outcome(Err(halt))),
+            };
+            assert_eq!(verdict, KGateConversion::Decided(false), "{pass}");
+            assert!(
+                reducer.control.reductions > 0,
+                "expected beta reductions in K gate ({pass})"
+            );
+            assert!(
+                reducer.has_auxiliary_work,
+                "K gate reductions must mark has_auxiliary_work ({pass})"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_stuck_k_recursor_chain_and_spine_stay_bounded() {
+        use crate::environment::{
+            ConstantEntry, ConstantKind, ConstantSafety, ConstructorDeclaration, EnvironmentBudget,
+            EnvironmentOutcome, InductiveDeclaration, RecursorRule, ReducibilityHint,
+        };
+
+        let eq_name = text("EqK");
+        let refl_name = WireName::from_parts(vec![
+            NamePart::Text("EqK".to_owned()),
+            NamePart::Text("refl".to_owned()),
+        ]);
+        let rec_name = WireName::from_parts(vec![
+            NamePart::Text("EqK".to_owned()),
+            NamePart::Text("rec".to_owned()),
+        ]);
+        let wrap_name = text("wrapK");
+
+        let sort_zero = || {
+            let mut n = Vec::new();
+            let root = push(
+                &mut n,
+                ExprNode::Sort {
+                    level: LevelId::from_index(0).expect("lvl 0"),
+                },
+            );
+            WireExpr::from_parts(n, vec![LevelNode::Zero], root)
+        };
+        let sort_one = || {
+            let mut n = Vec::new();
+            let root = push(
+                &mut n,
+                ExprNode::Sort {
+                    level: LevelId::from_index(1).expect("lvl 1"),
+                },
+            );
+            WireExpr::from_parts(
+                n,
+                vec![
+                    LevelNode::Zero,
+                    LevelNode::Succ(LevelId::from_index(0).expect("lvl 0")),
+                ],
+                root,
+            )
+        };
+
+        // EqK : (A : Type) -> (a : A) -> (b : A) -> Prop
+        // EqK.refl : (A : Type) -> (a : A) -> EqK A a a
+        let refl_type = {
+            let mut n = Vec::new();
+            let levels = vec![
+                LevelNode::Zero,
+                LevelNode::Succ(LevelId::from_index(0).expect("lvl 0")),
+            ];
+            let s1 = push(
+                &mut n,
+                ExprNode::Sort {
+                    level: LevelId::from_index(1).expect("lvl 1"),
+                },
+            );
+            let b0 = push(&mut n, ExprNode::Bound { index: 0 });
+            let b1 = push(&mut n, ExprNode::Bound { index: 1 });
+            let eqc = push(
+                &mut n,
+                ExprNode::Constant {
+                    name: eq_name.clone(),
+                    levels: Vec::new(),
+                },
+            );
+            let e1 = push(
+                &mut n,
+                ExprNode::Apply {
+                    function: eqc,
+                    argument: b1,
+                },
+            );
+            let e2 = push(
+                &mut n,
+                ExprNode::Apply {
+                    function: e1,
+                    argument: b0,
+                },
+            );
+            let e3 = push(
+                &mut n,
+                ExprNode::Apply {
+                    function: e2,
+                    argument: b0,
+                },
+            );
+            let f_a = push(
+                &mut n,
+                ExprNode::Forall {
+                    binder_name: text("a"),
+                    binder_type: b0,
+                    body: e3,
+                    style: BinderStyle::Default,
+                },
+            );
+            let f_ty = push(
+                &mut n,
+                ExprNode::Forall {
+                    binder_name: text("A"),
+                    binder_type: s1,
+                    body: f_a,
+                    style: BinderStyle::Default,
+                },
+            );
+            WireExpr::from_parts(n, levels, f_ty)
+        };
+
+        // EqK.rec : (A : Type) -> (a : A) -> (motive : Type) -> (minor : Type)
+        //           -> (b : A) -> (h : EqK A a b) -> Type
+        let rec_type = {
+            let mut n = Vec::new();
+            let levels = vec![
+                LevelNode::Zero,
+                LevelNode::Succ(LevelId::from_index(0).expect("lvl 0")),
+            ];
+            let s1 = push(
+                &mut n,
+                ExprNode::Sort {
+                    level: LevelId::from_index(1).expect("lvl 1"),
+                },
+            );
+            let b0 = push(&mut n, ExprNode::Bound { index: 0 });
+            let b3 = push(&mut n, ExprNode::Bound { index: 3 });
+            let b4 = push(&mut n, ExprNode::Bound { index: 4 });
+            let eqc = push(
+                &mut n,
+                ExprNode::Constant {
+                    name: eq_name.clone(),
+                    levels: Vec::new(),
+                },
+            );
+            let e1 = push(
+                &mut n,
+                ExprNode::Apply {
+                    function: eqc,
+                    argument: b4,
+                },
+            );
+            let e2 = push(
+                &mut n,
+                ExprNode::Apply {
+                    function: e1,
+                    argument: b3,
+                },
+            );
+            let eq_a_b = push(
+                &mut n,
+                ExprNode::Apply {
+                    function: e2,
+                    argument: b0,
+                },
+            );
+            let f_h = push(
+                &mut n,
+                ExprNode::Forall {
+                    binder_name: text("h"),
+                    binder_type: eq_a_b,
+                    body: s1,
+                    style: BinderStyle::Default,
+                },
+            );
+            let f_b = push(
+                &mut n,
+                ExprNode::Forall {
+                    binder_name: text("b"),
+                    binder_type: b3,
+                    body: f_h,
+                    style: BinderStyle::Default,
+                },
+            );
+            let f_min = push(
+                &mut n,
+                ExprNode::Forall {
+                    binder_name: text("minor"),
+                    binder_type: s1,
+                    body: f_b,
+                    style: BinderStyle::Default,
+                },
+            );
+            let f_mot = push(
+                &mut n,
+                ExprNode::Forall {
+                    binder_name: text("motive"),
+                    binder_type: s1,
+                    body: f_min,
+                    style: BinderStyle::Default,
+                },
+            );
+            let f_a = push(
+                &mut n,
+                ExprNode::Forall {
+                    binder_name: text("a"),
+                    binder_type: b0,
+                    body: f_mot,
+                    style: BinderStyle::Default,
+                },
+            );
+            let f_ty = push(
+                &mut n,
+                ExprNode::Forall {
+                    binder_name: text("A"),
+                    binder_type: s1,
+                    body: f_a,
+                    style: BinderStyle::Default,
+                },
+            );
+            WireExpr::from_parts(n, levels, f_ty)
+        };
+
+        // rhs of EqK.refl rule: fun A a motive minor => minor
+        let rule_rhs = {
+            let mut n = Vec::new();
+            let levels = vec![
+                LevelNode::Zero,
+                LevelNode::Succ(LevelId::from_index(0).expect("lvl 0")),
+            ];
+            let s1 = push(
+                &mut n,
+                ExprNode::Sort {
+                    level: LevelId::from_index(1).expect("lvl 1"),
+                },
+            );
+            let b0 = push(&mut n, ExprNode::Bound { index: 0 });
+            let l4 = push(
+                &mut n,
+                ExprNode::Lambda {
+                    binder_name: text("minor"),
+                    binder_type: s1,
+                    body: b0,
+                    style: BinderStyle::Default,
+                },
+            );
+            let l3 = push(
+                &mut n,
+                ExprNode::Lambda {
+                    binder_name: text("motive"),
+                    binder_type: s1,
+                    body: l4,
+                    style: BinderStyle::Default,
+                },
+            );
+            let l2 = push(
+                &mut n,
+                ExprNode::Lambda {
+                    binder_name: text("a"),
+                    binder_type: s1,
+                    body: l3,
+                    style: BinderStyle::Default,
+                },
+            );
+            let l1 = push(
+                &mut n,
+                ExprNode::Lambda {
+                    binder_name: text("A"),
+                    binder_type: s1,
+                    body: l2,
+                    style: BinderStyle::Default,
+                },
+            );
+            WireExpr::from_parts(n, levels, l1)
+        };
+
+        // wrapK := fun x => x
+        let wrap_val = {
+            let mut n = Vec::new();
+            let s1 = push(
+                &mut n,
+                ExprNode::Sort {
+                    level: LevelId::from_index(0).expect("lvl 0"),
+                },
+            );
+            let b0 = push(&mut n, ExprNode::Bound { index: 0 });
+            let lam = push(
+                &mut n,
+                ExprNode::Lambda {
+                    binder_name: text("x"),
+                    binder_type: s1,
+                    body: b0,
+                    style: BinderStyle::Default,
+                },
+            );
+            WireExpr::from_parts(n, vec![LevelNode::Zero], lam)
+        };
+
+        let EnvironmentOutcome::Complete {
+            environment: env, ..
+        } = ConstantEnvironment::build(
+            vec![
+                ConstantEntry::new(
+                    eq_name.clone(),
+                    ConstantDeclaration::inductive(
+                        Vec::new(),
+                        sort_zero(),
+                        ConstantSafety::Safe,
+                        InductiveDeclaration::new(
+                            2,
+                            1,
+                            vec![eq_name.clone()],
+                            vec![refl_name.clone()],
+                            0,
+                            false,
+                            false,
+                        ),
+                    ),
+                ),
+                ConstantEntry::new(
+                    refl_name.clone(),
+                    ConstantDeclaration::constructor(
+                        Vec::new(),
+                        refl_type,
+                        ConstantSafety::Safe,
+                        ConstructorDeclaration::new(eq_name.clone(), 0, 2, 0),
+                    ),
+                ),
+                ConstantEntry::new(
+                    rec_name.clone(),
+                    ConstantDeclaration::recursor(
+                        Vec::new(),
+                        rec_type,
+                        ConstantSafety::Safe,
+                        RecursorDeclaration::new(
+                            vec![eq_name],
+                            2,
+                            1,
+                            1,
+                            1,
+                            vec![RecursorRule::new(refl_name, 0, rule_rhs)],
+                            true,
+                        ),
+                    ),
+                ),
+                ConstantEntry::new(
+                    wrap_name.clone(),
+                    ConstantDeclaration::definition(
+                        Vec::new(),
+                        sort_one(),
+                        ConstantSafety::Safe,
+                        DefinitionBody::new(
+                            wrap_val,
+                            ReducibilityHint::Regular(1),
+                            DefinitionSafety::Safe,
+                            Vec::new(),
+                        ),
+                    ),
+                ),
+                ConstantEntry::new(
+                    text("MinorOk"),
+                    ConstantDeclaration::header(
+                        Vec::new(),
+                        sort_one(),
+                        ConstantKind::Axiom,
+                        ConstantSafety::Safe,
+                    ),
+                ),
+            ],
+            EnvironmentBudget::unlimited(),
+        )
+        else {
+            panic!("valid test env");
+        };
+
+        // Build a depth-5 nested tower of stuck EqK.rec casts where each outer
+        // cast's left endpoint is an application spine headed by the inner cast
+        // (`inner_cast x0 .. x5` vs `wrapK g x0 .. x5`). Without spine peeling
+        // and post-major K-gate deduplication, each level normalizes all 6
+        // prefixes of the inner cast twice (before and after normalizing its
+        // major), blowing up exponentially as ~(2 * 6)^depth.
+        let build_cast_tower = |depth: usize, equal_endpoints: bool| {
+            let mut n = Vec::new();
+            let ty_a = push(&mut n, ExprNode::Free { name: text("A") });
+            let motive = push(&mut n, ExprNode::Free { name: text("M") });
+            let minor = push(
+                &mut n,
+                ExprNode::Constant {
+                    name: text("MinorOk"),
+                    levels: Vec::new(),
+                },
+            );
+            let rec_c = push(
+                &mut n,
+                ExprNode::Constant {
+                    name: rec_name.clone(),
+                    levels: Vec::new(),
+                },
+            );
+            let wrap_c = push(
+                &mut n,
+                ExprNode::Constant {
+                    name: wrap_name.clone(),
+                    levels: Vec::new(),
+                },
+            );
+            let head_f = push(&mut n, ExprNode::Free { name: text("f") });
+            let head_g = push(&mut n, ExprNode::Free { name: text("g") });
+            let mut args = Vec::new();
+            for idx in 0..6 {
+                args.push(push(
+                    &mut n,
+                    ExprNode::Free {
+                        name: text(&format!("x{idx}")),
+                    },
+                ));
+            }
+            let mut cur_lhs_head = push(
+                &mut n,
+                ExprNode::Apply {
+                    function: wrap_c,
+                    argument: head_f,
+                },
+            );
+            let mut cur_cast = cur_lhs_head;
+            for level in 0..depth {
+                let mut lhs = cur_lhs_head;
+                let mut rhs = push(
+                    &mut n,
+                    ExprNode::Apply {
+                        function: wrap_c,
+                        argument: if equal_endpoints { head_f } else { head_g },
+                    },
+                );
+                for &arg in &args {
+                    lhs = push(
+                        &mut n,
+                        ExprNode::Apply {
+                            function: lhs,
+                            argument: arg,
+                        },
+                    );
+                    rhs = push(
+                        &mut n,
+                        ExprNode::Apply {
+                            function: rhs,
+                            argument: arg,
+                        },
+                    );
+                }
+                let major = push(
+                    &mut n,
+                    ExprNode::Free {
+                        name: text(&format!("h{level}")),
+                    },
+                );
+                let mut cast = rec_c;
+                for arg in [ty_a, lhs, motive, minor, rhs, major] {
+                    cast = push(
+                        &mut n,
+                        ExprNode::Apply {
+                            function: cast,
+                            argument: arg,
+                        },
+                    );
+                }
+                cur_cast = cast;
+                cur_lhs_head = cast;
+            }
+            WireExpr::from_parts(n, Vec::new(), cur_cast)
+        };
+
+        let stuck_tower = build_cast_tower(5, false);
+        let context = WhnfContext::new(Vec::new(), Vec::new(), env);
+        let budget = WhnfBudget::new(50_000, 50_000, TermBudget::unlimited());
+        let WhnfOutcome::Complete(stuck_result) = whnf(&stuck_tower, &context, budget) else {
+            panic!("nested stuck K-recursor tower must finish well inside 50,000 steps");
+        };
+        assert!(
+            matches!(
+                stuck_result.term.node(stuck_result.term.root()),
+                Some(ExprNode::Apply { .. })
+            ),
+            "unequal endpoints must keep the tower stuck"
+        );
+        // Positive control: equal endpoints still pass the K gate and reduce to MinorOk.
+        let valid_cast = build_cast_tower(1, true);
+        let WhnfOutcome::Complete(valid_result) = whnf(&valid_cast, &context, budget) else {
+            panic!("equal-endpoint K-recursor must reduce");
+        };
+        assert_eq!(
+            valid_result.term.node(valid_result.term.root()),
+            Some(&ExprNode::Constant {
+                name: text("MinorOk"),
+                levels: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn header_only_theorem_returns_missing_theorem_body_and_reduces_after_hydration() {
+        use crate::environment::{ConstantEntry, EnvironmentBudget, EnvironmentOutcome};
+
+        let thm_name = text("HeaderThm");
+        let target_name = text("TargetWitness");
+        let prop = WireExpr::from_parts(
+            vec![ExprNode::Sort {
+                level: LevelId::ZERO,
+            }],
+            vec![LevelNode::Zero],
+            ExprId::ZERO,
+        );
+        let witness = WireExpr::from_parts(
+            vec![ExprNode::Constant {
+                name: target_name.clone(),
+                levels: Vec::new(),
+            }],
+            Vec::new(),
+            ExprId::ZERO,
+        );
+        let full_thm = ConstantEntry::new(
+            thm_name.clone(),
+            ConstantDeclaration::theorem(Vec::new(), prop.clone(), witness.clone(), Vec::new()),
+        );
+        let header_thm = full_thm.clone().into_header_if_non_definition_body();
+        let target_axiom = ConstantEntry::new(
+            target_name.clone(),
+            ConstantDeclaration::header(
+                Vec::new(),
+                prop,
+                crate::environment::ConstantKind::Axiom,
+                crate::environment::ConstantSafety::Safe,
+            ),
+        );
+        let EnvironmentOutcome::Complete {
+            environment: header_env,
+            ..
+        } = ConstantEnvironment::build(
+            vec![target_axiom, header_thm],
+            EnvironmentBudget::unlimited(),
+        )
+        else {
+            panic!("header environment must build");
+        };
+
+        let query = WireExpr::from_parts(
+            vec![ExprNode::Constant {
+                name: thm_name.clone(),
+                levels: Vec::new(),
+            }],
+            Vec::new(),
+            ExprId::ZERO,
+        );
+        let budget = WhnfBudget::new(10_000, 10_000, TermBudget::unlimited());
+        let header_ctx = WhnfContext::new(Vec::new(), Vec::new(), header_env.clone());
+        match whnf(&query, &header_ctx, budget) {
+            WhnfOutcome::Inconclusive(stop) => {
+                assert_eq!(stop.missing_theorem_body(), Some(&thm_name));
+            }
+            other => panic!("expected MissingTheoremBody stop, got {other:?}"),
+        }
+
+        let EnvironmentOutcome::Complete {
+            environment: hydrated_env,
+            ..
+        } = header_env.hydrate_theorem(full_thm, EnvironmentBudget::unlimited())
+        else {
+            panic!("hydration must succeed");
+        };
+        let hydrated_ctx = WhnfContext::new(Vec::new(), Vec::new(), hydrated_env);
+        let WhnfOutcome::Complete(reduced) = whnf(&query, &hydrated_ctx, budget) else {
+            panic!("hydrated theorem must reduce cleanly");
+        };
+        assert_eq!(reduced.term, witness);
+    }
+
+    #[test]
+    fn abbrev_and_proj_chains_past_eager_projection_scrutinee_deltas() {
+        use crate::environment::{
+            ConstantEntry, ConstantKind, ConstantSafety, EnvironmentBudget, EnvironmentOutcome,
+            ReducibilityHint,
+        };
+
+        let sort0 = WireExpr::from_parts(
+            vec![ExprNode::Sort {
+                level: LevelId::ZERO,
+            }],
+            vec![LevelNode::Zero],
+            ExprId::ZERO,
+        );
+        let const_expr = |name: &str| {
+            WireExpr::from_parts(
+                vec![ExprNode::Constant {
+                    name: text(name),
+                    levels: Vec::new(),
+                }],
+                Vec::new(),
+                ExprId::ZERO,
+            )
+        };
+        let mut entries = vec![
+            ConstantEntry::new(
+                text("Target"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    sort0.clone(),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                text("Box.mk"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    sort0.clone(),
+                    ConstantKind::Constructor,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            // Abbrev2 := Target
+            ConstantEntry::new(
+                text("Abbrev2"),
+                ConstantDeclaration::definition(
+                    Vec::new(),
+                    sort0.clone(),
+                    ConstantSafety::Safe,
+                    DefinitionBody::new(
+                        const_expr("Target"),
+                        ReducibilityHint::Abbrev,
+                        DefinitionSafety::Safe,
+                        Vec::new(),
+                    ),
+                ),
+            ),
+        ];
+        // Build a 20-step Regular chain for the scrutinee (> MAX_ABBREV_CHAIN_DELTAS = 16):
+        // Scrut0 := Box.mk Abbrev2, Scrut{i+1} := Scrut{i}
+        let mut mk_nodes = Vec::new();
+        let mk_c = push(
+            &mut mk_nodes,
+            ExprNode::Constant {
+                name: text("Box.mk"),
+                levels: Vec::new(),
+            },
+        );
+        let a2_c = push(
+            &mut mk_nodes,
+            ExprNode::Constant {
+                name: text("Abbrev2"),
+                levels: Vec::new(),
+            },
+        );
+        let mk_app = push(
+            &mut mk_nodes,
+            ExprNode::Apply {
+                function: mk_c,
+                argument: a2_c,
+            },
+        );
+        entries.push(ConstantEntry::new(
+            text("Scrut0"),
+            ConstantDeclaration::definition(
+                Vec::new(),
+                sort0.clone(),
+                ConstantSafety::Safe,
+                DefinitionBody::new(
+                    WireExpr::from_parts(mk_nodes, Vec::new(), mk_app),
+                    ReducibilityHint::Regular(1),
+                    DefinitionSafety::Safe,
+                    Vec::new(),
+                ),
+            ),
+        ));
+        for i in 1..=20u32 {
+            entries.push(ConstantEntry::new(
+                text(&format!("Scrut{i}")),
+                ConstantDeclaration::definition(
+                    Vec::new(),
+                    sort0.clone(),
+                    ConstantSafety::Safe,
+                    DefinitionBody::new(
+                        const_expr(&format!("Scrut{}", i - 1)),
+                        ReducibilityHint::Regular(i + 1),
+                        DefinitionSafety::Safe,
+                        Vec::new(),
+                    ),
+                ),
+            ));
+        }
+        // Abbrev1 := (Scrut20).0  (projection of Box, field 0)
+        let mut proj_nodes = Vec::new();
+        let s20 = push(
+            &mut proj_nodes,
+            ExprNode::Constant {
+                name: text("Scrut20"),
+                levels: Vec::new(),
+            },
+        );
+        let proj = push(
+            &mut proj_nodes,
+            ExprNode::Projection {
+                structure_name: text("Box"),
+                index: 0,
+                expression: s20,
+            },
+        );
+        entries.push(ConstantEntry::new(
+            text("Abbrev1"),
+            ConstantDeclaration::definition(
+                Vec::new(),
+                sort0,
+                ConstantSafety::Safe,
+                DefinitionBody::new(
+                    WireExpr::from_parts(proj_nodes, Vec::new(), proj),
+                    ReducibilityHint::Abbrev,
+                    DefinitionSafety::Safe,
+                    Vec::new(),
+                ),
+            ),
+        ));
+
+        let EnvironmentOutcome::Complete { environment, .. } =
+            ConstantEnvironment::build(entries, EnvironmentBudget::unlimited())
+        else {
+            panic!("test environment must build");
+        };
+        let ctx = WhnfContext::new(
+            Vec::new(),
+            vec![ProjectionRule::new(text("Box"), text("Box.mk"), 0)],
+            environment,
+        );
+        let query = const_expr("Abbrev1");
+        let (outcome, _) = whnf_comparand_delta_abbrev_of_with(
+            WhnfInput::Borrowed(&query),
+            query.root(),
+            &ctx,
+            WhnfBudget::unlimited(),
+            &mut || false,
+        );
+        let WhnfOutcome::Complete(reduced) = outcome else {
+            panic!("AbbrevAndProj must complete: {outcome:?}");
+        };
+        // Must unfold Abbrev1 -> project Scrut20 (21 eager scrutinee deltas) ->
+        // Abbrev2 -> Target in ONE AbbrevAndProj call without tripping MAX_ABBREV_CHAIN_DELTAS.
+        assert_eq!(reduced.term, const_expr("Target"));
     }
 }

@@ -25,10 +25,7 @@ use crate::whnf::{
     WhnfNatProgress, WhnfOutcome, WhnfRefusal, WhnfStop, whnf_core_at_with, whnf_core_step_of_with,
     whnf_eager_nat_at_with,
 };
-use crate::wire::{
-    ExprId, ExprNode, NamePart, WireExpr, WireName, expression_owned_units, level_owned_units,
-    usize_units,
-};
+use crate::wire::{ExprId, ExprNode, NamePart, WireExpr, WireName, usize_units};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NatReductionOperation {
@@ -261,6 +258,13 @@ pub enum NatReductionStop {
 }
 
 impl NatReductionStop {
+    pub fn missing_theorem_body(&self) -> Option<&WireName> {
+        match self {
+            NatReductionStop::Whnf { stop, .. } => stop.missing_theorem_body(),
+            _ => None,
+        }
+    }
+
     pub const fn progress(&self) -> NatReductionProgress {
         match self {
             NatReductionStop::Resource { progress, .. }
@@ -534,15 +538,7 @@ impl<'a> Control<'a> {
             .ok_or(Halt::stop(NatReductionStop::OutputSizeOverflow {
                 progress: self.progress,
             }))?;
-        let owned_units = term
-            .nodes()
-            .iter()
-            .fold(0_u64, |units, node| {
-                units.saturating_add(expression_owned_units(node))
-            })
-            .saturating_add(term.levels().iter().fold(0_u64, |units, node| {
-                units.saturating_add(level_owned_units(node))
-            }));
+        let owned_units = term.owned_units();
         let admission = self.prepare_materialization(arena_nodes, owned_units, at)?;
         let observed = self.progress.generated_arenas.saturating_add(1);
         if observed > self.budget.max_generated_arenas {
@@ -1215,7 +1211,7 @@ fn normalize_core_cursor(
         let term = source_term(cursor.source, candidate, generated)?;
         let budget = control.remaining_whnf();
         whnf_core_step_of_with(
-            WhnfInput::Borrowed(term),
+            WhnfInput::from_term(term),
             cursor.root,
             context,
             budget,

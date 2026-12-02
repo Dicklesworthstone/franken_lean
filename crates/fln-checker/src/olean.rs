@@ -1077,7 +1077,7 @@ impl<'a> OleanReader<'a> {
             .ok_or(OleanReadError::Pointer(root))?;
         self.expr_memo = memo;
         self.level_memo = level_memo;
-        Ok(WireExpr::from_parts(nodes, levels, root))
+        Ok(WireExpr::from_compact_parts(nodes, levels, root))
     }
 
     /// The object fields at `indices` (at most three), without allocating.

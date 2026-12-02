@@ -8,9 +8,8 @@
 
 mod reachable;
 
-use std::collections::{BTreeMap, HashMap};
-
 use crate::term::{TermBudget, TermLimit, TermStop};
+use crate::whnf::memo::{FastHashMap, FastHashSet};
 use crate::wire::{
     ExprId, ExprNode, LevelId, LevelNode, WireExpr, WireLevel, WireName, expression_owned_units,
     level_owned_units, usize_units,
@@ -204,13 +203,28 @@ impl<'a> ReplacementValues<'a> {
     }
 }
 
+enum ParamLookup<'a> {
+    Small(&'a [WireName]),
+    Map(FastHashMap<&'a WireName, usize>),
+}
+
+impl<'a> ParamLookup<'a> {
+    #[inline]
+    fn get(&self, name: &WireName) -> Option<usize> {
+        match self {
+            Self::Small(params) => params.iter().position(|p| p == name),
+            Self::Map(map) => map.get(name).copied(),
+        }
+    }
+}
+
 struct Instantiator<'a, 'c> {
-    parameters: BTreeMap<&'a WireName, usize>,
+    parameters: ParamLookup<'a>,
     values: ReplacementValues<'a>,
     control: Control<'c>,
     levels: Vec<LevelNode>,
     level_facts: Vec<LevelFacts>,
-    level_identities: HashMap<LevelNode, LevelId>,
+    level_identities: FastHashMap<LevelNode, LevelId>,
     /// Each replacement's copied root, once copied.
     replacement_maps: Vec<Option<LevelId>>,
 }
@@ -230,16 +244,31 @@ impl<'a, 'c> Instantiator<'a, 'c> {
         }
 
         let mut control = Control::new(budget, cancelled);
-        let mut lookup = BTreeMap::new();
-        for (index, parameter) in parameters.iter().enumerate() {
-            control.step(index)?;
-            if let Some(first) = lookup.insert(parameter, index) {
-                return Ok(Err(InstantiationRefusal::DuplicateParameter {
-                    first,
-                    second: index,
-                }));
+        let lookup = if parameters.len() <= 8 {
+            for (index, parameter) in parameters.iter().enumerate() {
+                control.step(index)?;
+                if let Some(first) = parameters[..index].iter().position(|p| p == parameter) {
+                    return Ok(Err(InstantiationRefusal::DuplicateParameter {
+                        first,
+                        second: index,
+                    }));
+                }
             }
-        }
+            ParamLookup::Small(parameters)
+        } else {
+            let mut map = FastHashMap::default();
+            map.reserve(parameters.len());
+            for (index, parameter) in parameters.iter().enumerate() {
+                control.step(index)?;
+                if let Some(first) = map.insert(parameter, index) {
+                    return Ok(Err(InstantiationRefusal::DuplicateParameter {
+                        first,
+                        second: index,
+                    }));
+                }
+            }
+            ParamLookup::Map(map)
+        };
 
         let mut replacement_maps = Vec::new();
         replacement_maps.resize_with(values.len(), || None);
@@ -249,7 +278,7 @@ impl<'a, 'c> Instantiator<'a, 'c> {
             control,
             levels: Vec::new(),
             level_facts: Vec::new(),
-            level_identities: HashMap::new(),
+            level_identities: FastHashMap::default(),
             replacement_maps,
         }))
     }
@@ -442,7 +471,7 @@ impl<'a, 'c> Instantiator<'a, 'c> {
         let nodes = self.replacement_nodes(value_index)?;
         let input = InstantiationInput::Replacement { index: value_index };
         let missing = |index| Halt::Fault(InstantiationFault::MissingLevel { input, index });
-        let mut mapping: BTreeMap<usize, LevelId> = BTreeMap::new();
+        let mut mapping: FastHashMap<usize, LevelId> = FastHashMap::default();
         let mut work = vec![(root.index(), false)];
         while let Some((index, built)) = work.pop() {
             if mapping.contains_key(&index) {
@@ -516,7 +545,7 @@ impl<'a, 'c> Instantiator<'a, 'c> {
                     index,
                 }))?;
             if let LevelNode::Parameter(name) = node
-                && let Some(value_index) = self.parameters.get(name).copied()
+                && let Some(value_index) = self.parameters.get(name)
             {
                 mapping.push(MappedLevel {
                     root: self.copy_replacement(value_index)?,
@@ -702,11 +731,14 @@ pub fn instantiate_level_parameters_with(
         Ok(Err(refusal)) => return InstantiationOutcome::Refused(refusal),
         Err(halt) => return halted(halt),
     };
-    let root =
-        match instantiator.map_subject_root(level.nodes(), level.root(), &mut BTreeMap::new()) {
-            Ok(root) => root,
-            Err(halt) => return halted(halt),
-        };
+    let root = match instantiator.map_subject_root(
+        level.nodes(),
+        level.root(),
+        &mut FastHashMap::default(),
+    ) {
+        Ok(root) => root,
+        Err(halt) => return halted(halt),
+    };
     InstantiationOutcome::Complete(WireLevel::from_parts(instantiator.levels, root))
 }
 
@@ -771,7 +803,13 @@ fn instantiate_term_from_values_with(
         Ok(result) => result,
         Err(halt) => return halted(halt),
     };
-    InstantiationOutcome::Complete(WireExpr::from_parts(nodes, instantiator.levels, root))
+    let output_units = instantiator.control.output_units;
+    InstantiationOutcome::Complete(WireExpr::from_parts_with_units(
+        nodes,
+        instantiator.levels,
+        root,
+        output_units,
+    ))
 }
 
 #[cfg(test)]

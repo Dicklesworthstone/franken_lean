@@ -576,13 +576,55 @@ impl Audit<'_> {
                     refusal: Box::new(refusal),
                 },
             )),
-            DefEqOutcome::Inconclusive(stop) => Err(InductiveVerdict::Inconclusive(
-                InductiveStop::ParameterConversion {
-                    constructor: constructor.clone(),
-                    parameter,
-                    stop: Box::new(stop),
-                },
-            )),
+            DefEqOutcome::Inconclusive(stop) => {
+                if stop.missing_theorem_body().is_some() {
+                    let mut budget = self.budget.inference;
+                    budget.defeq = self.budget.conversion;
+                    match crate::infer::proof_conversion_with(
+                        &actual,
+                        &expected,
+                        &context,
+                        InferenceMode::Checking {
+                            declaration_safety: self.checking_safety(),
+                        },
+                        budget,
+                        &mut *self.cancelled,
+                    ) {
+                        crate::infer::ProofConversionOutcome::Complete { equal: true, .. } => {
+                            return Ok(true);
+                        }
+                        crate::infer::ProofConversionOutcome::Halted(outcome) => match *outcome {
+                            InferenceOutcome::Inconclusive(stop) => {
+                                return Err(InductiveVerdict::Inconclusive(
+                                    InductiveStop::ParameterProofConversion {
+                                        constructor: constructor.clone(),
+                                        parameter,
+                                        stop: Box::new(stop),
+                                    },
+                                ));
+                            }
+                            InferenceOutcome::InternalFault { fault, .. } => {
+                                return Err(InductiveVerdict::InternalFault(
+                                    InductiveFault::ParameterProofConversion {
+                                        constructor: constructor.clone(),
+                                        parameter,
+                                        fault: Box::new(fault),
+                                    },
+                                ));
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+                Err(InductiveVerdict::Inconclusive(
+                    InductiveStop::ParameterConversion {
+                        constructor: constructor.clone(),
+                        parameter,
+                        stop: Box::new(stop),
+                    },
+                ))
+            }
             DefEqOutcome::InternalFault(fault) => Err(InductiveVerdict::InternalFault(
                 InductiveFault::ParameterConversion {
                     constructor: constructor.clone(),
@@ -686,6 +728,13 @@ impl Audit<'_> {
                 &mut *self.cancelled,
             ) {
                 WhnfOutcome::Complete(result) => result.term,
+                WhnfOutcome::Inconclusive(stop) if stop.missing_theorem_body().is_some() => {
+                    return Err(InductiveVerdict::Inconclusive(
+                        InductiveStop::TelescopeWhnf {
+                            stop: Box::new(stop),
+                        },
+                    ));
+                }
                 WhnfOutcome::Refused(_)
                 | WhnfOutcome::Inconclusive(_)
                 | WhnfOutcome::InternalFault(_) => return Ok(Telescope::Unreduced),

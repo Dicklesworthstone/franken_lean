@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use crate::wire::{
-    ExprId, ExprNode, LevelId, LevelNode, MAX_BVAR_INDEX, MetadataValue, WireExpr, WireName,
+    ExprId, ExprNode, LevelId, LevelNode, MAX_BVAR_INDEX, WireExpr, WireName,
     expression_owned_units, level_owned_units, name_owned_units, usize_units,
 };
 
@@ -124,6 +124,7 @@ pub enum TermOutcome<T> {
 enum Halt {
     Stop(TermStop),
     Fault(TermFault),
+    LooseBoundVariables { external_bound_span: u32 },
 }
 
 fn outcome<T>(result: Result<T, Halt>) -> TermOutcome<T> {
@@ -131,6 +132,20 @@ fn outcome<T>(result: Result<T, Halt>) -> TermOutcome<T> {
         Ok(value) => TermOutcome::Complete(value),
         Err(Halt::Stop(stop)) => TermOutcome::Inconclusive(stop),
         Err(Halt::Fault(fault)) => TermOutcome::InternalFault(fault),
+        Err(Halt::LooseBoundVariables { .. }) => {
+            TermOutcome::InternalFault(TermFault::ValueStack { entries: 0 })
+        }
+    }
+}
+
+fn outcome_or_loose<T>(result: Result<T, Halt>) -> Result<TermOutcome<T>, u32> {
+    match result {
+        Ok(value) => Ok(TermOutcome::Complete(value)),
+        Err(Halt::Stop(stop)) => Ok(TermOutcome::Inconclusive(stop)),
+        Err(Halt::Fault(fault)) => Ok(TermOutcome::InternalFault(fault)),
+        Err(Halt::LooseBoundVariables {
+            external_bound_span,
+        }) => Err(external_bound_span),
     }
 }
 
@@ -463,12 +478,131 @@ enum Operation<'a> {
     OpenMany {
         names: &'a [&'a WireName],
     },
-    InstantiateMany {
-        terms: &'a [(&'a WireExpr, ExprId)],
+    SubstituteMany {
+        replacements: &'a [(&'a WireExpr, ExprId)],
+        closed_replacements: bool,
+        forbid_loose: bool,
     },
     Free {
         name: &'a WireName,
     },
+}
+
+/// Internal arena selector for [`Transformer`]. Slot 0 is always the subject;
+/// slots `>= 1` are distinct replacement arenas deduplicated by pointer identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ArenaSlot(u32);
+
+impl ArenaSlot {
+    const SUBJECT: ArenaSlot = ArenaSlot(0);
+
+    #[inline]
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    fn to_term_input(self) -> TermInput {
+        if self.0 == 0 {
+            TermInput::Subject
+        } else {
+            TermInput::Replacement
+        }
+    }
+}
+
+struct SmallArenas<'a> {
+    first: &'a WireExpr,
+    second: Option<&'a WireExpr>,
+    extra: Vec<&'a WireExpr>,
+}
+
+impl<'a> SmallArenas<'a> {
+    #[inline]
+    fn new(subject: &'a WireExpr) -> Self {
+        Self {
+            first: subject,
+            second: None,
+            extra: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        1 + usize::from(self.second.is_some()) + self.extra.len()
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Option<&'a WireExpr> {
+        match index {
+            0 => Some(self.first),
+            1 => self.second,
+            n => self.extra.get(n - 2).copied(),
+        }
+    }
+
+    fn intern(&mut self, term: &'a WireExpr) -> ArenaSlot {
+        if std::ptr::eq(self.first, term) {
+            return ArenaSlot(0);
+        }
+        if let Some(second) = self.second {
+            if std::ptr::eq(second, term) {
+                return ArenaSlot(1);
+            }
+        } else {
+            self.second = Some(term);
+            return ArenaSlot(1);
+        }
+        for (i, existing) in self.extra.iter().enumerate() {
+            if std::ptr::eq(*existing, term) {
+                return ArenaSlot((i + 2) as u32);
+            }
+        }
+        let slot = ArenaSlot((self.extra.len() + 2) as u32);
+        self.extra.push(term);
+        slot
+    }
+}
+
+struct SmallCompactLevelMaps {
+    first: CompactLevelMap,
+    second: CompactLevelMap,
+    extra: Vec<CompactLevelMap>,
+}
+
+impl SmallCompactLevelMaps {
+    #[inline]
+    fn new(arena_count: usize) -> Self {
+        let extra = if arena_count > 2 {
+            (2..arena_count)
+                .map(|_| CompactLevelMap::default())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            first: CompactLevelMap::default(),
+            second: CompactLevelMap::default(),
+            extra,
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> &CompactLevelMap {
+        match index {
+            0 => &self.first,
+            1 => &self.second,
+            n => &self.extra[n - 2],
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, index: usize) -> &mut CompactLevelMap {
+        match index {
+            0 => &mut self.first,
+            1 => &mut self.second,
+            n => &mut self.extra[n - 2],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -486,53 +620,16 @@ enum FreeAction {
     Replace { scope: u64 },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum Frame {
     Apply,
-    Lambda {
-        binder_name: WireName,
-        style: crate::wire::BinderStyle,
-    },
-    Forall {
-        binder_name: WireName,
-        style: crate::wire::BinderStyle,
-    },
-    Let {
-        declaration_name: WireName,
-        non_dependent: bool,
-    },
-    Metadata {
-        entries: Vec<(WireName, MetadataValue)>,
-    },
-    Projection {
-        structure_name: WireName,
-        index: u64,
-    },
+    Node { input: ArenaSlot, id: ExprId },
 }
 
-/// Arena identity belongs to the transform's private memo, not to public
-/// faults. Keeping argument ordinals out of TermInput preserves the size of
-/// by-value inference and conversion results on the 64 KiB checker stack.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum TransformInput {
-    Subject,
-    Replacement,
-    Argument(u32),
-}
-
-impl TransformInput {
-    fn diagnostic(self) -> TermInput {
-        match self {
-            Self::Subject => TermInput::Subject,
-            Self::Replacement | Self::Argument(_) => TermInput::Replacement,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum Task {
     Visit {
-        input: TransformInput,
+        input: ArenaSlot,
         id: ExprId,
         mode: Mode,
     },
@@ -543,7 +640,7 @@ enum Task {
 
 /// What a visit's output depends on besides the fixed operation and
 /// replacement: which arena, which node, and the binder context it is met in.
-type VisitKey = (TransformInput, ExprId, Mode);
+type VisitKey = (ArenaSlot, ExprId, Mode);
 
 /// A deterministic multiplicative hasher for the transform memo, which is only
 /// ever looked up, never iterated. `std`'s keyed default costs more than the
@@ -619,10 +716,112 @@ impl RewriteScope {
 }
 
 type ScopeMemo = std::collections::HashMap<
-    (TransformInput, ExprId),
+    (ArenaSlot, ExprId),
     RewriteScope,
     std::hash::BuildHasherDefault<KeyHasher>,
 >;
+
+type SubjectScopeMemo =
+    std::collections::HashMap<ExprId, RewriteScope, std::hash::BuildHasherDefault<KeyHasher>>;
+
+const UNVISITED_SCOPE: RewriteScope = RewriteScope {
+    external: u64::MAX,
+    free: false,
+};
+
+const DENSE_REWRITE_MAX_NODES: usize = 2048;
+
+enum Scopes {
+    Small {
+        slots: usize,
+        subject: Vec<RewriteScope>,
+        overflow: ScopeMemo,
+    },
+    Sparse {
+        subject: SubjectScopeMemo,
+        overflow: ScopeMemo,
+    },
+}
+
+impl Scopes {
+    fn for_subject(subject_root: ExprId) -> Self {
+        let slots = subject_root.index().saturating_add(1);
+        if slots <= DENSE_REWRITE_MAX_NODES {
+            Self::Small {
+                slots,
+                subject: Vec::new(),
+                overflow: ScopeMemo::default(),
+            }
+        } else {
+            Self::Sparse {
+                subject: SubjectScopeMemo::default(),
+                overflow: ScopeMemo::default(),
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, input: ArenaSlot, id: ExprId) -> Option<RewriteScope> {
+        match self {
+            Self::Small {
+                subject, overflow, ..
+            } => {
+                if input == ArenaSlot::SUBJECT {
+                    subject
+                        .get(id.index())
+                        .copied()
+                        .filter(|scope| scope.external != u64::MAX)
+                } else if overflow.is_empty() {
+                    None
+                } else {
+                    overflow.get(&(input, id)).copied()
+                }
+            }
+            Self::Sparse { subject, overflow } => {
+                if input == ArenaSlot::SUBJECT {
+                    if subject.is_empty() {
+                        None
+                    } else {
+                        subject.get(&id).copied()
+                    }
+                } else if overflow.is_empty() {
+                    None
+                } else {
+                    overflow.get(&(input, id)).copied()
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, input: ArenaSlot, id: ExprId, scope: RewriteScope) {
+        match self {
+            Self::Small {
+                slots,
+                subject,
+                overflow,
+            } => {
+                if input == ArenaSlot::SUBJECT {
+                    if subject.is_empty() {
+                        subject.resize(*slots, UNVISITED_SCOPE);
+                    }
+                    if let Some(slot) = subject.get_mut(id.index()) {
+                        *slot = scope;
+                    }
+                } else {
+                    overflow.insert((input, id), scope);
+                }
+            }
+            Self::Sparse { subject, overflow } => {
+                if input == ArenaSlot::SUBJECT {
+                    subject.insert(id, scope);
+                } else {
+                    overflow.insert((input, id), scope);
+                }
+            }
+        }
+    }
+}
 
 /// Per-output-node subject `ExprId` for closed (`external == 0`) subterms.
 pub(crate) type ClosedOrigins = Vec<Option<ExprId>>;
@@ -630,7 +829,7 @@ pub(crate) type ClosedOrigins = Vec<Option<ExprId>>;
 /// Past this many subject nodes a pure copy keys its visits in a sparse map
 /// keyed only by `ExprId`, avoiding allocating and zeroing large dense tables
 /// when copying a small subterm from a large arena.
-const DENSE_COPY_MAX_NODES: usize = 512;
+const DENSE_COPY_MAX_NODES: usize = 2048;
 
 type SparseCopyMemo =
     std::collections::HashMap<ExprId, ExprId, std::hash::BuildHasherDefault<KeyHasher>>;
@@ -640,10 +839,26 @@ enum Visited {
     /// A pure copy rewrites nothing, so a node's output is the same in every
     /// binder context. One slot per subject node (its output index plus one; 0 is
     /// unvisited) keeps all of the input's sharing and costs no hashing.
-    Copy(Vec<u32>),
+    Copy { slots: usize, table: Vec<u32> },
     /// Pure copy from a large arena: pay only for reachable nodes.
     CopySparse(SparseCopyMemo),
-    Keyed(VisitMemo),
+    /// Fast path for small-subject rewrites: subject nodes at `Mode::Rewrite { scope: 0 }`
+    /// or `Mode::Copy` use lazily allocated O(1) dense tables (`slot = done.index() + 1`,
+    /// 0 = unvisited), avoiding HashMap allocation unless nested binders or replacements occur.
+    KeyedSmall {
+        slots: usize,
+        subject_scope0: Vec<u32>,
+        subject_copy: Vec<u32>,
+        overflow: VisitMemo,
+    },
+    /// Large-arena rewrites keep compact 8-byte `ExprId -> ExprId` maps for the
+    /// dominant `(SUBJECT, id, Rewrite{0})` and `(SUBJECT, id, Copy)` keys,
+    /// reserving the wide 48-byte `VisitMemo` only for nested scopes or replacements.
+    Keyed {
+        subject_scope0: SparseCopyMemo,
+        subject_copy: SparseCopyMemo,
+        overflow: VisitMemo,
+    },
 }
 
 impl Visited {
@@ -654,31 +869,108 @@ impl Visited {
         let slots = subject_root.index().saturating_add(1);
         if pure_copy {
             if slots <= DENSE_COPY_MAX_NODES {
-                Visited::Copy(vec![0; slots])
+                Visited::Copy {
+                    slots,
+                    table: Vec::new(),
+                }
             } else {
                 Visited::CopySparse(SparseCopyMemo::default())
             }
+        } else if slots <= DENSE_REWRITE_MAX_NODES {
+            Visited::KeyedSmall {
+                slots,
+                subject_scope0: Vec::new(),
+                subject_copy: Vec::new(),
+                overflow: VisitMemo::default(),
+            }
         } else {
-            Visited::Keyed(VisitMemo::default())
+            Visited::Keyed {
+                subject_scope0: SparseCopyMemo::default(),
+                subject_copy: SparseCopyMemo::default(),
+                overflow: VisitMemo::default(),
+            }
         }
     }
 
+    #[inline]
     fn get(&self, key: &VisitKey) -> Option<ExprId> {
         match self {
-            Visited::Copy(slots) => slots
+            Visited::Copy { table, .. } => table
                 .get(key.1.index())
                 .and_then(|slot| slot.checked_sub(1))
                 .and_then(|index| ExprId::from_index(index as usize)),
-            Visited::CopySparse(memo) => memo.get(&key.1).copied(),
-            Visited::Keyed(memo) => memo.get(key).copied(),
+            Visited::CopySparse(memo) => {
+                if memo.is_empty() {
+                    None
+                } else {
+                    memo.get(&key.1).copied()
+                }
+            }
+            Visited::KeyedSmall {
+                subject_scope0,
+                subject_copy,
+                overflow,
+                ..
+            } => {
+                if key.0 == ArenaSlot::SUBJECT {
+                    if key.2 == Mode::Copy {
+                        return subject_copy
+                            .get(key.1.index())
+                            .and_then(|slot| slot.checked_sub(1))
+                            .and_then(|index| ExprId::from_index(index as usize));
+                    }
+                    if key.2 == (Mode::Rewrite { scope: 0 }) {
+                        return subject_scope0
+                            .get(key.1.index())
+                            .and_then(|slot| slot.checked_sub(1))
+                            .and_then(|index| ExprId::from_index(index as usize));
+                    }
+                }
+                if overflow.is_empty() {
+                    None
+                } else {
+                    overflow.get(key).copied()
+                }
+            }
+            Visited::Keyed {
+                subject_scope0,
+                subject_copy,
+                overflow,
+            } => {
+                if key.0 == ArenaSlot::SUBJECT {
+                    if key.2 == Mode::Copy {
+                        return if subject_copy.is_empty() {
+                            None
+                        } else {
+                            subject_copy.get(&key.1).copied()
+                        };
+                    }
+                    if key.2 == (Mode::Rewrite { scope: 0 }) {
+                        return if subject_scope0.is_empty() {
+                            None
+                        } else {
+                            subject_scope0.get(&key.1).copied()
+                        };
+                    }
+                }
+                if overflow.is_empty() {
+                    None
+                } else {
+                    overflow.get(key).copied()
+                }
+            }
         }
     }
 
+    #[inline]
     fn insert(&mut self, key: VisitKey, done: ExprId) {
         match self {
-            Visited::Copy(slots) => {
+            Visited::Copy { slots, table } => {
+                if table.is_empty() {
+                    table.resize(*slots, 0);
+                }
                 if let (Some(slot), Ok(index)) =
-                    (slots.get_mut(key.1.index()), u32::try_from(done.index()))
+                    (table.get_mut(key.1.index()), u32::try_from(done.index()))
                 {
                     *slot = index.saturating_add(1);
                 }
@@ -686,109 +978,204 @@ impl Visited {
             Visited::CopySparse(memo) => {
                 memo.insert(key.1, done);
             }
-            Visited::Keyed(memo) => {
-                memo.insert(key, done);
+            Visited::KeyedSmall {
+                slots,
+                subject_scope0,
+                subject_copy,
+                overflow,
+            } => {
+                if key.0 == ArenaSlot::SUBJECT {
+                    if key.2 == Mode::Copy {
+                        if subject_copy.is_empty() {
+                            subject_copy.resize(*slots, 0);
+                        }
+                        if let (Some(slot), Ok(index)) = (
+                            subject_copy.get_mut(key.1.index()),
+                            u32::try_from(done.index()),
+                        ) {
+                            *slot = index.saturating_add(1);
+                        }
+                        return;
+                    }
+                    if key.2 == (Mode::Rewrite { scope: 0 }) {
+                        if subject_scope0.is_empty() {
+                            subject_scope0.resize(*slots, 0);
+                        }
+                        if let (Some(slot), Ok(index)) = (
+                            subject_scope0.get_mut(key.1.index()),
+                            u32::try_from(done.index()),
+                        ) {
+                            *slot = index.saturating_add(1);
+                        }
+                        return;
+                    }
+                }
+                overflow.insert(key, done);
+            }
+            Visited::Keyed {
+                subject_scope0,
+                subject_copy,
+                overflow,
+            } => {
+                if key.0 == ArenaSlot::SUBJECT {
+                    if key.2 == Mode::Copy {
+                        subject_copy.insert(key.1, done);
+                        return;
+                    }
+                    if key.2 == (Mode::Rewrite { scope: 0 }) {
+                        subject_scope0.insert(key.1, done);
+                        return;
+                    }
+                }
+                overflow.insert(key, done);
             }
         }
     }
 }
 
-/// Keep the existing one-substitution storage inline. Only a telescope needs
-/// additional source maps, so ordinary copying does not gain allocations.
-struct InputMaps<T> {
-    fixed: [T; 2],
-    arguments: Vec<T>,
+struct SmallExprIds {
+    inline: [ExprId; 16],
+    inline_len: usize,
+    spill: Vec<ExprId>,
 }
 
-impl<T: Default> Default for InputMaps<T> {
-    fn default() -> Self {
+impl SmallExprIds {
+    #[inline]
+    fn new() -> Self {
         Self {
-            fixed: [T::default(), T::default()],
-            arguments: Vec::new(),
+            inline: [ExprId::ZERO; 16],
+            inline_len: 0,
+            spill: Vec::new(),
         }
     }
-}
 
-impl<T> InputMaps<T> {
-    fn push(&mut self, value: T) {
-        self.arguments.push(value);
-    }
-}
-
-impl<T> std::ops::Index<usize> for InputMaps<T> {
-    type Output = T;
-
-    fn index(&self, index: usize) -> &T {
-        if index < 2 {
-            &self.fixed[index]
+    #[inline]
+    fn push(&mut self, id: ExprId) {
+        if self.spill.is_empty() && self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = id;
+            self.inline_len += 1;
         } else {
-            &self.arguments[index - 2]
+            self.spill.push(id);
         }
     }
-}
 
-impl<T> std::ops::IndexMut<usize> for InputMaps<T> {
-    fn index_mut(&mut self, index: usize) -> &mut T {
-        if index < 2 {
-            &mut self.fixed[index]
-        } else {
-            &mut self.arguments[index - 2]
+    #[inline]
+    fn pop(&mut self) -> Option<ExprId> {
+        if let Some(id) = self.spill.pop() {
+            return Some(id);
         }
+        if self.inline_len > 0 {
+            self.inline_len -= 1;
+            return Some(self.inline[self.inline_len]);
+        }
+        None
+    }
+
+    #[inline]
+    fn last(&self) -> Option<&ExprId> {
+        if let Some(id) = self.spill.last() {
+            return Some(id);
+        }
+        if self.inline_len > 0 {
+            return Some(&self.inline[self.inline_len - 1]);
+        }
+        None
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.inline_len + self.spill.len()
     }
 }
 
 struct Transformer<'a, 'c> {
-    subject: &'a WireExpr,
+    arenas: SmallArenas<'a>,
     subject_root: ExprId,
-    replacement: Option<(&'a WireExpr, ExprId)>,
+    replacement: Option<(ArenaSlot, ExprId)>,
+    replacement_slots: Vec<(ArenaSlot, ExprId)>,
     operation: Operation<'a>,
     control: Control<'c>,
     nodes: Vec<ExprNode>,
     levels: Vec<LevelNode>,
-    level_maps: InputMaps<Option<Vec<LevelId>>>,
-    compact_level_maps: InputMaps<CompactLevelMap>,
-    /// Arguments from the same input arena share both expression and level
-    /// mappings. Root IDs may differ; arena identity alone chooses this key.
-    argument_inputs: Vec<TransformInput>,
+    level_maps: Vec<Option<Vec<LevelId>>>,
+    compact_level_maps: SmallCompactLevelMaps,
+    level_stack: Vec<(LevelId, bool)>,
     compact_levels: bool,
-    values: Vec<ExprId>,
+    values: SmallExprIds,
     tasks: Vec<Task>,
     /// Each affected (arena, node, binder context) is rewritten once. Proven
     /// copies share one entry across contexts, without reusing a changed result
     /// as the original input node.
     memo: Visited,
-    scopes: Option<ScopeMemo>,
+    scopes: Option<Scopes>,
     closed_origins: Option<ClosedOrigins>,
     /// An opened local is free at every binder depth. Share its emitted node
     /// across distinct bound occurrences, as single-binder substitution shares
     /// its replacement. Unused telescope positions need no cache entry.
-    opened_names: BTreeMap<usize, ExprId>,
+    opened_names: Vec<Option<ExprId>>,
 }
 
 impl<'a, 'c> Transformer<'a, 'c> {
-    fn canonical_input(&self, input: TransformInput) -> TransformInput {
-        if let TransformInput::Argument(index) = input {
-            return self
-                .argument_inputs
-                .get(index as usize)
-                .copied()
-                .unwrap_or(input);
-        }
-        if input == TransformInput::Replacement
-            && self
-                .replacement
-                .is_some_and(|(term, _)| std::ptr::eq(term, self.subject))
-        {
-            // A beta/zeta replacement is often a cursor into the subject's
-            // own arena. Equal arena addresses, not equal hashes, establish
-            // that copying the same raw node can reuse the same output.
-            TransformInput::Subject
+    fn new(
+        subject: &'a WireExpr,
+        subject_root: ExprId,
+        plan: TransformPlan<'a>,
+        budget: TermBudget,
+        cancelled: &'c mut dyn FnMut() -> bool,
+        track_closed_origins: bool,
+    ) -> Transformer<'a, 'c> {
+        let mut arenas = SmallArenas::new(subject);
+        let replacement = plan
+            .replacement
+            .map(|(term, root)| (arenas.intern(term), root));
+        let replacement_slots = match plan.operation {
+            Operation::SubstituteMany { replacements, .. } => replacements
+                .iter()
+                .map(|&(term, root)| (arenas.intern(term), root))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let arena_count = arenas.len();
+        let scopes = if track_closed_origins {
+            Some(Scopes::for_subject(subject_root))
         } else {
-            input
+            (!(plan.replacement.is_none()
+                && matches!(plan.operation, Operation::Raise)
+                && matches!(plan.root_mode, Mode::Rewrite { .. })))
+            .then(|| Scopes::for_subject(subject_root))
+        };
+        let initial_nodes = subject_root.index().saturating_add(1).min(256);
+        Transformer {
+            arenas,
+            subject_root,
+            replacement,
+            replacement_slots,
+            operation: plan.operation,
+            control: Control::new(budget, cancelled),
+            nodes: Vec::with_capacity(initial_nodes),
+            levels: Vec::new(),
+            level_maps: if plan.compact_levels {
+                Vec::new()
+            } else {
+                (0..arena_count).map(|_| None).collect()
+            },
+            compact_level_maps: SmallCompactLevelMaps::new(if plan.compact_levels {
+                arena_count
+            } else {
+                0
+            }),
+            level_stack: Vec::new(),
+            compact_levels: plan.compact_levels,
+            values: SmallExprIds::new(),
+            tasks: Vec::with_capacity(64),
+            memo: Visited::for_plan(&plan, subject_root),
+            scopes,
+            closed_origins: track_closed_origins.then(Vec::new),
+            opened_names: Vec::new(),
         }
     }
 
-    fn canonical_mode(&self, input: TransformInput, id: ExprId, mode: Mode) -> Mode {
+    fn canonical_mode(&self, input: ArenaSlot, id: ExprId, mode: Mode) -> Mode {
         match mode {
             Mode::Copy | Mode::Raise { amount: 0, .. } => return Mode::Copy,
             Mode::Rewrite { .. }
@@ -800,14 +1187,18 @@ impl<'a, 'c> Transformer<'a, 'c> {
                             ..
                         }
                         | Operation::OpenMany { names: [] }
-                        | Operation::InstantiateMany { terms: [] }
+                        | Operation::SubstituteMany {
+                            replacements: [],
+                            forbid_loose: false,
+                            ..
+                        }
                 ) =>
             {
                 return Mode::Copy;
             }
             _ => {}
         }
-        let Some(scope) = self.scopes.as_ref().and_then(|memo| memo.get(&(input, id))) else {
+        let Some(scope) = self.scopes.as_ref().and_then(|memo| memo.get(input, id)) else {
             return mode;
         };
         let unchanged = match mode {
@@ -822,7 +1213,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
                 Operation::Close { .. } | Operation::CloseMany { .. } => {
                     !scope.free && scope.external <= depth
                 }
-                Operation::OpenMany { .. } | Operation::InstantiateMany { .. } => {
+                Operation::OpenMany { .. } | Operation::SubstituteMany { .. } => {
                     scope.external <= depth
                 }
             },
@@ -830,19 +1221,18 @@ impl<'a, 'c> Transformer<'a, 'c> {
         if unchanged { Mode::Copy } else { mode }
     }
 
-    fn remember_scope(&mut self, input: TransformInput, id: ExprId) -> Result<(), Halt> {
+    fn remember_scope(&mut self, input: ArenaSlot, id: ExprId) -> Result<(), Halt> {
         let Some(scopes) = self.scopes.as_ref() else {
             return Ok(());
         };
-        if scopes.contains_key(&(input, id)) {
+        if scopes.get(input, id).is_some() {
             return Ok(());
         }
         let child = |id: ExprId| {
             scopes
-                .get(&(input, id))
-                .copied()
+                .get(input, id)
                 .ok_or(Halt::Fault(TermFault::MissingExpression {
-                    input: input.diagnostic(),
+                    input: input.to_term_input(),
                     index: id.index(),
                 }))
         };
@@ -877,69 +1267,47 @@ impl<'a, 'c> Transformer<'a, 'c> {
             | ExprNode::StringLiteral(_) => RewriteScope::default(),
         };
         if let Some(scopes) = self.scopes.as_mut() {
-            scopes.insert((input, id), facts);
+            scopes.insert(input, id, facts);
         }
         Ok(())
     }
 
-    fn input(&self, input: TransformInput) -> Result<&'a WireExpr, Halt> {
-        match input {
-            TransformInput::Subject => Ok(self.subject),
-            TransformInput::Replacement => self.replacement.map(|(term, _)| term).ok_or(
-                Halt::Fault(TermFault::MissingExpression {
-                    input: input.diagnostic(),
-                    index: 0,
-                }),
-            ),
-            TransformInput::Argument(index) => self.argument(index).map(|(term, _)| term),
-        }
+    #[inline]
+    fn input(&self, input: ArenaSlot) -> Result<&'a WireExpr, Halt> {
+        self.arenas
+            .get(input.index())
+            .ok_or(Halt::Fault(TermFault::MissingExpression {
+                input: input.to_term_input(),
+                index: 0,
+            }))
     }
 
-    fn root(&self, input: TransformInput) -> Result<ExprId, Halt> {
-        match input {
-            TransformInput::Subject => Ok(self.subject_root),
-            TransformInput::Replacement => self.replacement.map(|(_, root)| root).ok_or(
-                Halt::Fault(TermFault::MissingExpression {
-                    input: input.diagnostic(),
-                    index: 0,
-                }),
-            ),
-            TransformInput::Argument(index) => self.argument(index).map(|(_, root)| root),
-        }
+    fn replacement_target(&self) -> Result<(ArenaSlot, ExprId), Halt> {
+        self.replacement
+            .ok_or(Halt::Fault(TermFault::MissingExpression {
+                input: TermInput::Replacement,
+                index: 0,
+            }))
     }
 
-    fn argument(&self, index: u32) -> Result<(&'a WireExpr, ExprId), Halt> {
-        match self.operation {
-            Operation::InstantiateMany { terms } => terms.get(index as usize).copied(),
-            _ => None,
-        }
-        .ok_or(Halt::Fault(TermFault::MissingExpression {
-            input: TermInput::Replacement,
-            index: 0,
-        }))
+    #[inline]
+    fn map_index(input: ArenaSlot) -> usize {
+        input.index()
     }
 
-    fn map_index(input: TransformInput) -> usize {
-        match input {
-            TransformInput::Subject => 0,
-            TransformInput::Replacement => 1,
-            TransformInput::Argument(index) => index as usize + 2,
-        }
-    }
-
-    fn expression(&self, input: TransformInput, id: ExprId) -> Result<&'a ExprNode, Halt> {
+    fn expression(&self, input: ArenaSlot, id: ExprId) -> Result<&'a ExprNode, Halt> {
         self.input(input)?
             .node(id)
             .ok_or(Halt::Fault(TermFault::MissingExpression {
-                input: input.diagnostic(),
+                input: input.to_term_input(),
                 index: id.index(),
             }))
     }
 
-    fn validate_child(input: TransformInput, parent: ExprId, child: ExprId) -> Result<(), Halt> {
+    fn validate_child(input: ArenaSlot, parent: ExprId, child: ExprId) -> Result<(), Halt> {
         if child.index() >= parent.index() {
             return Err(Halt::Fault(TermFault::NonBackwardExpressionReference {
-                input: input.diagnostic(),
+                input: input.to_term_input(),
                 parent: parent.index(),
                 child: child.index(),
             }));
@@ -947,7 +1315,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
         Ok(())
     }
 
-    fn validate_expression(input: TransformInput, id: ExprId, node: &ExprNode) -> Result<(), Halt> {
+    fn validate_expression(input: ArenaSlot, id: ExprId, node: &ExprNode) -> Result<(), Halt> {
         match node {
             ExprNode::Apply { function, argument } => {
                 Self::validate_child(input, id, *function)?;
@@ -1002,7 +1370,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
         Ok(())
     }
 
-    fn mapped_level(&mut self, input: TransformInput, id: LevelId) -> Result<LevelId, Halt> {
+    fn mapped_level(&mut self, input: ArenaSlot, id: LevelId) -> Result<LevelId, Halt> {
         if self.compact_levels {
             return self.ensure_compact_level(input, id);
         }
@@ -1012,18 +1380,19 @@ impl<'a, 'c> Transformer<'a, 'c> {
             .and_then(|mapping| mapping.get(id.index()))
             .copied()
             .ok_or(Halt::Fault(TermFault::MissingLevel {
-                input: input.diagnostic(),
+                input: input.to_term_input(),
                 index: id.index(),
             }))
     }
 
-    fn ensure_levels(&mut self, input: TransformInput) -> Result<(), Halt> {
+    fn ensure_levels(&mut self, input: ArenaSlot) -> Result<(), Halt> {
         let map_index = Self::map_index(input);
         if self.level_maps[map_index].is_some() {
             return Ok(());
         }
         let source_len = self.input(input)?.levels().len();
-        let mut mapping = Vec::new();
+        let mut mapping = Vec::with_capacity(source_len);
+        self.levels.reserve(source_len);
         for index in 0..source_len {
             self.control.step(index)?;
             let node = self
@@ -1031,7 +1400,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
                 .levels()
                 .get(index)
                 .ok_or(Halt::Fault(TermFault::MissingLevel {
-                    input: input.diagnostic(),
+                    input: input.to_term_input(),
                     index,
                 }))?
                 .clone();
@@ -1063,133 +1432,133 @@ impl<'a, 'c> Transformer<'a, 'c> {
         Ok(())
     }
 
-    fn ensure_compact_level(
-        &mut self,
-        input: TransformInput,
-        root: LevelId,
-    ) -> Result<LevelId, Halt> {
+    fn ensure_compact_level(&mut self, input: ArenaSlot, root: LevelId) -> Result<LevelId, Halt> {
         let map_index = Self::map_index(input);
-        if let Some(mapped) = self.compact_level_maps[map_index].get(root.index()) {
+        if let Some(mapped) = self.compact_level_maps.get(map_index).get(root.index()) {
             return Ok(mapped);
         }
-        if self.input(input)?.level(root).is_none() {
+        let source_arena = self.input(input)?;
+        let Some(root_node) = source_arena.level(root) else {
             return Err(Halt::Fault(TermFault::MissingLevel {
-                input: input.diagnostic(),
+                input: input.to_term_input(),
                 index: root.index(),
             }));
+        };
+        // Fast zero-allocation path for leaf levels (`Zero`, `Parameter`, `Meta`).
+        if matches!(
+            root_node,
+            LevelNode::Zero | LevelNode::Parameter(_) | LevelNode::Meta(_)
+        ) {
+            self.control.step(root.index())?;
+            self.control
+                .output(level_owned_units(root_node), root.index())?;
+            let observed = usize_units(self.levels.len()).saturating_add(1);
+            self.control.admit_arena_node(observed, root.index())?;
+            let mapped = LevelId::from_index(self.levels.len())
+                .ok_or_else(|| self.control.arena_nodes(observed, root.index()))?;
+            self.levels.push(root_node.clone());
+            self.compact_level_maps
+                .get_mut(map_index)
+                .insert(root.index(), mapped);
+            return Ok(mapped);
         }
 
-        let mut stack = vec![(root, false)];
-        while let Some((id, expanded)) = stack.pop() {
-            if self.compact_level_maps[map_index].contains(id.index()) {
+        self.level_stack.clear();
+        self.level_stack.push((root, false));
+        while let Some((id, expanded)) = self.level_stack.pop() {
+            if self.compact_level_maps.get(map_index).contains(id.index()) {
                 continue;
             }
-            let node = self
-                .input(input)?
+            let node_ref = source_arena
                 .level(id)
                 .ok_or(Halt::Fault(TermFault::MissingLevel {
-                    input: input.diagnostic(),
+                    input: input.to_term_input(),
                     index: id.index(),
-                }))?
-                .clone();
-            let children: [Option<LevelId>; 2] = match &node {
-                LevelNode::Succ(child) => [Some(*child), None],
-                LevelNode::Max(left, right) | LevelNode::IMax(left, right) => {
-                    [Some(*left), Some(*right)]
-                }
-                LevelNode::Zero | LevelNode::Parameter(_) | LevelNode::Meta(_) => [None, None],
-            };
-            for child in children.into_iter().flatten() {
-                if child.index() >= id.index() {
-                    return Err(Halt::Fault(TermFault::NonBackwardLevelReference {
-                        input: input.diagnostic(),
-                        parent: id.index(),
-                        child: child.index(),
-                    }));
-                }
-                if self.input(input)?.level(child).is_none() {
-                    return Err(Halt::Fault(TermFault::MissingLevel {
-                        input: input.diagnostic(),
-                        index: child.index(),
-                    }));
-                }
-            }
+                }))?;
             if !expanded {
-                stack.push((id, true));
+                let children: [Option<LevelId>; 2] = match node_ref {
+                    LevelNode::Succ(child) => [Some(*child), None],
+                    LevelNode::Max(left, right) | LevelNode::IMax(left, right) => {
+                        [Some(*left), Some(*right)]
+                    }
+                    LevelNode::Zero | LevelNode::Parameter(_) | LevelNode::Meta(_) => [None, None],
+                };
+                for child in children.into_iter().flatten() {
+                    if child.index() >= id.index() {
+                        return Err(Halt::Fault(TermFault::NonBackwardLevelReference {
+                            input: input.to_term_input(),
+                            parent: id.index(),
+                            child: child.index(),
+                        }));
+                    }
+                    if source_arena.level(child).is_none() {
+                        return Err(Halt::Fault(TermFault::MissingLevel {
+                            input: input.to_term_input(),
+                            index: child.index(),
+                        }));
+                    }
+                }
+                self.level_stack.push((id, true));
+                let level_map = self.compact_level_maps.get(map_index);
                 for child in children.into_iter().rev().flatten() {
-                    if !self.compact_level_maps[map_index].contains(child.index()) {
-                        stack.push((child, false));
+                    if !level_map.contains(child.index()) {
+                        self.level_stack.push((child, false));
                     }
                 }
                 continue;
             }
 
             self.control.step(id.index())?;
-            self.control.output(level_owned_units(&node), id.index())?;
-            let mapped_node = match node {
+            self.control
+                .output(level_owned_units(node_ref), id.index())?;
+            let level_map = self.compact_level_maps.get(map_index);
+            let mapped_node = match node_ref {
                 LevelNode::Zero => LevelNode::Zero,
                 LevelNode::Succ(child) => LevelNode::Succ(Self::mapped_compact_level(
-                    &self.compact_level_maps[map_index],
+                    level_map,
                     input,
                     id.index(),
-                    child,
+                    *child,
                 )?),
                 LevelNode::Max(left, right) => LevelNode::Max(
-                    Self::mapped_compact_level(
-                        &self.compact_level_maps[map_index],
-                        input,
-                        id.index(),
-                        left,
-                    )?,
-                    Self::mapped_compact_level(
-                        &self.compact_level_maps[map_index],
-                        input,
-                        id.index(),
-                        right,
-                    )?,
+                    Self::mapped_compact_level(level_map, input, id.index(), *left)?,
+                    Self::mapped_compact_level(level_map, input, id.index(), *right)?,
                 ),
                 LevelNode::IMax(left, right) => LevelNode::IMax(
-                    Self::mapped_compact_level(
-                        &self.compact_level_maps[map_index],
-                        input,
-                        id.index(),
-                        left,
-                    )?,
-                    Self::mapped_compact_level(
-                        &self.compact_level_maps[map_index],
-                        input,
-                        id.index(),
-                        right,
-                    )?,
+                    Self::mapped_compact_level(level_map, input, id.index(), *left)?,
+                    Self::mapped_compact_level(level_map, input, id.index(), *right)?,
                 ),
-                LevelNode::Parameter(name) => LevelNode::Parameter(name),
-                LevelNode::Meta(name) => LevelNode::Meta(name),
+                LevelNode::Parameter(name) => LevelNode::Parameter(name.clone()),
+                LevelNode::Meta(name) => LevelNode::Meta(name.clone()),
             };
             let observed = usize_units(self.levels.len()).saturating_add(1);
             self.control.admit_arena_node(observed, id.index())?;
             let mapped = LevelId::from_index(self.levels.len())
                 .ok_or_else(|| self.control.arena_nodes(observed, id.index()))?;
             self.levels.push(mapped_node);
-            self.compact_level_maps[map_index].insert(id.index(), mapped);
+            self.compact_level_maps
+                .get_mut(map_index)
+                .insert(id.index(), mapped);
         }
 
-        self.compact_level_maps[map_index]
+        self.compact_level_maps
+            .get(map_index)
             .get(root.index())
             .ok_or(Halt::Fault(TermFault::MissingLevel {
-                input: input.diagnostic(),
+                input: input.to_term_input(),
                 index: root.index(),
             }))
     }
 
     fn mapped_prior_level(
         mapping: &[LevelId],
-        input: TransformInput,
+        input: ArenaSlot,
         parent: usize,
         child: LevelId,
     ) -> Result<LevelId, Halt> {
         if child.index() >= parent {
             return Err(Halt::Fault(TermFault::NonBackwardLevelReference {
-                input: input.diagnostic(),
+                input: input.to_term_input(),
                 parent,
                 child: child.index(),
             }));
@@ -1198,20 +1567,20 @@ impl<'a, 'c> Transformer<'a, 'c> {
             .get(child.index())
             .copied()
             .ok_or(Halt::Fault(TermFault::MissingLevel {
-                input: input.diagnostic(),
+                input: input.to_term_input(),
                 index: child.index(),
             }))
     }
 
     fn mapped_compact_level(
         mapping: &CompactLevelMap,
-        input: TransformInput,
+        input: ArenaSlot,
         parent: usize,
         child: LevelId,
     ) -> Result<LevelId, Halt> {
         if child.index() >= parent {
             return Err(Halt::Fault(TermFault::NonBackwardLevelReference {
-                input: input.diagnostic(),
+                input: input.to_term_input(),
                 parent,
                 child: child.index(),
             }));
@@ -1219,7 +1588,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
         mapping
             .get(child.index())
             .ok_or(Halt::Fault(TermFault::MissingLevel {
-                input: input.diagnostic(),
+                input: input.to_term_input(),
                 index: child.index(),
             }))
     }
@@ -1254,9 +1623,10 @@ impl<'a, 'c> Transformer<'a, 'c> {
                     let sought = u64::from(target).saturating_add(scope);
                     match u64::from(index).cmp(&sought) {
                         std::cmp::Ordering::Equal => {
+                            let (slot, root) = self.replacement_target()?;
                             self.tasks.push(Task::Visit {
-                                input: TransformInput::Replacement,
-                                id: self.root(TransformInput::Replacement)?,
+                                input: slot,
+                                id: root,
                                 mode: Mode::Raise {
                                     amount: scope,
                                     cutoff: 0,
@@ -1289,15 +1659,18 @@ impl<'a, 'c> Transformer<'a, 'c> {
                         // last name. Free locals need no lifting beneath the
                         // subject's own binders.
                         let ordinal = names.len() - 1 - external as usize;
-                        if let Some(done) = self.opened_names.get(&ordinal) {
-                            self.values.push(*done);
+                        if let Some(Some(done)) = self.opened_names.get(ordinal).copied() {
+                            self.values.push(done);
                             return Ok(());
                         }
                         let name = names[ordinal];
                         self.control
                             .output(1u64.saturating_add(name_owned_units(name)), at)?;
                         let done = self.push_reserved(ExprNode::Free { name: name.clone() }, at)?;
-                        self.opened_names.insert(ordinal, done);
+                        if self.opened_names.len() <= ordinal {
+                            self.opened_names.resize(ordinal + 1, None);
+                        }
+                        self.opened_names[ordinal] = Some(done);
                         self.values.push(done);
                         Ok(())
                     } else {
@@ -1312,22 +1685,38 @@ impl<'a, 'c> Transformer<'a, 'c> {
                         )
                     }
                 }
-                Operation::InstantiateMany { terms } => {
+                Operation::SubstituteMany {
+                    replacements,
+                    closed_replacements,
+                    forbid_loose,
+                } => {
                     let Some(external) = u64::from(index).checked_sub(scope) else {
                         return self.emit(ExprNode::Bound { index }, at);
                     };
-                    let count = usize_units(terms.len());
+                    let count = usize_units(replacements.len());
                     if external < count {
-                        let ordinal = terms.len() - 1 - external as usize;
-                        self.tasks.push(Task::Visit {
-                            input: TransformInput::Argument(ordinal as u32),
-                            id: terms[ordinal].1,
-                            mode: Mode::Raise {
+                        let ordinal = replacements.len() - 1 - external as usize;
+                        let (slot, root) = self.replacement_slots[ordinal];
+                        let mode = if closed_replacements {
+                            Mode::Copy
+                        } else {
+                            Mode::Raise {
                                 amount: scope,
                                 cutoff: 0,
-                            },
+                            }
+                        };
+                        self.tasks.push(Task::Visit {
+                            input: slot,
+                            id: root,
+                            mode,
                         });
                         Ok(())
+                    } else if forbid_loose {
+                        let external_bound_span =
+                            u32::try_from(external.saturating_add(1)).unwrap_or(u32::MAX);
+                        Err(Halt::LooseBoundVariables {
+                            external_bound_span,
+                        })
                     } else {
                         self.emit(
                             ExprNode::Bound {
@@ -1361,16 +1750,16 @@ impl<'a, 'c> Transformer<'a, 'c> {
         }
     }
 
-    fn visit(&mut self, input: TransformInput, id: ExprId, mode: Mode) -> Result<(), Halt> {
+    fn visit(&mut self, input: ArenaSlot, id: ExprId, mode: Mode) -> Result<(), Halt> {
         self.control.step(id.index())?;
-        let free_action = {
-            let node = self.expression(input, id)?;
-            Self::validate_expression(input, id, node)?;
-            match node {
-                ExprNode::Bound { index } => {
-                    return self.visit_bound(*index, mode, id.index());
-                }
-                ExprNode::Free { name } => Some(match mode {
+        let node = self.expression(input, id)?;
+        Self::validate_expression(input, id, node)?;
+        match node {
+            ExprNode::Bound { index } => {
+                return self.visit_bound(*index, mode, id.index());
+            }
+            ExprNode::Free { name } => {
+                let action = match mode {
                     Mode::Copy => FreeAction::Retain,
                     Mode::Raise { .. } => FreeAction::Retain,
                     Mode::Rewrite { scope } => match self.operation {
@@ -1395,67 +1784,50 @@ impl<'a, 'c> Transformer<'a, 'c> {
                         | Operation::Bound { .. }
                         | Operation::Close { .. }
                         | Operation::OpenMany { .. }
-                        | Operation::InstantiateMany { .. }
+                        | Operation::SubstituteMany { .. }
                         | Operation::Free { .. } => FreeAction::Retain,
                     },
-                }),
-                ExprNode::Meta { .. }
-                | ExprNode::Sort { .. }
-                | ExprNode::Constant { .. }
-                | ExprNode::Apply { .. }
-                | ExprNode::Lambda { .. }
-                | ExprNode::Forall { .. }
-                | ExprNode::Let { .. }
-                | ExprNode::NatLiteral { .. }
-                | ExprNode::StringLiteral(_)
-                | ExprNode::Metadata { .. }
-                | ExprNode::Projection { .. } => None,
-            }
-        };
-
-        if let Some(action) = free_action {
-            match action {
-                FreeAction::Retain => {
-                    let output_units = expression_owned_units(self.expression(input, id)?);
-                    self.control.output(output_units, id.index())?;
-                    let ExprNode::Free { name } = self.expression(input, id)? else {
-                        return Err(Halt::Fault(TermFault::MissingExpression {
-                            input: input.diagnostic(),
-                            index: id.index(),
-                        }));
-                    };
-                    return self.retain_reserved(ExprNode::Free { name: name.clone() }, id.index());
-                }
-                FreeAction::Close { index } => {
-                    if index > u64::from(MAX_BVAR_INDEX) {
-                        return Err(self.control.bound_index(index, id.index()));
+                };
+                return match action {
+                    FreeAction::Retain => {
+                        let output_units = expression_owned_units(node);
+                        self.control.output(output_units, id.index())?;
+                        self.retain_reserved(ExprNode::Free { name: name.clone() }, id.index())
                     }
-                    return self.emit(
-                        ExprNode::Bound {
-                            index: index as u32,
-                        },
-                        id.index(),
-                    );
-                }
-                FreeAction::Replace { scope } => {
-                    self.tasks.push(Task::Visit {
-                        input: TransformInput::Replacement,
-                        id: self.root(TransformInput::Replacement)?,
-                        mode: Mode::Raise {
-                            amount: scope,
-                            cutoff: 0,
-                        },
-                    });
-                    return Ok(());
-                }
+                    FreeAction::Close { index } => {
+                        if index > u64::from(MAX_BVAR_INDEX) {
+                            return Err(self.control.bound_index(index, id.index()));
+                        }
+                        self.emit(
+                            ExprNode::Bound {
+                                index: index as u32,
+                            },
+                            id.index(),
+                        )
+                    }
+                    FreeAction::Replace { scope } => {
+                        let (slot, root) = self.replacement_target()?;
+                        self.tasks.push(Task::Visit {
+                            input: slot,
+                            id: root,
+                            mode: Mode::Raise {
+                                amount: scope,
+                                cutoff: 0,
+                            },
+                        });
+                        Ok(())
+                    }
+                };
             }
+            _ => {}
         }
 
-        let output_units = expression_owned_units(self.expression(input, id)?);
+        let output_units = expression_owned_units(node);
         self.control.output(output_units, id.index())?;
-        // Avoid cloning `ExprNode` (notably `Constant { levels: Vec<LevelId> }`)
-        // on the hot `Apply`, `Sort`, and `Constant` arms.
-        match self.expression(input, id)? {
+        match node {
+            ExprNode::Bound { .. } | ExprNode::Free { .. } => {
+                unreachable!("handled above")
+            }
             ExprNode::Apply { function, argument } => {
                 let (function, argument) = (*function, *argument);
                 self.tasks.push(Task::Build(Frame::Apply));
@@ -1469,70 +1841,39 @@ impl<'a, 'c> Transformer<'a, 'c> {
                     id: function,
                     mode,
                 });
-                return Ok(());
+                Ok(())
             }
             ExprNode::Sort { level } => {
-                let level = *level;
-                let level = self.mapped_level(input, level)?;
-                return self.retain_reserved(ExprNode::Sort { level }, id.index());
+                let level = self.mapped_level(input, *level)?;
+                self.retain_reserved(ExprNode::Sort { level }, id.index())
             }
             ExprNode::Constant { name, levels } => {
                 let name = name.clone();
-                let source_levels: &[LevelId] = levels;
-                let mut mapped = Vec::with_capacity(source_levels.len());
-                for &level in source_levels {
+                let mut mapped = Vec::with_capacity(levels.len());
+                for &level in levels {
                     mapped.push(self.mapped_level(input, level)?);
                 }
-                return self.retain_reserved(
+                self.retain_reserved(
                     ExprNode::Constant {
                         name,
                         levels: mapped,
                     },
                     id.index(),
-                );
+                )
             }
-            _ => {}
-        }
-        let node = self.expression(input, id)?.clone();
-        match node {
-            ExprNode::Bound { .. }
-            | ExprNode::Free { .. }
-            | ExprNode::Apply { .. }
-            | ExprNode::Sort { .. }
-            | ExprNode::Constant { .. } => {
-                unreachable!("handled before cloning")
+            ExprNode::Meta { name } => {
+                let name = name.clone();
+                self.retain_reserved(ExprNode::Meta { name }, id.index())
             }
-            ExprNode::Meta { name } => self.retain_reserved(ExprNode::Meta { name }, id.index()),
             ExprNode::Lambda {
-                binder_name,
-                binder_type,
-                body,
-                style,
-            } => {
-                let (ordinary, body_mode) = Self::child_modes(mode);
-                self.tasks
-                    .push(Task::Build(Frame::Lambda { binder_name, style }));
-                self.tasks.push(Task::Visit {
-                    input,
-                    id: body,
-                    mode: body_mode,
-                });
-                self.tasks.push(Task::Visit {
-                    input,
-                    id: binder_type,
-                    mode: ordinary,
-                });
-                Ok(())
+                binder_type, body, ..
             }
-            ExprNode::Forall {
-                binder_name,
-                binder_type,
-                body,
-                style,
+            | ExprNode::Forall {
+                binder_type, body, ..
             } => {
+                let (binder_type, body) = (*binder_type, *body);
                 let (ordinary, body_mode) = Self::child_modes(mode);
-                self.tasks
-                    .push(Task::Build(Frame::Forall { binder_name, style }));
+                self.tasks.push(Task::Build(Frame::Node { input, id }));
                 self.tasks.push(Task::Visit {
                     input,
                     id: body,
@@ -1546,17 +1887,11 @@ impl<'a, 'c> Transformer<'a, 'c> {
                 Ok(())
             }
             ExprNode::Let {
-                declaration_name,
-                type_,
-                value,
-                body,
-                non_dependent,
+                type_, value, body, ..
             } => {
+                let (type_, value, body) = (*type_, *value, *body);
                 let (ordinary, body_mode) = Self::child_modes(mode);
-                self.tasks.push(Task::Build(Frame::Let {
-                    declaration_name,
-                    non_dependent,
-                }));
+                self.tasks.push(Task::Build(Frame::Node { input, id }));
                 self.tasks.push(Task::Visit {
                     input,
                     id: body,
@@ -1575,32 +1910,16 @@ impl<'a, 'c> Transformer<'a, 'c> {
                 Ok(())
             }
             ExprNode::NatLiteral { limbs_le } => {
+                let limbs_le = limbs_le.clone();
                 self.retain_reserved(ExprNode::NatLiteral { limbs_le }, id.index())
             }
             ExprNode::StringLiteral(text) => {
+                let text = text.clone();
                 self.retain_reserved(ExprNode::StringLiteral(text), id.index())
             }
-            ExprNode::Metadata {
-                entries,
-                expression,
-            } => {
-                self.tasks.push(Task::Build(Frame::Metadata { entries }));
-                self.tasks.push(Task::Visit {
-                    input,
-                    id: expression,
-                    mode,
-                });
-                Ok(())
-            }
-            ExprNode::Projection {
-                structure_name,
-                index,
-                expression,
-            } => {
-                self.tasks.push(Task::Build(Frame::Projection {
-                    structure_name,
-                    index,
-                }));
+            ExprNode::Metadata { expression, .. } | ExprNode::Projection { expression, .. } => {
+                let expression = *expression;
+                self.tasks.push(Task::Build(Frame::Node { input, id }));
                 self.tasks.push(Task::Visit {
                     input,
                     id: expression,
@@ -1624,104 +1943,94 @@ impl<'a, 'c> Transformer<'a, 'c> {
                 let function = self.pop_value()?;
                 ExprNode::Apply { function, argument }
             }
-            Frame::Lambda { binder_name, style } => {
-                let body = self.pop_value()?;
-                let binder_type = self.pop_value()?;
+            Frame::Node { input, id } => match self.expression(input, id)? {
                 ExprNode::Lambda {
-                    binder_name,
-                    binder_type,
-                    body,
-                    style,
+                    binder_name, style, ..
+                } => {
+                    let (binder_name, style) = (binder_name.clone(), *style);
+                    let body = self.pop_value()?;
+                    let binder_type = self.pop_value()?;
+                    ExprNode::Lambda {
+                        binder_name,
+                        binder_type,
+                        body,
+                        style,
+                    }
                 }
-            }
-            Frame::Forall { binder_name, style } => {
-                let body = self.pop_value()?;
-                let binder_type = self.pop_value()?;
                 ExprNode::Forall {
-                    binder_name,
-                    binder_type,
-                    body,
-                    style,
+                    binder_name, style, ..
+                } => {
+                    let (binder_name, style) = (binder_name.clone(), *style);
+                    let body = self.pop_value()?;
+                    let binder_type = self.pop_value()?;
+                    ExprNode::Forall {
+                        binder_name,
+                        binder_type,
+                        body,
+                        style,
+                    }
                 }
-            }
-            Frame::Let {
-                declaration_name,
-                non_dependent,
-            } => {
-                let body = self.pop_value()?;
-                let value = self.pop_value()?;
-                let type_ = self.pop_value()?;
                 ExprNode::Let {
                     declaration_name,
-                    type_,
-                    value,
-                    body,
                     non_dependent,
+                    ..
+                } => {
+                    let (declaration_name, non_dependent) =
+                        (declaration_name.clone(), *non_dependent);
+                    let body = self.pop_value()?;
+                    let value = self.pop_value()?;
+                    let type_ = self.pop_value()?;
+                    ExprNode::Let {
+                        declaration_name,
+                        type_,
+                        value,
+                        body,
+                        non_dependent,
+                    }
                 }
-            }
-            Frame::Metadata { entries } => {
-                let expression = self.pop_value()?;
-                ExprNode::Metadata {
-                    entries,
-                    expression,
+                ExprNode::Metadata { entries, .. } => {
+                    let entries = entries.clone();
+                    let expression = self.pop_value()?;
+                    ExprNode::Metadata {
+                        entries,
+                        expression,
+                    }
                 }
-            }
-            Frame::Projection {
-                structure_name,
-                index,
-            } => {
-                let expression = self.pop_value()?;
                 ExprNode::Projection {
                     structure_name,
                     index,
-                    expression,
+                    ..
+                } => {
+                    let (structure_name, index) = (structure_name.clone(), *index);
+                    let expression = self.pop_value()?;
+                    ExprNode::Projection {
+                        structure_name,
+                        index,
+                        expression,
+                    }
                 }
-            }
+                _ => {
+                    return Err(Halt::Fault(TermFault::MissingExpression {
+                        input: input.to_term_input(),
+                        index: id.index(),
+                    }));
+                }
+            },
         };
         let id = self.push_reserved(node, self.nodes.len())?;
         self.values.push(id);
         Ok(())
     }
 
-    // Keep telescope-only setup out of the ordinary transform's stack frame.
-    // Conversion also calls this transformer on a bounded 64 KiB thread.
-    #[inline(never)]
-    fn prepare_arguments(&mut self, terms: &[(&WireExpr, ExprId)]) -> Result<(), Halt> {
-        let mut inputs = BTreeMap::new();
-        inputs.insert(std::ptr::from_ref(self.subject), TransformInput::Subject);
-        if let Some((replacement, _)) = self.replacement {
-            inputs
-                .entry(std::ptr::from_ref(replacement))
-                .or_insert(TransformInput::Replacement);
-        }
-        for (index, (term, _)) in terms.iter().enumerate() {
-            self.control.step(index)?;
-            if usize_units(index) > u64::from(MAX_BVAR_INDEX) {
-                return Err(self.control.bound_index(usize_units(index), index));
-            }
-            let input = *inputs
-                .entry(std::ptr::from_ref(*term))
-                .or_insert(TransformInput::Argument(index as u32));
-            self.argument_inputs.push(input);
-            self.level_maps.push(None);
-            self.compact_level_maps.push(CompactLevelMap::default());
-        }
-        Ok(())
-    }
-
     fn run(mut self, root_mode: Mode) -> Result<(WireExpr, Option<ClosedOrigins>), Halt> {
-        if let Operation::InstantiateMany { terms } = self.operation {
-            self.prepare_arguments(terms)?;
-        }
         self.tasks.push(Task::Visit {
-            input: TransformInput::Subject,
+            input: ArenaSlot::SUBJECT,
             id: self.subject_root,
             mode: root_mode,
         });
         while let Some(task) = self.tasks.pop() {
             match task {
                 Task::Visit { input, id, mode } => {
-                    let input = self.canonical_input(input);
                     let mode = self.canonical_mode(input, id, mode);
                     if let Some(done) = self.memo.get(&(input, id, mode)) {
                         self.values.push(done);
@@ -1737,15 +2046,19 @@ impl<'a, 'c> Transformer<'a, 'c> {
                         .last()
                         .ok_or(Halt::Fault(TermFault::ValueStack { entries: 0 }))?;
                     self.memo.insert(key, done);
-                    self.remember_scope(key.0, key.1)?;
-                    if self.canonical_mode(key.0, key.1, key.2) == Mode::Copy {
-                        self.memo.insert((key.0, key.1, Mode::Copy), done);
+                    if key.2 != Mode::Copy {
+                        self.remember_scope(key.0, key.1)?;
+                        if self.canonical_mode(key.0, key.1, key.2) == Mode::Copy {
+                            self.memo.insert((key.0, key.1, Mode::Copy), done);
+                        }
+                    } else if self.closed_origins.is_some() && key.0 == ArenaSlot::SUBJECT {
+                        self.remember_scope(key.0, key.1)?;
                     }
-                    if key.0 == TransformInput::Subject
+                    if key.0 == ArenaSlot::SUBJECT
                         && self
                             .scopes
                             .as_ref()
-                            .and_then(|memo| memo.get(&(key.0, key.1)))
+                            .and_then(|memo| memo.get(key.0, key.1))
                             .is_some_and(|scope| scope.external == 0)
                         && let Some(origins) = self.closed_origins.as_mut()
                     {
@@ -1770,34 +2083,49 @@ impl<'a, 'c> Transformer<'a, 'c> {
         {
             origins.resize(self.nodes.len(), None);
         }
+        let output_units = self.control.output_units;
         Ok((
-            WireExpr::from_parts(self.nodes, self.levels, root),
+            if self.compact_levels {
+                WireExpr::from_compact_parts_with_units(self.nodes, self.levels, root, output_units)
+            } else {
+                WireExpr::from_parts_with_units(self.nodes, self.levels, root, output_units)
+            },
             self.closed_origins,
         ))
     }
 }
 
 /// Source level index to output level, filled as referenced levels are copied.
-/// Indexed directly: compact copies look a level up once per occurrence, and a
-/// tree map there was a fifth of the checker's time on WF-recursion lemmas.
+/// Uses 4-byte `u32` slots (`u32::MAX` = unmapped) instead of 8-byte `Option<LevelId>`.
 #[derive(Default)]
-struct CompactLevelMap(Vec<Option<LevelId>>);
+struct CompactLevelMap(Vec<u32>);
 
 impl CompactLevelMap {
+    const EMPTY: u32 = u32::MAX;
+
+    #[inline]
     fn get(&self, index: usize) -> Option<LevelId> {
-        self.0.get(index).copied().flatten()
+        let raw = *self.0.get(index)?;
+        if raw == Self::EMPTY {
+            None
+        } else {
+            LevelId::from_index(raw as usize)
+        }
     }
 
+    #[inline]
     fn contains(&self, index: usize) -> bool {
-        self.get(index).is_some()
+        self.0.get(index).is_some_and(|&raw| raw != Self::EMPTY)
     }
 
     fn insert(&mut self, index: usize, level: LevelId) {
         if self.0.len() <= index {
-            self.0.resize(index + 1, None);
+            self.0.resize(index + 1, Self::EMPTY);
         }
-        if let Some(slot) = self.0.get_mut(index) {
-            *slot = Some(level);
+        if let (Some(slot), Ok(raw)) = (self.0.get_mut(index), u32::try_from(level.index()))
+            && raw != Self::EMPTY
+        {
+            *slot = raw;
         }
     }
 }
@@ -1831,29 +2159,9 @@ fn transform_subterms_with(
     budget: TermBudget,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> TermOutcome<WireExpr> {
-    let transformer = Transformer {
-        subject,
-        subject_root,
-        replacement: plan.replacement,
-        operation: plan.operation,
-        control: Control::new(budget, cancelled),
-        nodes: Vec::new(),
-        levels: Vec::new(),
-        level_maps: InputMaps::default(),
-        compact_level_maps: InputMaps::default(),
-        argument_inputs: Vec::new(),
-        compact_levels: plan.compact_levels,
-        values: Vec::new(),
-        tasks: Vec::new(),
-        memo: Visited::for_plan(&plan, subject_root),
-        scopes: (!(plan.replacement.is_none()
-            && matches!(plan.operation, Operation::Raise)
-            && matches!(plan.root_mode, Mode::Rewrite { .. })))
-        .then(ScopeMemo::default),
-        closed_origins: None,
-        opened_names: BTreeMap::new(),
-    };
-    outcome(transformer.run(plan.root_mode).map(|(term, _)| term))
+    let root_mode = plan.root_mode;
+    let transformer = Transformer::new(subject, subject_root, plan, budget, cancelled, false);
+    outcome(transformer.run(root_mode).map(|(term, _)| term))
 }
 
 fn transform_subterms_with_closed_origins(
@@ -1863,29 +2171,97 @@ fn transform_subterms_with_closed_origins(
     budget: TermBudget,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> TermOutcome<(WireExpr, ClosedOrigins)> {
-    let transformer = Transformer {
-        subject,
-        subject_root,
-        replacement: plan.replacement,
-        operation: plan.operation,
-        control: Control::new(budget, cancelled),
-        nodes: Vec::new(),
-        levels: Vec::new(),
-        level_maps: InputMaps::default(),
-        compact_level_maps: InputMaps::default(),
-        argument_inputs: Vec::new(),
-        compact_levels: plan.compact_levels,
-        values: Vec::new(),
-        tasks: Vec::new(),
-        memo: Visited::for_plan(&plan, subject_root),
-        scopes: Some(ScopeMemo::default()),
-        closed_origins: Some(Vec::new()),
-        opened_names: BTreeMap::new(),
-    };
+    let root_mode = plan.root_mode;
+    let transformer = Transformer::new(subject, subject_root, plan, budget, cancelled, true);
     outcome(
         transformer
-            .run(plan.root_mode)
+            .run(root_mode)
             .map(|(term, origins)| (term, origins.unwrap_or_default())),
+    )
+}
+
+/// Instantiate an outer-to-inner telescope simultaneously, in one traversal.
+///
+/// Bound zero selects the last argument. Bound variables belonging to retained
+/// binders remain local, inserted arguments are lifted beneath those binders,
+/// and surviving external indices decrease by the telescope length. Arguments
+/// are expressions in the caller's context, not in the consumed telescope:
+/// they are never substituted into one another. For bound-closed arguments
+/// this is exactly repeated substitution at zero, in reverse argument order.
+pub(crate) fn instantiate_bound_telescope_with(
+    term: &WireExpr,
+    arguments: &[(&WireExpr, ExprId)],
+    budget: TermBudget,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> TermOutcome<WireExpr> {
+    if usize_units(arguments.len()) > u64::from(MAX_BVAR_INDEX) {
+        return TermOutcome::Inconclusive(TermStop::Resource {
+            limit: TermLimit::BoundIndex,
+            allowed: u64::from(MAX_BVAR_INDEX),
+            observed: usize_units(arguments.len()),
+            at: 0,
+            completed_steps: 0,
+        });
+    }
+    transform_with(
+        term,
+        None,
+        Operation::SubstituteMany {
+            replacements: arguments,
+            closed_replacements: false,
+            forbid_loose: false,
+        },
+        Mode::Rewrite { scope: 0 },
+        budget,
+        cancelled,
+    )
+}
+
+pub(crate) fn substitute_bound_telescope_subterms_with(
+    subject: &WireExpr,
+    subject_root: ExprId,
+    replacements: &[(&WireExpr, ExprId)],
+    closed_replacements: bool,
+    forbid_loose: bool,
+    budget: TermBudget,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<TermOutcome<WireExpr>, u32> {
+    let plan = TransformPlan {
+        replacement: None,
+        operation: Operation::SubstituteMany {
+            replacements,
+            closed_replacements,
+            forbid_loose,
+        },
+        root_mode: Mode::Rewrite { scope: 0 },
+        compact_levels: true,
+    };
+    let transformer = Transformer::new(subject, subject_root, plan, budget, cancelled, false);
+    outcome_or_loose(
+        transformer
+            .run(Mode::Rewrite { scope: 0 })
+            .map(|(term, _)| term),
+    )
+}
+
+pub(crate) fn open_bound_telescope_subterm_with_closed_origins(
+    term: &WireExpr,
+    root: ExprId,
+    names: &[&WireName],
+    budget: TermBudget,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> TermOutcome<(WireExpr, ClosedOrigins)> {
+    transform_subterms_with_closed_origins(
+        term,
+        root,
+        TransformPlan {
+            replacement: None,
+            operation: Operation::OpenMany { names },
+            root_mode: Mode::Rewrite { scope: 0 },
+            compact_levels: true,
+        },
+        budget,
+        cancelled,
     )
 }
 
@@ -2050,50 +2426,6 @@ pub(crate) fn open_bound_telescope_with(
         None,
         Operation::OpenMany { names },
         Mode::Rewrite { scope: 0 },
-        budget,
-        cancelled,
-    )
-}
-
-/// Instantiate an outer-to-inner telescope simultaneously, in one traversal.
-///
-/// Bound zero selects the last argument. Bound variables belonging to retained
-/// binders remain local, inserted arguments are lifted beneath those binders,
-/// and surviving external indices decrease by the telescope length. Arguments
-/// are expressions in the caller's context, not in the consumed telescope:
-/// they are never substituted into one another. For bound-closed arguments
-/// this is exactly repeated substitution at zero, in reverse argument order.
-pub(crate) fn instantiate_bound_telescope_with(
-    term: &WireExpr,
-    arguments: &[(&WireExpr, ExprId)],
-    budget: TermBudget,
-    cancelled: &mut dyn FnMut() -> bool,
-) -> TermOutcome<WireExpr> {
-    transform_with(
-        term,
-        None,
-        Operation::InstantiateMany { terms: arguments },
-        Mode::Rewrite { scope: 0 },
-        budget,
-        cancelled,
-    )
-}
-
-pub(crate) fn open_bound_telescope_with_closed_origins(
-    term: &WireExpr,
-    names: &[&WireName],
-    budget: TermBudget,
-    cancelled: &mut dyn FnMut() -> bool,
-) -> TermOutcome<(WireExpr, ClosedOrigins)> {
-    transform_subterms_with_closed_origins(
-        term,
-        term.root(),
-        TransformPlan {
-            replacement: None,
-            operation: Operation::OpenMany { names },
-            root_mode: Mode::Rewrite { scope: 0 },
-            compact_levels: true,
-        },
         budget,
         cancelled,
     )

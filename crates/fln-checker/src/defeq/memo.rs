@@ -38,11 +38,39 @@ struct Entry {
 const MAX_ENTRIES: usize = 1 << 16;
 const MAX_STORED_NODES: usize = 1 << 20;
 
+enum Bucket {
+    One(Entry),
+    Many(Vec<Entry>),
+}
+
+impl Bucket {
+    #[inline]
+    fn as_slice(&self) -> &[Entry] {
+        match self {
+            Self::One(entry) => std::slice::from_ref(entry),
+            Self::Many(entries) => entries.as_slice(),
+        }
+    }
+
+    fn push(&mut self, entry: Entry) {
+        match self {
+            Self::Many(entries) => entries.push(entry),
+            Self::One(_) => {
+                let placeholder = Bucket::Many(Vec::new());
+                let Self::One(first) = std::mem::replace(self, placeholder) else {
+                    unreachable!();
+                };
+                *self = Bucket::Many(vec![first, entry]);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
-pub(super) struct ArgumentMemo {
+pub(crate) struct ArgumentMemo {
     /// Keyed by a fixed-key fingerprint, so the order of answers never depends on
     /// the process; entries in a bucket are compared exactly.
-    buckets: PrehashedMap<Vec<Entry>>,
+    buckets: PrehashedMap<Bucket>,
     entries: usize,
     stored_nodes: usize,
 }
@@ -56,14 +84,19 @@ fn fingerprint(left: &WireExpr, right: &WireExpr, nat_scope: NatReductionScope) 
 }
 
 impl ArgumentMemo {
+    #[inline]
     pub(super) fn recall(
         &self,
         left: &WireExpr,
         right: &WireExpr,
         nat_scope: NatReductionScope,
     ) -> Option<Remembered> {
+        if self.entries == 0 {
+            return None;
+        }
         self.buckets
             .get(&fingerprint(left, right, nat_scope))?
+            .as_slice()
             .iter()
             .find(|entry| {
                 entry.nat_scope == nat_scope && entry.left == *left && entry.right == *right
@@ -79,21 +112,34 @@ impl ArgumentMemo {
         answer: Remembered,
     ) {
         let nodes = left.nodes().len().saturating_add(right.nodes().len());
-        if self.entries >= MAX_ENTRIES
-            || self.stored_nodes.saturating_add(nodes) > MAX_STORED_NODES
-            || self.recall(&left, &right, nat_scope).is_some()
+        if self.entries >= MAX_ENTRIES || self.stored_nodes.saturating_add(nodes) > MAX_STORED_NODES
         {
             return;
         }
-        self.buckets
-            .entry(fingerprint(&left, &right, nat_scope))
-            .or_default()
-            .push(Entry {
-                left,
-                right,
-                nat_scope,
-                answer,
-            });
+        let fp = fingerprint(&left, &right, nat_scope);
+        match self.buckets.entry(fp) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Bucket::One(Entry {
+                    left,
+                    right,
+                    nat_scope,
+                    answer,
+                }));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if slot.get().as_slice().iter().any(|entry| {
+                    entry.nat_scope == nat_scope && entry.left == left && entry.right == right
+                }) {
+                    return;
+                }
+                slot.get_mut().push(Entry {
+                    left,
+                    right,
+                    nat_scope,
+                    answer,
+                });
+            }
+        }
         self.entries += 1;
         self.stored_nodes += nodes;
     }

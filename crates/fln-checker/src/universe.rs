@@ -6,8 +6,8 @@
 //! relation is incomplete, and silently taking a fixpoint would be a fidelity change.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
 
+use crate::whnf::memo::{FastHashMap as HashMap, FastHashSet as HashSet};
 use crate::wire::{LevelId, LevelNode, WireLevel, WireName};
 
 const MAX_LEVEL_DEPTH: u32 = 16_777_215;
@@ -90,12 +90,12 @@ impl<'a> Normalizer<'a> {
     fn new(input: &'a [LevelNode]) -> Normalizer<'a> {
         Normalizer {
             input,
-            input_facts: HashMap::new(),
+            input_facts: HashMap::default(),
             output: Vec::new(),
             facts: Vec::new(),
-            interned: HashMap::new(),
-            normalized: HashMap::new(),
-            successors: HashMap::new(),
+            interned: HashMap::default(),
+            normalized: HashMap::default(),
+            successors: HashMap::default(),
         }
     }
 
@@ -270,7 +270,7 @@ impl<'a> Normalizer<'a> {
     fn collect_input_max(&self, root: LevelId) -> Result<Vec<LevelId>, UniverseError> {
         let mut pending = vec![root];
         let mut leaves = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(id) = pending.pop() {
             // Max normalization sorts and eliminates repeated arguments. Do
             // not first expand shared max nodes into an exponential leaf list.
@@ -291,7 +291,7 @@ impl<'a> Normalizer<'a> {
     fn collect_output_max(&self, roots: &[NormalId]) -> Result<Vec<NormalId>, UniverseError> {
         let mut pending: Vec<NormalId> = roots.iter().rev().copied().collect();
         let mut leaves = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(id) = pending.pop() {
             if !seen.insert(id) {
                 continue;
@@ -568,27 +568,72 @@ fn normal_equal(
     right_nodes: &[NormalNode],
     right_root: NormalId,
 ) -> Result<bool, UniverseError> {
-    let mut pending = vec![(left_root, right_root)];
-    let mut seen = HashSet::new();
-    while let Some((left, right)) = pending.pop() {
-        if !seen.insert((left, right)) {
+    let mut cur_l = left_root;
+    let mut cur_r = right_root;
+    let (mut p_inline, mut p_len, mut p_spill) =
+        ([(NormalId(0), NormalId(0)); 8], 0usize, Vec::new());
+    let (mut s_inline, mut s_len, mut s_spill) =
+        ([(NormalId(0), NormalId(0)); 8], 0usize, HashSet::default());
+    let mut started = false;
+    loop {
+        if started {
+            let Some((l, r)) = p_spill.pop().or_else(|| {
+                if p_len > 0 {
+                    p_len -= 1;
+                    Some(p_inline[p_len])
+                } else {
+                    None
+                }
+            }) else {
+                break;
+            };
+            cur_l = l;
+            cur_r = r;
+        } else {
+            started = true;
+        }
+        if !s_spill.is_empty() {
+            if !s_spill.insert((cur_l, cur_r)) {
+                continue;
+            }
+        } else if s_inline[..s_len].contains(&(cur_l, cur_r)) {
             continue;
+        } else if s_len < s_inline.len() {
+            s_inline[s_len] = (cur_l, cur_r);
+            s_len += 1;
+        } else {
+            s_spill.reserve(16);
+            for &item in &s_inline {
+                s_spill.insert(item);
+            }
+            s_spill.insert((cur_l, cur_r));
         }
         let left = left_nodes
-            .get(left.index())
+            .get(cur_l.index())
             .ok_or(UniverseError::InvalidArena)?;
         let right = right_nodes
-            .get(right.index())
+            .get(cur_r.index())
             .ok_or(UniverseError::InvalidArena)?;
         match (left, right) {
             (NormalNode::Zero, NormalNode::Zero) => {}
             (NormalNode::Succ(left), NormalNode::Succ(right)) => {
-                pending.push((*left, *right));
+                if p_spill.is_empty() && p_len < p_inline.len() {
+                    p_inline[p_len] = (*left, *right);
+                    p_len += 1;
+                } else {
+                    p_spill.push((*left, *right));
+                }
             }
             (NormalNode::Max(ll, lr), NormalNode::Max(rl, rr))
             | (NormalNode::IMax(ll, lr), NormalNode::IMax(rl, rr)) => {
-                pending.push((*lr, *rr));
-                pending.push((*ll, *rl));
+                for pair in [(*lr, *rr), (*ll, *rl)] {
+                    if p_spill.is_empty() && p_len < p_inline.len() {
+                        p_inline[p_len] = pair;
+                        p_len += 1;
+                    } else {
+                        p_spill.push(pair);
+                    }
+                }
             }
             (NormalNode::Parameter(left), NormalNode::Parameter(right))
             | (NormalNode::Meta(left), NormalNode::Meta(right))
@@ -601,25 +646,102 @@ fn normal_equal(
 
 fn wire_equal(
     left_nodes: &[LevelNode],
-    left_root: LevelId,
+    mut left_id: LevelId,
     right_nodes: &[LevelNode],
-    right_root: LevelId,
+    mut right_id: LevelId,
 ) -> Result<bool, UniverseError> {
-    let mut pending = vec![(left_root, right_root)];
-    let mut seen = HashSet::new();
-    while let Some((left_id, right_id)) = pending.pop() {
-        if !seen.insert((left_id, right_id)) {
+    // Fast zero-allocation loop for linear Succ/Zero/Parameter/Meta chains
+    // (vast majority of Lean universe comparisons).
+    loop {
+        let left_node = checked_level_node(left_nodes, left_id)?;
+        let right_node = checked_level_node(right_nodes, right_id)?;
+        match (left_node, right_node) {
+            (LevelNode::Zero, LevelNode::Zero) => return Ok(true),
+            (LevelNode::Parameter(left), LevelNode::Parameter(right))
+            | (LevelNode::Meta(left), LevelNode::Meta(right)) => return Ok(left == right),
+            (LevelNode::Succ(left), LevelNode::Succ(right)) => {
+                left_id = *left;
+                right_id = *right;
+            }
+            (LevelNode::Max(ll, lr), LevelNode::Max(rl, rr))
+            | (LevelNode::IMax(ll, lr), LevelNode::IMax(rl, rr)) => {
+                return wire_equal_branching(
+                    left_nodes,
+                    right_nodes,
+                    (left_id, right_id),
+                    (*ll, *rl),
+                    (*lr, *rr),
+                );
+            }
+            _ => return Ok(false),
+        }
+    }
+}
+
+fn wire_equal_branching(
+    left_nodes: &[LevelNode],
+    right_nodes: &[LevelNode],
+    root_pair: (LevelId, LevelId),
+    first: (LevelId, LevelId),
+    second: (LevelId, LevelId),
+) -> Result<bool, UniverseError> {
+    let mut p_inline = [(LevelId::ZERO, LevelId::ZERO); 8];
+    p_inline[0] = second;
+    p_inline[1] = first;
+    let mut p_len = 2usize;
+    let mut p_spill: Vec<(LevelId, LevelId)> = Vec::new();
+
+    let mut s_inline = [(LevelId::ZERO, LevelId::ZERO); 8];
+    s_inline[0] = root_pair;
+    let mut s_len = 1usize;
+    let mut s_spill: HashSet<(LevelId, LevelId)> = HashSet::default();
+
+    while let Some((left_id, right_id)) = p_spill.pop().or_else(|| {
+        if p_len > 0 {
+            p_len -= 1;
+            Some(p_inline[p_len])
+        } else {
+            None
+        }
+    }) {
+        if !s_spill.is_empty() {
+            if !s_spill.insert((left_id, right_id)) {
+                continue;
+            }
+        } else if s_inline[..s_len].contains(&(left_id, right_id)) {
             continue;
+        } else if s_len < s_inline.len() {
+            s_inline[s_len] = (left_id, right_id);
+            s_len += 1;
+        } else {
+            s_spill.reserve(16);
+            for &item in &s_inline {
+                s_spill.insert(item);
+            }
+            s_spill.insert((left_id, right_id));
         }
         let left_node = checked_level_node(left_nodes, left_id)?;
         let right_node = checked_level_node(right_nodes, right_id)?;
         match (left_node, right_node) {
             (LevelNode::Zero, LevelNode::Zero) => {}
-            (LevelNode::Succ(left), LevelNode::Succ(right)) => pending.push((*left, *right)),
+            (LevelNode::Succ(left), LevelNode::Succ(right)) => {
+                if p_spill.is_empty() && p_len < p_inline.len() {
+                    p_inline[p_len] = (*left, *right);
+                    p_len += 1;
+                } else {
+                    p_spill.push((*left, *right));
+                }
+            }
             (LevelNode::Max(ll, lr), LevelNode::Max(rl, rr))
             | (LevelNode::IMax(ll, lr), LevelNode::IMax(rl, rr)) => {
-                pending.push((*lr, *rr));
-                pending.push((*ll, *rl));
+                for pair in [(*lr, *rr), (*ll, *rl)] {
+                    if p_spill.is_empty() && p_len < p_inline.len() {
+                        p_inline[p_len] = pair;
+                        p_len += 1;
+                    } else {
+                        p_spill.push(pair);
+                    }
+                }
             }
             (LevelNode::Parameter(left), LevelNode::Parameter(right))
             | (LevelNode::Meta(left), LevelNode::Meta(right))

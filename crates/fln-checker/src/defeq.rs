@@ -19,10 +19,12 @@
 mod memo;
 mod spine;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
-use memo::{ArgumentMemo, Remembered};
+pub(crate) use memo::ArgumentMemo;
+use memo::Remembered;
 
 use crate::environment::ReducibilityHint;
 use crate::term::{TermBudget, TermOutcome, TermStop, copy_compact_subterm_with};
@@ -42,10 +44,9 @@ use crate::whnf::{
     WhnfBudget, WhnfContext, WhnfCoreOutcome, WhnfFault, WhnfInput, WhnfOutcome, WhnfRefusal,
     WhnfStop, whnf_at_with, whnf_core_step_of_with, whnf_delta_step_of_with,
 };
-use crate::wire::{
-    ExprId, ExprNode, MAX_BVAR_INDEX, NamePart, WireExpr, WireName, expression_owned_units,
-    level_owned_units, usize_units,
-};
+use crate::wire::{ExprId, ExprNode, MAX_BVAR_INDEX, NamePart, WireExpr, WireName, usize_units};
+#[cfg(test)]
+use crate::wire::{expression_owned_units, level_owned_units};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuickDefEqBudget {
@@ -244,7 +245,7 @@ pub enum DefEqLimit {
     MaterializedOwnedUnits,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DefEqSide {
     Left,
     Right,
@@ -365,6 +366,16 @@ pub enum DefEqStop {
         stop: StringExpansionStop,
         progress: DefEqProgress,
     },
+}
+
+impl DefEqStop {
+    pub fn missing_theorem_body(&self) -> Option<&WireName> {
+        match self {
+            DefEqStop::Whnf { stop, .. } => stop.missing_theorem_body(),
+            DefEqStop::NatReduction { stop, .. } => stop.missing_theorem_body(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -554,15 +565,68 @@ fn run_at(
     budget: QuickDefEqBudget,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<QuickDefEqOutcome, Halt> {
+    struct SmallQuickPending {
+        inline: [(ExprId, ExprId); 16],
+        len: usize,
+        spill: Vec<(ExprId, ExprId)>,
+    }
+    impl SmallQuickPending {
+        #[inline]
+        fn new(first: (ExprId, ExprId)) -> Self {
+            let mut inline = [(ExprId::ZERO, ExprId::ZERO); 16];
+            inline[0] = first;
+            Self {
+                inline,
+                len: 1,
+                spill: Vec::new(),
+            }
+        }
+        #[inline]
+        fn push(&mut self, item: (ExprId, ExprId)) {
+            if self.spill.is_empty() && self.len < self.inline.len() {
+                self.inline[self.len] = item;
+                self.len += 1;
+            } else {
+                self.spill.push(item);
+            }
+        }
+        #[inline]
+        fn pop(&mut self) -> Option<(ExprId, ExprId)> {
+            if let Some(item) = self.spill.pop() {
+                return Some(item);
+            }
+            if self.len > 0 {
+                self.len -= 1;
+                return Some(self.inline[self.len]);
+            }
+            None
+        }
+    }
+
     let mut control = Control::new(budget);
     control.admit_levels(left, right, cancelled)?;
-    let mut pending = vec![(left_root, right_root)];
+    let mut pending = SmallQuickPending::new((left_root, right_root));
+    let mut s_inline = [(ExprId::ZERO, ExprId::ZERO); 8];
+    let mut s_len = 0usize;
     let mut seen: crate::whnf::memo::FastHashSet<(ExprId, ExprId)> =
         crate::whnf::memo::FastHashSet::default();
 
     while let Some((left_id, right_id)) = pending.pop() {
-        if !seen.insert((left_id, right_id)) {
+        if !seen.is_empty() {
+            if !seen.insert((left_id, right_id)) {
+                continue;
+            }
+        } else if s_inline[..s_len].contains(&(left_id, right_id)) {
             continue;
+        } else if s_len < s_inline.len() {
+            s_inline[s_len] = (left_id, right_id);
+            s_len += 1;
+        } else {
+            seen.reserve(16);
+            for &item in &s_inline {
+                seen.insert(item);
+            }
+            seen.insert((left_id, right_id));
         }
         control.comparison(cancelled)?;
         let left_node = node(left, left_id, QuickDefEqSide::Left)?;
@@ -811,13 +875,13 @@ pub fn quick_def_eq_with(
     outcome(run(left, right, budget, &mut cancelled))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum DefEqSource {
     Original(DefEqSide),
-    Generated { index: usize, side: DefEqSide },
+    Generated { index: u32, side: DefEqSide },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct DefEqTerm {
     source: DefEqSource,
     root: ExprId,
@@ -840,7 +904,7 @@ impl DefEqTerm {
     fn location(self) -> DefEqLocation {
         let generation = match self.source {
             DefEqSource::Original(_) => 0,
-            DefEqSource::Generated { index, .. } => usize_units(index).saturating_add(1),
+            DefEqSource::Generated { index, .. } => u64::from(index).saturating_add(1),
         };
         DefEqLocation {
             side: self.side(),
@@ -864,7 +928,8 @@ struct SlowControl {
     budget: DefEqBudget,
     progress: DefEqProgress,
     polls: u64,
-    spines: BTreeMap<DefEqTerm, spine::Demand>,
+    spines: HashMap<DefEqTerm, spine::Demand, BuildHasherDefault<crate::whnf::memo::Fingerprinter>>,
+    constant_lookup: crate::environment::ConstantLookupCache,
 }
 
 struct OffsetMaterialization {
@@ -881,7 +946,8 @@ impl SlowControl {
                 ..DefEqProgress::default()
             },
             polls: 0,
-            spines: BTreeMap::new(),
+            spines: HashMap::default(),
+            constant_lookup: crate::environment::ConstantLookupCache::default(),
         }
     }
 
@@ -1107,15 +1173,7 @@ impl SlowControl {
             })));
         }
         self.progress.materialized_arena_nodes = observed;
-        let produced_units = term
-            .nodes()
-            .iter()
-            .fold(0_u64, |units, node| {
-                units.saturating_add(expression_owned_units(node))
-            })
-            .saturating_add(term.levels().iter().fold(0_u64, |units, node| {
-                units.saturating_add(level_owned_units(node))
-            }));
+        let produced_units = term.owned_units();
         let observed = self
             .progress
             .materialized_owned_units
@@ -1404,7 +1462,7 @@ impl GeneratedPool {
         for &(left_ref, right_ref, ..) in pending {
             for term_ref in [left_ref, right_ref] {
                 if let DefEqSource::Generated { index, .. } = term_ref.source
-                    && let Some(slot) = live.get_mut(index)
+                    && let Some(slot) = live.get_mut(index as usize)
                 {
                     *slot = true;
                 }
@@ -1454,7 +1512,7 @@ fn source_term<'a>(
         DefEqSource::Original(DefEqSide::Left) => Ok(left),
         DefEqSource::Original(DefEqSide::Right) => Ok(right),
         DefEqSource::Generated { index, side } => {
-            Ok(&generated_entry(generated, index, side)?.term)
+            Ok(&generated_entry(generated, index as usize, side)?.term)
         }
     }
 }
@@ -1487,12 +1545,12 @@ impl<'a> TermSources<'a> {
     /// the whnf module's own copy is handed over as such.
     fn whnf_input(self, reference: DefEqTerm) -> Result<WhnfInput<'a>, SlowHalt> {
         if let DefEqSource::Generated { index, side } = reference.source {
-            let entry = generated_entry(self.generated, index, side)?;
+            let entry = generated_entry(self.generated, index as usize, side)?;
             if entry.copied {
-                return Ok(WhnfInput::Copied(&entry.term));
+                return Ok(WhnfInput::CopiedWithinBudget(&entry.term));
             }
         }
-        Ok(WhnfInput::Borrowed(self.source(reference)?))
+        Ok(WhnfInput::from_term(self.source(reference)?))
     }
 }
 
@@ -1946,13 +2004,13 @@ enum NatOffsetAction {
     Peel(DefEqTerm, DefEqTerm),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum NatOffsetContext {
     Fresh,
     PairedPeel,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum StringComparisonContext {
     Ordinary,
     MatchedExpansion,
@@ -2226,9 +2284,9 @@ fn definition_height_through(
             }
             ExprNode::Constant { name, .. } => {
                 return Ok((
-                    context
-                        .constants()
-                        .find(name)
+                    control
+                        .constant_lookup
+                        .find(context.constants(), name)
                         .and_then(|constant| context.delta_body(constant))
                         .map(|definition| definition.hint().delta_priority()),
                     through_projection,
@@ -2673,12 +2731,68 @@ fn eta_structurally_equal(
     control: &mut SlowControl,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<bool, SlowHalt> {
-    let mut pending = vec![(inside, outside, 0_u64)];
-    let mut seen = BTreeSet::new();
+    struct SmallEtaPending {
+        inline: [(DefEqTerm, DefEqTerm, u64); 16],
+        len: usize,
+        spill: Vec<(DefEqTerm, DefEqTerm, u64)>,
+    }
+    impl SmallEtaPending {
+        #[inline]
+        fn new(first: (DefEqTerm, DefEqTerm, u64)) -> Self {
+            let mut inline = [first; 16];
+            inline[0] = first;
+            Self {
+                inline,
+                len: 1,
+                spill: Vec::new(),
+            }
+        }
+        #[inline]
+        fn push(&mut self, item: (DefEqTerm, DefEqTerm, u64)) {
+            if self.spill.is_empty() && self.len < self.inline.len() {
+                self.inline[self.len] = item;
+                self.len += 1;
+            } else {
+                self.spill.push(item);
+            }
+        }
+        #[inline]
+        fn pop(&mut self) -> Option<(DefEqTerm, DefEqTerm, u64)> {
+            if let Some(item) = self.spill.pop() {
+                return Some(item);
+            }
+            if self.len > 0 {
+                self.len -= 1;
+                return Some(self.inline[self.len]);
+            }
+            None
+        }
+    }
+
+    let first_item = (inside, outside, 0_u64);
+    let mut pending = SmallEtaPending::new(first_item);
+    let mut s_inline = [first_item; 8];
+    let mut s_len = 0usize;
+    let mut seen: crate::whnf::memo::FastHashSet<(DefEqTerm, DefEqTerm, u64)> =
+        crate::whnf::memo::FastHashSet::default();
 
     while let Some((inside_reference, outside_reference, cutoff)) = pending.pop() {
-        if !seen.insert((inside_reference, outside_reference, cutoff)) {
+        let key = (inside_reference, outside_reference, cutoff);
+        if !seen.is_empty() {
+            if !seen.insert(key) {
+                continue;
+            }
+        } else if s_inline[..s_len].contains(&key) {
             continue;
+        } else if s_len < s_inline.len() {
+            s_inline[s_len] = key;
+            s_len += 1;
+        } else {
+            seen.reserve(16);
+            for &item in &s_inline {
+                seen.insert(item);
+            }
+            seen.insert(key);
         }
         control.comparison(cancelled)?;
         let inside_term = sources.source(inside_reference)?;
@@ -3385,7 +3499,7 @@ fn retain_normalized(
     copied: bool,
 ) -> DefEqTerm {
     let root = term.root();
-    let index = generated.push(term, copied);
+    let index = u32::try_from(generated.push(term, copied)).expect("generated arenas fit u32");
     DefEqTerm {
         source: DefEqSource::Generated { index, side },
         root,
@@ -3628,9 +3742,9 @@ fn collect_matching_regular_spine_args(
                         return Ok(None);
                     }
                 }
-                let is_regular = context
-                    .constants()
-                    .find(left_name)
+                let is_regular = control
+                    .constant_lookup
+                    .find(context.constants(), left_name)
                     .and_then(|constant| context.delta_body(constant))
                     .map(|definition| matches!(definition.hint(), ReducibilityHint::Regular(_)))
                     .unwrap_or(false);
@@ -3693,7 +3807,7 @@ fn regular_same_head_apps_def_eq(
         // Fast zero-copy structural/alpha check directly in the existing arenas:
         // identical type and instance arguments on polymorphic regular calls no
         // longer copy two compact `WireExpr` arenas only to discover quick equality.
-        {
+        let quick_comparisons = {
             let mut quick_cancelled = false;
             let mut observed = || {
                 let stop = cancelled();
@@ -3715,6 +3829,37 @@ fn regular_same_head_apps_def_eq(
                         .saturating_add(res.comparisons);
                     continue;
                 }
+                Ok(QuickDefEqOutcome::NotEqual {
+                    completed_comparisons,
+                    ..
+                }) => {
+                    if matches!(
+                        (
+                            left_arena.node(left_visible.root),
+                            right_arena.node(right_visible.root)
+                        ),
+                        (Some(ExprNode::Sort { .. }), Some(ExprNode::Sort { .. }))
+                            | (
+                                Some(ExprNode::NatLiteral { .. }),
+                                Some(ExprNode::NatLiteral { .. })
+                            )
+                            | (
+                                Some(ExprNode::StringLiteral(_)),
+                                Some(ExprNode::StringLiteral(_))
+                            )
+                    ) {
+                        control.progress.quick_comparisons = control
+                            .progress
+                            .quick_comparisons
+                            .saturating_add(completed_comparisons);
+                        return Ok(SameHeadArguments::Unfold);
+                    }
+                    completed_comparisons
+                }
+                Ok(QuickDefEqOutcome::Deferred {
+                    completed_comparisons,
+                    ..
+                }) => completed_comparisons,
                 Err(Halt::Stop(QuickDefEqStop::Cancelled {
                     polls,
                     completed_comparisons,
@@ -3737,7 +3882,42 @@ fn regular_same_head_apps_def_eq(
                         progress: control.progress,
                     })));
                 }
-                _ => {}
+                _ => 0,
+            }
+        };
+
+        // If either non-equal argument is a Theorem application and we can defer
+        // to the typed lane, hand off immediately: every Theorem (and any partial
+        // or full application of one) inhabits `Prop`, so proof irrelevance in
+        // typed conversion settles the pair without burning up to 100k untyped
+        // steps unfolding the proof body.
+        if scope.arguments == UndecidedArguments::Defer {
+            let is_thm_head = |arena: &WireExpr, mut head: ExprId| -> bool {
+                loop {
+                    match arena.node(head) {
+                        Some(ExprNode::Apply { function, .. })
+                            if function.index() < head.index() =>
+                        {
+                            head = *function;
+                        }
+                        Some(ExprNode::Metadata { expression, .. })
+                            if expression.index() < head.index() =>
+                        {
+                            head = *expression;
+                        }
+                        Some(ExprNode::Constant { name, .. }) => {
+                            return context.constants().find(name).is_some_and(|decl| {
+                                decl.kind() == crate::environment::ConstantKind::Theorem
+                            });
+                        }
+                        _ => return false,
+                    }
+                }
+            };
+            if is_thm_head(left_arena, left_visible.root)
+                || is_thm_head(right_arena, right_visible.root)
+            {
+                return Ok(SameHeadArguments::Undecided);
             }
         }
 
@@ -3768,11 +3948,12 @@ fn regular_same_head_apps_def_eq(
             saw_cancellation |= stop;
             stop
         };
-        let outcome = def_eq_scoped_with(
+        let outcome = def_eq_after_quick_scoped_with(
             &left_wire,
             &right_wire,
             context,
             sub_budget,
+            quick_comparisons,
             scope,
             memo,
             &mut observed,
@@ -3782,6 +3963,7 @@ fn regular_same_head_apps_def_eq(
         if bounded
             && !saw_cancellation
             && let DefEqOutcome::Inconclusive(stop) = &outcome
+            && stop.missing_theorem_body().is_none()
         {
             control.absorb_defeq_progress(&stop_progress(stop));
             memo.remember(left_wire, right_wire, scope.nat, Remembered::Deferred);
@@ -3869,14 +4051,18 @@ fn run_slow(
 ) -> Result<DefEqOutcome, SlowHalt> {
     let mut control = SlowControl::new(budget, quick_comparisons);
     let mut generated = GeneratedPool::default();
-    let mut pending = vec![(
+    let mut pending = Vec::with_capacity(16);
+    pending.push((
         DefEqTerm::original(DefEqSide::Left, left.root()),
         DefEqTerm::original(DefEqSide::Right, right.root()),
         NatOffsetContext::Fresh,
         StringComparisonContext::Ordinary,
         false,
-    )];
-    let mut seen = BTreeSet::new();
+    ));
+    let mut seen: crate::whnf::memo::FastHashSet<_> = crate::whnf::memo::FastHashSet::default();
+    let mut first_seen = None;
+    let mut core_normalized: crate::whnf::memo::FastHashSet<DefEqTerm> =
+        crate::whnf::memo::FastHashSet::default();
 
     // `decomposed` marks a pair reached through a comparison whose injectivity
     // is unknown (ordinary applications, lambdas, projections, structure-eta
@@ -3894,17 +4080,28 @@ fn run_slow(
         else {
             break;
         };
-        if !seen.insert((
+        let seen_key = (
             left_reference,
             right_reference,
             offset_context,
             string_context,
             decomposed,
-        )) {
+        );
+        if seen.is_empty() {
+            if let Some(first) = first_seen {
+                if first == seen_key {
+                    continue;
+                }
+                seen.insert(first);
+                seen.insert(seen_key);
+            } else {
+                first_seen = Some(seen_key);
+            }
+        } else if !seen.insert(seen_key) {
             continue;
         }
         control.comparison(cancelled)?;
-        match compare_pair(
+        let pair_action = compare_pair(
             left_reference,
             right_reference,
             TermSources::new(left, right, &generated),
@@ -3912,7 +4109,8 @@ fn run_slow(
             false,
             &mut control,
             cancelled,
-        )? {
+        )?;
+        match pair_action {
             PairAction::Done => {}
             PairAction::Strip((next_left, next_right)) => {
                 pending.push((
@@ -3951,490 +4149,751 @@ fn run_slow(
                 );
             }
             PairAction::Normalize(need) => {
-                match nat_offset_action(
-                    (left_reference, right_reference),
+                match run_slow_normalize_step(
                     left,
                     right,
-                    &mut generated,
+                    left_reference,
+                    right_reference,
                     offset_context,
-                    &mut control,
-                    cancelled,
-                )? {
-                    NatOffsetAction::NoMatch => {}
-                    NatOffsetAction::Equal => continue,
-                    NatOffsetAction::NotEqual(mismatch) => {
-                        return mismatch_outcome(
-                            mismatch,
-                            (left_reference, right_reference),
-                            (decomposed, string_context),
-                            TermSources::new(left, right, &generated),
-                            control.progress,
-                        );
-                    }
-                    NatOffsetAction::Peel(next_left, next_right) => {
-                        pending.push((
-                            next_left,
-                            next_right,
-                            NatOffsetContext::PairedPeel,
-                            string_context,
-                            decomposed,
-                        ));
-                        continue;
-                    }
-                }
-
-                let left_core = normalize_core(
-                    left_reference,
-                    TermSources::new(left, right, &generated),
-                    context,
-                    &mut control,
-                    cancelled,
-                )?;
-                let right_core = normalize_core(
-                    right_reference,
-                    TermSources::new(left, right, &generated),
-                    context,
-                    &mut control,
-                    cancelled,
-                )?;
-                // When both weak heads reduce to identical standalone expressions
-                // (e.g. beta-redexes in generated noConfusion principles reducing
-                // to identical noConfusionType applications), reflexivity decides
-                // the pair immediately without redundant delta unfolding.
-                if let (
-                    NormalizedCore::Complete {
-                        result: left_result,
-                        ..
-                    },
-                    NormalizedCore::Complete {
-                        result: right_result,
-                        ..
-                    },
-                ) = (&left_core, &right_core)
-                    && left_result.reductions != 0
-                    && right_result.reductions != 0
-                    && left_result.term == right_result.term
-                {
-                    continue;
-                }
-                // Auxiliary K-gate reductions count as work, but a failed gate
-                // can leave the compared term unchanged. Do not resubmit that
-                // same pair forever merely because the gate spent reductions.
-                // The zero-shift structural comparison is metered by this query.
-                let mut next_left = left_reference;
-                let mut next_right = right_reference;
-                for (reference, core, next) in [
-                    (left_reference, left_core, &mut next_left),
-                    (right_reference, right_core, &mut next_right),
-                ] {
-                    if let NormalizedCore::Complete { result, copied } = core
-                        && result.reductions != 0
-                    {
-                        let candidate = retain_normalized(
-                            &mut generated,
-                            reference.side(),
-                            result.term,
-                            copied,
-                        );
-                        if !result.has_auxiliary_work
-                            || !eta_structurally_equal(
-                                candidate,
-                                reference,
-                                0,
-                                TermSources::new(left, right, &generated),
-                                &mut control,
-                                cancelled,
-                            )?
-                        {
-                            *next = candidate;
-                        }
-                    }
-                }
-                if next_left != left_reference || next_right != right_reference {
-                    pending.push((
-                        next_left,
-                        next_right,
-                        offset_context,
-                        StringComparisonContext::Ordinary,
-                        decomposed,
-                    ));
-                    continue;
-                }
-
-                // A saturated recursor must keep its major until iota has
-                // had an opportunity to fire. If both weak heads stayed stuck,
-                // congruence is still a valid sufficient proof; do not turn
-                // equal arguments beneath a neutral recursor into a deferral.
-                match compare_pair(
-                    left_reference,
-                    right_reference,
-                    TermSources::new(left, right, &generated),
-                    context,
-                    true,
-                    &mut control,
-                    cancelled,
-                )? {
-                    PairAction::Push1((first, second)) => {
-                        pending.push((first, second, offset_context, string_context, true));
-                        continue;
-                    }
-                    PairAction::Push2 {
-                        first,
-                        second,
-                        injective,
-                    } => {
-                        let decomposed = decomposed || !injective;
-                        pending.push((
-                            second.0,
-                            second.1,
-                            offset_context,
-                            string_context,
-                            decomposed,
-                        ));
-                        pending.push((
-                            first.0,
-                            first.1,
-                            offset_context,
-                            string_context,
-                            decomposed,
-                        ));
-                        continue;
-                    }
-                    _ => {}
-                }
-
-                if let Some((side, term)) = string_expansion(
-                    left_reference,
-                    right_reference,
-                    TermSources::new(left, right, &generated),
-                    &mut control,
-                    cancelled,
-                )? {
-                    // The enclosing function may erase this argument, or
-                    // return a proof whose value is irrelevant. Expanding a
-                    // string cannot restore negative authority lost above it.
-                    let next_string_context = if decomposed {
-                        string_context
-                    } else {
-                        StringComparisonContext::MatchedExpansion
-                    };
-                    match side {
-                        DefEqSide::Left => {
-                            let next_left = retain_generated(&mut generated, DefEqSide::Left, term);
-                            pending.push((
-                                next_left,
-                                right_reference,
-                                offset_context,
-                                next_string_context,
-                                decomposed,
-                            ));
-                        }
-                        DefEqSide::Right => {
-                            let next_right =
-                                retain_generated(&mut generated, DefEqSide::Right, term);
-                            pending.push((
-                                left_reference,
-                                next_right,
-                                offset_context,
-                                next_string_context,
-                                decomposed,
-                            ));
-                        }
-                    }
-                    continue;
-                }
-
-                let left_is_nat = {
-                    let term = TermSources::new(left, right, &generated).source(left_reference)?;
-                    is_potential_nat_reduction(term, left_reference.root)
-                };
-                let right_is_nat = {
-                    let term = TermSources::new(left, right, &generated).source(right_reference)?;
-                    is_potential_nat_reduction(term, right_reference.root)
-                };
-                // The pin's `lazy_delta_reduction` tries `reduce_nat` on the
-                // left and then the right before *every* delta step, whatever
-                // the other side's definition height. Deferring it while the
-                // companion can still unfold lets height order delta-unfold a
-                // closed `Nat.add`/`Nat.sub`/`Nat.pow` application itself, which
-                // walks its structural recursion over the literal's magnitude
-                // (`Char.toUpper._proof_1`, `2^32` fuel) instead of evaluating it.
-                if left_is_nat
-                    && let Some(term) = reduce_nat_candidate(
-                        left_reference,
-                        right_reference,
-                        TermSources::new(left, right, &generated),
-                        context,
-                        scope.nat,
-                        &mut control,
-                        cancelled,
-                    )?
-                {
-                    let next_left = retain_generated(&mut generated, DefEqSide::Left, term);
-                    pending.push((
-                        next_left,
-                        right_reference,
-                        offset_context,
-                        string_context,
-                        decomposed,
-                    ));
-                    continue;
-                }
-                if right_is_nat
-                    && let Some(term) = reduce_nat_candidate(
-                        right_reference,
-                        left_reference,
-                        TermSources::new(left, right, &generated),
-                        context,
-                        scope.nat,
-                        &mut control,
-                        cancelled,
-                    )?
-                {
-                    let next_right = retain_generated(&mut generated, DefEqSide::Right, term);
-                    pending.push((
-                        left_reference,
-                        next_right,
-                        offset_context,
-                        string_context,
-                        decomposed,
-                    ));
-                    continue;
-                }
-
-                // The pin reduces a projection side before unfolding the other:
-                // see `lazy_delta_heights`.
-                let Some((left_height, right_height)) = lazy_delta_heights(
-                    (left_reference, right_reference),
-                    (left, right),
-                    &mut generated,
-                    (&mut pending, offset_context, string_context, decomposed),
-                    context,
-                    &mut control,
-                    cancelled,
-                )?
-                else {
-                    continue;
-                };
-                let (unfold_left, unfold_right) = match (left_height, right_height) {
-                    (None, None) => {
-                        if exact_function_eta(
-                            left_reference,
-                            right_reference,
-                            (left, right),
-                            &mut generated,
-                            context,
-                            &mut control,
-                            cancelled,
-                        )? {
-                            continue;
-                        }
-                        // Structure eta (KR-312) first requires equal inferred
-                        // types (pin type_checker.cpp:820). Identical projections
-                        // do not establish that a record's parameters or universe
-                        // levels agree. Leave this rule to the typed converter.
-                        // A negative answer from a child compared by congruence does
-                        // not decide its parents: their function might erase it.
-                        if !decomposed {
-                            let mut head = |reference| {
-                                saturated_inductive_head(
-                                    reference,
-                                    TermSources::new(left, right, &generated),
-                                    context,
-                                    &mut control,
-                                    cancelled,
-                                )
-                            };
-                            let mismatch = match (need.left_class, need.right_class) {
-                                (
-                                    ExpressionClass::Forall,
-                                    ExpressionClass::Apply | ExpressionClass::Constant,
-                                ) if head(right_reference)?.is_some() => {
-                                    Some(DefEqMismatch::ForallInductive {
-                                        left: left_reference.location(),
-                                        right: right_reference.location(),
-                                    })
-                                }
-                                (
-                                    ExpressionClass::Apply | ExpressionClass::Constant,
-                                    ExpressionClass::Forall,
-                                ) if head(left_reference)?.is_some() => {
-                                    Some(DefEqMismatch::ForallInductive {
-                                        left: left_reference.location(),
-                                        right: right_reference.location(),
-                                    })
-                                }
-                                (
-                                    ExpressionClass::Sort,
-                                    ExpressionClass::Apply | ExpressionClass::Constant,
-                                ) if head(right_reference)?.is_some() => {
-                                    Some(DefEqMismatch::SortInductive {
-                                        left: left_reference.location(),
-                                        right: right_reference.location(),
-                                    })
-                                }
-                                (
-                                    ExpressionClass::Apply | ExpressionClass::Constant,
-                                    ExpressionClass::Sort,
-                                ) if head(left_reference)?.is_some() => {
-                                    Some(DefEqMismatch::SortInductive {
-                                        left: left_reference.location(),
-                                        right: right_reference.location(),
-                                    })
-                                }
-                                (
-                                    ExpressionClass::Apply | ExpressionClass::Constant,
-                                    ExpressionClass::Apply | ExpressionClass::Constant,
-                                ) => match (head(left_reference)?, head(right_reference)?) {
-                                    (Some(a), Some(b)) if a != b => {
-                                        Some(DefEqMismatch::InductiveHeads {
-                                            left: left_reference.location(),
-                                            right: right_reference.location(),
-                                        })
-                                    }
-                                    _ => None,
-                                },
-                                _ => None,
-                            };
-                            if let Some(mismatch) = mismatch {
-                                return Ok(DefEqOutcome::NotEqual {
-                                    mismatch,
-                                    progress: control.progress,
-                                });
-                            }
-                        }
-                        trace_unresolved(
-                            &need,
-                            left_reference,
-                            right_reference,
-                            left,
-                            right,
-                            &generated,
-                        );
-                        return Ok(unresolved_pair(
-                            need,
-                            left_reference,
-                            right_reference,
-                            string_context,
-                            control.progress,
-                        ));
-                    }
-                    (Some(_), None) => (true, false),
-                    (None, Some(_)) => (false, true),
-                    (Some(left_height), Some(right_height)) => {
-                        if left_height == right_height {
-                            match regular_same_head_apps_def_eq(
-                                left_reference,
-                                right_reference,
-                                left,
-                                right,
-                                &generated,
-                                context,
-                                scope,
-                                &mut control,
-                                memo,
-                                cancelled,
-                            )? {
-                                SameHeadArguments::Equal => continue,
-                                SameHeadArguments::Undecided
-                                    if scope.arguments == UndecidedArguments::Defer
-                                        && string_context == StringComparisonContext::Ordinary =>
-                                {
-                                    trace_unresolved(
-                                        &need,
-                                        left_reference,
-                                        right_reference,
-                                        left,
-                                        right,
-                                        &generated,
-                                    );
-                                    return Ok(unresolved_pair(
-                                        need,
-                                        left_reference,
-                                        right_reference,
-                                        string_context,
-                                        control.progress,
-                                    ));
-                                }
-                                SameHeadArguments::Undecided | SameHeadArguments::Unfold => {}
-                            }
-                        }
-                        (left_height >= right_height, right_height >= left_height)
-                    }
-                };
-
-                let mut next_left = left_reference;
-                let mut next_right = right_reference;
-                if unfold_left {
-                    let (result, copied) = normalize(
-                        left_reference,
-                        TermSources::new(left, right, &generated),
-                        context,
-                        NormalizationMode::DeltaStep,
-                        &mut control,
-                        cancelled,
-                    )?;
-                    if result.delta_reductions == 0 {
-                        trace_unresolved(
-                            &need,
-                            left_reference,
-                            right_reference,
-                            left,
-                            right,
-                            &generated,
-                        );
-                        return Ok(unresolved_pair(
-                            need,
-                            left_reference,
-                            right_reference,
-                            string_context,
-                            control.progress,
-                        ));
-                    }
-                    next_left =
-                        retain_normalized(&mut generated, DefEqSide::Left, result.term, copied);
-                }
-                if unfold_right {
-                    let (result, copied) = normalize(
-                        right_reference,
-                        TermSources::new(left, right, &generated),
-                        context,
-                        NormalizationMode::DeltaStep,
-                        &mut control,
-                        cancelled,
-                    )?;
-                    if result.delta_reductions == 0 {
-                        trace_unresolved(
-                            &need,
-                            left_reference,
-                            right_reference,
-                            left,
-                            right,
-                            &generated,
-                        );
-                        return Ok(unresolved_pair(
-                            need,
-                            left_reference,
-                            right_reference,
-                            string_context,
-                            control.progress,
-                        ));
-                    }
-                    next_right =
-                        retain_normalized(&mut generated, DefEqSide::Right, result.term, copied);
-                }
-                pending.push((
-                    next_left,
-                    next_right,
-                    offset_context,
-                    StringComparisonContext::Ordinary,
+                    string_context,
                     decomposed,
-                ));
+                    need,
+                    context,
+                    scope,
+                    memo,
+                    &mut generated,
+                    &mut pending,
+                    &mut core_normalized,
+                    &mut control,
+                    cancelled,
+                )? {
+                    SlowStep::Continue | SlowStep::Next => {}
+                    SlowStep::Finish(outcome) => return Ok(*outcome),
+                }
             }
         }
     }
 
     Ok(DefEqOutcome::Equal(control.progress))
+}
+
+enum SlowStep {
+    Next,
+    Continue,
+    Finish(Box<DefEqOutcome>),
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_slow_normalize_step(
+    left: &WireExpr,
+    right: &WireExpr,
+    left_reference: DefEqTerm,
+    right_reference: DefEqTerm,
+    offset_context: NatOffsetContext,
+    string_context: StringComparisonContext,
+    decomposed: bool,
+    need: DefEqDeferred,
+    context: &WhnfContext,
+    scope: ConversionScope,
+    memo: &mut ArgumentMemo,
+    generated: &mut GeneratedPool,
+    pending: &mut Vec<(
+        DefEqTerm,
+        DefEqTerm,
+        NatOffsetContext,
+        StringComparisonContext,
+        bool,
+    )>,
+    core_normalized: &mut crate::whnf::memo::FastHashSet<DefEqTerm>,
+    control: &mut SlowControl,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<SlowStep, SlowHalt> {
+    match nat_offset_action(
+        (left_reference, right_reference),
+        left,
+        right,
+        generated,
+        offset_context,
+        control,
+        cancelled,
+    )? {
+        NatOffsetAction::NoMatch => {}
+        NatOffsetAction::Equal => return Ok(SlowStep::Continue),
+        NatOffsetAction::NotEqual(mismatch) => {
+            return Ok(SlowStep::Finish(Box::new(mismatch_outcome(
+                mismatch,
+                (left_reference, right_reference),
+                (decomposed, string_context),
+                TermSources::new(left, right, generated),
+                control.progress,
+            )?)));
+        }
+        NatOffsetAction::Peel(next_left, next_right) => {
+            pending.push((
+                next_left,
+                next_right,
+                NatOffsetContext::PairedPeel,
+                string_context,
+                decomposed,
+            ));
+            return Ok(SlowStep::Continue);
+        }
+    }
+
+    let cache_core_normalized = scope.arguments == UndecidedArguments::Defer;
+    match run_slow_core_phase(
+        left,
+        right,
+        left_reference,
+        right_reference,
+        offset_context,
+        string_context,
+        decomposed,
+        cache_core_normalized,
+        context,
+        generated,
+        pending,
+        core_normalized,
+        control,
+        cancelled,
+    )? {
+        SlowStep::Next => {}
+        step => return Ok(step),
+    }
+    match run_slow_string_nat_phase(
+        left,
+        right,
+        left_reference,
+        right_reference,
+        offset_context,
+        string_context,
+        decomposed,
+        context,
+        scope,
+        generated,
+        pending,
+        control,
+        cancelled,
+    )? {
+        SlowStep::Next => {}
+        step => return Ok(step),
+    }
+    let Some((left_height, right_height)) = run_slow_heights_phase(
+        (left_reference, right_reference),
+        (left, right),
+        generated,
+        (pending, offset_context, string_context, decomposed),
+        context,
+        control,
+        cancelled,
+    )?
+    else {
+        return Ok(SlowStep::Continue);
+    };
+    if left_height.is_none() && right_height.is_none() {
+        return run_slow_eta_inductive_phase(
+            left,
+            right,
+            left_reference,
+            right_reference,
+            string_context,
+            decomposed,
+            need,
+            context,
+            generated,
+            control,
+            cancelled,
+        );
+    }
+    run_slow_delta_phase(
+        left,
+        right,
+        left_reference,
+        right_reference,
+        left_height,
+        right_height,
+        offset_context,
+        string_context,
+        decomposed,
+        need,
+        context,
+        scope,
+        memo,
+        generated,
+        pending,
+        core_normalized,
+        control,
+        cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_slow_core_phase(
+    left: &WireExpr,
+    right: &WireExpr,
+    left_reference: DefEqTerm,
+    right_reference: DefEqTerm,
+    offset_context: NatOffsetContext,
+    string_context: StringComparisonContext,
+    decomposed: bool,
+    cache_core_normalized: bool,
+    context: &WhnfContext,
+    generated: &mut GeneratedPool,
+    pending: &mut Vec<(
+        DefEqTerm,
+        DefEqTerm,
+        NatOffsetContext,
+        StringComparisonContext,
+        bool,
+    )>,
+    core_normalized: &mut crate::whnf::memo::FastHashSet<DefEqTerm>,
+    control: &mut SlowControl,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<SlowStep, SlowHalt> {
+    let left_core = if cache_core_normalized && core_normalized.contains(&left_reference) {
+        NormalizedCore::Unchanged
+    } else {
+        let core = normalize_core(
+            left_reference,
+            TermSources::new(left, right, generated),
+            context,
+            control,
+            cancelled,
+        )?;
+        if cache_core_normalized && matches!(core, NormalizedCore::Unchanged) {
+            core_normalized.insert(left_reference);
+        }
+        core
+    };
+    let right_core = if cache_core_normalized && core_normalized.contains(&right_reference) {
+        NormalizedCore::Unchanged
+    } else {
+        let core = normalize_core(
+            right_reference,
+            TermSources::new(left, right, generated),
+            context,
+            control,
+            cancelled,
+        )?;
+        if cache_core_normalized && matches!(core, NormalizedCore::Unchanged) {
+            core_normalized.insert(right_reference);
+        }
+        core
+    };
+    // When both weak heads reduce to identical standalone expressions
+    // (e.g. beta-redexes in generated noConfusion principles reducing
+    // to identical noConfusionType applications), reflexivity decides
+    // the pair immediately without redundant delta unfolding.
+    if let (
+        NormalizedCore::Complete {
+            result: left_result,
+            ..
+        },
+        NormalizedCore::Complete {
+            result: right_result,
+            ..
+        },
+    ) = (&left_core, &right_core)
+        && left_result.reductions != 0
+        && right_result.reductions != 0
+        && left_result.term == right_result.term
+    {
+        return Ok(SlowStep::Continue);
+    }
+    // Auxiliary K-gate reductions count as work, but a failed gate
+    // can leave the compared term unchanged. Do not resubmit that
+    // same pair forever merely because the gate spent reductions.
+    // The zero-shift structural comparison is metered by this query.
+    let mut next_left = left_reference;
+    let mut next_right = right_reference;
+    for (reference, core, next) in [
+        (left_reference, left_core, &mut next_left),
+        (right_reference, right_core, &mut next_right),
+    ] {
+        if let NormalizedCore::Complete { result, copied } = core
+            && result.reductions != 0
+        {
+            let candidate = retain_normalized(generated, reference.side(), result.term, copied);
+            if !result.has_auxiliary_work
+                || !eta_structurally_equal(
+                    candidate,
+                    reference,
+                    0,
+                    TermSources::new(left, right, generated),
+                    control,
+                    cancelled,
+                )?
+            {
+                *next = candidate;
+            }
+        }
+    }
+    if next_left != left_reference || next_right != right_reference {
+        pending.push((
+            next_left,
+            next_right,
+            offset_context,
+            StringComparisonContext::Ordinary,
+            decomposed,
+        ));
+        return Ok(SlowStep::Continue);
+    }
+
+    // A saturated recursor must keep its major until iota has
+    // had an opportunity to fire. If both weak heads stayed stuck,
+    // congruence is still a valid sufficient proof; do not turn
+    // equal arguments beneath a neutral recursor into a deferral.
+    match compare_pair(
+        left_reference,
+        right_reference,
+        TermSources::new(left, right, generated),
+        context,
+        true,
+        control,
+        cancelled,
+    )? {
+        PairAction::Push1((first, second)) => {
+            pending.push((first, second, offset_context, string_context, true));
+            return Ok(SlowStep::Continue);
+        }
+        PairAction::Push2 {
+            first,
+            second,
+            injective,
+        } => {
+            let decomposed = decomposed || !injective;
+            pending.push((
+                second.0,
+                second.1,
+                offset_context,
+                string_context,
+                decomposed,
+            ));
+            pending.push((first.0, first.1, offset_context, string_context, decomposed));
+            return Ok(SlowStep::Continue);
+        }
+        _ => {}
+    }
+    Ok(SlowStep::Next)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_slow_string_nat_phase(
+    left: &WireExpr,
+    right: &WireExpr,
+    left_reference: DefEqTerm,
+    right_reference: DefEqTerm,
+    offset_context: NatOffsetContext,
+    string_context: StringComparisonContext,
+    decomposed: bool,
+    context: &WhnfContext,
+    scope: ConversionScope,
+    generated: &mut GeneratedPool,
+    pending: &mut Vec<(
+        DefEqTerm,
+        DefEqTerm,
+        NatOffsetContext,
+        StringComparisonContext,
+        bool,
+    )>,
+    control: &mut SlowControl,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<SlowStep, SlowHalt> {
+    if let Some((side, term)) = string_expansion(
+        left_reference,
+        right_reference,
+        TermSources::new(left, right, generated),
+        control,
+        cancelled,
+    )? {
+        // The enclosing function may erase this argument, or
+        // return a proof whose value is irrelevant. Expanding a
+        // string cannot restore negative authority lost above it.
+        let next_string_context = if decomposed {
+            string_context
+        } else {
+            StringComparisonContext::MatchedExpansion
+        };
+        match side {
+            DefEqSide::Left => {
+                let next_left = retain_generated(generated, DefEqSide::Left, term);
+                pending.push((
+                    next_left,
+                    right_reference,
+                    offset_context,
+                    next_string_context,
+                    decomposed,
+                ));
+            }
+            DefEqSide::Right => {
+                let next_right = retain_generated(generated, DefEqSide::Right, term);
+                pending.push((
+                    left_reference,
+                    next_right,
+                    offset_context,
+                    next_string_context,
+                    decomposed,
+                ));
+            }
+        }
+        return Ok(SlowStep::Continue);
+    }
+
+    let left_is_nat = {
+        let term = TermSources::new(left, right, generated).source(left_reference)?;
+        is_potential_nat_reduction(term, left_reference.root)
+    };
+    let right_is_nat = {
+        let term = TermSources::new(left, right, generated).source(right_reference)?;
+        is_potential_nat_reduction(term, right_reference.root)
+    };
+    // The pin's `lazy_delta_reduction` tries `reduce_nat` on the
+    // left and then the right before *every* delta step, whatever
+    // the other side's definition height. Deferring it while the
+    // companion can still unfold lets height order delta-unfold a
+    // closed `Nat.add`/`Nat.sub`/`Nat.pow` application itself, which
+    // walks its structural recursion over the literal's magnitude
+    // (`Char.toUpper._proof_1`, `2^32` fuel) instead of evaluating it.
+    if left_is_nat
+        && let Some(term) = reduce_nat_candidate(
+            left_reference,
+            right_reference,
+            TermSources::new(left, right, generated),
+            context,
+            scope.nat,
+            control,
+            cancelled,
+        )?
+    {
+        let next_left = retain_generated(generated, DefEqSide::Left, term);
+        pending.push((
+            next_left,
+            right_reference,
+            offset_context,
+            string_context,
+            decomposed,
+        ));
+        return Ok(SlowStep::Continue);
+    }
+    if right_is_nat
+        && let Some(term) = reduce_nat_candidate(
+            right_reference,
+            left_reference,
+            TermSources::new(left, right, generated),
+            context,
+            scope.nat,
+            control,
+            cancelled,
+        )?
+    {
+        let next_right = retain_generated(generated, DefEqSide::Right, term);
+        pending.push((
+            left_reference,
+            next_right,
+            offset_context,
+            string_context,
+            decomposed,
+        ));
+        return Ok(SlowStep::Continue);
+    }
+    Ok(SlowStep::Next)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[inline(never)]
+fn run_slow_heights_phase(
+    references: (DefEqTerm, DefEqTerm),
+    originals: (&WireExpr, &WireExpr),
+    generated: &mut GeneratedPool,
+    work: (
+        &mut Vec<(
+            DefEqTerm,
+            DefEqTerm,
+            NatOffsetContext,
+            StringComparisonContext,
+            bool,
+        )>,
+        NatOffsetContext,
+        StringComparisonContext,
+        bool,
+    ),
+    context: &WhnfContext,
+    control: &mut SlowControl,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<Option<(Option<(u8, u32)>, Option<(u8, u32)>)>, SlowHalt> {
+    lazy_delta_heights(
+        references, originals, generated, work, context, control, cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_slow_eta_inductive_phase(
+    left: &WireExpr,
+    right: &WireExpr,
+    left_reference: DefEqTerm,
+    right_reference: DefEqTerm,
+    string_context: StringComparisonContext,
+    decomposed: bool,
+    need: DefEqDeferred,
+    context: &WhnfContext,
+    generated: &mut GeneratedPool,
+    control: &mut SlowControl,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<SlowStep, SlowHalt> {
+    if exact_function_eta(
+        left_reference,
+        right_reference,
+        (left, right),
+        generated,
+        context,
+        control,
+        cancelled,
+    )? {
+        return Ok(SlowStep::Continue);
+    }
+    // Structure eta (KR-312) first requires equal inferred
+    // types (pin type_checker.cpp:820). Identical projections
+    // do not establish that a record's parameters or universe
+    // levels agree. Leave this rule to the typed converter.
+    // A negative answer from a child compared by congruence does
+    // not decide its parents: their function might erase it.
+    if !decomposed {
+        let mut head = |reference| {
+            saturated_inductive_head(
+                reference,
+                TermSources::new(left, right, generated),
+                context,
+                control,
+                cancelled,
+            )
+        };
+        let mismatch = match (need.left_class, need.right_class) {
+            (ExpressionClass::Forall, ExpressionClass::Apply | ExpressionClass::Constant)
+                if head(right_reference)?.is_some() =>
+            {
+                Some(DefEqMismatch::ForallInductive {
+                    left: left_reference.location(),
+                    right: right_reference.location(),
+                })
+            }
+            (ExpressionClass::Apply | ExpressionClass::Constant, ExpressionClass::Forall)
+                if head(left_reference)?.is_some() =>
+            {
+                Some(DefEqMismatch::ForallInductive {
+                    left: left_reference.location(),
+                    right: right_reference.location(),
+                })
+            }
+            (ExpressionClass::Sort, ExpressionClass::Apply | ExpressionClass::Constant)
+                if head(right_reference)?.is_some() =>
+            {
+                Some(DefEqMismatch::SortInductive {
+                    left: left_reference.location(),
+                    right: right_reference.location(),
+                })
+            }
+            (ExpressionClass::Apply | ExpressionClass::Constant, ExpressionClass::Sort)
+                if head(left_reference)?.is_some() =>
+            {
+                Some(DefEqMismatch::SortInductive {
+                    left: left_reference.location(),
+                    right: right_reference.location(),
+                })
+            }
+            (
+                ExpressionClass::Apply | ExpressionClass::Constant,
+                ExpressionClass::Apply | ExpressionClass::Constant,
+            ) => match (head(left_reference)?, head(right_reference)?) {
+                (Some(a), Some(b)) if a != b => Some(DefEqMismatch::InductiveHeads {
+                    left: left_reference.location(),
+                    right: right_reference.location(),
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(mismatch) = mismatch {
+            return Ok(SlowStep::Finish(Box::new(DefEqOutcome::NotEqual {
+                mismatch,
+                progress: control.progress,
+            })));
+        }
+    }
+    trace_unresolved(
+        &need,
+        left_reference,
+        right_reference,
+        left,
+        right,
+        generated,
+    );
+    Ok(SlowStep::Finish(Box::new(unresolved_pair(
+        need,
+        left_reference,
+        right_reference,
+        string_context,
+        control.progress,
+    ))))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_slow_delta_phase(
+    left: &WireExpr,
+    right: &WireExpr,
+    left_reference: DefEqTerm,
+    right_reference: DefEqTerm,
+    left_height: Option<(u8, u32)>,
+    right_height: Option<(u8, u32)>,
+    offset_context: NatOffsetContext,
+    string_context: StringComparisonContext,
+    decomposed: bool,
+    need: DefEqDeferred,
+    context: &WhnfContext,
+    scope: ConversionScope,
+    memo: &mut ArgumentMemo,
+    generated: &mut GeneratedPool,
+    pending: &mut Vec<(
+        DefEqTerm,
+        DefEqTerm,
+        NatOffsetContext,
+        StringComparisonContext,
+        bool,
+    )>,
+    core_normalized: &mut crate::whnf::memo::FastHashSet<DefEqTerm>,
+    control: &mut SlowControl,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<SlowStep, SlowHalt> {
+    let (unfold_left, unfold_right) = match (left_height, right_height) {
+        (None, None) => return Ok(SlowStep::Continue),
+        (Some(_), None) => (Some(NormalizationMode::DeltaStep), None),
+        (None, Some(_)) => (None, Some(NormalizationMode::DeltaStep)),
+        (Some(left_height), Some(right_height)) => {
+            if left_height == right_height {
+                let same = regular_same_head_apps_def_eq(
+                    left_reference,
+                    right_reference,
+                    left,
+                    right,
+                    generated,
+                    context,
+                    scope,
+                    control,
+                    memo,
+                    cancelled,
+                )?;
+                match same {
+                    SameHeadArguments::Equal => return Ok(SlowStep::Continue),
+                    SameHeadArguments::Undecided
+                        if scope.arguments == UndecidedArguments::Defer
+                            && string_context == StringComparisonContext::Ordinary =>
+                    {
+                        trace_unresolved(
+                            &need,
+                            left_reference,
+                            right_reference,
+                            left,
+                            right,
+                            generated,
+                        );
+                        return Ok(SlowStep::Finish(Box::new(unresolved_pair(
+                            need,
+                            left_reference,
+                            right_reference,
+                            string_context,
+                            control.progress,
+                        ))));
+                    }
+                    SameHeadArguments::Undecided | SameHeadArguments::Unfold => {}
+                }
+                (
+                    Some(NormalizationMode::DeltaStep),
+                    Some(NormalizationMode::DeltaStep),
+                )
+            } else if left_height > right_height {
+                (Some(NormalizationMode::DeltaStep), None)
+            } else {
+                (None, Some(NormalizationMode::DeltaStep))
+            }
+        }
+    };
+
+    let mut next_left = left_reference;
+    let mut next_right = right_reference;
+    if let Some(mode) = unfold_left {
+        let (result, copied) = normalize(
+            left_reference,
+            TermSources::new(left, right, generated),
+            context,
+            mode,
+            control,
+            cancelled,
+        )?;
+        if result.delta_reductions == 0 {
+            trace_unresolved(
+                &need,
+                left_reference,
+                right_reference,
+                left,
+                right,
+                generated,
+            );
+            return Ok(SlowStep::Finish(Box::new(unresolved_pair(
+                need,
+                left_reference,
+                right_reference,
+                string_context,
+                control.progress,
+            ))));
+        }
+        next_left = retain_normalized(generated, DefEqSide::Left, result.term, copied);
+        if scope.arguments == UndecidedArguments::Defer {
+            core_normalized.insert(next_left);
+        }
+    }
+    if let Some(mode) = unfold_right {
+        let (result, copied) = normalize(
+            right_reference,
+            TermSources::new(left, right, generated),
+            context,
+            mode,
+            control,
+            cancelled,
+        )?;
+        if result.delta_reductions == 0 {
+            trace_unresolved(
+                &need,
+                left_reference,
+                right_reference,
+                left,
+                right,
+                generated,
+            );
+            return Ok(SlowStep::Finish(Box::new(unresolved_pair(
+                need,
+                left_reference,
+                right_reference,
+                string_context,
+                control.progress,
+            ))));
+        }
+        next_right = retain_normalized(generated, DefEqSide::Right, result.term, copied);
+        if scope.arguments == UndecidedArguments::Defer {
+            core_normalized.insert(next_right);
+        }
+    }
+    pending.push((
+        next_left,
+        next_right,
+        offset_context,
+        StringComparisonContext::Ordinary,
+        decomposed,
+    ));
+    Ok(SlowStep::Continue)
 }
 
 fn slow_outcome(result: Result<DefEqOutcome, SlowHalt>) -> DefEqOutcome {
@@ -4534,6 +4993,28 @@ pub(crate) fn def_eq_before_typed_with(
     )
 }
 
+pub(crate) fn def_eq_before_typed_with_memo(
+    left: &WireExpr,
+    right: &WireExpr,
+    context: &WhnfContext,
+    budget: DefEqBudget,
+    memo: &mut ArgumentMemo,
+    mut cancelled: impl FnMut() -> bool,
+) -> DefEqOutcome {
+    def_eq_scoped_with(
+        left,
+        right,
+        context,
+        budget,
+        ConversionScope {
+            nat: NatReductionScope::ClosedPair,
+            arguments: UndecidedArguments::Defer,
+        },
+        memo,
+        &mut cancelled,
+    )
+}
+
 /// The pin's query-local `m_eager_reduce` conversion. This differs from
 /// ordinary conversion only by allowing KR-313 to try WHNF on open Nat
 /// operands; unresolved free variables still leave the pair deferred.
@@ -4558,20 +5039,45 @@ pub(crate) fn def_eq_eager_with(
     )
 }
 
-fn def_eq_scoped_with(
+/// Entry point for callers (`regular_same_head_apps_def_eq`) that already ran
+/// zero-copy `quick::run_at` (which did not return `Equal`) and checked `memo.recall`.
+/// Skips redundant quick comparison, redundant memo lookup, and duplicate memo insertion.
+#[allow(clippy::too_many_arguments)]
+fn def_eq_after_quick_scoped_with(
     left: &WireExpr,
     right: &WireExpr,
     context: &WhnfContext,
     budget: DefEqBudget,
+    quick_comparisons: u64,
     scope: ConversionScope,
     memo: &mut ArgumentMemo,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> DefEqOutcome {
-    match quick_def_eq_with(left, right, budget.quick, &mut *cancelled) {
-        QuickDefEqOutcome::Equal(result) => DefEqOutcome::Equal(DefEqProgress {
+    slow_outcome(run_slow(
+        left,
+        right,
+        context,
+        budget,
+        quick_comparisons,
+        scope,
+        memo,
+        cancelled,
+    ))
+}
+
+#[inline(never)]
+#[allow(clippy::result_large_err)]
+fn run_quick_phase(
+    left: &WireExpr,
+    right: &WireExpr,
+    budget: QuickDefEqBudget,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<u64, DefEqOutcome> {
+    match quick_def_eq_with(left, right, budget, cancelled) {
+        QuickDefEqOutcome::Equal(result) => Err(DefEqOutcome::Equal(DefEqProgress {
             quick_comparisons: result.comparisons,
             ..DefEqProgress::default()
-        }),
+        })),
         QuickDefEqOutcome::NotEqual {
             mismatch,
             completed_comparisons,
@@ -4591,44 +5097,63 @@ fn def_eq_scoped_with(
                         Some(ExprNode::StringLiteral(_))
                     )
             ) {
-                DefEqOutcome::NotEqual {
+                Err(DefEqOutcome::NotEqual {
                     mismatch: map_quick_mismatch(mismatch),
                     progress: DefEqProgress {
                         quick_comparisons: completed_comparisons,
                         ..DefEqProgress::default()
                     },
-                }
+                })
             } else {
-                slow_outcome(run_slow(
-                    left,
-                    right,
-                    context,
-                    budget,
-                    completed_comparisons,
-                    scope,
-                    memo,
-                    cancelled,
-                ))
+                Ok(completed_comparisons)
             }
         }
         QuickDefEqOutcome::Deferred {
             completed_comparisons,
             ..
-        } => slow_outcome(run_slow(
-            left,
-            right,
-            context,
-            budget,
-            completed_comparisons,
-            scope,
-            memo,
-            cancelled,
-        )),
-        QuickDefEqOutcome::Inconclusive(stop) => DefEqOutcome::Inconclusive(DefEqStop::Quick(stop)),
+        } => Ok(completed_comparisons),
+        QuickDefEqOutcome::Inconclusive(stop) => {
+            Err(DefEqOutcome::Inconclusive(DefEqStop::Quick(stop)))
+        }
         QuickDefEqOutcome::InternalFault(fault) => {
-            DefEqOutcome::InternalFault(DefEqFault::Quick(fault))
+            Err(DefEqOutcome::InternalFault(DefEqFault::Quick(fault)))
         }
     }
+}
+
+fn def_eq_scoped_with(
+    left: &WireExpr,
+    right: &WireExpr,
+    context: &WhnfContext,
+    budget: DefEqBudget,
+    scope: ConversionScope,
+    memo: &mut ArgumentMemo,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> DefEqOutcome {
+    let completed_comparisons = match run_quick_phase(left, right, budget.quick, &mut *cancelled) {
+        Ok(comparisons) => comparisons,
+        Err(outcome) => return outcome,
+    };
+    if matches!(memo.recall(left, right, scope.nat), Some(Remembered::Equal)) {
+        return DefEqOutcome::Equal(DefEqProgress {
+            quick_comparisons: completed_comparisons,
+            ..DefEqProgress::default()
+        });
+    }
+    let out = slow_outcome(run_slow(
+        left,
+        right,
+        context,
+        budget,
+        completed_comparisons,
+        scope,
+        memo,
+        cancelled,
+    ));
+    if matches!(out, DefEqOutcome::Equal(_)) {
+        memo.remember(left.clone(), right.clone(), scope.nat, Remembered::Equal);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -4798,7 +5323,7 @@ mod tests {
         let pending = vec![(
             DefEqTerm {
                 source: DefEqSource::Generated {
-                    index: live_idx,
+                    index: live_idx as u32,
                     side: DefEqSide::Left,
                 },
                 root,

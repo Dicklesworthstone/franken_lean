@@ -43,6 +43,15 @@ pub(crate) enum ProofConversionOutcome {
     Halted(Box<InferenceOutcome>),
 }
 
+#[derive(Default)]
+struct SpineHead {
+    delta_priority: Option<(u8, u32)>,
+    is_projection: bool,
+    /// The projection's structure when only applications precede the head.
+    /// The K preflight does not peel metadata, unlike lazy delta.
+    unwrapped_projection: Option<ExprId>,
+}
+
 /// A comparand expression in `Probe::run`, shared via `Arc` for O(1) clones
 /// across worklist/memo entries and tagged with `copied` so WHNF skips
 /// redundant input materialization (`WhnfInput::Copied`) across lazy-delta steps.
@@ -60,7 +69,7 @@ impl Term {
         }
     }
 
-    fn from_whnf(expr: WireExpr, copied: bool) -> Self {
+    fn with_copy_status(expr: WireExpr, copied: bool) -> Self {
         Self {
             expr: Arc::new(expr),
             copied,
@@ -69,9 +78,8 @@ impl Term {
 
     fn as_whnf_input(&self) -> crate::whnf::WhnfInput<'_> {
         if self.copied {
-            // Every `copied` `Term` in `Probe` was produced by `whnf` under
-            // `self.budget.whnf.materialization` (which is immutable within a
-            // `Probe` run), so `copy_cannot_stop` holds by construction.
+            // The WHNF copier has already compacted this arena under the exact
+            // materialization budget of the enclosing probe's reducer.
             crate::whnf::WhnfInput::CopiedWithinBudget(&self.expr)
         } else {
             crate::whnf::WhnfInput::Borrowed(&self.expr)
@@ -99,6 +107,7 @@ struct Probe<'a> {
     reserved: Option<BTreeSet<WireName>>,
     unreserved_nested: Vec<(WireExpr, WireExpr)>,
     next: u64,
+    constant_lookup: crate::environment::ConstantLookupCache,
     /// Pairs whose congruence attempt failed. Like the pin's `failed_before`,
     /// it only stops the attempt being repeated; the pair itself takes the
     /// other rules.
@@ -107,6 +116,9 @@ struct Probe<'a> {
     /// `type_checker.cpp`), retained even when an enclosing congruence attempt
     /// fails on a sibling argument.
     proven: PairSet,
+    /// Congruence- and transitivity-closed positive equivalence manager
+    /// (`equiv_manager.cpp:56-126`) over hash-consed structural DAG nodes.
+    equiv: EquivManager,
     /// Pairs that exhausted all rules of this lane in this run (`m_failure` in
     /// `type_checker.cpp`), preventing exponential re-exploration.
     disproven: PairSet,
@@ -132,15 +144,57 @@ struct Probe<'a> {
 /// the pair's binder gives it, as before; and it is reused only when the context
 /// does not already hold it. A local name thus still means one thing throughout
 /// the run, as `taken` and `answers` require.
+enum SmallBucket<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T> SmallBucket<T> {
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::One(entry) => std::slice::from_ref(entry),
+            Self::Many(entries) => entries.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(entries) => entries.len(),
+        }
+    }
+
+    fn push(&mut self, entry: T) {
+        match self {
+            Self::Many(entries) => entries.push(entry),
+            Self::One(_) => {
+                let placeholder = Self::Many(Vec::new());
+                let Self::One(first) = std::mem::replace(self, placeholder) else {
+                    unreachable!();
+                };
+                *self = Self::Many(vec![first, entry]);
+            }
+        }
+    }
+}
+
+type OpenedEntry = (Taken, WireExpr, WireExpr, WireName);
+
 #[derive(Default)]
 struct OpenedLocals {
-    buckets: crate::whnf::memo::PrehashedMap<Vec<(Taken, WireExpr, WireExpr, WireName)>>,
+    buckets: crate::whnf::memo::PrehashedMap<SmallBucket<OpenedEntry>>,
+    accounted: crate::whnf::memo::FastHashSet<usize>,
+    entries: usize,
     nodes: usize,
 }
 impl OpenedLocals {
-    /// The keys' share of memory, as for one `PairAnswers` generation. Past it
+    /// Unique retained `WireExprData` node budget and entry cap. Past either,
     /// new tasks open fresh locals, as before.
-    const MAX_NODES: usize = 1 << 21;
+    const MAX_NODES: usize = 8 << 20;
+    const MAX_ENTRIES: usize = 1 << 15;
+    #[inline]
     fn get(
         &self,
         fingerprint: u64,
@@ -148,10 +202,14 @@ impl OpenedLocals {
         left: &WireExpr,
         right: &WireExpr,
     ) -> Option<&WireName> {
+        if self.buckets.is_empty() {
+            return None;
+        }
         self.buckets
             .get(&fingerprint)?
+            .as_slice()
             .iter()
-            .find(|(k, l, r, _)| *k == kind && l == left && r == right)
+            .find(|(k, l, r, _)| *k == kind && l.alpha_eq(left) && r.alpha_eq(right))
             .map(|(_, _, _, name)| name)
     }
     fn insert(
@@ -162,19 +220,45 @@ impl OpenedLocals {
         right: &WireExpr,
         name: WireName,
     ) {
-        let nodes = left.nodes().len().saturating_add(right.nodes().len());
-        if self.nodes.saturating_add(nodes) > Self::MAX_NODES
-            || self.get(fingerprint, kind, left, right).is_some()
-        {
+        if self.entries >= Self::MAX_ENTRIES {
             return;
         }
-        self.buckets.entry(fingerprint).or_default().push((
-            kind,
-            left.clone(),
-            right.clone(),
-            name,
-        ));
-        self.nodes += nodes;
+        let l_addr = left.data_addr();
+        let r_addr = right.data_addr();
+        let mut added_nodes = 0usize;
+        if !self.accounted.contains(&l_addr) {
+            added_nodes = added_nodes.saturating_add(left.nodes().len());
+        }
+        if r_addr != l_addr && !self.accounted.contains(&r_addr) {
+            added_nodes = added_nodes.saturating_add(right.nodes().len());
+        }
+        if self.nodes.saturating_add(added_nodes) > Self::MAX_NODES {
+            return;
+        }
+        match self.buckets.entry(fingerprint) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(SmallBucket::One((kind, left.clone(), right.clone(), name)));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if slot
+                    .get()
+                    .as_slice()
+                    .iter()
+                    .any(|(k, l, r, _)| *k == kind && l.alpha_eq(left) && r.alpha_eq(right))
+                {
+                    return;
+                }
+                slot.get_mut()
+                    .push((kind, left.clone(), right.clone(), name));
+            }
+        }
+        if self.accounted.insert(l_addr) {
+            self.nodes = self.nodes.saturating_add(left.nodes().len());
+        }
+        if self.accounted.insert(r_addr) {
+            self.nodes = self.nodes.saturating_add(right.nodes().len());
+        }
+        self.entries += 1;
     }
 }
 
@@ -194,27 +278,31 @@ struct InferredTypes {
 }
 #[derive(Default)]
 struct InferredTypeTable {
-    buckets: crate::whnf::memo::PrehashedMap<Vec<(WireExpr, Option<WireExpr>)>>,
+    buckets: crate::whnf::memo::PrehashedMap<SmallBucket<(WireExpr, Option<WireExpr>)>>,
     nodes: usize,
 }
 impl InferredTypeTable {
+    #[inline]
     fn get(&self, fingerprint: u64, term: &WireExpr) -> Option<Option<WireExpr>> {
+        if self.buckets.is_empty() {
+            return None;
+        }
         self.buckets
             .get(&fingerprint)?
+            .as_slice()
             .iter()
-            .find(|(stored, _)| stored == term)
+            .find(|(stored, _)| stored.alpha_eq(term))
             .map(|(_, answer)| answer.clone())
     }
 }
 impl InferredTypes {
     const MAX_GENERATION_NODES: usize = 1 << 20;
     const MAX_BUCKET: usize = 8;
+    #[inline]
     fn fingerprint(term: &WireExpr) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = crate::whnf::memo::Fingerprinter::default();
-        term.hash(&mut hasher);
-        hasher.finish()
+        term.alpha_cached_hash()
     }
+    #[inline]
     fn get(&self, fingerprint: u64, term: &WireExpr) -> Option<Option<WireExpr>> {
         self.current
             .get(fingerprint, term)
@@ -229,10 +317,23 @@ impl InferredTypes {
         if self.current.nodes.saturating_add(nodes) > Self::MAX_GENERATION_NODES {
             self.previous = std::mem::take(&mut self.current);
         }
-        let bucket = self.current.buckets.entry(fingerprint).or_default();
-        if bucket.len() < Self::MAX_BUCKET && !bucket.iter().any(|(stored, _)| stored == term) {
-            bucket.push((term.clone(), answer));
-            self.current.nodes += nodes;
+        match self.current.buckets.entry(fingerprint) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(SmallBucket::One((term.clone(), answer)));
+                self.current.nodes += nodes;
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let bucket = slot.get_mut();
+                if bucket.len() < Self::MAX_BUCKET
+                    && !bucket
+                        .as_slice()
+                        .iter()
+                        .any(|(stored, _)| stored.alpha_eq(term))
+                {
+                    bucket.push((term.clone(), answer));
+                    self.current.nodes += nodes;
+                }
+            }
         }
     }
 }
@@ -253,44 +354,55 @@ pub(super) struct PairSet {
 }
 #[derive(Default)]
 struct PairSetTable {
-    buckets: crate::whnf::memo::PrehashedMap<Vec<(Arc<WireExpr>, Arc<WireExpr>)>>,
+    buckets: crate::whnf::memo::PrehashedMap<SmallBucket<(Arc<WireExpr>, Arc<WireExpr>)>>,
+    /// Distinct `WireExprData` `Arc` addresses already charged into `nodes`
+    /// for this generation (kept alive by entries in `buckets` until rotation).
+    accounted: crate::whnf::memo::FastHashSet<usize>,
+    entries: usize,
     nodes: usize,
 }
 impl PairSetTable {
+    #[inline]
     fn contains(&self, fingerprint: u64, left: &WireExpr, right: &WireExpr) -> bool {
-        !self.buckets.is_empty()
-            && self.buckets.get(&fingerprint).is_some_and(|pairs| {
-                pairs.iter().any(|(l, r)| {
-                    (**l == *left && **r == *right) || (**l == *right && **r == *left)
-                })
+        if self.buckets.is_empty() {
+            return false;
+        }
+        self.buckets.get(&fingerprint).is_some_and(|pairs| {
+            pairs.as_slice().iter().any(|(l, r)| {
+                ((std::ptr::eq(l.as_ref(), left) || l.alpha_eq(left))
+                    && (std::ptr::eq(r.as_ref(), right) || r.alpha_eq(right)))
+                    || ((std::ptr::eq(l.as_ref(), right) || l.alpha_eq(right))
+                        && (std::ptr::eq(r.as_ref(), left) || r.alpha_eq(left)))
             })
+        })
     }
 }
 impl PairSet {
-    const MAX_GENERATION_NODES: usize = 1 << 20;
+    const MAX_GENERATION_NODES: usize = 8 << 20;
+    const MAX_GENERATION_ENTRIES: usize = 1 << 16;
     const MAX_BUCKET: usize = 8;
     pub(super) fn fingerprint(left: &WireExpr, right: &WireExpr) -> u64 {
-        use std::hash::{Hash, Hasher};
+        use std::hash::Hasher;
         let mut hasher = crate::whnf::memo::Fingerprinter::default();
-        left.hash(&mut hasher);
-        right.hash(&mut hasher);
+        hasher.write_u64(left.alpha_cached_hash());
+        hasher.write_u64(right.alpha_cached_hash());
         hasher.finish()
     }
     fn symmetric_fingerprint(left: &WireExpr, right: &WireExpr) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hl = crate::whnf::memo::Fingerprinter::default();
-        left.hash(&mut hl);
-        let a = hl.finish();
-        let mut hr = crate::whnf::memo::Fingerprinter::default();
-        right.hash(&mut hr);
-        let b = hr.finish();
+        use std::hash::Hasher;
+        let a = left.alpha_cached_hash();
+        let b = right.alpha_cached_hash();
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
         let mut combined = crate::whnf::memo::Fingerprinter::default();
         combined.write_u64(lo);
         combined.write_u64(hi);
         combined.finish()
     }
+    #[inline]
     fn contains(&self, left: &WireExpr, right: &WireExpr) -> bool {
+        if self.current.buckets.is_empty() && self.previous.buckets.is_empty() {
+            return false;
+        }
         let fingerprint = Self::symmetric_fingerprint(left, right);
         self.current.contains(fingerprint, left, right)
             || self.previous.contains(fingerprint, left, right)
@@ -302,18 +414,719 @@ impl PairSet {
         {
             return;
         }
-        let nodes = left.nodes().len().saturating_add(right.nodes().len());
-        if nodes > Self::MAX_GENERATION_NODES {
+        let l_addr = left.data_addr();
+        let r_addr = right.data_addr();
+        let pair_unique_nodes = if l_addr == r_addr {
+            left.nodes().len()
+        } else {
+            left.nodes().len().saturating_add(right.nodes().len())
+        };
+        if pair_unique_nodes > Self::MAX_GENERATION_NODES {
             return;
         }
-        if self.current.nodes.saturating_add(nodes) > Self::MAX_GENERATION_NODES {
+        let mut added_nodes = 0usize;
+        if !self.current.accounted.contains(&l_addr) {
+            added_nodes = added_nodes.saturating_add(left.nodes().len());
+        }
+        if r_addr != l_addr && !self.current.accounted.contains(&r_addr) {
+            added_nodes = added_nodes.saturating_add(right.nodes().len());
+        }
+        if self.current.entries >= Self::MAX_GENERATION_ENTRIES
+            || self.current.nodes.saturating_add(added_nodes) > Self::MAX_GENERATION_NODES
+        {
             self.previous = std::mem::take(&mut self.current);
         }
-        let bucket = self.current.buckets.entry(fingerprint).or_default();
-        if bucket.len() < Self::MAX_BUCKET {
-            bucket.push((left, right));
-            self.current.nodes += nodes;
+        let inserted = match self.current.buckets.entry(fingerprint) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(SmallBucket::One((left, right)));
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let bucket = slot.get_mut();
+                if bucket.len() < Self::MAX_BUCKET {
+                    bucket.push((left, right));
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if inserted {
+            if self.current.accounted.insert(l_addr) {
+                let len = self.current.buckets[&fingerprint]
+                    .as_slice()
+                    .last()
+                    .map_or(0, |(l, _)| l.nodes().len());
+                self.current.nodes = self.current.nodes.saturating_add(len);
+            }
+            if self.current.accounted.insert(r_addr) {
+                let len = self.current.buckets[&fingerprint]
+                    .as_slice()
+                    .last()
+                    .map_or(0, |(_, r)| r.nodes().len());
+                self.current.nodes = self.current.nodes.saturating_add(len);
+            }
+            self.current.entries += 1;
         }
+    }
+}
+
+/// Congruence- and transitivity-closed positive equivalence manager
+/// (`equiv_manager.cpp:56-126`) over hash-consed structural DAG nodes.
+///
+/// Every local name in one `Probe` run has a unique immutable declaration
+/// (`root_context` locals are fixed and `OpenedLocals` binds each fresh name to
+/// one domain), so any pair `(a, b)` of closed-under-bvar terms unconditionally
+/// proven convertible in this run remains convertible in every context of the
+/// run and implies structural congruence `C[a] ≡ C[b]` for every enclosing
+/// expression context `C` (including `Abbrev` applications, projections,
+/// theorems, binders, and arenas with differing node layouts or `Metadata`
+/// wrappers).
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum EquivLevelKey {
+    Zero,
+    Succ(u32),
+    Max(u32, u32),
+    IMax(u32, u32),
+    Parameter(u32),
+    Meta(u32),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum EquivNodeKey {
+    Bound(u32),
+    Sort(u32),
+    Constant0(u32),
+    Constant1(u32, u32),
+    Constant2(u32, u32, u32),
+    ConstantMany(u32, Box<[u32]>),
+    Free(u32),
+    Meta(u32),
+    Apply(u32, u32),
+    Lambda(u32, u32),
+    Forall(u32, u32),
+    Let(u32, u32, u32, bool),
+    NatLiteral(Box<[u64]>),
+    StringLiteral(String),
+    Projection(u32, u64, u32),
+}
+
+struct EquivManager {
+    max_nodes: usize,
+    names: crate::whnf::memo::FastHashMap<WireName, u32>,
+    levels: crate::whnf::memo::FastHashMap<EquivLevelKey, u32>,
+    node_to_id: crate::whnf::memo::FastHashMap<EquivNodeKey, u32>,
+    expr_cache: crate::whnf::memo::FastHashMap<usize, (Arc<WireExpr>, u32)>,
+    expr_cache_nodes: usize,
+    nodes: Vec<EquivNodeKey>,
+    bvar_range: Vec<u64>,
+    parent: Vec<u32>,
+    rank: Vec<u8>,
+    merges: u64,
+    scratch_mapped: Vec<Option<u32>>,
+    scratch_visiting: Vec<bool>,
+    scratch_stack: Vec<(usize, bool)>,
+    scratch_level_mapped: Vec<Option<u32>>,
+    scratch_level_visiting: Vec<bool>,
+    scratch_level_stack: Vec<(usize, bool)>,
+}
+
+impl EquivManager {
+    /// Hard cap on unique interned DAG nodes per `Probe` run so memory stays
+    /// strictly bounded even under elevated memo budgets.
+    const HARD_MAX_NODES: usize = 1 << 22;
+    /// Maximum retained `WireExpr` arena nodes in `expr_cache` before clearing
+    /// the pointer fast-path (the union-find DAG itself stays intact).
+    const MAX_EXPR_CACHE_NODES: usize = 1 << 20;
+
+    fn new(max_nodes: usize) -> Self {
+        Self {
+            max_nodes: max_nodes.min(Self::HARD_MAX_NODES),
+            names: crate::whnf::memo::FastHashMap::default(),
+            levels: crate::whnf::memo::FastHashMap::default(),
+            node_to_id: crate::whnf::memo::FastHashMap::default(),
+            expr_cache: crate::whnf::memo::FastHashMap::default(),
+            expr_cache_nodes: 0,
+            nodes: Vec::new(),
+            bvar_range: Vec::new(),
+            parent: Vec::new(),
+            rank: Vec::new(),
+            merges: 0,
+            scratch_mapped: Vec::new(),
+            scratch_visiting: Vec::new(),
+            scratch_stack: Vec::new(),
+            scratch_level_mapped: Vec::new(),
+            scratch_level_visiting: Vec::new(),
+            scratch_level_stack: Vec::new(),
+        }
+    }
+
+    fn has_merges(&self) -> bool {
+        self.merges > 0
+    }
+
+    fn intern_name(&mut self, name: &WireName) -> Option<u32> {
+        if let Some(&id) = self.names.get(name) {
+            return Some(id);
+        }
+        if self.names.len() >= self.max_nodes {
+            return None;
+        }
+        let id = u32::try_from(self.names.len()).ok()?;
+        self.names.insert(name.clone(), id);
+        Some(id)
+    }
+
+    fn intern_level_table(
+        &mut self,
+        levels: &[LevelNode],
+        poll: &mut impl FnMut() -> bool,
+    ) -> Option<Vec<Option<u32>>> {
+        let len = levels.len();
+        let mut mapped = std::mem::take(&mut self.scratch_level_mapped);
+        mapped.clear();
+        if len == 0 {
+            return Some(mapped);
+        }
+        mapped.resize(len, None);
+        let mut visiting = std::mem::take(&mut self.scratch_level_visiting);
+        visiting.clear();
+        visiting.resize(len, false);
+        let mut stack = std::mem::take(&mut self.scratch_level_stack);
+        stack.clear();
+        let mut visited: usize = 0;
+        let mut ok = true;
+        'outer: for start in 0..len {
+            if mapped[start].is_some() {
+                continue;
+            }
+            stack.push((start, false));
+            while let Some((idx, expanded)) = stack.pop() {
+                if idx >= len {
+                    ok = false;
+                    break 'outer;
+                }
+                if mapped[idx].is_some() {
+                    continue;
+                }
+                if !expanded {
+                    if visited & 63 == 0 && poll() {
+                        ok = false;
+                        break 'outer;
+                    }
+                    visited = visited.wrapping_add(1);
+                    if visiting[idx] {
+                        ok = false;
+                        break 'outer;
+                    }
+                    visiting[idx] = true;
+                    stack.push((idx, true));
+                    match &levels[idx] {
+                        LevelNode::Succ(a) => {
+                            let ai = a.index();
+                            if ai >= len {
+                                ok = false;
+                                break 'outer;
+                            }
+                            if mapped[ai].is_none() {
+                                stack.push((ai, false));
+                            }
+                        }
+                        LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
+                            let (ai, bi) = (a.index(), b.index());
+                            if ai >= len || bi >= len {
+                                ok = false;
+                                break 'outer;
+                            }
+                            if mapped[bi].is_none() {
+                                stack.push((bi, false));
+                            }
+                            if mapped[ai].is_none() {
+                                stack.push((ai, false));
+                            }
+                        }
+                        LevelNode::Zero | LevelNode::Parameter(_) | LevelNode::Meta(_) => {}
+                    }
+                } else {
+                    visiting[idx] = false;
+                    let key = match &levels[idx] {
+                        LevelNode::Zero => EquivLevelKey::Zero,
+                        LevelNode::Succ(a) => match mapped.get(a.index()).copied().flatten() {
+                            Some(x) => EquivLevelKey::Succ(x),
+                            None => {
+                                ok = false;
+                                break 'outer;
+                            }
+                        },
+                        LevelNode::Max(a, b) => match (
+                            mapped.get(a.index()).copied().flatten(),
+                            mapped.get(b.index()).copied().flatten(),
+                        ) {
+                            (Some(x), Some(y)) => EquivLevelKey::Max(x, y),
+                            _ => {
+                                ok = false;
+                                break 'outer;
+                            }
+                        },
+                        LevelNode::IMax(a, b) => match (
+                            mapped.get(a.index()).copied().flatten(),
+                            mapped.get(b.index()).copied().flatten(),
+                        ) {
+                            (Some(x), Some(y)) => EquivLevelKey::IMax(x, y),
+                            _ => {
+                                ok = false;
+                                break 'outer;
+                            }
+                        },
+                        LevelNode::Parameter(n) => match self.intern_name(n) {
+                            Some(x) => EquivLevelKey::Parameter(x),
+                            None => {
+                                ok = false;
+                                break 'outer;
+                            }
+                        },
+                        LevelNode::Meta(n) => match self.intern_name(n) {
+                            Some(x) => EquivLevelKey::Meta(x),
+                            None => {
+                                ok = false;
+                                break 'outer;
+                            }
+                        },
+                    };
+                    let id = if let Some(&existing) = self.levels.get(&key) {
+                        existing
+                    } else {
+                        if self.levels.len() >= self.max_nodes {
+                            ok = false;
+                            break 'outer;
+                        }
+                        let Some(next) = u32::try_from(self.levels.len()).ok() else {
+                            ok = false;
+                            break 'outer;
+                        };
+                        self.levels.insert(key, next);
+                        next
+                    };
+                    mapped[idx] = Some(id);
+                }
+            }
+        }
+        self.scratch_level_visiting = visiting;
+        self.scratch_level_stack = stack;
+        if ok {
+            Some(mapped)
+        } else {
+            self.scratch_level_mapped = mapped;
+            None
+        }
+    }
+
+    fn intern_node(&mut self, key: EquivNodeKey, bvar_range: u64) -> Option<u32> {
+        if let Some(&id) = self.node_to_id.get(&key) {
+            return Some(id);
+        }
+        if self.nodes.len() >= self.max_nodes {
+            return None;
+        }
+        let id = u32::try_from(self.nodes.len()).ok()?;
+        self.node_to_id.insert(key.clone(), id);
+        self.nodes.push(key);
+        self.bvar_range.push(bvar_range);
+        self.parent.push(id);
+        self.rank.push(0);
+        Some(id)
+    }
+
+    fn intern_arc(&mut self, expr: &Arc<WireExpr>, poll: &mut impl FnMut() -> bool) -> Option<u32> {
+        let key = Arc::as_ptr(expr) as usize;
+        if let Some((cached, id)) = self.expr_cache.get(&key)
+            && Arc::ptr_eq(cached, expr)
+        {
+            return Some(*id);
+        }
+        let id = self.intern_expr(expr, poll)?;
+        let cache_cap = self.max_nodes.min(Self::MAX_EXPR_CACHE_NODES);
+        let cost = expr.nodes().len();
+        if cost <= cache_cap {
+            if self.expr_cache_nodes.saturating_add(cost) > cache_cap {
+                self.expr_cache.clear();
+                self.expr_cache_nodes = 0;
+            }
+            self.expr_cache.insert(key, (Arc::clone(expr), id));
+            self.expr_cache_nodes = self.expr_cache_nodes.saturating_add(cost);
+        }
+        Some(id)
+    }
+
+    fn intern_expr(&mut self, expr: &WireExpr, poll: &mut impl FnMut() -> bool) -> Option<u32> {
+        let node_slice = expr.nodes();
+        let len = node_slice.len();
+        let root_idx = expr.root().index();
+        if root_idx >= len || self.max_nodes == 0 {
+            return None;
+        }
+        let level_ids = self.intern_level_table(expr.levels(), poll)?;
+        let mut mapped = std::mem::take(&mut self.scratch_mapped);
+        mapped.clear();
+        mapped.resize(len, None);
+        let mut visiting = std::mem::take(&mut self.scratch_visiting);
+        visiting.clear();
+        visiting.resize(len, false);
+        let mut stack = std::mem::take(&mut self.scratch_stack);
+        stack.clear();
+        stack.push((root_idx, false));
+        let mut visited: usize = 0;
+        let mut failed = false;
+        while let Some((idx, expanded)) = stack.pop() {
+            if idx >= len {
+                failed = true;
+                break;
+            }
+            if mapped[idx].is_some() {
+                continue;
+            }
+            if !expanded {
+                if visited & 63 == 0 && poll() {
+                    failed = true;
+                    break;
+                }
+                visited = visited.wrapping_add(1);
+                if visiting[idx] {
+                    failed = true;
+                    break;
+                }
+                visiting[idx] = true;
+                stack.push((idx, true));
+                match &node_slice[idx] {
+                    ExprNode::Apply { function, argument } => {
+                        let (fi, ai) = (function.index(), argument.index());
+                        if fi >= len || ai >= len {
+                            failed = true;
+                            break;
+                        }
+                        if mapped[ai].is_none() {
+                            stack.push((ai, false));
+                        }
+                        if mapped[fi].is_none() {
+                            stack.push((fi, false));
+                        }
+                    }
+                    ExprNode::Lambda {
+                        binder_type, body, ..
+                    }
+                    | ExprNode::Forall {
+                        binder_type, body, ..
+                    } => {
+                        let (di, bi) = (binder_type.index(), body.index());
+                        if di >= len || bi >= len {
+                            failed = true;
+                            break;
+                        }
+                        if mapped[bi].is_none() {
+                            stack.push((bi, false));
+                        }
+                        if mapped[di].is_none() {
+                            stack.push((di, false));
+                        }
+                    }
+                    ExprNode::Let {
+                        type_, value, body, ..
+                    } => {
+                        let (ti, vi, bi) = (type_.index(), value.index(), body.index());
+                        if ti >= len || vi >= len || bi >= len {
+                            failed = true;
+                            break;
+                        }
+                        if mapped[bi].is_none() {
+                            stack.push((bi, false));
+                        }
+                        if mapped[vi].is_none() {
+                            stack.push((vi, false));
+                        }
+                        if mapped[ti].is_none() {
+                            stack.push((ti, false));
+                        }
+                    }
+                    ExprNode::Metadata { expression, .. }
+                    | ExprNode::Projection { expression, .. } => {
+                        let ei = expression.index();
+                        if ei >= len {
+                            failed = true;
+                            break;
+                        }
+                        if mapped[ei].is_none() {
+                            stack.push((ei, false));
+                        }
+                    }
+                    ExprNode::Bound { .. }
+                    | ExprNode::Sort { .. }
+                    | ExprNode::Constant { .. }
+                    | ExprNode::Free { .. }
+                    | ExprNode::Meta { .. }
+                    | ExprNode::NatLiteral { .. }
+                    | ExprNode::StringLiteral(_) => {}
+                }
+            } else {
+                visiting[idx] = false;
+                let maybe_id = match &node_slice[idx] {
+                    ExprNode::Metadata { expression, .. } => {
+                        mapped.get(expression.index()).copied().flatten()
+                    }
+                    ExprNode::Bound { index } => self.intern_node(
+                        EquivNodeKey::Bound(*index),
+                        u64::from(*index).saturating_add(1),
+                    ),
+                    ExprNode::Sort { level } => level_ids
+                        .get(level.index())
+                        .copied()
+                        .flatten()
+                        .and_then(|l| self.intern_node(EquivNodeKey::Sort(l), 0)),
+                    ExprNode::Constant { name, levels } => {
+                        self.intern_name(name)
+                            .and_then(|nid| match levels.as_slice() {
+                                [] => self.intern_node(EquivNodeKey::Constant0(nid), 0),
+                                [l0] => {
+                                    level_ids.get(l0.index()).copied().flatten().and_then(|a| {
+                                        self.intern_node(EquivNodeKey::Constant1(nid, a), 0)
+                                    })
+                                }
+                                [l0, l1] => level_ids
+                                    .get(l0.index())
+                                    .copied()
+                                    .flatten()
+                                    .zip(level_ids.get(l1.index()).copied().flatten())
+                                    .and_then(|(a, b)| {
+                                        self.intern_node(EquivNodeKey::Constant2(nid, a, b), 0)
+                                    }),
+                                many => {
+                                    let mut ls = Vec::with_capacity(many.len());
+                                    for l in many {
+                                        ls.push(level_ids.get(l.index()).copied().flatten()?);
+                                    }
+                                    self.intern_node(
+                                        EquivNodeKey::ConstantMany(nid, ls.into_boxed_slice()),
+                                        0,
+                                    )
+                                }
+                            })
+                    }
+                    ExprNode::Free { name } => self
+                        .intern_name(name)
+                        .and_then(|nid| self.intern_node(EquivNodeKey::Free(nid), 0)),
+                    ExprNode::Meta { name } => self
+                        .intern_name(name)
+                        .and_then(|nid| self.intern_node(EquivNodeKey::Meta(nid), 0)),
+                    ExprNode::Apply { function, argument } => mapped
+                        .get(function.index())
+                        .copied()
+                        .flatten()
+                        .zip(mapped.get(argument.index()).copied().flatten())
+                        .and_then(|(f, a)| {
+                            let br = self.bvar_range[f as usize].max(self.bvar_range[a as usize]);
+                            self.intern_node(EquivNodeKey::Apply(f, a), br)
+                        }),
+                    ExprNode::Lambda {
+                        binder_type, body, ..
+                    } => mapped
+                        .get(binder_type.index())
+                        .copied()
+                        .flatten()
+                        .zip(mapped.get(body.index()).copied().flatten())
+                        .and_then(|(d, b)| {
+                            let br = self.bvar_range[d as usize]
+                                .max(self.bvar_range[b as usize].saturating_sub(1));
+                            self.intern_node(EquivNodeKey::Lambda(d, b), br)
+                        }),
+                    ExprNode::Forall {
+                        binder_type, body, ..
+                    } => mapped
+                        .get(binder_type.index())
+                        .copied()
+                        .flatten()
+                        .zip(mapped.get(body.index()).copied().flatten())
+                        .and_then(|(d, b)| {
+                            let br = self.bvar_range[d as usize]
+                                .max(self.bvar_range[b as usize].saturating_sub(1));
+                            self.intern_node(EquivNodeKey::Forall(d, b), br)
+                        }),
+                    ExprNode::Let {
+                        type_,
+                        value,
+                        body,
+                        non_dependent,
+                        ..
+                    } => mapped.get(type_.index()).copied().flatten().and_then(|t| {
+                        let v = mapped.get(value.index()).copied().flatten()?;
+                        let b = mapped.get(body.index()).copied().flatten()?;
+                        let br = self.bvar_range[t as usize]
+                            .max(self.bvar_range[v as usize])
+                            .max(self.bvar_range[b as usize].saturating_sub(1));
+                        self.intern_node(EquivNodeKey::Let(t, v, b, *non_dependent), br)
+                    }),
+                    ExprNode::NatLiteral { limbs_le } => self.intern_node(
+                        EquivNodeKey::NatLiteral(limbs_le.clone().into_boxed_slice()),
+                        0,
+                    ),
+                    ExprNode::StringLiteral(s) => {
+                        self.intern_node(EquivNodeKey::StringLiteral(s.clone()), 0)
+                    }
+                    ExprNode::Projection {
+                        structure_name,
+                        index,
+                        expression,
+                    } => self.intern_name(structure_name).and_then(|sid| {
+                        let e = mapped.get(expression.index()).copied().flatten()?;
+                        let br = self.bvar_range[e as usize];
+                        self.intern_node(EquivNodeKey::Projection(sid, *index, e), br)
+                    }),
+                };
+                let Some(id) = maybe_id else {
+                    failed = true;
+                    break;
+                };
+                mapped[idx] = Some(id);
+            }
+        }
+        let result = if failed { None } else { mapped[root_idx] };
+        self.scratch_level_mapped = level_ids;
+        self.scratch_mapped = mapped;
+        self.scratch_visiting = visiting;
+        self.scratch_stack = stack;
+        result
+    }
+
+    fn find(&mut self, mut x: u32) -> u32 {
+        while self.parent[x as usize] != x {
+            let p = self.parent[x as usize];
+            let gp = self.parent[p as usize];
+            self.parent[x as usize] = gp;
+            x = gp;
+        }
+        x
+    }
+
+    fn merge(&mut self, a: u32, b: u32) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return;
+        }
+        if self.rank[ra as usize] < self.rank[rb as usize] {
+            self.parent[ra as usize] = rb;
+        } else if self.rank[ra as usize] > self.rank[rb as usize] {
+            self.parent[rb as usize] = ra;
+        } else {
+            self.parent[rb as usize] = ra;
+            self.rank[ra as usize] = self.rank[ra as usize].saturating_add(1);
+        }
+        self.merges = self.merges.saturating_add(1);
+    }
+
+    fn add_equiv_arc(
+        &mut self,
+        left: &Arc<WireExpr>,
+        right: &Arc<WireExpr>,
+        poll: &mut impl FnMut() -> bool,
+    ) {
+        let Some(a) = self.intern_arc(left, poll) else {
+            return;
+        };
+        let Some(b) = self.intern_arc(right, poll) else {
+            return;
+        };
+        if self.bvar_range[a as usize] == 0 && self.bvar_range[b as usize] == 0 {
+            self.merge(a, b);
+        }
+    }
+
+    #[cfg(test)]
+    fn add_equiv(&mut self, left: &WireExpr, right: &WireExpr, poll: &mut impl FnMut() -> bool) {
+        let (Some(a), Some(b)) = (self.intern_expr(left, poll), self.intern_expr(right, poll))
+        else {
+            return;
+        };
+        if self.bvar_range[a as usize] == 0 && self.bvar_range[b as usize] == 0 {
+            self.merge(a, b);
+        }
+    }
+
+    fn is_equiv_ids(
+        &mut self,
+        root_a: u32,
+        root_b: u32,
+        tick: &mut impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        if self.find(root_a) == self.find(root_b) {
+            return Ok(true);
+        }
+        if !self.has_merges() {
+            return Ok(false);
+        }
+        enum Op {
+            Enter(u32, u32),
+            Combine(u32, u32),
+        }
+        let mut stack = vec![Op::Enter(root_a, root_b)];
+        let mut verified: crate::whnf::memo::FastHashMap<(u32, u32), ()> =
+            crate::whnf::memo::FastHashMap::default();
+        while let Some(op) = stack.pop() {
+            match op {
+                Op::Enter(a, b) => {
+                    tick()?;
+                    let ra = self.find(a);
+                    let rb = self.find(b);
+                    if ra == rb {
+                        continue;
+                    }
+                    let pair = if ra <= rb { (ra, rb) } else { (rb, ra) };
+                    if verified.contains_key(&pair) {
+                        continue;
+                    }
+                    match (&self.nodes[a as usize], &self.nodes[b as usize]) {
+                        (&EquivNodeKey::Apply(fa, xa), &EquivNodeKey::Apply(fb, xb)) => {
+                            stack.push(Op::Combine(a, b));
+                            stack.push(Op::Enter(fa, fb));
+                            stack.push(Op::Enter(xa, xb));
+                        }
+                        (&EquivNodeKey::Lambda(da, ba), &EquivNodeKey::Lambda(db, bb))
+                        | (&EquivNodeKey::Forall(da, ba), &EquivNodeKey::Forall(db, bb)) => {
+                            stack.push(Op::Combine(a, b));
+                            stack.push(Op::Enter(ba, bb));
+                            stack.push(Op::Enter(da, db));
+                        }
+                        (
+                            &EquivNodeKey::Let(ta, va, ba, na),
+                            &EquivNodeKey::Let(tb, vb, bb, nb),
+                        ) if na == nb => {
+                            stack.push(Op::Combine(a, b));
+                            stack.push(Op::Enter(ba, bb));
+                            stack.push(Op::Enter(va, vb));
+                            stack.push(Op::Enter(ta, tb));
+                        }
+                        (
+                            &EquivNodeKey::Projection(sa, ia, ea),
+                            &EquivNodeKey::Projection(sb, ib, eb),
+                        ) if sa == sb && ia == ib => {
+                            stack.push(Op::Combine(a, b));
+                            stack.push(Op::Enter(ea, eb));
+                        }
+                        _ => {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Op::Combine(a, b) => {
+                    let ra = self.find(a);
+                    let rb = self.find(b);
+                    let pair = if ra <= rb { (ra, rb) } else { (rb, ra) };
+                    verified.insert(pair, ());
+                    if self.bvar_range[a as usize] == 0 && self.bvar_range[b as usize] == 0 {
+                        self.merge(a, b);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -328,30 +1141,121 @@ impl PairSet {
 /// the remaining inference step budget covers `steps_needed`.
 #[derive(Default)]
 pub(super) struct DomainEqualityCache {
+    /// Positive equalities proved by the typed `proof_conversion` lane
+    /// (`steps_needed > 0`), isolated from cheap `def_eq` entries so thousands
+    /// of trivial untyped conversions never evict multi-second proof conversions.
+    typed: DomainEqualityTier,
+    /// Positive equalities proved directly by `def_eq` (`steps_needed == 0`).
+    fast: DomainEqualityTier,
+}
+#[derive(Default)]
+struct DomainEqualityTier {
     current: DomainEqualityTable,
     previous: DomainEqualityTable,
 }
 #[derive(Default)]
 struct DomainEqualityTable {
-    buckets: crate::whnf::memo::PrehashedMap<Vec<(WireExpr, WireExpr, u64)>>,
+    buckets: crate::whnf::memo::PrehashedMap<SmallBucket<(WireExpr, WireExpr, u64)>>,
+    /// Distinct `WireExprData` `Arc` addresses already charged into `nodes`
+    /// for this generation (kept alive by entries in `buckets` until rotation).
+    accounted: crate::whnf::memo::FastHashSet<usize>,
+    entries: usize,
     nodes: usize,
 }
 impl DomainEqualityTable {
+    #[inline]
     fn get(&self, fingerprint: u64, left: &WireExpr, right: &WireExpr) -> Option<u64> {
+        if self.buckets.is_empty() {
+            return None;
+        }
         self.buckets
             .get(&fingerprint)?
+            .as_slice()
             .iter()
-            .find(|(l, r, _)| l == left && r == right)
+            .find(|(l, r, _)| l.alpha_eq(left) && r.alpha_eq(right))
             .map(|(_, _, steps)| *steps)
     }
 }
-impl DomainEqualityCache {
-    const MAX_GENERATION_NODES: usize = 1 << 20;
+impl DomainEqualityTier {
     const MAX_BUCKET: usize = 8;
-    pub(super) fn get(&self, fingerprint: u64, left: &WireExpr, right: &WireExpr) -> Option<u64> {
+    const MAX_ENTRIES: usize = 1 << 17;
+    #[inline]
+    fn get(&self, fingerprint: u64, left: &WireExpr, right: &WireExpr) -> Option<u64> {
         self.current
             .get(fingerprint, left, right)
             .or_else(|| self.previous.get(fingerprint, left, right))
+    }
+    fn incremental_nodes(table: &DomainEqualityTable, left: &WireExpr, right: &WireExpr) -> usize {
+        let la = left.data_addr();
+        let ra = right.data_addr();
+        let ln = if table.accounted.contains(&la) {
+            1
+        } else {
+            left.nodes().len().max(1)
+        };
+        let rn = if ra == la || table.accounted.contains(&ra) {
+            1
+        } else {
+            right.nodes().len().max(1)
+        };
+        ln.saturating_add(rn)
+    }
+    fn insert(
+        &mut self,
+        fingerprint: u64,
+        left: &WireExpr,
+        right: &WireExpr,
+        steps_needed: u64,
+        max_generation_nodes: usize,
+    ) {
+        if self.get(fingerprint, left, right).is_some() {
+            return;
+        }
+        let nodes = Self::incremental_nodes(&self.current, left, right);
+        if self.current.entries >= Self::MAX_ENTRIES
+            || self.current.nodes.saturating_add(nodes) > max_generation_nodes
+        {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        let nodes = Self::incremental_nodes(&self.current, left, right);
+        if nodes > max_generation_nodes {
+            return;
+        }
+        let inserted = match self.current.buckets.entry(fingerprint) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(SmallBucket::One((
+                    left.clone(),
+                    right.clone(),
+                    steps_needed,
+                )));
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let bucket = slot.get_mut();
+                if bucket.len() < Self::MAX_BUCKET {
+                    bucket.push((left.clone(), right.clone(), steps_needed));
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if inserted {
+            self.current.entries += 1;
+            self.current.nodes = self.current.nodes.saturating_add(nodes);
+            self.current.accounted.insert(left.data_addr());
+            self.current.accounted.insert(right.data_addr());
+        }
+    }
+}
+impl DomainEqualityCache {
+    const MAX_FAST_GENERATION_NODES: usize = 4 << 20;
+    const MAX_TYPED_GENERATION_NODES: usize = 4 << 20;
+    #[inline]
+    pub(super) fn get(&self, fingerprint: u64, left: &WireExpr, right: &WireExpr) -> Option<u64> {
+        self.typed
+            .get(fingerprint, left, right)
+            .or_else(|| self.fast.get(fingerprint, left, right))
     }
     pub(super) fn insert(
         &mut self,
@@ -363,17 +1267,17 @@ impl DomainEqualityCache {
         if self.get(fingerprint, left, right).is_some() {
             return;
         }
-        let nodes = left.nodes().len().saturating_add(right.nodes().len());
-        if nodes > Self::MAX_GENERATION_NODES {
-            return;
-        }
-        if self.current.nodes.saturating_add(nodes) > Self::MAX_GENERATION_NODES {
-            self.previous = std::mem::take(&mut self.current);
-        }
-        let bucket = self.current.buckets.entry(fingerprint).or_default();
-        if bucket.len() < Self::MAX_BUCKET {
-            bucket.push((left.clone(), right.clone(), steps_needed));
-            self.current.nodes += nodes;
+        if steps_needed > 0 {
+            self.typed.insert(
+                fingerprint,
+                left,
+                right,
+                steps_needed,
+                Self::MAX_TYPED_GENERATION_NODES,
+            );
+        } else {
+            self.fast
+                .insert(fingerprint, left, right, 0, Self::MAX_FAST_GENERATION_NODES);
         }
     }
 }
@@ -404,15 +1308,20 @@ struct PairAnswers {
 }
 #[derive(Default)]
 struct PairTable {
-    buckets: crate::whnf::memo::PrehashedMap<Vec<(WireExpr, WireExpr, Option<bool>)>>,
+    buckets: crate::whnf::memo::PrehashedMap<SmallBucket<(WireExpr, WireExpr, Option<bool>)>>,
     nodes: usize,
 }
 impl PairTable {
+    #[inline]
     fn get(&self, fingerprint: u64, left: &WireExpr, right: &WireExpr) -> Option<Option<bool>> {
+        if self.buckets.is_empty() {
+            return None;
+        }
         self.buckets
             .get(&fingerprint)?
+            .as_slice()
             .iter()
-            .find(|(l, r, _)| l == left && r == right)
+            .find(|(l, r, _)| l.alpha_eq(left) && r.alpha_eq(right))
             .map(|(_, _, answer)| *answer)
     }
 }
@@ -422,6 +1331,7 @@ impl PairAnswers {
     /// A full bucket takes no more pairs, so no collision makes a lookup
     /// compare more than this many.
     const MAX_BUCKET: usize = 8;
+    #[inline]
     fn get(&self, fingerprint: u64, left: &WireExpr, right: &WireExpr) -> Option<Option<bool>> {
         self.current
             .get(fingerprint, left, right)
@@ -441,16 +1351,24 @@ impl PairAnswers {
         if self.current.nodes.saturating_add(nodes) > Self::MAX_GENERATION_NODES {
             self.previous = std::mem::take(&mut self.current);
         }
-        let bucket = self.current.buckets.entry(fingerprint).or_default();
-        if bucket.len() < Self::MAX_BUCKET {
-            bucket.push((left.clone(), right.clone(), answer));
-            self.current.nodes += nodes;
+        match self.current.buckets.entry(fingerprint) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(SmallBucket::One((left.clone(), right.clone(), answer)));
+                self.current.nodes += nodes;
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let bucket = slot.get_mut();
+                if bucket.len() < Self::MAX_BUCKET {
+                    bucket.push((left.clone(), right.clone(), answer));
+                    self.current.nodes += nodes;
+                }
+            }
         }
     }
 }
-/// How many stuck recursor majors and projected structures `nested_k_reduction`
-/// follows down.
-const MAX_NESTED_K_DEPTH: usize = 8;
+/// Keep the short speculative major-premise search. A projection search can
+/// also follow the full path found by its metered, read-only preflight.
+const SPECULATIVE_K_DEPTH: usize = 8;
 
 /// Which steps `nested_k_reduction` may take down from a term.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -459,12 +1377,12 @@ enum Reach {
     Majors,
     /// Recursor majors and projected structures: tried whenever the spine head
     /// is a projection whose in-place chain reaches a K-like recursor
-    /// (`reaches_k_recursor`), including when both sides share the same
+    /// (`projection_k_depth`), including when both sides share the same
     /// projection head. Skipping shared projection heads would strip the
     /// projection irrevocably and force equality on unrelated fields of the
     /// projected structure (`TopCat.Presheaf.generateEquivalenceOpensLe._proof_2`:
     /// `f.hom.right ≟ (eqToHom h).hom.right`). Keeping the zero-WHNF
-    /// `reaches_k_recursor` guard avoids the projection-WHNF cost on BVDecide
+    /// `projection_k_depth` guard avoids the projection-WHNF cost on BVDecide
     /// and DHashMap.
     MajorsAndProjections,
 }
@@ -475,14 +1393,6 @@ enum ProofStatus {
     Proof(WireExpr),
     NotProof,
     Unknown,
-}
-
-/// Whether `term`'s spine head is a `Theorem` constant (always proof-valued
-/// when fully applied, so proof irrelevance should run before congruence).
-fn is_theorem_head(term: &WireExpr, context: &InferenceContext) -> bool {
-    head_constant(term)
-        .and_then(|name| context.constants().find(name))
-        .is_some_and(|decl| decl.kind() == crate::environment::ConstantKind::Theorem)
 }
 
 /// How `nested_k_reduction` reached the next term down from the current one.
@@ -539,6 +1449,106 @@ impl Probe<'_> {
             Ok(())
         }
     }
+    fn equiv_add(&mut self, left: &Arc<WireExpr>, right: &Arc<WireExpr>) -> Result<()> {
+        let steps = self.steps;
+        let polls = &mut self.polls;
+        let cancelled = &mut self.cancelled;
+        let stop = &mut self.stop;
+        let mut poll = || -> bool {
+            if stop.is_some() {
+                return true;
+            }
+            *polls = polls.saturating_add(1);
+            if (*cancelled)() {
+                *stop = Some(InferenceStop::Cancelled {
+                    phase: InferencePhase::DomainComparison,
+                    at: 0,
+                    polls: *polls,
+                    progress: InferenceProgress {
+                        steps,
+                        ..InferenceProgress::default()
+                    },
+                });
+            }
+            stop.is_some()
+        };
+        self.equiv.add_equiv_arc(left, right, &mut poll);
+        self.check_stop()
+    }
+    fn equiv_is_equiv(&mut self, left: &Arc<WireExpr>, right: &Arc<WireExpr>) -> Result<bool> {
+        if !self.equiv.has_merges() {
+            return Ok(false);
+        }
+        let steps = &mut self.steps;
+        let polls = &mut self.polls;
+        let max_steps = self.budget.max_steps;
+        let cancelled = &mut self.cancelled;
+        let stop = &mut self.stop;
+        let (a, b) = {
+            let mut poll = || -> bool {
+                if stop.is_some() {
+                    return true;
+                }
+                *polls = polls.saturating_add(1);
+                if (*cancelled)() {
+                    *stop = Some(InferenceStop::Cancelled {
+                        phase: InferencePhase::DomainComparison,
+                        at: 0,
+                        polls: *polls,
+                        progress: InferenceProgress {
+                            steps: *steps,
+                            ..InferenceProgress::default()
+                        },
+                    });
+                }
+                stop.is_some()
+            };
+            let a = self.equiv.intern_arc(left, &mut poll);
+            let b = a.and_then(|_| self.equiv.intern_arc(right, &mut poll));
+            (a, b)
+        };
+        if let Some(s) = stop.take() {
+            return Err(Box::new(InferenceOutcome::Inconclusive(s)));
+        }
+        let (Some(a), Some(b)) = (a, b) else {
+            return Ok(false);
+        };
+        let mut tick = || -> Result<()> {
+            if let Some(s) = stop.take() {
+                return Err(Box::new(InferenceOutcome::Inconclusive(s)));
+            }
+            *polls = polls.saturating_add(1);
+            if (*cancelled)() {
+                let s = InferenceStop::Cancelled {
+                    phase: InferencePhase::DomainComparison,
+                    at: 0,
+                    polls: *polls,
+                    progress: InferenceProgress {
+                        steps: *steps,
+                        ..InferenceProgress::default()
+                    },
+                };
+                return Err(Box::new(InferenceOutcome::Inconclusive(s)));
+            }
+            *steps = steps.saturating_add(1);
+            if *steps > max_steps {
+                let s = InferenceStop::Resource {
+                    limit: InferenceLimit::Steps,
+                    allowed: max_steps,
+                    observed: *steps,
+                    phase: InferencePhase::DomainComparison,
+                    at: 0,
+                    progress: InferenceProgress {
+                        steps: *steps,
+                        ..InferenceProgress::default()
+                    },
+                };
+                return Err(Box::new(InferenceOutcome::Inconclusive(s)));
+            }
+            Ok(())
+        };
+        self.equiv.is_equiv_ids(a, b, &mut tick)
+    }
     fn fault(&self, fault: InferenceFault) -> Box<InferenceOutcome> {
         Box::new(InferenceOutcome::InternalFault {
             fault,
@@ -564,8 +1574,15 @@ impl Probe<'_> {
     }
     fn piece(&mut self, term: &WireExpr, root: ExprId) -> Result<WireExpr> {
         let budget = self.budget.materialization;
-        let result = copy_compact_subterm_with(term, root, budget, &mut || self.poll());
+        let result = crate::term::copy_subterm_with(term, root, budget, &mut || self.poll());
         self.term(result)
+    }
+    fn comparison_subterm(&mut self, term: &WireExpr, root: ExprId) -> Result<Term> {
+        let piece = self.piece(term, root)?;
+        // `piece` uses the same copier as WHNF's initial materialization.
+        // Keep the ordinary reducer copy when its budget can differ.
+        let copied = self.budget.materialization == self.budget.whnf.materialization;
+        Ok(Term::with_copy_status(piece, copied))
     }
     fn open(&mut self, term: &WireExpr, body: ExprId, local: &WireExpr) -> Result<WireExpr> {
         let budget = self.budget.materialization;
@@ -579,6 +1596,10 @@ impl Probe<'_> {
         for node in term.nodes() {
             self.tick()?;
             if let ExprNode::Free { name } = node
+                && matches!(
+                    name.parts().first(),
+                    Some(NamePart::Text(prefix)) if prefix == "_fln_proof_conversion"
+                )
                 && let Some(reserved) = self.reserved.as_mut()
             {
                 reserved.insert(name.clone());
@@ -587,11 +1608,12 @@ impl Probe<'_> {
         Ok(())
     }
     /// Seed `self.reserved` lazily on the first fresh-local request, mirroring
-    /// `InferenceEngine::initialize_reserved_names`. Proof-conversion calls
-    /// that discharge by congruence, proof irrelevance, unit-like conversion,
-    /// or WHNF without opening a binder or eta local never synthesize a fresh
-    /// name and must not rescan large `let`-bound local bodies (`local.value()`)
-    /// on every `compare_domain` deferral (`colimitLimitToLimitColimit_surjective`).
+    /// `InferenceEngine::initialize_reserved_names`. Local declarations (types
+    /// and `let` values) are already indexed once in
+    /// `self.root_context.has_reserved_local_name`, so repeated `proof_conversion`
+    /// calls under large `let`-bound local contexts do not re-walk and re-bill
+    /// every `local.value()` node on every binder opening
+    /// (`exists_analyticFamily_positiveBall`).
     fn ensure_reserved(&mut self) -> Result<()> {
         if self.reserved.is_some() {
             return Ok(());
@@ -599,16 +1621,6 @@ impl Probe<'_> {
         self.reserved = Some(BTreeSet::new());
         self.reserve(self.root_left)?;
         self.reserve(self.root_right)?;
-        for local in self.root_context.locals() {
-            self.tick()?;
-            if let Some(reserved) = self.reserved.as_mut() {
-                reserved.insert(local.name().clone());
-            }
-            self.reserve(local.type_())?;
-            if let Some(value) = local.value() {
-                self.reserve(value)?;
-            }
-        }
         for (nested_left, nested_right) in std::mem::take(&mut self.unreserved_nested) {
             self.reserve(&nested_left)?;
             self.reserve(&nested_right)?;
@@ -630,10 +1642,11 @@ impl Probe<'_> {
                 .next
                 .checked_add(1)
                 .ok_or_else(|| self.fault(InferenceFault::FreshLocalIdentityExhausted))?;
-            if self
-                .reserved
-                .as_mut()
-                .is_some_and(|reserved| reserved.insert(name.clone()))
+            if !self.root_context.has_reserved_local_name(&name)
+                && self
+                    .reserved
+                    .as_mut()
+                    .is_some_and(|reserved| reserved.insert(name.clone()))
             {
                 let local = self.free_local(&name)?;
                 return Ok((name, local));
@@ -681,12 +1694,131 @@ impl Probe<'_> {
             .map_err(|_| self.fault(InferenceFault::ScopedLocalCollision { name: name.clone() }))?;
         Ok((name, local, context))
     }
+    fn try_fast_nondep_const_app_type(
+        &mut self,
+        term: &WireExpr,
+        context: &InferenceContext,
+    ) -> Result<Option<WireExpr>> {
+        if !term.is_compact() {
+            return Ok(None);
+        }
+        let node_count = u64::try_from(term.nodes().len()).unwrap_or(u64::MAX);
+        if node_count > self.budget.inspection.max_steps
+            || node_count > self.budget.inspection.max_arena_nodes
+        {
+            return Ok(None);
+        }
+        let mut cursor = term.root();
+        let mut arity = 0usize;
+        let name = loop {
+            match term.node(cursor) {
+                Some(ExprNode::Apply { function, .. }) => {
+                    arity += 1;
+                    cursor = *function;
+                }
+                Some(ExprNode::Metadata { expression, .. }) => {
+                    cursor = *expression;
+                }
+                Some(ExprNode::Constant { name, levels }) if levels.is_empty() => break name,
+                _ => return Ok(None),
+            }
+        };
+        let Some(constant) = context.constants().find(name) else {
+            return Ok(None);
+        };
+        if !constant.level_parameters().is_empty()
+            || constant.safety() != crate::environment::ConstantSafety::Safe
+        {
+            return Ok(None);
+        }
+        let ty = constant.type_();
+        let mut ty_cursor = ty.root();
+        for _ in 0..arity {
+            loop {
+                match ty.node(ty_cursor) {
+                    Some(ExprNode::Metadata { expression, .. }) => ty_cursor = *expression,
+                    Some(ExprNode::Forall { body, .. }) => {
+                        ty_cursor = *body;
+                        break;
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        }
+        loop {
+            match ty.node(ty_cursor) {
+                Some(ExprNode::Metadata { expression, .. }) => ty_cursor = *expression,
+                Some(ExprNode::Constant {
+                    name: ret_name,
+                    levels,
+                }) if levels.is_empty() => {
+                    self.tick()?;
+                    if self.budget.materialization.max_steps < 1
+                        || self.budget.materialization.max_arena_nodes < 1
+                    {
+                        return Ok(None);
+                    }
+                    return Ok(Some(WireExpr::from_compact_parts(
+                        vec![ExprNode::Constant {
+                            name: ret_name.clone(),
+                            levels: Vec::new(),
+                        }],
+                        Vec::new(),
+                        ExprId::ZERO,
+                    )));
+                }
+                Some(ExprNode::Sort { level }) => {
+                    // Only handle concrete zero/succ level chains without level params.
+                    let mut depth = 0usize;
+                    let mut lv = *level;
+                    let concrete = loop {
+                        match ty.level(lv) {
+                            Some(crate::wire::LevelNode::Zero) => break true,
+                            Some(crate::wire::LevelNode::Succ(inner)) if depth < 16 => {
+                                depth += 1;
+                                lv = *inner;
+                            }
+                            _ => break false,
+                        }
+                    };
+                    if !concrete {
+                        return Ok(None);
+                    }
+                    self.tick()?;
+                    if self.budget.materialization.max_steps < (depth as u64 + 2)
+                        || self.budget.materialization.max_arena_nodes < (depth as u64 + 2)
+                    {
+                        return Ok(None);
+                    }
+                    let mut levels = Vec::with_capacity(depth + 1);
+                    levels.push(crate::wire::LevelNode::Zero);
+                    for i in 0..depth {
+                        let prev = crate::wire::LevelId::from_index(i).expect("small depth");
+                        levels.push(crate::wire::LevelNode::Succ(prev));
+                    }
+                    let root_level = crate::wire::LevelId::from_index(depth).expect("small depth");
+                    return Ok(Some(WireExpr::from_compact_parts(
+                        vec![ExprNode::Sort { level: root_level }],
+                        levels,
+                        ExprId::ZERO,
+                    )));
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
     fn infer(&mut self, term: &WireExpr, context: &InferenceContext) -> Result<Option<WireExpr>> {
         let scoped = all_free_locals_in_context(term, context);
         let fingerprint = InferredTypes::fingerprint(term);
         if scoped && let Some(cached) = self.inferred.get(fingerprint, term) {
             self.tick()?;
             return Ok(cached);
+        }
+        if let Some(fast) = self.try_fast_nondep_const_app_type(term, context)? {
+            if scoped {
+                self.inferred.insert(fingerprint, term, Some(fast.clone()));
+            }
+            return Ok(Some(fast));
         }
         let budget = self.budget;
         let mode = InferenceMode::InferOnly;
@@ -729,7 +1861,7 @@ impl Probe<'_> {
         match result {
             crate::whnf::WhnfCoreOutcome::Unchanged { .. } => Ok(Some(None)),
             crate::whnf::WhnfCoreOutcome::Complete { result, copied } => {
-                Ok(Some(Some(Term::from_whnf(result.term, copied))))
+                Ok(Some(Some(Term::with_copy_status(result.term, copied))))
             }
             crate::whnf::WhnfCoreOutcome::Refused(_) => Ok(None),
             crate::whnf::WhnfCoreOutcome::Inconclusive(stop) => Err(Box::new(
@@ -766,7 +1898,7 @@ impl Probe<'_> {
         match result {
             crate::whnf::WhnfCoreOutcome::Unchanged { .. } => Ok(Some(None)),
             crate::whnf::WhnfCoreOutcome::Complete { result, copied } => {
-                Ok(Some(Some(Term::from_whnf(result.term, copied))))
+                Ok(Some(Some(Term::with_copy_status(result.term, copied))))
             }
             crate::whnf::WhnfCoreOutcome::Refused(_) => Ok(None),
             crate::whnf::WhnfCoreOutcome::Inconclusive(stop) => Err(Box::new(
@@ -784,74 +1916,91 @@ impl Probe<'_> {
     /// One lazy delta step (`DeltaMode::Once`, `ClosedPair`) for comparands in
     /// typed conversion, matching the pin's `lazy_delta_reduction_step` and
     /// preserving `WhnfInput::Copied` so consecutive steps skip input recopying.
-    fn whnf_comparand_delta_step(
+    fn whnf_comparand_delta_for_priority(
         &mut self,
         term: &Term,
+        priority: (u8, u32),
         context: &InferenceContext,
     ) -> Result<Option<Term>> {
         let budget = self.budget.whnf;
-        let (result, copied) = crate::whnf::whnf_comparand_delta_step_of_with(
-            term.as_whnf_input(),
-            term.root(),
-            context.reduction(),
-            budget,
-            &mut || self.poll(),
-        );
+        let (result, copied) = if priority == (2, 0) {
+            crate::whnf::whnf_comparand_delta_abbrev_of_with(
+                term.as_whnf_input(),
+                term.root(),
+                context.reduction(),
+                budget,
+                &mut || self.poll(),
+            )
+        } else {
+            crate::whnf::whnf_comparand_delta_once_and_proj_of_with(
+                term.as_whnf_input(),
+                term.root(),
+                context.reduction(),
+                budget,
+                &mut || self.poll(),
+            )
+        };
         Ok(self
             .whnf_result(result)?
-            .map(|reduced| Term::from_whnf(reduced, copied)))
+            .map(|reduced| Term::with_copy_status(reduced, copied)))
     }
-    /// Multi-step lazy delta catch-up (`DeltaMode::AbovePriority(floor)`):
-    /// unfolds zero-copy `Cursor`s while top-level priority stays strictly
-    /// above `floor`, materializing only once at the catch-up boundary.
-    fn whnf_comparand_delta_above(
-        &mut self,
-        term: &Term,
-        floor: (u8, u32),
-        context: &InferenceContext,
-    ) -> Result<Option<Term>> {
-        let budget = self.budget.whnf;
-        let (result, copied) = crate::whnf::whnf_comparand_delta_above_of_with(
-            term.as_whnf_input(),
-            term.root(),
-            floor,
-            context.reduction(),
-            budget,
-            &mut || self.poll(),
-        );
-        Ok(self
-            .whnf_result(result)?
-            .map(|reduced| Term::from_whnf(reduced, copied)))
+    fn is_theorem_head_cached(&mut self, term: &WireExpr, context: &InferenceContext) -> bool {
+        head_constant(term)
+            .and_then(|name| self.constant_lookup.find(context.constants(), name))
+            .is_some_and(|decl| decl.kind() == crate::environment::ConstantKind::Theorem)
     }
+
     /// Direct spine-head classification matching pinned `is_delta`
     /// (`type_checker.cpp:506`) and `try_unfold_proj_app` (`type_checker.cpp:887`):
-    /// steps only through `Apply` and `Metadata`, returning `(Some(priority), false)`
-    /// for a delta-reducible constant head, `(None, true)` for a projection head
-    /// (applied or bare), and `(None, false)` otherwise.
-    fn direct_delta_priority(
-        &mut self,
-        term: &WireExpr,
-        context: &InferenceContext,
-    ) -> Result<(Option<(u8, u32)>, bool)> {
-        let reduction = context.reduction();
-        let mut id = term.root();
-        loop {
+    /// uses the arena's immutable `Apply` and `Metadata` heads when indexed.
+    fn spine_head(&mut self, term: &WireExpr, context: &InferenceContext) -> Result<SpineHead> {
+        let (id, wrapped) = if let Some(heads) = term.spine_heads_if_indexed(term.root()) {
             self.tick()?;
-            match term.node(id) {
-                Some(ExprNode::Apply { function, .. }) => id = *function,
-                Some(ExprNode::Metadata { expression, .. }) => id = *expression,
-                Some(ExprNode::Projection { .. }) => return Ok((None, true)),
-                Some(ExprNode::Constant { name, .. }) => {
-                    let height = reduction
-                        .constants()
-                        .find(name)
-                        .and_then(|constant| reduction.delta_body(constant))
-                        .map(|definition| definition.hint().delta_priority());
-                    return Ok((height, false));
+            (heads.unwrapped, heads.direct != heads.unwrapped)
+        } else {
+            self.tick()?;
+            let mut id = term.root();
+            let mut wrapped = false;
+            let mut hops = 0usize;
+            let max_hops = term.nodes().len();
+            loop {
+                match term.node(id) {
+                    Some(ExprNode::Apply { function, .. }) => id = *function,
+                    Some(ExprNode::Metadata { expression, .. }) => {
+                        wrapped = true;
+                        id = *expression;
+                    }
+                    _ => break (id, wrapped),
                 }
-                _ => return Ok((None, false)),
+                hops += 1;
+                if hops & 63 == 0 {
+                    self.tick()?;
+                }
+                if hops > max_hops {
+                    self.tick()?;
+                }
             }
-        }
+        };
+        Ok(match term.node(id) {
+            Some(ExprNode::Projection { expression, .. }) => SpineHead {
+                is_projection: true,
+                unwrapped_projection: (!wrapped).then_some(*expression),
+                ..SpineHead::default()
+            },
+            Some(ExprNode::Constant { name, .. }) => {
+                let reduction = context.reduction();
+                let delta_priority = self
+                    .constant_lookup
+                    .find(reduction.constants(), name)
+                    .and_then(|constant| reduction.delta_body(constant))
+                    .map(|definition| definition.hint().delta_priority());
+                SpineHead {
+                    delta_priority,
+                    ..SpineHead::default()
+                }
+            }
+            _ => SpineHead::default(),
+        })
     }
     fn whnf_result(&mut self, result: WhnfOutcome) -> Result<Option<WireExpr>> {
         self.check_stop()?;
@@ -897,6 +2046,7 @@ impl Probe<'_> {
                 DefEqOutcome::Equal(_) => Some(true),
                 DefEqOutcome::NotEqual { .. } | DefEqOutcome::Refused { .. } => Some(false),
                 DefEqOutcome::Deferred { .. } => None,
+                DefEqOutcome::Inconclusive(stop) if stop.missing_theorem_body().is_some() => None,
                 DefEqOutcome::Inconclusive(stop) => {
                     return Err(Box::new(InferenceOutcome::Inconclusive(
                         InferenceStop::DefEq {
@@ -962,25 +2112,86 @@ impl Probe<'_> {
     }
     /// Classify two applications of one matching constant head (at equal
     /// universe levels and arity):
-    /// - `SameHeadMatch::Speculative` for `Regular(_)` delta definitions
-    ///   (optionally beneath matching bare projections), matching pinned
-    ///   `type_checker.cpp:936` (`d_t->get_hints().is_regular()`) and `1131`.
+    /// - `SameHeadMatch::Speculative` for applications of `Regular(_)` delta
+    ///   definitions, matching pinned `type_checker.cpp:936`.
     /// - `SameHeadMatch::Exact` for direct (unprojected) applications of
     ///   injective non-delta, non-`Prop`, non-unit-like heads (`Inductive`, or
     ///   a `Constructor` with `num_fields > 0` whose inductive lives in a
     ///   statically nonzero `Sort`).
     /// - `None` for `Abbrev` definitions, `Free` variables, `Axiom`/`Opaque`/
-    ///   `Theorem`/`Recursor`/`Quot`, `Prop`/0-field constructors, and applied
-    ///   projections so they never stack speculative `Work::Attempt` frames.
+    ///   `Theorem`/`Recursor`/`Quot`, `Prop`/0-field constructors, and
+    ///   projections. Projection reduction compares the requested field;
+    ///   structural fallback can still compare the scrutinees when stuck.
+    fn peel_rigid_exact_app(
+        &mut self,
+        left: &WireExpr,
+        left_root: ExprId,
+        right: &WireExpr,
+        right_root: ExprId,
+        context: &InferenceContext,
+    ) -> Result<Option<Vec<(ExprId, ExprId)>>> {
+        let mut l_args = Vec::new();
+        let mut l_id = left_root;
+        while let Some(ExprNode::Apply { function, argument }) = left.node(l_id) {
+            l_args.push(*argument);
+            l_id = *function;
+        }
+        if l_args.is_empty() {
+            return Ok(None);
+        }
+        let mut r_args = Vec::new();
+        let mut r_id = right_root;
+        while let Some(ExprNode::Apply { function, argument }) = right.node(r_id) {
+            r_args.push(*argument);
+            r_id = *function;
+        }
+        if l_args.len() != r_args.len() {
+            return Ok(None);
+        }
+        let (
+            Some(ExprNode::Constant {
+                name: left_name,
+                levels: left_levels,
+            }),
+            Some(ExprNode::Constant {
+                name: right_name,
+                levels: right_levels,
+            }),
+        ) = (left.node(l_id), right.node(r_id))
+        else {
+            return Ok(None);
+        };
+        if left_name != right_name
+            || left_levels.len() != right_levels.len()
+            || !left_levels.iter().zip(right_levels).all(|(a, b)| {
+                level_roots_equal(left.levels(), *a, right.levels(), *b).unwrap_or(false)
+            })
+        {
+            return Ok(None);
+        }
+        let constants = context.constants();
+        let rigid = is_exact_injective_head(constants, left_name)
+            || is_rigid_non_proof_non_eta_axiom(constants, left_name, l_args.len());
+        if !rigid {
+            return Ok(None);
+        }
+        self.tick()?;
+        // Keep outermost-first order so pushing onto the LIFO worklist compares
+        // arguments left-to-right (matching `type_checker.cpp:1148` and K1's
+        // `open_app_congruence`): data fields (`Subtype.mk.val`, `Finset.mk.val`)
+        // are settled and merged into `equiv` before dependent proof fields.
+        Ok(Some(l_args.into_iter().zip(r_args).collect()))
+    }
     fn same_head_arguments(
         &mut self,
         left: &WireExpr,
         right: &WireExpr,
         context: &InferenceContext,
     ) -> Result<Option<SameHeadMatch>> {
-        let spine = |term: &WireExpr, start: ExprId| {
+        self.tick()?;
+        let spine = |term: &WireExpr| {
             let mut arguments = Vec::new();
-            let mut id = start;
+            let mut id = term.root();
             while let Some(ExprNode::Apply { function, argument }) = term.node(id) {
                 arguments.push(*argument);
                 id = *function;
@@ -988,93 +2199,59 @@ impl Probe<'_> {
             arguments.reverse();
             (id, arguments)
         };
-        let mut left_cursor = left.root();
-        let mut right_cursor = right.root();
-        let mut peeled_projection = false;
-        let mut batches: Vec<Vec<(ExprId, ExprId)>> = Vec::new();
-        loop {
-            self.tick()?;
-            let (left_head, left_arguments) = spine(left, left_cursor);
-            let (right_head, right_arguments) = spine(right, right_cursor);
-            if left_arguments.len() != right_arguments.len() {
-                return Ok(None);
-            }
-            if !left_arguments.is_empty() {
-                batches.push(left_arguments.into_iter().zip(right_arguments).collect());
-            }
-            match (left.node(left_head), right.node(right_head)) {
-                (
-                    Some(ExprNode::Projection {
-                        structure_name: left_structure,
-                        index: left_index,
-                        expression: left_expr,
-                    }),
-                    Some(ExprNode::Projection {
-                        structure_name: right_structure,
-                        index: right_index,
-                        expression: right_expr,
-                    }),
-                ) if batches.is_empty()
-                    && left_structure == right_structure
-                    && left_index == right_index =>
-                {
-                    // Only peel bare projections (`(f p1).i ≟ (f p2).i`,
-                    // matching `type_checker.cpp:1131`). Applied projections
-                    // (`(EquivLike.toFunLike ...).0 e1 x`) must NEVER run
-                    // speculative congruence on outer arguments `e1 ≟ e2`
-                    // before `whnf_comparand_proj_core` reduces the projection
-                    // (`type_checker.cpp:936, 1139`).
-                    peeled_projection = true;
-                    left_cursor = *left_expr;
-                    right_cursor = *right_expr;
-                }
-                (
-                    Some(ExprNode::Constant {
-                        name: left_name,
-                        levels: left_levels,
-                    }),
-                    Some(ExprNode::Constant {
-                        name: right_name,
-                        levels: right_levels,
-                    }),
-                ) => {
-                    if (batches.is_empty() && !peeled_projection)
-                        || left_name != right_name
-                        || left_levels.len() != right_levels.len()
-                        || !left_levels.iter().zip(right_levels).all(|(l, r)| {
-                            level_roots_equal(left.levels(), *l, right.levels(), *r)
-                                .unwrap_or(false)
-                        })
-                    {
-                        return Ok(None);
-                    }
-                    let reduction = context.reduction();
-                    let constants = reduction.constants();
-                    let Some(constant) = constants.find(left_name) else {
-                        return Ok(None);
-                    };
-                    let is_regular_delta = reduction.delta_body(constant).is_some_and(|def| {
-                        matches!(def.hint(), crate::environment::ReducibilityHint::Regular(_))
-                    });
-                    if is_regular_delta {
-                        let mut pairs = Vec::new();
-                        for batch in batches.into_iter().rev() {
-                            pairs.extend(batch);
-                        }
-                        return Ok((!pairs.is_empty()).then_some(SameHeadMatch::Speculative(pairs)));
-                    }
-                    if !peeled_projection && is_exact_injective_head(constants, left_name) {
-                        let mut pairs = Vec::new();
-                        for batch in batches.into_iter().rev() {
-                            pairs.extend(batch);
-                        }
-                        return Ok((!pairs.is_empty()).then_some(SameHeadMatch::Exact(pairs)));
-                    }
-                    return Ok(None);
-                }
-                _ => return Ok(None),
-            }
+        let (left_head, left_arguments) = spine(left);
+        let (right_head, right_arguments) = spine(right);
+        if left_arguments.is_empty() || left_arguments.len() != right_arguments.len() {
+            return Ok(None);
         }
+        let (
+            Some(ExprNode::Constant {
+                name: left_name,
+                levels: left_levels,
+            }),
+            Some(ExprNode::Constant {
+                name: right_name,
+                levels: right_levels,
+            }),
+        ) = (left.node(left_head), right.node(right_head))
+        else {
+            return Ok(None);
+        };
+        if left_name != right_name
+            || left_levels.len() != right_levels.len()
+            || !left_levels.iter().zip(right_levels).all(|(l, r)| {
+                level_roots_equal(left.levels(), *l, right.levels(), *r).unwrap_or(false)
+            })
+        {
+            return Ok(None);
+        }
+        let reduction = context.reduction();
+        let constants = reduction.constants();
+        let Some(constant) = self.constant_lookup.find(constants, left_name) else {
+            return Ok(None);
+        };
+        let pairs = || left_arguments.into_iter().zip(right_arguments).collect();
+        if reduction.delta_body(constant).is_some_and(|def| {
+            matches!(def.hint(), crate::environment::ReducibilityHint::Regular(_))
+        }) {
+            return Ok(Some(SameHeadMatch::Speculative(pairs())));
+        }
+        let is_exact = if constant.inductive_metadata().is_some() {
+            true
+        } else if let Some(ctor) = constant.constructor_metadata()
+            && ctor.num_fields() > 0
+        {
+            let inductive = ctor.inductive().clone();
+            self.constant_lookup
+                .find(constants, &inductive)
+                .is_some_and(inductive_result_sort_is_nonzero)
+        } else {
+            false
+        };
+        if is_exact {
+            return Ok(Some(SameHeadMatch::Exact(pairs())));
+        }
+        Ok(None)
     }
     fn proof_status(&mut self, term: &WireExpr, context: &InferenceContext) -> Result<ProofStatus> {
         // A type constructor, Sort, Forall, or constructor of a statically
@@ -1445,10 +2622,12 @@ impl Probe<'_> {
         s: &WireExpr,
         context: &InferenceContext,
         reach: Reach,
+        depth: usize,
     ) -> Result<Option<((WireExpr, WireExpr), WireExpr)>> {
         let mut chain: Vec<(WireExpr, Descent)> = Vec::new();
         let mut current = s.clone();
-        for _ in 0..MAX_NESTED_K_DEPTH {
+        let mut chain_nodes = 0_u64;
+        for _ in 0..depth {
             let (descent, inner) =
                 if let Some((index, major)) = self.recursor_major(&current, context)? {
                     (Descent::Major(index), major)
@@ -1459,6 +2638,26 @@ impl Probe<'_> {
                 } else {
                     return Ok(None);
                 };
+            if depth > SPECULATIVE_K_DEPTH {
+                let allowed = self.budget.materialization.max_arena_nodes;
+                chain_nodes = chain_nodes.saturating_add(current.nodes().len() as u64);
+                if chain_nodes > allowed {
+                    return Err(Box::new(InferenceOutcome::Inconclusive(
+                        InferenceStop::Materialization {
+                            phase: InferencePhase::DomainComparison,
+                            stop: TermStop::Resource {
+                                limit: crate::term::TermLimit::ArenaNodes,
+                                allowed,
+                                observed: chain_nodes,
+                                at: current.root().index(),
+                                completed_steps: self.steps,
+                            },
+                            progress: self.progress(),
+                        },
+                    )));
+                }
+                self.tick()?;
+            }
             let inner = self.piece(&current, inner)?;
             let Some(inner) = self.whnf(&inner, context)? else {
                 return Ok(None);
@@ -1478,34 +2677,45 @@ impl Probe<'_> {
         }
         Ok(None)
     }
-    /// Whether the chain below `s` reaches a K-like recursor at a spine head:
+    /// The depth of a K-like recursor below a projection:
     /// through the structure of a projection head and the major of a recursor
     /// head, read in place, with no whnf and no copy. The comparands reaching
     /// the KR-317 rules are already in whnf, so a stuck cast is already at the
     /// head of its projection's structure; a chain that does not end at one
     /// cannot fire, and skipping it spares the projected structure's whnf
     /// (BVDecide's `Udiv` lemmas paid 8.7% for it without this check).
-    fn reaches_k_recursor(&mut self, s: &WireExpr, context: &InferenceContext) -> Result<bool> {
+    fn projection_k_depth(
+        &mut self,
+        s: &WireExpr,
+        mut id: ExprId,
+        context: &InferenceContext,
+    ) -> Result<Option<usize>> {
         let constants = context.constants();
-        let mut id = s.root();
-        for _ in 0..MAX_NESTED_K_DEPTH {
+        // The outer projection is already known. Each next head is visited
+        // under the existing inference step and cancellation limits.
+        for depth in 1..=s.nodes().len() {
+            self.tick()?;
             let mut arguments = Vec::new();
             let mut head = id;
-            while let Some(ExprNode::Apply { function, argument }) = s.node(head) {
-                self.tick()?;
-                arguments.push(*argument);
-                head = *function;
+            let heads = s.spine_heads_if_indexed(id);
+            if let Some(heads) = heads {
+                head = heads.direct;
+            } else {
+                while let Some(ExprNode::Apply { function, argument }) = s.node(head) {
+                    self.tick()?;
+                    arguments.push(*argument);
+                    head = *function;
+                }
             }
-            arguments.reverse();
             match s.node(head) {
                 Some(ExprNode::Projection { expression, .. }) => id = *expression,
                 Some(ExprNode::Constant { name, .. }) => {
                     let Some(recursor) = constants.find(name).and_then(|d| d.recursor_metadata())
                     else {
-                        return Ok(false);
+                        return Ok(None);
                     };
                     if recursor.k() {
-                        return Ok(true);
+                        return Ok(Some(depth));
                     }
                     let major = [
                         recursor.num_parameters(),
@@ -1516,15 +2726,23 @@ impl Probe<'_> {
                     .into_iter()
                     .map(|count| count as usize)
                     .sum::<usize>();
-                    let Some(&next) = arguments.get(major) else {
-                        return Ok(false);
+                    if heads.is_some() {
+                        let mut cursor = id;
+                        while let Some(ExprNode::Apply { function, argument }) = s.node(cursor) {
+                            self.tick()?;
+                            arguments.push(*argument);
+                            cursor = *function;
+                        }
+                    }
+                    let Some(&next) = arguments.iter().rev().nth(major) else {
+                        return Ok(None);
                     };
                     id = next;
                 }
-                _ => return Ok(false),
+                _ => return Ok(None),
             }
         }
-        Ok(false)
+        Ok(None)
     }
     /// The structure of the projection at the head of `s`'s spine, when that
     /// head is a projection.
@@ -1736,21 +2954,82 @@ impl Probe<'_> {
             /// `type_checker.cpp:1117-1157`: intermediate delta states do not
             /// populate `taken`, `proven`/`disproven`, or `PairAnswers`).
             record_pair: bool,
+            /// Per-side invariants preserved across single-sided `Work::DeltaStep`
+            /// transitions: when side `s` and `context` are unchanged, repeating
+            /// `whnf_comparand_core`, KR-317 checks, or `whnf_comparand_proj_core`
+            /// on `s` is guaranteed to return the same no-op result.
+            left_core_done: bool,
+            right_core_done: bool,
+            left_k_done: bool,
+            right_k_done: bool,
+            left_proj_stuck: bool,
+            right_proj_stuck: bool,
         }
         impl PairState {
             const FRESH: Self = Self {
                 check_proof: true,
                 record_pair: true,
+                left_core_done: false,
+                right_core_done: false,
+                left_k_done: false,
+                right_k_done: false,
+                left_proj_stuck: false,
+                right_proj_stuck: false,
             };
-            const fn after_step(self) -> Self {
+            const fn after_left_step(self) -> Self {
                 Self {
                     check_proof: self.check_proof,
                     record_pair: false,
+                    left_core_done: false,
+                    right_core_done: self.right_core_done,
+                    left_k_done: false,
+                    right_k_done: self.right_k_done,
+                    left_proj_stuck: false,
+                    right_proj_stuck: self.right_proj_stuck,
+                }
+            }
+            const fn after_right_step(self) -> Self {
+                Self {
+                    check_proof: self.check_proof,
+                    record_pair: false,
+                    left_core_done: self.left_core_done,
+                    right_core_done: false,
+                    left_k_done: self.left_k_done,
+                    right_k_done: false,
+                    left_proj_stuck: self.left_proj_stuck,
+                    right_proj_stuck: false,
+                }
+            }
+            const fn after_both_steps(self) -> Self {
+                Self {
+                    check_proof: self.check_proof,
+                    record_pair: false,
+                    left_core_done: false,
+                    right_core_done: false,
+                    left_k_done: false,
+                    right_k_done: false,
+                    left_proj_stuck: false,
+                    right_proj_stuck: false,
+                }
+            }
+            const fn after_attempt_rollback(self) -> Self {
+                Self {
+                    left_k_done: false,
+                    right_k_done: false,
+                    ..self
                 }
             }
         }
         enum Work {
             Pair(Term, Term, InferenceContext),
+            /// Materialize a speculative argument only if the attempt reaches it.
+            Argument(
+                Arc<WireExpr>,
+                ExprId,
+                Arc<WireExpr>,
+                ExprId,
+                InferenceContext,
+            ),
             /// Intermediate core, K-reduction, or single-step lazy-delta state
             /// of an already-entered pair.
             DeltaStep(Term, Term, InferenceContext, PairState),
@@ -1764,14 +3043,15 @@ impl Probe<'_> {
             Established(Arc<WireExpr>, Arc<WireExpr>, u64),
             /// Every task above this one is an argument obligation of a
             /// congruence attempt on the pair, so reaching it means they all
-            /// held. `trail` is the length of the taken-trail at the attempt.
+            /// held. `trail` records the memo generation and trail offset at
+            /// the start of this attempt.
             Attempt {
                 left: Term,
                 right: Term,
                 context: InferenceContext,
                 skip_untyped: bool,
                 state: PairState,
-                trail: usize,
+                trail: (u64, usize),
             },
             Binders(Term, Term, ExprId, ExprId, WireExpr, InferenceContext),
             /// KR-312: open `lambda`'s body at a fresh local `x : domain` and
@@ -1808,16 +3088,37 @@ impl Probe<'_> {
         // terms means the same thing in every context of one run. Binder and
         // eta tasks are keyed before they open a fresh local, since the pairs
         // they produce then differ in that local's name.
-        let mut taken: crate::whnf::memo::FastHashSet<(Taken, Arc<WireExpr>, Arc<WireExpr>)> =
-            crate::whnf::memo::FastHashSet::default();
-        const MAX_TAKEN_NODES: usize = 1 << 21;
+        // A retained pair starts pending. A clean establishment marks it
+        // proven even if the separate bounded proof cache later evicts it.
+        #[derive(Clone)]
+        struct AlphaArc(Arc<WireExpr>);
+        impl PartialEq for AlphaArc {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool {
+                Arc::ptr_eq(&self.0, &other.0) || self.0.alpha_eq(&other.0)
+            }
+        }
+        impl Eq for AlphaArc {}
+        impl std::hash::Hash for AlphaArc {
+            #[inline]
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                state.write_u64(self.0.alpha_cached_hash());
+            }
+        }
+        #[allow(clippy::mutable_key_type)]
+        let mut taken: crate::whnf::memo::FastHashMap<(Taken, AlphaArc, AlphaArc), bool> =
+            crate::whnf::memo::FastHashMap::default();
+        let max_taken_nodes = self.budget.max_proof_conversion_memo_nodes;
         let mut taken_nodes: usize = 0;
+        let mut taken_generation = 0_u64;
         let mut taken_skips: u64 = 0;
         // A congruence attempt only proposes obligations: when one fails, the
         // attempt is abandoned and the tasks it took on are not established.
         // `trail` records what was taken while an attempt is open, so that
-        // abandoning it can give those tasks back.
-        let mut trail: Vec<(Taken, Arc<WireExpr>, Arc<WireExpr>)> = Vec::new();
+        // abandoning it can give those tasks back. If the memo rotates during
+        // an attempt, all entries retained in the new trail were added after
+        // that attempt began.
+        let mut trail: Vec<(Taken, AlphaArc, AlphaArc)> = Vec::new();
         let mut attempts = 0_usize;
         'work: while let Some(task) = work.pop() {
             // A task that does not hold fails the innermost open congruence
@@ -1842,34 +3143,71 @@ impl Probe<'_> {
                         context,
                         skip_untyped,
                         state,
-                        trail: mark,
+                        trail: (generation, mark),
                     }) = work.pop()
                     {
                         attempts -= 1;
+                        let mark = if generation == taken_generation {
+                            mark
+                        } else {
+                            0
+                        };
                         for entry in trail.drain(mark..) {
-                            let entry_nodes =
-                                entry.1.nodes().len().saturating_add(entry.2.nodes().len());
-                            if taken.remove(&entry) {
+                            let entry_nodes = entry
+                                .1
+                                .0
+                                .nodes()
+                                .len()
+                                .saturating_add(entry.2.0.nodes().len());
+                            if taken.remove(&entry).is_some() {
                                 taken_nodes = taken_nodes.saturating_sub(entry_nodes);
                             }
                         }
                         self.incongruent
                             .insert(Arc::clone(&left.expr), Arc::clone(&right.expr));
-                        work.push(Work::Rules(left, right, context, skip_untyped, state));
+                        work.push(Work::Rules(
+                            left,
+                            right,
+                            context,
+                            skip_untyped,
+                            state.after_attempt_rollback(),
+                        ));
                     }
                     continue 'work;
                 }};
             }
-            self.tick()?;
-            if let Work::Pair(ref left, ref right, _) | Work::DeltaStep(ref left, ref right, ..) =
-                task
-            {
-                if left.expr == right.expr || self.proven.contains(left, right) {
-                    continue;
+            // The copier polls cancellation. The resulting pair pays its
+            // ordinary comparison step when it is taken from the worklist.
+            if !matches!(task, Work::Argument(..)) {
+                self.tick()?;
+            }
+            match &task {
+                Work::Pair(left, right, _) => {
+                    if left.expr.alpha_eq(&right.expr)
+                        || self.proven.contains(left, right)
+                        || self.equiv_is_equiv(&left.expr, &right.expr)?
+                    {
+                        continue;
+                    }
+                    if self.disproven.contains(left, right) {
+                        fail!();
+                    }
                 }
-                if self.disproven.contains(left, right) {
-                    fail!();
+                Work::DeltaStep(left, right, ..) => {
+                    if left.expr.alpha_eq(&right.expr) || self.proven.contains(left, right) {
+                        continue;
+                    }
+                    if self.disproven.contains(left, right) {
+                        fail!();
+                    }
+                    if self.equiv.has_merges()
+                        && roots_may_be_congruent(&left.expr, &right.expr)
+                        && self.equiv_is_equiv(&left.expr, &right.expr)?
+                    {
+                        continue;
+                    }
                 }
+                _ => {}
             }
             let key = match &task {
                 Work::Pair(left, right, _) => Some((Taken::Pair, &left.expr, &right.expr)),
@@ -1881,26 +3219,33 @@ impl Probe<'_> {
                     ..
                 } => Some((Taken::Eta(*lambda_on_left), &lambda.expr, &other.expr)),
                 Work::DeltaStep(..)
+                | Work::Argument(..)
                 | Work::Rules(..)
                 | Work::Attempt { .. }
                 | Work::Established(..) => None,
             };
             if let Some((kind, a, b)) = key {
                 let entry_nodes = a.nodes().len().saturating_add(b.nodes().len());
-                let entry = (kind, Arc::clone(a), Arc::clone(b));
-                if taken.contains(&entry) {
-                    taken_skips = taken_skips.saturating_add(1);
+                let entry = (kind, AlphaArc(Arc::clone(a)), AlphaArc(Arc::clone(b)));
+                if let Some(&proven) = taken.get(&entry) {
+                    if !proven {
+                        taken_skips = taken_skips.saturating_add(1);
+                    }
                     continue;
                 }
-                if taken_nodes.saturating_add(entry_nodes) > MAX_TAKEN_NODES && attempts == 0 {
+                if entry_nodes <= max_taken_nodes
+                    && taken_nodes.saturating_add(entry_nodes) > max_taken_nodes
+                {
                     taken.clear();
+                    trail.clear();
                     taken_nodes = 0;
+                    taken_generation += 1;
                 }
-                if taken_nodes.saturating_add(entry_nodes) <= MAX_TAKEN_NODES {
+                if taken_nodes.saturating_add(entry_nodes) <= max_taken_nodes {
                     if attempts > 0 {
                         trail.push(entry.clone());
                     }
-                    taken.insert(entry);
+                    taken.insert(entry, false);
                     taken_nodes = taken_nodes.saturating_add(entry_nodes);
                 }
             }
@@ -1927,11 +3272,42 @@ impl Probe<'_> {
                 Work::DeltaStep(left, right, context, state) => {
                     (left, right, context, true, false, state)
                 }
+                Work::Argument(left, left_id, right, right_id, context) => {
+                    if subterm_leaves_equal(&left, left_id, &right, right_id) {
+                        continue;
+                    }
+                    if let Some(arg_pairs) =
+                        self.peel_rigid_exact_app(&left, left_id, &right, right_id, &context)?
+                    {
+                        for (la, ra) in arg_pairs {
+                            work.push(Work::Argument(
+                                Arc::clone(&left),
+                                la,
+                                Arc::clone(&right),
+                                ra,
+                                context.clone(),
+                            ));
+                        }
+                        continue;
+                    }
+                    let left = self.comparison_subterm(&left, left_id)?;
+                    let right = self.comparison_subterm(&right, right_id)?;
+                    work.push(Work::Pair(left, right, context));
+                    continue;
+                }
                 Work::Rules(left, right, context, skip, state) => {
                     (left, right, context, false, skip, state)
                 }
                 Work::Established(a, b, start_skips) => {
                     if taken_skips == start_skips {
+                        if let Some(proven) = taken.get_mut(&(
+                            Taken::Pair,
+                            AlphaArc(Arc::clone(&a)),
+                            AlphaArc(Arc::clone(&b)),
+                        )) {
+                            *proven = true;
+                        }
+                        self.equiv_add(&a, &b)?;
                         self.proven.insert(a, b);
                     }
                     continue;
@@ -1977,7 +3353,7 @@ impl Probe<'_> {
                     continue;
                 }
             };
-            if left.expr == right.expr {
+            if left.expr.alpha_eq(&right.expr) {
                 continue;
             }
             // KR-301/KR-302: the pin's `quick_is_def_eq` sends matching
@@ -2031,7 +3407,8 @@ impl Probe<'_> {
             // (`Eq.trans`, `congrArg`, etc.) equate their proposition types
             // immediately without comparing proof subterms.
             if state.check_proof
-                && (is_theorem_head(&left, &context) || is_theorem_head(&right, &context))
+                && (self.is_theorem_head_cached(&left, &context)
+                    || self.is_theorem_head_cached(&right, &context))
                 && let Some((lt, rt)) =
                     self.try_proof_irrelevance(&left, &right, &context, &mut state.check_proof)?
             {
@@ -2057,30 +3434,45 @@ impl Probe<'_> {
                     SameHeadMatch::Speculative(arguments) => (true, arguments),
                     SameHeadMatch::Exact(arguments) => (false, arguments),
                 };
-                let mut obligations = Vec::with_capacity(arguments.len());
-                for (left_argument, right_argument) in arguments {
-                    obligations.push(Work::Pair(
-                        Term::new(self.piece(&left, left_argument)?),
-                        Term::new(self.piece(&right, right_argument)?),
-                        context.clone(),
-                    ));
-                }
+                // Push in forward order so the LIFO stack compares trailing
+                // arguments first, as in `type_checker.cpp:786`.
                 if is_speculative {
+                    let left_parent = Arc::clone(&left.expr);
+                    let right_parent = Arc::clone(&right.expr);
                     work.push(Work::Attempt {
                         left,
                         right,
-                        context,
+                        context: context.clone(),
                         skip_untyped: skip,
                         state,
-                        trail: trail.len(),
+                        trail: (taken_generation, trail.len()),
                     });
                     attempts += 1;
+                    work.extend(arguments.into_iter().map(|(left_id, right_id)| {
+                        Work::Argument(
+                            Arc::clone(&left_parent),
+                            left_id,
+                            Arc::clone(&right_parent),
+                            right_id,
+                            context.clone(),
+                        )
+                    }));
+                } else {
+                    // Exact (non-delta inductive/constructor) applications compare
+                    // arguments left-to-right (`type_checker.cpp:1148`), so data
+                    // fields precede dependent proof fields. Push reversed for LIFO.
+                    let left_parent = Arc::clone(&left.expr);
+                    let right_parent = Arc::clone(&right.expr);
+                    for (left_id, right_id) in arguments.into_iter().rev() {
+                        work.push(Work::Argument(
+                            Arc::clone(&left_parent),
+                            left_id,
+                            Arc::clone(&right_parent),
+                            right_id,
+                            context.clone(),
+                        ));
+                    }
                 }
-                // Push in forward order so the LIFO stack compares trailing
-                // arguments first (matching `type_checker.cpp:786` `is_def_eq_args`),
-                // failing fast on differing value/index arguments before leading
-                // typeclass instances.
-                work.extend(obligations);
                 continue;
             }
             // Both witnesses must independently type-check as proofs. The two
@@ -2104,11 +3496,21 @@ impl Probe<'_> {
                     None => {}
                 }
             }
-            let Some(l_core) = self.whnf_comparand_core(&left, &context)? else {
-                fail!()
+            let l_core = if state.left_core_done {
+                None
+            } else {
+                let Some(reduced) = self.whnf_comparand_core(&left, &context)? else {
+                    fail!()
+                };
+                reduced
             };
-            let Some(r_core) = self.whnf_comparand_core(&right, &context)? else {
-                fail!()
+            let r_core = if state.right_core_done {
+                None
+            } else {
+                let Some(reduced) = self.whnf_comparand_core(&right, &context)? else {
+                    fail!()
+                };
+                reduced
             };
             // Core beta/zeta/iota/projection reduction may expose matching
             // binders, matching heads for typed congruence, or proofs without
@@ -2120,45 +3522,71 @@ impl Probe<'_> {
                 .as_ref()
                 .is_some_and(|reduced| reduced.expr != right.expr);
             if l_changed || r_changed {
+                let next_state = match (l_changed, r_changed) {
+                    (true, true) => state.after_both_steps(),
+                    (true, false) => {
+                        state.right_core_done = true;
+                        state.after_left_step()
+                    }
+                    (false, true) => {
+                        state.left_core_done = true;
+                        state.after_right_step()
+                    }
+                    (false, false) => unreachable!(),
+                };
                 let next_l = l_core.unwrap_or(left);
                 let next_r = r_core.unwrap_or(right);
-                work.push(Work::DeltaStep(next_l, next_r, context, state.after_step()));
+                work.push(Work::DeltaStep(next_l, next_r, context, next_state));
                 continue;
             }
+            state.left_core_done = true;
+            state.right_core_done = true;
             let (l, r) = (left, right);
             // KR-317: a K recursor stuck on a non-constructor major. Like the pin,
             // reduce only once the gate is established, so an unmet gate leaves
             // the pair to lazy delta, structure eta, and congruence instead of
             // failing it.
-            for (s, t, s_on_left) in [(&l, &r, true), (&r, &l, false)] {
+            for (s, t, s_on_left, k_done) in [
+                (&l, &r, true, state.left_k_done),
+                (&r, &l, false, state.right_k_done),
+            ] {
+                if k_done {
+                    continue;
+                }
                 if let Some(((major_type, constructor_type), reduced)) =
                     self.k_reduction(s, &context)?
                     && self.run(&major_type, &constructor_type, &context, false)?
                 {
                     let reduced = Term::new(reduced);
-                    let (a, b) = if s_on_left {
-                        (reduced, t.clone())
+                    let (a, b, next_state) = if s_on_left {
+                        (reduced, t.clone(), state.after_left_step())
                     } else {
-                        (t.clone(), reduced)
+                        (t.clone(), reduced, state.after_right_step())
                     };
-                    work.push(Work::DeltaStep(a, b, context.clone(), state.after_step()));
+                    work.push(Work::DeltaStep(a, b, context.clone(), next_state));
                     continue 'work;
                 }
             }
             // KR-317 below the head, under the same gate: see
             // `nested_k_reduction`.
-            for (s, t, s_on_left) in [(&l, &r, true), (&r, &l, false)] {
+            for (s, t, s_on_left, k_done) in [
+                (&l, &r, true, state.left_k_done),
+                (&r, &l, false, state.right_k_done),
+            ] {
+                if k_done {
+                    continue;
+                }
                 if let Some(((major_type, constructor_type), reduced)) =
-                    self.nested_k_reduction(s, &context, Reach::Majors)?
+                    self.nested_k_reduction(s, &context, Reach::Majors, SPECULATIVE_K_DEPTH)?
                     && self.run(&major_type, &constructor_type, &context, false)?
                 {
                     let reduced = Term::new(reduced);
-                    let (a, b) = if s_on_left {
-                        (reduced, t.clone())
+                    let (a, b, next_state) = if s_on_left {
+                        (reduced, t.clone(), state.after_left_step())
                     } else {
-                        (t.clone(), reduced)
+                        (t.clone(), reduced, state.after_right_step())
                     };
-                    work.push(Work::DeltaStep(a, b, context.clone(), state.after_step()));
+                    work.push(Work::DeltaStep(a, b, context.clone(), next_state));
                     continue 'work;
                 }
             }
@@ -2166,114 +3594,178 @@ impl Probe<'_> {
             // stuck beneath a projection before lazy delta or projection
             // congruence, as the pin's `reduce_proj` normalizes the projected
             // structure with `to_cnstr_when_K`.
-            for (s, t, s_on_left) in [(&l, &r, true), (&r, &l, false)] {
-                if self.projected_structure(s)?.is_none()
-                    || !self.reaches_k_recursor(s, &context)?
-                {
+            let left_head = self.spine_head(&l, &context)?;
+            let right_head = self.spine_head(&r, &context)?;
+            for (s, t, structure, s_on_left, k_done) in [
+                (
+                    &l,
+                    &r,
+                    left_head.unwrapped_projection,
+                    true,
+                    state.left_k_done,
+                ),
+                (
+                    &r,
+                    &l,
+                    right_head.unwrapped_projection,
+                    false,
+                    state.right_k_done,
+                ),
+            ] {
+                if k_done {
                     continue;
                 }
-                if let Some(((major_type, constructor_type), reduced)) =
-                    self.nested_k_reduction(s, &context, Reach::MajorsAndProjections)?
-                    && self.run(&major_type, &constructor_type, &context, false)?
+                let Some(structure) = structure else {
+                    continue;
+                };
+                let Some(depth) = self.projection_k_depth(s, structure, &context)? else {
+                    continue;
+                };
+                if let Some(((major_type, constructor_type), reduced)) = self.nested_k_reduction(
+                    s,
+                    &context,
+                    Reach::MajorsAndProjections,
+                    depth.max(SPECULATIVE_K_DEPTH),
+                )? && self.run(&major_type, &constructor_type, &context, false)?
                 {
                     let reduced = Term::new(reduced);
-                    let (a, b) = if s_on_left {
-                        (reduced, t.clone())
+                    let (a, b, next_state) = if s_on_left {
+                        (reduced, t.clone(), state.after_left_step())
                     } else {
-                        (t.clone(), reduced)
+                        (t.clone(), reduced, state.after_right_step())
                     };
-                    work.push(Work::DeltaStep(a, b, context.clone(), state.after_step()));
+                    work.push(Work::DeltaStep(a, b, context.clone(), next_state));
                     continue 'work;
                 }
             }
+            state.left_k_done = true;
+            state.right_k_done = true;
             // Pin-aligned height-ordered lazy delta (`type_checker.cpp:903-953`)
             // followed by eager-projection `whnf_core` (`type_checker.cpp:1139`):
             // - Only direct constant heads participate in delta height ordering
             //   (`is_delta`, `type_checker.cpp:506`).
             // - When one side has a delta head and the other has a projection
             //   head, reduce the projection first (`try_unfold_proj_app`,
-            //   `type_checker.cpp:917, 924`) in-place via `DeltaMode::ProjCore`.
-            // - When one delta side strictly outranks the peer (or the peer has
-            //   no delta head), catch up in one zero-copy `Cursor` pass via
-            //   `DeltaMode::AbovePriority`.
+            //   `type_checker.cpp:917, 924`) in-place via `DeltaMode::ProjCore`,
+            //   remembering `*_proj_stuck` so a stuck projection is not re-walked
+            //   on every step of the opposite side's delta chain.
             // - When neither side has a direct delta head (`DefUnknown`), reduce
             //   any projection head via `DeltaMode::ProjCore` (`whnf_core(e, false, false)`,
             //   `type_checker.cpp:1139`) before structural decomposition.
-            let (left_height, left_is_proj) = self.direct_delta_priority(&l, &context)?;
-            let (right_height, right_is_proj) = self.direct_delta_priority(&r, &context)?;
-            match (left_height, right_height) {
+            let (left_is_proj, right_is_proj) = (left_head.is_projection, right_head.is_projection);
+            match (left_head.delta_priority, right_head.delta_priority) {
                 (Some(lh), Some(rh)) => {
-                    let (next_l, next_r) = if lh > rh {
-                        let Some(reduced) = self.whnf_comparand_delta_above(&l, rh, &context)?
+                    let (next_l, next_r, l_stepped, r_stepped) = if lh > rh {
+                        let Some(reduced) =
+                            self.whnf_comparand_delta_for_priority(&l, lh, &context)?
                         else {
                             fail!()
                         };
-                        (reduced, r.clone())
+                        let ch = reduced.expr != l.expr;
+                        (reduced, r.clone(), ch, false)
                     } else if rh > lh {
-                        let Some(reduced) = self.whnf_comparand_delta_above(&r, lh, &context)?
+                        let Some(reduced) =
+                            self.whnf_comparand_delta_for_priority(&r, rh, &context)?
                         else {
                             fail!()
                         };
-                        (l.clone(), reduced)
+                        let ch = reduced.expr != r.expr;
+                        (l.clone(), reduced, false, ch)
                     } else {
-                        let Some(reduced_l) = self.whnf_comparand_delta_step(&l, &context)? else {
+                        let Some(reduced_l) =
+                            self.whnf_comparand_delta_for_priority(&l, lh, &context)?
+                        else {
                             fail!()
                         };
-                        let Some(reduced_r) = self.whnf_comparand_delta_step(&r, &context)? else {
+                        let Some(reduced_r) =
+                            self.whnf_comparand_delta_for_priority(&r, rh, &context)?
+                        else {
                             fail!()
                         };
-                        (reduced_l, reduced_r)
+                        let chl = reduced_l.expr != l.expr;
+                        let chr = reduced_r.expr != r.expr;
+                        (reduced_l, reduced_r, chl, chr)
                     };
-                    if next_l.expr != l.expr || next_r.expr != r.expr {
-                        work.push(Work::DeltaStep(next_l, next_r, context, state.after_step()));
+                    if l_stepped || r_stepped {
+                        let next_state = match (l_stepped, r_stepped) {
+                            (true, true) => state.after_both_steps(),
+                            (true, false) => state.after_left_step(),
+                            (false, true) => state.after_right_step(),
+                            (false, false) => unreachable!(),
+                        };
+                        work.push(Work::DeltaStep(next_l, next_r, context, next_state));
                         continue 'work;
                     }
                 }
-                (Some(_), None) => {
-                    if right_is_proj {
+                (Some(lh), None) => {
+                    if right_is_proj && !state.right_proj_stuck {
                         let Some(r_proj) = self.whnf_comparand_proj_core(&r, &context)? else {
                             fail!()
                         };
                         if let Some(reduced) = r_proj
                             && reduced.expr != r.expr
                         {
-                            work.push(Work::DeltaStep(l, reduced, context, state.after_step()));
+                            work.push(Work::DeltaStep(
+                                l,
+                                reduced,
+                                context,
+                                state.after_right_step(),
+                            ));
                             continue 'work;
                         }
+                        state.right_proj_stuck = true;
                     }
-                    let Some(reduced) = self.whnf_comparand_delta_above(&l, (0, 0), &context)?
+                    let Some(reduced) = self.whnf_comparand_delta_for_priority(&l, lh, &context)?
                     else {
                         fail!()
                     };
                     if reduced.expr != l.expr {
-                        work.push(Work::DeltaStep(reduced, r, context, state.after_step()));
+                        work.push(Work::DeltaStep(
+                            reduced,
+                            r,
+                            context,
+                            state.after_left_step(),
+                        ));
                         continue 'work;
                     }
                 }
-                (None, Some(_)) => {
-                    if left_is_proj {
+                (None, Some(rh)) => {
+                    if left_is_proj && !state.left_proj_stuck {
                         let Some(l_proj) = self.whnf_comparand_proj_core(&l, &context)? else {
                             fail!()
                         };
                         if let Some(reduced) = l_proj
                             && reduced.expr != l.expr
                         {
-                            work.push(Work::DeltaStep(reduced, r, context, state.after_step()));
+                            work.push(Work::DeltaStep(
+                                reduced,
+                                r,
+                                context,
+                                state.after_left_step(),
+                            ));
                             continue 'work;
                         }
+                        state.left_proj_stuck = true;
                     }
-                    let Some(reduced) = self.whnf_comparand_delta_above(&r, (0, 0), &context)?
+                    let Some(reduced) = self.whnf_comparand_delta_for_priority(&r, rh, &context)?
                     else {
                         fail!()
                     };
                     if reduced.expr != r.expr {
-                        work.push(Work::DeltaStep(l, reduced, context, state.after_step()));
+                        work.push(Work::DeltaStep(
+                            l,
+                            reduced,
+                            context,
+                            state.after_right_step(),
+                        ));
                         continue 'work;
                     }
                 }
                 (None, None) => {
-                    if left_is_proj || right_is_proj {
-                        let l_proj = if left_is_proj {
+                    if (left_is_proj && !state.left_proj_stuck)
+                        || (right_is_proj && !state.right_proj_stuck)
+                    {
+                        let l_proj = if left_is_proj && !state.left_proj_stuck {
                             let Some(reduced) = self.whnf_comparand_proj_core(&l, &context)? else {
                                 fail!()
                             };
@@ -2281,7 +3773,7 @@ impl Probe<'_> {
                         } else {
                             None
                         };
-                        let r_proj = if right_is_proj {
+                        let r_proj = if right_is_proj && !state.right_proj_stuck {
                             let Some(reduced) = self.whnf_comparand_proj_core(&r, &context)? else {
                                 fail!()
                             };
@@ -2292,12 +3784,40 @@ impl Probe<'_> {
                         let l_changed = l_proj.as_ref().is_some_and(|t| t.expr != l.expr);
                         let r_changed = r_proj.as_ref().is_some_and(|t| t.expr != r.expr);
                         if l_changed || r_changed {
+                            let next_state = match (l_changed, r_changed) {
+                                (true, true) => state.after_both_steps(),
+                                (true, false) => {
+                                    if right_is_proj {
+                                        state.right_proj_stuck = true;
+                                    }
+                                    state.after_left_step()
+                                }
+                                (false, true) => {
+                                    if left_is_proj {
+                                        state.left_proj_stuck = true;
+                                    }
+                                    state.after_right_step()
+                                }
+                                (false, false) => unreachable!(),
+                            };
                             let next_l = l_proj.unwrap_or(l);
                             let next_r = r_proj.unwrap_or(r);
-                            work.push(Work::DeltaStep(next_l, next_r, context, state.after_step()));
+                            work.push(Work::DeltaStep(next_l, next_r, context, next_state));
                             continue 'work;
                         }
                     }
+                }
+            }
+            // Once lazy delta terminates on a `DeltaStep`, consult `equiv` /
+            // `proven` / `disproven` once before structural decomposition so
+            // delta-reduced pairs still benefit from transitivity without
+            // interning every intermediate delta step.
+            if !state.record_pair {
+                if self.proven.contains(&l, &r) || self.equiv_is_equiv(&l.expr, &r.expr)? {
+                    continue;
+                }
+                if self.disproven.contains(&l, &r) {
+                    fail!();
                 }
             }
             // KR-315 unit-like conversion (`type_checker.cpp:1157`) runs once
@@ -2350,19 +3870,76 @@ impl Probe<'_> {
                         l_cursor = *lf;
                         r_cursor = *rf;
                     }
-                    // `arg_pairs` was collected outermost-first; reverse so we
-                    // push arguments in forward order (0..m), causing the LIFO
-                    // stack to check the heads first, then trailing arguments
-                    // before leading typeclass instances.
-                    arg_pairs.reverse();
-                    let l_head = Term::new(self.piece(&l, l_cursor)?);
-                    let r_head = Term::new(self.piece(&r, r_cursor)?);
+                    // `arg_pairs` is already outermost-first (m-1..0); pushing it
+                    // as-is (with `heads` on top) makes the LIFO stack compare the
+                    // head first, then arguments left-to-right (0..m-1), matching
+                    // `type_checker.cpp:1148` (`is_def_eq(app_fn, app_fn) && is_def_eq(app_arg, app_arg)`).
+                    let same_leaf = |la: ExprId, ra: ExprId| -> bool {
+                        match (l.node(la), r.node(ra)) {
+                            (
+                                Some(ExprNode::Constant {
+                                    name: ln,
+                                    levels: ll,
+                                }),
+                                Some(ExprNode::Constant {
+                                    name: rn,
+                                    levels: rl,
+                                }),
+                            ) => {
+                                ln == rn
+                                    && ll.len() == rl.len()
+                                    && ll.iter().zip(rl).all(|(a, b)| {
+                                        level_roots_equal(l.levels(), *a, r.levels(), *b)
+                                            .unwrap_or(false)
+                                    })
+                            }
+                            (
+                                Some(ExprNode::Free { name: ln }),
+                                Some(ExprNode::Free { name: rn }),
+                            ) => ln == rn,
+                            (
+                                Some(ExprNode::NatLiteral { limbs_le: ll }),
+                                Some(ExprNode::NatLiteral { limbs_le: rl }),
+                            ) => ll == rl,
+                            (
+                                Some(ExprNode::StringLiteral(ls)),
+                                Some(ExprNode::StringLiteral(rs)),
+                            ) => ls == rs,
+                            (
+                                Some(ExprNode::Sort { level: ll }),
+                                Some(ExprNode::Sort { level: rl }),
+                            ) => {
+                                level_roots_equal(l.levels(), *ll, r.levels(), *rl).unwrap_or(false)
+                            }
+                            _ => false,
+                        }
+                    };
+                    let head_equal = same_leaf(l_cursor, r_cursor);
+                    let heads = if head_equal {
+                        None
+                    } else {
+                        Some((
+                            self.comparison_subterm(&l, l_cursor)?,
+                            self.comparison_subterm(&r, r_cursor)?,
+                        ))
+                    };
+                    let l_parent = Arc::clone(&l.expr);
+                    let r_parent = Arc::clone(&r.expr);
                     for (la, ra) in arg_pairs {
-                        let la = Term::new(self.piece(&l, la)?);
-                        let ra = Term::new(self.piece(&r, ra)?);
-                        work.push(Work::Pair(la, ra, context.clone()));
+                        if subterm_leaves_equal(&l_parent, la, &r_parent, ra) {
+                            continue;
+                        }
+                        work.push(Work::Argument(
+                            Arc::clone(&l_parent),
+                            la,
+                            Arc::clone(&r_parent),
+                            ra,
+                            context.clone(),
+                        ));
                     }
-                    work.push(Work::Pair(l_head, r_head, context));
+                    if let Some((l_head, r_head)) = heads {
+                        work.push(Work::Pair(l_head, r_head, context));
+                    }
                 }
                 (
                     Some(ExprNode::Projection {
@@ -2376,16 +3953,16 @@ impl Probe<'_> {
                         expression: re,
                     }),
                 ) if ls == rs && li == ri => {
-                    let le = Term::new(self.piece(&l, *le)?);
-                    let re = Term::new(self.piece(&r, *re)?);
+                    let le = self.comparison_subterm(&l, *le)?;
+                    let re = self.comparison_subterm(&r, *re)?;
                     work.push(Work::Pair(le, re, context));
                 }
                 (Some(ExprNode::Metadata { expression: le, .. }), _) => {
-                    let le = Term::new(self.piece(&l, *le)?);
+                    let le = self.comparison_subterm(&l, *le)?;
                     work.push(Work::Pair(le, r, context));
                 }
                 (_, Some(ExprNode::Metadata { expression: re, .. })) => {
-                    let re = Term::new(self.piece(&r, *re)?);
+                    let re = self.comparison_subterm(&r, *re)?;
                     work.push(Work::Pair(l, re, context));
                 }
                 // KR-312, the pin's `try_eta_expansion_core` (type_checker.cpp:797):
@@ -2629,6 +4206,107 @@ fn is_statically_non_proof_head(
 /// congruence: non-delta, non-`Prop`, non-unit-like injective heads
 /// (`Inductive`, or a `Constructor` with `num_fields > 0` whose inductive lives
 /// in a statically nonzero `Sort`).
+fn subterm_leaves_equal(
+    left: &WireExpr,
+    left_id: ExprId,
+    right: &WireExpr,
+    right_id: ExprId,
+) -> bool {
+    match (left.node(left_id), right.node(right_id)) {
+        (
+            Some(ExprNode::Constant {
+                name: ln,
+                levels: ll,
+            }),
+            Some(ExprNode::Constant {
+                name: rn,
+                levels: rl,
+            }),
+        ) => {
+            ln == rn
+                && ll.len() == rl.len()
+                && ll.iter().zip(rl).all(|(a, b)| {
+                    level_roots_equal(left.levels(), *a, right.levels(), *b).unwrap_or(false)
+                })
+        }
+        (Some(ExprNode::Free { name: ln }), Some(ExprNode::Free { name: rn })) => ln == rn,
+        (
+            Some(ExprNode::NatLiteral { limbs_le: ll }),
+            Some(ExprNode::NatLiteral { limbs_le: rl }),
+        ) => ll == rl,
+        (Some(ExprNode::StringLiteral(ls)), Some(ExprNode::StringLiteral(rs))) => ls == rs,
+        (Some(ExprNode::Sort { level: ll }), Some(ExprNode::Sort { level: rl })) => {
+            level_roots_equal(left.levels(), *ll, right.levels(), *rl).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `name` applied to `arity` arguments is a safe monomorphic axiom whose
+/// return type is guaranteed to be neither `Prop`, nor a `Forall`, nor an
+/// `Inductive` (so neither proof irrelevance, unit-like conversion, structure
+/// eta, function eta, nor any head reduction can ever apply to it).
+fn is_rigid_non_proof_non_eta_axiom(
+    constants: &crate::environment::ConstantEnvironment,
+    name: &WireName,
+    arity: usize,
+) -> bool {
+    let Some(constant) = constants.find(name) else {
+        return false;
+    };
+    if constant.kind() != crate::environment::ConstantKind::Axiom
+        || !constant.level_parameters().is_empty()
+        || constant.safety() != crate::environment::ConstantSafety::Safe
+    {
+        return false;
+    }
+    let ty = constant.type_();
+    let mut cursor = ty.root();
+    for _ in 0..arity {
+        loop {
+            match ty.node(cursor) {
+                Some(ExprNode::Metadata { expression, .. }) => cursor = *expression,
+                Some(ExprNode::Forall { body, .. }) => {
+                    cursor = *body;
+                    break;
+                }
+                _ => return false,
+            }
+        }
+    }
+    loop {
+        match ty.node(cursor) {
+            Some(ExprNode::Metadata { expression, .. }) => cursor = *expression,
+            Some(ExprNode::Sort { .. }) => return true,
+            Some(ExprNode::Constant {
+                name: ret_name,
+                levels,
+            }) if levels.is_empty() => {
+                let Some(ret_const) = constants.find(ret_name) else {
+                    return false;
+                };
+                if ret_const.kind() != crate::environment::ConstantKind::Axiom
+                    || !ret_const.level_parameters().is_empty()
+                    || ret_const.safety() != crate::environment::ConstantSafety::Safe
+                {
+                    return false;
+                }
+                let ret_ty = ret_const.type_();
+                let mut rc = ret_ty.root();
+                while let Some(ExprNode::Metadata { expression, .. }) = ret_ty.node(rc) {
+                    rc = *expression;
+                }
+                return matches!(
+                    ret_ty.node(rc),
+                    Some(ExprNode::Sort { level })
+                        if matches!(ret_ty.level(*level), Some(crate::wire::LevelNode::Succ(_)))
+                );
+            }
+            _ => return false,
+        }
+    }
+}
+
 fn is_exact_injective_head(
     constants: &crate::environment::ConstantEnvironment,
     name: &WireName,
@@ -2670,6 +4348,64 @@ fn has_nat_or_string_head(term: &WireExpr) -> bool {
 /// The typed lane for a pair untyped conversion has just DEFERRED, under an
 /// equivalent context: both callers reach it only on that outcome, so the root's
 /// untyped query is not repeated.
+/// Fast O(spine-depth) filter for checking `EquivManager` on an intermediate
+/// `Work::DeltaStep`: returns `true` only when both unwrapped roots share a
+/// congruence-eligible constructor (and, for `Apply`, the same head leaf),
+/// preventing thousands of delta-vs-projection steps from interning whole
+/// multi-kilobyte arenas into `EquivManager` only to fail on the root tag.
+fn roots_may_be_congruent(left: &WireExpr, right: &WireExpr) -> bool {
+    fn peel(term: &WireExpr) -> (ExprId, usize) {
+        let mut id = term.root();
+        let mut args = 0usize;
+        loop {
+            match term.node(id) {
+                Some(ExprNode::Metadata { expression, .. }) => id = *expression,
+                Some(ExprNode::Apply { function, .. }) => {
+                    args += 1;
+                    id = *function;
+                }
+                _ => return (id, args),
+            }
+        }
+    }
+    let (lh, la) = peel(left);
+    let (rh, ra) = peel(right);
+    if la != ra {
+        return false;
+    }
+    match (left.node(lh), right.node(rh)) {
+        (Some(ExprNode::Constant { name: a, .. }), Some(ExprNode::Constant { name: b, .. })) => {
+            a == b
+        }
+        (Some(ExprNode::Free { name: a }), Some(ExprNode::Free { name: b })) => a == b,
+        (Some(ExprNode::Bound { index: a }), Some(ExprNode::Bound { index: b })) => a == b,
+        (
+            Some(ExprNode::Projection {
+                structure_name: sa,
+                index: ia,
+                ..
+            }),
+            Some(ExprNode::Projection {
+                structure_name: sb,
+                index: ib,
+                ..
+            }),
+        ) => sa == sb && ia == ib,
+        (Some(ExprNode::Lambda { .. }), Some(ExprNode::Lambda { .. }))
+        | (Some(ExprNode::Forall { .. }), Some(ExprNode::Forall { .. }))
+        | (Some(ExprNode::Sort { .. }), Some(ExprNode::Sort { .. })) => true,
+        (
+            Some(ExprNode::Let {
+                non_dependent: a, ..
+            }),
+            Some(ExprNode::Let {
+                non_dependent: b, ..
+            }),
+        ) => a == b,
+        _ => false,
+    }
+}
+
 pub(crate) fn proof_conversion_with(
     left: &WireExpr,
     right: &WireExpr,
@@ -2690,8 +4426,10 @@ pub(crate) fn proof_conversion_with(
         reserved: None,
         unreserved_nested: Vec::new(),
         next: 0,
+        constant_lookup: crate::environment::ConstantLookupCache::default(),
         incongruent: PairSet::default(),
         proven: PairSet::default(),
+        equiv: EquivManager::new(budget.max_proof_conversion_memo_nodes),
         disproven: PairSet::default(),
         answers: PairAnswers::default(),
         inferred: InferredTypes::default(),
@@ -3334,8 +5072,10 @@ mod tests {
             reserved: None,
             unreserved_nested: Vec::new(),
             next: 0,
+            constant_lookup: crate::environment::ConstantLookupCache::default(),
             incongruent: PairSet::default(),
             proven: PairSet::default(),
+            equiv: EquivManager::new(InferenceBudget::unlimited().max_proof_conversion_memo_nodes),
             disproven: PairSet::default(),
             answers: PairAnswers::default(),
             inferred: InferredTypes::default(),
@@ -3520,8 +5260,10 @@ mod tests {
             reserved: None,
             unreserved_nested: Vec::new(),
             next: 0,
+            constant_lookup: crate::environment::ConstantLookupCache::default(),
             incongruent: PairSet::default(),
             proven: PairSet::default(),
+            equiv: EquivManager::new(InferenceBudget::unlimited().max_proof_conversion_memo_nodes),
             disproven: PairSet::default(),
             answers: PairAnswers::default(),
             inferred: InferredTypes::default(),
@@ -3714,7 +5456,7 @@ mod tests {
             ExprId::from_index(5).expect("apply"),
         );
         // `fl_inst : FL := fl_inst_inner` (2-layer Regular chain inside Projection!)
-        let mk_box = |unused: &str| {
+        let mk_box = |unused: ExprNode| {
             WireExpr::from_parts(
                 vec![
                     ExprNode::Constant {
@@ -3729,10 +5471,7 @@ mod tests {
                         function: ExprId::ZERO,
                         argument: ExprId::from_index(1).expect("f"),
                     },
-                    ExprNode::Constant {
-                        name: name(unused),
-                        levels: Vec::new(),
-                    },
+                    unused,
                     ExprNode::Apply {
                         function: ExprId::from_index(2).expect("app1"),
                         argument: ExprId::from_index(3).expect("u"),
@@ -3742,6 +5481,36 @@ mod tests {
                 ExprId::from_index(4).expect("box"),
             )
         };
+        let field_argument = |unused: &str| ExprNode::Constant {
+            name: name(unused),
+            levels: Vec::new(),
+        };
+        let box_factory_type = WireExpr::from_parts(
+            vec![
+                field_argument("T"),
+                field_argument("Box"),
+                ExprNode::Forall {
+                    binder_name: name("u"),
+                    binder_type: ExprId::ZERO,
+                    body: ExprId::from_index(1).unwrap(),
+                    style: crate::wire::BinderStyle::Default,
+                },
+            ],
+            Vec::new(),
+            ExprId::from_index(2).unwrap(),
+        );
+        let factory_value = mk_box(ExprNode::Bound { index: 0 });
+        let mut factory_nodes = factory_value.nodes().to_vec();
+        let type_id = ExprId::from_index(factory_nodes.len()).unwrap();
+        factory_nodes.push(field_argument("T"));
+        let factory_root = ExprId::from_index(factory_nodes.len()).unwrap();
+        factory_nodes.push(ExprNode::Lambda {
+            binder_name: name("u"),
+            binder_type: type_id,
+            body: factory_value.root(),
+            style: crate::wire::BinderStyle::Default,
+        });
+        let box_factory_value = WireExpr::from_parts(factory_nodes, Vec::new(), factory_root);
         let entries = vec![
             ConstantEntry::new(
                 name("T"),
@@ -3875,7 +5644,7 @@ mod tests {
                     box_const.clone(),
                     ConstantSafety::Safe,
                     DefinitionBody::new(
-                        mk_box("u1"),
+                        mk_box(field_argument("u1")),
                         ReducibilityHint::Regular(3),
                         DefinitionSafety::Safe,
                         Vec::new(),
@@ -3889,7 +5658,21 @@ mod tests {
                     box_const,
                     ConstantSafety::Safe,
                     DefinitionBody::new(
-                        mk_box("u2"),
+                        mk_box(field_argument("u2")),
+                        ReducibilityHint::Regular(3),
+                        DefinitionSafety::Safe,
+                        Vec::new(),
+                    ),
+                ),
+            ),
+            ConstantEntry::new(
+                name("mkBox"),
+                ConstantDeclaration::definition(
+                    Vec::new(),
+                    box_factory_type,
+                    ConstantSafety::Safe,
+                    DefinitionBody::new(
+                        box_factory_value,
                         ReducibilityHint::Regular(3),
                         DefinitionSafety::Safe,
                         Vec::new(),
@@ -3953,8 +5736,10 @@ mod tests {
             reserved: None,
             unreserved_nested: Vec::new(),
             next: 0,
+            constant_lookup: crate::environment::ConstantLookupCache::default(),
             incongruent: PairSet::default(),
             proven: PairSet::default(),
+            equiv: EquivManager::new(InferenceBudget::unlimited().max_proof_conversion_memo_nodes),
             disproven: PairSet::default(),
             answers: PairAnswers::default(),
             inferred: InferredTypes::default(),
@@ -3969,6 +5754,102 @@ mod tests {
             probe.incongruent.current.buckets.is_empty(),
             "applied projection must not push speculative congruence comparing e1 ≟ e2"
         );
+
+        let bare_proj = |argument: &str, field| {
+            WireExpr::from_parts(
+                vec![
+                    field_argument("mkBox"),
+                    field_argument(argument),
+                    ExprNode::Apply {
+                        function: ExprId::ZERO,
+                        argument: ExprId::from_index(1).unwrap(),
+                    },
+                    ExprNode::Projection {
+                        structure_name: name("Box"),
+                        index: field,
+                        expression: ExprId::from_index(2).unwrap(),
+                    },
+                ],
+                Vec::new(),
+                ExprId::from_index(3).unwrap(),
+            )
+        };
+        assert!(
+            probe
+                .run(&bare_proj("u1", 0), &bare_proj("u2", 0), &context, true)
+                .expect("a shared field must compare equal")
+        );
+        assert!(
+            probe.incongruent.current.buckets.is_empty(),
+            "bare projections should reduce their requested field before comparing arguments"
+        );
+        assert!(
+            !probe
+                .run(&bare_proj("u1", 1), &bare_proj("u2", 1), &context, true)
+                .expect("a differing field must still compare unequal")
+        );
+
+        let direct = probe.spine_head(&left, &context).expect("applied spine");
+        assert!(direct.is_projection);
+        assert!(direct.unwrapped_projection.is_some());
+        assert_eq!(
+            direct.unwrapped_projection,
+            probe.projected_structure(&left).unwrap()
+        );
+
+        // The lazy-delta search sees the projection through metadata, but
+        // the K preflight must still require a direct projection spine.
+        let mut nodes = left.nodes().to_vec();
+        let root = ExprId::from_index(nodes.len()).expect("metadata root");
+        nodes.push(ExprNode::Metadata {
+            entries: Vec::new(),
+            expression: left.root(),
+        });
+        let wrapped = WireExpr::from_parts(nodes, left.levels().to_vec(), root);
+        let head = probe.spine_head(&wrapped, &context).expect("wrapped spine");
+        assert!(head.is_projection);
+        assert_eq!(head.unwrapped_projection, None);
+        assert_eq!(probe.projected_structure(&wrapped).unwrap(), None);
+
+        let reduce = |input, budget| {
+            let context = InferenceContext::empty(context.constants().clone());
+            let mut polls = 0;
+            let outcome = crate::whnf::whnf_comparand_proj_core_of_with(
+                input,
+                left.root(),
+                context.reduction(),
+                budget,
+                &mut || {
+                    polls += 1;
+                    false
+                },
+            );
+            (outcome, polls)
+        };
+        let piece = probe
+            .comparison_subterm(&left, left.root())
+            .expect("compacted projection");
+        assert_eq!(piece.root(), left.root());
+        let borrowed = crate::whnf::WhnfInput::Borrowed(&piece);
+        let (reference, reference_polls) = reduce(borrowed, probe.budget.whnf);
+        let (copied, copied_polls) = reduce(piece.as_whnf_input(), probe.budget.whnf);
+        assert_eq!(copied, reference);
+        assert!(
+            copied_polls < reference_polls,
+            "the duplicate copy must be skipped"
+        );
+
+        probe.budget.whnf.materialization = TermBudget::new(1, u64::MAX);
+        let piece = probe
+            .comparison_subterm(&left, left.root())
+            .expect("the separate proof materialization budget still allows the copy");
+        let input = piece.as_whnf_input();
+        assert!(matches!(input, crate::whnf::WhnfInput::Borrowed(_)));
+        let (outcome, _) = reduce(input, probe.budget.whnf);
+        assert!(matches!(
+            outcome,
+            crate::whnf::WhnfCoreOutcome::Inconclusive(WhnfStop::Materialization { .. })
+        ));
     }
 
     #[test]
@@ -4482,7 +6363,7 @@ mod tests {
                     wrap_const,
                     ConstantSafety::Safe,
                     DefinitionBody::new(
-                        cast_wrap_body,
+                        cast_wrap_body.clone(),
                         ReducibilityHint::Regular(1),
                         DefinitionSafety::Safe,
                         Vec::new(),
@@ -4528,6 +6409,78 @@ mod tests {
             ),
             "ProjCore must preserve exposed K-recursor beneath projection for typed KR-317: {outcome:?}"
         );
+
+        // Exercise the syntactic preflight separately from the well-typed
+        // reduction above. The full descent is longer than the speculative
+        // search, and the same projection path without a K head is refused.
+        let wrap_tower = |body: &WireExpr| {
+            let mut nodes = body.nodes().to_vec();
+            let mut root = body.root();
+            for _ in 0..(SPECULATIVE_K_DEPTH + 2) {
+                root = push_node(
+                    &mut nodes,
+                    ExprNode::Projection {
+                        structure_name: name("Wrap"),
+                        index: 0,
+                        expression: root,
+                    },
+                )
+                .expect("projection");
+            }
+            WireExpr::from_parts(nodes, body.levels().to_vec(), root)
+        };
+        let deep_cast = wrap_tower(&cast_wrap_body);
+        let no_cast = wrap_tower(&constant("a"));
+        let mut probe = Probe {
+            budget: InferenceBudget::unlimited(),
+            steps: 0,
+            polls: 0,
+            cancelled: &mut || false,
+            stop: None,
+            root_left: &deep_cast,
+            root_right: &no_cast,
+            root_context: &context,
+            reserved: None,
+            unreserved_nested: Vec::new(),
+            next: 0,
+            constant_lookup: crate::environment::ConstantLookupCache::default(),
+            incongruent: PairSet::default(),
+            proven: PairSet::default(),
+            equiv: EquivManager::new(InferenceBudget::unlimited().max_proof_conversion_memo_nodes),
+            disproven: PairSet::default(),
+            answers: PairAnswers::default(),
+            inferred: InferredTypes::default(),
+            opened: OpenedLocals::default(),
+        };
+        let structure = |term: &WireExpr| match term.node(term.root()) {
+            Some(ExprNode::Projection { expression, .. }) => *expression,
+            _ => panic!("projection tower"),
+        };
+        assert_eq!(
+            probe
+                .projection_k_depth(&deep_cast, structure(&deep_cast), &context)
+                .expect("preflight finds the K head"),
+            Some(SPECULATIVE_K_DEPTH + 2)
+        );
+        assert_eq!(
+            probe
+                .projection_k_depth(&no_cast, structure(&no_cast), &context)
+                .expect("preflight completes"),
+            None
+        );
+        probe.steps = 0;
+        probe.budget.max_steps = SPECULATIVE_K_DEPTH as u64;
+        let stop = probe
+            .projection_k_depth(&deep_cast, structure(&deep_cast), &context)
+            .expect_err("preflight must stop at the configured step bound");
+        assert!(matches!(
+            *stop,
+            InferenceOutcome::Inconclusive(InferenceStop::Resource {
+                phase: InferencePhase::DomainComparison,
+                limit: InferenceLimit::Steps,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -4786,8 +6739,10 @@ mod tests {
             reserved: None,
             unreserved_nested: Vec::new(),
             next: 0,
+            constant_lookup: crate::environment::ConstantLookupCache::default(),
             incongruent: PairSet::default(),
             proven: PairSet::default(),
+            equiv: EquivManager::new(InferenceBudget::unlimited().max_proof_conversion_memo_nodes),
             disproven: PairSet::default(),
             answers: PairAnswers::default(),
             inferred: InferredTypes::default(),
@@ -4803,7 +6758,7 @@ mod tests {
             .current
             .buckets
             .values()
-            .map(Vec::len)
+            .map(SmallBucket::len)
             .sum();
         assert_eq!(
             incongruent_entries, 1,
@@ -4857,5 +6812,1127 @@ mod tests {
             ),
             ProofConversionOutcome::Complete { equal: true, .. }
         ));
+    }
+
+    #[test]
+    fn equiv_manager_closes_congruence_transitivity_and_exponential_abbrev_dag() {
+        use crate::environment::{
+            ConstantDeclaration, ConstantEntry, ConstantEnvironment, ConstantKind, ConstantSafety,
+            DefinitionBody, DefinitionSafety, EnvironmentBudget, EnvironmentOutcome,
+            ReducibilityHint,
+        };
+        use crate::wire::{BinderStyle, LevelId, LevelNode, MetadataValue};
+
+        let name = |s: &str| WireName::from_parts(vec![NamePart::Text(s.into())]);
+        let sort_type = WireExpr::from_parts(
+            vec![ExprNode::Sort {
+                level: LevelId::from_index(1).expect("level 1"),
+            }],
+            vec![LevelNode::Zero, LevelNode::Succ(LevelId::ZERO)],
+            ExprId::ZERO,
+        );
+        let t_const = constant("T");
+        let arrow = |arity: usize| {
+            let mut nodes = vec![ExprNode::Constant {
+                name: name("T"),
+                levels: Vec::new(),
+            }];
+            let mut cur = ExprId::ZERO;
+            for i in 0..arity {
+                let next = ExprId::from_index(nodes.len()).expect("forall");
+                nodes.push(ExprNode::Forall {
+                    binder_name: name(&format!("x{i}")),
+                    binder_type: ExprId::ZERO,
+                    body: cur,
+                    style: BinderStyle::Default,
+                });
+                cur = next;
+            }
+            WireExpr::from_parts(nodes, Vec::new(), cur)
+        };
+        let t_to_t = arrow(1);
+        let t_to_t_to_t = arrow(2);
+        let quad_type = WireExpr::from_parts(
+            vec![
+                ExprNode::Constant {
+                    name: name("T"),
+                    levels: Vec::new(),
+                },
+                ExprNode::Forall {
+                    binder_name: name("p"),
+                    binder_type: ExprId::ZERO,
+                    body: ExprId::ZERO,
+                    style: BinderStyle::Default,
+                },
+                ExprNode::Forall {
+                    binder_name: name("a3"),
+                    binder_type: ExprId::from_index(1).expect("fn type"),
+                    body: ExprId::ZERO,
+                    style: BinderStyle::Default,
+                },
+                ExprNode::Forall {
+                    binder_name: name("a2"),
+                    binder_type: ExprId::ZERO,
+                    body: ExprId::from_index(2).expect("f2"),
+                    style: BinderStyle::Default,
+                },
+                ExprNode::Forall {
+                    binder_name: name("a1"),
+                    binder_type: ExprId::ZERO,
+                    body: ExprId::from_index(3).expect("f3"),
+                    style: BinderStyle::Default,
+                },
+                ExprNode::Forall {
+                    binder_name: name("a0"),
+                    binder_type: ExprId::ZERO,
+                    body: ExprId::from_index(4).expect("f4"),
+                    style: BinderStyle::Default,
+                },
+            ],
+            Vec::new(),
+            ExprId::from_index(5).expect("quad type"),
+        );
+
+        let axiom_entry = |sym: &str, ty: WireExpr| {
+            ConstantEntry::new(
+                name(sym),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    ty,
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            )
+        };
+        let def_entry = |sym: &str, ty: WireExpr, body: WireExpr, hint: ReducibilityHint| {
+            ConstantEntry::new(
+                name(sym),
+                ConstantDeclaration::definition(
+                    Vec::new(),
+                    ty,
+                    ConstantSafety::Safe,
+                    DefinitionBody::new(body, hint, DefinitionSafety::Safe, Vec::new()),
+                ),
+            )
+        };
+
+        let mut entries = vec![
+            axiom_entry("T", sort_type),
+            axiom_entry("base", t_const.clone()),
+            axiom_entry("pair", t_to_t_to_t),
+            axiom_entry("quad", quad_type),
+            // mid := base (Regular 1), a := mid (Regular 2), b := base (Regular 1)
+            // Establishing (a ≡ mid) and (mid ≡ b) requires transitivity for (a ≡ b).
+            def_entry(
+                "mid",
+                t_const.clone(),
+                constant("base"),
+                ReducibilityHint::Regular(1),
+            ),
+            def_entry(
+                "a",
+                t_const.clone(),
+                constant("mid"),
+                ReducibilityHint::Regular(2),
+            ),
+            def_entry("b", t_const, constant("base"), ReducibilityHint::Regular(1)),
+        ];
+
+        // dup_0 := fun x : T => x
+        let dup0_body = WireExpr::from_parts(
+            vec![
+                ExprNode::Constant {
+                    name: name("T"),
+                    levels: Vec::new(),
+                },
+                ExprNode::Bound { index: 0 },
+                ExprNode::Lambda {
+                    binder_name: name("x"),
+                    binder_type: ExprId::ZERO,
+                    body: ExprId::from_index(1).expect("bvar"),
+                    style: BinderStyle::Default,
+                },
+            ],
+            Vec::new(),
+            ExprId::from_index(2).expect("lam"),
+        );
+        entries.push(def_entry(
+            "dup0",
+            t_to_t.clone(),
+            dup0_body,
+            ReducibilityHint::Abbrev,
+        ));
+
+        // dup_{k+1} := fun x : T => pair (dup_k (tag_k x)) (dup_k x)
+        // All `dup_k` are Abbrev, so without congruence closure over `a ≡ b`
+        // comparing `dup13 a` against `dup13 b` unfolds into 2^13 = 8192
+        // distinct subterms (every subset of `tag_k` prefixes is unique).
+        const DEPTH: usize = 13;
+        for k in 0..DEPTH {
+            let tag_name = format!("tag{k}");
+            let prev_name = format!("dup{k}");
+            let cur_name = format!("dup{}", k + 1);
+            entries.push(axiom_entry(&tag_name, t_to_t.clone()));
+            let body = WireExpr::from_parts(
+                vec![
+                    ExprNode::Constant {
+                        name: name("T"),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Constant {
+                        name: name("pair"),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Constant {
+                        name: name(&prev_name),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Constant {
+                        name: name(&tag_name),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Bound { index: 0 },
+                    // 5: tag_k #0
+                    ExprNode::Apply {
+                        function: ExprId::from_index(3).expect("tag"),
+                        argument: ExprId::from_index(4).expect("bvar"),
+                    },
+                    // 6: dup_k (tag_k #0)
+                    ExprNode::Apply {
+                        function: ExprId::from_index(2).expect("prev"),
+                        argument: ExprId::from_index(5).expect("tag app"),
+                    },
+                    // 7: dup_k #0
+                    ExprNode::Apply {
+                        function: ExprId::from_index(2).expect("prev"),
+                        argument: ExprId::from_index(4).expect("bvar"),
+                    },
+                    // 8: pair (dup_k (tag_k #0))
+                    ExprNode::Apply {
+                        function: ExprId::from_index(1).expect("pair"),
+                        argument: ExprId::from_index(6).expect("lhs"),
+                    },
+                    // 9: pair (dup_k (tag_k #0)) (dup_k #0)
+                    ExprNode::Apply {
+                        function: ExprId::from_index(8).expect("pair lhs"),
+                        argument: ExprId::from_index(7).expect("rhs"),
+                    },
+                    // 10: fun x : T => ...
+                    ExprNode::Lambda {
+                        binder_name: name("x"),
+                        binder_type: ExprId::ZERO,
+                        body: ExprId::from_index(9).expect("body"),
+                        style: BinderStyle::Default,
+                    },
+                ],
+                Vec::new(),
+                ExprId::from_index(10).expect("lam"),
+            );
+            entries.push(def_entry(
+                &cur_name,
+                t_to_t.clone(),
+                body,
+                ReducibilityHint::Abbrev,
+            ));
+        }
+
+        let constants = match ConstantEnvironment::build(entries, EnvironmentBudget::unlimited()) {
+            EnvironmentOutcome::Complete { environment, .. } => environment,
+            other => panic!("environment must build: {other:?}"),
+        };
+        let context = InferenceContext::empty(constants);
+
+        let top_dup = format!("dup{DEPTH}");
+        // Build `quad arg0 arg1 (dup13 leaf) (fun p : T => Projection(Box, 0, pair #0 (dup13 leaf)))`
+        // On the right side, wrap with Metadata, rename binder to `q`, and change BinderStyle to Implicit
+        // so raw `WireExpr::PartialEq` cannot match.
+        let build_quad = |arg0: &str, arg1: &str, leaf: &str, decorated: bool| {
+            let mut nodes = vec![
+                ExprNode::Constant {
+                    name: name("T"),
+                    levels: Vec::new(),
+                },
+                ExprNode::Constant {
+                    name: name("quad"),
+                    levels: Vec::new(),
+                },
+                ExprNode::Constant {
+                    name: name(arg0),
+                    levels: Vec::new(),
+                },
+                ExprNode::Constant {
+                    name: name(arg1),
+                    levels: Vec::new(),
+                },
+                ExprNode::Constant {
+                    name: name(&top_dup),
+                    levels: Vec::new(),
+                },
+                ExprNode::Constant {
+                    name: name(leaf),
+                    levels: Vec::new(),
+                },
+                ExprNode::Constant {
+                    name: name("pair"),
+                    levels: Vec::new(),
+                },
+                ExprNode::Bound { index: 0 },
+            ];
+            let dup_leaf = ExprId::from_index(nodes.len()).expect("dup leaf");
+            nodes.push(ExprNode::Apply {
+                function: ExprId::from_index(4).expect("dup"),
+                argument: ExprId::from_index(5).expect("leaf"),
+            });
+            let dup_leaf_maybe_meta = if decorated {
+                let m = ExprId::from_index(nodes.len()).expect("mdata");
+                nodes.push(ExprNode::Metadata {
+                    entries: vec![(name("tag"), MetadataValue::Bool(true))],
+                    expression: dup_leaf,
+                });
+                m
+            } else {
+                dup_leaf
+            };
+            let pair_bvar = ExprId::from_index(nodes.len()).expect("pair #0");
+            nodes.push(ExprNode::Apply {
+                function: ExprId::from_index(6).expect("pair"),
+                argument: ExprId::from_index(7).expect("bvar"),
+            });
+            let pair_both = ExprId::from_index(nodes.len()).expect("pair both");
+            nodes.push(ExprNode::Apply {
+                function: pair_bvar,
+                argument: dup_leaf_maybe_meta,
+            });
+            let proj = ExprId::from_index(nodes.len()).expect("proj");
+            nodes.push(ExprNode::Projection {
+                structure_name: name("Box"),
+                index: 0,
+                expression: pair_both,
+            });
+            let lam = ExprId::from_index(nodes.len()).expect("lam");
+            nodes.push(ExprNode::Lambda {
+                binder_name: name(if decorated { "q" } else { "p" }),
+                binder_type: ExprId::ZERO,
+                body: proj,
+                style: if decorated {
+                    BinderStyle::Implicit
+                } else {
+                    BinderStyle::Default
+                },
+            });
+            let arg3 = if decorated {
+                let m = ExprId::from_index(nodes.len()).expect("lam mdata");
+                nodes.push(ExprNode::Metadata {
+                    entries: vec![(name("outer"), MetadataValue::Bool(false))],
+                    expression: lam,
+                });
+                m
+            } else {
+                lam
+            };
+            let q0 = ExprId::from_index(nodes.len()).expect("q0");
+            nodes.push(ExprNode::Apply {
+                function: ExprId::from_index(1).expect("quad"),
+                argument: ExprId::from_index(2).expect("arg0"),
+            });
+            let q1 = ExprId::from_index(nodes.len()).expect("q1");
+            nodes.push(ExprNode::Apply {
+                function: q0,
+                argument: ExprId::from_index(3).expect("arg1"),
+            });
+            let q2 = ExprId::from_index(nodes.len()).expect("q2");
+            nodes.push(ExprNode::Apply {
+                function: q1,
+                argument: dup_leaf,
+            });
+            let q3 = ExprId::from_index(nodes.len()).expect("q3");
+            nodes.push(ExprNode::Apply {
+                function: q2,
+                argument: arg3,
+            });
+            WireExpr::from_parts(nodes, Vec::new(), q3)
+        };
+
+        // arg0 proves `a ≡ mid`, arg1 proves `mid ≡ b`, so transitivity yields `a ≡ b`.
+        // arg2 (`dup13 a` vs `dup13 b`) and arg3 (decorated lambda + projection over `dup13`)
+        // must both close in O(1) via EquivManager without unfolding `dup13`.
+        let left = build_quad("a", "mid", "a", false);
+        let right = build_quad("mid", "b", "b", true);
+        let tight_budget = InferenceBudget {
+            max_steps: 500,
+            ..InferenceBudget::unlimited()
+        };
+        let outcome = proof_conversion_with(
+            &left,
+            &right,
+            &context,
+            InferenceMode::InferOnly,
+            tight_budget,
+            &mut || false,
+        );
+        assert!(
+            matches!(
+                outcome,
+                ProofConversionOutcome::Complete { equal: true, .. }
+            ),
+            "congruent transitive Abbrev DAG must convert within 500 steps, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn equiv_manager_preserves_soundness_on_distinct_terms_loose_bvars_levels_and_limits() {
+        use crate::environment::{
+            ConstantDeclaration, ConstantEntry, ConstantEnvironment, ConstantKind, ConstantSafety,
+            DefinitionBody, DefinitionSafety, EnvironmentBudget, EnvironmentOutcome,
+            ReducibilityHint,
+        };
+        use crate::wire::{BinderStyle, LevelId, LevelNode};
+
+        let name = |s: &str| WireName::from_parts(vec![NamePart::Text(s.into())]);
+        let sort_type = WireExpr::from_parts(
+            vec![ExprNode::Sort {
+                level: LevelId::from_index(1).expect("level 1"),
+            }],
+            vec![LevelNode::Zero, LevelNode::Succ(LevelId::ZERO)],
+            ExprId::ZERO,
+        );
+        let t_const = constant("T");
+        let t_to_t = WireExpr::from_parts(
+            vec![
+                ExprNode::Constant {
+                    name: name("T"),
+                    levels: Vec::new(),
+                },
+                ExprNode::Forall {
+                    binder_name: name("x"),
+                    binder_type: ExprId::ZERO,
+                    body: ExprId::ZERO,
+                    style: BinderStyle::Default,
+                },
+            ],
+            Vec::new(),
+            ExprId::from_index(1).expect("t->t"),
+        );
+        let t_to_t_to_t = WireExpr::from_parts(
+            vec![
+                ExprNode::Constant {
+                    name: name("T"),
+                    levels: Vec::new(),
+                },
+                ExprNode::Forall {
+                    binder_name: name("y"),
+                    binder_type: ExprId::ZERO,
+                    body: ExprId::ZERO,
+                    style: BinderStyle::Default,
+                },
+                ExprNode::Forall {
+                    binder_name: name("x"),
+                    binder_type: ExprId::ZERO,
+                    body: ExprId::from_index(1).expect("inner"),
+                    style: BinderStyle::Default,
+                },
+            ],
+            Vec::new(),
+            ExprId::from_index(2).expect("t->t->t"),
+        );
+
+        let axiom_entry = |sym: &str, ty: WireExpr| {
+            ConstantEntry::new(
+                name(sym),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    ty,
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            )
+        };
+        let def_entry = |sym: &str, ty: WireExpr, body: WireExpr, hint: ReducibilityHint| {
+            ConstantEntry::new(
+                name(sym),
+                ConstantDeclaration::definition(
+                    Vec::new(),
+                    ty,
+                    ConstantSafety::Safe,
+                    DefinitionBody::new(body, hint, DefinitionSafety::Safe, Vec::new()),
+                ),
+            )
+        };
+
+        let entries = vec![
+            axiom_entry("T", sort_type),
+            axiom_entry("base", t_const.clone()),
+            axiom_entry("other", t_const.clone()),
+            def_entry(
+                "a",
+                t_const.clone(),
+                constant("base"),
+                ReducibilityHint::Regular(1),
+            ),
+            def_entry("b", t_const, constant("base"), ReducibilityHint::Regular(1)),
+            axiom_entry("f", t_to_t),
+            axiom_entry("pair", t_to_t_to_t),
+        ];
+        let constants = match ConstantEnvironment::build(entries, EnvironmentBudget::unlimited()) {
+            EnvironmentOutcome::Complete { environment, .. } => environment,
+            other => panic!("environment must build: {other:?}"),
+        };
+        let context = InferenceContext::empty(constants);
+
+        let app1 = |f: &str, x: &str| {
+            WireExpr::from_parts(
+                vec![
+                    ExprNode::Constant {
+                        name: name(f),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Constant {
+                        name: name(x),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Apply {
+                        function: ExprId::ZERO,
+                        argument: ExprId::from_index(1).expect("arg"),
+                    },
+                ],
+                Vec::new(),
+                ExprId::from_index(2).expect("app"),
+            )
+        };
+        let pair2 = |x: &str, y: &str| {
+            WireExpr::from_parts(
+                vec![
+                    ExprNode::Constant {
+                        name: name("pair"),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Constant {
+                        name: name(x),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Constant {
+                        name: name(y),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Apply {
+                        function: ExprId::ZERO,
+                        argument: ExprId::from_index(1).expect("x"),
+                    },
+                    ExprNode::Apply {
+                        function: ExprId::from_index(3).expect("px"),
+                        argument: ExprId::from_index(2).expect("y"),
+                    },
+                ],
+                Vec::new(),
+                ExprId::from_index(4).expect("pair"),
+            )
+        };
+
+        // 1. Distinct terms must remain unequal even after `a ≡ b` merges.
+        let distinct = proof_conversion_with(
+            &pair2("a", "a"),
+            &pair2("b", "other"),
+            &context,
+            InferenceMode::InferOnly,
+            InferenceBudget::unlimited(),
+            &mut || false,
+        );
+        assert!(matches!(
+            distinct,
+            ProofConversionOutcome::Complete { equal: false, .. }
+        ));
+
+        // 2. Loose bound variables must NEVER be merged by EquivManager, and swapped binders
+        // must remain unequal.
+        let mut mgr = EquivManager::new(1024);
+        let mut no_cancel = || false;
+        let bvar0 =
+            WireExpr::from_parts(vec![ExprNode::Bound { index: 0 }], Vec::new(), ExprId::ZERO);
+        let bvar1 =
+            WireExpr::from_parts(vec![ExprNode::Bound { index: 1 }], Vec::new(), ExprId::ZERO);
+        mgr.add_equiv(&bvar0, &bvar1, &mut no_cancel);
+        assert!(
+            !mgr.has_merges(),
+            "open terms with loose de Bruijn indices must never be merged"
+        );
+        mgr.add_equiv(&constant("a"), &constant("b"), &mut no_cancel);
+        assert!(mgr.has_merges());
+
+        let lam_pair = |first: u32, second: u32| {
+            WireExpr::from_parts(
+                vec![
+                    ExprNode::Constant {
+                        name: name("T"),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Constant {
+                        name: name("pair"),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Bound { index: first },
+                    ExprNode::Bound { index: second },
+                    ExprNode::Apply {
+                        function: ExprId::from_index(1).expect("pair"),
+                        argument: ExprId::from_index(2).expect("first"),
+                    },
+                    ExprNode::Apply {
+                        function: ExprId::from_index(4).expect("pf"),
+                        argument: ExprId::from_index(3).expect("second"),
+                    },
+                    ExprNode::Lambda {
+                        binder_name: name("y"),
+                        binder_type: ExprId::ZERO,
+                        body: ExprId::from_index(5).expect("body"),
+                        style: BinderStyle::Default,
+                    },
+                    ExprNode::Lambda {
+                        binder_name: name("x"),
+                        binder_type: ExprId::ZERO,
+                        body: ExprId::from_index(6).expect("inner"),
+                        style: BinderStyle::Default,
+                    },
+                ],
+                Vec::new(),
+                ExprId::from_index(7).expect("outer"),
+            )
+        };
+        let swapped = proof_conversion_with(
+            &lam_pair(0, 1),
+            &lam_pair(1, 0),
+            &context,
+            InferenceMode::InferOnly,
+            InferenceBudget::unlimited(),
+            &mut || false,
+        );
+        assert!(matches!(
+            swapped,
+            ProofConversionOutcome::Complete { equal: false, .. }
+        ));
+
+        // 3. Differing universe levels, projection fields/structs, and Let non_dependent flags
+        // must never be equated by EquivManager.
+        let sort_u = WireExpr::from_parts(
+            vec![ExprNode::Sort {
+                level: LevelId::ZERO,
+            }],
+            vec![LevelNode::Parameter(name("u"))],
+            ExprId::ZERO,
+        );
+        let sort_v = WireExpr::from_parts(
+            vec![ExprNode::Sort {
+                level: LevelId::ZERO,
+            }],
+            vec![LevelNode::Parameter(name("v"))],
+            ExprId::ZERO,
+        );
+        let id_u = mgr.intern_expr(&sort_u, &mut no_cancel).expect("sort_u");
+        let id_v = mgr.intern_expr(&sort_v, &mut no_cancel).expect("sort_v");
+        assert!(
+            !mgr.is_equiv_ids(id_u, id_v, &mut || Ok(()))
+                .expect("distinct levels")
+        );
+
+        let proj_term = |struct_name: &str, idx: u64, leaf: &str| {
+            WireExpr::from_parts(
+                vec![
+                    ExprNode::Constant {
+                        name: name(leaf),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Projection {
+                        structure_name: name(struct_name),
+                        index: idx,
+                        expression: ExprId::ZERO,
+                    },
+                ],
+                Vec::new(),
+                ExprId::from_index(1).expect("proj"),
+            )
+        };
+        let p_a0 = mgr
+            .intern_expr(&proj_term("S1", 0, "a"), &mut no_cancel)
+            .expect("p_a0");
+        let p_b0 = mgr
+            .intern_expr(&proj_term("S1", 0, "b"), &mut no_cancel)
+            .expect("p_b0");
+        let p_b1 = mgr
+            .intern_expr(&proj_term("S1", 1, "b"), &mut no_cancel)
+            .expect("p_b1");
+        let p_s2 = mgr
+            .intern_expr(&proj_term("S2", 0, "b"), &mut no_cancel)
+            .expect("p_s2");
+        assert!(
+            mgr.is_equiv_ids(p_a0, p_b0, &mut || Ok(()))
+                .expect("same proj")
+        );
+        assert!(
+            !mgr.is_equiv_ids(p_a0, p_b1, &mut || Ok(()))
+                .expect("diff index")
+        );
+        assert!(
+            !mgr.is_equiv_ids(p_a0, p_s2, &mut || Ok(()))
+                .expect("diff struct")
+        );
+
+        let let_term = |non_dependent: bool, leaf: &str| {
+            WireExpr::from_parts(
+                vec![
+                    ExprNode::Constant {
+                        name: name("T"),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Constant {
+                        name: name(leaf),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Bound { index: 0 },
+                    ExprNode::Let {
+                        declaration_name: name("x"),
+                        type_: ExprId::ZERO,
+                        value: ExprId::from_index(1).expect("val"),
+                        body: ExprId::from_index(2).expect("body"),
+                        non_dependent,
+                    },
+                ],
+                Vec::new(),
+                ExprId::from_index(3).expect("let"),
+            )
+        };
+        let let_dep = mgr
+            .intern_expr(&let_term(false, "a"), &mut no_cancel)
+            .expect("let_dep");
+        let let_nondep = mgr
+            .intern_expr(&let_term(true, "b"), &mut no_cancel)
+            .expect("let_nondep");
+        assert!(
+            !mgr.is_equiv_ids(let_dep, let_nondep, &mut || Ok(()))
+                .expect("diff non_dependent")
+        );
+
+        // 4. Tiny / zero memo caps fall back cleanly without panicking or changing verdicts.
+        for cap in [0, 4] {
+            let outcome = proof_conversion_with(
+                &app1("f", "a"),
+                &app1("f", "b"),
+                &context,
+                InferenceMode::InferOnly,
+                InferenceBudget {
+                    max_proof_conversion_memo_nodes: cap,
+                    ..InferenceBudget::unlimited()
+                },
+                &mut || false,
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    ProofConversionOutcome::Complete { equal: true, .. }
+                ),
+                "cap {cap} must still convert cleanly: {outcome:?}"
+            );
+        }
+
+        // 5. Cancellation during EquivManager lookup yields None without panicking.
+        let mut cancel_now = || true;
+        assert_eq!(mgr.intern_expr(&constant("a"), &mut cancel_now), None);
+
+        // 6. Malformed cyclic / out-of-bounds WireExprs return None without panicking (FL-INV-07).
+        let cyclic_expr = WireExpr::from_parts(
+            vec![ExprNode::Apply {
+                function: ExprId::ZERO,
+                argument: ExprId::ZERO,
+            }],
+            Vec::new(),
+            ExprId::ZERO,
+        );
+        assert_eq!(mgr.intern_expr(&cyclic_expr, &mut no_cancel), None);
+
+        let oob_expr = WireExpr::from_parts(
+            vec![ExprNode::Apply {
+                function: ExprId::from_index(99).expect("oob"),
+                argument: ExprId::ZERO,
+            }],
+            Vec::new(),
+            ExprId::ZERO,
+        );
+        assert_eq!(mgr.intern_expr(&oob_expr, &mut no_cancel), None);
+
+        let cyclic_level = WireExpr::from_parts(
+            vec![ExprNode::Sort {
+                level: LevelId::ZERO,
+            }],
+            vec![LevelNode::Succ(LevelId::ZERO)],
+            ExprId::ZERO,
+        );
+        assert_eq!(mgr.intern_expr(&cyclic_level, &mut no_cancel), None);
+    }
+
+    #[test]
+    fn large_let_local_values_do_not_charge_per_call_reservation_steps_and_prevent_capture() {
+        let colliding = WireName::from_parts(vec![
+            NamePart::Text("_fln_proof_conversion".into()),
+            NamePart::Numeric {
+                value: 0,
+                overflowed: false,
+            },
+        ]);
+        let binder = WireName::from_parts(vec![NamePart::Text("x".into())]);
+        let let_name = WireName::from_parts(vec![NamePart::Text("big_let".into())]);
+        let sort0 = WireExpr::from_parts(
+            vec![ExprNode::Sort {
+                level: crate::wire::LevelId::ZERO,
+            }],
+            vec![crate::wire::LevelNode::Zero],
+            ExprId::ZERO,
+        );
+        // Build a large (10,000-node) let-bound value containing `_fln_proof_conversion.0`.
+        let mut big_nodes = Vec::with_capacity(10_002);
+        big_nodes.push(ExprNode::Free {
+            name: colliding.clone(),
+        });
+        for i in 0..10_000 {
+            let prev = ExprId::from_index(i).expect("prev");
+            big_nodes.push(ExprNode::Apply {
+                function: ExprId::ZERO,
+                argument: prev,
+            });
+        }
+        let big_root = ExprId::from_index(10_000).expect("big root");
+        let big_val = WireExpr::from_parts(big_nodes, Vec::new(), big_root);
+
+        let lam_id = WireExpr::from_parts(
+            vec![
+                ExprNode::Sort {
+                    level: crate::wire::LevelId::ZERO,
+                },
+                ExprNode::Bound { index: 0 },
+                ExprNode::Lambda {
+                    binder_name: binder.clone(),
+                    binder_type: ExprId::ZERO,
+                    body: ExprId::from_index(1).expect("bvar"),
+                    style: crate::wire::BinderStyle::Default,
+                },
+            ],
+            vec![crate::wire::LevelNode::Zero],
+            ExprId::from_index(2).expect("lam"),
+        );
+        let lam_id_2 = WireExpr::from_parts(
+            vec![
+                ExprNode::Sort {
+                    level: crate::wire::LevelId::ZERO,
+                },
+                ExprNode::Bound { index: 0 },
+                ExprNode::Lambda {
+                    binder_name: WireName::from_parts(vec![NamePart::Text("y".into())]),
+                    binder_type: ExprId::ZERO,
+                    body: ExprId::from_index(1).expect("bvar"),
+                    style: crate::wire::BinderStyle::Default,
+                },
+            ],
+            vec![crate::wire::LevelNode::Zero],
+            ExprId::from_index(2).expect("lam2"),
+        );
+        let lam_let_ref = WireExpr::from_parts(
+            vec![
+                ExprNode::Sort {
+                    level: crate::wire::LevelId::ZERO,
+                },
+                ExprNode::Free {
+                    name: let_name.clone(),
+                },
+                ExprNode::Lambda {
+                    binder_name: binder,
+                    binder_type: ExprId::ZERO,
+                    body: ExprId::from_index(1).expect("let ref"),
+                    style: crate::wire::BinderStyle::Default,
+                },
+            ],
+            vec![crate::wire::LevelNode::Zero],
+            ExprId::from_index(2).expect("lam let"),
+        );
+        let constants = match crate::environment::ConstantEnvironment::build(
+            Vec::new(),
+            crate::environment::EnvironmentBudget::unlimited(),
+        ) {
+            crate::environment::EnvironmentOutcome::Complete { environment, .. } => environment,
+            other => panic!("empty constant environment must build: {other:?}"),
+        };
+        let context = InferenceContext::new(
+            vec![LocalDeclaration::definition(let_name, sort0, big_val)],
+            Vec::new(),
+            constants,
+        )
+        .expect("context must build");
+
+        // Opening binders under a 10,000-node let value must take << 1,000 steps,
+        // not re-walk all 10,000 nodes of `big_let`.
+        let outcome = proof_conversion_with(
+            &lam_id,
+            &lam_id_2,
+            &context,
+            InferenceMode::InferOnly,
+            InferenceBudget::unlimited(),
+            &mut || false,
+        );
+        match outcome {
+            ProofConversionOutcome::Complete { equal: true, polls } => {
+                assert!(
+                    polls < 500,
+                    "opening binders must not re-walk 10,000-node let value: polls={polls}"
+                );
+            }
+            other => panic!("expected quick alpha equality, got {other:?}"),
+        }
+
+        // Capture safety against `_fln_proof_conversion.0` hidden inside `big_let`
+        // must still hold without rescanning `big_let`.
+        let capture = proof_conversion_with(
+            &lam_let_ref,
+            &lam_id,
+            &context,
+            InferenceMode::InferOnly,
+            InferenceBudget::unlimited(),
+            &mut || false,
+        );
+        assert!(
+            matches!(
+                capture,
+                ProofConversionOutcome::Complete { equal: false, .. }
+            ),
+            "let-value free-name collision must still prevent capture: {capture:?}"
+        );
+    }
+
+    #[test]
+    fn exact_constructor_compares_data_field_left_to_right_before_dependent_proof_field() {
+        use crate::environment::{
+            ConstantDeclaration, ConstantEntry, ConstantEnvironment, ConstantKind, ConstantSafety,
+            ConstructorDeclaration, DefinitionBody, DefinitionSafety, EnvironmentBudget,
+            EnvironmentOutcome, InductiveDeclaration, ReducibilityHint,
+        };
+
+        let name =
+            |text: &str| WireName::from_parts(vec![crate::wire::NamePart::Text(text.into())]);
+        let sort_prop = WireExpr::from_parts(
+            vec![ExprNode::Sort {
+                level: LevelId::ZERO,
+            }],
+            vec![LevelNode::Zero],
+            ExprId::ZERO,
+        );
+        let sort_type = WireExpr::from_parts(
+            vec![ExprNode::Sort {
+                level: LevelId::from_index(1).expect("u1"),
+            }],
+            vec![LevelNode::Zero, LevelNode::Succ(LevelId::ZERO)],
+            ExprId::ZERO,
+        );
+        let const_expr = |label: &str| {
+            WireExpr::from_parts(
+                vec![ExprNode::Constant {
+                    name: name(label),
+                    levels: Vec::new(),
+                }],
+                Vec::new(),
+                ExprId::ZERO,
+            )
+        };
+        // `Pair.mk : A -> P -> Pair` (data field first, proof field second).
+        let mk_type = WireExpr::from_parts(
+            vec![
+                ExprNode::Constant {
+                    name: name("A"),
+                    levels: Vec::new(),
+                },
+                ExprNode::Constant {
+                    name: name("P"),
+                    levels: Vec::new(),
+                },
+                ExprNode::Constant {
+                    name: name("Pair"),
+                    levels: Vec::new(),
+                },
+                ExprNode::Forall {
+                    binder_name: name("prop"),
+                    binder_type: ExprId::from_index(1).expect("P"),
+                    body: ExprId::from_index(2).expect("Pair"),
+                    style: crate::wire::BinderStyle::Default,
+                },
+                ExprNode::Forall {
+                    binder_name: name("val"),
+                    binder_type: ExprId::ZERO,
+                    body: ExprId::from_index(3).expect("inner"),
+                    style: crate::wire::BinderStyle::Default,
+                },
+            ],
+            Vec::new(),
+            ExprId::from_index(4).expect("mk_type"),
+        );
+        let mut entries = vec![
+            ConstantEntry::new(
+                name("A"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    sort_type.clone(),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                name("P"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    sort_prop,
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                name("a1"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    const_expr("A"),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                name("a2"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    const_expr("A"),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                name("Pair"),
+                ConstantDeclaration::inductive(
+                    Vec::new(),
+                    sort_type,
+                    ConstantSafety::Safe,
+                    InductiveDeclaration::new(
+                        0,
+                        0,
+                        vec![name("Pair")],
+                        vec![name("Pair.mk")],
+                        0,
+                        false,
+                        false,
+                    ),
+                ),
+            ),
+            ConstantEntry::new(
+                name("Pair.mk"),
+                ConstantDeclaration::constructor(
+                    Vec::new(),
+                    mk_type,
+                    ConstantSafety::Safe,
+                    ConstructorDeclaration::new(name("Pair"), 0, 0, 2),
+                ),
+            ),
+            ConstantEntry::new(
+                name("p_leaf"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    const_expr("P"),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+        ];
+        // Build two 300-deep delta chains in `P`; checking the trailing proof
+        // field first would spend >600 steps unfolding them before seeing `a1 ≠ a2`.
+        let mut prev_l = "p_leaf".to_owned();
+        let mut prev_r = "p_leaf".to_owned();
+        for i in 1..=300u32 {
+            let nl = format!("pl_{i}");
+            let nr = format!("pr_{i}");
+            entries.push(ConstantEntry::new(
+                name(&nl),
+                ConstantDeclaration::definition(
+                    Vec::new(),
+                    const_expr("P"),
+                    ConstantSafety::Safe,
+                    DefinitionBody::new(
+                        const_expr(&prev_l),
+                        ReducibilityHint::Regular(i),
+                        DefinitionSafety::Safe,
+                        vec![name(&nl)],
+                    ),
+                ),
+            ));
+            entries.push(ConstantEntry::new(
+                name(&nr),
+                ConstantDeclaration::definition(
+                    Vec::new(),
+                    const_expr("P"),
+                    ConstantSafety::Safe,
+                    DefinitionBody::new(
+                        const_expr(&prev_r),
+                        ReducibilityHint::Regular(i),
+                        DefinitionSafety::Safe,
+                        vec![name(&nr)],
+                    ),
+                ),
+            ));
+            prev_l = nl;
+            prev_r = nr;
+        }
+        let constants = match ConstantEnvironment::build(entries, EnvironmentBudget::unlimited()) {
+            EnvironmentOutcome::Complete { environment, .. } => environment,
+            other => panic!("environment must build: {other:?}"),
+        };
+        let context = InferenceContext::empty(constants);
+        let mk_pair = |val: &str, prop: &str| {
+            WireExpr::from_parts(
+                vec![
+                    ExprNode::Constant {
+                        name: name("Pair.mk"),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Constant {
+                        name: name(val),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Apply {
+                        function: ExprId::ZERO,
+                        argument: ExprId::from_index(1).expect("val"),
+                    },
+                    ExprNode::Constant {
+                        name: name(prop),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Apply {
+                        function: ExprId::from_index(2).expect("app1"),
+                        argument: ExprId::from_index(3).expect("prop"),
+                    },
+                ],
+                Vec::new(),
+                ExprId::from_index(4).expect("pair"),
+            )
+        };
+        let lhs = mk_pair("a1", &prev_l);
+        let rhs = mk_pair("a2", &prev_r);
+        let outcome = proof_conversion_with(
+            &lhs,
+            &rhs,
+            &context,
+            InferenceMode::InferOnly,
+            InferenceBudget::unlimited(),
+            &mut || false,
+        );
+        match outcome {
+            ProofConversionOutcome::Complete {
+                equal: false,
+                polls,
+            } => {
+                assert!(
+                    polls < 100,
+                    "Exact constructor must fail fast on mismatched data field `a1 ≠ a2` \
+                     before unfolding trailing proof chains: polls={polls}"
+                );
+            }
+            other => panic!("expected fast unequal verdict, got {other:?}"),
+        }
     }
 }

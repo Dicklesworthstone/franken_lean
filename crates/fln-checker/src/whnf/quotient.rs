@@ -31,6 +31,11 @@ impl Reducer<'_, '_> {
         let ExprNode::Constant { name, levels } = self.node(current)? else {
             return Ok(None);
         };
+        if arguments <= 4
+            || (!primitive_name(name, Some("lift")) && !primitive_name(name, Some("ind")))
+        {
+            return Ok(None);
+        }
         let Some(entry) = self.context.source.constants().find(name) else {
             return Ok(None);
         };

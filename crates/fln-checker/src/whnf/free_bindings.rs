@@ -81,7 +81,7 @@ impl Reducer<'_, '_> {
                         },
                     ))?;
                     if let ExprNode::Free { name } = node {
-                        if let Some(&dependency) = self.context.free_bindings.get(name) {
+                        if let Some(dependency) = self.context.find_free_binding(name) {
                             pending.push(Frame::Enter(dependency));
                         }
                         continue;

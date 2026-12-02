@@ -1,6 +1,7 @@
 //! Compare telescope opening with the preexisting single-binder operation.
 
 use super::*;
+use crate::wire::MetadataValue;
 use crate::wire::{BinderStyle, NamePart};
 use std::collections::BTreeSet;
 

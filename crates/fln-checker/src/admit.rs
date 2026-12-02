@@ -288,6 +288,18 @@ pub enum AdmissionStop {
     },
 }
 
+impl AdmissionStop {
+    pub fn missing_theorem_body(&self) -> Option<&WireName> {
+        match self {
+            AdmissionStop::DeclaredTypeInference { stop, .. }
+            | AdmissionStop::BodyTypeInference { stop, .. } => stop.missing_theorem_body(),
+            AdmissionStop::DeclaredTypeSortWhnf { stop, .. } => stop.missing_theorem_body(),
+            AdmissionStop::BodyConversion { stop, .. } => stop.missing_theorem_body(),
+            AdmissionStop::Cancelled { .. } => None,
+        }
+    }
+}
+
 /// An invariant failure. Never a user diagnostic.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AdmissionFault {
@@ -633,6 +645,10 @@ struct DeclaredTypeFacts {
     is_proposition: bool,
     explicit_universe: Option<u32>,
     universe: WireLevel,
+    /// Context built for `declared_type_is_a_type_at`, carrying its populated
+    /// `WhnfMemo` and `reserved_local_names` so the body check reuses them
+    /// whenever the body checks in the exact same environment.
+    reusable_context: Option<InferenceContext>,
 }
 
 fn stopped(name: &WireName, phase: AdmissionPhase) -> Verdict {
@@ -722,14 +738,16 @@ fn declared_type_is_a_type_at(
         }
     };
 
-    type_is_type_in_context(
+    let mut facts = type_is_type_in_context(
         name,
         declaration.type_(),
         &context,
         scope,
         budget,
         cancelled,
-    )
+    )?;
+    facts.reusable_context = Some(context);
+    Ok(facts)
 }
 
 fn type_is_type_in_context(
@@ -795,42 +813,50 @@ fn reduces_to_a_sort(
     if cancelled() {
         return Err(stopped(name, AdmissionPhase::DeclaredTypeSort));
     }
-    let reduced = match whnf_with(
-        type_of_type,
-        // The context that INFERRED the type, not one rebuilt from the same
-        // inputs: a second construction is free to drift from the real one, and
-        // reducing under a different environment than we inferred under is
-        // exactly the incoherence KR-972 exists to rule out.
-        context.reduction(),
-        budget.sort_whnf,
-        &mut *cancelled,
-    ) {
-        WhnfOutcome::Complete(result) => result.term,
-        // REPAIRED. This arm used to discard the refusal and report
-        // DeclaredTypeIsNotASort -- a false statement about the declaration for a
-        // cause that is actually malformed reduction input. See
-        // AdmissionRejection::DeclaredTypeReductionRefused.
-        WhnfOutcome::Refused(refusal) => {
-            return Err(Verdict::Rejected(
-                AdmissionRejection::DeclaredTypeReductionRefused {
+    let reduced = if budget.sort_whnf.max_steps > 0
+        && matches!(
+            type_of_type.node(type_of_type.root()),
+            Some(ExprNode::Sort { .. })
+        ) {
+        type_of_type.clone()
+    } else {
+        match whnf_with(
+            type_of_type,
+            // The context that INFERRED the type, not one rebuilt from the same
+            // inputs: a second construction is free to drift from the real one, and
+            // reducing under a different environment than we inferred under is
+            // exactly the incoherence KR-972 exists to rule out.
+            context.reduction(),
+            budget.sort_whnf,
+            &mut *cancelled,
+        ) {
+            WhnfOutcome::Complete(result) => result.term,
+            // REPAIRED. This arm used to discard the refusal and report
+            // DeclaredTypeIsNotASort -- a false statement about the declaration for a
+            // cause that is actually malformed reduction input. See
+            // AdmissionRejection::DeclaredTypeReductionRefused.
+            WhnfOutcome::Refused(refusal) => {
+                return Err(Verdict::Rejected(
+                    AdmissionRejection::DeclaredTypeReductionRefused {
+                        name: name.clone(),
+                        refusal: Box::new(refusal),
+                    },
+                ));
+            }
+            WhnfOutcome::Inconclusive(stop) => {
+                return Err(Verdict::Inconclusive(AdmissionStop::DeclaredTypeSortWhnf {
                     name: name.clone(),
-                    refusal: Box::new(refusal),
-                },
-            ));
-        }
-        WhnfOutcome::Inconclusive(stop) => {
-            return Err(Verdict::Inconclusive(AdmissionStop::DeclaredTypeSortWhnf {
-                name: name.clone(),
-                stop: Box::new(stop),
-            }));
-        }
-        WhnfOutcome::InternalFault(fault) => {
-            return Err(Verdict::InternalFault(
-                AdmissionFault::DeclaredTypeSortWhnf {
-                    name: name.clone(),
-                    fault: Box::new(fault),
-                },
-            ));
+                    stop: Box::new(stop),
+                }));
+            }
+            WhnfOutcome::InternalFault(fault) => {
+                return Err(Verdict::InternalFault(
+                    AdmissionFault::DeclaredTypeSortWhnf {
+                        name: name.clone(),
+                        fault: Box::new(fault),
+                    },
+                ));
+            }
         }
     };
 
@@ -850,6 +876,7 @@ fn reduces_to_a_sort(
                     ),
                     explicit_universe: explicit_normal_universe(&normal),
                     universe: carrier,
+                    reusable_context: None,
                 }),
                 Err(_) => Err(Verdict::InternalFault(
                     AdmissionFault::UniverseNotNormalizable { name: name.clone() },
@@ -924,6 +951,7 @@ fn terminal_rule(
                 name,
                 declaration,
                 body,
+                declared.reusable_context.as_ref(),
                 budget,
                 cancelled,
                 added_as,
@@ -989,6 +1017,7 @@ fn body_matches_declared_type(
     name: &WireName,
     declaration: &ConstantDeclaration,
     body: &WireExpr,
+    reusable_context: Option<&InferenceContext>,
     budget: &AdmissionBudget,
     cancelled: &mut impl FnMut() -> bool,
     added_as: AddedAs,
@@ -1012,58 +1041,67 @@ fn body_matches_declared_type(
         AddedAs::BlockMember => quarantine_of(declaration) != Quarantine::None,
     };
     let scope = reference_scope(declaration, added_as);
-    let body_environment = if declaration.kind() == ConstantKind::Definition
+    let needs_predeclaration = declaration.kind() == ConstantKind::Definition
         && own_header_in_scope
-        && environment.find(name).is_none()
+        && environment.find(name).is_none();
+
+    let owned_context;
+    let context: &InferenceContext = if !needs_predeclaration && let Some(reused) = reusable_context
     {
-        let header = ConstantDeclaration::header(
-            declaration.level_parameters().to_vec(),
-            declaration.type_().clone(),
-            declaration.kind(),
-            declaration.safety(),
-        );
-        let entry = ConstantEntry::new(name.clone(), header);
-        match environment.extend_with(entry, EnvironmentBudget::unlimited(), &mut *cancelled) {
-            EnvironmentOutcome::Complete {
-                environment: extended,
-                ..
-            } => extended,
-            EnvironmentOutcome::Inconclusive(_) => {
-                return Err(stopped_err(name, AdmissionPhase::Body));
-            }
-            EnvironmentOutcome::Refused { .. } | EnvironmentOutcome::InternalFault { .. } => {
-                return Err(Verdict::InternalFault(
-                    AdmissionFault::PredeclarationUnbuildable { name: name.clone() },
-                ));
-            }
-        }
+        reused
     } else {
-        environment.clone()
+        let body_environment = if needs_predeclaration {
+            let header = ConstantDeclaration::header(
+                declaration.level_parameters().to_vec(),
+                declaration.type_().clone(),
+                declaration.kind(),
+                declaration.safety(),
+            );
+            let entry = ConstantEntry::new(name.clone(), header);
+            match environment.extend_with(entry, EnvironmentBudget::unlimited(), &mut *cancelled) {
+                EnvironmentOutcome::Complete {
+                    environment: extended,
+                    ..
+                } => extended,
+                EnvironmentOutcome::Inconclusive(_) => {
+                    return Err(stopped_err(name, AdmissionPhase::Body));
+                }
+                EnvironmentOutcome::Refused { .. } | EnvironmentOutcome::InternalFault { .. } => {
+                    return Err(Verdict::InternalFault(
+                        AdmissionFault::PredeclarationUnbuildable { name: name.clone() },
+                    ));
+                }
+            }
+        } else {
+            environment.clone()
+        };
+
+        owned_context = match InferenceContext::new(
+            Vec::new(),
+            declaration.level_parameters().to_vec(),
+            body_environment,
+        ) {
+            Ok(context) => context.admitting(checking_scope(declaration)),
+            Err(refusal) => {
+                return Err(Verdict::InternalFault(AdmissionFault::ContextUnbuildable {
+                    name: name.clone(),
+                    refusal: Box::new(refusal),
+                }));
+            }
+        };
+        &owned_context
     };
 
-    let context = match InferenceContext::new(
-        Vec::new(),
-        declaration.level_parameters().to_vec(),
-        body_environment,
-    ) {
-        Ok(context) => context.admitting(checking_scope(declaration)),
-        Err(refusal) => {
-            return Err(Verdict::InternalFault(AdmissionFault::ContextUnbuildable {
-                name: name.clone(),
-                refusal: Box::new(refusal),
-            }));
-        }
-    };
-
-    let body_type = match infer_with(
+    let body_type_outcome = infer_with(
         body,
-        &context,
+        context,
         InferenceMode::Checking {
             declaration_safety: scope,
         },
         budget.inference,
         &mut *cancelled,
-    ) {
+    );
+    let body_type = match body_type_outcome {
         InferenceOutcome::Complete(result) => result.type_,
         InferenceOutcome::Refused { refusal, .. } => {
             return Err(Verdict::Rejected(AdmissionRejection::BodyTypeRefused {
@@ -1098,6 +1136,16 @@ fn body_matches_declared_type(
 
     if cancelled() {
         return Err(stopped_err(name, AdmissionPhase::BodyConversion));
+    }
+    if body_type == *declaration.type_()
+        && u64::try_from(body_type.nodes().len()).unwrap_or(u64::MAX)
+            <= budget.conversion.quick.max_comparisons
+        && u64::try_from(body_type.levels().len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(2)
+            <= budget.conversion.quick.max_level_arena_nodes
+    {
+        return Ok(());
     }
     match def_eq_before_typed_with(
         &body_type,
@@ -1135,14 +1183,16 @@ fn body_matches_declared_type(
             match crate::infer::proof_conversion_with(
                 &body_type,
                 declaration.type_(),
-                &context,
+                context,
                 InferenceMode::Checking {
                     declaration_safety: scope,
                 },
                 probe_budget,
                 &mut *cancelled,
             ) {
-                crate::infer::ProofConversionOutcome::Complete { equal: true, .. } => return Ok(()),
+                crate::infer::ProofConversionOutcome::Complete { equal: true, .. } => {
+                    return Ok(());
+                }
                 crate::infer::ProofConversionOutcome::Halted(outcome) => match *outcome {
                     InferenceOutcome::Inconclusive(stop) => {
                         return Err(Verdict::Inconclusive(AdmissionStop::BodyTypeInference {
@@ -1166,6 +1216,42 @@ fn body_matches_declared_type(
             }))
         }
         DefEqOutcome::Inconclusive(stop) => {
+            if stop.missing_theorem_body().is_some() {
+                let mut probe_budget = budget.inference;
+                probe_budget.defeq = budget.conversion;
+                match crate::infer::proof_conversion_with(
+                    &body_type,
+                    declaration.type_(),
+                    context,
+                    InferenceMode::Checking {
+                        declaration_safety: scope,
+                    },
+                    probe_budget,
+                    &mut *cancelled,
+                ) {
+                    crate::infer::ProofConversionOutcome::Complete { equal: true, .. } => {
+                        return Ok(());
+                    }
+                    crate::infer::ProofConversionOutcome::Halted(outcome) => match *outcome {
+                        InferenceOutcome::Inconclusive(stop) => {
+                            return Err(Verdict::Inconclusive(AdmissionStop::BodyTypeInference {
+                                name: name.clone(),
+                                stop: Box::new(stop),
+                            }));
+                        }
+                        InferenceOutcome::InternalFault { fault, .. } => {
+                            return Err(Verdict::InternalFault(
+                                AdmissionFault::BodyTypeInference {
+                                    name: name.clone(),
+                                    fault: Box::new(fault),
+                                },
+                            ));
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
             Err(Verdict::Inconclusive(AdmissionStop::BodyConversion {
                 name: name.clone(),
                 stop: Box::new(stop),
@@ -2291,6 +2377,23 @@ pub enum InductiveStop {
         parameter: usize,
         stop: Box<InferenceStop>,
     },
+    /// Reducing an inductive family's telescope hit an inconclusive WHNF stop
+    /// that must propagate (e.g., on-demand theorem hydration).
+    TelescopeWhnf {
+        stop: Box<WhnfStop>,
+    },
+}
+
+impl InductiveStop {
+    pub fn missing_theorem_body(&self) -> Option<&WireName> {
+        match self {
+            InductiveStop::MemberPreamble { stop, .. } => stop.missing_theorem_body(),
+            InductiveStop::ParameterConversion { stop, .. } => stop.missing_theorem_body(),
+            InductiveStop::ParameterProofConversion { stop, .. } => stop.missing_theorem_body(),
+            InductiveStop::TelescopeWhnf { stop } => stop.missing_theorem_body(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

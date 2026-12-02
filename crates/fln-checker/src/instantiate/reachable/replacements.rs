@@ -9,7 +9,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct ReplacementCopies {
-    shared: BTreeMap<usize, LevelId>,
+    shared: FastHashMap<usize, LevelId>,
 }
 
 impl ReplacementCopies {
