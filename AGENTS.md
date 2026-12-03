@@ -50,12 +50,13 @@ success** — one line, revert, next lever, no retraction narrative.
 
 ---
 
-## Branch Policy
+## Branch & Worktree Policy (STRICT — NO WORKTREES EVER)
 
 - `main` is the only development branch; `master` is its exact mirror.
-- Do not create other branches, linked worktrees, or pull requests. Integrate reviewed changes directly into canonical `main`, preserving concurrent work.
-- Keep local and remote `master` synchronized with `main` without force-pushing.
-- This policy supersedes the historical worktree verification advice below. Preserve retired checkouts as recovery archives rather than deleting their files.
+- **NEVER create or use git worktrees (`git worktree add`) for any reason whatsoever** — not for verification, not for staging, not for parallel agents, not for experiments. Zero linked worktrees, zero side branches, zero pull requests.
+- Do all work directly in the canonical `/data/projects/franken_lean` checkout on `main`, integrating reviewed changes directly into canonical `main` while preserving concurrent agents' uncommitted edits (`git commit -o <your-exact-paths>`).
+- Keep local and remote `master` fast-forward synchronized with `main` without force-pushing (`git push origin main:main main:master && git fetch origin master:master`).
+- This policy supersedes all historical worktree verification advice below. Every previously accumulated linked worktree and non-main local branch was backed up and rationalized into `/data/projects/franken_lean-branch-worktree-archive-2026-12-03` on 2026-12-03; do not reintroduce worktrees.
 
 ---
 
