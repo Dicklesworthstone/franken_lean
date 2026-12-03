@@ -431,10 +431,28 @@ impl CanonWriter {
             Sink::Store => self.buf.extend_from_slice(v),
             Sink::Count => {}
             Sink::Hash(hasher) => {
-                self.buf.extend_from_slice(v);
-                if self.buf.len() >= HASH_CHUNK {
+                // Flush exact `HASH_CHUNK` (64 KiB) multiples so the underlying
+                // BLAKE3 hasher stays aligned to 8-chunk vector batches without
+                // ever growing `self.buf` past `HASH_CHUNK` bytes.
+                let mut rest = v;
+                if !self.buf.is_empty() {
+                    let want = HASH_CHUNK.saturating_sub(self.buf.len());
+                    if rest.len() < want {
+                        self.buf.extend_from_slice(rest);
+                        return;
+                    }
+                    self.buf.extend_from_slice(&rest[..want]);
+                    rest = &rest[want..];
                     hasher.update(&self.buf);
                     self.buf.clear();
+                }
+                if rest.len() >= HASH_CHUNK {
+                    let aligned = rest.len() - (rest.len() % HASH_CHUNK);
+                    hasher.update(&rest[..aligned]);
+                    rest = &rest[aligned..];
+                }
+                if !rest.is_empty() {
+                    self.buf.extend_from_slice(rest);
                 }
             }
         }

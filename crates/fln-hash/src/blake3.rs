@@ -2,9 +2,13 @@
 //! compression function" and §2.1 "Tree hashing and chunk processing").
 //!
 //! Owned, from-scratch, safe-Rust implementation of all three modes —
-//! `hash`, `keyed_hash`, and `derive_key` — with incremental updating and
-//! extendable output (XOF). Verified against the official upstream test
-//! vectors in `fixtures/blake3_vectors.txt`.
+//! `hash`, `keyed_hash`, and `derive_key` — with incremental updating,
+//! extendable output (XOF), and `#![forbid(unsafe_code)]` portable SIMD
+//! compression (`std::simd::Simd<u32, 4>` on baseline targets and 8-chunk
+//! AVX2 batches when compiled with `target_feature = "avx2"`). Verified
+//! against the official upstream test vectors in `fixtures/blake3_vectors.txt`.
+
+use std::simd::{Simd, simd_swizzle};
 
 /// Bytes in the default hash output.
 pub const OUT_LEN: usize = 32;
@@ -161,12 +165,249 @@ fn first_8_words(compression_output: [u32; 16]) -> [u32; 8] {
 }
 
 /// Interpret a 64-byte block as 16 little-endian message words (spec §2.2).
+#[inline(always)]
 fn words_from_le_block(block: &[u8; BLOCK_LEN]) -> [u32; 16] {
     let mut words = [0u32; 16];
     for (word, chunk) in words.iter_mut().zip(block.as_chunks::<4>().0) {
         *word = u32::from_le_bytes(*chunk);
     }
     words
+}
+
+#[inline(always)]
+fn simd_rotr<const N: usize, const R: u32>(x: Simd<u32, N>) -> Simd<u32, N> {
+    (x >> Simd::splat(R)) | (x << Simd::splat(32 - R))
+}
+
+#[inline(always)]
+fn round_row_simd(
+    r0: &mut Simd<u32, 4>,
+    r1: &mut Simd<u32, 4>,
+    r2: &mut Simd<u32, 4>,
+    r3: &mut Simd<u32, 4>,
+    m: &[u32; 16],
+    s: &[usize; 16],
+) {
+    let mx0 = Simd::from_array([m[s[0]], m[s[2]], m[s[4]], m[s[6]]]);
+    let my0 = Simd::from_array([m[s[1]], m[s[3]], m[s[5]], m[s[7]]]);
+    *r0 += *r1 + mx0;
+    *r3 = simd_rotr::<4, 16>(*r3 ^ *r0);
+    *r2 += *r3;
+    *r1 = simd_rotr::<4, 12>(*r1 ^ *r2);
+    *r0 += *r1 + my0;
+    *r3 = simd_rotr::<4, 8>(*r3 ^ *r0);
+    *r2 += *r3;
+    *r1 = simd_rotr::<4, 7>(*r1 ^ *r2);
+
+    *r1 = simd_swizzle!(*r1, [1, 2, 3, 0]);
+    *r2 = simd_swizzle!(*r2, [2, 3, 0, 1]);
+    *r3 = simd_swizzle!(*r3, [3, 0, 1, 2]);
+
+    let mx1 = Simd::from_array([m[s[8]], m[s[10]], m[s[12]], m[s[14]]]);
+    let my1 = Simd::from_array([m[s[9]], m[s[11]], m[s[13]], m[s[15]]]);
+    *r0 += *r1 + mx1;
+    *r3 = simd_rotr::<4, 16>(*r3 ^ *r0);
+    *r2 += *r3;
+    *r1 = simd_rotr::<4, 12>(*r1 ^ *r2);
+    *r0 += *r1 + my1;
+    *r3 = simd_rotr::<4, 8>(*r3 ^ *r0);
+    *r2 += *r3;
+    *r1 = simd_rotr::<4, 7>(*r1 ^ *r2);
+
+    *r1 = simd_swizzle!(*r1, [3, 0, 1, 2]);
+    *r2 = simd_swizzle!(*r2, [2, 3, 0, 1]);
+    *r3 = simd_swizzle!(*r3, [1, 2, 3, 0]);
+}
+
+/// Safe-Rust 4-lane row-vectorized single-block compression (speeds up small
+/// inputs, parent nodes, and XOF output blocks on SSE2/AVX2/NEON/WASM128).
+#[inline]
+fn compress_simd(
+    chaining_value: &[u32; 8],
+    block_words: &[u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; 16] {
+    let cv0 = Simd::from_array([
+        chaining_value[0],
+        chaining_value[1],
+        chaining_value[2],
+        chaining_value[3],
+    ]);
+    let cv1 = Simd::from_array([
+        chaining_value[4],
+        chaining_value[5],
+        chaining_value[6],
+        chaining_value[7],
+    ]);
+    let mut r0 = cv0;
+    let mut r1 = cv1;
+    let mut r2 = Simd::from_array([IV[0], IV[1], IV[2], IV[3]]);
+    let mut r3 = Simd::from_array([counter as u32, (counter >> 32) as u32, block_len, flags]);
+
+    for schedule in &MSG_SCHEDULE {
+        round_row_simd(&mut r0, &mut r1, &mut r2, &mut r3, block_words, schedule);
+    }
+
+    let out0 = (r0 ^ r2).to_array();
+    let out1 = (r1 ^ r3).to_array();
+    let out2 = (r2 ^ cv0).to_array();
+    let out3 = (r3 ^ cv1).to_array();
+    [
+        out0[0], out0[1], out0[2], out0[3], out1[0], out1[1], out1[2], out1[3], out2[0], out2[1],
+        out2[2], out2[3], out3[0], out3[1], out3[2], out3[3],
+    ]
+}
+
+/// Vectorized quarter-round G across `N` independent chunks in SoA layout.
+#[inline(always)]
+fn g_lanes<const N: usize>(
+    state: &mut [Simd<u32, N>; 16],
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    mx: Simd<u32, N>,
+    my: Simd<u32, N>,
+) {
+    state[a] += state[b] + mx;
+    state[d] = simd_rotr::<N, 16>(state[d] ^ state[a]);
+    state[c] += state[d];
+    state[b] = simd_rotr::<N, 12>(state[b] ^ state[c]);
+    state[a] += state[b] + my;
+    state[d] = simd_rotr::<N, 8>(state[d] ^ state[a]);
+    state[c] += state[d];
+    state[b] = simd_rotr::<N, 7>(state[b] ^ state[c]);
+}
+
+#[inline(always)]
+fn round_lanes<const N: usize>(
+    state: &mut [Simd<u32, N>; 16],
+    m: &[Simd<u32, N>; 16],
+    schedule: &[usize; 16],
+) {
+    g_lanes(state, 0, 4, 8, 12, m[schedule[0]], m[schedule[1]]);
+    g_lanes(state, 1, 5, 9, 13, m[schedule[2]], m[schedule[3]]);
+    g_lanes(state, 2, 6, 10, 14, m[schedule[4]], m[schedule[5]]);
+    g_lanes(state, 3, 7, 11, 15, m[schedule[6]], m[schedule[7]]);
+    g_lanes(state, 0, 5, 10, 15, m[schedule[8]], m[schedule[9]]);
+    g_lanes(state, 1, 6, 11, 12, m[schedule[10]], m[schedule[11]]);
+    g_lanes(state, 2, 7, 8, 13, m[schedule[12]], m[schedule[13]]);
+    g_lanes(state, 3, 4, 9, 14, m[schedule[14]], m[schedule[15]]);
+}
+
+/// Compress `N` contiguous full 1024-byte non-root chunks in parallel using
+/// `#![forbid(unsafe_code)]` portable SIMD (`Simd<u32, 4>` on SSE2/NEON/WASM128
+/// and `Simd<u32, 8>` on AVX2). Each lane `i` receives chunk counter
+/// `base_counter + i`.
+#[inline]
+fn compress_chunks<const N: usize>(
+    chunks: &[u8],
+    key_words: &[u32; 8],
+    base_counter: u64,
+    flags: u32,
+) -> [[u32; 8]; N] {
+    debug_assert_eq!(chunks.len(), N * CHUNK_LEN);
+    let mut cv: [Simd<u32, N>; 8] = std::array::from_fn(|w| Simd::splat(key_words[w]));
+    let counter_lo: Simd<u32, N> =
+        Simd::from_array(std::array::from_fn(|i| (base_counter + i as u64) as u32));
+    let counter_hi: Simd<u32, N> = Simd::from_array(std::array::from_fn(|i| {
+        ((base_counter + i as u64) >> 32) as u32
+    }));
+    let block_len_vec: Simd<u32, N> = Simd::splat(BLOCK_LEN as u32);
+    let iv0: Simd<u32, N> = Simd::splat(IV[0]);
+    let iv1: Simd<u32, N> = Simd::splat(IV[1]);
+    let iv2: Simd<u32, N> = Simd::splat(IV[2]);
+    let iv3: Simd<u32, N> = Simd::splat(IV[3]);
+
+    for block_idx in 0..16 {
+        let block_offset = block_idx * BLOCK_LEN;
+        let m: [Simd<u32, N>; 16] = std::array::from_fn(|w| {
+            let word_offset = block_offset + w * 4;
+            Simd::from_array(std::array::from_fn(|lane| {
+                let start = lane * CHUNK_LEN + word_offset;
+                u32::from_le_bytes([
+                    chunks[start],
+                    chunks[start + 1],
+                    chunks[start + 2],
+                    chunks[start + 3],
+                ])
+            }))
+        });
+        let block_flags: Simd<u32, N> = Simd::splat(
+            flags
+                | if block_idx == 0 {
+                    CHUNK_START
+                } else if block_idx == 15 {
+                    CHUNK_END
+                } else {
+                    0
+                },
+        );
+        let mut state: [Simd<u32, N>; 16] = [
+            cv[0],
+            cv[1],
+            cv[2],
+            cv[3],
+            cv[4],
+            cv[5],
+            cv[6],
+            cv[7],
+            iv0,
+            iv1,
+            iv2,
+            iv3,
+            counter_lo,
+            counter_hi,
+            block_len_vec,
+            block_flags,
+        ];
+        round_lanes(&mut state, &m, &MSG_SCHEDULE[0]);
+        round_lanes(&mut state, &m, &MSG_SCHEDULE[1]);
+        round_lanes(&mut state, &m, &MSG_SCHEDULE[2]);
+        round_lanes(&mut state, &m, &MSG_SCHEDULE[3]);
+        round_lanes(&mut state, &m, &MSG_SCHEDULE[4]);
+        round_lanes(&mut state, &m, &MSG_SCHEDULE[5]);
+        round_lanes(&mut state, &m, &MSG_SCHEDULE[6]);
+        for w in 0..8 {
+            cv[w] = state[w] ^ state[w + 8];
+        }
+    }
+
+    std::array::from_fn(|lane| std::array::from_fn(|w| cv[w][lane]))
+}
+
+/// Compress one full 1024-byte non-root chunk directly without buffering through
+/// `ChunkState::block`.
+#[inline]
+fn compress_single_chunk(
+    chunk: &[u8; CHUNK_LEN],
+    key_words: &[u32; 8],
+    chunk_counter: u64,
+    flags: u32,
+) -> [u32; 8] {
+    let mut cv = *key_words;
+    let blocks = chunk.as_chunks::<BLOCK_LEN>().0;
+    for (block_idx, block) in blocks.iter().enumerate() {
+        let block_words = words_from_le_block(block);
+        let block_flags = flags
+            | if block_idx == 0 {
+                CHUNK_START
+            } else if block_idx == 15 {
+                CHUNK_END
+            } else {
+                0
+            };
+        cv = first_8_words(compress_simd(
+            &cv,
+            &block_words,
+            chunk_counter,
+            BLOCK_LEN as u32,
+            block_flags,
+        ));
+    }
+    cv
 }
 
 /// Interpret a 32-byte key as 8 little-endian key words (spec §2.3).
@@ -192,7 +433,7 @@ struct Output {
 
 impl Output {
     fn chaining_value(&self) -> [u32; 8] {
-        first_8_words(compress(
+        first_8_words(compress_simd(
             &self.input_chaining_value,
             &self.block_words,
             self.counter,
@@ -203,7 +444,7 @@ impl Output {
 
     fn root_output_bytes(&self, out: &mut [u8]) {
         for (output_block_counter, out_block) in out.chunks_mut(2 * OUT_LEN).enumerate() {
-            let words = compress(
+            let words = compress_simd(
                 &self.input_chaining_value,
                 &self.block_words,
                 output_block_counter as u64,
@@ -260,7 +501,7 @@ impl ChunkState {
             // CHUNK_END / ROOT finalization.
             if self.block_len as usize == BLOCK_LEN {
                 let block_words = words_from_le_block(&self.block);
-                self.chaining_value = first_8_words(compress(
+                self.chaining_value = first_8_words(compress_simd(
                     &self.chaining_value,
                     &block_words,
                     self.chunk_counter,
@@ -268,8 +509,26 @@ impl ChunkState {
                     self.flags | self.start_flag(),
                 ));
                 self.blocks_compressed += 1;
-                self.block = [0; BLOCK_LEN];
                 self.block_len = 0;
+            }
+            // Fast path: compress full 64-byte blocks directly from `input`
+            // without copying into `self.block`, leaving at least 1 byte for
+            // the final buffered block.
+            if self.block_len == 0 && input.len() > BLOCK_LEN {
+                while input.len() > BLOCK_LEN {
+                    let (head, tail) = input.split_at(BLOCK_LEN);
+                    let block: &[u8; BLOCK_LEN] = head.try_into().expect("64-byte block");
+                    let block_words = words_from_le_block(block);
+                    self.chaining_value = first_8_words(compress_simd(
+                        &self.chaining_value,
+                        &block_words,
+                        self.chunk_counter,
+                        BLOCK_LEN as u32,
+                        self.flags | self.start_flag(),
+                    ));
+                    self.blocks_compressed += 1;
+                    input = tail;
+                }
             }
             let want = BLOCK_LEN - self.block_len as usize;
             let take = want.min(input.len());
@@ -281,9 +540,12 @@ impl ChunkState {
     }
 
     fn output(&self) -> Output {
+        let mut block = [0u8; BLOCK_LEN];
+        let len = self.block_len as usize;
+        block[..len].copy_from_slice(&self.block[..len]);
         Output {
             input_chaining_value: self.chaining_value,
-            block_words: words_from_le_block(&self.block),
+            block_words: words_from_le_block(&block),
             counter: self.chunk_counter,
             block_len: u32::from(self.block_len),
             flags: self.flags | self.start_flag() | CHUNK_END,
@@ -407,20 +669,75 @@ impl Hasher {
     /// Absorb `input`; splitting input across calls at any byte boundaries
     /// yields the same digest as a single call.
     pub fn update(&mut self, mut input: &[u8]) -> &mut Hasher {
-        while !input.is_empty() {
-            // A completed chunk is folded into the tree only once more input
-            // arrives, so the final chunk always stays current for ROOT
-            // finalization.
+        if input.is_empty() {
+            return self;
+        }
+        // Finish any partially filled (or previously completed) current chunk
+        // first, preserving the rule that a completed chunk is folded into the
+        // tree only when strictly more input remains.
+        if self.chunk_state.len() > 0 {
             if self.chunk_state.len() == CHUNK_LEN {
                 let chunk_cv = self.chunk_state.output().chaining_value();
                 let total_chunks = self.chunk_state.chunk_counter + 1;
                 self.add_chunk_chaining_value(chunk_cv, total_chunks);
                 self.chunk_state = ChunkState::new(&self.key_words, total_chunks, self.flags);
+            } else {
+                let want = CHUNK_LEN - self.chunk_state.len();
+                let take = want.min(input.len());
+                self.chunk_state.update(&input[..take]);
+                input = &input[take..];
+                if input.is_empty() {
+                    return self;
+                }
+                let chunk_cv = self.chunk_state.output().chaining_value();
+                let total_chunks = self.chunk_state.chunk_counter + 1;
+                self.add_chunk_chaining_value(chunk_cv, total_chunks);
+                self.chunk_state = ChunkState::new(&self.key_words, total_chunks, self.flags);
             }
-            let want = CHUNK_LEN - self.chunk_state.len();
-            let take = want.min(input.len());
-            self.chunk_state.update(&input[..take]);
-            input = &input[take..];
+        }
+
+        // `self.chunk_state` is now empty and `input` is non-empty. Compress
+        // complete non-final chunks in 8-way (AVX2), 4-way (SSE2/NEON/WASM128),
+        // and 1-way batches, strictly leaving at least 1 trailing byte for
+        // `self.chunk_state` so ROOT finalization stays exact.
+        #[cfg(target_feature = "avx2")]
+        while input.len() > 8 * CHUNK_LEN {
+            let (batch, rest) = input.split_at(8 * CHUNK_LEN);
+            let base_counter = self.chunk_state.chunk_counter;
+            let cvs = compress_chunks::<8>(batch, &self.key_words, base_counter, self.flags);
+            for (lane, cv) in cvs.into_iter().enumerate() {
+                self.add_chunk_chaining_value(cv, base_counter + lane as u64 + 1);
+            }
+            self.chunk_state = ChunkState::new(&self.key_words, base_counter + 8, self.flags);
+            input = rest;
+        }
+        while input.len() > 4 * CHUNK_LEN {
+            let (batch, rest) = input.split_at(4 * CHUNK_LEN);
+            let base_counter = self.chunk_state.chunk_counter;
+            let cvs = compress_chunks::<4>(batch, &self.key_words, base_counter, self.flags);
+            for (lane, cv) in cvs.into_iter().enumerate() {
+                self.add_chunk_chaining_value(cv, base_counter + lane as u64 + 1);
+            }
+            self.chunk_state = ChunkState::new(&self.key_words, base_counter + 4, self.flags);
+            input = rest;
+        }
+        while input.len() > CHUNK_LEN {
+            let (chunk_slice, rest) = input.split_at(CHUNK_LEN);
+            let chunk: &[u8; CHUNK_LEN] = chunk_slice.try_into().expect("1024-byte chunk");
+            let total_chunks = self.chunk_state.chunk_counter + 1;
+            let chunk_cv = compress_single_chunk(
+                chunk,
+                &self.key_words,
+                self.chunk_state.chunk_counter,
+                self.flags,
+            );
+            self.add_chunk_chaining_value(chunk_cv, total_chunks);
+            self.chunk_state = ChunkState::new(&self.key_words, total_chunks, self.flags);
+            input = rest;
+        }
+
+        if !input.is_empty() {
+            self.chunk_state.update(input);
         }
         self
     }
@@ -473,7 +790,7 @@ pub fn hash(input: &[u8]) -> [u8; OUT_LEN] {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hasher, KEY_LEN, OUT_LEN, hash};
+    use super::{CHUNK_LEN, ChunkState, Hasher, KEY_LEN, OUT_LEN, hash};
 
     /// Key and context constants from the official test-vector JSON header
     /// (mirrored in the fixture's `# provenance:` lines).
@@ -962,5 +1279,123 @@ mod tests {
             h.finalize_xof(&mut short);
             assert_eq!(short[..], long[..prefix_len], "xof prefix {prefix_len}");
         }
+    }
+
+    #[test]
+    fn multi_lane_matches_byte_by_byte_reference_across_chunk_and_lane_boundaries() {
+        let mut lengths = Vec::new();
+        for &(lo, hi) in &[
+            (0usize, 132usize),
+            (1020, 1028),
+            (2044, 2052),
+            (4092, 4102),
+            (8188, 8198),
+            (12284, 12294),
+            (16380, 16390),
+            (24572, 24582),
+            (65532, 65540),
+        ] {
+            lengths.extend(lo..=hi);
+        }
+
+        for len in lengths {
+            let input = test_input(len);
+
+            // Reference: 1-byte updates never trigger the 1x/4x/8x batch paths
+            // or the direct full-block `ChunkState` path.
+            let mut ref_hash = Hasher::new();
+            for &b in &input {
+                ref_hash.update(&[b]);
+            }
+            let expected = ref_hash.finalize();
+
+            // One-shot hits 8x, 4x, 1x, and direct full-block paths.
+            assert_eq!(hash(&input), expected, "one-shot mismatch at len {len}");
+
+            // Unaligned prefix + big batch + tail exercises partial-chunk flush
+            // directly into unaligned 8x/4x/1x chunk counters.
+            let split_a = (len / 7).min(313);
+            let split_b = split_a + ((len - split_a) * 5 / 6);
+            let mut streamed = Hasher::new();
+            streamed.update(&input[..split_a]);
+            // Intermediate finalize must not disturb subsequent updates.
+            let _ = streamed.finalize();
+            streamed.update(&input[split_a..split_b]);
+            streamed.update(&input[split_b..]);
+            assert_eq!(
+                streamed.finalize(),
+                expected,
+                "unaligned streamed mismatch at len {len}"
+            );
+        }
+
+        // Also check keyed_hash and derive_key across > 8 chunks + unaligned split.
+        let large = test_input(20_000);
+        let mut ref_keyed = Hasher::new_keyed(TEST_KEY);
+        let mut ref_derived = Hasher::new_derive_key(TEST_CONTEXT);
+        for &b in &large {
+            ref_keyed.update(&[b]);
+            ref_derived.update(&[b]);
+        }
+        let mut fast_keyed = Hasher::new_keyed(TEST_KEY);
+        fast_keyed.update(&large);
+        assert_eq!(fast_keyed.finalize(), ref_keyed.finalize());
+
+        let mut fast_derived = Hasher::new_derive_key(TEST_CONTEXT);
+        fast_derived.update(&large[..77]);
+        fast_derived.update(&large[77..]);
+        assert_eq!(fast_derived.finalize(), ref_derived.finalize());
+    }
+
+    #[test]
+    fn multi_lane_matches_scalar_chunk_loop_and_reports_throughput() {
+        fn scalar_hash(mut input: &[u8]) -> [u8; OUT_LEN] {
+            let mut h = Hasher::new();
+            while !input.is_empty() {
+                if h.chunk_state.len() == CHUNK_LEN {
+                    let chunk_cv = h.chunk_state.output().chaining_value();
+                    let total_chunks = h.chunk_state.chunk_counter + 1;
+                    h.add_chunk_chaining_value(chunk_cv, total_chunks);
+                    h.chunk_state = ChunkState::new(&h.key_words, total_chunks, h.flags);
+                }
+                let want = CHUNK_LEN - h.chunk_state.len();
+                let take = want.min(input.len());
+                h.chunk_state.update(&input[..take]);
+                input = &input[take..];
+            }
+            h.finalize()
+        }
+
+        let buf = test_input(256 * 1024);
+        let rounds = if cfg!(debug_assertions) {
+            1usize
+        } else {
+            64usize
+        };
+
+        let t0 = std::time::Instant::now();
+        let mut scalar_out = [0u8; OUT_LEN];
+        for _ in 0..rounds {
+            scalar_out = std::hint::black_box(scalar_hash(std::hint::black_box(&buf)));
+        }
+        let scalar_dt = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let mut fast_out = [0u8; OUT_LEN];
+        for _ in 0..rounds {
+            fast_out = std::hint::black_box(hash(std::hint::black_box(&buf)));
+        }
+        let fast_dt = t1.elapsed();
+
+        assert_eq!(fast_out, scalar_out);
+        let total_mb = (buf.len() * rounds) as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "blake3 ({total_mb:.1} MiB, rounds={rounds}): scalar={:.2} MB/s ({:?}) multi_lane={:.2} MB/s ({:?}) speedup={:.2}x",
+            total_mb / scalar_dt.as_secs_f64().max(1e-9),
+            scalar_dt,
+            total_mb / fast_dt.as_secs_f64().max(1e-9),
+            fast_dt,
+            scalar_dt.as_secs_f64() / fast_dt.as_secs_f64().max(1e-9),
+        );
     }
 }

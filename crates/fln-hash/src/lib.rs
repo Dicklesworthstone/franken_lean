@@ -23,6 +23,7 @@
 //! the registry law above.
 
 #![forbid(unsafe_code)]
+#![feature(portable_simd)]
 
 pub(crate) mod blake3;
 pub mod canon;
