@@ -65,6 +65,9 @@ mod ir;
 mod journal;
 pub(in crate::source_check) use ir::{Limits as ParserIrLimits, compile_module_parser_ir};
 pub(in crate::source_check) use journal::artifacts::{artifact_export, supports_artifact_journal};
+pub(in crate::source_check) use journal::name as journal_name;
+#[cfg(test)]
+pub(in crate::source_check) use journal::publish_module;
 mod quotation_scope;
 use quotation_scope::preresolve;
 

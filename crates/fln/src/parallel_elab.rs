@@ -130,16 +130,41 @@ fn uses_declaration_only_path(syntax: &Syntax) -> bool {
     ) {
         return false;
     }
+    // Track the declared identifier from `declId` so self-recursive definitions
+    // stay on the ordered source door (which handles recursion/auxiliary lemmas)
+    // instead of forming a self-dependency in `DataflowGraph`.
+    let mut declared_name: Option<&Name> = None;
     let mut pending = vec![(definition, false)];
     while let Some((node, in_decl_id)) = pending.pop() {
         match node {
             Syntax::Ident {
                 val, preresolved, ..
-            } if !preresolved.is_empty() || (in_decl_id && !val.parent().is_anonymous()) => {
-                return false;
+            } => {
+                if !preresolved.is_empty() {
+                    return false;
+                }
+                if in_decl_id {
+                    if !val.parent().is_anonymous() {
+                        return false;
+                    }
+                    if !val.is_anonymous() && declared_name.is_none() {
+                        declared_name = Some(val);
+                    }
+                } else if declared_name.is_some_and(|declared| val == declared) {
+                    return false;
+                }
             }
             Syntax::Node { kind, args, .. } => {
                 let kind_name = kind.to_display_string();
+                if kind_name == "Lean.Parser.Term.letConfig"
+                    && !matches!(
+                        args.as_slice(),
+                        [Syntax::Node { kind: inner, args: inner_args, .. }]
+                            if inner.to_display_string() == "null" && inner_args.is_empty()
+                    )
+                {
+                    return false;
+                }
                 if !matches!(
                     kind_name.as_str(),
                     "null"
@@ -147,6 +172,9 @@ fn uses_declaration_only_path(syntax: &Syntax) -> bool {
                         | "str"
                         | "char"
                         | "scientific"
+                        | "fieldIdx"
+                        | "hygieneInfo"
+                        | "Lean.binderIdent"
                         | "Lean.Parser.Command.definition"
                         | "Lean.Parser.Command.theorem"
                         | "Lean.Parser.Command.declId"
@@ -157,10 +185,25 @@ fn uses_declaration_only_path(syntax: &Syntax) -> bool {
                         | "Lean.Parser.Term.explicitBinder"
                         | "Lean.Parser.Term.implicitBinder"
                         | "Lean.Parser.Term.strictImplicitBinder"
+                        | "Lean.Parser.Term.instBinder"
                         | "Lean.Parser.Term.app"
                         | "Lean.Parser.Term.paren"
+                        | "Lean.Parser.Term.hygienicLParen"
                         | "Lean.Parser.Term.typeAscription"
                         | "Lean.Parser.Term.arrow"
+                        | "Lean.Parser.Term.depArrow"
+                        | "Lean.Parser.Term.forall"
+                        | "Lean.Parser.Term.fun"
+                        | "Lean.Parser.Term.basicFun"
+                        | "Lean.Parser.Term.funBinder"
+                        | "Lean.Parser.Term.let"
+                        | "Lean.Parser.Term.letConfig"
+                        | "Lean.Parser.Term.letDecl"
+                        | "Lean.Parser.Term.letIdDecl"
+                        | "Lean.Parser.Term.letId"
+                        | "Lean.Parser.Term.proj"
+                        | "Lean.Parser.Term.tuple"
+                        | "Lean.Parser.Term.anonymousCtor"
                         | "Lean.Parser.Term.type"
                         | "Lean.Parser.Term.prop"
                         | "Lean.Parser.Term.hole"
@@ -193,10 +236,12 @@ fn uses_declaration_only_path(syntax: &Syntax) -> bool {
                     return false;
                 }
                 let child_in_decl_id = in_decl_id || kind_name == "Lean.Parser.Command.declId";
-                pending.extend(args.iter().map(|arg| (arg, child_in_decl_id)));
+                // Push in reverse so `declId` (the first child) is visited before
+                // signatures and bodies, ensuring `declared_name` is set first.
+                pending.extend(args.iter().rev().map(|arg| (arg, child_in_decl_id)));
             }
             Syntax::Missing => return false,
-            Syntax::Atom { .. } | Syntax::Ident { .. } => {}
+            Syntax::Atom { .. } => {}
         }
     }
     true
@@ -264,13 +309,13 @@ fn collect_syntax_identifiers(root: &Syntax) -> Vec<Name> {
     let mut names = Vec::new();
     while let Some(node) = stack.pop() {
         match node {
-            Syntax::Ident { val, .. } => names.push(val.clone()),
+            Syntax::Ident { val, .. } if !val.is_anonymous() => names.push(val.clone()),
             Syntax::Node { args, .. } => {
                 for child in args.iter().rev() {
                     stack.push(child);
                 }
             }
-            Syntax::Atom { .. } | Syntax::Missing => {}
+            Syntax::Ident { .. } | Syntax::Atom { .. } | Syntax::Missing => {}
         }
     }
     names
@@ -570,11 +615,17 @@ pub(crate) fn check_source_definitions_parallel_with_declarations(
         Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
     };
 
-    // Even a plain definition freezes source equation policy. The scheduler
-    // never treats a journal as admission authority: install it only after the
-    // entire declaration batch has crossed both checkers.
+    // Even a plain definition records default source reducibility and freezes
+    // source equation policy. The scheduler never treats a journal as admission
+    // authority: install both only after the entire declaration batch has
+    // crossed both checkers, in canonical declaration order.
     let mut result_engine = batch.engine;
     for (index, declaration) in declarations.iter().enumerate() {
+        crate::source_records::register_source_reducibility(&mut result_engine, declaration, false)
+            .map_err(|error| ParallelElabError::Source {
+                index,
+                error: Box::new(error),
+            })?;
         result_engine = match source_outcome(result_engine.freeze_source_equation_policy(
             declaration,
             &engine.base_source_scope(),

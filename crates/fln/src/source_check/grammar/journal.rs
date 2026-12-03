@@ -19,7 +19,7 @@ const MAX_ROWS: usize = 4096;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ROW_BYTES: usize = 4 * 1024 * 1024;
 
-fn name() -> Name {
+pub(in crate::source_check) fn name() -> Name {
     // Keep the extension identity stable: the payload version rejects stale
     // journals rather than silently ignoring an older extension's syntax.
     Name::from_components(["FrankenLean", "sourceGrammar", "v1"])
@@ -311,7 +311,7 @@ pub(super) fn publish(
 /// Only the source driver can certify that every generated companion in this
 /// module is checked parser data. A local declaration keeps the native journal
 /// usable, but prevents physical publication until its companions are emitted.
-pub(super) fn publish_module(
+pub(in crate::source_check) fn publish_module(
     environment: &Environment,
     module: &NativeSyntaxModule,
     sources: &BTreeMap<Name, Arc<[u8]>>,

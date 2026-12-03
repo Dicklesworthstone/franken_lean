@@ -279,3 +279,43 @@ fn an_unparseable_module_is_refused_before_its_imports_are_resolved() {
     );
     assert!(!package.output_dir().exists());
 }
+
+#[test]
+fn lake_build_jobs_produces_byte_identical_olean_artifacts() {
+    let mut artifacts_by_jobs = Vec::new();
+    for jobs in ["1", "4", "8"] {
+        let package = Package::new("ParLib");
+        package.write(
+            "ParLib/Base.lean",
+            "prelude\n\
+             inductive Nat where | zero | succ (n : Nat)\n\
+             def a : Nat := Nat.zero\n\
+             def b : Nat := Nat.succ a\n\
+             def c (x : Nat) : Nat := Nat.succ x\n\
+             def d : Nat := c b\n",
+        );
+        package.write(
+            "ParLib/Main.lean",
+            "prelude\nimport ParLib.Base\n\
+             def e : Nat := c d\n\
+             def f : Nat := c e\n",
+        );
+        success(
+            package.build_with(&["--jobs", jobs], &["+ParLib.Main:olean"], None),
+            2,
+            2,
+            0,
+            0,
+        );
+        artifacts_by_jobs.push((
+            jobs,
+            package.artifact("ParLib.Base"),
+            package.artifact("ParLib.Main"),
+        ));
+    }
+    let (_, base_1, main_1) = &artifacts_by_jobs[0];
+    for (jobs, base_n, main_n) in &artifacts_by_jobs[1..] {
+        assert_eq!(base_n, base_1, "ParLib.Base differed at --jobs {jobs}");
+        assert_eq!(main_n, main_1, "ParLib.Main differed at --jobs {jobs}");
+    }
+}

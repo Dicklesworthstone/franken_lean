@@ -18,6 +18,7 @@ pub use local_functions::SourceDeclarationAdmission;
 
 pub(crate) use elaboration::{
     apply_admission_effects, apply_batch_effects, apply_execution_effects,
+    register_source_reducibility,
 };
 
 /// A candidate publication held off to the side until both module worlds and

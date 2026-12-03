@@ -884,7 +884,9 @@ fn compile(
     let admission = fln::EngineAdmissionLimits::new(fln::Budget::for_stack_bytes(
         SOURCE_RUN_KERNEL_STACK_BYTES,
     ));
-    let limits = SourceModuleCheckLimits::new(fln::SourceCheckLimits::new(admission));
+    let limits = SourceModuleCheckLimits::new(
+        fln::SourceCheckLimits::new(admission).with_worker_threads(jobs.get()),
+    );
     let mut artifact_bytes = 0usize;
     for entry in facets.entries {
         if cancellation.is_some_and(fln::CancellationProbe::is_cancelled) {

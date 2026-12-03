@@ -246,3 +246,86 @@ fn source_effect_failure_does_not_publish_earlier_declarations_or_journals() {
         );
     }
 }
+
+#[test]
+fn pure_parens_fun_let_forall_and_tuples_enter_dataflow_and_match_ordinary_admission() {
+    let base = seeded_engine();
+    let limits = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
+    let mut options = KVMap::new();
+    options.insert(
+        Name::from_components(["backward", "eqns", "nonrecursive"]),
+        fln_core::options::DataValue::OfBool(false),
+    );
+    let engine = base
+        .check_source_files(
+            &[b"structure Pair where\n  fst : Nat\n  snd : Nat\n".as_slice()],
+            &options,
+            fln::SourceCheckLimits::new(limits),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .engine;
+    let sources: [&[u8]; 7] = [
+        b"def paren_calc (x : Nat) : Nat := (x + 1) * 2",
+        b"def lam_add : Nat -> Nat := fun x => x + 3",
+        b"def let_calc (x : Nat) : Nat := let y : Nat := x + 1; y + y",
+        b"def dep_fn : (x : Nat) -> Nat := fun x => paren_calc x",
+        b"def pair_val : Pair := \xe2\x9f\xa8paren_calc 2, lam_add 4\xe2\x9f\xa9",
+        b"def pair_first : Nat := pair_val.1",
+        b"theorem forall_refl : forall x : Nat, x = x := fun x => Eq.refl x",
+    ];
+    let mut ordinary = engine.clone();
+    for source in sources {
+        ordinary = ordinary
+            .admit_source_declaration(source, &options, limits)
+            .unwrap_or_else(|error| panic!("{}: {error:?}", String::from_utf8_lossy(source)))
+            .into_complete()
+            .expect("ordinary source admission completes")
+            .engine;
+    }
+    let expected_root = ordinary.logical_root(&options);
+    for threads in [1, 8, 32] {
+        let result =
+            check_source_definitions_parallel(&engine, &sources, &options, threads, limits)
+                .unwrap_or_else(|error| panic!("threads={threads}: {error:?}"))
+                .into_complete()
+                .expect("dataflow batch completes");
+        assert_eq!(
+            result.strategy,
+            ParallelSourceStrategy::Dataflow,
+            "pure term batch should execute on Dataflow at threads={threads}"
+        );
+        assert_eq!(result.result_logical_root, expected_root);
+        assert_eq!(result.committed_order.len(), sources.len());
+    }
+}
+
+#[test]
+fn self_recursive_and_let_rec_definitions_stay_on_source_order() {
+    let engine = seeded_engine();
+    let limits = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
+    let options = KVMap::new();
+    let sources: [&[u8]; 2] = [
+        b"def base : Nat := 3",
+        b"def countdown (n : Nat) : Nat := match n with | 0 => base | k + 1 => countdown k",
+    ];
+    let mut ordinary = engine.clone();
+    for source in sources {
+        ordinary = ordinary
+            .admit_source_declaration(source, &options, limits)
+            .unwrap()
+            .into_complete()
+            .unwrap()
+            .engine;
+    }
+    for threads in [1, 8] {
+        let result =
+            check_source_definitions_parallel(&engine, &sources, &options, threads, limits)
+                .unwrap()
+                .into_complete()
+                .unwrap();
+        assert_eq!(result.strategy, ParallelSourceStrategy::SourceOrder);
+        assert_eq!(result.result_logical_root, ordinary.logical_root(&options));
+    }
+}

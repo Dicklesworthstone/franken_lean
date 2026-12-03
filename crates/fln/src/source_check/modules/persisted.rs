@@ -382,7 +382,8 @@ fn read_extensions(
             checkpoint,
             provenance,
         };
-        if !super::replay::supports_artifact_extension(&descriptor) {
+        let is_grammar = descriptor.name == super::super::grammar::journal_name();
+        if !is_grammar && !super::replay::supports_artifact_extension(&descriptor) {
             return Err(ModuleRecordRefusal::Extension);
         }
         let rows = usize::try_from(reader.u32()?)
@@ -394,6 +395,15 @@ fn read_extensions(
         let mut entries = Vec::with_capacity(rows);
         for _ in 0..rows {
             entries.push(reader.bytes32()?.to_vec());
+        }
+        if is_grammar
+            && !super::super::grammar::supports_artifact_journal(
+                &descriptor,
+                entries.iter().map(Vec::as_slice),
+            )
+            .unwrap_or(false)
+        {
+            return Err(ModuleRecordRefusal::Extension);
         }
         extensions.push(RecordedExtension {
             descriptor,
@@ -488,6 +498,7 @@ impl SourceModuleRecord {
             fln_elab::delaborator_tags::source_journal_name(),
             fln_elab::delaborator_tags::coercions::journal_name(),
             fln_elab::source::scope::simp::export::journal_name(),
+            fln_elab::source::scope::simp::named::journal_name(),
             fln_elab::source::scope::simp::defeq::journal_name(),
             fln_elab::source::scope::simp::equations::journal_name(),
             fln_elab::macro_inline::journal_name(),
@@ -496,6 +507,7 @@ impl SourceModuleRecord {
             fln_elab::externs::journal_name(),
             fln_elab::records::imported::export::journal_name(),
             fln_elab::source::equation_theorems::journal::journal_name(),
+            super::super::grammar::journal_name(),
         ]
         .map(|name| {
             let bytes = name.to_canonical_bytes();
@@ -1167,6 +1179,153 @@ mod tests {
             assert_eq!(rules.len(), 1);
             assert_eq!(rules[0].declaration, n(rule));
         }
+    }
+
+    #[test]
+    fn named_simp_journals_survive_a_fresh_persisted_build_session() {
+        let graph = [
+            (
+                "Base",
+                "prelude\n\
+                 inductive Eq.{u} {A : Sort u} : A -> A -> Prop where | refl (a : A) : Eq a a\n\
+                 def wrap.{u} {A : Sort u} (x : A) : A := x\n\
+                 @[method_specs_simp] theorem unwrap.{u} {A : Sort u} (x : A) : wrap x = x := by rfl\n\
+                 attribute [irreducible] wrap",
+            ),
+            (
+                "Main",
+                "prelude\nimport Base\n\
+                 theorem use.{u} {A : Sort u} (x : A) : wrap (wrap x) = x := by simp only [method_specs_simp]",
+            ),
+        ];
+        let store = Memory::default();
+        let identity = checker(b"named-simp-journal-replay");
+        let run = || {
+            compile(&store, identity, fln_core::mode::Mode::DEFAULT, &graph)
+                .unwrap()
+                .into_complete()
+                .unwrap()
+        };
+        let cold = run();
+        assert_eq!((cold.elaborated_modules, cold.persisted_modules), (2, 0));
+        let warm = run();
+        assert_eq!(
+            (warm.elaborated_modules, warm.persisted_modules),
+            (0, 2),
+            "{:?}",
+            rows(&warm)
+        );
+        assert_eq!(products(&warm), products(&cold));
+        assert_eq!(
+            warm.checked.checked.result_logical_root,
+            cold.checked.checked.result_logical_root
+        );
+    }
+
+    #[test]
+    fn source_grammar_journal_validation_in_persisted_records_matches_replay() {
+        let graph = [(
+            "Main",
+            "prelude\ndef identity.{u} {A : Sort u} (x : A) : A := x\n",
+        )];
+        let store = Memory::default();
+        let identity = checker(b"grammar-journal-parse");
+        let cold = compile(&store, identity, fln_core::mode::Mode::DEFAULT, &graph)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let main_key = key_of(&cold, "Main");
+        let original_bytes = store.0.borrow()[&main_key].clone();
+        let original =
+            SourceModuleRecord::parse(&original_bytes, main_key, identity, &n("Main")).unwrap();
+
+        // Build a valid complete-module parser journal entry directly via the
+        // grammar journal publisher so this test cannot drift from the wire codec.
+        let mut syntax_module = fln_parse::extensions::NativeSyntaxModule::default();
+        syntax_module
+            .declarations
+            .push(Arc::new(fln_parse::extensions::SyntaxDecl {
+                module: n("Main"),
+                decl: Name::from_components(["Main", "atomParser"]),
+                category: Some(Name::from_components(["term"])),
+                scope: None,
+                leading: true,
+                priority: 37,
+                descr: fln_parse::extensions::Descr::Node {
+                    kind: Name::from_components(["Main", "atomParser"]),
+                    prec: 37,
+                    body: Box::new(fln_parse::extensions::Descr::Symbol("atom%".into())),
+                },
+            }));
+        let published = super::super::grammar::publish_module(
+            cold.checked.checked.engine.environment(),
+            &syntax_module,
+            &std::collections::BTreeMap::new(),
+            true,
+            true,
+        )
+        .unwrap();
+        let state = published
+            .extension(&super::super::grammar::journal_name())
+            .expect("published grammar journal");
+        let valid_entries: Vec<Vec<u8>> = state
+            .entries()
+            .map(|entry| entry.payload.to_vec())
+            .collect();
+        let with_grammar = SourceModuleRecord {
+            extensions: vec![RecordedExtension {
+                descriptor: state.descriptor.clone(),
+                entries: valid_entries.clone(),
+            }],
+            ..original.clone()
+        };
+        let parsed =
+            SourceModuleRecord::parse(&with_grammar.to_bytes(), main_key, identity, &n("Main"))
+                .expect("valid complete-module source grammar journal must parse");
+        assert_eq!(parsed.extensions, with_grammar.extensions);
+
+        // Negative controls: corrupted payload, empty rows, and wrong descriptor
+        // must all be refused with `ModuleRecordRefusal::Extension`.
+        let mut corrupted_entries = valid_entries.clone();
+        corrupted_entries[0][0] ^= 0xff;
+        let corrupted = SourceModuleRecord {
+            extensions: vec![RecordedExtension {
+                descriptor: state.descriptor.clone(),
+                entries: corrupted_entries,
+            }],
+            ..original.clone()
+        };
+        assert_eq!(
+            SourceModuleRecord::parse(&corrupted.to_bytes(), main_key, identity, &n("Main")),
+            Err(ModuleRecordRefusal::Extension)
+        );
+
+        let empty = SourceModuleRecord {
+            extensions: vec![RecordedExtension {
+                descriptor: state.descriptor.clone(),
+                entries: Vec::new(),
+            }],
+            ..original.clone()
+        };
+        assert_eq!(
+            SourceModuleRecord::parse(&empty.to_bytes(), main_key, identity, &n("Main")),
+            Err(ModuleRecordRefusal::Extension)
+        );
+
+        let wrong_descriptor = SourceModuleRecord {
+            extensions: vec![RecordedExtension {
+                descriptor: ExtensionDescriptor {
+                    provenance: PayloadProvenance::Opaque,
+                    ..state.descriptor.clone()
+                },
+                entries: valid_entries,
+            }],
+            ..original
+        };
+        assert_eq!(
+            SourceModuleRecord::parse(&wrong_descriptor.to_bytes(), main_key, identity, &n("Main")),
+            Err(ModuleRecordRefusal::Extension)
+        );
     }
 
     #[test]

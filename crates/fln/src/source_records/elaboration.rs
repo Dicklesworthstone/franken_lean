@@ -14,7 +14,7 @@ fn has_source_reducibility(declaration: &Declaration, is_instance: bool) -> bool
 /// implicit-reducibility effect instead of acquiring an ordinary default.
 /// An imported definition's hints alone must not authorize a consumer to infer
 /// either status.
-fn register_source_reducibility(
+pub(crate) fn register_source_reducibility(
     engine: &mut Engine,
     declaration: &Declaration,
     is_instance: bool,
