@@ -60,6 +60,11 @@ pub const SCHEMA_OLEAN_CAPSULE: SchemaId = SchemaId {
     version: 1,
 };
 
+/// Canonical schema of the machine-readable JSON verdict emitted by
+/// [`Verdict::to_json`], [`verify_flnpack_capsule_json`], and
+/// [`verify_olean_parts_json`].
+pub const SCHEMA_WASM_JUDGE_VERDICT: &str = "fln.wasm-judge-verdict/1";
+
 /// A sealed proof capsule ready for verification.
 #[derive(Debug, Clone)]
 pub struct SealedCapsule {
@@ -169,6 +174,146 @@ impl fmt::Display for Verdict {
             Self::Malformed(error) => write!(f, "malformed capsule: {error}"),
         }
     }
+}
+
+impl Verdict {
+    /// Returns `true` strictly when every declaration in the capsule was
+    /// independently accepted. `Inconclusive` and `Malformed` are never
+    /// promoted to acceptance (FL-INV-07).
+    pub const fn is_accepted(&self) -> bool {
+        matches!(self, Self::Accepted { .. })
+    }
+
+    /// Stable machine-readable verdict class.
+    pub const fn status(&self) -> &'static str {
+        match self {
+            Self::Accepted { .. } => "accepted",
+            Self::Rejected { .. } => "rejected",
+            Self::Inconclusive { .. } => "inconclusive",
+            Self::Malformed(_) => "malformed",
+        }
+    }
+
+    /// Whether this verdict is a decisive semantic judgment by the independent
+    /// checker (`Accepted` or `Rejected`), as opposed to an inconclusive stop
+    /// or malformed input (FL-INV-07).
+    pub const fn is_authoritative(&self) -> bool {
+        matches!(self, Self::Accepted { .. } | Self::Rejected { .. })
+    }
+
+    /// Deterministic, zero-dependency JSON rendering of this verdict under
+    /// [`SCHEMA_WASM_JUDGE_VERDICT`], bound to [`PIN_TAG`], [`PIN_COMMIT`],
+    /// and [`PINNED_EPOCH`].
+    pub fn to_json(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::with_capacity(256);
+        out.push_str("{\"schema\":");
+        push_json_str(&mut out, SCHEMA_WASM_JUDGE_VERDICT);
+        out.push_str(",\"pin_tag\":");
+        push_json_str(&mut out, PIN_TAG);
+        out.push_str(",\"pin_commit\":");
+        push_json_str(&mut out, PIN_COMMIT);
+        let _ = write!(out, ",\"epoch\":{}", PINNED_EPOCH.get());
+        out.push_str(",\"status\":");
+        push_json_str(&mut out, self.status());
+        let _ = write!(
+            out,
+            ",\"accepted\":{},\"authority\":{}",
+            self.is_accepted(),
+            self.is_authoritative()
+        );
+        match self {
+            Self::Accepted { declarations } => {
+                let _ = write!(out, ",\"declarations\":{declarations}");
+            }
+            Self::Rejected {
+                first_rejection,
+                rejection_count,
+            } => {
+                out.push_str(",\"first_rejection\":");
+                push_json_str(&mut out, &first_rejection.to_display_string());
+                let _ = write!(out, ",\"rejection_count\":{rejection_count}");
+            }
+            Self::Inconclusive {
+                verified_so_far,
+                reason,
+            } => {
+                let _ = write!(out, ",\"verified_so_far\":{verified_so_far},\"reason\":");
+                push_json_str(&mut out, reason);
+            }
+            Self::Malformed(error) => {
+                out.push_str(",\"error_kind\":");
+                push_json_str(&mut out, capsule_error_kind(error));
+                out.push_str(",\"detail\":");
+                push_json_str(&mut out, &error.to_string());
+                match error {
+                    CapsuleError::IntegrityMismatch { expected, observed } => {
+                        out.push_str(",\"expected_hex\":");
+                        push_json_str(&mut out, &hex_bytes(expected));
+                        out.push_str(",\"observed_hex\":");
+                        push_json_str(&mut out, &hex_bytes(observed));
+                    }
+                    CapsuleError::UnsupportedVersion(version) => {
+                        let _ = write!(out, ",\"version\":{version}");
+                    }
+                    CapsuleError::PayloadTooLarge { observed, limit } => {
+                        let _ = write!(out, ",\"observed\":{observed},\"limit\":{limit}");
+                    }
+                    CapsuleError::BadMagic
+                    | CapsuleError::AxiomMismatch
+                    | CapsuleError::Truncated
+                    | CapsuleError::ModuleGraph(_) => {}
+                }
+            }
+        }
+        out.push('}');
+        out
+    }
+}
+
+const fn capsule_error_kind(error: &CapsuleError) -> &'static str {
+    match error {
+        CapsuleError::BadMagic => "bad-magic",
+        CapsuleError::IntegrityMismatch { .. } => "integrity-mismatch",
+        CapsuleError::UnsupportedVersion(_) => "unsupported-version",
+        CapsuleError::PayloadTooLarge { .. } => "payload-too-large",
+        CapsuleError::AxiomMismatch => "axiom-mismatch",
+        CapsuleError::Truncated => "truncated",
+        CapsuleError::ModuleGraph(_) => "module-graph",
+    }
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(DIGITS[usize::from(byte >> 4)] as char);
+        out.push(DIGITS[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
+fn push_json_str(out: &mut String, text: &str) {
+    use std::fmt::Write as _;
+
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 // ---------------------------------------------------------------------------
@@ -713,6 +858,18 @@ pub fn verify_olean_parts(parts: &[&[u8]], budget: VerificationBudget) -> Verdic
     check_constant_stream(&reading.constants, budget)
 }
 
+/// Verify a sealed `.flnpack` capsule and render its deterministic
+/// [`SCHEMA_WASM_JUDGE_VERDICT`] JSON report for WASM/browser hosts.
+pub fn verify_flnpack_capsule_json(archive_bytes: &[u8], budget: VerificationBudget) -> String {
+    verify_flnpack_capsule(archive_bytes, budget).to_json()
+}
+
+/// Verify a standalone `.olean` part chain and render its deterministic
+/// [`SCHEMA_WASM_JUDGE_VERDICT`] JSON report for WASM/browser hosts.
+pub fn verify_olean_parts_json(parts: &[&[u8]], budget: VerificationBudget) -> String {
+    verify_olean_parts(parts, budget).to_json()
+}
+
 /// The profile sorts module names for canonical encoding; that is not their
 /// dependency order. Resolve the independently decoded imports before checking,
 /// then give each module exactly its own transitive import environment.
@@ -1090,5 +1247,73 @@ fn check_constant_stream_in(
 
     Verdict::Accepted {
         declarations: verified,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verdict_json_enforces_fl_inv_07_and_escapes_control_chars() {
+        let accepted = Verdict::Accepted { declarations: 42 };
+        assert!(accepted.is_accepted());
+        assert!(accepted.is_authoritative());
+        let accepted_json = accepted.to_json();
+        assert!(accepted_json.contains("\"schema\":\"fln.wasm-judge-verdict/1\""));
+        assert!(accepted_json.contains("\"pin_tag\":\"v4.32.0\""));
+        assert!(accepted_json.contains("\"status\":\"accepted\""));
+        assert!(accepted_json.contains("\"accepted\":true"));
+        assert!(accepted_json.contains("\"authority\":true"));
+        assert!(accepted_json.contains("\"declarations\":42"));
+
+        let rejected = Verdict::Rejected {
+            first_rejection: Name::from_components(["Evil", "quote\"slash\\n"]),
+            rejection_count: 1,
+        };
+        assert!(!rejected.is_accepted());
+        assert!(rejected.is_authoritative());
+        let rejected_json = rejected.to_json();
+        assert!(rejected_json.contains("\"status\":\"rejected\""));
+        assert!(rejected_json.contains("\"accepted\":false"));
+        assert!(rejected_json.contains("\"authority\":true"));
+        assert!(rejected_json.contains("quote\\\"slash\\\\n"));
+
+        let inconclusive = Verdict::Inconclusive {
+            verified_so_far: 7,
+            reason: "step limit\n\t\x01hit".to_owned(),
+        };
+        assert!(!inconclusive.is_accepted());
+        assert!(!inconclusive.is_authoritative());
+        let inc_json = inconclusive.to_json();
+        assert!(inc_json.contains("\"status\":\"inconclusive\""));
+        assert!(inc_json.contains("\"accepted\":false"));
+        assert!(inc_json.contains("\"authority\":false"));
+        assert!(inc_json.contains("\"verified_so_far\":7"));
+        assert!(inc_json.contains("step limit\\n\\t\\u0001hit"));
+
+        let integrity = Verdict::Malformed(CapsuleError::IntegrityMismatch {
+            expected: [0xab; 32],
+            observed: [0x01; 32],
+        });
+        assert!(!integrity.is_accepted());
+        assert!(!integrity.is_authoritative());
+        let integrity_json = integrity.to_json();
+        assert!(integrity_json.contains("\"error_kind\":\"integrity-mismatch\""));
+        assert!(integrity_json.contains(&format!("\"expected_hex\":\"{}\"", "ab".repeat(32))));
+        assert!(integrity_json.contains(&format!("\"observed_hex\":\"{}\"", "01".repeat(32))));
+
+        let version = Verdict::Malformed(CapsuleError::UnsupportedVersion(9));
+        assert!(version.to_json().contains("\"version\":9"));
+
+        let too_large = Verdict::Malformed(CapsuleError::PayloadTooLarge {
+            observed: 2048,
+            limit: 1024,
+        });
+        assert!(
+            too_large
+                .to_json()
+                .contains("\"observed\":2048,\"limit\":1024")
+        );
     }
 }

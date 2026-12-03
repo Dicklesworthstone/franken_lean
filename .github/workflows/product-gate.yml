@@ -64,7 +64,7 @@ jobs:
         run: |
           channel=$(sed -n 's/^channel = "\([^" ]*\)".*/\1/p' rust-toolchain.toml)
           test -n "$channel"
-          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
           rustc --version
       - name: rustfmt
         # Format only this workspace's members (all 34 crates/tools). `--all`
@@ -78,6 +78,9 @@ jobs:
       - name: clippy (workspace, all targets, warnings denied)
         if: ${{ !cancelled() }}
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: wasm32-unknown-unknown check (fln-wasm)
+        if: ${{ !cancelled() }}
+        run: cargo check --locked --target wasm32-unknown-unknown -p fln-wasm
       - name: install and verify the SUITE.lock Reference for source tests
         id: reference
         if: ${{ !cancelled() }}

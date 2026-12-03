@@ -1619,3 +1619,35 @@ fn checked_import_snapshots_merge_both_sides_of_a_diamond() {
         Verdict::Accepted { declarations: 6 }
     );
 }
+
+#[test]
+fn sealed_capsule_and_standalone_olean_json_reports_match_verdicts() {
+    let base = encode_module(&[simple_axiom("JsonBase.P")], &[], 2);
+    let capsule = seal_modules(&[("JsonBase", &base)]);
+
+    let ok_json = fln_wasm::verify_flnpack_capsule_json(&capsule, VerificationBudget::default());
+    assert!(ok_json.contains("\"schema\":\"fln.wasm-judge-verdict/1\""));
+    assert!(ok_json.contains("\"status\":\"accepted\""));
+    assert!(ok_json.contains("\"accepted\":true"));
+    assert!(ok_json.contains("\"authority\":true"));
+    assert!(ok_json.contains("\"declarations\":1"));
+
+    let olean_json = fln_wasm::verify_olean_parts_json(&[&base], VerificationBudget::default());
+    assert_eq!(olean_json, ok_json);
+
+    let tight = VerificationBudget {
+        max_declarations: 0,
+        ..VerificationBudget::default()
+    };
+    let inc_json = fln_wasm::verify_flnpack_capsule_json(&capsule, tight);
+    assert!(inc_json.contains("\"status\":\"inconclusive\""));
+    assert!(inc_json.contains("\"accepted\":false"));
+    assert!(inc_json.contains("\"authority\":false"));
+
+    let corrupt_json =
+        fln_wasm::verify_flnpack_capsule_json(b"not a capsule", VerificationBudget::default());
+    assert!(corrupt_json.contains("\"status\":\"malformed\""));
+    assert!(corrupt_json.contains("\"accepted\":false"));
+    assert!(corrupt_json.contains("\"authority\":false"));
+    assert!(corrupt_json.contains("\"error_kind\":\"bad-magic\""));
+}
