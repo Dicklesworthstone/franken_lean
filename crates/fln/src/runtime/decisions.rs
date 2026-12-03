@@ -259,6 +259,18 @@ impl Preparation<'_> {
         {
             return Ok(None);
         }
+        self.checked_decision_family()?;
+        Ok(Some(Expr::app(
+            head.clone(),
+            Expr::const_(name("True"), vec![]),
+        )))
+    }
+
+    // Keep the full contract walk off the hot type-probe frame: most callers
+    // are not inspecting Decidable, and allocating cloned ConstantInfo values
+    // inline in `decision_representation` consumed bounded host test stacks.
+    #[inline(never)]
+    fn checked_decision_family(&mut self) -> Result<(), IngressError> {
         if !self.specializations.decision_family_checked {
             // Recognition includes the proof-field aliases and the closed
             // representative. A same-named foreign family cannot acquire this
@@ -275,25 +287,28 @@ impl Preparation<'_> {
                     {
                         for expected in &block.types {
                             self.tick()?;
-                            if self.environment.find(&expected.base.name)
-                                != Some(&ConstantInfo::Induct(expected.clone()))
-                            {
+                            if !matches!(
+                                self.environment.find(&expected.base.name),
+                                Some(ConstantInfo::Induct(actual)) if actual == expected
+                            ) {
                                 return Err(unsupported("noncanonical decision family"));
                             }
                         }
                         for expected in &block.ctors {
                             self.tick()?;
-                            if self.environment.find(&expected.base.name)
-                                != Some(&ConstantInfo::Ctor(expected.clone()))
-                            {
+                            if !matches!(
+                                self.environment.find(&expected.base.name),
+                                Some(ConstantInfo::Ctor(actual)) if actual == expected
+                            ) {
                                 return Err(unsupported("noncanonical decision constructor"));
                             }
                         }
                         for expected in &block.recursors {
                             self.tick()?;
-                            if self.environment.find(&expected.base.name)
-                                != Some(&ConstantInfo::Rec(expected.clone()))
-                            {
+                            if !matches!(
+                                self.environment.find(&expected.base.name),
+                                Some(ConstantInfo::Rec(actual)) if actual == expected
+                            ) {
                                 return Err(unsupported("noncanonical decision recursor"));
                             }
                         }
@@ -315,10 +330,7 @@ impl Preparation<'_> {
             }
             self.specializations.decision_family_checked = true;
         }
-        Ok(Some(Expr::app(
-            head.clone(),
-            Expr::const_(name("True"), vec![]),
-        )))
+        Ok(())
     }
 
     fn checked_equality_decision_contract(
