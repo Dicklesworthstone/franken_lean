@@ -4,6 +4,7 @@ use fln_core::level::Level;
 use fln_core::options::KVMap;
 use fln_env::constants::{AxiomVal, ConstantInfo, ConstantVal};
 
+#[cfg(test)]
 mod projected;
 
 #[test]

@@ -93,9 +93,7 @@ lean_lib "lib-name" where
     // A target without a root field still supplies its own module path.
     for declaration in ["lean_exe \"my-tool\"", "lean_lib \"lib.name\""] {
         let source = format!("import Lake\nopen Lake DSL\npackage p\n{declaration}\n");
-        let error = parse(source.as_bytes())
-            .err()
-            .expect("invalid implicit module root");
+        let error = parse(source.as_bytes()).expect_err("invalid implicit module root");
         assert!(
             error
                 .detail

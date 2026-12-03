@@ -1165,6 +1165,11 @@ mod tests {
         let paths = String::from_utf8(listed.stdout).expect("tracked paths are UTF-8");
         let sources = paths
             .lines()
+            // Third-party registry crates vendored under `vendor/cargo/` for offline
+            // suite builds (checksum-pinned in `ci/CLOSURE_ALLOWLIST.txt`, audited by
+            // `structure-guard` FLN-STRUCT-018/019) are not FrankenLean workspace
+            // sources; every other tracked `.rs` file remains in scope.
+            .filter(|path| !path.starts_with("vendor/cargo/"))
             .filter_map(|path| {
                 std::fs::read_to_string(root.join(path))
                     .ok()

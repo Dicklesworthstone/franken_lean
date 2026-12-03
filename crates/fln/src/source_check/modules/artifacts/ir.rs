@@ -990,5 +990,4 @@ impl SourceModuleArtifact {
 }
 
 #[cfg(test)]
-#[path = "ir/phase_tests.rs"]
 mod phase_tests;

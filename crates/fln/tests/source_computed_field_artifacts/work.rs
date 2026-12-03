@@ -1,5 +1,8 @@
 //! Full computed-field validation charges work it performs, while keeping its
 //! declaration, cached-layout and generated-adapter checks at both boundaries.
+
+#![forbid(unsafe_code)]
+
 use super::*;
 use fln_elab::computed_fields::{self as model, ComputedFieldError};
 use fln_elab::records::RecordBudget;

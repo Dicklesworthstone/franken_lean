@@ -1,4 +1,7 @@
 //! Transparent source aliases retain the already supported exported ABI.
+
+#![forbid(unsafe_code)]
+
 use super::*;
 use fln::imported_ir::{EntryArgument, VerifiedPartition};
 

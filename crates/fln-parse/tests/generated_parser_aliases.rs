@@ -419,7 +419,11 @@ run_cmd do
     assert!(output.stderr.is_empty(), "{directory:?}: {output:?}");
     let expected = String::from_utf8(output.stdout).unwrap();
     let expected: Vec<_> = expected.lines().collect();
-    assert_eq!(expected.len(), ARTIFACT_COMBINATOR_CASES.len(), "{directory:?}");
+    assert_eq!(
+        expected.len(),
+        ARTIFACT_COMBINATOR_CASES.len(),
+        "{directory:?}"
+    );
 
     fn shape(syntax: &Syntax) -> String {
         match syntax {

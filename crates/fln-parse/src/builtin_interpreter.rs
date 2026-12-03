@@ -4154,8 +4154,8 @@ mod tests {
 
     #[test]
     fn parses_vendored_init_prelude_end_to_end() {
-        let prelude_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../vendor/lean4-src/src/Init/Prelude.lean");
+        let prelude_path =
+            fln_core::checked_workspace_root!().join("vendor/lean4-src/src/Init/Prelude.lean");
         if !prelude_path.exists() {
             eprintln!(
                 "SKIP: vendored Init/Prelude.lean absent at {}",

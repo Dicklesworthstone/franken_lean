@@ -55,6 +55,11 @@ jobs:
           persist-credentials: false
       - name: Provision the locked suite dependency
         run: bash scripts/ci/checkout_asupersync.sh
+      - name: reclaim runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
+          df -h /
       - name: install the pinned toolchain
         run: |
           channel=$(sed -n 's/^channel = "\([^" ]*\)".*/\1/p' rust-toolchain.toml)
@@ -62,7 +67,9 @@ jobs:
           rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
           rustc --version
       - name: rustfmt
-        run: cargo fmt --all --check
+        # Format only this workspace's members (all 34 crates/tools). `--all`
+        # descends into the sibling `../asupersync` path dependency.
+        run: cargo fmt --check
       # clippy and the tests run even when an earlier step is red. The job's
       # verdict is unchanged: any red step still fails the gate. What changes is
       # that a formatting red no longer hides the test tally. From 2026-10-13
@@ -120,6 +127,11 @@ jobs:
             "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
       - name: test (workspace, no fail-fast)
         if: ${{ !cancelled() }}
+        env:
+          # Bound parallel rustc/ld jobs on the 4-vCPU / 16 GiB hosted runner
+          # when linking >1,000 integration test binaries, and reclaim clippy's
+          # `.rmeta` cache first so target/ does not starve runner memory/disk.
+          CARGO_BUILD_JOBS: '2'
         # Five tests are skipped here BY NAME, and only these; each name is unique
         # across the workspace, so no filter can drop an unrelated test. They
         # guard the main-tree checkout's own state, not the product, and a CI
@@ -141,6 +153,7 @@ jobs:
         #   as repaired. The tests say so themselves.
         run: |
           set -o pipefail
+          cargo clean
           cargo test --locked --workspace --no-fail-fast -- \
             --skip the_unresolvable_citation_census_matches_the_measured_population \
             --skip real_workspace_policy_report_is_complete_and_read_only \

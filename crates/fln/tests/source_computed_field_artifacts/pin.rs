@@ -1,5 +1,8 @@
 //! The actual Reference produces the same representation and consumes our
 //! metadata and visibility projection. No Reference IR supplies native code.
+
+#![forbid(unsafe_code)]
+
 use super::*;
 use std::path::{Path, PathBuf};
 use std::process::Command;

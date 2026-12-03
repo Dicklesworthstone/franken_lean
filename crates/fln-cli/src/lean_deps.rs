@@ -292,8 +292,8 @@ mod tests {
 
     #[test]
     fn batch_dependency_headers_use_filename_lines_and_keep_per_file_failures() {
-        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../vendor/lean4-src/src/Init/Prelude.lean");
+        let file =
+            fln_core::checked_workspace_root!().join("vendor/lean4-src/src/Init/Prelude.lean");
         let path = file.to_str().unwrap();
         let missing = file.with_extension("missing");
         let argv = [
