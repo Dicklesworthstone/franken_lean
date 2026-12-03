@@ -3569,6 +3569,14 @@ struct InferenceEngine<'a> {
     /// queries of this run (eliminates repeated proof-conversion work on shared
     /// instance diamonds).
     domain_conversions: proof_conversion::DomainEqualityCache,
+    /// Congruence- and transitivity-closed positive equivalence manager persisted
+    /// across `def_eq` and `proof_conversion` calls of this run (mirroring the
+    /// pin's `type_checker::m_eqv_manager`).
+    proof_conv_equiv: proof_conversion::EquivManager,
+    /// Monotonic fresh-local counter shared across all `proof_conversion` calls
+    /// of this run so `_fln_proof_conversion.<N>` names are never reused with
+    /// different binder types while `proof_conv_equiv` retains prior merges.
+    proof_conv_next_local: u64,
     /// Shared argument comparison memo for `def_eq` calls, scoped to `argument_memo_bindings`.
     argument_memo: ArgumentMemo,
     argument_memo_bindings: Vec<FreeBinding>,
@@ -4337,6 +4345,8 @@ impl<'a> InferenceEngine<'a> {
             DefEqOutcome::Equal(_) => {
                 self.domain_conversions
                     .insert(cache_fp, actual, declared, 0);
+                self.proof_conv_equiv
+                    .add_equiv(actual, declared, &mut || (self.cancelled)());
                 Ok(())
             }
             DefEqOutcome::NotEqual { mismatch, .. } => {
@@ -5772,12 +5782,14 @@ impl<'a> InferenceEngine<'a> {
             .ok_or(LeafHalt::Fault(InferenceFault::EmptyWorklist))?;
         let mut budget = self.control.budget;
         budget.max_steps = budget.max_steps.saturating_sub(self.control.progress.steps);
-        match proof_conversion_with(
+        match proof_conversion::proof_conversion_with_equiv(
             actual,
             expected,
             context,
             self.mode,
             budget,
+            &mut self.proof_conv_equiv,
+            &mut self.proof_conv_next_local,
             &mut *self.cancelled,
         ) {
             ProofConversionOutcome::Complete { equal, polls } => {
@@ -5871,6 +5883,8 @@ impl<'a> InferenceEngine<'a> {
             DefEqOutcome::Equal(_) => {
                 if let Some(fp) = cache_fp {
                     self.domain_conversions.insert(fp, actual, expected, 0);
+                    self.proof_conv_equiv
+                        .add_equiv(actual, expected, &mut || (self.cancelled)());
                 }
                 Ok(())
             }
@@ -6368,6 +6382,7 @@ fn infer_policy(
     cancelled: &mut dyn FnMut() -> bool,
 ) -> InferenceOutcome {
     let mut control = Control::new(budget);
+    let max_equiv_nodes = control.budget.max_proof_conversion_memo_nodes;
     let mut engine = Box::new(InferenceEngine {
         allow_proof_conversion,
         reduction: Cow::Borrowed(context.reduction()),
@@ -6392,6 +6407,8 @@ fn infer_policy(
         inferred_types: BoundedInferredTypes::default(),
         structural_inferred: StructuralInferredCache::default(),
         domain_conversions: proof_conversion::DomainEqualityCache::default(),
+        proof_conv_equiv: proof_conversion::EquivManager::new(max_equiv_nodes),
+        proof_conv_next_local: 0,
         argument_memo: ArgumentMemo::default(),
         argument_memo_bindings: Vec::new(),
         const_type_cache: ConstInstCache::default(),

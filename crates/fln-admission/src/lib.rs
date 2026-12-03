@@ -1881,6 +1881,26 @@ pub struct FrontierBase {
     pub closure: std::sync::Arc<BTreeSet<usize>>,
 }
 
+impl FrontierBase {
+    /// Return a base pointing to the same authoritative K1 `Environment` and
+    /// closure, with any cached `checker_environment` projection dropped.
+    ///
+    /// Used both under memory pressure and when saving `FrontierRetryImports`
+    /// so a standby retry handle never pins an inherited multi-GiB projection
+    /// alive after the active worker sheds its own copy.
+    fn without_checker_environment(&self) -> Self {
+        if self.engine.checker_environment.is_none() {
+            return self.clone();
+        }
+        let mut trimmed = (*self.engine).clone();
+        trimmed.checker_environment = None;
+        Self {
+            engine: std::sync::Arc::new(trimmed),
+            closure: std::sync::Arc::clone(&self.closure),
+        }
+    }
+}
+
 /// One module handed to the council, with the accepted modules of its closure.
 pub struct FrontierJob {
     pub index: usize,
@@ -4517,13 +4537,10 @@ impl Admitted {
                         engines.shed_idle_checker_environments(None);
                     }
                     if retry_sample.limit_bytes.is_some_and(|limit| {
-                        retry_sample.rss_bytes >= (limit / 20).saturating_mul(17)
+                        retry_sample.rss_bytes >= (limit / 4).saturating_mul(3)
                     }) && let Some(base) = &mut imports.base
-                        && base.engine.checker_environment.is_some()
                     {
-                        let mut trimmed = (*base.engine).clone();
-                        trimmed.checker_environment = None;
-                        base.engine = std::sync::Arc::new(trimmed);
+                        *base = base.without_checker_environment();
                     }
                     on_event(OleanFrontierEvent::Retrying {
                         position: position[index] + 1,
@@ -4579,7 +4596,7 @@ impl Admitted {
                         sample.rss_bytes >= (limit_bytes / 10).saturating_mul(7)
                     });
                     let critical_pressure = sample.limit_bytes.is_some_and(|limit_bytes| {
-                        sample.rss_bytes >= (limit_bytes / 20).saturating_mul(17)
+                        sample.rss_bytes >= (limit_bytes / 4).saturating_mul(3)
                     });
                     if high_pressure {
                         engines.shed_idle_checker_environments(None);
@@ -4610,13 +4627,8 @@ impl Admitted {
                         }
                     };
                     let mut base = engines.release_indexed(index, &closures, true)?;
-                    if critical_pressure
-                        && let Some(base) = &mut base
-                        && base.engine.checker_environment.is_some()
-                    {
-                        let mut trimmed = (*base.engine).clone();
-                        trimmed.checker_environment = None;
-                        base.engine = std::sync::Arc::new(trimmed);
+                    if critical_pressure && let Some(base) = &mut base {
+                        *base = base.without_checker_environment();
                     }
                     let mut closure: Vec<_> = closures[index]
                         .iter()
@@ -4676,8 +4688,11 @@ impl Admitted {
                         settle(index, &pending_rows, on_event);
                         break;
                     }
+                    // Drop the cached checker projection from the standby retry
+                    // handle so the worker owns the last reference when its base
+                    // has no remaining users and can free those bytes on shed.
                     retry_imports[index] = Some(FrontierRetryImports {
-                        base: base.clone(),
+                        base: base.as_ref().map(FrontierBase::without_checker_environment),
                         closure: closure.clone(),
                     });
                     if job_sender
@@ -5237,9 +5252,9 @@ impl Admitted {
                         let high_pressure = sample.limit_bytes.is_some_and(|limit| {
                             sample.rss_bytes >= (limit / 10).saturating_mul(7)
                         });
-                        let critical_pressure = sample.limit_bytes.is_some_and(|limit| {
-                            sample.rss_bytes >= (limit / 20).saturating_mul(17)
-                        });
+                        let critical_pressure = sample
+                            .limit_bytes
+                            .is_some_and(|limit| sample.rss_bytes >= (limit / 4).saturating_mul(3));
                         if let Some(limit) = sample.limit_bytes
                             && sample.rss_bytes >= (limit / 10).saturating_mul(5)
                         {
@@ -5261,13 +5276,8 @@ impl Admitted {
                             }
                         }
                         let mut base = engines.release_indexed(index, &closures, true)?;
-                        if critical_pressure
-                            && let Some(frontier_base) = &mut base
-                            && frontier_base.engine.checker_environment.is_some()
-                        {
-                            let mut trimmed = (*frontier_base.engine).clone();
-                            trimmed.checker_environment = None;
-                            frontier_base.engine = std::sync::Arc::new(trimmed);
+                        if critical_pressure && let Some(frontier_base) = &mut base {
+                            *frontier_base = frontier_base.without_checker_environment();
                         }
                         let mut closure: Vec<_> = closures[index]
                             .iter()
@@ -5917,10 +5927,23 @@ impl Admitted {
             Ok(engine) => engine,
             Err(error) => return failed(error, closure_delta_bytes, 0),
         };
+        let FrontierJob {
+            position,
+            name,
+            artifact,
+            base,
+            closure,
+            ..
+        } = job;
+        // Release the worker's extra Arc handle to the inherited base engine
+        // before admission begins, so shedding `checker_environment` inside the
+        // declaration loop can actually drop the inherited projection.
+        drop(base);
+        drop(closure);
         let start = engine.environment.clone();
         let mut checker_bytes = 0_u64;
-        match engine.check_decoded_olean_unrooted_measured(
-            job.artifact,
+        match engine.into_check_decoded_olean_unrooted_measured(
+            artifact,
             options,
             limits,
             &mut checker_bytes,
@@ -5952,7 +5975,7 @@ impl Admitted {
                 };
                 let mut engine = checked.engine;
                 let mut imported = (*engine.imported_modules).clone();
-                imported.insert(job.name.clone());
+                imported.insert(name.clone());
                 engine.imported_modules = std::sync::Arc::new(imported);
                 let retained = retain.then(|| FrontierRetained::Checked {
                     closure_digests: checked
@@ -5971,8 +5994,8 @@ impl Admitted {
                     Some((
                         FrontierAccepted {
                             index,
-                            position: job.position,
-                            name: job.name,
+                            position,
+                            name,
                             admitted,
                         },
                         engine,
@@ -6300,6 +6323,21 @@ impl Admitted {
         limits: OleanCheckLimits,
         checker_bytes: &mut u64,
     ) -> Result<Outcome<UnrootedOlean>, OleanCheckError> {
+        self.clone().into_check_decoded_olean_unrooted_measured(
+            decoded,
+            options,
+            limits,
+            checker_bytes,
+        )
+    }
+
+    fn into_check_decoded_olean_unrooted_measured(
+        self,
+        decoded: DecodedOlean,
+        options: &KVMap,
+        limits: OleanCheckLimits,
+        checker_bytes: &mut u64,
+    ) -> Result<Outcome<UnrootedOlean>, OleanCheckError> {
         let plan = plan_olean_declarations(&self.environment, &decoded.constants, limits)?;
         // The checker seat judges each declaration against its own reading of the
         // artifact (bead `franken_lean-z8j.1.14`); without one it has no
@@ -6357,7 +6395,7 @@ impl Admitted {
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             }
             return Ok(Outcome::Complete(UnrootedOlean {
-                engine: self.clone(),
+                engine: self,
                 decoded,
                 declarations: checked,
                 unchanged: true,
@@ -6380,7 +6418,7 @@ impl Admitted {
             declarations.push(unit.declaration.clone());
         }
         let (engine, checkers) = match self
-            .admit_declarations_unrooted_measured(
+            .into_admit_declarations_unrooted_measured(
                 declarations.into_iter(),
                 options,
                 limits.admission,
@@ -6923,7 +6961,26 @@ impl Admitted {
         checker_bytes: &mut u64,
         on_start: Option<&mut dyn FnMut(usize, usize)>,
     ) -> Result<Outcome<(Admitted, Vec<DeclarationPolicyOutcome>)>, EngineAdmissionError> {
-        self.admit_declarations_unrooted_measured_with_hooks(
+        self.clone().into_admit_declarations_unrooted_measured(
+            declarations,
+            options,
+            limits,
+            reading,
+            checker_bytes,
+            on_start,
+        )
+    }
+
+    fn into_admit_declarations_unrooted_measured(
+        self,
+        declarations: impl ExactSizeIterator<Item = Declaration>,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        reading: ReadingCheck<'_>,
+        checker_bytes: &mut u64,
+        on_start: Option<&mut dyn FnMut(usize, usize)>,
+    ) -> Result<Outcome<(Admitted, Vec<DeclarationPolicyOutcome>)>, EngineAdmissionError> {
+        self.into_admit_declarations_unrooted_measured_with_hooks(
             declarations,
             options,
             limits,
@@ -6936,6 +6993,7 @@ impl Admitted {
         )
     }
 
+    #[cfg(test)]
     fn admit_declarations_unrooted_measured_with_hooks(
         &self,
         declarations: impl ExactSizeIterator<Item = Declaration>,
@@ -6943,9 +7001,29 @@ impl Admitted {
         limits: EngineAdmissionLimits,
         reading: ReadingCheck<'_>,
         checker_bytes: &mut u64,
+        hooks: BatchAdmissionHooks<'_>,
+    ) -> Result<Outcome<(Admitted, Vec<DeclarationPolicyOutcome>)>, EngineAdmissionError> {
+        self.clone()
+            .into_admit_declarations_unrooted_measured_with_hooks(
+                declarations,
+                options,
+                limits,
+                reading,
+                checker_bytes,
+                hooks,
+            )
+    }
+
+    fn into_admit_declarations_unrooted_measured_with_hooks(
+        mut self,
+        declarations: impl ExactSizeIterator<Item = Declaration>,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        reading: ReadingCheck<'_>,
+        checker_bytes: &mut u64,
         mut hooks: BatchAdmissionHooks<'_>,
     ) -> Result<Outcome<(Admitted, Vec<DeclarationPolicyOutcome>)>, EngineAdmissionError> {
-        const CHECKER_ENV_SHED_PROBE_BYTES: u64 = 64 * 1024 * 1024;
+        const CHECKER_ENV_SHED_PROBE_BYTES: u64 = 16 * 1024 * 1024;
         let total = declarations.len();
         if total == 0 {
             return Err(EngineAdmissionError::EmptyBatch);
@@ -6957,7 +7035,6 @@ impl Admitted {
                 resource: "declaration batch results",
                 requested: total,
             })?;
-        let mut engine = self.clone();
         let mut batch_bytes = (0_u64, 0_u64);
         let mut peak_checker_bytes = 0_u64;
         let mut retained_bytes_since_rebuild = 0_u64;
@@ -6966,24 +7043,36 @@ impl Admitted {
             if let Some(on_start) = &mut hooks.on_start {
                 on_start(index, total);
             }
-            if engine.checker_environment.is_some()
+            if index == 0 && self.checker_environment.is_some() {
+                let sample = hooks.memory.sample();
+                if sample
+                    .limit_bytes
+                    .is_some_and(|limit| sample.rss_bytes >= (limit / 4).saturating_mul(3))
+                {
+                    self.checker_environment = None;
+                }
+            } else if self.checker_environment.is_some()
                 && (index == 1
-                    || index.is_multiple_of(64)
+                    || index.is_multiple_of(16)
                     || bytes_since_probe >= CHECKER_ENV_SHED_PROBE_BYTES)
             {
                 bytes_since_probe = 0;
                 let sample = hooks.memory.sample();
-                if should_shed_batch_checker_environment(sample, retained_bytes_since_rebuild) {
+                if should_shed_batch_checker_environment(
+                    sample,
+                    retained_bytes_since_rebuild,
+                    batch_bytes.0,
+                ) {
                     peak_checker_bytes =
                         peak_checker_bytes.max(batch_bytes.0.saturating_add(batch_bytes.1));
-                    engine.checker_environment = None;
+                    self.checker_environment = None;
                     batch_bytes.0 = 0;
                     retained_bytes_since_rebuild = 0;
                 }
             }
-            let was_empty = engine.checker_environment.is_none();
+            let was_empty = self.checker_environment.is_none();
             let prev_retained = batch_bytes.0;
-            let admitted = match engine.admit_declaration_unrooted_measured(
+            let admitted = match self.admit_declaration_unrooted_measured(
                 declaration,
                 options,
                 limits,
@@ -7019,7 +7108,7 @@ impl Admitted {
                 retained_bytes_since_rebuild = retained_bytes_since_rebuild.saturating_add(delta);
                 bytes_since_probe = bytes_since_probe.saturating_add(delta);
             }
-            engine = admitted.engine;
+            self = admitted.engine;
             checkers.push(DeclarationPolicyOutcome {
                 checker: admitted.checker,
                 policy_decision: admitted.policy_decision,
@@ -7029,7 +7118,7 @@ impl Admitted {
         *checker_bytes = (*checker_bytes)
             .max(peak_checker_bytes)
             .max(batch_bytes.0.saturating_add(batch_bytes.1));
-        Ok(Outcome::Complete((engine, checkers)))
+        Ok(Outcome::Complete((self, checkers)))
     }
 }
 
@@ -7049,6 +7138,7 @@ struct BatchAdmissionHooks<'a> {
 fn should_shed_batch_checker_environment(
     sample: FrontierMemorySample,
     retained_bytes_since_rebuild: u64,
+    total_retained_bytes: u64,
 ) -> bool {
     let Some(limit) = sample.limit_bytes else {
         return false;
@@ -7056,6 +7146,12 @@ fn should_shed_batch_checker_environment(
     let high_water = (limit / 10).saturating_mul(6);
     if sample.rss_bytes < high_water {
         return false;
+    }
+    if sample.rss_bytes >= (limit / 5).saturating_mul(4) {
+        let emergency_growth = (limit / 256).min(64 * 1024 * 1024);
+        let emergency_retained = (limit / 32).min(512 * 1024 * 1024);
+        return retained_bytes_since_rebuild >= emergency_growth
+            || total_retained_bytes >= emergency_retained;
     }
     let min_growth = if sample.rss_bytes >= (limit / 4).saturating_mul(3) {
         (limit / 64).min(256 * 1024 * 1024)
@@ -10138,12 +10234,14 @@ mod tests {
                 limit_bytes: Some(limit),
             },
             10 * gib,
+            10 * gib,
         ));
         assert!(!super::should_shed_batch_checker_environment(
             super::FrontierMemorySample {
                 rss_bytes: 19 * gib,
                 limit_bytes: Some(limit),
             },
+            512 * 1024 * 1024,
             512 * 1024 * 1024,
         ));
         assert!(super::should_shed_batch_checker_environment(
@@ -10152,6 +10250,7 @@ mod tests {
                 limit_bytes: Some(limit),
             },
             limit / 32,
+            limit / 32,
         ));
         assert!(super::should_shed_batch_checker_environment(
             super::FrontierMemorySample {
@@ -10159,6 +10258,31 @@ mod tests {
                 limit_bytes: Some(limit),
             },
             256 * 1024 * 1024,
+            256 * 1024 * 1024,
+        ));
+        assert!(!super::should_shed_batch_checker_environment(
+            super::FrontierMemorySample {
+                rss_bytes: 24 * gib,
+                limit_bytes: Some(limit),
+            },
+            32 * 1024 * 1024,
+            256 * 1024 * 1024,
+        ));
+        assert!(super::should_shed_batch_checker_environment(
+            super::FrontierMemorySample {
+                rss_bytes: 24 * gib,
+                limit_bytes: Some(limit),
+            },
+            0,
+            512 * 1024 * 1024,
+        ));
+        assert!(super::should_shed_batch_checker_environment(
+            super::FrontierMemorySample {
+                rss_bytes: 24 * gib,
+                limit_bytes: Some(limit),
+            },
+            64 * 1024 * 1024,
+            64 * 1024 * 1024,
         ));
         assert!(!super::should_shed_batch_checker_environment(
             super::FrontierMemorySample {
@@ -10166,12 +10290,14 @@ mod tests {
                 limit_bytes: None,
             },
             10 * gib,
+            10 * gib,
         ));
         assert!(super::should_shed_batch_checker_environment(
             super::FrontierMemorySample {
                 rss_bytes: 1,
                 limit_bytes: Some(1),
             },
+            0,
             0,
         ));
 
@@ -10324,6 +10450,129 @@ mod tests {
             assert_eq!(lhs.policy_decision, rhs.policy_decision);
             assert_eq!(lhs.k1_step_floor, rhs.k1_step_floor);
         }
+    }
+
+    #[test]
+    fn inherited_checker_environment_sheds_at_batch_start_and_retry_base_drops_it() {
+        use fln_core::expr::Expr;
+        use fln_core::level::Level;
+        use fln_core::name::Name;
+        use fln_core::options::KVMap;
+        use fln_env::constants::{AxiomVal, ConstantVal, TheoremVal};
+        use fln_kernel::verdict::Budget;
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+
+        let n = |s: &str| Name::from_components(s.split('.'));
+        let prop = Expr::sort(Level::zero());
+        let p_name = n("InheritShed.P");
+        let p_const = Expr::const_(p_name.clone(), Vec::new());
+        let seed_decls = vec![
+            super::Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("InheritShed.unrelated"),
+                    level_params: Vec::new(),
+                    type_: prop.clone(),
+                },
+                is_unsafe: false,
+            }),
+            super::Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: p_name,
+                    level_params: Vec::new(),
+                    type_: prop,
+                },
+                is_unsafe: false,
+            }),
+            super::Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("InheritShed.p"),
+                    level_params: Vec::new(),
+                    type_: p_const.clone(),
+                },
+                is_unsafe: false,
+            }),
+        ];
+        let options = KVMap::new();
+        let limits = super::EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024))
+            .with_policy(super::VerificationPolicy::Release);
+        let (seeded, _) = empty_admitted()
+            .admit_declarations_unrooted(&seed_decls, &options, limits, super::ReadingCheck::Unread)
+            .expect("seed batch")
+            .into_complete()
+            .expect("seed complete");
+        assert_eq!(
+            seeded
+                .checker_environment
+                .as_ref()
+                .expect("seeded checker env")
+                .len(),
+            3
+        );
+
+        let base = super::FrontierBase {
+            engine: Arc::new(seeded.clone()),
+            closure: Arc::new(BTreeSet::from([0_usize])),
+        };
+        let retry_base = base.without_checker_environment();
+        assert!(retry_base.engine.checker_environment.is_none());
+        assert!(retry_base.engine.environment == seeded.environment);
+        assert_eq!(retry_base.closure, base.closure);
+
+        struct FixedMemory(super::FrontierMemorySample);
+        impl super::FrontierMemorySource for FixedMemory {
+            fn sample(&self) -> super::FrontierMemorySample {
+                self.0
+            }
+        }
+        let gib: u64 = 1024 * 1024 * 1024;
+        let high = FixedMemory(super::FrontierMemorySample {
+            rss_bytes: 24 * gib,
+            limit_bytes: Some(32 * gib),
+        });
+        let single_thm = vec![super::Declaration::Thm(TheoremVal {
+            base: ConstantVal {
+                name: n("InheritShed.t"),
+                level_params: Vec::new(),
+                type_: p_const,
+            },
+            value: Expr::const_(n("InheritShed.p"), Vec::new()),
+            all: vec![n("InheritShed.t")],
+        })];
+        let mut bytes = 0_u64;
+        let (post, outcomes) = seeded
+            .clone()
+            .into_admit_declarations_unrooted_measured_with_hooks(
+                single_thm.clone().into_iter(),
+                &options,
+                limits,
+                super::ReadingCheck::Unread,
+                &mut bytes,
+                super::BatchAdmissionHooks {
+                    memory: &high,
+                    on_start: None,
+                },
+            )
+            .expect("high-rss single decl")
+            .into_complete()
+            .expect("complete");
+        let post_env = post.checker_environment.as_ref().expect("post checker env");
+        let unrelated_wire =
+            super::decode_checker_name(&n("InheritShed.unrelated"), limits.checker.decode)
+                .expect("encode unrelated");
+        assert!(
+            post_env.find(&unrelated_wire).is_none(),
+            "inherited unrelated constant should have been shed before index 0"
+        );
+        assert_eq!(post_env.len(), 3);
+        let (untrimmed, untrimmed_outcomes) = seeded
+            .admit_declarations_unrooted(&single_thm, &options, limits, super::ReadingCheck::Unread)
+            .expect("untrimmed single decl")
+            .into_complete()
+            .expect("untrimmed complete");
+        assert!(post.environment == untrimmed.environment);
+        assert_eq!(outcomes.len(), untrimmed_outcomes.len());
+        assert_eq!(outcomes[0].checker, untrimmed_outcomes[0].checker);
     }
 
     #[test]

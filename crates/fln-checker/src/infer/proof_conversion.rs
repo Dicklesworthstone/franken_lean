@@ -118,7 +118,7 @@ struct Probe<'a> {
     proven: PairSet,
     /// Congruence- and transitivity-closed positive equivalence manager
     /// (`equiv_manager.cpp:56-126`) over hash-consed structural DAG nodes.
-    equiv: EquivManager,
+    equiv: &'a mut EquivManager,
     /// Pairs that exhausted all rules of this lane in this run (`m_failure` in
     /// `type_checker.cpp`), preventing exponential re-exploration.
     disproven: PairSet,
@@ -511,7 +511,7 @@ enum EquivNodeKey {
     Projection(u32, u64, u32),
 }
 
-struct EquivManager {
+pub(super) struct EquivManager {
     max_nodes: usize,
     names: crate::whnf::memo::FastHashMap<WireName, u32>,
     levels: crate::whnf::memo::FastHashMap<EquivLevelKey, u32>,
@@ -539,7 +539,7 @@ impl EquivManager {
     /// the pointer fast-path (the union-find DAG itself stays intact).
     const MAX_EXPR_CACHE_NODES: usize = 1 << 20;
 
-    fn new(max_nodes: usize) -> Self {
+    pub(super) fn new(max_nodes: usize) -> Self {
         Self {
             max_nodes: max_nodes.min(Self::HARD_MAX_NODES),
             names: crate::whnf::memo::FastHashMap::default(),
@@ -1039,8 +1039,15 @@ impl EquivManager {
         }
     }
 
-    #[cfg(test)]
-    fn add_equiv(&mut self, left: &WireExpr, right: &WireExpr, poll: &mut impl FnMut() -> bool) {
+    pub(super) fn add_equiv(
+        &mut self,
+        left: &WireExpr,
+        right: &WireExpr,
+        poll: &mut impl FnMut() -> bool,
+    ) {
+        if left.alpha_eq(right) {
+            return;
+        }
         let (Some(a), Some(b)) = (self.intern_expr(left, poll), self.intern_expr(right, poll))
         else {
             return;
@@ -4410,8 +4417,33 @@ pub(crate) fn proof_conversion_with(
     left: &WireExpr,
     right: &WireExpr,
     context: &InferenceContext,
+    mode: InferenceMode,
+    budget: InferenceBudget,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> ProofConversionOutcome {
+    let mut equiv = EquivManager::new(budget.max_proof_conversion_memo_nodes);
+    let mut next_local = 0_u64;
+    proof_conversion_with_equiv(
+        left,
+        right,
+        context,
+        mode,
+        budget,
+        &mut equiv,
+        &mut next_local,
+        cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn proof_conversion_with_equiv(
+    left: &WireExpr,
+    right: &WireExpr,
+    context: &InferenceContext,
     _mode: InferenceMode,
     budget: InferenceBudget,
+    equiv: &mut EquivManager,
+    next_local: &mut u64,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> ProofConversionOutcome {
     let mut probe = Probe {
@@ -4425,23 +4457,25 @@ pub(crate) fn proof_conversion_with(
         root_context: context,
         reserved: None,
         unreserved_nested: Vec::new(),
-        next: 0,
+        next: *next_local,
         constant_lookup: crate::environment::ConstantLookupCache::default(),
         incongruent: PairSet::default(),
         proven: PairSet::default(),
-        equiv: EquivManager::new(budget.max_proof_conversion_memo_nodes),
+        equiv,
         disproven: PairSet::default(),
         answers: PairAnswers::default(),
         inferred: InferredTypes::default(),
         opened: OpenedLocals::default(),
     };
-    match probe.run(left, right, context, true) {
+    let outcome = match probe.run(left, right, context, true) {
         Ok(equal) => ProofConversionOutcome::Complete {
             equal,
             polls: probe.steps,
         },
         Err(halt) => ProofConversionOutcome::Halted(halt),
-    }
+    };
+    *next_local = probe.next;
+    outcome
 }
 
 #[cfg(test)]
@@ -5075,7 +5109,9 @@ mod tests {
             constant_lookup: crate::environment::ConstantLookupCache::default(),
             incongruent: PairSet::default(),
             proven: PairSet::default(),
-            equiv: EquivManager::new(InferenceBudget::unlimited().max_proof_conversion_memo_nodes),
+            equiv: &mut EquivManager::new(
+                InferenceBudget::unlimited().max_proof_conversion_memo_nodes,
+            ),
             disproven: PairSet::default(),
             answers: PairAnswers::default(),
             inferred: InferredTypes::default(),
@@ -5263,7 +5299,9 @@ mod tests {
             constant_lookup: crate::environment::ConstantLookupCache::default(),
             incongruent: PairSet::default(),
             proven: PairSet::default(),
-            equiv: EquivManager::new(InferenceBudget::unlimited().max_proof_conversion_memo_nodes),
+            equiv: &mut EquivManager::new(
+                InferenceBudget::unlimited().max_proof_conversion_memo_nodes,
+            ),
             disproven: PairSet::default(),
             answers: PairAnswers::default(),
             inferred: InferredTypes::default(),
@@ -5739,7 +5777,9 @@ mod tests {
             constant_lookup: crate::environment::ConstantLookupCache::default(),
             incongruent: PairSet::default(),
             proven: PairSet::default(),
-            equiv: EquivManager::new(InferenceBudget::unlimited().max_proof_conversion_memo_nodes),
+            equiv: &mut EquivManager::new(
+                InferenceBudget::unlimited().max_proof_conversion_memo_nodes,
+            ),
             disproven: PairSet::default(),
             answers: PairAnswers::default(),
             inferred: InferredTypes::default(),
@@ -6446,7 +6486,9 @@ mod tests {
             constant_lookup: crate::environment::ConstantLookupCache::default(),
             incongruent: PairSet::default(),
             proven: PairSet::default(),
-            equiv: EquivManager::new(InferenceBudget::unlimited().max_proof_conversion_memo_nodes),
+            equiv: &mut EquivManager::new(
+                InferenceBudget::unlimited().max_proof_conversion_memo_nodes,
+            ),
             disproven: PairSet::default(),
             answers: PairAnswers::default(),
             inferred: InferredTypes::default(),
@@ -6742,7 +6784,9 @@ mod tests {
             constant_lookup: crate::environment::ConstantLookupCache::default(),
             incongruent: PairSet::default(),
             proven: PairSet::default(),
-            equiv: EquivManager::new(InferenceBudget::unlimited().max_proof_conversion_memo_nodes),
+            equiv: &mut EquivManager::new(
+                InferenceBudget::unlimited().max_proof_conversion_memo_nodes,
+            ),
             disproven: PairSet::default(),
             answers: PairAnswers::default(),
             inferred: InferredTypes::default(),
@@ -7934,5 +7978,350 @@ mod tests {
             }
             other => panic!("expected fast unequal verdict, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn persistent_equiv_manager_shares_congruence_and_isolates_proof_conversion_locals_across_calls()
+     {
+        use crate::environment::{
+            ConstantDeclaration, ConstantEntry, ConstantEnvironment, ConstantKind, ConstantSafety,
+            DefinitionBody, DefinitionSafety, EnvironmentBudget, EnvironmentOutcome,
+            ReducibilityHint,
+        };
+
+        let name = |s: &str| WireName::from_parts(vec![NamePart::Text(s.into())]);
+        let sort0 = WireExpr::from_parts(
+            vec![ExprNode::Sort {
+                level: crate::wire::LevelId::ZERO,
+            }],
+            vec![crate::wire::LevelNode::Zero],
+            ExprId::ZERO,
+        );
+        let sort1 = WireExpr::from_parts(
+            vec![ExprNode::Sort {
+                level: crate::wire::LevelId::from_index(1).expect("level 1"),
+            }],
+            vec![
+                crate::wire::LevelNode::Zero,
+                crate::wire::LevelNode::Succ(crate::wire::LevelId::ZERO),
+            ],
+            ExprId::ZERO,
+        );
+        let arrow = |a: &str, b: &str| {
+            WireExpr::from_parts(
+                vec![
+                    ExprNode::Constant {
+                        name: name(a),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Constant {
+                        name: name(b),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Forall {
+                        binder_name: name("_"),
+                        binder_type: ExprId::ZERO,
+                        body: ExprId::from_index(1).expect("codomain"),
+                        style: crate::wire::BinderStyle::Default,
+                    },
+                ],
+                Vec::new(),
+                ExprId::from_index(2).expect("arrow"),
+            )
+        };
+        let app_const = |f: &str, x: &str| {
+            WireExpr::from_parts(
+                vec![
+                    ExprNode::Constant {
+                        name: name(f),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Constant {
+                        name: name(x),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Apply {
+                        function: ExprId::ZERO,
+                        argument: ExprId::from_index(1).expect("arg"),
+                    },
+                ],
+                Vec::new(),
+                ExprId::from_index(2).expect("app"),
+            )
+        };
+        let deep_chain = |f: &str, leaf: &str, depth: usize| {
+            let mut nodes = vec![
+                ExprNode::Constant {
+                    name: name(f),
+                    levels: Vec::new(),
+                },
+                ExprNode::Constant {
+                    name: name(leaf),
+                    levels: Vec::new(),
+                },
+            ];
+            let mut cur = ExprId::from_index(1).expect("leaf");
+            for _ in 0..depth {
+                let next = ExprId::from_index(nodes.len()).expect("node");
+                nodes.push(ExprNode::Apply {
+                    function: ExprId::ZERO,
+                    argument: cur,
+                });
+                cur = next;
+            }
+            WireExpr::from_parts(nodes, Vec::new(), cur)
+        };
+        let axiom_entry = |sym: &str, ty: WireExpr| {
+            ConstantEntry::new(
+                name(sym),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    ty,
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            )
+        };
+        let def_entry = |sym: &str, ty: WireExpr, body: WireExpr, hint: ReducibilityHint| {
+            ConstantEntry::new(
+                name(sym),
+                ConstantDeclaration::definition(
+                    Vec::new(),
+                    ty,
+                    ConstantSafety::Safe,
+                    DefinitionBody::new(body, hint, DefinitionSafety::Safe, Vec::new()),
+                ),
+            )
+        };
+
+        // `alias10` unfolds via a 10-step regular chain to `target`, while `wrap` is an axiom
+        // `T -> T`. Once call 1 establishes `alias10 == target` in the shared `EquivManager`,
+        // call 2 settles `wrap^20(alias10) == wrap^20(target)` immediately via congruence without
+        // unfolding `alias10` again.
+        let mut entries = vec![
+            axiom_entry("T", sort1),
+            axiom_entry("target", constant("T")),
+            axiom_entry("wrap", arrow("T", "T")),
+            axiom_entry("P", sort0.clone()),
+            axiom_entry("p", constant("P")),
+            axiom_entry("kp", arrow("P", "T")),
+            axiom_entry("Q", sort0),
+            axiom_entry("g", arrow("T", "T")),
+            axiom_entry("h", arrow("T", "T")),
+        ];
+        for i in 1..=10_u32 {
+            let prev = if i == 1 {
+                "target".to_string()
+            } else {
+                format!("alias{}", i - 1)
+            };
+            entries.push(def_entry(
+                &format!("alias{i}"),
+                constant("T"),
+                constant(&prev),
+                ReducibilityHint::Regular(i),
+            ));
+        }
+        let constants = match ConstantEnvironment::build(entries, EnvironmentBudget::unlimited()) {
+            EnvironmentOutcome::Complete { environment, .. } => environment,
+            other => panic!("environment must build: {other:?}"),
+        };
+        let context =
+            InferenceContext::new(Vec::new(), Vec::new(), constants).expect("context must build");
+
+        let mut shared_equiv =
+            EquivManager::new(InferenceBudget::unlimited().max_proof_conversion_memo_nodes);
+        let mut next_local = 0_u64;
+
+        // Call 1 establishes `alias10 == target` in `shared_equiv`.
+        let first = proof_conversion_with_equiv(
+            &constant("alias10"),
+            &constant("target"),
+            &context,
+            InferenceMode::InferOnly,
+            InferenceBudget::unlimited(),
+            &mut shared_equiv,
+            &mut next_local,
+            &mut || false,
+        );
+        assert!(
+            matches!(first, ProofConversionOutcome::Complete { equal: true, .. }),
+            "alias10 must equal target: {first:?}"
+        );
+
+        // Call 2 compares `wrap^20(alias10)` vs `wrap^20(target)` using `shared_equiv` vs fresh.
+        let deep_l = deep_chain("wrap", "alias10", 20);
+        let deep_r = deep_chain("wrap", "target", 20);
+        let shared_res = proof_conversion_with_equiv(
+            &deep_l,
+            &deep_r,
+            &context,
+            InferenceMode::InferOnly,
+            InferenceBudget::unlimited(),
+            &mut shared_equiv,
+            &mut next_local,
+            &mut || false,
+        );
+        let fresh_res = proof_conversion_with(
+            &deep_l,
+            &deep_r,
+            &context,
+            InferenceMode::InferOnly,
+            InferenceBudget::unlimited(),
+            &mut || false,
+        );
+        let (
+            ProofConversionOutcome::Complete {
+                equal: true,
+                polls: shared_polls,
+            },
+            ProofConversionOutcome::Complete {
+                equal: true,
+                polls: fresh_polls,
+            },
+        ) = (&shared_res, &fresh_res)
+        else {
+            panic!("both must succeed: shared={shared_res:?}, fresh={fresh_res:?}");
+        };
+        assert!(
+            shared_polls < fresh_polls,
+            "shared EquivManager must avoid re-unfolding alias10 across calls: shared={shared_polls}, fresh={fresh_polls}"
+        );
+
+        // Binder isolation across calls sharing `shared_equiv`:
+        // Call A opens `fun x : P => kp x` vs `fun x : P => kp p` (P : Prop, p : P), which
+        // establishes `_fln_proof_conversion.0 == p` by proof irrelevance and merges it into
+        // `shared_equiv` while advancing `next_local`.
+        // Call B then opens `fun x : T => wrap x` vs `fun x : T => wrap p` (and `g x` vs `h x`):
+        // because `next_local` advances monotonically, Call B allocates a strictly fresher local
+        // name so Call A's `_fln_proof_conversion.0 == p` merge cannot poison Call B!
+        let lam_const = |dom: &str, body_fn: &str, body_arg: &str| {
+            WireExpr::from_parts(
+                vec![
+                    ExprNode::Constant {
+                        name: name(dom),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Constant {
+                        name: name(body_fn),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Constant {
+                        name: name(body_arg),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Apply {
+                        function: ExprId::from_index(1).expect("fn"),
+                        argument: ExprId::from_index(2).expect("arg"),
+                    },
+                    ExprNode::Lambda {
+                        binder_name: name("x"),
+                        binder_type: ExprId::ZERO,
+                        body: ExprId::from_index(3).expect("app"),
+                        style: crate::wire::BinderStyle::Default,
+                    },
+                ],
+                Vec::new(),
+                ExprId::from_index(4).expect("lam"),
+            )
+        };
+        let lam_bvar_app = |dom: &str, f: &str| {
+            WireExpr::from_parts(
+                vec![
+                    ExprNode::Constant {
+                        name: name(dom),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Constant {
+                        name: name(f),
+                        levels: Vec::new(),
+                    },
+                    ExprNode::Bound { index: 0 },
+                    ExprNode::Apply {
+                        function: ExprId::from_index(1).expect("fn"),
+                        argument: ExprId::from_index(2).expect("bvar"),
+                    },
+                    ExprNode::Lambda {
+                        binder_name: name("x"),
+                        binder_type: ExprId::ZERO,
+                        body: ExprId::from_index(3).expect("app"),
+                        style: crate::wire::BinderStyle::Default,
+                    },
+                ],
+                Vec::new(),
+                ExprId::from_index(4).expect("lam"),
+            )
+        };
+        let before_next = next_local;
+        let call_a = proof_conversion_with_equiv(
+            &lam_bvar_app("P", "kp"),
+            &lam_const("P", "kp", "p"),
+            &context,
+            InferenceMode::InferOnly,
+            InferenceBudget::unlimited(),
+            &mut shared_equiv,
+            &mut next_local,
+            &mut || false,
+        );
+        assert!(
+            matches!(call_a, ProofConversionOutcome::Complete { equal: true, .. }),
+            "proof-irrelevant binder call_a must succeed: {call_a:?}"
+        );
+        assert!(
+            next_local > before_next,
+            "opening a binder must advance monotonic next_local across calls"
+        );
+        let after_a = next_local;
+        let call_b_poison_guard = proof_conversion_with_equiv(
+            &lam_bvar_app("T", "wrap"),
+            &lam_const("T", "wrap", "p"),
+            &context,
+            InferenceMode::InferOnly,
+            InferenceBudget::unlimited(),
+            &mut shared_equiv,
+            &mut next_local,
+            &mut || false,
+        );
+        assert!(
+            matches!(
+                call_b_poison_guard,
+                ProofConversionOutcome::Complete { equal: false, .. }
+            ),
+            "monotonic next_local must prevent prior proof-irrelevant binder merge from poisoning a later non-Prop binder: {call_b_poison_guard:?}"
+        );
+        assert!(
+            next_local > after_a,
+            "second binder call must allocate a strictly fresher local id"
+        );
+        let after_b = next_local;
+        let call_c = proof_conversion_with_equiv(
+            &lam_bvar_app("T", "g"),
+            &lam_bvar_app("T", "h"),
+            &context,
+            InferenceMode::InferOnly,
+            InferenceBudget::unlimited(),
+            &mut shared_equiv,
+            &mut next_local,
+            &mut || false,
+        );
+        assert!(
+            matches!(
+                call_c,
+                ProofConversionOutcome::Complete { equal: false, .. }
+            ),
+            "distinct body heads must remain unequal under shared EquivManager: {call_c:?}"
+        );
+        assert!(
+            next_local > after_b,
+            "third binder call must allocate a strictly fresher local id"
+        );
+        // Also verify `add_equiv` ignores trivial alpha-equal pairs without error.
+        let before_merges = shared_equiv.merges;
+        shared_equiv.add_equiv(
+            &app_const("g", "target"),
+            &app_const("g", "target"),
+            &mut || false,
+        );
+        assert_eq!(shared_equiv.merges, before_merges);
     }
 }
