@@ -154,7 +154,7 @@ mod tests {
         let root = ExprId::from_index(0).expect("zero expression index");
         WireExpr::from_parts(
             vec![ExprNode::NatLiteral {
-                limbs_le: vec![value],
+                limbs_le: crate::wire::SmallLimbs::one(value),
             }],
             Vec::new(),
             root,

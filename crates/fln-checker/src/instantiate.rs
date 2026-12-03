@@ -653,21 +653,14 @@ impl<'a, 'c> Instantiator<'a, 'c> {
         let mut nodes = Vec::new();
         for index in 0..term.nodes().len() {
             self.control.step(index)?;
-            let units = {
-                let node = term
-                    .nodes()
-                    .get(index)
-                    .ok_or(Halt::Fault(InstantiationFault::MissingExpression { index }))?;
-                Self::validate_expression(index, node)?;
-                expression_owned_units(node)
-            };
-            self.control.output(units, index)?;
-
             let source = term
                 .nodes()
                 .get(index)
-                .cloned()
                 .ok_or(Halt::Fault(InstantiationFault::MissingExpression { index }))?;
+            Self::validate_expression(index, source)?;
+            let units = expression_owned_units(source);
+            self.control.output(units, index)?;
+
             let node = match source {
                 ExprNode::Sort { level } => ExprNode::Sort {
                     level: level_map.get(level.index()).copied().ok_or(Halt::Fault(
@@ -678,8 +671,8 @@ impl<'a, 'c> Instantiator<'a, 'c> {
                     ))?,
                 },
                 ExprNode::Constant { name, levels } => {
-                    let mut mapped = Vec::new();
-                    for level in levels {
+                    let mut mapped = crate::wire::SmallLevels::with_capacity(levels.len());
+                    for &level in levels {
                         mapped.push(level_map.get(level.index()).copied().ok_or(Halt::Fault(
                             InstantiationFault::MissingLevel {
                                 input: InstantiationInput::Subject,
@@ -688,11 +681,11 @@ impl<'a, 'c> Instantiator<'a, 'c> {
                         ))?);
                     }
                     ExprNode::Constant {
-                        name,
+                        name: name.clone(),
                         levels: mapped,
                     }
                 }
-                node => node,
+                other => other.clone(),
             };
 
             let observed = usize_units(nodes.len()).saturating_add(1);

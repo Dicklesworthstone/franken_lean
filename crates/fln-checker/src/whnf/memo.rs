@@ -966,7 +966,7 @@ mod tests {
         WireExpr::from_parts(
             vec![ExprNode::Constant {
                 name: name(text),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             }],
             Vec::new(),
             ExprId::ZERO,
@@ -1111,7 +1111,7 @@ mod tests {
     fn unused_value(label: &str, nodes: usize) -> WireExpr {
         let mut arena = vec![ExprNode::Constant {
             name: name(label),
-            levels: Vec::new(),
+            levels: crate::wire::SmallLevels::new(),
         }];
         for index in 1..nodes {
             arena.push(ExprNode::Apply {

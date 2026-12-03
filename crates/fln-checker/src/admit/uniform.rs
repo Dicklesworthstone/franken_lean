@@ -1886,7 +1886,7 @@ mod parameter_domain_tests {
         WireExpr::from_parts(
             vec![ExprNode::Constant {
                 name: checker_atom(text),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             }],
             Vec::new(),
             ExprId::ZERO,

@@ -318,6 +318,514 @@ pub enum MetadataValue {
     Syntax(u64),
 }
 
+/// Compact inline-first storage for `ExprNode::Constant` universe level lists.
+///
+/// Up to 3 universe levels are stored inline without heap allocation; larger
+/// lists (or explicitly over-provisioned vectors whose spare capacity must be
+/// retained for byte-budget accounting) spill behind a thin `Box<Vec<_>>`,
+/// keeping `size_of::<SmallLevels>() == 16` and `size_of::<ExprNode>() == 32`.
+#[derive(Clone)]
+pub struct SmallLevels(SmallLevelsRepr);
+
+#[derive(Clone)]
+enum SmallLevelsRepr {
+    Inline {
+        len: u8,
+        elems: [LevelId; 3],
+    },
+    /// Thin 8-byte pointer so `SmallLevels` stays 16 bytes and `ExprNode` stays 32 bytes.
+    #[allow(clippy::box_collection)]
+    Heap(Box<Vec<LevelId>>),
+}
+
+impl SmallLevels {
+    #[inline]
+    pub const fn new() -> Self {
+        Self(SmallLevelsRepr::Inline {
+            len: 0,
+            elems: [LevelId::ZERO; 3],
+        })
+    }
+
+    #[inline]
+    pub fn with_capacity(capacity: usize) -> Self {
+        if capacity <= 3 {
+            Self::new()
+        } else {
+            Self(SmallLevelsRepr::Heap(Box::new(Vec::with_capacity(
+                capacity,
+            ))))
+        }
+    }
+
+    #[inline]
+    pub fn from_slice(slice: &[LevelId]) -> Self {
+        match slice {
+            [] => Self::new(),
+            [a] => Self(SmallLevelsRepr::Inline {
+                len: 1,
+                elems: [*a, LevelId::ZERO, LevelId::ZERO],
+            }),
+            [a, b] => Self(SmallLevelsRepr::Inline {
+                len: 2,
+                elems: [*a, *b, LevelId::ZERO],
+            }),
+            [a, b, c] => Self(SmallLevelsRepr::Inline {
+                len: 3,
+                elems: [*a, *b, *c],
+            }),
+            many => Self(SmallLevelsRepr::Heap(Box::new(many.to_vec()))),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[LevelId] {
+        match &self.0 {
+            SmallLevelsRepr::Inline { len, elems } => &elems[..usize::from(*len)],
+            SmallLevelsRepr::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [LevelId] {
+        match &mut self.0 {
+            SmallLevelsRepr::Inline { len, elems } => &mut elems[..usize::from(*len)],
+            SmallLevelsRepr::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, value: LevelId) {
+        match &mut self.0 {
+            SmallLevelsRepr::Inline { len, elems } => {
+                let idx = usize::from(*len);
+                if idx < 3 {
+                    elems[idx] = value;
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(4);
+                    vec.extend_from_slice(elems);
+                    vec.push(value);
+                    self.0 = SmallLevelsRepr::Heap(Box::new(vec));
+                }
+            }
+            SmallLevelsRepr::Heap(vec) => vec.push(value),
+        }
+    }
+
+    #[inline]
+    pub fn try_reserve_exact(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        let needed = self.len().saturating_add(additional);
+        if needed <= 3 && matches!(self.0, SmallLevelsRepr::Inline { .. }) {
+            return Ok(());
+        }
+        match &mut self.0 {
+            SmallLevelsRepr::Inline { len, elems } => {
+                let mut vec = Vec::new();
+                vec.try_reserve_exact(needed)?;
+                vec.extend_from_slice(&elems[..usize::from(*len)]);
+                self.0 = SmallLevelsRepr::Heap(Box::new(vec));
+                Ok(())
+            }
+            SmallLevelsRepr::Heap(vec) => vec.try_reserve_exact(additional),
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        match &self.0 {
+            SmallLevelsRepr::Inline { .. } => 0,
+            SmallLevelsRepr::Heap(vec) => vec.capacity(),
+        }
+    }
+
+    #[inline]
+    pub fn retained_heap_bytes(&self) -> usize {
+        match &self.0 {
+            SmallLevelsRepr::Inline { .. } => 0,
+            SmallLevelsRepr::Heap(vec) => std::mem::size_of::<Vec<LevelId>>().saturating_add(
+                vec.capacity()
+                    .saturating_mul(std::mem::size_of::<LevelId>()),
+            ),
+        }
+    }
+}
+
+impl Default for SmallLevels {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::ops::Deref for SmallLevels {
+    type Target = [LevelId];
+
+    #[inline]
+    fn deref(&self) -> &[LevelId] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[LevelId]> for SmallLevels {
+    #[inline]
+    fn as_ref(&self) -> &[LevelId] {
+        self.as_slice()
+    }
+}
+
+impl std::fmt::Debug for SmallLevels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+impl PartialEq for SmallLevels {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for SmallLevels {}
+
+impl PartialEq<[LevelId]> for SmallLevels {
+    #[inline]
+    fn eq(&self, other: &[LevelId]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<&[LevelId]> for SmallLevels {
+    #[inline]
+    fn eq(&self, other: &&[LevelId]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl PartialEq<Vec<LevelId>> for SmallLevels {
+    #[inline]
+    fn eq(&self, other: &Vec<LevelId>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<[LevelId; N]> for SmallLevels {
+    #[inline]
+    fn eq(&self, other: &[LevelId; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl std::hash::Hash for SmallLevels {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl From<Vec<LevelId>> for SmallLevels {
+    #[inline]
+    fn from(vec: Vec<LevelId>) -> Self {
+        if vec.len() <= 3 && vec.capacity() <= 3 {
+            Self::from_slice(&vec)
+        } else {
+            Self(SmallLevelsRepr::Heap(Box::new(vec)))
+        }
+    }
+}
+
+impl From<&[LevelId]> for SmallLevels {
+    #[inline]
+    fn from(slice: &[LevelId]) -> Self {
+        Self::from_slice(slice)
+    }
+}
+
+impl<const N: usize> From<[LevelId; N]> for SmallLevels {
+    #[inline]
+    fn from(array: [LevelId; N]) -> Self {
+        Self::from_slice(&array)
+    }
+}
+
+impl FromIterator<LevelId> for SmallLevels {
+    #[inline]
+    fn from_iter<I: IntoIterator<Item = LevelId>>(iter: I) -> Self {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut out = Self::with_capacity(lower);
+        for level in iter {
+            out.push(level);
+        }
+        out
+    }
+}
+
+impl<'a> IntoIterator for &'a SmallLevels {
+    type Item = &'a LevelId;
+    type IntoIter = std::slice::Iter<'a, LevelId>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut SmallLevels {
+    type Item = &'a mut LevelId;
+    type IntoIter = std::slice::IterMut<'a, LevelId>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_mut_slice().iter_mut()
+    }
+}
+
+impl std::ops::DerefMut for SmallLevels {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [LevelId] {
+        self.as_mut_slice()
+    }
+}
+
+/// Compact inline-first storage for `ExprNode::NatLiteral` little-endian limbs.
+///
+/// Zero- and single-limb literals (`0..2^64`) require zero heap allocation;
+/// multi-limb or explicitly over-provisioned vectors spill behind `Box<Vec<u64>>`.
+#[derive(Clone)]
+pub struct SmallLimbs(SmallLimbsRepr);
+
+#[derive(Clone)]
+enum SmallLimbsRepr {
+    Inline {
+        len: u8,
+        limb: u64,
+    },
+    /// Thin 8-byte pointer so `SmallLimbs` stays 16 bytes and `ExprNode` stays 32 bytes.
+    #[allow(clippy::box_collection)]
+    Heap(Box<Vec<u64>>),
+}
+
+impl SmallLimbs {
+    #[inline]
+    pub const fn new() -> Self {
+        Self(SmallLimbsRepr::Inline { len: 0, limb: 0 })
+    }
+
+    #[inline]
+    pub fn with_capacity(capacity: usize) -> Self {
+        if capacity <= 1 {
+            Self::new()
+        } else {
+            Self(SmallLimbsRepr::Heap(Box::new(Vec::with_capacity(capacity))))
+        }
+    }
+
+    #[inline]
+    pub const fn one(value: u64) -> Self {
+        Self(SmallLimbsRepr::Inline {
+            len: 1,
+            limb: value,
+        })
+    }
+
+    #[inline]
+    pub fn from_u64(value: u64) -> Self {
+        if value == 0 {
+            Self::new()
+        } else {
+            Self::one(value)
+        }
+    }
+
+    #[inline]
+    pub fn from_slice(slice: &[u64]) -> Self {
+        match slice {
+            [] => Self::new(),
+            [value] => Self::one(*value),
+            many => Self(SmallLimbsRepr::Heap(Box::new(many.to_vec()))),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u64] {
+        match &self.0 {
+            SmallLimbsRepr::Inline { len: 0, .. } => &[],
+            SmallLimbsRepr::Inline { limb, .. } => std::slice::from_ref(limb),
+            SmallLimbsRepr::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, value: u64) {
+        match &mut self.0 {
+            SmallLimbsRepr::Inline { len, limb } => {
+                if *len == 0 {
+                    *limb = value;
+                    *len = 1;
+                } else {
+                    self.0 = SmallLimbsRepr::Heap(Box::new(vec![*limb, value]));
+                }
+            }
+            SmallLimbsRepr::Heap(vec) => vec.push(value),
+        }
+    }
+
+    #[inline]
+    pub fn pop(&mut self) -> Option<u64> {
+        match &mut self.0 {
+            SmallLimbsRepr::Inline { len, limb } => {
+                if *len == 0 {
+                    None
+                } else {
+                    *len = 0;
+                    Some(*limb)
+                }
+            }
+            SmallLimbsRepr::Heap(vec) => vec.pop(),
+        }
+    }
+
+    #[inline]
+    pub fn retained_heap_bytes(&self) -> usize {
+        match &self.0 {
+            SmallLimbsRepr::Inline { .. } => 0,
+            SmallLimbsRepr::Heap(vec) => std::mem::size_of::<Vec<u64>>()
+                .saturating_add(vec.capacity().saturating_mul(std::mem::size_of::<u64>())),
+        }
+    }
+}
+
+impl Default for SmallLimbs {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::ops::Deref for SmallLimbs {
+    type Target = [u64];
+
+    #[inline]
+    fn deref(&self) -> &[u64] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u64]> for SmallLimbs {
+    #[inline]
+    fn as_ref(&self) -> &[u64] {
+        self.as_slice()
+    }
+}
+
+impl std::fmt::Debug for SmallLimbs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+impl PartialEq for SmallLimbs {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for SmallLimbs {}
+
+impl PartialEq<[u64]> for SmallLimbs {
+    #[inline]
+    fn eq(&self, other: &[u64]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u64]> for SmallLimbs {
+    #[inline]
+    fn eq(&self, other: &&[u64]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl PartialEq<Vec<u64>> for SmallLimbs {
+    #[inline]
+    fn eq(&self, other: &Vec<u64>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<[u64; N]> for SmallLimbs {
+    #[inline]
+    fn eq(&self, other: &[u64; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<&[u64; N]> for SmallLimbs {
+    #[inline]
+    fn eq(&self, other: &&[u64; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl std::hash::Hash for SmallLimbs {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl From<Vec<u64>> for SmallLimbs {
+    #[inline]
+    fn from(vec: Vec<u64>) -> Self {
+        if vec.len() <= 1 && vec.capacity() <= 1 {
+            Self::from_slice(&vec)
+        } else {
+            Self(SmallLimbsRepr::Heap(Box::new(vec)))
+        }
+    }
+}
+
+impl From<&[u64]> for SmallLimbs {
+    #[inline]
+    fn from(slice: &[u64]) -> Self {
+        Self::from_slice(slice)
+    }
+}
+
+impl<const N: usize> From<[u64; N]> for SmallLimbs {
+    #[inline]
+    fn from(array: [u64; N]) -> Self {
+        Self::from_slice(&array)
+    }
+}
+
+impl FromIterator<u64> for SmallLimbs {
+    #[inline]
+    fn from_iter<I: IntoIterator<Item = u64>>(iter: I) -> Self {
+        let mut out = Self::new();
+        for limb in iter {
+            out.push(limb);
+        }
+        out
+    }
+}
+
+impl<'a> IntoIterator for &'a SmallLimbs {
+    type Item = &'a u64;
+    type IntoIter = std::slice::Iter<'a, u64>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
 /// Checker-owned expression node. Recursive shape is represented by arena indexes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ExprNode {
@@ -335,7 +843,7 @@ pub enum ExprNode {
     },
     Constant {
         name: WireName,
-        levels: Vec<LevelId>,
+        levels: SmallLevels,
     },
     Apply {
         function: ExprId,
@@ -361,7 +869,7 @@ pub enum ExprNode {
         non_dependent: bool,
     },
     NatLiteral {
-        limbs_le: Vec<u64>,
+        limbs_le: SmallLimbs,
     },
     StringLiteral(String),
     Metadata {
@@ -374,6 +882,10 @@ pub enum ExprNode {
         expression: ExprId,
     },
 }
+
+const _: () = assert!(std::mem::size_of::<SmallLevels>() == 16);
+const _: () = assert!(std::mem::size_of::<SmallLimbs>() == 16);
+const _: () = assert!(std::mem::size_of::<ExprNode>() == 32);
 
 impl ExprNode {
     /// Structural node equality ignoring binder names, binder styles, let
@@ -630,20 +1142,16 @@ fn expression_retained_bytes(node: &ExprNode) -> usize {
     match node {
         ExprNode::Bound { .. } | ExprNode::Sort { .. } | ExprNode::Apply { .. } => 0,
         ExprNode::Free { name } | ExprNode::Meta { name } => name.retained_bytes(),
-        ExprNode::Constant { name, levels } => name.retained_bytes().saturating_add(
-            levels
-                .capacity()
-                .saturating_mul(std::mem::size_of::<LevelId>()),
-        ),
+        ExprNode::Constant { name, levels } => name
+            .retained_bytes()
+            .saturating_add(levels.retained_heap_bytes()),
         ExprNode::Lambda { binder_name, .. } | ExprNode::Forall { binder_name, .. } => {
             binder_name.retained_bytes()
         }
         ExprNode::Let {
             declaration_name, ..
         } => declaration_name.retained_bytes(),
-        ExprNode::NatLiteral { limbs_le } => limbs_le
-            .capacity()
-            .saturating_mul(std::mem::size_of::<u64>()),
+        ExprNode::NatLiteral { limbs_le } => limbs_le.retained_heap_bytes(),
         ExprNode::StringLiteral(text) => text.capacity(),
         ExprNode::Metadata { entries, .. } => entries.iter().fold(
             entries
@@ -1553,7 +2061,7 @@ fn decode_expr_value(
                     EXPR_CONST => {
                         let name = decode_name_value(reader)?;
                         let count = reader.u64()?;
-                        let mut arguments = Vec::new();
+                        let mut arguments = SmallLevels::new();
                         for _ in 0..count {
                             arguments.push(decode_level_value(reader, levels)?);
                         }
@@ -1596,7 +2104,7 @@ fn decode_expr_value(
                     }
                     EXPR_LIT_NAT => {
                         let count = reader.u64()?;
-                        let mut limbs = Vec::new();
+                        let mut limbs = SmallLimbs::new();
                         for _ in 0..count {
                             reader.charge_unit()?;
                             limbs.push(reader.u64()?);
@@ -1796,7 +2304,7 @@ fn decode_expr_dag_value(
             EXPR_CONST => {
                 let name = decode_name_value(reader)?;
                 let level_count = reader.u64()?;
-                let mut arguments = Vec::new();
+                let mut arguments = SmallLevels::new();
                 for _ in 0..level_count {
                     arguments.push(decode_level_value(reader, levels)?);
                 }
@@ -1847,7 +2355,7 @@ fn decode_expr_dag_value(
             }
             EXPR_LIT_NAT => {
                 let limb_count = reader.u64()?;
-                let mut limbs = Vec::new();
+                let mut limbs = SmallLimbs::new();
                 for _ in 0..limb_count {
                     reader.charge_unit()?;
                     limbs.push(reader.u64()?);
@@ -2094,7 +2602,9 @@ mod tests {
         let mut limbs = Vec::with_capacity(CAPACITY);
         limbs.push(42);
         let numeric = WireExpr::from_parts(
-            vec![ExprNode::NatLiteral { limbs_le: limbs }],
+            vec![ExprNode::NatLiteral {
+                limbs_le: limbs.into(),
+            }],
             Vec::new(),
             ExprId::ZERO,
         );
@@ -2114,7 +2624,7 @@ mod tests {
         let constant = WireExpr::from_parts(
             vec![ExprNode::Constant {
                 name: padded_name(CAPACITY),
-                levels: arguments,
+                levels: arguments.into(),
             }],
             vec![LevelNode::Zero],
             ExprId::ZERO,
@@ -2150,7 +2660,7 @@ mod tests {
         let id = |n: usize| ExprId::from_index(n).expect("small id");
         let a_ty = ExprNode::Constant {
             name: name("A"),
-            levels: Vec::new(),
+            levels: SmallLevels::new(),
         };
         let b0 = ExprNode::Bound { index: 0 };
         let lam_x = WireExpr::from_parts(

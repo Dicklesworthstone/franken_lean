@@ -726,7 +726,13 @@ impl Translator<'_, '_, '_> {
                 ids
             }
         };
-        let mut result = push_node(nodes, ExprNode::Constant { name, levels })?;
+        let mut result = push_node(
+            nodes,
+            ExprNode::Constant {
+                name,
+                levels: levels.into(),
+            },
+        )?;
         for local in local_ids {
             result = push_node(
                 nodes,
@@ -822,7 +828,10 @@ fn instantiate_levels(
                 ExprNode::Sort { level: id } => ExprNode::Sort { level: level(id)? },
                 ExprNode::Constant { name, levels } => ExprNode::Constant {
                     name: name.clone(),
-                    levels: levels.iter().map(level).collect::<Option<Vec<_>>>()?,
+                    levels: levels
+                        .iter()
+                        .map(level)
+                        .collect::<Option<crate::wire::SmallLevels>>()?,
                 },
                 other => other.clone(),
             })

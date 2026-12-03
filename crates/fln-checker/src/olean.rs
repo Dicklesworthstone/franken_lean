@@ -34,7 +34,7 @@ use crate::environment::{
 };
 use crate::wire::{
     BinderStyle, ExprId, ExprNode, LevelId, LevelNode, MAX_BVAR_INDEX, MAX_LEVEL_DEPTH,
-    MetadataValue, NamePart, WireExpr, WireName,
+    MetadataValue, NamePart, SmallLevels, WireExpr, WireName,
 };
 use std::collections::HashMap;
 
@@ -978,7 +978,7 @@ impl<'a> OleanReader<'a> {
                 },
                 4 => {
                     let name = self.name(self.field(at, 0)?)?;
-                    let mut ids = Vec::new();
+                    let mut ids = SmallLevels::new();
                     for level in self.list(self.field(at, 1)?)? {
                         ids.push(self.level(level, &mut levels, &mut depths, &mut level_memo)?);
                     }
@@ -1039,7 +1039,7 @@ impl<'a> OleanReader<'a> {
                     let payload = self.field(literal_at, 0)?;
                     match literal_tag {
                         0 => ExprNode::NatLiteral {
-                            limbs_le: self.nat(payload)?,
+                            limbs_le: self.nat(payload)?.into(),
                         },
                         1 => ExprNode::StringLiteral(self.string(payload)?),
                         _ => {

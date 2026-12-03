@@ -13,7 +13,7 @@ fn name(namespace: &str, leaf: &str) -> WireName {
 fn literal(value: u64) -> WireExpr {
     WireExpr::from_parts(
         vec![ExprNode::NatLiteral {
-            limbs_le: if value == 0 { vec![] } else { vec![value] },
+            limbs_le: crate::wire::SmallLimbs::from_u64(value),
         }],
         vec![],
         id(0),
@@ -23,9 +23,11 @@ fn doubling(depth: usize) -> WireExpr {
     let mut nodes = vec![
         ExprNode::Constant {
             name: name("Nat", "add"),
-            levels: vec![],
+            levels: crate::wire::SmallLevels::new(),
         },
-        ExprNode::NatLiteral { limbs_le: vec![1] },
+        ExprNode::NatLiteral {
+            limbs_le: crate::wire::SmallLimbs::from_slice(&[1]),
+        },
     ];
     let mut root = id(1);
     for _ in 0..depth {
@@ -111,14 +113,14 @@ fn independently_generated_shared_dags_agree_with_bounded_integer_arithmetic() {
             .into_iter()
             .map(|op| ExprNode::Constant {
                 name: name("Nat", op),
-                levels: vec![],
+                levels: crate::wire::SmallLevels::new(),
             })
             .collect();
         let mut values = Vec::new();
         for n in [0_u64, 1, 7, 23] {
             values.push((id(nodes.len()), n));
             nodes.push(ExprNode::NatLiteral {
-                limbs_le: if n == 0 { vec![] } else { vec![n] },
+                limbs_le: crate::wire::SmallLimbs::from_u64(n),
             });
         }
         for _ in 0..80 {
@@ -157,11 +159,11 @@ fn distinct_normalized_arenas_never_alias_equal_numeric_indices() {
     let mut nodes = vec![
         ExprNode::Constant {
             name: name("Nat", "add"),
-            levels: vec![],
+            levels: crate::wire::SmallLevels::new(),
         },
         ExprNode::Constant {
             name: WireName::from_parts(vec![NamePart::Text("Nat".into())]),
-            levels: vec![],
+            levels: crate::wire::SmallLevels::new(),
         },
         ExprNode::Bound { index: 0 },
     ];
@@ -177,7 +179,9 @@ fn distinct_normalized_arenas_never_alias_equal_numeric_indices() {
     let mut operands = Vec::new();
     for n in [7, 11] {
         let arg = id(nodes.len());
-        nodes.push(ExprNode::NatLiteral { limbs_le: vec![n] });
+        nodes.push(ExprNode::NatLiteral {
+            limbs_le: crate::wire::SmallLimbs::from_slice(&[n]),
+        });
         operands.push(apply(&mut nodes, lambda, arg));
     }
     let partial = apply(&mut nodes, id(0), operands[0]);
@@ -195,7 +199,9 @@ fn distinct_normalized_arenas_never_alias_equal_numeric_indices() {
 #[test]
 fn a_completed_subgraph_cannot_hide_a_later_malformed_or_non_natural_operand() {
     for bad in [
-        ExprNode::NatLiteral { limbs_le: vec![0] },
+        ExprNode::NatLiteral {
+            limbs_le: crate::wire::SmallLimbs::from_slice(&[0]),
+        },
         ExprNode::StringLiteral("not a natural".into()),
     ] {
         let shared = doubling(8);
@@ -227,11 +233,11 @@ fn completed_results_never_cross_contexts_or_closed_pair_gates() {
         vec![
             ExprNode::Constant {
                 name: name("Nat", "add"),
-                levels: vec![],
+                levels: crate::wire::SmallLevels::new(),
             },
             ExprNode::Constant {
                 name: name("Fixture", "input"),
-                levels: vec![],
+                levels: crate::wire::SmallLevels::new(),
             },
             ExprNode::Apply {
                 function: id(0),
@@ -410,11 +416,11 @@ fn definition_chain(depth: usize) -> (WireExpr, WhnfContext) {
                 vec![
                     ExprNode::Constant {
                         name: name("Nat", "add"),
-                        levels: vec![],
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name("Fixture", &format!("n{}", index - 1)),
-                        levels: vec![],
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Apply {
                         function: id(0),
@@ -432,7 +438,7 @@ fn definition_chain(depth: usize) -> (WireExpr, WhnfContext) {
         let type_ = WireExpr::from_parts(
             vec![ExprNode::Constant {
                 name: WireName::from_parts(vec![NamePart::Text("Nat".into())]),
-                levels: vec![],
+                levels: crate::wire::SmallLevels::new(),
             }],
             vec![],
             id(0),
@@ -460,11 +466,11 @@ fn definition_chain(depth: usize) -> (WireExpr, WhnfContext) {
         vec![
             ExprNode::Constant {
                 name: name("Nat", "add"),
-                levels: vec![],
+                levels: crate::wire::SmallLevels::new(),
             },
             ExprNode::Constant {
                 name: name("Fixture", &format!("n{}", depth - 1)),
-                levels: vec![],
+                levels: crate::wire::SmallLevels::new(),
             },
             ExprNode::Apply {
                 function: id(0),
@@ -501,7 +507,7 @@ fn shared_beta_redexes_reuse_only_the_value_under_their_own_argument() {
     let nat = id(nodes.len());
     nodes.push(ExprNode::Constant {
         name: WireName::from_parts(vec![NamePart::Text("Nat".into())]),
-        levels: vec![],
+        levels: crate::wire::SmallLevels::new(),
     });
     let variable = id(nodes.len());
     nodes.push(ExprNode::Bound { index: 0 });
@@ -515,7 +521,9 @@ fn shared_beta_redexes_reuse_only_the_value_under_their_own_argument() {
         style: BinderStyle::Default,
     });
     let argument = id(nodes.len());
-    nodes.push(ExprNode::NatLiteral { limbs_le: vec![7] });
+    nodes.push(ExprNode::NatLiteral {
+        limbs_le: crate::wire::SmallLimbs::from_slice(&[7]),
+    });
     let redex = apply(&mut nodes, lambda, argument);
     let partial = apply(&mut nodes, id(0), redex);
     let root = apply(&mut nodes, partial, redex);
@@ -605,11 +613,11 @@ fn polymorphic_constants_are_never_keyed_by_name_alone() {
         vec![
             ExprNode::Constant {
                 name: constant.clone(),
-                levels: vec![LevelId::from_index(0).unwrap()],
+                levels: crate::wire::SmallLevels::from_slice(&[LevelId::from_index(0).unwrap()]),
             },
             ExprNode::Constant {
                 name: constant,
-                levels: vec![LevelId::from_index(1).unwrap()],
+                levels: crate::wire::SmallLevels::from_slice(&[LevelId::from_index(1).unwrap()]),
             },
         ],
         vec![
@@ -641,15 +649,15 @@ fn a_cached_monomorphic_name_cannot_hide_a_later_universe_arity_error() {
     let mut nodes = vec![
         ExprNode::Constant {
             name: name("Nat", "add"),
-            levels: vec![],
+            levels: crate::wire::SmallLevels::new(),
         },
         ExprNode::Constant {
             name: shared_name.clone(),
-            levels: vec![],
+            levels: crate::wire::SmallLevels::new(),
         },
         ExprNode::Constant {
             name: shared_name,
-            levels: vec![LevelId::from_index(0).unwrap()],
+            levels: crate::wire::SmallLevels::from_slice(&[LevelId::from_index(0).unwrap()]),
         },
     ];
     // The first operand completes and makes its monomorphic name available.

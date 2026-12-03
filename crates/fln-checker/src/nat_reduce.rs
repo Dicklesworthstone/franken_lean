@@ -1552,11 +1552,11 @@ fn output_term(
     let admission = control.prepare_materialization(1, owned_units, 0)?;
     let node = match executed {
         Executed::Natural(value) => ExprNode::NatLiteral {
-            limbs_le: value.into_limbs_le(),
+            limbs_le: value.into_limbs_le().into(),
         },
         Executed::Boolean(value) => ExprNode::Constant {
             name: bool_name(value, control)?,
-            levels: Vec::new(),
+            levels: crate::wire::SmallLevels::new(),
         },
         Executed::PowCap(_) => {
             return Err(Halt::Fault(NatReductionFault::ValueStack { operation }));
@@ -1932,7 +1932,7 @@ pub(crate) fn natural_of(node: &ExprNode) -> Result<Option<NatValue>, ()> {
             if limbs_le.last() == Some(&0) {
                 return Err(());
             }
-            NatValue::from_limbs_le(limbs_le.clone())
+            NatValue::from_limbs_le(limbs_le.to_vec())
                 .map(Some)
                 .map_err(|_| ())
         }
@@ -2013,7 +2013,7 @@ mod tests {
 
     fn literal(value: u64) -> ExprNode {
         ExprNode::NatLiteral {
-            limbs_le: vec![value],
+            limbs_le: crate::wire::SmallLimbs::one(value),
         }
     }
 
@@ -2027,7 +2027,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: add,
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 literal(2),
                 literal(3),
@@ -2049,7 +2049,9 @@ mod tests {
         match outcome {
             NatReductionOutcome::Reduced(result)
                 if result.term.node(result.term.root())
-                    == Some(&ExprNode::NatLiteral { limbs_le: vec![5] }) =>
+                    == Some(&ExprNode::NatLiteral {
+                        limbs_le: crate::wire::SmallLimbs::one(5),
+                    }) =>
             {
                 Some(&result.progress)
             }

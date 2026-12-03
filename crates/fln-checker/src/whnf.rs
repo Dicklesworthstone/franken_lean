@@ -81,8 +81,8 @@ use crate::term::{
 };
 use crate::universe::{UniverseError, level_roots_equal};
 use crate::wire::{
-    ExprId, ExprNode, LevelId, LevelNode, NamePart, WireExpr, WireName, expression_owned_units,
-    level_owned_units, usize_units,
+    ExprId, ExprNode, LevelId, LevelNode, NamePart, SmallLevels, SmallLimbs, WireExpr, WireName,
+    expression_owned_units, level_owned_units, usize_units,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1211,7 +1211,7 @@ struct RecursorFrame {
     metadata: RecursorDeclaration,
     level_parameters: Vec<WireName>,
     recursor_type: WireExpr,
-    levels: Vec<LevelId>,
+    levels: SmallLevels,
     arguments: VecDeque<Cursor>,
     major_index: usize,
     parameter_count: usize,
@@ -3048,7 +3048,7 @@ impl<'a, 'c> Reducer<'a, 'c> {
             &mut *self.cancelled,
         );
         let domain_source = composer.source_index(&domain);
-        let mut level_ids = Vec::with_capacity(inductive_levels.len());
+        let mut level_ids = SmallLevels::with_capacity(inductive_levels.len());
         for level in &inductive_levels {
             level_ids.push(composer.copy_level_root(domain_source, *level, 0)?);
         }
@@ -3272,7 +3272,7 @@ impl<'a, 'c> Reducer<'a, 'c> {
             &mut *self.cancelled,
         );
         let domain_source = composer.source_index(&domain);
-        let mut level_ids = Vec::with_capacity(inductive_levels.len());
+        let mut level_ids = SmallLevels::with_capacity(inductive_levels.len());
         for level in &inductive_levels {
             level_ids.push(composer.copy_level_root(domain_source, *level, 0)?);
         }
@@ -3412,7 +3412,7 @@ impl<'a, 'c> Reducer<'a, 'c> {
             .control
             .admit_arena_node(1, major.root.index())
             .map_err(|halt| composer.map_halt(halt))?;
-        let mut predecessor = Vec::with_capacity(limbs_le.len());
+        let mut predecessor = SmallLimbs::with_capacity(limbs_le.len());
         let mut borrow = true;
         for limb in limbs_le {
             composer
@@ -5972,7 +5972,7 @@ impl<'c> Composer<'c> {
                     level: self.copy_level_root(source_index, *level, input)?,
                 },
                 ExprNode::Constant { name, levels } => {
-                    let mut mapped_levels = Vec::with_capacity(levels.len());
+                    let mut mapped_levels = SmallLevels::with_capacity(levels.len());
                     for level in levels {
                         mapped_levels.push(self.copy_level_root(source_index, *level, input)?);
                     }
@@ -6957,7 +6957,7 @@ mod tests {
             &mut nodes,
             ExprNode::Constant {
                 name: text("c"),
-                levels: vec![level(0), level(3)],
+                levels: crate::wire::SmallLevels::from_slice(&[level(0), level(3)]),
             },
         );
         let shared = push(
@@ -7354,7 +7354,7 @@ mod tests {
                 &mut n,
                 ExprNode::Constant {
                     name: eq_name.clone(),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
             );
             let e1 = push(
@@ -7420,7 +7420,7 @@ mod tests {
                 &mut n,
                 ExprNode::Constant {
                     name: eq_name.clone(),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
             );
             let e1 = push(
@@ -7667,21 +7667,21 @@ mod tests {
                 &mut n,
                 ExprNode::Constant {
                     name: text("MinorOk"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
             );
             let rec_c = push(
                 &mut n,
                 ExprNode::Constant {
                     name: rec_name.clone(),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
             );
             let wrap_c = push(
                 &mut n,
                 ExprNode::Constant {
                     name: wrap_name.clone(),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
             );
             let head_f = push(&mut n, ExprNode::Free { name: text("f") });
@@ -7772,7 +7772,7 @@ mod tests {
             valid_result.term.node(valid_result.term.root()),
             Some(&ExprNode::Constant {
                 name: text("MinorOk"),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             })
         );
     }
@@ -7793,7 +7793,7 @@ mod tests {
         let witness = WireExpr::from_parts(
             vec![ExprNode::Constant {
                 name: target_name.clone(),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             }],
             Vec::new(),
             ExprId::ZERO,
@@ -7826,7 +7826,7 @@ mod tests {
         let query = WireExpr::from_parts(
             vec![ExprNode::Constant {
                 name: thm_name.clone(),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             }],
             Vec::new(),
             ExprId::ZERO,
@@ -7872,7 +7872,7 @@ mod tests {
             WireExpr::from_parts(
                 vec![ExprNode::Constant {
                     name: text(name),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 }],
                 Vec::new(),
                 ExprId::ZERO,
@@ -7920,14 +7920,14 @@ mod tests {
             &mut mk_nodes,
             ExprNode::Constant {
                 name: text("Box.mk"),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             },
         );
         let a2_c = push(
             &mut mk_nodes,
             ExprNode::Constant {
                 name: text("Abbrev2"),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             },
         );
         let mk_app = push(
@@ -7973,7 +7973,7 @@ mod tests {
             &mut proj_nodes,
             ExprNode::Constant {
                 name: text("Scrut20"),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             },
         );
         let proj = push(

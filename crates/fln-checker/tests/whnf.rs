@@ -128,7 +128,7 @@ fn frozen(term: &WireExpr, root: ExprId) -> Frozen {
             body: Box::new(frozen(term, *body)),
             non_dependent: *non_dependent,
         },
-        ExprNode::NatLiteral { limbs_le } => Frozen::Nat(limbs_le.clone()),
+        ExprNode::NatLiteral { limbs_le } => Frozen::Nat(limbs_le.to_vec()),
         ExprNode::StringLiteral(value) => Frozen::String(value.clone()),
         ExprNode::Metadata { expression, .. } => {
             Frozen::Metadata(Box::new(frozen(term, *expression)))
@@ -2131,7 +2131,9 @@ fn nat_recursor_literal_major_is_compact_and_handles_multi_limb_borrow() {
         let result = complete(whnf(&decoded(&term), &context, WhnfBudget::unlimited()));
         assert_eq!(
             result.term.node(result.term.root()),
-            Some(&ExprNode::NatLiteral { limbs_le: expected })
+            Some(&ExprNode::NatLiteral {
+                limbs_le: expected.into()
+            })
         );
         assert!(
             result.term.nodes().len() < 5,
@@ -2149,7 +2151,9 @@ fn nat_recursor_literal_major_is_compact_and_handles_multi_limb_borrow() {
     ));
     assert_eq!(
         result.term.node(result.term.root()),
-        Some(&ExprNode::NatLiteral { limbs_le: vec![4] })
+        Some(&ExprNode::NatLiteral {
+            limbs_le: fln_checker::wire::SmallLimbs::one(4)
+        })
     );
 }
 
@@ -2975,7 +2979,9 @@ fn an_open_nat_operation_whose_operands_normalize_to_literals_computes() {
     let result = complete(whnf(&term, &context, WhnfBudget::unlimited()));
     assert_eq!(
         result.term.node(result.term.root()),
-        Some(&ExprNode::NatLiteral { limbs_le: vec![8] }),
+        Some(&ExprNode::NatLiteral {
+            limbs_le: fln_checker::wire::SmallLimbs::one(8)
+        }),
         "an open Nat.add whose operands normalize to literals computes"
     );
 }
@@ -2999,7 +3005,9 @@ fn a_successor_of_a_let_bound_literal_whnfs_to_a_literal() {
     let result = complete(whnf(&term, &context, WhnfBudget::unlimited()));
     assert_eq!(
         result.term.node(result.term.root()),
-        Some(&ExprNode::NatLiteral { limbs_le: vec![6] }),
+        Some(&ExprNode::NatLiteral {
+            limbs_le: fln_checker::wire::SmallLimbs::one(6)
+        }),
     );
 }
 /// Iota normalizes the major with the pin's full `whnf`, which reduces a Nat
@@ -3023,7 +3031,9 @@ fn a_recursor_major_over_let_bound_literals_reduces_for_iota() {
     let result = complete(whnf(&term, &context, WhnfBudget::unlimited()));
     assert_eq!(
         result.term.node(result.term.root()),
-        Some(&ExprNode::NatLiteral { limbs_le: vec![7] }),
+        Some(&ExprNode::NatLiteral {
+            limbs_le: fln_checker::wire::SmallLimbs::one(7)
+        }),
     );
 }
 #[test]
@@ -3112,7 +3122,7 @@ fn nat_reduction_in_eager_whnf_reduces_ble_and_arithmetic_without_unfolding() {
         result.term.node(result.term.root()),
         Some(&ExprNode::Constant {
             name: checker_qualified(&["Bool", "true"]),
-            levels: Vec::new(),
+            levels: fln_checker::wire::SmallLevels::new(),
         })
     );
     assert!(

@@ -963,10 +963,9 @@ impl EquivManager {
                             .max(self.bvar_range[b as usize].saturating_sub(1));
                         self.intern_node(EquivNodeKey::Let(t, v, b, *non_dependent), br)
                     }),
-                    ExprNode::NatLiteral { limbs_le } => self.intern_node(
-                        EquivNodeKey::NatLiteral(limbs_le.clone().into_boxed_slice()),
-                        0,
-                    ),
+                    ExprNode::NatLiteral { limbs_le } => {
+                        self.intern_node(EquivNodeKey::NatLiteral(limbs_le.as_slice().into()), 0)
+                    }
                     ExprNode::StringLiteral(s) => {
                         self.intern_node(EquivNodeKey::StringLiteral(s.clone()), 0)
                     }
@@ -1768,7 +1767,7 @@ impl Probe<'_> {
                     return Ok(Some(WireExpr::from_compact_parts(
                         vec![ExprNode::Constant {
                             name: ret_name.clone(),
-                            levels: Vec::new(),
+                            levels: crate::wire::SmallLevels::new(),
                         }],
                         Vec::new(),
                         ExprId::ZERO,
@@ -4486,7 +4485,7 @@ mod tests {
         WireExpr::from_parts(
             vec![ExprNode::Constant {
                 name: WireName::from_parts(vec![NamePart::Text(text.into())]),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             }],
             Vec::new(),
             ExprId::from_index(0).expect("the first expression id"),
@@ -4695,7 +4694,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("Nat"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Forall {
                     binder_name: name("n"),
@@ -4711,10 +4710,10 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("Nat"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::NatLiteral {
-                    limbs_le: Vec::new(),
+                    limbs_le: crate::wire::SmallLimbs::new(),
                 },
                 ExprNode::Lambda {
                     binder_name: name("n"),
@@ -4764,9 +4763,11 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name("ignore"),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
-                    ExprNode::NatLiteral { limbs_le: vec![v] },
+                    ExprNode::NatLiteral {
+                        limbs_le: crate::wire::SmallLimbs::from_slice(&[v]),
+                    },
                     ExprNode::Apply {
                         function: ExprId::ZERO,
                         argument: ExprId::from_index(1).expect("lit"),
@@ -4832,11 +4833,11 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("P"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("T"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Forall {
                     binder_name: name("h"),
@@ -4852,15 +4853,15 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("P"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("T"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("t0"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Lambda {
                     binder_name: name("h"),
@@ -4876,11 +4877,11 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("P"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("shared"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Bound { index: 0 },
                 ExprNode::Apply {
@@ -4985,11 +4986,11 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name(f),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name(a),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Apply {
                         function: ExprId::ZERO,
@@ -5165,7 +5166,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("T"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Forall {
                     binder_name: name("x"),
@@ -5185,11 +5186,11 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("T"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("t0"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Lambda {
                     binder_name: name("x"),
@@ -5266,11 +5267,11 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name(f),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name(arg),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Apply {
                         function: ExprId::ZERO,
@@ -5323,7 +5324,7 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name(target),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Projection {
                         structure_name: name("S"),
@@ -5380,7 +5381,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("T"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Forall {
                     binder_name: name("x"),
@@ -5397,7 +5398,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("T"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Forall {
                     binder_name: name("x"),
@@ -5407,7 +5408,7 @@ mod tests {
                 },
                 ExprNode::Constant {
                     name: name("Box"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Forall {
                     binder_name: name("u"),
@@ -5430,11 +5431,11 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("Box"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("T"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Forall {
                     binder_name: name("x"),
@@ -5450,7 +5451,7 @@ mod tests {
                 },
                 ExprNode::Constant {
                     name: name("FL"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Forall {
                     binder_name: name("coe"),
@@ -5467,11 +5468,11 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("FL.mk"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("Box"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Bound { index: 0 },
                 ExprNode::Projection {
@@ -5499,11 +5500,11 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name("Box.mk"),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name("f"),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Apply {
                         function: ExprId::ZERO,
@@ -5521,7 +5522,7 @@ mod tests {
         };
         let field_argument = |unused: &str| ExprNode::Constant {
             name: name(unused),
-            levels: Vec::new(),
+            levels: crate::wire::SmallLevels::new(),
         };
         let box_factory_type = WireExpr::from_parts(
             vec![
@@ -5731,7 +5732,7 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name("fl_inst"),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Projection {
                         structure_name: name("FL"),
@@ -5740,7 +5741,7 @@ mod tests {
                     },
                     ExprNode::Constant {
                         name: name(e_name),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Apply {
                         function: ExprId::from_index(1).expect("proj"),
@@ -5748,7 +5749,7 @@ mod tests {
                     },
                     ExprNode::Constant {
                         name: name("x"),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Apply {
                         function: ExprId::from_index(3).expect("app1"),
@@ -5936,11 +5937,11 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("P"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("A"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Forall {
                     binder_name: name("p"),
@@ -5956,11 +5957,11 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("A"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("Wrap"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Forall {
                     binder_name: name("x"),
@@ -5977,7 +5978,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("A"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Sort {
                     level: crate::wire::LevelId::ZERO,
@@ -6003,11 +6004,11 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("A"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("EqA"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Bound { index: 0 },
                 ExprNode::Apply {
@@ -6033,7 +6034,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("A"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Sort {
                     level: crate::wire::LevelId::from_index(1).expect("1"),
@@ -6055,7 +6056,7 @@ mod tests {
                 // 6: EqA x y (under x=bvar3, m=bvar2, minor=bvar1, y=bvar0)
                 ExprNode::Constant {
                     name: name("EqA"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Bound { index: 3 },
                 ExprNode::Apply {
@@ -6118,7 +6119,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("A"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Bound { index: 0 },
                 ExprNode::Lambda {
@@ -6148,15 +6149,15 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("EqA"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("f"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("p1"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Apply {
                     function: ExprId::from_index(1).expect("f"),
@@ -6164,7 +6165,7 @@ mod tests {
                 },
                 ExprNode::Constant {
                     name: name("p2"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Apply {
                     function: ExprId::from_index(1).expect("f"),
@@ -6187,15 +6188,15 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("EqA.rec"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("f"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("p1"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Apply {
                     function: ExprId::from_index(1).expect("f"),
@@ -6207,11 +6208,11 @@ mod tests {
                 },
                 ExprNode::Constant {
                     name: name("A"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("Wrap"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Lambda {
                     binder_name: name("_"),
@@ -6225,11 +6226,11 @@ mod tests {
                 },
                 ExprNode::Constant {
                     name: name("Wrap.mk"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("a"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Apply {
                     function: ExprId::from_index(9).expect("Wrap.mk"),
@@ -6241,7 +6242,7 @@ mod tests {
                 },
                 ExprNode::Constant {
                     name: name("p2"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Apply {
                     function: ExprId::from_index(1).expect("f"),
@@ -6253,7 +6254,7 @@ mod tests {
                 },
                 ExprNode::Constant {
                     name: name("h"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Apply {
                     function: ExprId::from_index(15).expect("app4"),
@@ -6423,7 +6424,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("castWrap"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Projection {
                     structure_name: name("Wrap"),
@@ -6555,11 +6556,11 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name(dom),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name(cod),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Forall {
                         binder_name: name("x"),
@@ -6576,11 +6577,11 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("Box"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("c"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Lambda {
                     binder_name: name("_"),
@@ -6736,11 +6737,11 @@ mod tests {
             let mut nodes = vec![
                 ExprNode::Constant {
                     name: name("Box.mk"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name(leaf),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
             ];
             let ctor_id = ExprId::ZERO;
@@ -6756,7 +6757,7 @@ mod tests {
             let wrap_id = ExprId::from_index(nodes.len()).expect("wrap");
             nodes.push(ExprNode::Constant {
                 name: name("wrap"),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             });
             let root = ExprId::from_index(nodes.len()).expect("wrap app");
             nodes.push(ExprNode::Apply {
@@ -6819,11 +6820,11 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name(f),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name(arg),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Apply {
                         function: ExprId::ZERO,
@@ -6879,7 +6880,7 @@ mod tests {
         let arrow = |arity: usize| {
             let mut nodes = vec![ExprNode::Constant {
                 name: name("T"),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             }];
             let mut cur = ExprId::ZERO;
             for i in 0..arity {
@@ -6900,7 +6901,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("T"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Forall {
                     binder_name: name("p"),
@@ -6987,7 +6988,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("T"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Bound { index: 0 },
                 ExprNode::Lambda {
@@ -7021,19 +7022,19 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name("T"),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name("pair"),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name(&prev_name),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name(&tag_name),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Bound { index: 0 },
                     // 5: tag_k #0
@@ -7094,31 +7095,31 @@ mod tests {
             let mut nodes = vec![
                 ExprNode::Constant {
                     name: name("T"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("quad"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name(arg0),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name(arg1),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name(&top_dup),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name(leaf),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("pair"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Bound { index: 0 },
             ];
@@ -7245,7 +7246,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("T"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Forall {
                     binder_name: name("x"),
@@ -7261,7 +7262,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("T"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Forall {
                     binder_name: name("y"),
@@ -7328,11 +7329,11 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name(f),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name(x),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Apply {
                         function: ExprId::ZERO,
@@ -7348,15 +7349,15 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name("pair"),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name(x),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name(y),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Apply {
                         function: ExprId::ZERO,
@@ -7407,11 +7408,11 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name("T"),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name("pair"),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Bound { index: first },
                     ExprNode::Bound { index: second },
@@ -7481,7 +7482,7 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name(leaf),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Projection {
                         structure_name: name(struct_name),
@@ -7523,11 +7524,11 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name("T"),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name(leaf),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Bound { index: 0 },
                     ExprNode::Let {
@@ -7774,7 +7775,7 @@ mod tests {
             WireExpr::from_parts(
                 vec![ExprNode::Constant {
                     name: name(label),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 }],
                 Vec::new(),
                 ExprId::ZERO,
@@ -7785,15 +7786,15 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("A"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("P"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("Pair"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Forall {
                     binder_name: name("prop"),
@@ -7932,11 +7933,11 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name("Pair.mk"),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name(val),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Apply {
                         function: ExprId::ZERO,
@@ -7944,7 +7945,7 @@ mod tests {
                     },
                     ExprNode::Constant {
                         name: name(prop),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Apply {
                         function: ExprId::from_index(2).expect("app1"),
@@ -8012,11 +8013,11 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name(a),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name(b),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Forall {
                         binder_name: name("_"),
@@ -8034,11 +8035,11 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name(f),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name(x),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Apply {
                         function: ExprId::ZERO,
@@ -8053,11 +8054,11 @@ mod tests {
             let mut nodes = vec![
                 ExprNode::Constant {
                     name: name(f),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name(leaf),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
             ];
             let mut cur = ExprId::from_index(1).expect("leaf");
@@ -8200,15 +8201,15 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name(dom),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name(body_fn),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name(body_arg),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Apply {
                         function: ExprId::from_index(1).expect("fn"),
@@ -8230,11 +8231,11 @@ mod tests {
                 vec![
                     ExprNode::Constant {
                         name: name(dom),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Constant {
                         name: name(f),
-                        levels: Vec::new(),
+                        levels: crate::wire::SmallLevels::new(),
                     },
                     ExprNode::Bound { index: 0 },
                     ExprNode::Apply {

@@ -222,7 +222,7 @@ fn wire_model(term: &WireExpr, id: ExprId) -> Model {
             body: Box::new(wire_model(term, *body)),
             non_dependent: *non_dependent,
         },
-        ExprNode::NatLiteral { limbs_le } => Model::Nat(limbs_le.clone()),
+        ExprNode::NatLiteral { limbs_le } => Model::Nat(limbs_le.to_vec()),
         ExprNode::StringLiteral(value) => Model::String(value.clone()),
         ExprNode::Metadata { expression, .. } => {
             Model::Metadata(Box::new(wire_model(term, *expression)))

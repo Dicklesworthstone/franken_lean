@@ -2187,7 +2187,9 @@ mod tests {
     fn leaf() -> WireExpr {
         let root = ExprId::from_index(0).expect("zero is a valid expression index");
         WireExpr::from_parts(
-            vec![ExprNode::NatLiteral { limbs_le: vec![0] }],
+            vec![ExprNode::NatLiteral {
+                limbs_le: crate::wire::SmallLimbs::one(0),
+            }],
             Vec::new(),
             root,
         )
@@ -2441,7 +2443,7 @@ mod tests {
         let alt_ty = WireExpr::from_parts(
             vec![ExprNode::Constant {
                 name: WireName::from_parts(vec![NamePart::Text("Other".to_owned())]),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             }],
             Vec::new(),
             ExprId::ZERO,

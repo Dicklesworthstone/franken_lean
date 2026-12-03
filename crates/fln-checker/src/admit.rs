@@ -1693,7 +1693,7 @@ impl StructuralTermBuilder {
                     levels: levels
                         .iter()
                         .map(|level| shift_level(*level))
-                        .collect::<Option<Vec<_>>>()?,
+                        .collect::<Option<crate::wire::SmallLevels>>()?,
                 },
                 ExprNode::Apply { function, argument } => ExprNode::Apply {
                     function: child(*function)?,

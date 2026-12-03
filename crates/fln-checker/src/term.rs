@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use crate::wire::{
-    ExprId, ExprNode, LevelId, LevelNode, MAX_BVAR_INDEX, WireExpr, WireName,
+    ExprId, ExprNode, LevelId, LevelNode, MAX_BVAR_INDEX, SmallLevels, WireExpr, WireName,
     expression_owned_units, level_owned_units, name_owned_units, usize_units,
 };
 
@@ -1849,7 +1849,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
             }
             ExprNode::Constant { name, levels } => {
                 let name = name.clone();
-                let mut mapped = Vec::with_capacity(levels.len());
+                let mut mapped = SmallLevels::with_capacity(levels.len());
                 for &level in levels {
                     mapped.push(self.mapped_level(input, level)?);
                 }
@@ -2778,7 +2778,9 @@ mod tests {
                 id(3),
             );
             let replacement = WireExpr::from_parts(
-                vec![ExprNode::NatLiteral { limbs_le: vec![7] }],
+                vec![ExprNode::NatLiteral {
+                    limbs_le: crate::wire::SmallLimbs::one(7),
+                }],
                 vec![],
                 id(0),
             );
@@ -2808,7 +2810,9 @@ mod tests {
     fn equal_slot_numbers_in_different_arenas_never_alias() {
         let subject = WireExpr::from_parts(
             vec![
-                ExprNode::NatLiteral { limbs_le: vec![7] },
+                ExprNode::NatLiteral {
+                    limbs_le: crate::wire::SmallLimbs::one(7),
+                },
                 ExprNode::Bound { index: 0 },
                 ExprNode::Apply {
                     function: id(0),
@@ -2819,7 +2823,9 @@ mod tests {
             id(2),
         );
         let replacement = WireExpr::from_parts(
-            vec![ExprNode::NatLiteral { limbs_le: vec![9] }],
+            vec![ExprNode::NatLiteral {
+                limbs_le: crate::wire::SmallLimbs::one(9),
+            }],
             vec![],
             id(0),
         );

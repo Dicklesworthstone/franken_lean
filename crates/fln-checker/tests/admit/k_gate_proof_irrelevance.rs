@@ -143,7 +143,7 @@ fn head_is(term: &WireExpr, name: &WireName) -> bool {
 }
 fn reduced_to_w(outcome: &WhnfOutcome) -> bool {
     matches!(outcome, WhnfOutcome::Complete(result) if result.term.node(result.term.root())
-        == Some(&ExprNode::Constant { name: checker_name("w"), levels: Vec::new() }))
+        == Some(&ExprNode::Constant { name: checker_name("w"), levels: fln_checker::wire::SmallLevels::new() }))
 }
 
 /// The cast reduces to `w` by K: the gate's sides `f p1 = f p2` and

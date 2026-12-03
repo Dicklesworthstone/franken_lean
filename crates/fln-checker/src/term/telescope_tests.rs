@@ -609,7 +609,7 @@ fn concrete_telescope_matches_sequential_substitution_across_scopes_and_universe
         WireExpr::from_parts(
             vec![ExprNode::Constant {
                 name: name("poly"),
-                levels: vec![LevelId::from_index(1).unwrap()],
+                levels: SmallLevels::from_slice(&[LevelId::from_index(1).unwrap()]),
             }],
             vec![
                 LevelNode::Parameter(name("u")),
@@ -620,7 +620,7 @@ fn concrete_telescope_matches_sequential_substitution_across_scopes_and_universe
         WireExpr::from_parts(vec![ExprNode::Free { name: local(7) }], vec![], id(0)),
         WireExpr::from_parts(
             vec![ExprNode::NatLiteral {
-                limbs_le: vec![17, 2],
+                limbs_le: crate::wire::SmallLimbs::from_slice(&[17, 2]),
             }],
             vec![],
             id(0),
@@ -726,7 +726,7 @@ fn concrete_telescope_shares_repeated_arena_arguments_and_copies_closed_dags_onc
     const CLOSED_NODES: usize = 4096;
     let mut nodes = vec![ExprNode::Constant {
         name: name("closed"),
-        levels: vec![],
+        levels: SmallLevels::new(),
     }];
     let mut closed = id(0);
     for _ in 0..CLOSED_NODES {
@@ -777,11 +777,11 @@ fn concrete_telescope_preserves_distinct_cursors_in_the_same_arena() {
         },
         ExprNode::Constant {
             name: name("left"),
-            levels: vec![LevelId::ZERO],
+            levels: SmallLevels::from_slice(&[LevelId::ZERO]),
         },
         ExprNode::Constant {
             name: name("right"),
-            levels: vec![LevelId::ZERO],
+            levels: SmallLevels::from_slice(&[LevelId::ZERO]),
         },
     ];
     let arena = WireExpr::from_parts(nodes.clone(), vec![LevelNode::Parameter(name("u"))], id(2));

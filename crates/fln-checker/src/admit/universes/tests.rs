@@ -74,11 +74,11 @@ fn equivalent_parent_roots_do_not_cache_unequal_children_as_equal() {
         LevelNode::Max(level(0), level(1)),
         LevelNode::Max(level(1), level(0)),
     ];
-    let constant = |roots| {
+    let constant = |roots: Vec<LevelId>| {
         WireExpr::from_parts(
             vec![ExprNode::Constant {
                 name: checker_atom("Family"),
-                levels: roots,
+                levels: roots.into(),
             }],
             nodes.clone(),
             ExprId::from_index(0).unwrap(),

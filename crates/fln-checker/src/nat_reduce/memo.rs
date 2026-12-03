@@ -102,7 +102,7 @@ mod tests {
     }
     fn nat(n: u64) -> ExprNode {
         ExprNode::NatLiteral {
-            limbs_le: if n == 0 { vec![] } else { vec![n] },
+            limbs_le: crate::wire::SmallLimbs::from_u64(n),
         }
     }
     fn op(s: &str) -> ExprNode {
@@ -111,7 +111,7 @@ mod tests {
                 NamePart::Text("Nat".into()),
                 NamePart::Text(s.into()),
             ]),
-            levels: vec![],
+            levels: crate::wire::SmallLevels::new(),
         }
     }
     fn literal(n: u64) -> WireExpr {
@@ -186,7 +186,7 @@ mod tests {
         assert_eq!(
             result.term.node(result.term.root()),
             Some(&ExprNode::NatLiteral {
-                limbs_le: vec![0, 0, 1]
+                limbs_le: crate::wire::SmallLimbs::from_slice(&[0, 0, 1])
             })
         );
         assert_eq!(result.progress.numeric_reductions, 130);
@@ -575,7 +575,7 @@ mod tests {
             nat(1),
             ExprNode::Constant {
                 name: nat_name,
-                levels: vec![],
+                levels: crate::wire::SmallLevels::new(),
             },
             ExprNode::Bound { index: 0 },
         ];

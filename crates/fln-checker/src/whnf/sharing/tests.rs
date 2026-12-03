@@ -141,7 +141,7 @@ fn all_nodes() -> WireExpr {
         ExprNode::Meta { name: name("m") },
         ExprNode::Constant {
             name: name("c"),
-            levels: vec![lid(0), lid(1)],
+            levels: crate::wire::SmallLevels::from_slice(&[lid(0), lid(1)]),
         },
         ExprNode::Apply {
             function: id(4),
@@ -167,7 +167,7 @@ fn all_nodes() -> WireExpr {
             non_dependent: false,
         },
         ExprNode::NatLiteral {
-            limbs_le: vec![1, 2],
+            limbs_le: crate::wire::SmallLimbs::from_slice(&[1, 2]),
         },
         ExprNode::StringLiteral("λ\0🙂".to_owned()),
         ExprNode::Metadata {
@@ -230,7 +230,7 @@ fn composition_shares_exact_nodes_and_levels_but_preserves_distinct_payloads() {
             4,
             ExprNode::Constant {
                 name: name("c"),
-                levels: vec![lid(1), lid(0)],
+                levels: crate::wire::SmallLevels::from_slice(&[lid(1), lid(0)]),
             },
         ),
         (
@@ -271,7 +271,7 @@ fn composition_shares_exact_nodes_and_levels_but_preserves_distinct_payloads() {
         (
             9,
             ExprNode::NatLiteral {
-                limbs_le: vec![1, 3],
+                limbs_le: crate::wire::SmallLimbs::from_slice(&[1, 3]),
             },
         ),
         (10, ExprNode::StringLiteral("λ\0🙃".to_owned())),

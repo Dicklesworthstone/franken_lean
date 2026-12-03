@@ -1485,7 +1485,7 @@ impl<'a> ArenaAssembler<'a> {
                     levels: levels
                         .iter()
                         .map(|level| map_level(*level))
-                        .collect::<Result<Vec<_>, _>>()?,
+                        .collect::<Result<crate::wire::SmallLevels, _>>()?,
                 },
                 ExprNode::Apply { function, argument } => ExprNode::Apply {
                     function: map_expression(*function)?,
@@ -3078,7 +3078,7 @@ fn literal_type(
         .map_err(|_| LeafHalt::Fault(InferenceFault::LiteralTypeAllocation))?;
     nodes.push(ExprNode::Constant {
         name,
-        levels: Vec::new(),
+        levels: crate::wire::SmallLevels::new(),
     });
     let root =
         ExprId::from_index(0).ok_or(LeafHalt::Fault(InferenceFault::LiteralTypeAllocation))?;
@@ -4502,7 +4502,7 @@ impl<'a> InferenceEngine<'a> {
         arguments.reverse();
         let levels: Vec<LevelId> = match reduced.node(cursor) {
             Some(ExprNode::Constant { name, levels }) if *name == state.structure_name => {
-                levels.clone()
+                levels.to_vec()
             }
             _ => {
                 return Err(LeafHalt::Refused(
@@ -6454,7 +6454,7 @@ mod tests {
         let broken = WireExpr::from_parts(
             vec![
                 ExprNode::NatLiteral {
-                    limbs_le: Vec::new(),
+                    limbs_le: crate::wire::SmallLimbs::new(),
                 },
                 ExprNode::Lambda {
                     binder_name: WireName::default(),
@@ -6686,7 +6686,7 @@ mod tests {
                         vec![
                             ExprNode::Constant {
                                 name: WireName::from_parts(vec![NamePart::Text("A".into())]),
-                                levels: Vec::new(),
+                                levels: crate::wire::SmallLevels::new(),
                             },
                             ExprNode::Forall {
                                 binder_name: WireName::from_parts(vec![NamePart::Text("x".into())]),
@@ -6710,7 +6710,7 @@ mod tests {
                         vec![
                             ExprNode::Constant {
                                 name: WireName::from_parts(vec![NamePart::Text("A".into())]),
-                                levels: Vec::new(),
+                                levels: crate::wire::SmallLevels::new(),
                             },
                             ExprNode::Forall {
                                 binder_name: WireName::from_parts(vec![NamePart::Text("y".into())]),
@@ -6752,15 +6752,15 @@ mod tests {
         let mut nodes = vec![
             ExprNode::Constant {
                 name: a_name.clone(),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             }, // 0: A
             ExprNode::Constant {
                 name: f_name.clone(),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             }, // 1: f
             ExprNode::Constant {
                 name: pair_name,
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             }, // 2: pair
             ExprNode::Bound { index: 0 }, // 3: bvar 0
             ExprNode::Bound { index: 1 }, // 4: bvar 1
@@ -6870,7 +6870,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: a_name.clone(),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Bound { index: 0 },
                 ExprNode::Lambda {
@@ -6887,7 +6887,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: a_name,
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Bound { index: 0 },
                 ExprNode::Lambda {
@@ -6954,7 +6954,7 @@ mod tests {
         let a_const = WireExpr::from_parts(
             vec![ExprNode::Constant {
                 name: a_name.clone(),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             }],
             Vec::new(),
             ExprId::ZERO,
@@ -6964,7 +6964,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: a_name.clone(),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Forall {
                     binder_name: WireName::from_parts(vec![NamePart::Text("x".into())]),
@@ -6981,7 +6981,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: a_name.clone(),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Forall {
                     binder_name: WireName::from_parts(vec![NamePart::Text("x".into())]),
@@ -7010,7 +7010,7 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: a_name.clone(),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Forall {
                     binder_name: WireName::from_parts(vec![NamePart::Text("y".into())]),
@@ -7099,15 +7099,15 @@ mod tests {
         let mut nodes = vec![
             ExprNode::Constant {
                 name: a_name.clone(),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             }, // 0: A
             ExprNode::Constant {
                 name: f_name.clone(),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             }, // 1: f
             ExprNode::Constant {
                 name: pair_fn_name,
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             }, // 2: pairFn
             ExprNode::Bound { index: 0 }, // 3: bvar 0
         ];
@@ -7180,11 +7180,11 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: a_name.clone(),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 }, // 0: A
                 ExprNode::Constant {
                     name: pair_a_name.clone(),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 }, // 1: pairA
                 ExprNode::Bound { index: 1 }, // 2: x
                 ExprNode::Bound { index: 0 }, // 3: y
@@ -7231,19 +7231,19 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: a_name,
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 }, // 0: A
                 ExprNode::Constant {
                     name: pair_a_name,
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 }, // 1: pairA
                 ExprNode::Constant {
                     name: a1_name,
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 }, // 2: a1
                 ExprNode::Constant {
                     name: a2_name,
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 }, // 3: a2
                 ExprNode::Bound { index: 0 }, // 4: z
                 ExprNode::Let {

@@ -12,8 +12,8 @@
 //! and again before every nonzero natural-limb allocation.
 
 use crate::wire::{
-    ExprId, ExprNode, LevelId, LevelNode, NamePart, WireExpr, WireName, expression_owned_units,
-    level_owned_units,
+    ExprId, ExprNode, LevelId, LevelNode, NamePart, SmallLevels, SmallLimbs, WireExpr, WireName,
+    expression_owned_units, level_owned_units,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,20 +356,12 @@ fn natural_limbs(
     at_byte: usize,
     control: &mut Control,
     cancelled: &mut dyn FnMut() -> bool,
-) -> Result<Vec<u64>, Halt> {
+) -> Result<SmallLimbs, Halt> {
     if value == 0 {
-        return Ok(Vec::new());
+        return Ok(SmallLimbs::new());
     }
     control.poll(at_byte, cancelled)?;
-    let mut limbs = Vec::new();
-    limbs.try_reserve_exact(1).map_err(|_| {
-        control.fault(StringExpansionFault::Allocation {
-            region: StringExpansionAllocation::NaturalLimb,
-            requested: 1,
-        })
-    })?;
-    limbs.push(value);
-    Ok(limbs)
+    Ok(SmallLimbs::one(value))
 }
 
 fn checked_size(
@@ -450,7 +442,7 @@ fn expand(
     let char_constant = control.emit_expression(
         ExprNode::Constant {
             name: top_level_name("Char"),
-            levels: Vec::new(),
+            levels: SmallLevels::new(),
         },
         0,
         &mut nodes,
@@ -459,7 +451,7 @@ fn expand(
     let list_cons = control.emit_expression(
         ExprNode::Constant {
             name: two_part_name("List", "cons"),
-            levels: vec![zero],
+            levels: SmallLevels::from_slice(&[zero]),
         },
         0,
         &mut nodes,
@@ -477,7 +469,7 @@ fn expand(
     let list_nil = control.emit_expression(
         ExprNode::Constant {
             name: two_part_name("List", "nil"),
-            levels: vec![zero],
+            levels: SmallLevels::from_slice(&[zero]),
         },
         value.len(),
         &mut nodes,
@@ -495,7 +487,7 @@ fn expand(
     let char_of_nat = control.emit_expression(
         ExprNode::Constant {
             name: two_part_name("Char", "ofNat"),
-            levels: Vec::new(),
+            levels: SmallLevels::new(),
         },
         0,
         &mut nodes,
@@ -543,7 +535,7 @@ fn expand(
     let string_of_list = control.emit_expression(
         ExprNode::Constant {
             name: two_part_name("String", "ofList"),
-            levels: Vec::new(),
+            levels: SmallLevels::new(),
         },
         value.len(),
         &mut nodes,

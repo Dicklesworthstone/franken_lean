@@ -297,7 +297,7 @@ fn a_k_gate_over_a_deep_literal_recursion_passes_within_a_bounded_step_count() {
         result.term.node(result.term.root()),
         Some(&ExprNode::Constant {
             name: checker_name("w"),
-            levels: Vec::new(),
+            levels: fln_checker::wire::SmallLevels::new(),
         }),
         "the cast reduces to its minor premise by K"
     );

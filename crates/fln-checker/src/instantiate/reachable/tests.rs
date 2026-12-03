@@ -97,7 +97,9 @@ fn sparse_level_subject_does_not_spend_the_unrelated_arena() {
 
 #[test]
 fn sparse_term_subject_omits_unused_expressions_and_universes() {
-    let literal = ExprNode::NatLiteral { limbs_le: vec![7] };
+    let literal = ExprNode::NatLiteral {
+        limbs_le: crate::wire::SmallLimbs::one(7),
+    };
     let mut nodes = vec![ExprNode::StringLiteral("unrelated".to_owned()); 20_000];
     nodes[10_000] = literal.clone();
     let term = WireExpr::from_parts(nodes, vec![LevelNode::Zero; 20_000], eid(10_000));
@@ -128,7 +130,7 @@ fn every_expression_edge_is_remapped_without_erasing_payload() {
             ExprNode::Bound { index: 0 },
             ExprNode::Constant {
                 name: name("f"),
-                levels: vec![level, level],
+                levels: crate::wire::SmallLevels::from_slice(&[level, level]),
             },
             ExprNode::Apply {
                 function: eid(offset + 2),
@@ -190,7 +192,7 @@ fn leaf_payloads_are_not_reinterpreted() {
         ExprNode::Free { name: name("free") },
         ExprNode::Meta { name: name("hole") },
         ExprNode::NatLiteral {
-            limbs_le: vec![u64::MAX, 1],
+            limbs_le: crate::wire::SmallLimbs::from_slice(&[u64::MAX, 1]),
         },
         ExprNode::StringLiteral("α\0β".to_owned()),
     ] {
@@ -215,7 +217,7 @@ fn substitution_remains_simultaneous_and_repeated_roots_stay_shared() {
     let term = WireExpr::from_parts(
         vec![ExprNode::Constant {
             name: name("c"),
-            levels: vec![lid(0), lid(1), lid(0)],
+            levels: crate::wire::SmallLevels::from_slice(&[lid(0), lid(1), lid(0)]),
         }],
         vec![
             LevelNode::Parameter(name("u")),
@@ -363,7 +365,9 @@ fn deep_shared_terms_and_levels_use_heap_frames_and_linear_work() {
         .stack_size(256 * 1024)
         .spawn(|| {
             let depth = 4_000;
-            let mut nodes = vec![ExprNode::NatLiteral { limbs_le: vec![0] }];
+            let mut nodes = vec![ExprNode::NatLiteral {
+                limbs_le: crate::wire::SmallLimbs::one(0),
+            }];
             let mut levels = vec![LevelNode::Zero];
             for index in 1..=depth {
                 nodes.push(ExprNode::Apply {
@@ -428,7 +432,9 @@ fn malformed_reachable_references_remain_internal_faults() {
 #[test]
 fn all_resource_limits_remain_typed_nonanswers() {
     let term = WireExpr::from_parts(
-        vec![ExprNode::NatLiteral { limbs_le: vec![7] }],
+        vec![ExprNode::NatLiteral {
+            limbs_le: crate::wire::SmallLimbs::one(7),
+        }],
         Vec::new(),
         eid(0),
     );
@@ -452,7 +458,7 @@ fn cancellation_at_each_reachable_checkpoint_never_publishes_partial_output() {
     let term = WireExpr::from_parts(
         vec![ExprNode::Constant {
             name: name("c"),
-            levels: vec![lid(0), lid(0)],
+            levels: crate::wire::SmallLevels::from_slice(&[lid(0), lid(0)]),
         }],
         vec![LevelNode::Parameter(name("u"))],
         eid(0),

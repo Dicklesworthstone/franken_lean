@@ -91,7 +91,7 @@ fn reduced(
 
 fn output_nat(term: &WireExpr) -> Vec<u64> {
     match term.node(term.root()) {
-        Some(ExprNode::NatLiteral { limbs_le }) => limbs_le.clone(),
+        Some(ExprNode::NatLiteral { limbs_le }) => limbs_le.to_vec(),
         other => panic!("expected Nat literal output, got {other:?}"),
     }
 }

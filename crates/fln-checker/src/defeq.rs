@@ -2146,7 +2146,7 @@ fn materialize_nat_literal_predecessor(
     control.commit_offset_materialization(admission);
     Ok(WireExpr::from_parts(
         vec![ExprNode::NatLiteral {
-            limbs_le: predecessor,
+            limbs_le: predecessor.into(),
         }],
         Vec::new(),
         root,
@@ -5211,11 +5211,11 @@ mod tests {
             vec![
                 ExprNode::Constant {
                     name: name("f"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Constant {
                     name: name("an_argument_with_a_long_name"),
-                    levels: Vec::new(),
+                    levels: crate::wire::SmallLevels::new(),
                 },
                 ExprNode::Apply {
                     function: id(0),
@@ -5277,14 +5277,16 @@ mod tests {
     fn a_noncanonical_private_nat_literal_faults_before_offset_materialization() {
         let root = ExprId::from_index(0).expect("zero expression index");
         let noncanonical = WireExpr::from_parts(
-            vec![ExprNode::NatLiteral { limbs_le: vec![0] }],
+            vec![ExprNode::NatLiteral {
+                limbs_le: crate::wire::SmallLimbs::one(0),
+            }],
             Vec::new(),
             root,
         );
         let other = WireExpr::from_parts(
             vec![ExprNode::Constant {
                 name: WireName::default(),
-                levels: Vec::new(),
+                levels: crate::wire::SmallLevels::new(),
             }],
             Vec::new(),
             root,
@@ -5310,7 +5312,9 @@ mod tests {
     fn generated_pool_sweeps_unreachable_generations_without_recycling_indices() {
         let root = ExprId::from_index(0).expect("zero expression index");
         let small = WireExpr::from_parts(
-            vec![ExprNode::NatLiteral { limbs_le: vec![1] }],
+            vec![ExprNode::NatLiteral {
+                limbs_le: crate::wire::SmallLimbs::one(1),
+            }],
             Vec::new(),
             root,
         );
