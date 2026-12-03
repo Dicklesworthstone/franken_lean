@@ -1651,3 +1651,289 @@ fn sealed_capsule_and_standalone_olean_json_reports_match_verdicts() {
     assert!(corrupt_json.contains("\"authority\":false"));
     assert!(corrupt_json.contains("\"error_kind\":\"bad-magic\""));
 }
+
+#[derive(Clone, Copy)]
+enum JudgeRunner {
+    Native,
+    Node,
+}
+
+fn run_command_with_stdin(
+    runner: JudgeRunner,
+    args: &[&str],
+    input: &[u8],
+) -> std::process::Output {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let (mut command, label) = match runner {
+        JudgeRunner::Native => (
+            Command::new(env!("CARGO_BIN_EXE_fln-wasm-judge")),
+            "fln-wasm-judge",
+        ),
+        JudgeRunner::Node => (Command::new("node"), "node"),
+    };
+    let mut child = command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|err| panic!("failed to spawn {label}: {err}"));
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let _ = stdin.write_all(input);
+    }
+    child
+        .wait_with_output()
+        .unwrap_or_else(|err| panic!("failed waiting on {label}: {err}"))
+}
+
+struct JudgeVector {
+    label: &'static str,
+    args: Vec<&'static str>,
+    input: Vec<u8>,
+    expected_exit: i32,
+    expected_json: String,
+}
+
+fn build_judge_vectors() -> Vec<JudgeVector> {
+    let base_constants = {
+        let mut list = unit_inductive("Judge.Unit");
+        list.push(simple_axiom("Judge.P"));
+        list.push(identity_theorem("Judge.id", "A", BinderInfo::Default));
+        list
+    };
+    let base = encode_module(&base_constants, &[], 2);
+    let top = encode_module(
+        &[proposition_alias("Judge.alias", "Judge.P")],
+        &["JBase"],
+        4,
+    );
+    let accepted_capsule = seal_modules(&[("JTop", &top), ("JBase", &base)]);
+
+    let bad_mod = encode_module(&[ill_typed_def("Judge.bad")], &[], 2);
+    let rejected_capsule =
+        untrusted_module_capsule(&[("JBad", &bad_mod, 1)], ObjectRequirementV1::Required);
+
+    let mut tampered_capsule = accepted_capsule.clone();
+    let mid = tampered_capsule.len() / 2;
+    tampered_capsule[mid] ^= 0xff;
+
+    let default_budget = VerificationBudget::default();
+    let tight_budget = VerificationBudget {
+        max_declarations: 0,
+        ..default_budget
+    };
+    let tiny_bytes_budget = VerificationBudget {
+        max_payload_bytes: 16,
+        ..default_budget
+    };
+
+    let accepted_v = verify_flnpack_capsule(&accepted_capsule, default_budget);
+    assert_eq!(accepted_v.exit_code(), 0);
+    let rejected_v = verify_flnpack_capsule(&rejected_capsule, default_budget);
+    assert_eq!(rejected_v.exit_code(), 1);
+    let tampered_v = verify_flnpack_capsule(&tampered_capsule, default_budget);
+    assert_eq!(tampered_v.exit_code(), 2);
+    let bad_magic_v = verify_flnpack_capsule(b"not a capsule", default_budget);
+    assert_eq!(bad_magic_v.exit_code(), 2);
+    let tight_v = verify_flnpack_capsule(&accepted_capsule, tight_budget);
+    assert_eq!(tight_v.exit_code(), 3);
+    let tiny_bytes_v = Verdict::Inconclusive {
+        verified_so_far: 0,
+        reason: format!(
+            "input exceeds byte budget {}",
+            tiny_bytes_budget.max_payload_bytes
+        ),
+    };
+    assert_eq!(tiny_bytes_v.exit_code(), 3);
+    assert_eq!(
+        verify_flnpack_capsule(&accepted_capsule, tiny_bytes_budget).exit_code(),
+        3
+    );
+    let olean_v = verify_olean_parts(&[&base], default_budget);
+    assert_eq!(olean_v.exit_code(), 0);
+
+    vec![
+        JudgeVector {
+            label: "accepted-multi-module-capsule",
+            args: vec!["--flnpack"],
+            input: accepted_capsule.clone(),
+            expected_exit: 0,
+            expected_json: accepted_v.to_json(),
+        },
+        JudgeVector {
+            label: "rejected-ill-typed-capsule",
+            args: vec![],
+            input: rejected_capsule,
+            expected_exit: 1,
+            expected_json: rejected_v.to_json(),
+        },
+        JudgeVector {
+            label: "malformed-tampered-capsule",
+            args: vec![],
+            input: tampered_capsule,
+            expected_exit: 2,
+            expected_json: tampered_v.to_json(),
+        },
+        JudgeVector {
+            label: "malformed-bad-magic",
+            args: vec![],
+            input: b"not a capsule".to_vec(),
+            expected_exit: 2,
+            expected_json: bad_magic_v.to_json(),
+        },
+        JudgeVector {
+            label: "inconclusive-max-declarations-zero",
+            args: vec!["--max-declarations", "0"],
+            input: accepted_capsule.clone(),
+            expected_exit: 3,
+            expected_json: tight_v.to_json(),
+        },
+        JudgeVector {
+            label: "inconclusive-max-payload-bytes-16",
+            args: vec!["--max-payload-bytes", "16"],
+            input: accepted_capsule,
+            expected_exit: 3,
+            expected_json: tiny_bytes_v.to_json(),
+        },
+        JudgeVector {
+            label: "accepted-standalone-olean",
+            args: vec!["--olean"],
+            input: base,
+            expected_exit: 0,
+            expected_json: olean_v.to_json(),
+        },
+    ]
+}
+
+#[test]
+fn fln_wasm_judge_cli_matches_library_verdicts_across_all_classes() {
+    for vector in build_judge_vectors() {
+        let out = run_command_with_stdin(JudgeRunner::Native, &vector.args, &vector.input);
+        assert_eq!(
+            out.status.code(),
+            Some(vector.expected_exit),
+            "{}: stderr={}",
+            vector.label,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "{}: unexpected stderr: {}",
+            vector.label,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).expect("utf-8 stdout"),
+            format!("{}\n", vector.expected_json),
+            "{}: stdout mismatch",
+            vector.label
+        );
+    }
+
+    let version = run_command_with_stdin(JudgeRunner::Native, &["--version"], &[]);
+    assert_eq!(version.status.code(), Some(0));
+    let version_text = String::from_utf8(version.stdout).expect("utf-8 version");
+    assert!(version_text.contains(fln_wasm::SCHEMA_WASM_JUDGE_VERDICT));
+    assert!(version_text.contains(fln_wasm::PIN_TAG));
+    assert!(version_text.contains(fln_wasm::PIN_COMMIT));
+
+    let bad_flag = run_command_with_stdin(JudgeRunner::Native, &["--bogus-flag"], &[]);
+    assert_eq!(bad_flag.status.code(), Some(2));
+    assert!(bad_flag.stdout.is_empty());
+    assert!(!bad_flag.stderr.is_empty());
+}
+
+fn locate_wasm32_wasip1_judge() -> std::path::PathBuf {
+    if let Ok(explicit) = std::env::var("FLN_WASM_JUDGE_WASM") {
+        let path = std::path::PathBuf::from(explicit);
+        assert!(
+            path.is_file(),
+            "FLN_WASM_JUDGE_WASM points to missing file: {}",
+            path.display()
+        );
+        return path;
+    }
+    let native = std::path::Path::new(env!("CARGO_BIN_EXE_fln-wasm-judge"));
+    let mut candidates = Vec::new();
+    if let Some(target_dir) = native.parent().and_then(|p| p.parent()) {
+        candidates.push(target_dir.join("wasm32-wasip1/debug/fln-wasm-judge.wasm"));
+        if let Some(outer_target) = target_dir.parent() {
+            candidates.push(outer_target.join("wasm32-wasip1/debug/fln-wasm-judge.wasm"));
+        }
+    }
+    for candidate in &candidates {
+        if candidate.is_file() {
+            return candidate.clone();
+        }
+    }
+    panic!(
+        "wasm32-wasip1 Judge artifact not found (checked {:?}); build it first with \
+         `cargo build --locked --target wasm32-wasip1 -p fln-wasm --bin fln-wasm-judge`",
+        candidates
+    );
+}
+
+#[test]
+#[ignore = "requires prebuilt wasm32-wasip1 fln-wasm-judge.wasm and node:wasi"]
+fn wasm32_wasip1_judge_matches_native_bit_for_bit_in_node_wasi() {
+    let wasm_path = locate_wasm32_wasip1_judge();
+    let wasm_path_str = wasm_path
+        .to_str()
+        .expect("wasm path must be valid UTF-8 for node argv");
+
+    let js_runner = r#"
+const fs = require('node:fs');
+const { WASI } = require('node:wasi');
+const [wasmPath, ...wasmArgs] = process.argv.slice(1);
+const wasi = new WASI({
+  version: 'preview1',
+  args: ['fln-wasm-judge', ...wasmArgs],
+  returnOnExit: true,
+});
+const mod = new WebAssembly.Module(fs.readFileSync(wasmPath));
+const inst = new WebAssembly.Instance(mod, wasi.getImportObject());
+const code = wasi.start(inst);
+process.exitCode = code;
+"#;
+
+    for vector in build_judge_vectors() {
+        let native_out = run_command_with_stdin(JudgeRunner::Native, &vector.args, &vector.input);
+        let mut node_args = vec!["--no-warnings", "-e", js_runner, wasm_path_str];
+        node_args.extend(vector.args.iter().copied());
+        let wasm_out = run_command_with_stdin(JudgeRunner::Node, &node_args, &vector.input);
+
+        assert_eq!(
+            wasm_out.status.code(),
+            Some(vector.expected_exit),
+            "WASM {}: exit mismatch (stderr={})",
+            vector.label,
+            String::from_utf8_lossy(&wasm_out.stderr)
+        );
+        assert_eq!(
+            wasm_out.status.code(),
+            native_out.status.code(),
+            "{}: native vs wasm exit code diverged",
+            vector.label
+        );
+        assert!(
+            wasm_out.stderr.is_empty(),
+            "WASM {}: unexpected stderr: {}",
+            vector.label,
+            String::from_utf8_lossy(&wasm_out.stderr)
+        );
+        assert_eq!(
+            wasm_out.stdout, native_out.stdout,
+            "{}: native vs V8 WebAssembly stdout diverged",
+            vector.label
+        );
+        assert_eq!(
+            String::from_utf8(wasm_out.stdout).expect("utf-8 wasm stdout"),
+            format!("{}\n", vector.expected_json),
+            "WASM {}: verdict JSON diverged from library",
+            vector.label
+        );
+    }
+}

@@ -201,6 +201,20 @@ impl Verdict {
         matches!(self, Self::Accepted { .. } | Self::Rejected { .. })
     }
 
+    /// Process exit code following FL-INV-07 separation:
+    /// - `0`: `Accepted` (authoritative acceptance)
+    /// - `1`: `Rejected` (authoritative semantic rejection)
+    /// - `2`: `Malformed` (corrupt/unsupported input; non-authoritative)
+    /// - `3`: `Inconclusive` (budget/deferral/I/O stop; never acceptance or rejection)
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::Accepted { .. } => 0,
+            Self::Rejected { .. } => 1,
+            Self::Malformed(_) => 2,
+            Self::Inconclusive { .. } => 3,
+        }
+    }
+
     /// Deterministic, zero-dependency JSON rendering of this verdict under
     /// [`SCHEMA_WASM_JUDGE_VERDICT`], bound to [`PIN_TAG`], [`PIN_COMMIT`],
     /// and [`PINNED_EPOCH`].
@@ -1259,6 +1273,7 @@ mod tests {
         let accepted = Verdict::Accepted { declarations: 42 };
         assert!(accepted.is_accepted());
         assert!(accepted.is_authoritative());
+        assert_eq!(accepted.exit_code(), 0);
         let accepted_json = accepted.to_json();
         assert!(accepted_json.contains("\"schema\":\"fln.wasm-judge-verdict/1\""));
         assert!(accepted_json.contains("\"pin_tag\":\"v4.32.0\""));
@@ -1273,6 +1288,7 @@ mod tests {
         };
         assert!(!rejected.is_accepted());
         assert!(rejected.is_authoritative());
+        assert_eq!(rejected.exit_code(), 1);
         let rejected_json = rejected.to_json();
         assert!(rejected_json.contains("\"status\":\"rejected\""));
         assert!(rejected_json.contains("\"accepted\":false"));
@@ -1285,6 +1301,7 @@ mod tests {
         };
         assert!(!inconclusive.is_accepted());
         assert!(!inconclusive.is_authoritative());
+        assert_eq!(inconclusive.exit_code(), 3);
         let inc_json = inconclusive.to_json();
         assert!(inc_json.contains("\"status\":\"inconclusive\""));
         assert!(inc_json.contains("\"accepted\":false"));
@@ -1298,6 +1315,7 @@ mod tests {
         });
         assert!(!integrity.is_accepted());
         assert!(!integrity.is_authoritative());
+        assert_eq!(integrity.exit_code(), 2);
         let integrity_json = integrity.to_json();
         assert!(integrity_json.contains("\"error_kind\":\"integrity-mismatch\""));
         assert!(integrity_json.contains(&format!("\"expected_hex\":\"{}\"", "ab".repeat(32))));

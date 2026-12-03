@@ -64,7 +64,7 @@ jobs:
         run: |
           channel=$(sed -n 's/^channel = "\([^" ]*\)".*/\1/p' rust-toolchain.toml)
           test -n "$channel"
-          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown,wasm32-wasip1
           rustc --version
       - name: rustfmt
         # Format only this workspace's members (all 34 crates/tools). `--all`
@@ -81,6 +81,11 @@ jobs:
       - name: wasm32-unknown-unknown check (fln-wasm)
         if: ${{ !cancelled() }}
         run: cargo check --locked --target wasm32-unknown-unknown -p fln-wasm
+      - name: wasm32-wasip1 Judge build and V8 WASI parity (fln-wasm)
+        if: ${{ !cancelled() }}
+        run: |
+          cargo build --locked --target wasm32-wasip1 -p fln-wasm --bin fln-wasm-judge
+          cargo test --locked -p fln-wasm --test verify_capsule wasm32_wasip1_judge_matches_native_bit_for_bit_in_node_wasi -- --ignored --exact --nocapture
       - name: install and verify the SUITE.lock Reference for source tests
         id: reference
         if: ${{ !cancelled() }}
