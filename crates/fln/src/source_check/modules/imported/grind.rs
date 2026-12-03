@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct Scopes<'a> {
     indices: BTreeMap<&'a Name, usize>,
     owners: BTreeMap<Name, Vec<(usize, &'a ConstantInfo)>>,
+    reach: super::structures::ModuleReachCache,
     work_left: u64,
 }
 
@@ -114,6 +115,12 @@ impl<'a> Scopes<'a> {
         let mut result = Self {
             indices: BTreeMap::new(),
             owners: BTreeMap::new(),
+            reach: super::structures::ModuleReachCache::new(
+                checked.modules.len(),
+                "grind-pattern import-closure work",
+                "grind-pattern import-closure allocation",
+                "grind-pattern import graph is incomplete",
+            ),
             work_left,
         };
         for row in rows.iter().flatten() {
@@ -174,33 +181,16 @@ impl<'a> Scopes<'a> {
         if origin.find(declaration) == Some(target) {
             return Ok(());
         }
-        let mut pending = vec![module];
-        let mut seen = HashSet::new();
-        while let Some(index) = pending.pop() {
-            tick(&mut self.work_left)?;
-            seen.try_reserve(1).map_err(|_| {
-                SourceOleanImportError::Limit("grind-pattern import-closure allocation")
-            })?;
-            if !seen.insert(index) {
-                continue;
-            }
-            if self.owners.get(declaration).is_some_and(|owners| {
-                owners
-                    .iter()
-                    .any(|(owner, constant)| *owner == index && *constant == target)
-            }) {
-                return Ok(());
-            }
-            for import in &checked.modules[index].decoded.module.imports {
-                tick(&mut self.work_left)?;
-                let dependency = self.indices.get(&import.module).copied().ok_or(
-                    SourceOleanImportError::Internal("grind-pattern import graph is incomplete"),
-                )?;
-                pending.try_reserve(1).map_err(|_| {
-                    SourceOleanImportError::Limit("grind-pattern import-closure allocation")
-                })?;
-                pending.push(dependency);
-            }
+        let reachable = self
+            .reach
+            .closure(checked, &self.indices, module, &mut self.work_left)?;
+        if self.owners.get(declaration).is_some_and(|owners| {
+            owners.iter().any(|(owner, constant)| {
+                super::structures::ModuleReachCache::contains(reachable, *owner)
+                    && *constant == target
+            })
+        }) {
+            return Ok(());
         }
         Err(error(
             "a grind-pattern entry is outside this module's checked import closure",

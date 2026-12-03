@@ -53,10 +53,150 @@ fn validate_owner(
     Ok(())
 }
 
+/// Memoized per-module transitive import-closure bitsets over a `CheckedOleanSet`.
+///
+/// Each module's reachability bitset is materialized at most once in post-order
+/// over its direct imports (O(V + E) total ticks across an entire 10,976-module
+/// Mathlib closure) so checking whether a candidate owner lies inside a module's
+/// checked import closure is O(1) instead of repeating a full DFS per row.
+pub(super) struct ModuleReachCache {
+    closures: Vec<Option<Vec<u64>>>,
+    words: usize,
+    work_label: &'static str,
+    alloc_label: &'static str,
+    graph_label: &'static str,
+}
+
+impl ModuleReachCache {
+    pub(super) fn new(
+        module_count: usize,
+        work_label: &'static str,
+        alloc_label: &'static str,
+        graph_label: &'static str,
+    ) -> Self {
+        Self {
+            closures: Vec::new(),
+            words: module_count.div_ceil(64),
+            work_label,
+            alloc_label,
+            graph_label,
+        }
+    }
+
+    fn tick(&self, work_left: &mut u64) -> Result<()> {
+        *work_left = work_left
+            .checked_sub(1)
+            .ok_or(SourceOleanImportError::Limit(self.work_label))?;
+        Ok(())
+    }
+
+    pub(super) fn closure<'s>(
+        &'s mut self,
+        checked: &CheckedOleanSet,
+        indices: &BTreeMap<&Name, usize>,
+        root: usize,
+        work_left: &mut u64,
+    ) -> Result<&'s [u64]> {
+        if self.closures.is_empty() && !checked.modules.is_empty() {
+            self.closures
+                .try_reserve_exact(checked.modules.len())
+                .map_err(|_| SourceOleanImportError::Limit(self.alloc_label))?;
+            self.closures.resize_with(checked.modules.len(), || None);
+        }
+        if self.closures.get(root).is_some_and(Option::is_some) {
+            return self.closures[root]
+                .as_deref()
+                .ok_or(SourceOleanImportError::Internal(self.graph_label));
+        }
+        let mut stack = vec![(root, false)];
+        let mut visiting = HashSet::new();
+        while let Some((node, ready)) = stack.pop() {
+            if self.closures.get(node).is_some_and(Option::is_some) {
+                continue;
+            }
+            if ready {
+                visiting.remove(&node);
+                let mut bits = Vec::new();
+                bits.try_reserve_exact(self.words)
+                    .map_err(|_| SourceOleanImportError::Limit(self.alloc_label))?;
+                bits.resize(self.words, 0);
+                bitset_insert(&mut bits, node);
+                for import in &checked.modules[node].decoded.module.imports {
+                    let dependency = indices
+                        .get(&import.module)
+                        .copied()
+                        .ok_or(SourceOleanImportError::Internal(self.graph_label))?;
+                    if let Some(dep_bits) = self.closures.get(dependency).and_then(Option::as_ref) {
+                        bitset_union_into(&mut bits, dep_bits);
+                    } else {
+                        bitset_insert(&mut bits, dependency);
+                    }
+                }
+                if let Some(slot) = self.closures.get_mut(node) {
+                    *slot = Some(bits);
+                }
+                continue;
+            }
+            self.tick(work_left)?;
+            visiting
+                .try_reserve(1)
+                .map_err(|_| SourceOleanImportError::Limit(self.alloc_label))?;
+            if !visiting.insert(node) {
+                continue;
+            }
+            stack
+                .try_reserve(1)
+                .map_err(|_| SourceOleanImportError::Limit(self.alloc_label))?;
+            stack.push((node, true));
+            for import in &checked.modules[node].decoded.module.imports {
+                self.tick(work_left)?;
+                let dependency = indices
+                    .get(&import.module)
+                    .copied()
+                    .ok_or(SourceOleanImportError::Internal(self.graph_label))?;
+                if self.closures.get(dependency).is_none_or(Option::is_none)
+                    && !visiting.contains(&dependency)
+                {
+                    stack
+                        .try_reserve(1)
+                        .map_err(|_| SourceOleanImportError::Limit(self.alloc_label))?;
+                    stack.push((dependency, false));
+                }
+            }
+        }
+        self.closures
+            .get(root)
+            .and_then(Option::as_deref)
+            .ok_or(SourceOleanImportError::Internal(self.graph_label))
+    }
+
+    pub(super) fn contains(bits: &[u64], index: usize) -> bool {
+        bitset_contains(bits, index)
+    }
+}
+
 pub(super) struct Scopes<'a> {
     indices: BTreeMap<&'a Name, usize>,
     owners: BTreeMap<Name, Vec<(usize, &'a ConstantInfo)>>,
+    reach: ModuleReachCache,
     work_left: u64,
+}
+
+fn bitset_contains(bits: &[u64], index: usize) -> bool {
+    bits.get(index / 64)
+        .is_some_and(|word| (*word & (1_u64 << (index % 64))) != 0)
+}
+
+fn bitset_insert(bits: &mut [u64], index: usize) {
+    if let Some(word) = bits.get_mut(index / 64) {
+        *word |= 1_u64 << (index % 64);
+    }
+}
+
+fn bitset_union_into(dst: &mut [u64], src: &[u64]) {
+    for (target, source) in dst.iter_mut().zip(src) {
+        *target |= *source;
+    }
 }
 
 impl<'a> Scopes<'a> {
@@ -68,6 +208,12 @@ impl<'a> Scopes<'a> {
         let mut result = Self {
             indices: BTreeMap::new(),
             owners: BTreeMap::new(),
+            reach: ModuleReachCache::new(
+                checked.modules.len(),
+                "structure parent import-closure work",
+                "structure parent import-closure allocation",
+                "structure parent import graph is incomplete",
+            ),
             work_left,
         };
         if rows.is_empty() {
@@ -134,38 +280,22 @@ impl<'a> Scopes<'a> {
         {
             return Ok(());
         }
-        let mut pending = vec![module];
-        let mut seen = HashSet::new();
-        while let Some(index) = pending.pop() {
-            self.tick()?;
-            seen.try_reserve(1).map_err(|_| {
-                SourceOleanImportError::Limit("structure parent import-closure allocation")
-            })?;
-            if !seen.insert(index) {
-                continue;
-            }
-            if let Some(owners) = self.owners.get(parent) {
-                for (owner, constant) in owners {
-                    self.work_left =
-                        self.work_left
-                            .checked_sub(1)
-                            .ok_or(SourceOleanImportError::Limit(
-                                "structure parent owner comparison",
-                            ))?;
-                    if *owner == index && same_interface(constant, target, &mut self.work_left)? {
-                        return Ok(());
-                    }
+        let reachable = self
+            .reach
+            .closure(checked, &self.indices, module, &mut self.work_left)?;
+        if let Some(owners) = self.owners.get(parent) {
+            for &(owner, constant) in owners {
+                self.work_left =
+                    self.work_left
+                        .checked_sub(1)
+                        .ok_or(SourceOleanImportError::Limit(
+                            "structure parent owner comparison",
+                        ))?;
+                if ModuleReachCache::contains(reachable, owner)
+                    && same_interface(constant, target, &mut self.work_left)?
+                {
+                    return Ok(());
                 }
-            }
-            for import in &checked.modules[index].decoded.module.imports {
-                self.tick()?;
-                let dependency = self.indices.get(&import.module).copied().ok_or(
-                    SourceOleanImportError::Internal("structure parent import graph is incomplete"),
-                )?;
-                pending.try_reserve(1).map_err(|_| {
-                    SourceOleanImportError::Limit("structure parent import-closure allocation")
-                })?;
-                pending.push(dependency);
             }
         }
         Err(error(
@@ -310,3 +440,133 @@ pub(super) fn error(module: &Name, record: &Name, error: RecordError) -> SourceO
 #[cfg(test)]
 #[path = "structures/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod memoized_closure_tests {
+    use super::*;
+
+    #[test]
+    fn memoized_transitive_closures_check_deep_chains_in_linear_work() {
+        let limits = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
+        let engine = Engine::with_source_seed(limits)
+            .unwrap()
+            .into_complete()
+            .unwrap()
+            .check_source_files(
+                &[b"structure Parent where\n  value : Nat\nstructure Child extends Parent where\n  extra : Nat"],
+                &KVMap::new(),
+                SourceCheckLimits::new(limits),
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap()
+            .engine;
+        let root = engine.logical_root(&KVMap::new());
+        let mk_mod =
+            |name: String, imports: Vec<Name>, constants: Vec<ConstantInfo>| CheckedOleanModule {
+                name: Name::from_components([name.as_str()]),
+                decoded: DecodedOlean {
+                    header: OleanHeader {
+                        version: OLEAN_ACCEPTED_VERSIONS[0],
+                        flags: 0,
+                        lean_version: OLEAN_PIN_TAG.into(),
+                        githash: OLEAN_PIN_COMMIT.into(),
+                        base_addr: 0,
+                    },
+                    walk: OleanWalkReport::default(),
+                    module: OleanModuleData {
+                        is_module: false,
+                        imports: imports
+                            .into_iter()
+                            .map(|module| OleanModuleImport {
+                                module,
+                                import_all: false,
+                                is_exported: true,
+                                is_meta: false,
+                            })
+                            .collect(),
+                        const_names: constants
+                            .iter()
+                            .map(|info| info.name().to_display_string())
+                            .collect(),
+                        constants: constants.len() as u64,
+                        extra_const_names: 0,
+                        extensions: vec![],
+                    },
+                    constants,
+                    independent: IndependentReading::Unread("synthetic chain test".into()),
+                    companion_parts_loaded: false,
+                },
+                base_logical_root: root,
+                result_logical_root: root,
+                declarations: vec![],
+            };
+        let parent_name = Name::from_components(["Parent"]);
+        let child_name = Name::from_components(["Child"]);
+        let parent_const = engine.environment.find(&parent_name).unwrap().clone();
+        let run_chain = |n: usize| -> u64 {
+            let mut modules = Vec::with_capacity(n + 1);
+            modules.push(mk_mod("M0".into(), vec![], vec![parent_const.clone()]));
+            for i in 1..n {
+                modules.push(mk_mod(
+                    format!("M{i}"),
+                    vec![Name::from_components([format!("M{}", i - 1).as_str()])],
+                    vec![],
+                ));
+            }
+            modules.push(mk_mod("Unrelated".into(), vec![], vec![]));
+            let checked = CheckedOleanSet {
+                engine: engine.clone(),
+                base_logical_root: root,
+                result_logical_root: root,
+                modules,
+            };
+            let row = metadata::StructureEntry {
+                name: child_name.clone(),
+                fields: vec![],
+                parents: vec![metadata::StructureParent {
+                    name: parent_name.clone(),
+                    subobject: true,
+                    projection: Name::from_components(["Child", "toParent"]),
+                }],
+            };
+            let mut scopes = Scopes::new(&checked, std::slice::from_ref(&row), 200_000).unwrap();
+            let start_work = scopes.work_left;
+            for i in 0..n {
+                scopes
+                    .validate(
+                        &checked,
+                        &Environment::new(),
+                        &engine.environment,
+                        i,
+                        &child_name,
+                        &parent_name,
+                    )
+                    .unwrap();
+            }
+            let spent = start_work - scopes.work_left;
+            assert!(
+                scopes
+                    .validate(
+                        &checked,
+                        &Environment::new(),
+                        &engine.environment,
+                        n,
+                        &child_name,
+                        &parent_name,
+                    )
+                    .is_err(),
+                "unrelated sibling must remain outside the transitive closure"
+            );
+            spent
+        };
+        let spent_160 = run_chain(160);
+        let spent_320 = run_chain(320);
+        // Quadratic DFS would scale ~4x; memoized closures + per-query
+        // interface comparison scale linearly (~2x).
+        assert!(
+            spent_320 * 10 < spent_160 * 22,
+            "memoized reachability should scale linearly: 160={spent_160}, 320={spent_320}"
+        );
+    }
+}

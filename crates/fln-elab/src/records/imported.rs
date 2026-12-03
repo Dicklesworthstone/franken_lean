@@ -594,6 +594,13 @@ impl ImportedStructures {
     }
 
     pub(super) fn read_all(env: &Environment) -> Result<Self, RecordError> {
+        Self::read_all_with_row_budget(env, MAX_NODES)
+    }
+
+    fn read_all_with_row_budget(
+        env: &Environment,
+        row_node_budget: usize,
+    ) -> Result<Self, RecordError> {
         let Some(extension) = env.extension(&extension_name()) else {
             return Ok(Self::default());
         };
@@ -603,7 +610,6 @@ impl ImportedStructures {
         if extension.len() > MAX_ROWS {
             return Err(RecordError::ResourceLimit);
         }
-        let mut remaining = MAX_NODES;
         let mut bytes_left = MAX_BYTES;
         let mut cells_left = MAX_CELLS;
         let mut entries = BTreeMap::new();
@@ -617,7 +623,11 @@ impl ImportedStructures {
                 .ok_or(RecordError::ResourceLimit)?;
             let mut bytes: &[u8] = payload.payload.as_ref();
             let row = decode(&mut bytes, &mut cells_left)?;
-            let parents = validate(validation, &row, &mut remaining)?;
+            // Mirror `Activation::register`: each structure gets its own node
+            // validation budget while `MAX_ROWS`, `MAX_BYTES`, `MAX_PAYLOAD`,
+            // `MAX_CELLS`, and `acyclic` still bound the whole journal.
+            let mut row_remaining = row_node_budget;
+            let parents = validate(validation, &row, &mut row_remaining)?;
             if native.parents(&row.name) != parents.as_slice() {
                 return Err(RecordError::InvalidTelescope);
             }
@@ -625,7 +635,8 @@ impl ImportedStructures {
                 return Err(RecordError::DuplicateField);
             }
         }
-        acyclic(&entries, entries.keys(), &mut remaining)?;
+        let mut acyclic_remaining = MAX_NODES;
+        acyclic(&entries, entries.keys(), &mut acyclic_remaining)?;
         Ok(Self { entries })
     }
 }
@@ -767,3 +778,53 @@ impl Activation {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod readback_budget_tests {
+    use super::*;
+
+    #[test]
+    fn read_all_gives_each_row_its_own_node_budget_while_preserving_per_row_limit() {
+        let env = tests::base();
+        let env = tests::record(
+            &env,
+            "BudgetS1",
+            vec![],
+            vec![tests::local("val", tests::c("Nat"), BinderInfo::Default)],
+        );
+        let env = tests::record(
+            &env,
+            "BudgetS2",
+            vec![],
+            vec![tests::local("val", tests::c("Nat"), BinderInfo::Default)],
+        );
+        let row = |name: &str| StructureEntry {
+            name: tests::n(name),
+            fields: vec![StructureField {
+                name: tests::n("val"),
+                projection: tests::n(&format!("{name}.val")),
+                subobject: None,
+                binder_info: BinderInfo::Default,
+            }],
+            parents: vec![],
+        };
+        let first = row("BudgetS1");
+        let second = row("BudgetS2");
+        let env = register(&env, &[first.clone(), second]).expect("register two records");
+
+        let mut single_cost = MAX_NODES;
+        validate(&env, &first, &mut single_cost).expect("validate single");
+        let per_row_ticks = MAX_NODES - single_cost;
+        assert!(per_row_ticks > 1);
+
+        // Tighter than one row's cost still fails closed with ResourceLimit.
+        assert_eq!(
+            ImportedStructures::read_all_with_row_budget(&env, per_row_ticks - 1),
+            Err(RecordError::ResourceLimit)
+        );
+        // Exactly one row's cost succeeds across both rows (2 * per_row_ticks total).
+        let read = ImportedStructures::read_all_with_row_budget(&env, per_row_ticks)
+            .expect("per-row budget should cover two identical rows");
+        assert_eq!(read.entries.len(), 2);
+    }
+}

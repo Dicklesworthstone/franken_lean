@@ -186,6 +186,12 @@ pub fn instance_telescope(env: &Environment, type_: &Expr) -> Option<(Vec<Binder
                 binders.push(*binder_info);
                 body.clone()
             }
+            ExprNode::LetE { value, body, .. } => {
+                // Lean's `forallMetaTelescopeReducing` / `computeSynthOrder`
+                // zeta-reduces `let` bindings without recording a `ForallE`
+                // binder (e.g. `instSMulDistribClassAlgEquiv`).
+                body.subst_loose(0, std::slice::from_ref(value)).ok()?
+            }
             ExprNode::MData { expr, .. } => expr.clone(),
             _ => {
                 let mut head = &current;
@@ -209,6 +215,10 @@ pub fn instance_telescope(env: &Environment, type_: &Expr) -> Option<(Vec<Binder
                         _ => return Some((binders, name.clone())),
                     },
                     ExprNode::Lam { .. } if !args.is_empty() => beta(head, &args)?,
+                    ExprNode::LetE { value, body, .. } => {
+                        let reduced = body.subst_loose(0, std::slice::from_ref(value)).ok()?;
+                        args.into_iter().fold(reduced, Expr::app)
+                    }
                     _ => return None,
                 }
             }
@@ -1346,5 +1356,46 @@ mod tests {
                 .candidates(&name)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn instance_telescope_zeta_reduces_let_bindings_without_adding_binders() {
+        use fln_core::level::Level;
+
+        let class_name = Name::from_components(["MyClass"]);
+        let nat_name = Name::from_components(["Nat"]);
+        let env = Environment::new()
+            .add_decl(cache_test_axiom("Nat", Expr::sort(Level::one()), false))
+            .unwrap()
+            .add_decl(cache_test_axiom(
+                "MyClass",
+                Expr::forall_e(
+                    Name::anonymous(),
+                    Expr::const_(nat_name.clone(), Vec::new()),
+                    Expr::sort(Level::one()),
+                    BinderInfo::Default,
+                ),
+                false,
+            ))
+            .unwrap();
+        let nat = Expr::const_(nat_name, Vec::new());
+        let inst_type = Expr::forall_e(
+            Name::from_components(["x"]),
+            nat.clone(),
+            Expr::let_e(
+                Name::from_components(["this"]),
+                nat.clone(),
+                Expr::bvar(0).unwrap(),
+                Expr::app(
+                    Expr::const_(class_name.clone(), Vec::new()),
+                    Expr::bvar(0).unwrap(),
+                ),
+                false,
+            ),
+            BinderInfo::InstImplicit,
+        );
+        let (binders, head) = instance_telescope(&env, &inst_type).expect("let-wrapped instance");
+        assert_eq!(binders, vec![BinderInfo::InstImplicit]);
+        assert_eq!(head, class_name);
     }
 }

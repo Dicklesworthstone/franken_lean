@@ -526,13 +526,18 @@ pub(super) fn run_collecting(
         } else {
             Vec::new()
         };
-        let imported_base = match contexts {
-            Some(contexts) => match contexts.project(&steps, options, &mut meter, cancellation)? {
-                Outcome::Complete(engine) => engine,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        let (imported_base, complete_external_replayed) = match contexts {
+            Some(contexts) => match contexts.project_complete(&steps, &mut meter, cancellation)? {
+                Some(Outcome::Complete(engine)) => (engine, true),
+                Some(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
+                Some(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
+                None => match contexts.project(&steps, options, &mut meter, cancellation)? {
+                    Outcome::Complete(engine) => (engine, false),
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                },
             },
-            None => base.clone(),
+            None => (base.clone(), false),
         };
         if collect_artifacts {
             artifacts::validate_import_scope(
@@ -655,32 +660,34 @@ pub(super) fn run_collecting(
                 };
                 replayed_declarations += export.declarations.len();
             }
-            for step in &steps {
-                if cancellation.is_some_and(CancellationProbe::is_cancelled) {
-                    return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
-                        "source-modules/before-import",
-                    )));
+            if !complete_external_replayed {
+                for step in &steps {
+                    if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+                        return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                            "source-modules/before-import",
+                        )));
+                    }
+                    let replayed = match step {
+                        contexts::Step::Source(dependency, private) => exports
+                            .get(dependency)
+                            .expect("postorder predecessor")
+                            .for_import(*private)
+                            .replay_metadata(
+                                imported,
+                                modules[*dependency].name,
+                                &mut meter,
+                                cancellation,
+                            )?,
+                        contexts::Step::External(name, private) => contexts
+                            .expect("external steps require import contexts")
+                            .replay_metadata(name, *private, imported, &mut meter, cancellation)?,
+                    };
+                    imported = match replayed {
+                        Outcome::Complete(engine) => engine,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
                 }
-                let replayed = match step {
-                    contexts::Step::Source(dependency, private) => exports
-                        .get(dependency)
-                        .expect("postorder predecessor")
-                        .for_import(*private)
-                        .replay_metadata(
-                            imported,
-                            modules[*dependency].name,
-                            &mut meter,
-                            cancellation,
-                        )?,
-                    contexts::Step::External(name, private) => contexts
-                        .expect("external steps require import contexts")
-                        .replay_metadata(name, *private, imported, &mut meter, cancellation)?,
-                };
-                imported = match replayed {
-                    Outcome::Complete(engine) => engine,
-                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                };
             }
             imported = match contexts::finish_imports(
                 imported,

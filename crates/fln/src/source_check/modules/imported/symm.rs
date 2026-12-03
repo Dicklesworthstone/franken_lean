@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct Scopes<'a> {
     indices: BTreeMap<&'a Name, usize>,
     owners: BTreeMap<Name, Vec<(usize, &'a ConstantInfo)>>,
+    reach: super::structures::ModuleReachCache,
     work_left: u64,
 }
 
@@ -26,6 +27,12 @@ impl<'a> Scopes<'a> {
         let mut result = Self {
             indices: BTreeMap::new(),
             owners: BTreeMap::new(),
+            reach: super::structures::ModuleReachCache::new(
+                checked.modules.len(),
+                "symmetry import-closure work",
+                "symmetry import-closure allocation",
+                "symmetry import graph is incomplete",
+            ),
             work_left,
         };
         if rows.is_empty() {
@@ -98,32 +105,16 @@ impl<'a> Scopes<'a> {
         if origin.find(declaration) == Some(target) {
             return Ok(());
         }
-        let mut pending = vec![module];
-        let mut seen = HashSet::new();
-        while let Some(index) = pending.pop() {
-            self.tick()?;
-            seen.try_reserve(1)
-                .map_err(|_| SourceOleanImportError::Limit("symmetry import-closure allocation"))?;
-            if !seen.insert(index) {
-                continue;
-            }
-            if self.owners.get(declaration).is_some_and(|owners| {
-                owners
-                    .iter()
-                    .any(|(owner, constant)| *owner == index && *constant == target)
-            }) {
-                return Ok(());
-            }
-            for import in &checked.modules[index].decoded.module.imports {
-                self.tick()?;
-                let dependency = self.indices.get(&import.module).copied().ok_or(
-                    SourceOleanImportError::Internal("symmetry import graph is incomplete"),
-                )?;
-                pending.try_reserve(1).map_err(|_| {
-                    SourceOleanImportError::Limit("symmetry import-closure allocation")
-                })?;
-                pending.push(dependency);
-            }
+        let reachable = self
+            .reach
+            .closure(checked, &self.indices, module, &mut self.work_left)?;
+        if self.owners.get(declaration).is_some_and(|owners| {
+            owners.iter().any(|(owner, constant)| {
+                super::structures::ModuleReachCache::contains(reachable, *owner)
+                    && *constant == target
+            })
+        }) {
+            return Ok(());
         }
         Err(error(
             "a symmetry entry is outside this module's checked import closure",

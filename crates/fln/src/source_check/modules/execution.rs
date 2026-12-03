@@ -234,7 +234,7 @@ impl imported::SourceOleanImport {
             modules: Vec::new(),
         };
         let contexts =
-            contexts::ImportContexts::capture(&engine, &engine, &checked, BTreeMap::new());
+            contexts::ImportContexts::capture(&engine, &engine, &checked, &[], BTreeMap::new());
         Self {
             contexts,
             macro_journals: Vec::new(),

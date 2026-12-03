@@ -825,15 +825,15 @@ impl AdmittedImport for SourceOleanImport {
 /// that runs strictly after the council, under the caller's full source-import limits.
 /// A checked set comes back as this engine's successor, its other fields copied from
 /// `engine` exactly as the council's own successors carry them.
-pub(super) struct SourceImportHost<'a> {
-    engine: &'a Engine,
+pub(super) struct SourceImportHost<'engine, 'artifact> {
+    engine: &'engine Engine,
     limits: SourceOleanImportLimits,
-    prepared: RefCell<Option<PreparedMetadata>>,
+    prepared: RefCell<Option<PreparedMetadata<'artifact>>>,
 }
 
-impl<'a> SourceImportHost<'a> {
+impl<'engine, 'artifact> SourceImportHost<'engine, 'artifact> {
     #[cfg(test)]
-    pub(super) fn new(engine: &'a Engine, limits: SourceOleanImportLimits) -> Self {
+    pub(super) fn new(engine: &'engine Engine, limits: SourceOleanImportLimits) -> Self {
         Self {
             engine,
             limits,
@@ -844,8 +844,8 @@ impl<'a> SourceImportHost<'a> {
     /// Reject malformed or over-budget metadata before paying for a council or
     /// rebuilding a reused closure. Activation still needs the checked set.
     pub(super) fn prepare(
-        engine: &'a Engine,
-        modules: &[OleanModuleInput<'_>],
+        engine: &'engine Engine,
+        modules: &[OleanModuleInput<'artifact>],
         roots: &[Name],
         limits: SourceOleanImportLimits,
         cancellation: Option<&dyn CancellationProbe>,
@@ -866,7 +866,7 @@ impl<'a> SourceImportHost<'a> {
     }
 }
 
-impl ImportHost for SourceImportHost<'_> {
+impl ImportHost for SourceImportHost<'_, '_> {
     type Import = SourceOleanImport;
     type Error = SourceOleanImportError;
     fn activate(
@@ -877,16 +877,25 @@ impl ImportHost for SourceImportHost<'_> {
         options: &KVMap,
         cancellation: Option<&dyn CancellationProbe>,
     ) -> Result<Outcome<SourceOleanImport>> {
-        let prepared = match self.prepared.borrow_mut().take() {
-            Some(prepared) => prepared,
-            // Full rechecks release the staging data before admission. A reused
-            // closure whose final root fails verification can also call again.
-            // Re-prepare from the same immutable inputs under the same bounds.
-            None => match prepare_source_metadata(modules, roots, self.limits, cancellation)? {
-                Outcome::Complete(prepared) => prepared,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            },
+        if let Some(prepared) = self.prepared.borrow_mut().take() {
+            return self
+                .engine
+                .activate_prepared_source_metadata_with::<instances::imported::ImportActivation>(
+                    checked.map_engine(|engine| self.engine.with_admitted(engine)),
+                    roots,
+                    options,
+                    self.limits,
+                    cancellation,
+                    prepared,
+                );
+        }
+        // Full rechecks release the staging data before admission. A reused
+        // closure whose final root fails verification can also call again.
+        // Re-prepare from the same immutable inputs under the same bounds.
+        let prepared = match prepare_source_metadata(modules, roots, self.limits, cancellation)? {
+            Outcome::Complete(prepared) => prepared,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
         self.engine
             .activate_prepared_source_metadata_with::<instances::imported::ImportActivation>(
@@ -999,13 +1008,13 @@ impl Engine {
     }
 }
 
-struct PreparedMetadata {
+struct PreparedMetadata<'artifact> {
     reports: Vec<SourceMetadataReport>,
     decoded: metadata::SourceExtensions,
     macro_journals: Vec<(Name, Vec<OpaqueExtensionBlock>)>,
     parser_journals: Vec<(Name, Vec<OpaqueExtensionBlock>)>,
-    public: Option<Box<PreparedMetadata>>,
-    exported: BTreeMap<Name, DecodedOlean>,
+    public: Option<Box<PreparedMetadata<'artifact>>>,
+    exported: BTreeMap<Name, &'artifact [u8]>,
 }
 
 struct MetadataBudget {
@@ -1024,12 +1033,12 @@ struct MetadataModule {
     imports: Vec<fln_olean::region::ModuleImport>,
 }
 
-fn prepare_source_metadata(
-    modules: &[OleanModuleInput<'_>],
+fn prepare_source_metadata<'artifact>(
+    modules: &[OleanModuleInput<'artifact>],
     roots: &[Name],
     limits: SourceOleanImportLimits,
     cancellation: Option<&dyn CancellationProbe>,
-) -> Result<Outcome<PreparedMetadata>> {
+) -> Result<Outcome<PreparedMetadata<'artifact>>> {
     let mut budget = MetadataBudget {
         capture_left: limits.max_capture_bytes,
         entries_left: limits.metadata.max_entries,
@@ -1052,10 +1061,9 @@ fn prepare_source_metadata(
     if modules.iter().all(|input| input.server_artifact.is_none()) {
         return Ok(Outcome::Complete(private));
     }
-    // The ordinary importer still checks every complete private chain first.
-    // Retain the actual exported file, including the independent byte reading,
-    // for a later public projection through the same admission door. Never
-    // manufacture an axiom by stripping a checked private declaration's body.
+    // Validate each exported part before the council. Carry the immutable bytes
+    // across the private check and build the public snapshots during activation,
+    // so the council does not keep a second decoded declaration closure live.
     let inputs: BTreeMap<_, _> = modules.iter().map(|input| (input.name, input)).collect();
     let mut declarations_left = limits.check.max_declarations;
     let mut has_module = false;
@@ -1089,7 +1097,9 @@ fn prepare_source_metadata(
                 }))
             })?;
         has_module |= decoded.module.is_module;
-        private.exported.insert(report.module.clone(), decoded);
+        private
+            .exported
+            .insert(report.module.clone(), input.artifact);
     }
     if has_module {
         private.public = Some(Box::new(
@@ -1110,14 +1120,14 @@ fn prepare_source_metadata(
     Ok(Outcome::Complete(private))
 }
 
-fn prepare_source_metadata_view(
-    modules: &[OleanModuleInput<'_>],
+fn prepare_source_metadata_view<'artifact>(
+    modules: &[OleanModuleInput<'artifact>],
     roots: &[Name],
     limits: SourceOleanImportLimits,
     cancellation: Option<&dyn CancellationProbe>,
     public: bool,
     budget: &mut MetadataBudget,
-) -> Result<Outcome<PreparedMetadata>> {
+) -> Result<Outcome<PreparedMetadata<'artifact>>> {
     macro_rules! cancelled {
         ($at:literal) => {
             if cancellation.is_some_and(CancellationProbe::is_cancelled) {
@@ -1459,7 +1469,7 @@ impl Engine {
         options: &KVMap,
         limits: SourceOleanImportLimits,
         cancellation: Option<&dyn CancellationProbe>,
-        prepared: PreparedMetadata,
+        prepared: PreparedMetadata<'_>,
     ) -> Result<Outcome<SourceOleanImport>> {
         macro_rules! cancelled {
             ($at:literal) => {
@@ -1802,6 +1812,12 @@ impl Engine {
                     "protected count changed during decode",
                 ));
             }
+            let tagged = filter_inherited_field_protected_tags(
+                &report.module,
+                tagged,
+                activation.environment(),
+                &checked.modules[index].decoded.constants,
+            )?;
             activation = activation.register_protected(&tagged).map_err(|error| {
                 let (declaration, reason) = match error {
                     fln_elab::protected_names::ProtectedError::UnknownDeclaration(name) => {
@@ -2722,7 +2738,7 @@ impl Engine {
         }
         let result_logical_root = engine.logical_root(options);
         let mut contexts =
-            super::contexts::ImportContexts::capture(self, &engine, &checked, journals);
+            super::contexts::ImportContexts::capture(self, &engine, &checked, &order, journals);
         contexts.retain_public(exported, public_contexts, &checked, limits.check)?;
         cancelled!("source-olean/after-context-capture");
         Ok(Outcome::Complete(SourceOleanImport {
@@ -2736,6 +2752,55 @@ impl Engine {
             contexts,
         }))
     }
+}
+
+/// Lean 4's `elabStructure` (`DeclModifiers.lean:applyVisibility`) calls
+/// `addProtected` on an inherited-field default override (e.g.
+/// `protected div := DivInvMonoid.div'`), recording `Struct.field` in
+/// `protectedExt` even though only `Struct.field._default` (or `._autoParam`)
+/// is admitted; `TagDeclarationExtension.isTagged` treats non-existent names
+/// as untagged on import. Filter only verified inherited-field default tags
+/// owned by this module; every other missing name still fails closed.
+fn filter_inherited_field_protected_tags(
+    module: &Name,
+    tagged: Vec<Name>,
+    environment: &Environment,
+    module_constants: &[ConstantInfo],
+) -> Result<Vec<Name>> {
+    if tagged.iter().all(|name| environment.contains(name)) {
+        return Ok(tagged);
+    }
+    let mut seen_phantom = BTreeSet::new();
+    let mut kept = Vec::with_capacity(tagged.len());
+    for name in tagged {
+        if environment.contains(&name) {
+            kept.push(name);
+            continue;
+        }
+        let default_name = Name::str(name.clone(), "_default");
+        let autoparam_name = Name::str(name.clone(), "_autoParam");
+        let parent = name.parent();
+        let is_inherited_field_override = !name.is_anonymous()
+            && !parent.is_anonymous()
+            && environment.contains(&parent)
+            && (environment.contains(&default_name) || environment.contains(&autoparam_name))
+            && module_constants.iter().any(|constant| {
+                let cname = constant.name();
+                cname == &default_name || cname == &autoparam_name
+            });
+        if is_inherited_field_override {
+            if !seen_phantom.insert(name.clone()) {
+                return Err(SourceOleanImportError::Metadata {
+                    module: module.clone(),
+                    declaration: name,
+                    reason: "a declaration is tagged protected twice",
+                });
+            }
+            continue;
+        }
+        kept.push(name);
+    }
+    Ok(kept)
 }
 
 /// Read only the public module headers and import graph. Whole-input and per-file
@@ -5648,5 +5713,81 @@ pub(super) mod tests {
             refusal(&inputs(&closure), &limits),
             OleanCheckError::ModuleDecode { .. }
         ));
+    }
+
+    #[test]
+    fn inherited_field_protected_override_tag_is_filtered_while_missing_tags_refuse() {
+        let axiom_val = |text: &str| fln_env::constants::AxiomVal {
+            base: fln_env::constants::ConstantVal {
+                name: n(text),
+                level_params: Vec::new(),
+                type_: Expr::sort(Level::one()),
+            },
+            is_unsafe: false,
+        };
+        let parent = axiom_val("DivInvMonoid");
+        let default_fn = axiom_val("DivInvMonoid.div._default");
+        let real_fn = axiom_val("DivInvMonoid.div_eq_mul_inv");
+        let foreign_default = axiom_val("Other.field._default");
+        let foreign_parent = axiom_val("Other");
+        let env = Engine::from_environment(Environment::new())
+            .admit_declarations(
+                &[
+                    Declaration::Axiom(parent.clone()),
+                    Declaration::Axiom(default_fn.clone()),
+                    Declaration::Axiom(real_fn.clone()),
+                    Declaration::Axiom(foreign_parent),
+                    Declaration::Axiom(foreign_default),
+                ],
+                &KVMap::new(),
+                EngineAdmissionLimits::new(Budget::for_stack_bytes(STACK)),
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap()
+            .engine
+            .environment;
+        let module_constants = vec![
+            ConstantInfo::Axiom(parent),
+            ConstantInfo::Axiom(default_fn),
+            ConstantInfo::Axiom(real_fn),
+        ];
+        let module = n("Mathlib.Algebra.Group.DivInvMonoid");
+
+        // Verified inherited-field override tag is filtered while real tags stay.
+        let filtered = filter_inherited_field_protected_tags(
+            &module,
+            vec![n("DivInvMonoid.div"), n("DivInvMonoid.div_eq_mul_inv")],
+            &env,
+            &module_constants,
+        )
+        .unwrap();
+        assert_eq!(filtered, vec![n("DivInvMonoid.div_eq_mul_inv")]);
+
+        // Duplicate phantom override tag is still refused.
+        let dup = filter_inherited_field_protected_tags(
+            &module,
+            vec![n("DivInvMonoid.div"), n("DivInvMonoid.div")],
+            &env,
+            &module_constants,
+        );
+        assert!(matches!(
+            dup,
+            Err(SourceOleanImportError::Metadata {
+                reason: "a declaration is tagged protected twice",
+                ..
+            })
+        ));
+
+        // Missing tags without an owned ._default / ._autoParam remain unfiltered
+        // so register_protected fails closed with UnknownDeclaration.
+        let kept_missing = filter_inherited_field_protected_tags(
+            &module,
+            vec![n("Nat.missing"), n("Other.field")],
+            &env,
+            &module_constants,
+        )
+        .unwrap();
+        assert_eq!(kept_missing, vec![n("Nat.missing"), n("Other.field")]);
     }
 }

@@ -125,17 +125,72 @@ fn scan(root: &Expr, remaining: &mut usize) -> Result<(), SymmRegistryError> {
     Ok(())
 }
 
+fn reduce_ctor_projection(
+    env: &Environment,
+    struct_name: &Name,
+    idx: u64,
+    target: &Expr,
+    remaining: &mut usize,
+) -> Result<Option<Expr>, SymmRegistryError> {
+    let mut head = target;
+    let mut args = Vec::new();
+    loop {
+        spend(remaining)?;
+        match head.node() {
+            ExprNode::App { f, a } => {
+                args.push(a);
+                head = f;
+            }
+            ExprNode::MData { expr, .. } => head = expr,
+            _ => break,
+        }
+    }
+    let ExprNode::Const {
+        name: ctor_name, ..
+    } = head.node()
+    else {
+        return Ok(None);
+    };
+    let Some(ConstantInfo::Ctor(ctor)) = env.find(ctor_name) else {
+        return Ok(None);
+    };
+    if ctor.induct != *struct_name {
+        return Ok(None);
+    }
+    args.reverse();
+    let Some(field_index) = usize::try_from(idx)
+        .ok()
+        .and_then(|field| (ctor.num_params as usize).checked_add(field))
+    else {
+        return Ok(None);
+    };
+    Ok(args.get(field_index).map(|arg| (*arg).clone()))
+}
+
+fn head_is_bvar(mut expr: &Expr, remaining: &mut usize) -> Result<bool, SymmRegistryError> {
+    loop {
+        spend(remaining)?;
+        match expr.node() {
+            ExprNode::App { f, .. } => expr = f,
+            ExprNode::MData { expr: inner, .. } => expr = inner,
+            ExprNode::BVar { .. } => return Ok(true),
+            _ => return Ok(false),
+        }
+    }
+}
+
 /// A bounded header reduction is sufficient to discover additional telescope
 /// binders. It never serves as a proof checker, nor guesses a stuck recursor's
 /// result. Loose variables here denote the already-open declaration binders.
 fn header_whnf(
     env: &Environment,
-    name: &Name,
     expression: &Expr,
+    unfold_instances: bool,
     remaining: &mut usize,
-) -> Result<Expr, SymmRegistryError> {
+) -> Result<(Expr, bool), SymmRegistryError> {
     let mut head = expression.clone();
     let mut arguments = Vec::new();
+    let mut blocked_unsupported = false;
     loop {
         spend(remaining)?;
         match head.node() {
@@ -157,7 +212,26 @@ fn header_whnf(
                     .subst_loose(0, &[argument])
                     .map_err(|_| SymmRegistryError::Malformed)?;
             }
-            ExprNode::Proj { .. } => return Err(SymmRegistryError::UnsupportedLemma(name.clone())),
+            ExprNode::Proj {
+                struct_name,
+                idx,
+                expr,
+            } => {
+                let (target, _) = header_whnf(env, expr, true, remaining)?;
+                if let Some(projected) =
+                    reduce_ctor_projection(env, struct_name, *idx, &target, remaining)?
+                {
+                    head = projected;
+                    continue;
+                }
+                // A projection on an already-opened binder (e.g. `s.r` for
+                // `[s : Setoid α]` or `G.Adj` for `(G : SimpleGraph V)`) is
+                // stuck in WHNF and cannot expose another `ForallE` binder.
+                if !head_is_bvar(&target, remaining)? {
+                    blocked_unsupported = true;
+                }
+                break;
+            }
             ExprNode::Const {
                 name: head_name,
                 levels,
@@ -167,21 +241,10 @@ fn header_whnf(
                     .ok_or_else(|| SymmRegistryError::UnknownDeclaration(head_name.clone()))?;
                 match info {
                     ConstantInfo::Rec(_) | ConstantInfo::Quot(_) => {
-                        return Err(SymmRegistryError::UnsupportedLemma(name.clone()));
+                        blocked_unsupported = true;
+                        break;
                     }
                     ConstantInfo::Defn(definition) => {
-                        if !arguments.is_empty()
-                            && let Some(projection) = crate::records::projection::class_projection(
-                                env,
-                                definition,
-                                || spend(remaining),
-                            )?
-                            && crate::instances::InstanceRegistry::read(env)
-                                .map_err(codec)?
-                                .is_class(&projection.structure)
-                        {
-                            return Err(SymmRegistryError::UnsupportedLemma(name.clone()));
-                        }
                         let status = crate::reducibility::table(env)
                             .map_err(|error| match error {
                                 crate::reducibility::ReducibilityError::Limit
@@ -191,17 +254,43 @@ fn header_whnf(
                                 _ => SymmRegistryError::Malformed,
                             })?
                             .get(head_name);
-                        let reducible = status
-                            .map_or(definition.hints == ReducibilityHints::Abbrev, |status| {
-                                status == crate::reducibility::Reducibility::Reducible
+                        let is_class_proj = !arguments.is_empty()
+                            && crate::records::projection::class_projection(
+                                env,
+                                definition,
+                                || spend(remaining),
+                            )?
+                            .is_some_and(|projection| {
+                                crate::instances::InstanceRegistry::read(env)
+                                    .is_ok_and(|registry| registry.is_class(&projection.structure))
                             });
+                        let reducible = if unfold_instances {
+                            status.map_or(definition.hints != ReducibilityHints::Opaque, |status| {
+                                matches!(
+                                    status,
+                                    crate::reducibility::Reducibility::Reducible
+                                        | crate::reducibility::Reducibility::ImplicitReducible
+                                )
+                            })
+                        } else {
+                            status.map_or(
+                                definition.hints == ReducibilityHints::Abbrev || is_class_proj,
+                                |status| {
+                                    status == crate::reducibility::Reducibility::Reducible
+                                        || (is_class_proj
+                                            && status
+                                                != crate::reducibility::Reducibility::Irreducible)
+                                },
+                            )
+                        };
                         if !reducible {
                             break;
                         }
                         if definition.safety != DefinitionSafety::Safe
                             || env.contains(&Name::str(head_name.clone(), "_sunfold"))
                         {
-                            return Err(SymmRegistryError::UnsupportedLemma(name.clone()));
+                            blocked_unsupported = true;
+                            break;
                         }
                         head = crate::universe::parameters::instantiate(
                             || spend(remaining),
@@ -220,7 +309,7 @@ fn header_whnf(
     for argument in arguments.into_iter().rev() {
         head = Expr::app(head, argument);
     }
-    Ok(head)
+    Ok((head, blocked_unsupported))
 }
 
 fn validate_header(
@@ -234,16 +323,18 @@ fn validate_header(
     let mut current = info.constant_val().type_.clone();
     let mut nonempty = false;
     let blocked_alias;
+    let blocked_unsupported;
     loop {
         spend(remaining)?;
         if let ExprNode::ForallE { body, .. } = current.node() {
             nonempty = true;
             current = body.clone();
         } else {
-            let reduced = header_whnf(env, name, &current, remaining)?;
+            let (reduced, unsupported) = header_whnf(env, &current, false, remaining)?;
             if matches!(reduced.node(), ExprNode::ForallE { .. }) {
                 current = reduced;
             } else {
+                blocked_unsupported = unsupported;
                 let mut head = &reduced;
                 loop {
                     spend(remaining)?;
@@ -265,7 +356,7 @@ fn validate_header(
         && matches!(current.node(), ExprNode::App { f, .. } if matches!(f.node(), ExprNode::App { .. }))
     {
         Ok(())
-    } else if blocked_alias {
+    } else if blocked_alias || blocked_unsupported {
         // Imported artifacts preserve the key and final reducibility policy,
         // not the policy in effect when the tag was registered. A formerly
         // reducible telescope alias may be opaque now (the pin permits this
@@ -802,5 +893,73 @@ mod tests {
             Err(SymmRegistryError::UnsupportedLemma(name("aliasReverse")))
         );
         assert!(final_view.extension(&journal_name()).is_none());
+    }
+
+    #[test]
+    fn projected_relation_on_open_binder_is_accepted_as_binary_symmetry_lemma() {
+        let mut env = base();
+        let proj_rel = Expr::lam(
+            Name::from_components(["s"]),
+            constant("Nat"),
+            Expr::proj(name("Setoid"), 0, Expr::bvar(0).unwrap()),
+            BinderInfo::Default,
+        );
+        env = env
+            .add_decl(ConstantInfo::Defn(DefinitionVal {
+                base: ConstantVal {
+                    name: name("SetoidR"),
+                    level_params: Vec::new(),
+                    type_: forall(
+                        constant("Nat"),
+                        forall(
+                            constant("Nat"),
+                            forall(constant("Nat"), Expr::sort(Level::zero())),
+                        ),
+                    ),
+                },
+                value: proj_rel,
+                hints: ReducibilityHints::Abbrev,
+                safety: DefinitionSafety::Safe,
+                all: vec![name("SetoidR")],
+            }))
+            .unwrap();
+        let rel = |s: Expr, a: Expr, b: Expr| {
+            Expr::app(Expr::app(Expr::app(constant("SetoidR"), s), a), b)
+        };
+        let symm_type = forall(
+            constant("Nat"),
+            forall(
+                constant("Nat"),
+                forall(
+                    constant("Nat"),
+                    forall(
+                        rel(
+                            Expr::bvar(2).unwrap(),
+                            Expr::bvar(1).unwrap(),
+                            Expr::bvar(0).unwrap(),
+                        ),
+                        rel(
+                            Expr::bvar(3).unwrap(),
+                            Expr::bvar(1).unwrap(),
+                            Expr::bvar(2).unwrap(),
+                        ),
+                    ),
+                ),
+            ),
+        );
+        env = axiom(env, "SetoidSymm", symm_type);
+        let e = SymmEntry {
+            lemma: SymmLemma {
+                declaration: name("SetoidSymm"),
+                keys: vec![
+                    Key::Const(name("SetoidR"), 3),
+                    Key::Star,
+                    Key::Star,
+                    Key::Star,
+                ],
+            },
+            namespace: None,
+        };
+        assert_eq!(register(&env, e).err(), None);
     }
 }

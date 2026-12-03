@@ -34,6 +34,7 @@ pub(super) struct ImportContexts {
     pub(super) complete: Engine,
     modules: BTreeMap<Name, ExternalModule>,
     declaration_order: Vec<Name>,
+    complete_order: Vec<Name>,
     check_limits: Option<OleanCheckLimits>,
 }
 
@@ -53,10 +54,14 @@ struct ImportFlags {
 }
 
 impl ImportFlags {
-    fn child(self, edge: &OleanModuleImport, legacy: bool) -> Self {
+    fn child(self, edge: &OleanModuleImport, legacy: bool, track_exported: bool) -> Self {
         Self {
             all: legacy || self.all && edge.import_all,
-            exported: self.exported && edge.is_exported,
+            exported: if track_exported {
+                self.exported && edge.is_exported
+            } else {
+                true
+            },
             data: self.data && (edge.is_exported || self.all),
         }
     }
@@ -169,11 +174,17 @@ fn order_in(
     ) {
         imports.retain(|edge| edge.is_exported);
     }
+    let track_exported = public_root;
     meter.work(imports.len())?;
     let mut pending: Vec<_> = imports
         .iter()
         .rev()
-        .map(|edge| Visit::Enter(edge.module.clone(), root.child(edge, legacy)))
+        .map(|edge| {
+            Visit::Enter(
+                edge.module.clone(),
+                root.child(edge, legacy, track_exported),
+            )
+        })
         .collect();
     let mut flags = BTreeMap::<Name, ImportFlags>::new();
     let mut order = Vec::new();
@@ -217,12 +228,19 @@ fn order_in(
             pending.push(Visit::Finish(name));
         }
         meter.work(imports.len())?;
-        pending.extend(
-            imports
-                .iter()
-                .rev()
-                .map(|edge| Visit::Enter(edge.module.clone(), merged.child(edge, legacy))),
-        );
+        for edge in imports.iter().rev() {
+            let next = merged.child(edge, legacy, track_exported);
+            if !next.data {
+                continue;
+            }
+            if flags
+                .get(&edge.module)
+                .is_some_and(|known| known.join(next) == *known)
+            {
+                continue;
+            }
+            pending.push(Visit::Enter(edge.module.clone(), next));
+        }
     }
     let mut selected = Vec::new();
     for name in order {
@@ -280,57 +298,64 @@ pub(super) fn finish_imports<'e>(
     if steps.is_empty() {
         return Ok(Outcome::Complete(logical));
     }
-    let mut private = match request.contexts {
-        Some(contexts) => {
-            match contexts.project(&steps, request.options, meter, request.cancellation)? {
+    let (mut private, complete_external_replayed) = match request.contexts {
+        Some(contexts) => match contexts.project_complete(&steps, meter, request.cancellation)? {
+            Some(Outcome::Complete(engine)) => (engine, true),
+            Some(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
+            Some(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
+            None => match contexts.project(&steps, request.options, meter, request.cancellation)? {
+                Outcome::Complete(engine) => (engine, false),
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            },
+        },
+        None => (request.base.clone(), false),
+    };
+    if !complete_external_replayed {
+        let sources: BTreeSet<_> = steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Source(dependency, _) => Some(*dependency),
+                Step::External(_, _) => None,
+            })
+            .collect();
+        for &dependency in &request.plan.order {
+            if !sources.contains(&dependency) {
+                continue;
+            }
+            private = match export(dependency).for_import(true).replay_declarations(
+                private,
+                request.modules[dependency].name,
+                request.options,
+                meter,
+                request.cancellation,
+            )? {
                 Outcome::Complete(engine) => engine,
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            }
+            };
         }
-        None => request.base.clone(),
-    };
-    let sources: BTreeSet<_> = steps
-        .iter()
-        .filter_map(|step| match step {
-            Step::Source(dependency, _) => Some(*dependency),
-            Step::External(_, _) => None,
-        })
-        .collect();
-    for &dependency in &request.plan.order {
-        if !sources.contains(&dependency) {
-            continue;
+        for step in &steps {
+            let replayed = match step {
+                Step::Source(dependency, _) => {
+                    export(*dependency).for_import(true).replay_metadata(
+                        private,
+                        request.modules[*dependency].name,
+                        meter,
+                        request.cancellation,
+                    )?
+                }
+                Step::External(name, _) => request
+                    .contexts
+                    .expect("external runtime imports have checked provenance")
+                    .replay_metadata(name, true, private, meter, request.cancellation)?,
+            };
+            private = match replayed {
+                Outcome::Complete(engine) => engine,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
         }
-        private = match export(dependency).for_import(true).replay_declarations(
-            private,
-            request.modules[dependency].name,
-            request.options,
-            meter,
-            request.cancellation,
-        )? {
-            Outcome::Complete(engine) => engine,
-            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-        };
-    }
-    for step in &steps {
-        let replayed = match step {
-            Step::Source(dependency, _) => export(*dependency).for_import(true).replay_metadata(
-                private,
-                request.modules[*dependency].name,
-                meter,
-                request.cancellation,
-            )?,
-            Step::External(name, _) => request
-                .contexts
-                .expect("external runtime imports have checked provenance")
-                .replay_metadata(name, true, private, meter, request.cancellation)?,
-        };
-        private = match replayed {
-            Outcome::Complete(engine) => engine,
-            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-        };
     }
     logical.environment = logical
         .environment
@@ -341,23 +366,297 @@ pub(super) fn finish_imports<'e>(
     ))
 }
 
-fn exported_header_agrees(exported: &ConstantInfo, private: &ConstantInfo) -> bool {
+/// Compare `KVMap` entries across standalone public decoding and private-chain
+/// decoding. `OleanView::deref` represents heap `DataValue::OfSyntax` handles
+/// as file-relative offsets when reading the standalone `.olean` part and as
+/// absolute compacted addresses (`public_base_addr + offset`) when reading the
+/// `.olean.private` part with the public part as a dependency.
+fn kvmap_agrees_across_parts(
+    exported: &KVMap,
+    private: &KVMap,
+    public_base_addr: u64,
+    public_artifact_len: u64,
+) -> bool {
     if exported == private {
         return true;
     }
-    let ConstantInfo::Axiom(header) = exported else {
-        return false;
-    };
-    if &header.base != private.constant_val() {
+    let exported_entries = exported.entries();
+    let private_entries = private.entries();
+    if exported_entries.len() != private_entries.len() {
         return false;
     }
-    let unsafe_body = match private {
-        ConstantInfo::Defn(value) => value.safety == DefinitionSafety::Unsafe,
-        ConstantInfo::Thm(_) => false,
-        ConstantInfo::Opaque(value) => value.is_unsafe,
-        _ => return false,
-    };
-    header.is_unsafe == unsafe_body
+    exported_entries
+        .iter()
+        .zip(private_entries)
+        .all(|((ek, ev), (pk, pv))| {
+            ek == pk
+                && match (ev, pv) {
+                    (
+                        fln_core::options::DataValue::OfSyntax(fln_core::options::SyntaxHandle(eh)),
+                        fln_core::options::DataValue::OfSyntax(fln_core::options::SyntaxHandle(ph)),
+                    ) => {
+                        eh == ph
+                            || (eh.is_multiple_of(8)
+                                && *eh < public_artifact_len
+                                && eh.checked_add(public_base_addr) == Some(*ph))
+                    }
+                    _ => ev == pv,
+                }
+        })
+}
+
+fn expr_agrees_across_parts(
+    exported: &fln_core::expr::Expr,
+    private: &fln_core::expr::Expr,
+    public_base_addr: u64,
+    public_artifact_len: u64,
+) -> bool {
+    use fln_core::expr::ExprNode;
+
+    if exported == private {
+        return true;
+    }
+    let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    let mut stack = vec![(exported, private)];
+    while let Some((a, b)) = stack.pop() {
+        if a == b {
+            continue;
+        }
+        if !seen.insert((a.allocation_identity(), b.allocation_identity())) {
+            continue;
+        }
+        match (a.node(), b.node()) {
+            (ExprNode::BVar { idx: x }, ExprNode::BVar { idx: y }) if x == y => {}
+            (ExprNode::FVar { id: x }, ExprNode::FVar { id: y }) if x == y => {}
+            (ExprNode::MVar { id: x }, ExprNode::MVar { id: y }) if x == y => {}
+            (ExprNode::Sort { level: x }, ExprNode::Sort { level: y }) if x == y => {}
+            (
+                ExprNode::Const {
+                    name: xn,
+                    levels: xl,
+                },
+                ExprNode::Const {
+                    name: yn,
+                    levels: yl,
+                },
+            ) if xn == yn && xl == yl => {}
+            (ExprNode::Lit { literal: x }, ExprNode::Lit { literal: y }) if x == y => {}
+            (ExprNode::App { f: xf, a: xa }, ExprNode::App { f: yf, a: ya }) => {
+                stack.push((xa, ya));
+                stack.push((xf, yf));
+            }
+            (
+                ExprNode::Lam {
+                    binder_name: xn,
+                    binder_type: xt,
+                    body: xb,
+                    binder_info: xi,
+                },
+                ExprNode::Lam {
+                    binder_name: yn,
+                    binder_type: yt,
+                    body: yb,
+                    binder_info: yi,
+                },
+            )
+            | (
+                ExprNode::ForallE {
+                    binder_name: xn,
+                    binder_type: xt,
+                    body: xb,
+                    binder_info: xi,
+                },
+                ExprNode::ForallE {
+                    binder_name: yn,
+                    binder_type: yt,
+                    body: yb,
+                    binder_info: yi,
+                },
+            ) if xn == yn && xi == yi => {
+                stack.push((xb, yb));
+                stack.push((xt, yt));
+            }
+            (
+                ExprNode::LetE {
+                    decl_name: xn,
+                    type_: xt,
+                    value: xv,
+                    body: xb,
+                    non_dep: xnd,
+                },
+                ExprNode::LetE {
+                    decl_name: yn,
+                    type_: yt,
+                    value: yv,
+                    body: yb,
+                    non_dep: ynd,
+                },
+            ) if xn == yn && xnd == ynd => {
+                stack.push((xb, yb));
+                stack.push((xv, yv));
+                stack.push((xt, yt));
+            }
+            (ExprNode::MData { data: xd, expr: xe }, ExprNode::MData { data: yd, expr: ye })
+                if kvmap_agrees_across_parts(xd, yd, public_base_addr, public_artifact_len) =>
+            {
+                stack.push((xe, ye));
+            }
+            (
+                ExprNode::Proj {
+                    struct_name: xn,
+                    idx: xi,
+                    expr: xe,
+                },
+                ExprNode::Proj {
+                    struct_name: yn,
+                    idx: yi,
+                    expr: ye,
+                },
+            ) if xn == yn && xi == yi => {
+                stack.push((xe, ye));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn constant_val_agrees_across_parts(
+    exported: &fln_env::constants::ConstantVal,
+    private: &fln_env::constants::ConstantVal,
+    public_base_addr: u64,
+    public_artifact_len: u64,
+) -> bool {
+    exported.name == private.name
+        && exported.level_params == private.level_params
+        && expr_agrees_across_parts(
+            &exported.type_,
+            &private.type_,
+            public_base_addr,
+            public_artifact_len,
+        )
+}
+
+fn exported_header_agrees_with_base(
+    exported: &ConstantInfo,
+    private: &ConstantInfo,
+    public_base_addr: u64,
+    public_artifact_len: u64,
+) -> bool {
+    if exported == private {
+        return true;
+    }
+    match (exported, private) {
+        (ConstantInfo::Axiom(header), _) => {
+            if !constant_val_agrees_across_parts(
+                &header.base,
+                private.constant_val(),
+                public_base_addr,
+                public_artifact_len,
+            ) {
+                return false;
+            }
+            let unsafe_body = match private {
+                ConstantInfo::Axiom(value) => value.is_unsafe,
+                ConstantInfo::Defn(value) => value.safety == DefinitionSafety::Unsafe,
+                ConstantInfo::Thm(_) => false,
+                ConstantInfo::Opaque(value) => value.is_unsafe,
+                _ => return false,
+            };
+            header.is_unsafe == unsafe_body
+        }
+        (ConstantInfo::Defn(e), ConstantInfo::Defn(p)) => {
+            constant_val_agrees_across_parts(
+                &e.base,
+                &p.base,
+                public_base_addr,
+                public_artifact_len,
+            ) && expr_agrees_across_parts(&e.value, &p.value, public_base_addr, public_artifact_len)
+                && e.hints == p.hints
+                && e.safety == p.safety
+                && e.all == p.all
+        }
+        (ConstantInfo::Thm(e), ConstantInfo::Thm(p)) => {
+            constant_val_agrees_across_parts(
+                &e.base,
+                &p.base,
+                public_base_addr,
+                public_artifact_len,
+            ) && expr_agrees_across_parts(&e.value, &p.value, public_base_addr, public_artifact_len)
+                && e.all == p.all
+        }
+        (ConstantInfo::Opaque(e), ConstantInfo::Opaque(p)) => {
+            constant_val_agrees_across_parts(
+                &e.base,
+                &p.base,
+                public_base_addr,
+                public_artifact_len,
+            ) && expr_agrees_across_parts(&e.value, &p.value, public_base_addr, public_artifact_len)
+                && e.is_unsafe == p.is_unsafe
+                && e.all == p.all
+        }
+        (ConstantInfo::Quot(e), ConstantInfo::Quot(p)) => {
+            constant_val_agrees_across_parts(
+                &e.base,
+                &p.base,
+                public_base_addr,
+                public_artifact_len,
+            ) && e.kind == p.kind
+        }
+        (ConstantInfo::Induct(e), ConstantInfo::Induct(p)) => {
+            constant_val_agrees_across_parts(
+                &e.base,
+                &p.base,
+                public_base_addr,
+                public_artifact_len,
+            ) && e.num_params == p.num_params
+                && e.num_indices == p.num_indices
+                && e.all == p.all
+                && e.ctors == p.ctors
+                && e.num_nested == p.num_nested
+                && e.is_rec == p.is_rec
+                && e.is_unsafe == p.is_unsafe
+                && e.is_reflexive == p.is_reflexive
+        }
+        (ConstantInfo::Ctor(e), ConstantInfo::Ctor(p)) => {
+            constant_val_agrees_across_parts(
+                &e.base,
+                &p.base,
+                public_base_addr,
+                public_artifact_len,
+            ) && e.induct == p.induct
+                && e.cidx == p.cidx
+                && e.num_params == p.num_params
+                && e.num_fields == p.num_fields
+                && e.is_unsafe == p.is_unsafe
+        }
+        (ConstantInfo::Rec(e), ConstantInfo::Rec(p)) => {
+            constant_val_agrees_across_parts(
+                &e.base,
+                &p.base,
+                public_base_addr,
+                public_artifact_len,
+            ) && e.all == p.all
+                && e.num_params == p.num_params
+                && e.num_indices == p.num_indices
+                && e.num_motives == p.num_motives
+                && e.num_minors == p.num_minors
+                && e.rules.len() == p.rules.len()
+                && e.rules.iter().zip(&p.rules).all(|(er, pr)| {
+                    er.ctor == pr.ctor
+                        && er.nfields == pr.nfields
+                        && expr_agrees_across_parts(
+                            &er.rhs,
+                            &pr.rhs,
+                            public_base_addr,
+                            public_artifact_len,
+                        )
+                })
+                && e.k == p.k
+                && e.is_unsafe == p.is_unsafe
+        }
+        _ => false,
+    }
 }
 
 fn unavailable(module: &Name, reason: &'static str) -> SourceModuleCheckError {
@@ -410,6 +709,7 @@ impl ImportContexts {
         origin: &Engine,
         complete: &Engine,
         checked: &CheckedOleanSet,
+        order: &[usize],
         mut journals: BTreeMap<Name, (Environment, Environment)>,
     ) -> Self {
         let modules = checked
@@ -461,6 +761,10 @@ impl ImportContexts {
                 .iter()
                 .map(|module| module.name.clone())
                 .collect(),
+            complete_order: order
+                .iter()
+                .map(|&index| checked.modules[index].name.clone())
+                .collect(),
             check_limits: None,
         }
     }
@@ -469,7 +773,7 @@ impl ImportContexts {
     /// artifact receipt. A public header is never synthesized from a body.
     pub(super) fn retain_public(
         &mut self,
-        mut exported: BTreeMap<Name, DecodedOlean>,
+        mut exported: BTreeMap<Name, &[u8]>,
         public: Option<(Self, BTreeSet<Name>)>,
         checked: &CheckedOleanSet,
         limits: OleanCheckLimits,
@@ -487,12 +791,18 @@ impl ImportContexts {
             .map(|module| (&module.name, &module.decoded))
             .collect();
         for (name, module) in &mut self.modules {
-            let decoded =
+            let artifact =
                 exported
                     .remove(name)
                     .ok_or(imported::SourceOleanImportError::Internal(
-                        "missing exported declaration snapshot",
+                        "missing exported artifact",
                     ))?;
+            let decoded = decode_olean_artifact(artifact, limits.decode).map_err(|error| {
+                imported::SourceOleanImportError::Check(Box::new(OleanCheckError::ModuleDecode {
+                    module: name.clone(),
+                    error,
+                }))
+            })?;
             let journals =
                 public
                     .modules
@@ -523,9 +833,18 @@ impl ImportContexts {
                 .iter()
                 .map(|constant| (constant.name(), constant))
                 .collect();
+            let public_base_addr = decoded.header.base_addr;
+            let public_artifact_len = u64::try_from(artifact.len()).unwrap_or(u64::MAX);
             for constant in &decoded.constants {
                 let private = implementations.get(constant.name());
-                if !private.is_some_and(|private| exported_header_agrees(constant, private)) {
+                if !private.is_some_and(|private| {
+                    exported_header_agrees_with_base(
+                        constant,
+                        private,
+                        public_base_addr,
+                        public_artifact_len,
+                    )
+                }) {
                     return Err(imported::SourceOleanImportError::Metadata {
                         module: name.clone(),
                         declaration: constant.name().clone(),
@@ -864,6 +1183,40 @@ impl ImportContexts {
             engine.checker_environment = None;
         }
         Ok(())
+    }
+
+    /// Reuse the already-admitted complete world when a module's external
+    /// import steps match the exact full closure and metadata replay order
+    /// (with private/complete view for every `module`-system import). This
+    /// avoids re-diffing and re-replaying millions of already-admitted
+    /// metadata rows while preserving exact module-work and cancellation bounds.
+    pub(super) fn project_complete(
+        &self,
+        steps: &[Step],
+        meter: &mut Meter,
+        cancellation: Option<&dyn CancellationProbe>,
+    ) -> Result<Option<Outcome<Engine>>, SourceModuleCheckError> {
+        if steps.len() != self.complete_order.len()
+            || !steps
+                .iter()
+                .zip(&self.complete_order)
+                .all(|(step, expected)| {
+                    matches!(
+                        step,
+                        Step::External(name, private)
+                            if name == expected && (*private || !self.modules[name].is_module)
+                    )
+                })
+        {
+            return Ok(None);
+        }
+        meter.work(steps.len())?;
+        if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+            return Ok(Some(Outcome::Inconclusive(Inconclusive::cancelled(
+                "source-modules/project-import",
+            ))));
+        }
+        Ok(Some(Outcome::Complete(self.complete.clone())))
     }
 
     pub(super) fn project(
@@ -1373,5 +1726,274 @@ mod tests {
         ));
         receipt.checked.modules[0].decoded = original;
         assert_original(&receipt);
+    }
+
+    #[test]
+    fn exported_header_agrees_accepts_rebased_syntax_handles_and_rejects_mismatches() {
+        use fln_core::options::{DataValue, SyntaxHandle};
+        use fln_env::constants::{AxiomVal, ConstantVal, DefinitionVal, ReducibilityHints};
+
+        let base_addr = 0x6835_8000_0000_u64;
+        let artifact_len = 0x20000_u64;
+        let offset = 45568_u64;
+        let mdata_expr = |handle: u64, nat: u64| {
+            Expr::mdata(
+                KVMap::from_entries(vec![
+                    (
+                        name("_patWithRef"),
+                        DataValue::OfSyntax(SyntaxHandle(handle)),
+                    ),
+                    (name("_recAppPos"), DataValue::OfNat(nat)),
+                ]),
+                natural(1),
+            )
+        };
+        let defn = |handle: u64, nat: u64, safety: DefinitionSafety| {
+            ConstantInfo::Defn(DefinitionVal {
+                base: ConstantVal {
+                    name: name("Demo.f"),
+                    level_params: Vec::new(),
+                    type_: Expr::const_(name("Nat"), Vec::new()),
+                },
+                value: mdata_expr(handle, nat),
+                hints: ReducibilityHints::Opaque,
+                safety,
+                all: vec![name("Demo.f")],
+            })
+        };
+        let exported = defn(offset, 7, DefinitionSafety::Partial);
+        let private_rebased = defn(base_addr + offset, 7, DefinitionSafety::Partial);
+        assert!(exported_header_agrees_with_base(
+            &exported,
+            &private_rebased,
+            base_addr,
+            artifact_len
+        ));
+        // Wrong offset, unaligned offset, out-of-range offset, or non-syntax diff must fail.
+        assert!(!exported_header_agrees_with_base(
+            &exported,
+            &defn(base_addr + offset + 8, 7, DefinitionSafety::Partial),
+            base_addr,
+            artifact_len
+        ));
+        assert!(!exported_header_agrees_with_base(
+            &defn(offset + 1, 7, DefinitionSafety::Partial),
+            &defn(base_addr + offset + 1, 7, DefinitionSafety::Partial),
+            base_addr,
+            artifact_len
+        ));
+        assert!(!exported_header_agrees_with_base(
+            &exported,
+            &private_rebased,
+            base_addr,
+            offset
+        ));
+        assert!(!exported_header_agrees_with_base(
+            &exported,
+            &defn(base_addr + offset, 8, DefinitionSafety::Partial),
+            base_addr,
+            artifact_len
+        ));
+
+        // Body-stripped Axiom header with rebased syntax handle in its type agrees with Unsafe Defn.
+        let exported_ax = ConstantInfo::Axiom(AxiomVal {
+            base: ConstantVal {
+                name: name("Demo.f"),
+                level_params: Vec::new(),
+                type_: mdata_expr(offset, 7),
+            },
+            is_unsafe: true,
+        });
+        let private_unsafe = ConstantInfo::Defn(DefinitionVal {
+            base: ConstantVal {
+                name: name("Demo.f"),
+                level_params: Vec::new(),
+                type_: mdata_expr(base_addr + offset, 7),
+            },
+            value: natural(2),
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Unsafe,
+            all: vec![name("Demo.f")],
+        });
+        assert!(exported_header_agrees_with_base(
+            &exported_ax,
+            &private_unsafe,
+            base_addr,
+            artifact_len
+        ));
+    }
+
+    #[test]
+    fn complete_context_fast_path_matches_incremental_replay_and_enforces_guards() {
+        use fln_env::extensions::{
+            CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
+        };
+
+        let n = |s: &str| Name::from_components(s.split('.'));
+        let origin = Engine::from_environment(Environment::new());
+        let root = origin.logical_root(&KVMap::new());
+        let desc = ExtensionDescriptor {
+            name: n("Test.CompleteFastPathExt"),
+            merge: MergeSemantics::AppendOrdered,
+            checkpoint: CheckpointSemantics::JournalSuffix,
+            provenance: PayloadProvenance::Understood,
+        };
+        let env0 = Environment::new()
+            .register_extension(desc.clone())
+            .expect("register ext");
+        let mut env1 = env0.clone();
+        for i in 0..40_u32 {
+            env1 = env1
+                .push_extension_entry(&desc.name, Arc::<[u8]>::from(i.to_le_bytes().as_slice()))
+                .expect("push ext A");
+        }
+        let mut env2 = env1.clone();
+        for i in 40..80_u32 {
+            env2 = env2
+                .push_extension_entry(&desc.name, Arc::<[u8]>::from(i.to_le_bytes().as_slice()))
+                .expect("push ext B");
+        }
+        let complete = Engine::from_environment(env2.clone());
+        let mk_mod = |sym: &str, is_module: bool| ExternalModule {
+            imports: Vec::new(),
+            import_specs: Vec::new(),
+            is_module,
+            companion_parts_loaded: false,
+            entries: Vec::new(),
+            unavailable: false,
+            before: if sym == "A" {
+                env0.clone()
+            } else {
+                env1.clone()
+            },
+            after: if sym == "A" {
+                env1.clone()
+            } else {
+                env2.clone()
+            },
+            public: None,
+        };
+        let mut modules = BTreeMap::new();
+        modules.insert(n("A"), mk_mod("A", false));
+        modules.insert(n("B"), mk_mod("B", true));
+        let contexts = ImportContexts {
+            origin: origin.clone(),
+            declarations: Engine::from_environment(Environment::new()),
+            complete: complete.clone(),
+            modules,
+            declaration_order: vec![n("A"), n("B")],
+            complete_order: vec![n("A"), n("B")],
+            check_limits: None,
+        };
+        let mut limits = SourceModuleCheckLimits::new(SourceCheckLimits::new(
+            EngineAdmissionLimits::new(Budget::for_stack_bytes(8 * 1024 * 1024)),
+        ));
+        // Tight work budget (10 < 80 metadata entries): fast path succeeds in O(modules) = 2 work!
+        limits.max_work = 10;
+        let mut fast_meter = Meter {
+            work: 0,
+            bytes: 0,
+            limits,
+        };
+        let full_steps = vec![Step::External(n("A"), true), Step::External(n("B"), true)];
+        let fast_engine = match contexts
+            .project_complete(&full_steps, &mut fast_meter, None)
+            .expect("fast path must succeed under tight work budget")
+        {
+            Some(Outcome::Complete(engine)) => engine,
+            other => panic!("expected complete fast path, got {other:?}"),
+        };
+        assert_eq!(fast_meter.work, 2);
+
+        // Incremental replay under generous budget must yield bit-for-bit identical environment.
+        let mut inc_limits = limits;
+        inc_limits.max_work = 10_000;
+        let mut inc_meter = Meter {
+            work: 0,
+            bytes: 0,
+            limits: inc_limits,
+        };
+        let mut inc_engine = match contexts
+            .project(&full_steps, &KVMap::new(), &mut inc_meter, None)
+            .expect("incremental project")
+        {
+            Outcome::Complete(engine) => engine,
+            other => panic!("expected incremental engine, got {other:?}"),
+        };
+        for step in &full_steps {
+            let Step::External(name, private) = step else {
+                unreachable!()
+            };
+            inc_engine = match contexts
+                .replay_metadata(name, *private, inc_engine, &mut inc_meter, None)
+                .expect("replay metadata")
+            {
+                Outcome::Complete(engine) => engine,
+                other => panic!("expected replayed engine, got {other:?}"),
+            };
+        }
+        assert!(fast_engine.environment() == inc_engine.environment());
+        assert_eq!(
+            fast_engine.logical_root(&KVMap::new()),
+            inc_engine.logical_root(&KVMap::new())
+        );
+        assert!(inc_meter.work > limits.max_work);
+
+        // Negative guards: partial subset, reordered steps, public-only module-system import,
+        // and source step must all return Ok(None) so exact per-module replay runs.
+        for non_match in [
+            vec![Step::External(n("A"), true)],
+            vec![Step::External(n("B"), true), Step::External(n("A"), true)],
+            vec![Step::External(n("A"), true), Step::External(n("B"), false)],
+            vec![Step::Source(0, true), Step::External(n("B"), true)],
+        ] {
+            let mut m = Meter {
+                work: 0,
+                bytes: 0,
+                limits: inc_limits,
+            };
+            assert!(
+                contexts
+                    .project_complete(&non_match, &mut m, None)
+                    .expect("non-match check")
+                    .is_none(),
+                "non-matching steps must not trigger complete fast path: {non_match:?}"
+            );
+            assert_eq!(m.work, 0);
+        }
+
+        // Tight work budget (< steps.len()) and cancellation must still be enforced.
+        let mut tiny = limits;
+        tiny.max_work = 1;
+        let mut tiny_meter = Meter {
+            work: 0,
+            bytes: 0,
+            limits: tiny,
+        };
+        assert!(matches!(
+            contexts.project_complete(&full_steps, &mut tiny_meter, None),
+            Err(SourceModuleCheckError::Limit {
+                resource: "module work",
+                limit: 1
+            })
+        ));
+        struct Cancel;
+        impl CancellationProbe for Cancel {
+            fn is_cancelled(&self) -> bool {
+                true
+            }
+        }
+        let mut cancel_meter = Meter {
+            work: 0,
+            bytes: 0,
+            limits: inc_limits,
+        };
+        assert!(matches!(
+            contexts
+                .project_complete(&full_steps, &mut cancel_meter, Some(&Cancel))
+                .expect("cancellation is non-error outcome"),
+            Some(Outcome::Inconclusive(_))
+        ));
+        let _ = root;
     }
 }
