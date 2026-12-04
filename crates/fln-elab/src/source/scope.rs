@@ -178,7 +178,7 @@ impl PartialEq for SourceScope {
             && open_exclusions == &other.open_exclusions
             && explicit_opens == &other.explicit_opens
             && universes == &other.universes
-            && variables == &other.variables
+            && variables.same_scope(&other.variables)
             && instance_scopes == &other.instance_scopes
             && symm_scopes == &other.symm_scopes
             && local_simp == &other.local_simp
@@ -843,6 +843,37 @@ impl Context {
             .map_err(|candidates| error(ScopeError::Ambiguous(name.clone(), candidates)))
     }
 
+    /// Captured section identities resolve to the declaration's current FVar,
+    /// independently of its written name. A later binder can shadow that name
+    /// without changing the quotation's meaning (TermElabM.lean:2160).
+    pub(super) fn captured_section_local(
+        &mut self,
+        syntax: &Syntax,
+    ) -> Result<Option<(Name, LocalDecl, Vec<String>)>, NatDefinitionElabError> {
+        let Syntax::Ident { preresolved, .. } = syntax else {
+            return Ok(None);
+        };
+        for entry in preresolved {
+            self.tick()?;
+            let fln_syntax::tree::Preresolved::Decl { name, fields } = entry else {
+                continue;
+            };
+            let Some(id) = self.source_scope.variables.captured_id(name) else {
+                continue;
+            };
+            // Theorem proofs may restrict section locals to those permitted
+            // by their statement. Captures cannot reintroduce a removed local.
+            let local = self
+                .txn
+                .lctx
+                .find(id)
+                .cloned()
+                .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(name.clone())))?;
+            return Ok(Some((name.clone(), local, fields.clone())));
+        }
+        Ok(None)
+    }
+
     /// The pin's `Term.resolveName` (Term/TermElabM.lean:2143–2165): local
     /// spelling wins, then explicit `.decl` metadata replaces global lookup.
     /// Namespace metadata is ignored. The boolean marks an exact global target
@@ -891,27 +922,31 @@ impl Context {
         {
             return Ok((Some(name.clone()), false));
         }
+        if let Some((identity, _, _)) = self.captured_section_local(syntax)? {
+            return Ok((Some(identity), true));
+        }
         let unsupported = |feature| {
             failure(SourceInferenceError::PreresolvedReference {
                 name: val.clone(),
                 feature,
             })
         };
+        // An expired section identity fails independently of whether another
+        // captured global also needs field elaboration. It cannot become a
+        // different use-site variable or fall back to that global.
+        for (target, _) in &declarations {
+            if variables::SectionVariables::is_capture_identity(target) {
+                return Err(failure(SourceInferenceError::UnknownMemberConstant(
+                    (*target).clone(),
+                )));
+            }
+        }
         // Validate the complete captured set before trying any interpretation.
         // An unsupported entry cannot silently disappear and make another one
         // appear to be the unique successful overload.
         for (target, fields) in &declarations {
             if !fields.is_empty() {
                 return Err(unsupported("pre-resolved field projections"));
-            }
-            if self
-                .source_scope
-                .variables
-                .locals()
-                .find_by_user_name(target)
-                .is_some()
-            {
-                return Err(unsupported("captured section-variable identities"));
             }
             if !self.txn.env.contains(target)
                 && super::equation_theorems::target(&self.txn.env, target).is_none()

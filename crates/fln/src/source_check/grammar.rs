@@ -16,8 +16,9 @@
 //! name as a global).
 //!
 //! The pin also checks a notation's right-hand side when it is declared (the quotation
-//! precheck): a free identifier must name something. Here every free identifier must name a
-//! global constant in the current scope. Literal lambda and Pi binders are tracked lexically: a
+//! precheck): a free identifier must name something. Global constants and uniquely identified
+//! section variables retain their declaration-site resolution; local notation permits a
+//! section-only name in the precheck, as at the pin. Literal lambda and Pi binders are tracked lexically: a
 //! domain sees preceding binders, including earlier names in the same group. Shared
 //! annotations are expanded into singleton groups before pre-resolution. Binding constructs
 //! whose scope is not analysed remain typed refusals.
@@ -483,6 +484,84 @@ impl SourceGrammar {
         }
     }
 
+    /// Imported quotations retain expired section identities. Reserve their
+    /// supply before a new file allocates locals, including rules whose scoped
+    /// namespace is not active yet. Re-entry must never revive an old capture.
+    pub(crate) fn reserve_section_captures(
+        &self,
+        variables: &mut fln_elab::source::scope::variables::SectionVariables,
+    ) -> Result<(), EngineExecutionError> {
+        const MAX_WORK: usize = 64 * 1024 * 1024;
+        const MAX_COMPONENTS: usize = 4096;
+        let mut work = 0_usize;
+        let mut charge = |amount: usize| {
+            work = work
+                .checked_add(amount)
+                .filter(|work| *work <= MAX_WORK)
+                .ok_or(EngineExecutionError::SourceScopeLimit {
+                    resource: "imported quotation section-capture work",
+                    limit: MAX_WORK,
+                })?;
+            Ok::<_, EngineExecutionError>(())
+        };
+        let mut reserved = variables.clone();
+        // `rules()` includes the complete chains, independent of activation.
+        // `active_template_rules()` would miss a scoped rule opened later.
+        for (_, rule) in self.file.rules() {
+            for case in rule.cases() {
+                charge(1)?;
+                let mut pending = vec![&case.rhs];
+                if let Some(pattern) = &case.pattern {
+                    pending.push(pattern);
+                }
+                while let Some(syntax) = pending.pop() {
+                    charge(1)?;
+                    match syntax {
+                        Syntax::Node { args, .. } => {
+                            charge(args.len())?;
+                            pending.extend(args);
+                        }
+                        Syntax::Ident { preresolved, .. } => {
+                            for entry in preresolved {
+                                charge(1)?;
+                                let fln_syntax::tree::Preresolved::Decl { name, .. } = entry else {
+                                    continue;
+                                };
+                                let mut cursor = name.clone();
+                                let mut depth = 0;
+                                while !cursor.is_anonymous() {
+                                    depth += 1;
+                                    if depth > MAX_COMPONENTS {
+                                        return Err(EngineExecutionError::SourceScopeLimit {
+                                            resource: "imported quotation capture name components",
+                                            limit: MAX_COMPONENTS,
+                                        });
+                                    }
+                                    let weight = match cursor.leaf_view() {
+                                        fln_core::name::LeafView::Str(component) => {
+                                            component.len().saturating_add(1)
+                                        }
+                                        _ => 1,
+                                    };
+                                    charge(weight)?;
+                                    cursor = cursor.parent();
+                                }
+                                reserved.reserve_capture_identity(name).map_err(|error| {
+                                    EngineExecutionError::ScopeTransition {
+                                        message: error.to_string(),
+                                    }
+                                })?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        *variables = reserved;
+        Ok(())
+    }
+
     /// Run `parse` with this file's grammar in effect.
     pub(crate) fn enter<R>(&self, parse: impl FnOnce() -> R) -> R {
         with_grammar(&self.file.grammar(), parse)
@@ -624,7 +703,20 @@ impl SourceGrammar {
                                 }),
                         );
                     }
-                    templates.push((kind.clone(), index, preresolve(case, &resolve)?));
+                    let template = preresolve(case, &|name| {
+                        let mut resolution = resolve(name);
+                        // `elabNotation` enables `quotPrecheck.allowSectionVars`
+                        // for local notation (Lean/Elab/Notation.lean:153-158).
+                        if Self::is_local_declaration(syntax)
+                            && let Resolution::SectionVariable {
+                                precheck_allowed, ..
+                            } = &mut resolution
+                        {
+                            *precheck_allowed = true;
+                        }
+                        resolution
+                    })?;
+                    templates.push((kind.clone(), index, template));
                 }
             }
         }
@@ -959,9 +1051,17 @@ pub(crate) enum Resolution {
     Constructor(Name),
     /// Known declarations in the order the term elaborator tries them.
     Overloaded(Vec<Name>),
-    /// A lexical section parameter. Capturing its declaration-site identity
-    /// across later expansions is not represented by the current journal.
-    SectionVariable,
+    /// A lexical section parameter, with the global interpretations the pin
+    /// retains alongside its unique identity (`Lean/Elab/Quotation.lean:132-139`).
+    SectionVariable {
+        identity: Name,
+        fields: Vec<String>,
+        /// Global candidates in the elaborator's order, as for `Overloaded`.
+        globals: Vec<(Name, Vec<String>)>,
+        /// Ordinary notation needs a global interpretation at quotation
+        /// precheck; local notation explicitly permits a section-only name.
+        precheck_allowed: bool,
+    },
     /// Nothing: the quotation precheck refuses the notation.
     Nothing,
     /// The scope tables could not be read.
@@ -996,18 +1096,52 @@ pub(crate) fn resolver<'e>(
         .ok()
         .zip(fln_elab::protected_names::ProtectedNames::read(environment).ok());
     move |name| {
-        if scope
-            .variables
-            .declared()
-            .iter()
-            .rev()
-            .any(|local| name_has_prefix(name, &local.user_name))
-        {
-            return Resolution::SectionVariable;
-        }
         let Some((aliases, protected)) = &tables else {
             return Resolution::Undetermined;
         };
+        if let Some((identity, fields)) = scope.variables.quotation_capture(name) {
+            // `resolveGlobalName` retains the first successful prefix and its
+            // field suffix (Lean/ResolveName.lean:194-217). Those globals remain
+            // in the quotation even while the captured section variable wins.
+            let mut prefix = name.clone();
+            let mut suffix = Vec::new();
+            let globals = loop {
+                match scope.resolve_with_aliases(
+                    &prefix,
+                    |candidate| environment.contains(candidate),
+                    aliases,
+                    protected,
+                ) {
+                    Ok(Some(global)) => {
+                        suffix.reverse();
+                        break vec![(global, suffix)];
+                    }
+                    Err(fln_elab::source::scope::ScopeError::Ambiguous(_, candidates)) => {
+                        suffix.reverse();
+                        break candidates
+                            .into_iter()
+                            .map(|candidate| (candidate, suffix.clone()))
+                            .collect();
+                    }
+                    Ok(None) => {}
+                    Err(_) => return Resolution::Undetermined,
+                }
+                let fln_core::name::LeafView::Str(field) = prefix.leaf_view() else {
+                    break Vec::new();
+                };
+                suffix.push(field.to_owned());
+                prefix = prefix.parent();
+                if prefix.is_anonymous() {
+                    break Vec::new();
+                }
+            };
+            return Resolution::SectionVariable {
+                identity,
+                fields,
+                precheck_allowed: !globals.is_empty(),
+                globals,
+            };
+        }
         match scope.resolve_with_aliases(
             name,
             |candidate| environment.contains(candidate),

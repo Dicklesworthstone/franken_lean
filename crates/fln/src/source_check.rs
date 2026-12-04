@@ -1233,6 +1233,9 @@ impl Engine {
                 grammar.bind_imported_macros(&session.registry());
             }
             grammar.extend_scopes(&mut scopes);
+            grammar
+                .reserve_section_captures(&mut scopes.current.variables)
+                .map_err(|error| command_error(file, count, fln_parse::BytePos(0), error))?;
             let commands = grammar.enter(|| partition_commands(source, file, count))?;
             if commands.len() > limits.max_commands.saturating_sub(count) {
                 return Err(SourceCheckError::Limit {

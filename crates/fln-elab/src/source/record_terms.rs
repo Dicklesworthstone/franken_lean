@@ -1023,6 +1023,33 @@ impl Context {
         Ok(None)
     }
 
+    /// A quoted section variable can carry a structural field suffix. Resolve
+    /// that path from the captured FVar, never through a same-spelled namespace
+    /// or a binder introduced where the quotation is expanded.
+    pub(super) fn captured_section_reference(
+        &mut self,
+        syntax: &Syntax,
+        expected: Option<&Expr>,
+    ) -> Result<Option<Typed>, NatDefinitionElabError> {
+        let Some((_, local, fields)) = self.captured_section_local(syntax)? else {
+            return Ok(None);
+        };
+        let receiver = Typed {
+            value: self
+                .matrix_aliases
+                .get(&local.id)
+                .cloned()
+                .unwrap_or_else(|| Expr::fvar(local.id.clone())),
+            type_: local.type_,
+        };
+        if fields.is_empty() {
+            return Ok(Some(receiver));
+        }
+        let path = Name::from_components(fields.iter().map(String::as_str));
+        let field = self.resolve_field_path(receiver, &path, false, Some(syntax), false)?;
+        Ok(Some(self.field_value(field, expected)?))
+    }
+
     /// Splitting is reserved for identifiers that did not resolve as a whole.
     /// This preserves exact constants, local shadowing and escaped components.
     #[cfg(test)]

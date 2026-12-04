@@ -28,10 +28,7 @@ fn quotation_section_capture_cannot_fall_back_to_a_shadowed_global() {
             "def x : Nat := 1\nsection\nvariable (x : Nat)\nnotation \"capturedValue!\" => {body}\nend\ntheorem escaped : capturedValue! = 1 := rfl\n"
         );
         let error = check(&source).expect_err("section capture must not become global x");
-        assert!(
-            error.contains("quotation capture of a section variable"),
-            "{error}"
-        );
+        assert!(error.contains("UnknownMemberConstant"), "{error}");
     }
     // The refusal is about a captured lexical identity, not the presence of a
     // section or an unrelated variable. Explicit root qualification is global.
@@ -44,13 +41,164 @@ fn quotation_section_capture_cannot_fall_back_to_a_shadowed_global() {
 }
 
 #[test]
+fn quotation_section_capture_survives_shadowing_and_closes_definitions() {
+    let source = r#"
+def x : Nat := 1
+section
+variable (x : Nat)
+notation "capturedValue!" => x
+def fromSection : Nat := capturedValue!
+def fromBinder : Nat := (fun x : Nat => Nat.add capturedValue! x) 0
+section
+variable (x : Nat)
+def fromShadowedSection : Nat := capturedValue!
+end
+end
+theorem sectionIdentity (n : Nat) : fromSection n = n := rfl
+theorem binderIdentity (n : Nat) : fromBinder n = n := rfl
+theorem shadowedIdentity (n : Nat) : fromShadowedSection n = n := rfl
+"#;
+    assert_eq!(check(source).unwrap(), 3);
+    // If the fresh binder or same-spelled global were selected, one of these
+    // definitions would lose the captured parameter and this statement could
+    // not elaborate. A wrong result also remains a semantic rejection.
+    assert!(check(&source.replace("fromSection n = n", "fromSection n = 1")).is_err());
+}
+
+#[test]
+fn later_sections_cannot_reuse_an_escaped_quotation_identity() {
+    for tail in [
+        "section\nvariable (x : Nat)\ntheorem escaped : capturedValue! = x := rfl\nend\n",
+        "section\nvariable (x : Nat)\nsection\nvariable (x : Nat)\ntheorem escaped : capturedValue! = x := rfl\nend\nend\n",
+    ] {
+        let source = format!(
+            "def x : Nat := 1\nsection\nvariable (x : Nat)\nnotation \"capturedValue!\" => x\nend\n{tail}"
+        );
+        let error = check(&source).expect_err("a later binder cannot revive an old capture");
+        assert!(error.contains("UnknownMemberConstant"), "{error}");
+    }
+}
+
+#[test]
+fn local_notation_and_macro_quotations_capture_section_only_names() {
+    let source = r#"
+section
+variable (secret : Nat)
+local notation "localValue!" => secret
+macro "macroValue!" : term => `(secret)
+def fromLocal : Nat := localValue!
+def fromMacro : Nat := macroValue!
+end
+theorem localIdentity (n : Nat) : fromLocal n = n := rfl
+theorem macroIdentity (n : Nat) : fromMacro n = n := rfl
+"#;
+    assert_eq!(check(source).unwrap(), 2);
+    let escaped = format!("{source}theorem escaped : macroValue! = 1 := rfl\n");
+    let error = check(&escaped).expect_err("macro capture must expire with the section");
+    assert!(error.contains("UnknownMemberConstant"), "{error}");
+    let nonlocal = "section\nvariable (secret : Nat)\nnotation \"nonlocalValue!\" => secret\nend\n";
+    let error = check(nonlocal).expect_err("nonlocal notation still requires quotation precheck");
+    assert!(error.contains("quotation precheck"), "{error}");
+}
+
+#[test]
+fn captured_section_identities_survive_binder_annotation_replay() {
+    let source = r#"
+section
+variable (A : Type) (a : A)
+local notation "sectionValue!" => a
+def beforeUpdate := sectionValue!
+variable {A}
+def afterUpdate := sectionValue!
+variable (b : A)
+local notation "secondValue!" => b
+def afterNewVariable := secondValue!
+end
+theorem beforeIdentity : beforeUpdate Nat 7 = 7 := rfl
+theorem afterIdentity : afterUpdate 8 = 8 := rfl
+theorem afterNewIdentity : afterNewVariable 9 = 9 := rfl
+"#;
+    assert_eq!(check(source).unwrap(), 3);
+}
+
+#[test]
+fn theorem_quotation_captures_respect_explicitly_included_assumptions() {
+    let source = r#"
+section
+variable (P : Prop) (h : P)
+local notation "sectionProof!" => h
+include h
+theorem localProof : P := by exact sectionProof!
+end
+"#;
+    assert_eq!(check(source).unwrap(), 1);
+    let excluded = source.replace("include h\n", "");
+    let error = check(&excluded).expect_err(
+        "a captured proof cannot reintroduce a section assumption omitted by the theorem",
+    );
+    assert!(error.contains("UnknownConstant"), "{error}");
+}
+
+#[test]
+fn quotation_section_fields_keep_the_captured_receiver_and_complete_path() {
+    let source = r#"
+structure Box where
+  val : Nat
+structure Container where
+  inner : Box
+namespace box
+def val : Nat := 1
+end box
+section
+variable (box : Box) (container : Container)
+notation "capturedField!" => box.val
+local notation "nestedField!" => container.inner.val
+def fromField : Nat := capturedField!
+def fromNestedField : Nat := nestedField!
+def fromFieldBinder : Nat := (fun box : Nat => Nat.add capturedField! box) 0
+section
+variable (box : Nat)
+def fromShadowedField : Nat := capturedField!
+end
+end
+theorem fieldValue : fromField { val := 2 } = 2 := rfl
+theorem nestedFieldValue : fromNestedField { inner := { val := 3 } } = 3 := rfl
+theorem fieldBinderValue : fromFieldBinder { val := 4 } = 4 := rfl
+theorem shadowedFieldValue : fromShadowedField { val := 5 } = 5 := rfl
+"#;
+    assert_eq!(check(source).unwrap(), 4);
+    assert!(
+        check(&source.replace("fromField { val := 2 } = 2", "fromField { val := 2 } = 1")).is_err()
+    );
+}
+
+#[test]
+fn an_expired_dotted_capture_cannot_fall_back_to_a_global_receiver() {
+    let source = r#"
+structure Box where
+  val : Nat
+def box : Box := { val := 1 }
+section
+variable (box : Box)
+notation "receiverField!" => box.val
+def readReceiver : Nat := receiverField!
+end
+theorem receiverValue : readReceiver { val := 2 } = 2 := rfl
+"#;
+    assert_eq!(check(source).unwrap(), 1);
+    let escaped = format!("{source}theorem escaped : receiverField! = 1 := rfl\n");
+    let error = check(&escaped).expect_err("the global receiver cannot replace an expired capture");
+    assert!(error.contains("UnknownMemberConstant"), "{error}");
+}
+
+#[test]
 fn quotation_field_captures_do_not_fall_back_to_a_shadowed_namespace() {
     let head = "structure Box where\n  val : Nat\nnamespace box\ndef val : Nat := 1\nend box\n";
     let cases = [
         (
             "section variable",
             "section\nvariable (box : Box)\nnotation \"fieldSection!\" => box.val\nend\ntheorem escaped : fieldSection! = 1 := rfl\n",
-            "quotation capture of a section variable",
+            "UnknownMemberConstant",
         ),
         (
             "quotation binder",

@@ -78,6 +78,89 @@ fn session_checked(
 const BRACKETS: &str = "notation \"⟪\" x \"⟫\" => Nat.add x x\n";
 
 #[test]
+fn section_capture_journals_keep_identities_without_reviving_module_locals() {
+    let base = engine();
+    let library = "def x : Nat := 1\nsection\nvariable (x : Nat)\nnotation \"capturedAcross!\" => x\ndef capturedFunction : Nat := capturedAcross!\nend\n";
+    let imported = checked(
+        &base,
+        &[
+            (
+                "Main",
+                "import Lib\ntheorem retained (n : Nat) : capturedFunction n = n := rfl\n",
+            ),
+            ("Lib", library),
+        ],
+    )
+    .checked
+    .engine;
+    let before = imported.logical_root(&KVMap::new());
+    for source in [
+        "theorem escaped : capturedAcross! = 1 := rfl\n",
+        "section\nvariable (x : Nat)\ntheorem escaped : capturedAcross! = x := rfl\nend\n",
+    ] {
+        let error = imported
+            .check_source_files(&[source.as_bytes()], &KVMap::new(), limits().source)
+            .expect_err("journal replay must not revive an imported section variable");
+        assert!(
+            format!("{error:?}").contains("UnknownMemberConstant"),
+            "{error:?}"
+        );
+    }
+    let error = check(
+        &base,
+        &[
+            ("Main", "import Lib\nsection\nvariable (x : Nat)\ntheorem escaped : capturedAcross! = x := rfl\nend\n"),
+            ("Lib", library),
+        ],
+    )
+    .expect_err("a different module cannot reuse the exporting section's identity");
+    assert!(
+        format!("{error:?}").contains("UnknownMemberConstant"),
+        "{error:?}"
+    );
+    assert_eq!(imported.logical_root(&KVMap::new()), before);
+}
+
+#[test]
+fn main_module_captures_remain_expired_on_direct_and_multifile_reentry() {
+    let base = engine();
+    let source = "def x : Nat := 1\nsection\nvariable (x : Nat)\nnotation \"mainCapture!\" => x\ndef capturedFunction : Nat := mainCapture!\nend\n";
+    let imported = checked(&base, &[("Main", source)]).checked.engine;
+    let before = imported.logical_root(&KVMap::new());
+    let fresh = b"section\nvariable (x : Nat)\ntheorem escaped : mainCapture! = x := rfl\nend\n";
+    for files in [
+        vec![fresh.as_slice()],
+        vec![b"def unrelated : Nat := 7\n".as_slice(), fresh.as_slice()],
+    ] {
+        let error = imported
+            .check_source_files(&files, &KVMap::new(), limits().source)
+            .expect_err("fresh anonymous files must not revive Main's captured identity");
+        assert!(
+            format!("{error:?}").contains("UnknownMemberConstant"),
+            "{error:?}"
+        );
+    }
+    assert_eq!(imported.logical_root(&KVMap::new()), before);
+}
+
+#[test]
+fn inactive_scoped_quotations_reserve_expired_section_identities() {
+    let base = engine();
+    let source = "def x : Nat := 1\nnamespace Hidden\nsection\nvariable (x : Nat)\nscoped notation \"hiddenCapture!\" => x\nend\nend Hidden\n";
+    let imported = checked(&base, &[("Main", source)]).checked.engine;
+    let before = imported.logical_root(&KVMap::new());
+    let source = b"section\nvariable (x : Nat)\nopen scoped Hidden\ntheorem escaped : hiddenCapture! = x := rfl\nend\n";
+    let error = imported
+        .check_source_files(&[source], &KVMap::new(), limits().source)
+        .expect_err("opening an imported scope cannot revive an old capture");
+    assert!(
+        format!("{error:?}").contains("UnknownMemberConstant"),
+        "{error:?}"
+    );
+    assert_eq!(imported.logical_root(&KVMap::new()), before);
+}
+
+#[test]
 fn nested_quoted_patterns_survive_module_journals_and_direct_engine_reentry() {
     let base = engine();
     let imported = checked(&base, &[
@@ -823,21 +906,27 @@ fn terminal_module_errors_keep_the_query_offset_and_inner_parse_position() {
     );
     assert_eq!(base.logical_root(&options), before);
 
-    let malformed = "-- 😀\r\nimport Lib\r\n\r\n#check 1 2\r\n";
+    // A numeral applied to another numeral parses at the pin; its rejection
+    // belongs to elaboration. An absent operand is an actual token-local parse
+    // failure, so it exercises the coordinate contract this assertion owns.
+    let malformed = "-- 😀\r\nimport Lib\r\n\r\n#check (1 + )\r\n";
     let error = with_modules(&[("Main", malformed), ("Lib", library)], |inputs| {
         base.check_terminal_source_modules(inputs, &name("Main"), &options, execution)
     })
     .unwrap_err();
-    assert!(matches!(
-        &error,
-        fln::EngineExecutionError::BatchCommand { error, .. }
-            if matches!(error.as_ref(), fln::EngineExecutionError::Frontend(
-                fln::NatDefinitionFrontendError::Parse(_)
-            ))
-    ));
+    assert!(
+        matches!(
+            &error,
+            fln::EngineExecutionError::BatchCommand { error, .. }
+                if matches!(error.as_ref(), fln::EngineExecutionError::Frontend(
+                    fln::NatDefinitionFrontendError::Parse(_)
+                ))
+        ),
+        "{error:?}"
+    );
     assert_eq!(
         error.primary_source_offset().map(|offset| offset.0),
-        malformed.find('2'),
+        malformed.find(')'),
         "a token-precise parse failure must outrank the command fallback: {error:?}"
     );
     assert_eq!(base.logical_root(&options), before);
@@ -935,7 +1024,7 @@ fn constructed_macro_bodies_keep_definition_site_names_after_module_replay() {
             "Lib",
             r#"namespace Library
 def offset : Nat := 1
-macro "importedConstruct! " x:term : term => do
+macro "importedConstruct! " x:term:max : term => do
   let input := x
   let output ← `(Nat.add $input offset)
   return output

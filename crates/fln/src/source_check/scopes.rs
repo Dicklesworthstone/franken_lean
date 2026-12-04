@@ -988,7 +988,11 @@ impl Scopes {
                     return Err("end label does not match the innermost scope(s)".into());
                 }
                 for _ in labels {
-                    let frame = self.stack.pop().expect("validated end depth");
+                    let mut frame = self.stack.pop().expect("validated end depth");
+                    frame
+                        .saved
+                        .variables
+                        .retain_capture_supply(&self.current.variables);
                     self.current = frame.saved;
                     self.public_instances = frame.public_instances;
                     self.public_symm = frame.public_symm;

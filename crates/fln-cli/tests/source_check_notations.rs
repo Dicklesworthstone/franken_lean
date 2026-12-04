@@ -294,14 +294,14 @@ fn a_section_capture_never_resolves_to_an_unrelated_global() {
     let cases = [
         (
             "prelude\nimport Init.Core\ndef x : Nat := 1\nsection\nvariable (x : Nat)\nnotation \"capturedValue!\" => x\nend\n#check capturedValue!\n",
-            5,
-            "quotation capture of a section variable",
+            1,
+            "Unknown constant",
             "Unknown constant",
         ),
         (
             "prelude\nimport Init.Core\nstructure Box where\n  val : Nat\nnamespace box\ndef val : Nat := 1\nend box\nsection\nvariable (box : Box)\nnotation \"capturedBox!\" => box.val\nend\n#check capturedBox!\n",
-            5,
-            "quotation capture of a section variable",
+            1,
+            "Unknown constant",
             "Unknown constant",
         ),
         (
@@ -318,16 +318,11 @@ fn a_section_capture_never_resolves_to_an_unrelated_global() {
             Some(native_code),
             "stdout: {stdout}\nstderr: {stderr}"
         );
-        if native_code == 5 {
-            assert!(stdout.is_empty(), "{stdout}");
-            assert!(stderr.contains(feature), "{stderr}");
-        } else {
-            assert!(
-                stdout.contains(": error: ") && stdout.contains(feature),
-                "{stdout}"
-            );
-            assert!(stderr.is_empty(), "{stderr}");
-        }
+        assert!(
+            stdout.contains(": error: ") && stdout.contains(feature),
+            "{stdout}"
+        );
+        assert!(stderr.is_empty(), "{stderr}");
         let (code, output) = pinned(&lib, &root.join("Notations.lean"))
             .expect("the pinned Reference binary is required for the capture comparison");
         assert_eq!(code, 1, "{output}");
@@ -348,6 +343,72 @@ fn a_section_capture_never_resolves_to_an_unrelated_global() {
         .expect("the pinned Reference binary is required for the capture comparison");
     assert_eq!(code, 0, "{output}");
     assert!(output.is_empty(), "{output}");
+}
+
+#[test]
+fn section_quotations_preserve_parameters_through_shadowing_and_field_access() {
+    let lib = pinned_lib().expect("the pinned Reference is required for the capture comparison");
+    let root = workspace();
+    let source = r#"prelude
+import Init.Core
+def x : Nat := 1
+structure Box where
+  val : Nat
+structure Container where
+  inner : Box
+namespace box
+def val : Nat := 1
+end box
+section
+variable (x : Nat) (box : Box) (container : Container) (secret : Nat)
+notation "capturedValue!" => x
+notation "capturedField!" => box.val
+local notation "nestedField!" => container.inner.val
+local notation "localValue!" => secret
+macro "macroValue!" : term => `(secret)
+def captured : Nat := capturedValue!
+def capturedBinder : Nat := (fun x : Nat => Nat.add capturedValue! x) 0
+def capturedField : Nat := capturedField!
+def capturedNestedField : Nat := nestedField!
+def capturedLocal : Nat := localValue!
+def capturedMacro : Nat := macroValue!
+section
+variable (x : Nat) (box : Nat)
+def shadowed : Nat := capturedValue!
+def shadowedField : Nat := capturedField!
+end
+end
+theorem original (n : Nat) : captured n = n := rfl
+theorem binder (n : Nat) : capturedBinder n = n := rfl
+theorem nestedSection (n : Nat) : shadowed n = n := rfl
+theorem localOnly (n : Nat) : capturedLocal n = n := rfl
+theorem macroOnly (n : Nat) : capturedMacro n = n := rfl
+theorem field : capturedField { val := 2 } = 2 := rfl
+theorem nestedField : capturedNestedField { inner := { val := 3 } } = 3 := rfl
+theorem nestedFieldSection : shadowedField { val := 4 } = 4 := rfl
+"#;
+    let (code, stdout, stderr) = ours(&lib, &root, source);
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let (code, output) = pinned(&lib, &root.join("Notations.lean"))
+        .expect("the pinned Reference binary is required for the capture comparison");
+    assert_eq!(code, 0, "{output}");
+    assert!(output.is_empty(), "{output}");
+
+    // The same written declarations in a later scope must receive fresh
+    // identities, even after all of the captured scope's locals are gone.
+    let escaped = format!(
+        "{source}\nsection\nvariable (x : Nat)\ntheorem escaped : capturedValue! = x := rfl\nend\n"
+    );
+    let (code, stdout, stderr) = ours(&lib, &root, &escaped);
+    assert_eq!(code, Some(1), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("Unknown constant"), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let (code, output) = pinned(&lib, &root.join("Notations.lean"))
+        .expect("the pinned Reference binary is required for the capture comparison");
+    assert_eq!(code, 1, "{output}");
+    assert!(output.contains("Unknown constant"), "{output}");
 }
 
 #[test]
@@ -421,9 +482,11 @@ fn upstream_notation_printing_regressions_match_the_pin() {
         assert!(native.stderr.is_empty(), "{name}: {native:?}");
         assert_eq!(std::fs::read_to_string(&entry).unwrap(), source);
     }
-    // Preserve the original false-accept witness too, with its polymorphic
-    // section variable and escaping uses. Until lexical capture is supported,
-    // the native command must give a typed non-answer before printing a global.
+    // Preserve the original false-accept witness with its polymorphic section
+    // variable and escaping uses. The fixed-argument `id x` notation still
+    // reaches the printer's unsupported unexpander boundary at the first
+    // `#check`; query-free captures and their semantic escape refusals are
+    // checked separately above. This boundary must never become acceptance.
     let source = include_str!("../../../vendor/lean4-src/tests/elab_fail/255.lean");
     let entry = root.join("255.lean");
     std::fs::write(&entry, source).unwrap();
@@ -447,7 +510,8 @@ fn upstream_notation_printing_regressions_match_the_pin() {
     assert_eq!(native.status.code(), Some(5), "{native:?}");
     assert!(native.stdout.is_empty(), "{native:?}");
     assert!(
-        String::from_utf8_lossy(&native.stderr).contains("quotation capture of a section variable"),
+        String::from_utf8_lossy(&native.stderr)
+            .contains("an application a notation of this file may print"),
         "{native:?}"
     );
     assert_eq!(std::fs::read_to_string(&entry).unwrap(), source);

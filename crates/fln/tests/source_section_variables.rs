@@ -137,7 +137,7 @@ fn variable_types_are_checked_even_without_subsequent_declarations() {
     for source in [
         "variable (x : 7)",
         "variable (A : Type) (x : A) (bad : x)",
-        "variable (x : Missing)",
+        "set_option autoImplicit false\nvariable (x : Missing)",
         "variable [bad : Nat]",
         "variable {A}\nvariable (x : 7)",
         "variable {A}\nvariable (x : A) (bad : x)",

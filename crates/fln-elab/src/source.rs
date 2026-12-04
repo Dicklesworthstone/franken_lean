@@ -1518,6 +1518,9 @@ impl Context {
             {
                 return Ok(term);
             }
+            if preresolved && let Some(term) = self.captured_section_reference(syntax, expected)? {
+                return Ok(term);
+            }
             let (resolved, explicit_target) = if column.is_some() && !preresolved {
                 (self.resolve_source_name(name)?, false)
             } else {
