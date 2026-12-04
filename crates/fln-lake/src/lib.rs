@@ -527,7 +527,7 @@ fn strip_comment(line: &str) -> &str {
     let mut chars = line.char_indices();
     while let Some((idx, ch)) = chars.next() {
         if in_quote {
-            if ch == '\\' {
+            if ch == '\\' && quote_char == '"' {
                 let _ = chars.next();
             } else if ch == quote_char {
                 in_quote = false;
@@ -932,11 +932,21 @@ impl LakeConfig {
                         "srcDir" | "src_dir" => {
                             if let Some(s) = parse_string_val(val) {
                                 src_dir = PathBuf::from(s);
+                            } else {
+                                return Err(LakeParseError::InvalidSyntax(format!(
+                                    "line {}: invalid string value for {key}: {val}",
+                                    line_idx + 1,
+                                )));
                             }
                         }
                         "buildDir" | "build_dir" => {
                             if let Some(s) = parse_string_val(val) {
                                 build_dir = PathBuf::from(s);
+                            } else {
+                                return Err(LakeParseError::InvalidSyntax(format!(
+                                    "line {}: invalid string value for {key}: {val}",
+                                    line_idx + 1,
+                                )));
                             }
                         }
                         _ => {}
@@ -1069,8 +1079,11 @@ impl LakeConfig {
 /// `lakefile.lean` cannot be evaluated here, so its build directory is not
 /// known and nothing is removed.
 ///
-/// A `buildDir` that is absolute, empty, or leaves the package through `..` is
-/// refused. The pin removes whatever the configuration names; this does not
+/// A `buildDir` that is absolute, empty, leaves the package through `..`, or
+/// traverses a symlink at any intermediate or final component is refused before
+/// removal. This protects against static symlink redirection; it does not guard
+/// against a concurrent filesystem rename racing between the metadata walk and
+/// removal. The pin removes whatever the configuration names; this does not
 /// delete outside the package on a configuration's say-so.
 pub fn clean(dir: &Path) -> Result<LakeCleanReport, LakeCleanError> {
     let configured = match LakeConfig::discover(dir) {
@@ -1090,14 +1103,43 @@ pub fn clean(dir: &Path) -> Result<LakeCleanReport, LakeCleanError> {
     if !inside {
         return Err(LakeCleanError::BuildDirOutsidePackage(configured));
     }
-    let build_dir = dir.join(&configured);
-    let mut build_dir_removed = false;
-    if build_dir.exists() {
-        fs::remove_dir_all(&build_dir).map_err(|e| LakeCleanError::Io(e.to_string()))?;
-        build_dir_removed = true;
+    let mut current = dir.to_path_buf();
+    let mut components = configured.components().peekable();
+    while let Some(component) = components.next() {
+        current.push(component.as_os_str());
+        let is_last = components.peek().is_none();
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(LakeCleanError::BuildDirOutsidePackage(configured));
+                }
+                if !meta.is_dir() {
+                    return Err(LakeCleanError::Io(format!(
+                        "{} is not a directory",
+                        current.display()
+                    )));
+                }
+                if is_last {
+                    fs::remove_dir_all(&current).map_err(|e| LakeCleanError::Io(e.to_string()))?;
+                    return Ok(LakeCleanReport {
+                        build_dir_removed: true,
+                        dir: dir.to_path_buf(),
+                    });
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LakeCleanReport {
+                    build_dir_removed: false,
+                    dir: dir.to_path_buf(),
+                });
+            }
+            Err(error) => {
+                return Err(LakeCleanError::Io(error.to_string()));
+            }
+        }
     }
     Ok(LakeCleanReport {
-        build_dir_removed,
+        build_dir_removed: false,
         dir: dir.to_path_buf(),
     })
 }

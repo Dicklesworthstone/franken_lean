@@ -1894,3 +1894,175 @@ fn checked_git_requirements_preserve_source_fields_without_materializing_them() 
         assert!(config.requires[1].rev.is_none());
     }
 }
+
+#[test]
+fn strip_comment_preserves_literal_single_quoted_backslashes_and_basic_escapes() {
+    let toml = concat!(
+        "name = 'lit\\pkg\\' # trailing comment after literal trailing backslash\n",
+        "srcDir = 'sub\\dir\\' # comment with # hash\n",
+        "buildDir = 'out#dir\\sub\\' # comment\n",
+        "defaultTargets = ['a\\', 'b#c\\'] # array comment\n",
+        "testDriver = \"escaped\\\"quote#notcomment\" # real comment\n",
+    );
+    let config = LakeConfig::parse_toml(toml).expect("literal and basic strings with comments");
+    assert_eq!(config.name, r"lit\pkg\");
+    assert_eq!(config.src_dir, PathBuf::from(r"sub\dir\"));
+    assert_eq!(config.build_dir, PathBuf::from(r"out#dir\sub\"));
+    assert_eq!(config.default_targets, vec![r"a\", r"b#c\"]);
+    assert_eq!(config.test_driver, "escaped\"quote#notcomment");
+}
+
+#[test]
+fn malformed_src_or_build_dir_is_rejected_and_clean_preserves_default_sentinel() {
+    for bad in [
+        "name = \"p\"\nsrcDir = 42\n",
+        "name = \"p\"\nbuildDir = 42\n",
+        "name = \"p\"\nbuild_dir = [\"out\"]\n",
+    ] {
+        assert!(
+            matches!(
+                LakeConfig::parse_toml(bad),
+                Err(LakeParseError::InvalidSyntax(_))
+            ),
+            "{bad}"
+        );
+    }
+
+    let root = fresh_temp_dir("clean-malformed-builddir");
+    std::fs::write(root.join("lakefile.toml"), "name = \"p\"\nbuildDir = 42\n").unwrap();
+    let sentinel = root.join(".lake/build/keep.txt");
+    std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+    std::fs::write(&sentinel, b"must survive").unwrap();
+
+    let err = clean(&root).expect_err("malformed buildDir must refuse rather than default");
+    assert!(matches!(err, LakeCleanError::Config(_)), "{err:?}");
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"must survive");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn clean_refuses_symlinks_handles_file_ancestors_and_preserves_normal_behavior() {
+    // Normal nested clean and missing-dir no-op.
+    let normal = fresh_temp_dir("clean-normal-nested");
+    std::fs::write(
+        normal.join("lakefile.toml"),
+        "name = \"normal\"\nbuildDir = \"out/nested/build\"\n",
+    )
+    .unwrap();
+    let first = clean(&normal).expect("missing buildDir is a no-op");
+    assert!(!first.build_dir_removed);
+    let marker = normal.join("out/nested/build/artifact.olean");
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, b"built").unwrap();
+    let second = clean(&normal).expect("real nested buildDir cleans cleanly");
+    assert!(second.build_dir_removed);
+    assert!(!normal.join("out/nested/build").exists());
+    assert!(normal.join("out/nested").is_dir());
+
+    // Non-directory ancestor returns an I/O error rather than silently succeeding.
+    let file_ancestor = fresh_temp_dir("clean-file-ancestor");
+    std::fs::write(
+        file_ancestor.join("lakefile.toml"),
+        "name = \"fileanc\"\nbuildDir = \"blocker/build\"\n",
+    )
+    .unwrap();
+    std::fs::write(file_ancestor.join("blocker"), b"regular file").unwrap();
+    let file_err = clean(&file_ancestor).expect_err("file ancestor must fail");
+    assert!(matches!(file_err, LakeCleanError::Io(_)), "{file_err:?}");
+    assert_eq!(
+        std::fs::read(file_ancestor.join("blocker")).unwrap(),
+        b"regular file"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = fresh_temp_dir("clean-outside-target");
+        let outside_build = outside.join("build");
+        std::fs::create_dir_all(&outside_build).unwrap();
+        let outside_sentinel = outside_build.join("precious.txt");
+        std::fs::write(&outside_sentinel, b"do not delete").unwrap();
+
+        // 1. Intermediate symlink escaping the package.
+        let pkg_ext = fresh_temp_dir("clean-symlink-intermediate-ext");
+        std::fs::write(
+            pkg_ext.join("lakefile.toml"),
+            "name = \"ext\"\nbuildDir = \"link/build\"\n",
+        )
+        .unwrap();
+        symlink(&outside, pkg_ext.join("link")).unwrap();
+        let err = clean(&pkg_ext).expect_err("intermediate external symlink must be refused");
+        assert!(
+            matches!(err, LakeCleanError::BuildDirOutsidePackage(_)),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&outside_sentinel).unwrap(), b"do not delete");
+        assert!(
+            std::fs::symlink_metadata(pkg_ext.join("link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // 2. Intermediate symlink pointing inside the package.
+        let pkg_int = fresh_temp_dir("clean-symlink-intermediate-int");
+        std::fs::write(
+            pkg_int.join("lakefile.toml"),
+            "name = \"int\"\nbuildDir = \"link/build\"\n",
+        )
+        .unwrap();
+        let real_inside = pkg_int.join("real/build");
+        std::fs::create_dir_all(&real_inside).unwrap();
+        std::fs::write(real_inside.join("keep.txt"), b"stay").unwrap();
+        symlink(pkg_int.join("real"), pkg_int.join("link")).unwrap();
+        let err = clean(&pkg_int).expect_err("intermediate internal symlink must be refused");
+        assert!(
+            matches!(err, LakeCleanError::BuildDirOutsidePackage(_)),
+            "{err:?}"
+        );
+        assert_eq!(
+            std::fs::read(real_inside.join("keep.txt")).unwrap(),
+            b"stay"
+        );
+
+        // 3. Final symlink pointing to an external directory.
+        let pkg_final = fresh_temp_dir("clean-symlink-final");
+        std::fs::write(
+            pkg_final.join("lakefile.toml"),
+            "name = \"fin\"\nbuildDir = \".lake/build\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(pkg_final.join(".lake")).unwrap();
+        symlink(&outside_build, pkg_final.join(".lake/build")).unwrap();
+        let err = clean(&pkg_final).expect_err("final symlink must be refused");
+        assert!(
+            matches!(err, LakeCleanError::BuildDirOutsidePackage(_)),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&outside_sentinel).unwrap(), b"do not delete");
+
+        // 4. Dangling symlink at an intermediate or final component.
+        let pkg_dangle = fresh_temp_dir("clean-symlink-dangling");
+        std::fs::write(
+            pkg_dangle.join("lakefile.toml"),
+            "name = \"dng\"\nbuildDir = \"dangling/build\"\n",
+        )
+        .unwrap();
+        symlink(outside.join("nonexistent"), pkg_dangle.join("dangling")).unwrap();
+        let err = clean(&pkg_dangle).expect_err("dangling symlink must be refused");
+        assert!(
+            matches!(err, LakeCleanError::BuildDirOutsidePackage(_)),
+            "{err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&pkg_ext);
+        let _ = std::fs::remove_dir_all(&pkg_int);
+        let _ = std::fs::remove_dir_all(&pkg_final);
+        let _ = std::fs::remove_dir_all(&pkg_dangle);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    let _ = std::fs::remove_dir_all(&normal);
+    let _ = std::fs::remove_dir_all(&file_ancestor);
+}
