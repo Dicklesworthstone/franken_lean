@@ -162,3 +162,49 @@ fn lean_configuration_is_not_invented_from_directory_name() {
         assert!(!dir.join(".lake").exists());
     }
 }
+
+#[test]
+fn lake_clean_json_escapes_special_paths_and_refusal_messages() {
+    #[cfg(unix)]
+    {
+        let root = package("name = \"holder\"\n");
+        let tricky = root.join("dir\"with\\quotes\nand_newline");
+        std::fs::create_dir(&tricky).unwrap();
+        std::fs::write(tricky.join("lakefile.toml"), "name = \"tricky\"\n").unwrap();
+
+        let ok = Command::new(env!("CARGO_BIN_EXE_lake"))
+            .arg("--dir")
+            .arg(&tricky)
+            .args(["--json", "clean"])
+            .output()
+            .unwrap();
+        assert_eq!(ok.status.code(), Some(0), "{ok:?}");
+        let ok_stdout = String::from_utf8(ok.stdout).unwrap();
+        assert!(
+            ok_stdout.contains("\\\"with\\\\quotes\\nand_newline"),
+            "dir must be JSON-escaped: {ok_stdout}"
+        );
+        assert_eq!(
+            ok_stdout.lines().count(),
+            1,
+            "escaped JSON must remain a single line: {ok_stdout}"
+        );
+    }
+
+    // Parent-directory buildDir produces an error containing quotes (`"../outside"`).
+    let escaped_err_dir = package("name = \"bad\"\nbuildDir = \"../outside\"\n");
+    let err_out = Command::new(env!("CARGO_BIN_EXE_lake"))
+        .arg("--dir")
+        .arg(&*escaped_err_dir)
+        .args(["--json", "clean"])
+        .output()
+        .unwrap();
+    assert_eq!(err_out.status.code(), Some(1), "{err_out:?}");
+    assert!(err_out.stdout.is_empty());
+    let err_stderr = String::from_utf8(err_out.stderr).unwrap();
+    assert!(
+        err_stderr.contains("\"schema\":\"fln.lake-clean/1\"")
+            && err_stderr.contains("\\\"../outside\\\""),
+        "error message quotes must be JSON-escaped: {err_stderr}"
+    );
+}

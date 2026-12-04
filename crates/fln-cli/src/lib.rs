@@ -2623,6 +2623,27 @@ fn read_bounded(
     read_bounded_from(&mut file, max_bytes, subject)
 }
 
+fn read_bounded_cumulative(
+    path: &Path,
+    total_bytes: &mut usize,
+    max_bytes: usize,
+    subject: &'static str,
+) -> Result<Vec<u8>, BoundedReadFailure> {
+    let remaining = max_bytes.saturating_sub(*total_bytes);
+    let bytes = read_bounded(path, remaining, subject).map_err(|error| match error {
+        BoundedReadFailure::TooLarge {
+            subject, observed, ..
+        } => BoundedReadFailure::TooLarge {
+            subject,
+            observed: total_bytes.saturating_add(observed),
+            limit: max_bytes,
+        },
+        other => other,
+    })?;
+    *total_bytes = total_bytes.saturating_add(bytes.len());
+    Ok(bytes)
+}
+
 fn vm_value_kind_name(kind: fln::VmValueKind) -> String {
     match kind {
         fln::VmValueKind::Scalar => "scalar".to_owned(),
@@ -7779,6 +7800,28 @@ fn read_optional_olean_companion(
     read_bounded(path, max_bytes, ".olean artifact chain").map(Some)
 }
 
+fn read_optional_olean_companion_cumulative(
+    path: &Path,
+    total_bytes: &mut usize,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, BoundedReadFailure> {
+    let remaining = max_bytes.saturating_sub(*total_bytes);
+    let bytes = read_optional_olean_companion(path, remaining).map_err(|error| match error {
+        BoundedReadFailure::TooLarge {
+            subject, observed, ..
+        } => BoundedReadFailure::TooLarge {
+            subject,
+            observed: total_bytes.saturating_add(observed),
+            limit: max_bytes,
+        },
+        other => other,
+    })?;
+    if let Some(bytes) = &bytes {
+        *total_bytes = total_bytes.saturating_add(bytes.len());
+    }
+    Ok(bytes)
+}
+
 #[derive(Debug)]
 struct NamedOleanBytes {
     name: fln::Name,
@@ -7822,10 +7865,13 @@ fn module_name_from_relative(path: &Path) -> Result<fln::Name, String> {
     ))
 }
 
-fn collect_olean_directory(
-    root: &Path,
-    max_bytes: usize,
-) -> Result<Vec<NamedOleanBytes>, BoundedReadFailure> {
+struct OleanModulePaths {
+    name: fln::Name,
+    public: PathBuf,
+    companions: Option<(PathBuf, PathBuf)>,
+}
+
+fn index_olean_directory(root: &Path) -> Result<Vec<OleanModulePaths>, BoundedReadFailure> {
     let mut pending = vec![root.to_path_buf()];
     let mut paths = Vec::new();
     let mut companion_paths = BTreeMap::<PathBuf, (Option<PathBuf>, Option<PathBuf>)>::new();
@@ -7893,27 +7939,19 @@ fn collect_olean_directory(
             ),
         });
     }
-
-    let module_limit = fln::OleanCheckLimits::new(
-        max_bytes,
-        fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
-    )
-    .max_modules;
-    if paths.len() > module_limit {
-        return Err(BoundedReadFailure::TooLarge {
-            subject: ".olean module count",
-            observed: paths.len(),
-            limit: module_limit,
+    if paths.is_empty() {
+        return Err(BoundedReadFailure::Input {
+            subject: ".olean directory",
+            detail: format!("{} contains no .olean files", root.display()),
         });
     }
-    let mut modules = Vec::new();
-    modules
+    let mut entries = Vec::new();
+    entries
         .try_reserve_exact(paths.len())
         .map_err(|_| BoundedReadFailure::Allocation {
             subject: ".olean module table",
             requested: paths.len(),
         })?;
-    let mut total_bytes = 0_usize;
     for path in paths {
         let relative = path
             .strip_prefix(root)
@@ -7926,20 +7964,9 @@ fn collect_olean_directory(
                 subject: ".olean directory",
                 detail,
             })?;
-        let remaining = max_bytes.saturating_sub(total_bytes);
-        let bytes = read_bounded(&path, remaining, ".olean module set")?;
-        total_bytes = total_bytes.saturating_add(bytes.len());
         let (server_path, private_path) = companion_paths.remove(&path).unwrap_or_default();
-        let (server_bytes, private_bytes) = match (server_path, private_path) {
-            (Some(server), Some(private)) => {
-                let remaining = max_bytes.saturating_sub(total_bytes);
-                let server_bytes = read_bounded(&server, remaining, ".olean module set")?;
-                total_bytes = total_bytes.saturating_add(server_bytes.len());
-                let remaining = max_bytes.saturating_sub(total_bytes);
-                let private_bytes = read_bounded(&private, remaining, ".olean module set")?;
-                total_bytes = total_bytes.saturating_add(private_bytes.len());
-                (Some(server_bytes), Some(private_bytes))
-            }
+        let companions = match (server_path, private_path) {
+            (Some(server), Some(private)) => Some((server, private)),
             (Some(_), None) => {
                 return Err(BoundedReadFailure::Input {
                     subject: ".olean directory",
@@ -7952,22 +7979,79 @@ fn collect_olean_directory(
                     detail: format!("{} has .olean.private but no .olean.server", path.display()),
                 });
             }
-            (None, None) => (None, None),
+            (None, None) => None,
         };
-        modules.push(NamedOleanBytes {
+        entries.push(OleanModulePaths {
             name,
-            bytes,
-            server_bytes,
-            private_bytes,
+            public: path,
+            companions,
         });
     }
-    if modules.is_empty() {
-        return Err(BoundedReadFailure::Input {
-            subject: ".olean directory",
-            detail: format!("{} contains no .olean files", root.display()),
+    Ok(entries)
+}
+
+fn read_olean_module_bytes(
+    entry: &OleanModulePaths,
+    total_bytes: &mut usize,
+    max_bytes: usize,
+) -> Result<NamedOleanBytes, BoundedReadFailure> {
+    let bytes =
+        read_bounded_cumulative(&entry.public, total_bytes, max_bytes, ".olean module set")?;
+    let (server_bytes, private_bytes) = match &entry.companions {
+        Some((server, private)) => {
+            let server_bytes =
+                read_bounded_cumulative(server, total_bytes, max_bytes, ".olean module set")?;
+            let private_bytes =
+                read_bounded_cumulative(private, total_bytes, max_bytes, ".olean module set")?;
+            (Some(server_bytes), Some(private_bytes))
+        }
+        None => (None, None),
+    };
+    Ok(NamedOleanBytes {
+        name: entry.name.clone(),
+        bytes,
+        server_bytes,
+        private_bytes,
+    })
+}
+
+fn collect_olean_directory_with_budget(
+    root: &Path,
+    total_bytes: &mut usize,
+    max_bytes: usize,
+) -> Result<Vec<NamedOleanBytes>, BoundedReadFailure> {
+    let entries = index_olean_directory(root)?;
+    let module_limit = fln::OleanCheckLimits::new(
+        max_bytes,
+        fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
+    )
+    .max_modules;
+    if entries.len() > module_limit {
+        return Err(BoundedReadFailure::TooLarge {
+            subject: ".olean module count",
+            observed: entries.len(),
+            limit: module_limit,
         });
+    }
+    let mut modules = Vec::new();
+    modules
+        .try_reserve_exact(entries.len())
+        .map_err(|_| BoundedReadFailure::Allocation {
+            subject: ".olean module table",
+            requested: entries.len(),
+        })?;
+    for entry in &entries {
+        modules.push(read_olean_module_bytes(entry, total_bytes, max_bytes)?);
     }
     Ok(modules)
+}
+
+fn collect_olean_directory(
+    root: &Path,
+    max_bytes: usize,
+) -> Result<Vec<NamedOleanBytes>, BoundedReadFailure> {
+    let mut total_bytes = 0_usize;
+    collect_olean_directory_with_budget(root, &mut total_bytes, max_bytes)
 }
 
 fn render_check_olean_set_success(
@@ -9846,7 +9930,7 @@ fn add_module_set_roots(
                 ));
             }
         }
-        let added = collect_olean_directory(root, max_bytes.saturating_sub(used))
+        let added = collect_olean_directory_with_budget(root, &mut used, max_bytes)
             .map_err(|error| (error.class(), error.to_string()))?;
         for module in added {
             if !names.insert(module.name.clone()) {
@@ -9859,7 +9943,6 @@ fn add_module_set_roots(
                     ),
                 ));
             }
-            used = used.saturating_add(module_bytes(&module));
             modules.push(module);
         }
     }
@@ -11109,12 +11192,7 @@ fn check_olean(
     };
     let mut total_bytes = bytes.len();
     let mut read_companion = |companion: &Path| {
-        let remaining = max_bytes.saturating_sub(total_bytes);
-        let result = read_optional_olean_companion(companion, remaining);
-        if let Ok(Some(bytes)) = &result {
-            total_bytes = total_bytes.saturating_add(bytes.len());
-        }
-        result
+        read_optional_olean_companion_cumulative(companion, &mut total_bytes, max_bytes)
     };
     let server_path = path.with_extension("olean.server");
     let server_bytes = match read_companion(&server_path) {
@@ -11236,7 +11314,22 @@ const DOCTOR_NOT_IMPLEMENTED: &[(&str, &str)] = &[
         "franken_lean-v2p",
     ),
     ("Ledger content-addressed build store", "franken_lean-xy6"),
+    (
+        "atp CAS cache federation and cross-epoch reuse",
+        "franken_lean-kna",
+    ),
+    (
+        "Palimpsest event journal and causal proof graph",
+        "franken_lean-0tn",
+    ),
     ("Envoy MCP server", "franken_lean-87av"),
+    (
+        "Bloodhound hybrid semantic search and premise retrieval",
+        "franken_lean-xqb",
+    ),
+    ("Folio native documentation facet", "franken_lean-8de"),
+    ("Terminal InfoView TUI", "fln-in1"),
+    ("Iron native codegen and JIT backend", "fln-o0j"),
     ("doctor --sql build database", "franken_lean-05g"),
 ];
 
@@ -11263,18 +11356,18 @@ fn render_doctor(json: bool) -> MultiplexerOutput {
     let rust_channel = env!("FLN_IDENTITY_RUST_CHANNEL");
 
     let mut checks = vec![doctor_pipeline_smoke()];
-    match std::env::current_dir()
+    let checkout_root = std::env::current_dir()
         .ok()
-        .and_then(|dir| doctor_checkout_root(&dir))
-    {
+        .and_then(|dir| doctor_checkout_root(&dir));
+    match checkout_root.as_deref() {
         Some(root) => {
             checks.push(doctor_pin_agreement(
-                &root,
+                root,
                 reference_commit,
                 corpus_commit,
                 rust_channel,
             ));
-            checks.push(doctor_census_shards(&root));
+            checks.push(doctor_census_shards(root));
         }
         None => checks.push(DoctorCheck {
             name: "checkout_pins",
@@ -11285,7 +11378,11 @@ fn render_doctor(json: bool) -> MultiplexerOutput {
         }),
     }
     checks.push(doctor_reference_toolchain(reference_tag));
-    checks.push(doctor_mathlib_corpus(corpus_commit, reference_tag));
+    checks.push(doctor_mathlib_corpus(
+        checkout_root.as_deref(),
+        corpus_commit,
+        reference_tag,
+    ));
     checks.push(doctor_path_tool("cc", "optional D2 tool for --backend c"));
     checks.push(doctor_path_tool(
         "git",
@@ -11573,15 +11670,38 @@ fn doctor_reference_toolchain(tag: &str) -> DoctorCheck {
     }
 }
 
+fn doctor_receipt_corpus_hint(checkout_root: &Path, reference_tag: &str) -> Option<PathBuf> {
+    let receipt_path = checkout_root
+        .join("crates/fln-conformance/evidence/mathlib_corpus")
+        .join(format!("{reference_tag}.json"));
+    let text = std::fs::read_to_string(receipt_path).ok()?;
+    let after = text.split("\"root\"").nth(1)?.trim_start();
+    let after = after.strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let raw = after.split('"').next()?;
+    if raw.is_empty() || raw.contains('\\') {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    (!meta.file_type().is_symlink()
+        && meta.is_dir()
+        && path.join(".fln-corpus-receipt.json").is_file())
+    .then_some(path)
+}
+
 /// The Mathlib Corpus is Tribunal measurement/differential apparatus (bead
 /// `franken_lean-z8j.1.15`), never a product runtime dependency: absence is
 /// reported as `missing`, while a present-but-tampered or mismatched root is
 /// surfaced as `misprovisioned`.
-fn doctor_mathlib_corpus(corpus_commit: &str, reference_tag: &str) -> DoctorCheck {
+fn doctor_mathlib_corpus(
+    checkout_root: Option<&Path>,
+    corpus_commit: &str,
+    reference_tag: &str,
+) -> DoctorCheck {
     let name = "mathlib_corpus";
-    let root = std::env::var_os("FLN_MATHLIB_CORPUS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/data/tmp/mathlib4-corpus"));
+    let explicit_override = std::env::var_os("FLN_MATHLIB_CORPUS").map(PathBuf::from);
+    let has_override = explicit_override.is_some();
+    let root = explicit_override.unwrap_or_else(|| PathBuf::from("/data/tmp/mathlib4-corpus"));
     let misprovisioned = |reason: String| DoctorCheck {
         name,
         required: false,
@@ -11590,12 +11710,27 @@ fn doctor_mathlib_corpus(corpus_commit: &str, reference_tag: &str) -> DoctorChec
     };
     let meta = match std::fs::symlink_metadata(&root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let hint = (!has_override)
+                .then(|| {
+                    checkout_root
+                        .and_then(|checkout| doctor_receipt_corpus_hint(checkout, reference_tag))
+                })
+                .flatten()
+                .filter(|candidate| candidate != &root)
+                .map(|candidate| {
+                    format!(
+                        "; checkout receipt records {} (set FLN_MATHLIB_CORPUS={})",
+                        candidate.display(),
+                        candidate.display()
+                    )
+                })
+                .unwrap_or_default();
             return DoctorCheck {
                 name,
                 required: false,
                 status: "missing",
                 detail: format!(
-                    "{} not found (override with FLN_MATHLIB_CORPUS); corpus-dependent Tribunal rigs will skip",
+                    "{} not found (override with FLN_MATHLIB_CORPUS){hint}; corpus-dependent Tribunal rigs will skip",
                     root.display()
                 ),
             };
@@ -11820,6 +11955,37 @@ struct DecodedTrustModule {
     decoded: fln::DecodedOlean,
 }
 
+fn decode_one_trust_module(
+    module: &NamedOleanBytes,
+) -> Result<DecodedTrustModule, TrustSurfaceError> {
+    let name = module.name.to_display_string();
+    let decoded = match (
+        module.server_bytes.as_deref(),
+        module.private_bytes.as_deref(),
+    ) {
+        (Some(server), Some(private)) => fln::decode_olean_module_artifacts(
+            &module.bytes,
+            server,
+            private,
+            fln::OleanDecodeLimits::new(usize::MAX),
+        ),
+        _ => fln::decode_olean_artifact(&module.bytes, fln::OleanDecodeLimits::new(usize::MAX)),
+    };
+    let decoded = match decoded {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            return Err(TrustSurfaceError::Decode {
+                module: name,
+                error,
+            });
+        }
+    };
+    Ok(DecodedTrustModule {
+        name: module.name.clone(),
+        decoded,
+    })
+}
+
 fn decode_trust_surface(
     modules: Vec<NamedOleanBytes>,
 ) -> Result<Vec<DecodedTrustModule>, TrustSurfaceError> {
@@ -11833,31 +11999,7 @@ fn decode_trust_surface(
         if !seen.insert(name.clone()) {
             return Err(TrustSurfaceError::DuplicateModule(name));
         }
-        let decoded = match (
-            module.server_bytes.as_deref(),
-            module.private_bytes.as_deref(),
-        ) {
-            (Some(server), Some(private)) => fln::decode_olean_module_artifacts(
-                &module.bytes,
-                server,
-                private,
-                fln::OleanDecodeLimits::new(usize::MAX),
-            ),
-            _ => fln::decode_olean_artifact(&module.bytes, fln::OleanDecodeLimits::new(usize::MAX)),
-        };
-        let decoded = match decoded {
-            Ok(decoded) => decoded,
-            Err(error) => {
-                return Err(TrustSurfaceError::Decode {
-                    module: name,
-                    error,
-                });
-            }
-        };
-        decoded_modules.push(DecodedTrustModule {
-            name: module.name.clone(),
-            decoded,
-        });
+        decoded_modules.push(decode_one_trust_module(module)?);
     }
     for module in &decoded_modules {
         let mut missing: BTreeSet<String> = BTreeSet::new();
@@ -11875,6 +12017,160 @@ fn decode_trust_surface(
         }
     }
     Ok(decoded_modules)
+}
+
+/// Deterministic probe order for `fln why-trusts NAME DIR`: try exact dotted
+/// prefixes of `target` first, then core `Init` roots, then modules whose
+/// dotted components overlap `target`'s namespace, then the rest sorted.
+fn why_trusts_probe_order(
+    target: &str,
+    by_name: &BTreeMap<String, &OleanModulePaths>,
+) -> Vec<String> {
+    let mut order = Vec::with_capacity(by_name.len());
+    let mut queued = BTreeSet::new();
+    let push_candidate =
+        |order: &mut Vec<String>, queued: &mut BTreeSet<String>, candidate: &str| {
+            if by_name.contains_key(candidate) && queued.insert(candidate.to_owned()) {
+                order.push(candidate.to_owned());
+            }
+        };
+
+    let parts: Vec<&str> = target.split('.').filter(|part| !part.is_empty()).collect();
+    for len in (1..=parts.len()).rev() {
+        let candidate = parts[..len].join(".");
+        push_candidate(&mut order, &mut queued, &candidate);
+    }
+    for core in [
+        "Init.Prelude",
+        "Init.Core",
+        "Init.Classical",
+        "Init.PropLemmas",
+    ] {
+        push_candidate(&mut order, &mut queued, core);
+    }
+    if parts.len() >= 2 {
+        let namespace_parts: BTreeSet<&str> = parts[..parts.len() - 1].iter().copied().collect();
+        let mut matches: Vec<(std::cmp::Reverse<usize>, usize, &str)> = by_name
+            .keys()
+            .filter(|name| !queued.contains(*name))
+            .filter_map(|name| {
+                let hits = name
+                    .split('.')
+                    .filter(|segment| namespace_parts.contains(segment))
+                    .count();
+                (hits > 0).then_some((
+                    std::cmp::Reverse(hits),
+                    name.split('.').count(),
+                    name.as_str(),
+                ))
+            })
+            .collect();
+        matches.sort();
+        for (_, _, name) in matches {
+            push_candidate(&mut order, &mut queued, name);
+        }
+    }
+    for name in by_name.keys() {
+        push_candidate(&mut order, &mut queued, name);
+    }
+    order
+}
+
+/// Resolve `target` lazily inside an `.olean` directory, then read and decode
+/// only its owning module and transitive import closure instead of loading
+/// every unrelated `.olean` in the tree.
+fn decode_why_trusts_directory(
+    target_display: &str,
+    root: &Path,
+    max_bytes: usize,
+) -> Result<Vec<DecodedTrustModule>, TrustSurfaceError> {
+    const MAX_PROBE_CACHE: usize = 16;
+
+    let entries = index_olean_directory(root).map_err(TrustSurfaceError::Read)?;
+    let mut by_name: BTreeMap<String, &OleanModulePaths> = BTreeMap::new();
+    for entry in &entries {
+        let name = entry.name.to_display_string();
+        if by_name.insert(name.clone(), entry).is_some() {
+            return Err(TrustSurfaceError::DuplicateModule(name));
+        }
+    }
+
+    let module_limit = fln::OleanCheckLimits::new(
+        max_bytes,
+        fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
+    )
+    .max_modules;
+
+    let mut total_bytes = 0_usize;
+    let mut probe_cache: BTreeMap<String, DecodedTrustModule> = BTreeMap::new();
+    let mut owner: Option<(String, DecodedTrustModule)> = None;
+    for candidate in why_trusts_probe_order(target_display, &by_name) {
+        let entry = by_name[&candidate];
+        let raw = read_olean_module_bytes(entry, &mut total_bytes, max_bytes)
+            .map_err(TrustSurfaceError::Read)?;
+        let decoded = decode_one_trust_module(&raw)?;
+        let defines_target = decoded
+            .decoded
+            .constants
+            .iter()
+            .any(|info| info.name().to_display_string() == target_display);
+        if defines_target {
+            owner = Some((candidate, decoded));
+            break;
+        }
+        if probe_cache.len() < MAX_PROBE_CACHE {
+            probe_cache.insert(candidate, decoded);
+        }
+    }
+    let Some((owner_name, owner_decoded)) = owner else {
+        return Err(TrustSurfaceError::ConstantNotFound(
+            target_display.to_owned(),
+        ));
+    };
+
+    let mut closure = Vec::new();
+    let mut closure_seen = BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    closure_seen.insert(owner_name);
+    queue.push_back(owner_decoded);
+    while let Some(current) = queue.pop_front() {
+        let mut missing = BTreeSet::new();
+        let mut to_load = Vec::new();
+        for import in &current.decoded.module.imports {
+            let imported = import.module.to_display_string();
+            if !by_name.contains_key(&imported) {
+                missing.insert(imported);
+            } else if closure_seen.insert(imported.clone()) {
+                to_load.push(imported);
+            }
+        }
+        if !missing.is_empty() {
+            return Err(TrustSurfaceError::MissingImports {
+                module: current.name.to_display_string(),
+                missing: missing.into_iter().collect(),
+            });
+        }
+        if closure_seen.len() > module_limit {
+            return Err(TrustSurfaceError::Read(BoundedReadFailure::TooLarge {
+                subject: ".olean module count",
+                observed: closure_seen.len(),
+                limit: module_limit,
+            }));
+        }
+        closure.push(current);
+        for imported in to_load {
+            let next = if let Some(cached) = probe_cache.remove(&imported) {
+                cached
+            } else {
+                let entry = by_name[&imported];
+                let raw = read_olean_module_bytes(entry, &mut total_bytes, max_bytes)
+                    .map_err(TrustSurfaceError::Read)?;
+                decode_one_trust_module(&raw)?
+            };
+            queue.push_back(next);
+        }
+    }
+    Ok(closure)
 }
 
 /// Constant-reference closure over decoded types and definition/theorem/
@@ -11950,20 +12246,14 @@ fn load_trust_modules(
             ),
         });
     }
-    let bytes = read_bounded(path, max_bytes, ".olean artifact")?;
-    let mut total = bytes.len();
+    let mut total = 0_usize;
+    let bytes = read_bounded_cumulative(path, &mut total, max_bytes, ".olean artifact")?;
     let server_path = path.with_extension("olean.server");
     let server_bytes =
-        match read_optional_olean_companion(&server_path, max_bytes.saturating_sub(total))? {
-            Some(server) => {
-                total = total.saturating_add(server.len());
-                Some(server)
-            }
-            None => None,
-        };
+        read_optional_olean_companion_cumulative(&server_path, &mut total, max_bytes)?;
     let private_path = path.with_extension("olean.private");
     let private_bytes =
-        read_optional_olean_companion(&private_path, max_bytes.saturating_sub(total))?;
+        read_optional_olean_companion_cumulative(&private_path, &mut total, max_bytes)?;
     let stem = path
         .file_stem()
         .and_then(std::ffi::OsStr::to_str)
@@ -12130,15 +12420,33 @@ fn why_trusts(
     json: bool,
 ) -> MultiplexerOutput {
     let execution = || -> Result<MultiplexerOutput, TrustSurfaceError> {
-        let modules = load_trust_modules(path, max_bytes).map_err(TrustSurfaceError::Read)?;
-        let decoded = decode_trust_surface(modules)?;
         let wanted = fln::Name::from_components(target.split('.'));
         let wanted_display = wanted.to_display_string();
+        let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+            TrustSurfaceError::Read(BoundedReadFailure::Input {
+                subject: "trust-surface root",
+                detail: format!("cannot inspect {}: {error}", path.display()),
+            })
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(TrustSurfaceError::Read(BoundedReadFailure::Input {
+                subject: "trust-surface root",
+                detail: format!("refusing symlink {} ", path.display()),
+            }));
+        }
+        let decoded = if metadata.is_dir() {
+            decode_why_trusts_directory(&wanted_display, path, max_bytes)?
+        } else {
+            let modules = load_trust_modules(path, max_bytes).map_err(TrustSurfaceError::Read)?;
+            decode_trust_surface(modules)?
+        };
         let mut index: BTreeMap<String, (String, &fln::ConstantInfo)> = BTreeMap::new();
         for module in &decoded {
             let module_name = module.name.to_display_string();
             for info in &module.decoded.constants {
-                index.insert(info.name().to_display_string(), (module_name.clone(), info));
+                index
+                    .entry(info.name().to_display_string())
+                    .or_insert((module_name.clone(), info));
             }
         }
         let Some((target_module, _)) = index.get(&wanted_display) else {
@@ -17072,8 +17380,8 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
                 Ok(report) => {
                     if is_json {
                         MultiplexerOutput::success(format!(
-                            "{{\"schema\":\"fln.lake-clean/1\",\"status\":\"success\",\"dir\":\"{}\",\"build_dir_removed\":{}}}\n",
-                            target_dir.display(),
+                            "{{\"schema\":\"fln.lake-clean/1\",\"status\":\"success\",\"dir\":{},\"build_dir_removed\":{}}}\n",
+                            json_string(&target_dir.display().to_string()),
                             report.build_dir_removed
                         ))
                     } else {
@@ -17084,7 +17392,8 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
                     if is_json {
                         MultiplexerOutput::failure(
                             format!(
-                                "{{\"schema\":\"fln.lake-clean/1\",\"status\":\"error\",\"error\":\"{err}\"}}\n"
+                                "{{\"schema\":\"fln.lake-clean/1\",\"status\":\"error\",\"error\":{}}}\n",
+                                json_string(&err.to_string())
                             ),
                             1,
                         )
@@ -17118,8 +17427,9 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
                 Ok(()) => {
                     if is_json {
                         MultiplexerOutput::success(format!(
-                            "{{\"schema\":\"fln.lake-init/1\",\"status\":\"success\",\"package\":\"{pkg_name}\",\"dir\":\"{}\"}}\n",
-                            target_dir.display()
+                            "{{\"schema\":\"fln.lake-init/1\",\"status\":\"success\",\"package\":{},\"dir\":{}}}\n",
+                            json_string(&pkg_name),
+                            json_string(&target_dir.display().to_string())
                         ))
                     } else {
                         MultiplexerOutput::success(String::new())
@@ -17129,7 +17439,8 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
                     if is_json {
                         MultiplexerOutput::failure(
                             format!(
-                                "{{\"schema\":\"fln.lake-init/1\",\"status\":\"error\",\"error\":\"{err}\"}}\n"
+                                "{{\"schema\":\"fln.lake-init/1\",\"status\":\"error\",\"error\":{}}}\n",
+                                json_string(&err.to_string())
                             ),
                             1,
                         )
@@ -17160,8 +17471,9 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
                 Ok(created_dir) => {
                     if is_json {
                         MultiplexerOutput::success(format!(
-                            "{{\"schema\":\"fln.lake-new/1\",\"status\":\"success\",\"package\":\"{pkg_name}\",\"dir\":\"{}\"}}\n",
-                            created_dir.display()
+                            "{{\"schema\":\"fln.lake-new/1\",\"status\":\"success\",\"package\":{},\"dir\":{}}}\n",
+                            json_string(pkg_name),
+                            json_string(&created_dir.display().to_string())
                         ))
                     } else {
                         MultiplexerOutput::success(String::new())
@@ -17171,7 +17483,8 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
                     if is_json {
                         MultiplexerOutput::failure(
                             format!(
-                                "{{\"schema\":\"fln.lake-new/1\",\"status\":\"error\",\"error\":\"{err}\"}}\n"
+                                "{{\"schema\":\"fln.lake-new/1\",\"status\":\"error\",\"error\":{}}}\n",
+                                json_string(&err.to_string())
                             ),
                             1,
                         )
@@ -19266,7 +19579,7 @@ mod tests {
         assert_eq!(help.exit_code, 0);
         assert!(help.stderr.is_empty());
         assert!(help.stdout.starts_with(
-            "Usage:\n  lean [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] PATH"
+            "Usage:\n  lean [-o OUTPUT.olean] [-i OUTPUT.ilean] [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] PATH"
         ));
         assert!(help.stdout.contains("bounded native `lean` personality"));
         assert!(
@@ -21096,6 +21409,201 @@ mod tests {
         ]);
         assert_eq!(absent.exit_code, 1);
         assert!(absent.stderr.contains("is not present in the supplied set"));
+    }
+
+    #[test]
+    fn why_trusts_directory_loads_only_target_import_closure_and_ignores_oversized_bystander() {
+        let lean_version = fln::OLEAN_PIN_TAG
+            .strip_prefix('v')
+            .expect("the pin tag starts with v");
+        let encode_module = |imports: &[fln::OleanModuleImport],
+                             constants: &[fln::ConstantInfo]| {
+            fln::encode_olean_module(
+                fln::OleanModuleWriteInput {
+                    is_module: false,
+                    imports,
+                    constants,
+                    extra_const_names: &[],
+                },
+                fln::OleanWriteHeader {
+                    version: fln::OLEAN_ACCEPTED_VERSIONS[0],
+                    flags: 1,
+                    lean_version,
+                    githash: fln::OLEAN_PIN_COMMIT,
+                    base_addr: (fln::OLEAN_REGION_ALIGN as u64) * 2,
+                },
+                fln::OleanWriteBudget::default(),
+            )
+            .expect("synthetic module encodes")
+            .bytes
+        };
+
+        let base_prop = fln::Name::from_components(["Base", "P"]);
+        let base_ax = fln::Name::from_components(["Base", "ax"]);
+        let mid_thm = fln::Name::from_components(["Mid", "thm"]);
+        let base_bytes = encode_module(
+            &[],
+            &[
+                fln::ConstantInfo::Axiom(fln::AxiomVal {
+                    base: fln::ConstantVal {
+                        name: base_prop.clone(),
+                        level_params: Vec::new(),
+                        type_: fln::Expr::sort(fln::Level::zero()),
+                    },
+                    is_unsafe: false,
+                }),
+                fln::ConstantInfo::Axiom(fln::AxiomVal {
+                    base: fln::ConstantVal {
+                        name: base_ax.clone(),
+                        level_params: Vec::new(),
+                        type_: fln::Expr::const_(base_prop.clone(), Vec::new()),
+                    },
+                    is_unsafe: false,
+                }),
+            ],
+        );
+        let mid_bytes = encode_module(
+            &[fln::OleanModuleImport {
+                module: fln::Name::from_components(["Base"]),
+                import_all: false,
+                is_exported: false,
+                is_meta: false,
+            }],
+            &[fln::ConstantInfo::Thm(fln::TheoremVal {
+                base: fln::ConstantVal {
+                    name: mid_thm,
+                    level_params: Vec::new(),
+                    type_: fln::Expr::const_(base_prop.clone(), Vec::new()),
+                },
+                value: fln::Expr::const_(base_ax, Vec::new()),
+                all: Vec::new(),
+            })],
+        );
+        let broken_bytes = encode_module(
+            &[fln::OleanModuleImport {
+                module: fln::Name::from_components(["MissingDep"]),
+                import_all: false,
+                is_exported: false,
+                is_meta: false,
+            }],
+            &[fln::ConstantInfo::Axiom(fln::AxiomVal {
+                base: fln::ConstantVal {
+                    name: fln::Name::from_components(["Broken", "sym"]),
+                    level_params: Vec::new(),
+                    type_: fln::Expr::sort(fln::Level::zero()),
+                },
+                is_unsafe: false,
+            })],
+        );
+
+        let dir = unique_scratch_root("why-trusts-lazy-dir");
+        std::fs::write(dir.join("Base.olean"), &base_bytes).expect("write Base.olean");
+        std::fs::write(dir.join("Mid.olean"), &mid_bytes).expect("write Mid.olean");
+        std::fs::write(dir.join("Broken.olean"), &broken_bytes).expect("write Broken.olean");
+        // Oversized and invalid bystander: would fail both byte-limit and decode if touched.
+        let bystander_bytes = vec![0xFF_u8; base_bytes.len() + mid_bytes.len() + 32_768];
+        std::fs::write(dir.join("Bystander.olean"), &bystander_bytes)
+            .expect("write Bystander.olean");
+
+        let tight_limit = base_bytes.len() + mid_bytes.len();
+        let robot = run([
+            OsString::from("why-trusts"),
+            OsString::from("--json"),
+            OsString::from("--max-bytes"),
+            OsString::from(tight_limit.to_string()),
+            OsString::from("Mid.thm"),
+            dir.clone().into_os_string(),
+        ]);
+        assert_eq!(robot.exit_code, 0, "stderr: {}", robot.stderr);
+        assert!(
+            robot.stdout.contains("\"module\":\"Mid\""),
+            "{}",
+            robot.stdout
+        );
+        assert!(
+            robot.stdout.contains("\"axioms\":[\"Base.P\",\"Base.ax\"]"),
+            "{}",
+            robot.stdout
+        );
+        assert!(
+            robot.stdout.contains("\"truncated\":false"),
+            "{}",
+            robot.stdout
+        );
+
+        // A missing transitive import inside the target's closure is still refused.
+        let missing = run([
+            OsString::from("why-trusts"),
+            OsString::from("--json"),
+            OsString::from("--max-bytes"),
+            OsString::from((broken_bytes.len() + 1024).to_string()),
+            OsString::from("Broken.sym"),
+            dir.into_os_string(),
+        ]);
+        assert_eq!(missing.exit_code, 1, "stdout: {}", missing.stdout);
+        assert!(
+            missing
+                .stderr
+                .contains("imports outside the supplied set: MissingDep"),
+            "stderr: {}",
+            missing.stderr
+        );
+    }
+
+    #[test]
+    fn cumulative_directory_byte_limit_reports_configured_limit_not_remainder() {
+        let dir = unique_scratch_root("cumulative-limit");
+        let a_bytes = empty_olean_fixture(&[]);
+        let b_bytes = empty_olean_fixture(&[]);
+        assert!(a_bytes.len() > 64 && b_bytes.len() > 64);
+        std::fs::write(dir.join("A.olean"), &a_bytes).expect("write A.olean");
+        std::fs::write(dir.join("B.olean"), &b_bytes).expect("write B.olean");
+
+        // Strictly larger than A.olean alone, strictly smaller than A + B.
+        let limit = a_bytes.len() + 16;
+        let expected_fragment = format!("exceeded the {limit}-byte input limit");
+
+        let audit = run([
+            OsString::from("audit"),
+            OsString::from("--tcb"),
+            OsString::from("--json"),
+            OsString::from("--max-bytes"),
+            OsString::from(limit.to_string()),
+            dir.clone().into_os_string(),
+        ]);
+        assert_eq!(audit.exit_code, 3, "stderr: {}", audit.stderr);
+        assert!(
+            audit.stderr.contains("\"class\":\"resource\""),
+            "{}",
+            audit.stderr
+        );
+        assert!(
+            audit.stderr.contains(&expected_fragment),
+            "must report configured limit {limit}, not leftover remainder: {}",
+            audit.stderr
+        );
+
+        // Scanning for a nonexistent symbol under an insufficient byte limit
+        // must stop with resource/inconclusive (exit 3), never ConstantNotFound.
+        let scan = run([
+            OsString::from("why-trusts"),
+            OsString::from("--json"),
+            OsString::from("--max-bytes"),
+            OsString::from(limit.to_string()),
+            OsString::from("NoSuch.Constant"),
+            dir.into_os_string(),
+        ]);
+        assert_eq!(scan.exit_code, 3, "stderr: {}", scan.stderr);
+        assert!(
+            scan.stderr.contains("\"class\":\"resource\""),
+            "{}",
+            scan.stderr
+        );
+        assert!(
+            scan.stderr.contains(&expected_fragment),
+            "must report configured limit {limit}, not leftover remainder: {}",
+            scan.stderr
+        );
     }
 
     #[test]
