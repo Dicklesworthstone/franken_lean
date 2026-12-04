@@ -434,12 +434,12 @@ impl Context {
             .expect("selected unfolding finishes the root"))
     }
 
-    /// Pure reduction only: no global delta or local-context lookup. Admitted
-    /// recursors must reduce here so unfolding a selected recursive definition
-    /// exposes the recursive calls to its induction hypotheses.
+    /// No head delta: selected definitions remain under the simp set's control.
+    /// Constructor demands use full reducible WHNF, as in the pin's simp meta
+    /// configuration, without broadening local-let or reduction controls.
     pub(super) fn simp_beta_zeta(&mut self, root: &Expr) -> Result<Expr, NatDefinitionElabError> {
         self.with_simp_reduction_config(|this| {
-            this.whnf_with_transparency(root, UnificationTransparency::None, false)
+            this.reduce_source_core(root, UnificationTransparency::Abbreviations, false)
         })
     }
 }

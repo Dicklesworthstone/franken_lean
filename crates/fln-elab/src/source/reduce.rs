@@ -8,6 +8,8 @@ mod imported_smart;
 mod meta;
 pub(in crate::source) use meta::ReduceConfig;
 #[cfg(test)]
+mod demand_tests;
+#[cfg(test)]
 mod projection_tests;
 mod quotient;
 #[cfg(test)]
@@ -64,6 +66,7 @@ enum Continuation {
     Projection {
         structure: Name,
         index: u64,
+        receiver: Expr,
         arguments: Vec<Expr>,
     },
     ClassProjection {
@@ -76,6 +79,16 @@ enum Continuation {
         recursor: RecursorVal,
         arguments: Vec<Expr>,
     },
+}
+
+/// A demanded major uses full WHNF at the ambient transparency even when the
+/// enclosing expression is reduced by `whnfCore`. Restore the caller's policy
+/// before reducing the selected branch; failed probes preserve the original
+/// expression, including any sharing it had before the demand.
+struct DemandFrame {
+    continuation: Continuation,
+    transparency: UnificationTransparency,
+    changed: bool,
 }
 
 /// Ordinary WHNF keeps its syntactic K gate. Explicitly selected unfolding
@@ -138,6 +151,33 @@ impl Context {
         transparency: UnificationTransparency,
         zeta_delta: bool,
     ) -> Result<Expr, NatDefinitionElabError> {
+        self.reduce_source_head_with_demand(expr, transparency, transparency, zeta_delta)
+    }
+
+    /// `whnfCore` does not delta-reduce the head, but recursor/quotient majors
+    /// and projection receivers still use `whnf` at the ambient transparency
+    /// (`Lean/Meta/WHNF.lean`). Keep those policies distinct for `simp only`.
+    pub(super) fn reduce_source_core(
+        &mut self,
+        expr: &Expr,
+        transparency: UnificationTransparency,
+        zeta_delta: bool,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        self.reduce_source_head_with_demand(
+            expr,
+            UnificationTransparency::None,
+            transparency,
+            zeta_delta,
+        )
+    }
+
+    fn reduce_source_head_with_demand(
+        &mut self,
+        expr: &Expr,
+        mut transparency: UnificationTransparency,
+        demand_transparency: UnificationTransparency,
+        zeta_delta: bool,
+    ) -> Result<Expr, NatDefinitionElabError> {
         let mut head = self.instantiate(expr)?;
         let reductions = self.simp_active_reductions.unwrap_or_default();
         let zeta_delta = self
@@ -160,11 +200,17 @@ impl Context {
                         idx,
                         expr,
                     } if reductions.proj => {
-                        continuations.push(Continuation::Projection {
-                            structure: struct_name.clone(),
-                            index: *idx,
-                            arguments: std::mem::take(&mut arguments),
+                        continuations.push(DemandFrame {
+                            continuation: Continuation::Projection {
+                                structure: struct_name.clone(),
+                                index: *idx,
+                                receiver: expr.clone(),
+                                arguments: std::mem::take(&mut arguments),
+                            },
+                            transparency,
+                            changed,
                         });
+                        transparency = demand_transparency;
                         head = expr.clone();
                         exposed_arguments = 0;
                     }
@@ -309,11 +355,16 @@ impl Context {
                                 }
                                 let receiver =
                                     arguments[arguments.len() - projection.parameters - 1].clone();
-                                continuations.push(Continuation::ClassProjection {
-                                    head,
-                                    arguments: std::mem::take(&mut arguments),
-                                    projection,
+                                continuations.push(DemandFrame {
+                                    continuation: Continuation::ClassProjection {
+                                        head,
+                                        arguments: std::mem::take(&mut arguments),
+                                        projection,
+                                    },
+                                    transparency,
+                                    changed,
                                 });
+                                transparency = demand_transparency;
                                 head = receiver;
                                 exposed_arguments = 0;
                                 continue;
@@ -353,11 +404,16 @@ impl Context {
                                 break;
                             };
                             let value = arguments[arguments.len() - major - 1].clone();
-                            continuations.push(Continuation::Quotient {
-                                head,
-                                arguments: std::mem::take(&mut arguments),
-                                major,
+                            continuations.push(DemandFrame {
+                                continuation: Continuation::Quotient {
+                                    head,
+                                    arguments: std::mem::take(&mut arguments),
+                                    major,
+                                },
+                                transparency,
+                                changed,
                             });
+                            transparency = demand_transparency;
                             head = value;
                             exposed_arguments = 0;
                         }
@@ -380,11 +436,16 @@ impl Context {
                                 break;
                             }
                             let major_value = arguments[arguments.len() - major - 1].clone();
-                            continuations.push(Continuation::Recursor {
-                                head,
-                                recursor,
-                                arguments: std::mem::take(&mut arguments),
+                            continuations.push(DemandFrame {
+                                continuation: Continuation::Recursor {
+                                    head,
+                                    recursor,
+                                    arguments: std::mem::take(&mut arguments),
+                                },
+                                transparency,
+                                changed,
                             });
+                            transparency = demand_transparency;
                             head = major_value;
                             exposed_arguments = 0;
                         }
@@ -393,8 +454,15 @@ impl Context {
                     _ => break,
                 }
             }
-            while let Some(continuation) = continuations.pop() {
+            while let Some(DemandFrame {
+                continuation,
+                transparency: caller_transparency,
+                changed: caller_changed,
+            }) = continuations.pop()
+            {
                 self.tick()?;
+                transparency = caller_transparency;
+                changed = caller_changed;
                 match continuation {
                     Continuation::Quotient {
                         head: eliminator,
@@ -411,14 +479,13 @@ impl Context {
                             exposed_arguments = arguments.len();
                             continue 'reduce;
                         }
-                        let position = outer.len() - major - 1;
-                        outer[position] = self.rebuild_application(head, arguments)?;
                         head = eliminator;
                         arguments = outer;
                     }
                     Continuation::Projection {
                         structure,
                         index,
+                        receiver,
                         arguments: outer,
                     } => {
                         if let Some(field) = crate::records::constructor_field(
@@ -434,8 +501,7 @@ impl Context {
                             exposed_arguments = arguments.len();
                             continue 'reduce;
                         }
-                        head = self.rebuild_application(head, arguments)?;
-                        head = Expr::proj(structure, index, head);
+                        head = Expr::proj(structure, index, receiver);
                         arguments = outer;
                     }
                     Continuation::ClassProjection {
@@ -480,9 +546,6 @@ impl Context {
                             exposed_arguments = arguments.len();
                             continue 'reduce;
                         }
-                        let major = recursor_major(&recursor)?;
-                        let position = outer.len() - major - 1;
-                        outer[position] = self.rebuild_application(head, arguments)?;
                         head = rec_head;
                         arguments = outer;
                     }
