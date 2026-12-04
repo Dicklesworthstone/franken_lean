@@ -1,0 +1,165 @@
+//! Reduction controls must change both simplification and theorem matching.
+//! These end-to-end source tests use the native seed and need no Reference installation.
+#![forbid(unsafe_code)]
+
+use fln::{Budget, Engine, EngineAdmissionLimits, KVMap, SourceCheckLimits};
+
+fn checked(source: &str) {
+    let limits = SourceCheckLimits::new(EngineAdmissionLimits::new(Budget::for_stack_bytes(
+        2 * 1024 * 1024,
+    )));
+    let base = Engine::with_source_seed(limits.admission)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let options = KVMap::new();
+    let root = base.logical_root(&options);
+    let result = base
+        .check_source_files(&[source.as_bytes()], &options, limits)
+        .unwrap_or_else(|error| panic!("{source}\n{error:?}"))
+        .into_complete()
+        .expect("both native checkers finish");
+    assert!(
+        result.theorems > 0,
+        "the fixture must admit an actual proof"
+    );
+    assert_eq!(base.logical_root(&options), root);
+}
+
+#[test]
+fn beta_controls_normalization_matching_and_call_scope() {
+    checked(
+        r#"
+theorem reductionControl (f : Nat → Nat) (x y : Nat) (h : f x = y) :
+    f ((fun z => z) x) = y := by
+  simp -beta -failIfUnchanged only [h]
+  guard_target =ₛ f ((fun z => z) x) = y
+  fail_if_success simp -beta only [h]
+  simp only [h]
+"#,
+    );
+}
+
+#[test]
+fn iota_controls_normalization_and_matching() {
+    checked(
+        r#"
+theorem reductionControl (f : Nat → Nat) (x y : Nat) (h : f x = y) :
+    f (Nat.rec (motive := fun _ => Nat) x (fun _ r => r) 0) = y := by
+  simp -iota -failIfUnchanged only [h]
+  guard_target =ₛ f (Nat.rec (motive := fun _ => Nat) x (fun _ r => r) 0) = y
+  fail_if_success simp -iota only [h]
+  simp only [h]
+"#,
+    );
+}
+
+#[test]
+fn zeta_controls_matching_and_retains_used_have_bindings() {
+    checked(
+        r#"
+theorem reductionControl (f : Nat → Nat) (x y : Nat) (h : f x = y) :
+    f (have n := x; n) = y := by
+  simp -zeta -failIfUnchanged only [h]
+  guard_target =ₛ f (have n := x; n) = y
+  fail_if_success simp -zeta only [h]
+  simp only [h]
+"#,
+    );
+}
+
+#[test]
+fn zeta_unused_can_remove_dead_haves_without_substituting_used_ones() {
+    checked(
+        r#"
+theorem reductionControl (f : Nat → Nat) (x y : Nat) (h : f x = y) :
+    (have unused := x; f x) = y := by
+  simp -zeta -zetaUnused -failIfUnchanged only
+  guard_target =ₛ (have unused := x; f x) = y
+  fail_if_success simp -zeta -zetaUnused only
+  simp -zeta only
+  guard_target =ₛ f x = y
+  exact h
+"#,
+    );
+}
+
+#[test]
+fn unused_haves_beneath_lambdas_are_reduced_in_their_outer_scope() {
+    checked(
+        r#"
+theorem reductionControl (f : Nat → Nat) :
+    (fun x : Nat => have unused := x; f x) = (fun x => f x) := by
+  simp -zeta -zetaUnused -failIfUnchanged only
+  guard_target =ₛ (fun x : Nat => have unused := x; f x) = (fun x => f x)
+  simp -zeta only
+"#,
+    );
+}
+
+#[test]
+fn dsimp_simplifies_inside_retained_haves_and_restores_default_reduction() {
+    checked(
+        r#"
+theorem reductionControl (f : Nat → Nat) (x y : Nat) (h : f x = y) :
+    (have n : Nat := (fun z => z) x; f ((fun z => z) n)) = y := by
+  dsimp -zeta only
+  guard_target =ₛ (have n : Nat := x; f n) = y
+  dsimp only
+  guard_target =ₛ f x = y
+  exact h
+"#,
+    );
+}
+
+#[test]
+fn dsimp_simpa_and_conversion_share_beta_configuration() {
+    for tactic in ["dsimp", "simp"] {
+        checked(&format!(
+            r#"
+theorem reductionControl (f : Nat → Nat) (x y : Nat) (h : f x = y) :
+    f ((fun z => z) x) = y := by
+  {tactic} -beta -failIfUnchanged only
+  guard_target =ₛ f ((fun z => z) x) = y
+  fail_if_success {tactic} -beta only
+  {tactic} only
+  exact h
+"#
+        ));
+    }
+    checked(
+        r#"
+theorem reductionControl (f : Nat → Nat) (x y : Nat) (h : f x = y) :
+    f ((fun z => z) x) = y := by
+  fail_if_success simpa -beta only using h
+  conv => lhs; simp -beta only
+  guard_target =ₛ f ((fun z => z) x) = y
+  simpa only using h
+"#,
+    );
+}
+
+#[test]
+fn retained_haves_allow_body_rewriting_without_substitution() {
+    checked(
+        r#"
+theorem reductionControl (f g : Nat → Nat) (a : Nat) (h : ∀ x, f x = g x) :
+    (have x := a; f x) = (have x := a; g x) := by
+  simp -zeta only [h]
+"#,
+    );
+}
+
+#[test]
+fn selected_definition_unfolding_and_rule_elaboration_keep_their_own_scope() {
+    checked(
+        r#"
+def configuredIdentity (n : Nat) : Nat := n
+theorem explicitUnfolding (f : Nat → Nat) (x y : Nat) (h : f x = y) :
+    f (configuredIdentity x) = y := by
+  simp -beta only [configuredIdentity, h]
+theorem ruleElaboration (f : Nat → Nat) (x y : Nat) (h : f x = y) : f x = y := by
+  simp -beta only [(show (fun p : Prop => p) (f x = y) from h)]
+"#,
+    );
+}

@@ -898,6 +898,18 @@ impl Context {
     /// arguments; that reading reported its deprecated constants (`simp_rules`), so none is
     /// reported again.
     fn simp_rule_term(&mut self, syntax: &Syntax) -> Result<Typed, NatDefinitionElabError> {
+        // The pin elaborates arguments before entering `withSimpMetaConfig`.
+        // This engine elaborates lazily at each use, so restore that same scope.
+        let previous = self.simp_reductions.take();
+        let term = self.simp_rule_term_unconfigured(syntax);
+        self.simp_reductions = previous;
+        term
+    }
+
+    fn simp_rule_term_unconfigured(
+        &mut self,
+        syntax: &Syntax,
+    ) -> Result<Typed, NatDefinitionElabError> {
         if let Some(term) = self.specialized_induction_rule(syntax)? {
             return Ok(term);
         }
@@ -947,8 +959,10 @@ impl Context {
     ) -> Result<T, NatDefinitionElabError> {
         let previous =
             std::mem::replace(&mut self.simp_unfold_partial_app, config.unfold_partial_app);
+        let previous_reductions = self.simp_reductions.replace(config.reductions);
         let result = run(self);
         self.simp_unfold_partial_app = previous;
+        self.simp_reductions = previous_reductions;
         result
     }
 
@@ -1905,11 +1919,9 @@ impl Context {
         goal: &ProofGoal,
         rules: &[SimpRule<'_>],
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
-        let target = self.whnf_with_transparency(
-            &goal.target,
-            UnificationTransparency::Abbreviations,
-            false,
-        )?;
+        let target = self.with_simp_reduction_config(|this| {
+            this.whnf_with_transparency(&goal.target, UnificationTransparency::Abbreviations, false)
+        })?;
         let candidate = if matches!(target.node(), ExprNode::Const { name, levels }
             if name == &Name::from_components(["True"]) && levels.is_empty())
         {
@@ -1929,7 +1941,9 @@ impl Context {
             }
             self.simp_quantified_reflexivity(goal, target)?
         } else {
-            self.automatic_reflexivity_candidate(goal, false)?
+            self.with_simp_reduction_config(|this| {
+                this.automatic_reflexivity_candidate(goal, false)
+            })?
         };
         let Some(candidate) = candidate else {
             return Ok(None);

@@ -15,6 +15,16 @@ enum Task {
     Visit(Expr, usize),
     Rebuild(Expr, usize, Vec<Child>),
     OpenBinder(Expr, usize, Expr),
+    OpenLet(Expr, usize, Expr, Expr),
+    CloseLet {
+        original: Expr,
+        scope: usize,
+        domain: Expr,
+        value: Expr,
+        id: FVarId,
+        body: Expr,
+        body_scope: usize,
+    },
     CloseBinder {
         original: Expr,
         scope: usize,
@@ -43,8 +53,10 @@ impl Context {
     ) -> Result<Expr, NatDefinitionElabError> {
         let mut trial = self.rewrite_trial();
         let saved = trial.txn.lctx.clone();
+        let previous_reductions = trial.simp_reductions.replace(set.reductions);
         let result = trial.dsimp_walk(expression, set);
         trial.txn.lctx = saved;
+        trial.simp_reductions = previous_reductions;
         self.charge_rewrite_trial(&trial);
         if matches!(
             &result,
@@ -100,11 +112,38 @@ impl Context {
                         continue;
                     }
                     match term.node() {
-                        ExprNode::LetE { value, body, .. } => {
+                        ExprNode::LetE {
+                            decl_name,
+                            type_,
+                            value,
+                            body,
+                            non_dep,
+                        } => {
                             // zeta/usedLetOnly: don't normalize an unused value
                             // (or its type) and charge work that cannot contribute.
-                            let next = self.substitute(body, value)?;
-                            self.dsimp_resume(&mut work, &mut done, term, scope, next)?;
+                            if set.reductions.zeta && (!non_dep || set.reductions.zeta_have)
+                                || set.reductions.zeta_unused && !body.has_loose_bvars()
+                                || decl_name.is_anonymous()
+                                    && !non_dep
+                                    && matches!(body.node(), ExprNode::BVar { idx: 0 })
+                            {
+                                let next = self.substitute(body, value)?;
+                                self.dsimp_resume(&mut work, &mut done, term, scope, next)?;
+                            } else {
+                                // A retained let still simplifies its type, value
+                                // and body. Open the body with a private local so
+                                // dependent inference never sees loose variables.
+                                let domain = type_.clone();
+                                let value = value.clone();
+                                work.push(Task::OpenLet(
+                                    term,
+                                    scope,
+                                    domain.clone(),
+                                    value.clone(),
+                                ));
+                                work.push(Task::Visit(value, scope));
+                                work.push(Task::Visit(domain, scope));
+                            }
                         }
                         ExprNode::Lam { binder_type, .. }
                         | ExprNode::ForallE { binder_type, .. } => {
@@ -157,6 +196,55 @@ impl Context {
                             self.dsimp_resume(&mut work, &mut done, term, scope, next)?;
                         }
                     }
+                }
+                Task::OpenLet(original, scope, domain, value) => {
+                    self.txn.lctx = scopes[scope].clone();
+                    let domain = cached(&done, &domain, scope);
+                    let value = cached(&done, &value, scope);
+                    let ExprNode::LetE { body, .. } = original.node() else {
+                        unreachable!("only retained lets schedule opening")
+                    };
+                    let mut local = self.equality_local(domain.clone())?;
+                    local.value = Some(value.clone());
+                    eliminate::add_local(&mut self.txn.lctx, &local);
+                    let body = self.substitute(body, &Expr::fvar(local.id.clone()))?;
+                    let body_scope = scopes.len();
+                    scopes.push(self.txn.lctx.clone());
+                    work.push(Task::CloseLet {
+                        original,
+                        scope,
+                        domain,
+                        value,
+                        id: local.id,
+                        body: body.clone(),
+                        body_scope,
+                    });
+                    work.push(Task::Visit(body, body_scope));
+                }
+                Task::CloseLet {
+                    original,
+                    scope,
+                    domain,
+                    value,
+                    id,
+                    body,
+                    body_scope,
+                } => {
+                    self.txn.lctx = scopes[scope].clone();
+                    let body = cached(&done, &body, body_scope)
+                        .abstract_fvar(&id, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?;
+                    let ExprNode::LetE {
+                        decl_name, non_dep, ..
+                    } = original.node()
+                    else {
+                        unreachable!("only retained lets schedule closing")
+                    };
+                    let rebuilt = Expr::let_e(decl_name.clone(), domain, value, body, *non_dep);
+                    let next = self.dsimp_post(&rebuilt, set)?;
+                    self.dsimp_resume_rebuilt(
+                        &mut work, &mut done, original, scope, rebuilt, next,
+                    )?;
                 }
                 Task::OpenBinder(original, scope, domain) => {
                     self.txn.lctx = scopes[scope].clone();
@@ -484,6 +572,6 @@ impl Context {
         }
         // Never use the ordinary/default transparency here: an unrelated
         // abbreviation or local let is not permission for global delta.
-        self.whnf_with_transparency(term, UnificationTransparency::None, false)
+        self.simp_beta_zeta(term)
     }
 }

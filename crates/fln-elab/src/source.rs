@@ -928,6 +928,11 @@ struct Context {
     unfold_tactic: bool,
     // Per-invocation simp settings, restored after nested simplifier and discharger calls.
     simp_unfold_partial_app: bool,
+    // The simplifier's reduction policy also constrains its definitional matching.
+    // Ordinary elaboration keeps its existing reduction settings outside this scope.
+    simp_reductions: Option<reduce::SimpReductionConfig>,
+    // Activated only by simplifier reduction queries, never by rule elaboration.
+    simp_active_reductions: Option<reduce::SimpReductionConfig>,
     // The ambient transparency `with_reducible`, `with_reducible_and_instances` and
     // `with_unfolding_none` set for the tactics they run (`withReducible` &c., vendored
     // src/Lean/Elab/Tactic/BuiltinTactic.lean). `None` is the elaborator's own default.
@@ -1109,6 +1114,8 @@ impl Context {
             declaration_is_noncomputable: false,
             unfold_tactic: false,
             simp_unfold_partial_app: false,
+            simp_reductions: None,
+            simp_active_reductions: None,
             tactic_transparency: None,
             enclosing_recursions: Vec::new(),
             postponed_eliminators: Vec::new(),
@@ -1934,6 +1941,9 @@ impl Context {
             // `Rewrite.Config`: reducible transparency, offset constraints on.
             budget.transparency = UnificationTransparency::Abbreviations;
             budget.offset_constraints = true;
+            if let Some(config) = self.simp_reductions {
+                config.configure(&mut budget);
+            }
         } else if !allow_delta {
             // A selection query (an instance candidate against its goal, including
             // `elabNumLit`'s `OfNat α n` goal from `Lean/Elab/BuiltinTerm.lean:229-248`)
@@ -1946,9 +1956,28 @@ impl Context {
         } else {
             budget = self.ambient_budget(UnificationTransparency::Abbreviations);
         }
+        // Source annotations are erased at the pin. Keep them as kernel typing
+        // obligations, but do not mistake their synthetic lets for user lets
+        // when a simplification match has disabled zeta reduction.
+        let stripped = if rewrite && self.simp_reductions.is_some() {
+            let mut stripped = Vec::with_capacity(pairs.len());
+            for (left, right) in pairs {
+                stripped.push((
+                    self.without_source_ascriptions(left)?,
+                    self.without_source_ascriptions(right)?,
+                ));
+            }
+            Some(stripped)
+        } else {
+            None
+        };
+        let pairs = stripped.as_deref().unwrap_or(pairs);
         let first = budget.transparency;
         let mut result = self.unify_pending(pairs, budget)?;
-        let retry = self.ambient_budget(UnificationTransparency::Default);
+        let mut retry = self.ambient_budget(UnificationTransparency::Default);
+        if rewrite && let Some(config) = self.simp_reductions {
+            config.configure(&mut retry);
+        }
         if allow_delta && retry.transparency != first && retries_with_delta(&result) {
             result = self.unify_pending(pairs, retry)?;
         }

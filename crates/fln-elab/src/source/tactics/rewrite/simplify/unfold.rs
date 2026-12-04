@@ -318,7 +318,13 @@ impl Context {
         &mut self,
         target: &Expr,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
-        let result = self.simp_unfold_selected(target, None)?;
+        let result = if self.simp_reductions.is_some_and(|config| !config.zeta) {
+            // Retained lets must be visited in their binder scope. In particular,
+            // zetaUnused sees outer locals rather than raw loose de Bruijn indices.
+            self.dsimp_normalize_retained_lets(target)?
+        } else {
+            self.simp_unfold_selected(target, None)?
+        };
         if self.simp_same_up_to_ascriptions(&result, target)? {
             Ok(None)
         } else {
@@ -431,8 +437,10 @@ impl Context {
     /// Pure reduction only: no global delta or local-context lookup. Admitted
     /// recursors must reduce here so unfolding a selected recursive definition
     /// exposes the recursive calls to its induction hypotheses.
-    fn simp_beta_zeta(&mut self, root: &Expr) -> Result<Expr, NatDefinitionElabError> {
-        self.whnf_with_transparency(root, UnificationTransparency::None, false)
+    pub(super) fn simp_beta_zeta(&mut self, root: &Expr) -> Result<Expr, NatDefinitionElabError> {
+        self.with_simp_reduction_config(|this| {
+            this.whnf_with_transparency(root, UnificationTransparency::None, false)
+        })
     }
 }
 

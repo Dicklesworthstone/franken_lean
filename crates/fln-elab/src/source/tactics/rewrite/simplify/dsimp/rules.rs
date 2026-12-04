@@ -17,6 +17,7 @@ impl Context {
             procedures: NatSimprocs::default(),
             fail_if_unchanged: config.fail_if_unchanged,
             unfold_partial_app: config.unfold_partial_app,
+            reductions: config.reductions,
         };
         for rule in rules {
             // Dsimp retains the sets' sequence while classifying their rules;

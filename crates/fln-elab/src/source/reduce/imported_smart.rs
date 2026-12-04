@@ -112,6 +112,7 @@ impl Context {
             App,
             Lam(Name, Expr, BinderInfo),
             LetBody(Expr),
+            RetainLet(Name, Expr, bool),
             Metadata(KVMap),
             Projection(Name, u64),
         }
@@ -139,9 +140,24 @@ impl Context {
                         ));
                         tasks.push(Task::Visit(body.clone()));
                     }
-                    ExprNode::LetE { value, body, .. } => {
-                        tasks.push(Task::LetBody(body.clone()));
-                        tasks.push(Task::Visit(value.clone()));
+                    ExprNode::LetE {
+                        decl_name,
+                        type_,
+                        value,
+                        body,
+                        non_dep,
+                    } => {
+                        let config = self.simp_active_reductions.unwrap_or_default();
+                        if config.zeta && (!non_dep || config.zeta_have)
+                            || config.zeta_unused && !body.has_loose_bvars()
+                        {
+                            tasks.push(Task::LetBody(body.clone()));
+                            tasks.push(Task::Visit(value.clone()));
+                        } else {
+                            tasks.push(Task::RetainLet(decl_name.clone(), type_.clone(), *non_dep));
+                            tasks.push(Task::Visit(body.clone()));
+                            tasks.push(Task::Visit(value.clone()));
+                        }
                     }
                     ExprNode::MData { data, expr } => {
                         if let Some(matcher) = annotation(&term, "sunfoldMatch") {
@@ -184,6 +200,11 @@ impl Context {
                     let value = values.pop().expect("smart let value");
                     let body = self.substitute(&body, &value)?;
                     tasks.push(Task::Visit(body));
+                }
+                Task::RetainLet(name, type_, non_dep) => {
+                    let body = values.pop().expect("retained smart let body");
+                    let value = values.pop().expect("retained smart let value");
+                    values.push(Expr::let_e(name, type_, value, body, non_dep));
                 }
                 Task::Metadata(data) => {
                     let body = values.pop().expect("smart metadata body");
@@ -245,6 +266,8 @@ impl Context {
     ) -> Result<Option<MatchReduction>, NatDefinitionElabError> {
         let mut head = root.clone();
         let mut arguments = Vec::new();
+        let config = self.simp_active_reductions.unwrap_or_default();
+        let mut exposed_arguments = 0;
         let mut matched = false;
         loop {
             self.tick()?;
@@ -257,11 +280,28 @@ impl Context {
                     arguments.push(a.clone());
                     head = f.clone();
                 }
-                ExprNode::MData { expr, .. } => head = expr.clone(),
-                ExprNode::LetE { value, body, .. } => head = self.substitute(body, value)?,
-                ExprNode::Lam { body, .. } if !arguments.is_empty() => {
+                ExprNode::MData { expr, .. } => {
+                    head = expr.clone();
+                    exposed_arguments = arguments.len();
+                }
+                ExprNode::LetE {
+                    value,
+                    body,
+                    non_dep,
+                    ..
+                } if config.zeta && (!non_dep || config.zeta_have)
+                    || config.zeta_unused && !body.has_loose_bvars() =>
+                {
+                    head = self.substitute(body, value)?;
+                    exposed_arguments = arguments.len();
+                }
+                ExprNode::Lam { body, .. }
+                    if !arguments.is_empty()
+                        && (config.beta || arguments.len() <= exposed_arguments) =>
+                {
                     let argument = arguments.pop().expect("smart matcher beta argument");
                     head = self.substitute(body, &argument)?;
+                    exposed_arguments = exposed_arguments.min(arguments.len());
                 }
                 ExprNode::Const { name, levels } => match self.txn.env.find(name).cloned() {
                     Some(ConstantInfo::Defn(auxiliary))
@@ -276,6 +316,7 @@ impl Context {
                             &auxiliary.base.level_params,
                             levels,
                         )?;
+                        exposed_arguments = arguments.len();
                     }
                     Some(ConstantInfo::Rec(recursor)) => {
                         let major = recursor_major(&recursor)?;
@@ -314,6 +355,7 @@ impl Context {
                         };
                         arguments.truncate(position);
                         head = reduced;
+                        exposed_arguments = arguments.len();
                         matched = true;
                     }
                     _ => break,
@@ -476,6 +518,94 @@ mod tests {
                 ],
             ),
         )
+    }
+
+    #[test]
+    fn simplification_controls_leave_blocked_smart_unfolding_legal_and_folded() {
+        let with_major = |major: Expr| {
+            mark(
+                "sunfoldMatch",
+                app(
+                    c("ordinaryMatcher"),
+                    [
+                        major,
+                        mark("sunfoldMatchAlt", literal(3)),
+                        mark("sunfoldMatchAlt", literal(7)),
+                    ],
+                ),
+            )
+        };
+        let beta_major = Expr::app(
+            Expr::lam(
+                n("b"),
+                c("Bool"),
+                Expr::bvar(0).unwrap(),
+                BinderInfo::Default,
+            ),
+            Expr::bvar(0).unwrap(),
+        );
+        let zeta_major = Expr::let_e(
+            n("retained"),
+            c("Bool"),
+            Expr::bvar(0).unwrap(),
+            Expr::bvar(0).unwrap(),
+            true,
+        );
+        for (label, body, config) in [
+            (
+                "iota",
+                matching_body(7),
+                SimpReductionConfig {
+                    iota: false,
+                    ..SimpReductionConfig::default()
+                },
+            ),
+            (
+                "beta",
+                with_major(beta_major),
+                SimpReductionConfig {
+                    beta: false,
+                    ..SimpReductionConfig::default()
+                },
+            ),
+            (
+                "zeta",
+                with_major(zeta_major),
+                SimpReductionConfig {
+                    zeta: false,
+                    ..SimpReductionConfig::default()
+                },
+            ),
+        ] {
+            let (env, original) = environment(body, DefinitionSafety::Safe);
+            let call = Expr::app(c("choose"), c("Bool.true"));
+            let mut context = Context::new(&env, budget());
+            context.simp_reductions = Some(config);
+            assert_eq!(
+                context
+                    .unfold_simp_definition(&call, &original, false)
+                    .unwrap(),
+                call,
+                "{label}: selected unfolding must remain a legal no-op",
+            );
+            assert_eq!(
+                context
+                    .unfold_auto_definition(&call, &original, true)
+                    .unwrap(),
+                call,
+                "{label}: automatic unfolding must remain a legal no-op",
+            );
+            assert_eq!(context.txn.env, env);
+            assert!(context.txn.mvars.assignments().is_empty());
+            context.simp_reductions = None;
+            assert_eq!(
+                context
+                    .unfold_simp_definition(&call, &original, false)
+                    .unwrap(),
+                literal(7),
+                "{label}: default reduction must still unfold the same definition",
+            );
+        }
     }
 
     #[test]

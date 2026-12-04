@@ -190,8 +190,7 @@ impl Context {
                 _ => true,
             };
             if reduces {
-                let reduced =
-                    self.whnf_with_transparency(&term, UnificationTransparency::None, false)?;
+                let reduced = self.simp_beta_zeta(&term)?;
                 if !self.rewrite_same(&term, &reduced)? {
                     term = reduced;
                     changed = true;

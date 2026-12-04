@@ -1043,9 +1043,21 @@ impl Context {
         &mut self,
         left: &Expr,
         right: &Expr,
-        budget: UnificationBudget,
+        mut budget: UnificationBudget,
     ) -> Result<bool, NatDefinitionElabError> {
         self.flush(false)?;
+        let stripped = if let Some(config) = self.simp_reductions {
+            config.configure(&mut budget);
+            Some((
+                self.without_source_ascriptions(left)?,
+                self.without_source_ascriptions(right)?,
+            ))
+        } else {
+            None
+        };
+        let (left, right) = stripped
+            .as_ref()
+            .map_or((left, right), |(left, right)| (left, right));
         match self.txn.unify(left, right, budget) {
             Ok(report) => {
                 assert!(report.awakened.is_empty(), "private source queue");

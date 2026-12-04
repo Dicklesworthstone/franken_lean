@@ -1373,9 +1373,11 @@ impl Context {
                     introduced: Vec::new(),
                     no_implicit_lambda: false,
                 };
-                Ok(check
-                    .automatic_reflexivity_candidate(&goal, false)?
-                    .is_some())
+                check.with_simp_reduction_config(|this| {
+                    Ok(this
+                        .automatic_reflexivity_candidate(&goal, false)?
+                        .is_some())
+                })
             })();
             self.charge_rewrite_trial(&check);
             return agreed;
