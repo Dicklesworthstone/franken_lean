@@ -1,17 +1,19 @@
-# The product gate (bead franken_lean-z8j.1.21).
+# Product gate: what the code actually does.
 #
 # ci.yml has never had a green run: its evidence and governance lanes fail
 # before the product is tested, so a red there carries no information about the
 # code. This gate runs the checks AGENTS.md makes mandatory for every change:
 # rustfmt, workspace clippy with warnings denied, wasm32 check + WASI parity,
-# and the entire workspace test suite partitioned into parallel shards so a
-# 1,030-binary workspace finishes inside a single CI window instead of timing
-# out after 240 minutes on one runner.
+# and the entire workspace test suite in dev profile (debug assertions on)
+# partitioned across parallel shards so every runner finishes inside its CI
+# window instead of timing out.
 #
 # Anti-vacuity:
 # - `lint-and-wasm` verifies mechanically that the `test-*` shards form an
-#   exact disjoint partition of every `[workspace] members` package in
-#   `Cargo.toml` (no omitted crate, no double-counted crate).
+#   exact, exhaustive, disjoint partition of every `[workspace] members`
+#   package in `Cargo.toml` — including every integration-test shard of `fln`,
+#   `fln-cli`, and `fln-conformance`, every `--lib --bins --examples` and
+#   `--doc` target, and every job in `gate.needs` and `gate`'s verdict tally.
 # - `gate` sums passed/failed counts across every test shard and refuses any
 #   failed job, any failed test, any empty shard, or any total passed count
 #   below FLOOR. FLOOR is the passed count of the first green run of this gate
@@ -30,7 +32,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -64,16 +65,17 @@ jobs:
         run: bash scripts/ci/checkout_asupersync.sh
       - name: verify workspace test-shard partition is exact and disjoint
         run: |
-          python3 -I - <<'PY'
+          python3 -I -S - <<'PY'
           import glob, os, re, sys, tomllib
 
           cargo = tomllib.load(open("Cargo.toml", "rb"))
-          workspace_pkgs = set()
+          workspace_pkgs = {}
           for pattern in cargo["workspace"]["members"]:
               for path in sorted(glob.glob(pattern)):
                   manifest = os.path.join(path, "Cargo.toml")
                   if os.path.isfile(manifest):
-                      workspace_pkgs.add(tomllib.load(open(manifest, "rb"))["package"]["name"])
+                      data = tomllib.load(open(manifest, "rb"))
+                      workspace_pkgs[data["package"]["name"]] = (path, data)
 
           wf = open(".github/workflows/product-gate.yml", encoding="utf-8").read()
           jobs = {}
@@ -96,37 +98,114 @@ jobs:
               elif current_job is not None:
                   jobs[current_job].append(line)
 
-          sharded = []
+          errors = []
+          whole_pkgs = {}
+          sharded_pkgs = {}
+          lib_bins_jobs = {}
+          doc_jobs = {}
+          isolated_tests = {}
+          excluded_tests = {}
+
           for job_id, lines in jobs.items():
               if not job_id.startswith("test-"):
                   continue
-              body = "\n".join(lines).replace("\\\n", " ")
+              raw_body = "\n".join(lines)
+              body = raw_body.replace("\\\n", " ")
+
+              m_pkg = re.search(r"\bSHARD_PKG:\s*([A-Za-z0-9_-]+)", raw_body)
+              m_idx = re.search(r"\bSHARD_INDEX:\s*'?(\d+)'?", raw_body)
+              m_tot = re.search(r"\bSHARD_TOTAL:\s*'?(\d+)'?", raw_body)
+              if m_pkg:
+                  pkg = m_pkg.group(1)
+                  idx, tot = int(m_idx.group(1)), int(m_tot.group(1))
+                  sharded_pkgs.setdefault(pkg, []).append((job_id, idx, tot))
+              m_exc = re.search(r"\bEXCLUDE_TEST_PKG:\s*([A-Za-z0-9_-]+)", raw_body)
+              m_exc_name = re.search(r"\bEXCLUDE_TEST_NAME:\s*([A-Za-z0-9_-]+)", raw_body)
+              if m_exc and m_exc_name:
+                  excluded_tests.setdefault(m_exc.group(1), set()).add((job_id, m_exc_name.group(1)))
+
               for line in body.splitlines():
                   tokens = line.split()
-                  if any(tokens[i] == "cargo" and tokens[i + 1] == "test" for i in range(len(tokens) - 1)):
-                      for i in range(len(tokens) - 1):
-                          if tokens[i] == "-p":
-                              sharded.append((job_id, tokens[i + 1].strip('"')))
+                  if not any(tokens[i] == "cargo" and tokens[i + 1] == "test" for i in range(len(tokens) - 1)):
+                      continue
+                  pkgs = [tokens[i + 1].strip('"') for i in range(len(tokens) - 1) if tokens[i] == "-p"]
+                  if "--test" in tokens:
+                      tname = tokens[tokens.index("--test") + 1].strip('"')
+                      for p in pkgs:
+                          isolated_tests.setdefault(p, set()).add((job_id, tname))
+                  elif "--lib" in tokens and "--bins" in tokens and "--examples" in tokens:
+                      for p in pkgs:
+                          lib_bins_jobs.setdefault(p, []).append(job_id)
+                  elif "--doc" in tokens:
+                      for p in pkgs:
+                          doc_jobs.setdefault(p, []).append(job_id)
+                  elif "${shard_args[@]}" in line:
+                      continue
+                  else:
+                      for p in pkgs:
+                          if p in whole_pkgs:
+                              errors.append(f"duplicate whole-package test entry for {p}: {whole_pkgs[p]} and {job_id}")
+                          else:
+                              whole_pkgs[p] = job_id
 
-          seen = {}
-          dups = []
-          for job_id, pkg in sharded:
-              if pkg in seen:
-                  dups.append((pkg, seen[pkg], job_id))
-              else:
-                  seen[pkg] = job_id
+          # Verify every sharded package covers 0..tot-1 exactly + --lib --bins + --doc
+          for pkg, entries in sorted(sharded_pkgs.items()):
+              totals = {tot for _, _, tot in entries}
+              indices = sorted(idx for _, idx, _ in entries)
+              if len(totals) != 1 or indices != list(range(next(iter(totals)))):
+                  errors.append(f"incomplete shard set for {pkg}: {entries}")
+              if len(lib_bins_jobs.get(pkg, [])) != 1:
+                  errors.append(f"sharded package {pkg} must run --lib --bins --examples in exactly 1 job, got {lib_bins_jobs.get(pkg, [])}")
+              if len(doc_jobs.get(pkg, [])) != 1:
+                  errors.append(f"sharded package {pkg} must run --doc in exactly 1 job, got {doc_jobs.get(pkg, [])}")
 
-          missing = sorted(workspace_pkgs - set(seen))
-          extra = sorted(set(seen) - workspace_pkgs)
+          # Verify every excluded-test split is exactly matched by isolated --test jobs
+          for pkg, exc in sorted(excluded_tests.items()):
+              exc_names = {name for _, name in exc}
+              iso_names = {name for _, name in isolated_tests.get(pkg, set())}
+              if exc_names != iso_names:
+                  errors.append(f"excluded/isolated test mismatch for {pkg}: excluded={exc_names} isolated={iso_names}")
+              if len(lib_bins_jobs.get(pkg, [])) != 1:
+                  errors.append(f"split package {pkg} must run --lib --bins --examples in exactly 1 job, got {lib_bins_jobs.get(pkg, [])}")
+              if len(doc_jobs.get(pkg, [])) != 1:
+                  errors.append(f"split package {pkg} must run --doc in exactly 1 job, got {doc_jobs.get(pkg, [])}")
+
+          # Ensure integration-test globbing is 100% exhaustive for all split/sharded crates
+          split_pkgs = set(sharded_pkgs) | set(excluded_tests)
+          for pkg in sorted(split_pkgs):
+              if pkg in whole_pkgs:
+                  errors.append(f"package {pkg} appears both whole ({whole_pkgs[pkg]}) and sharded/split")
+              pkg_dir, data = workspace_pkgs[pkg]
+              if "test" in data:
+                  errors.append(f"package {pkg} declares [[test]] in Cargo.toml; update shard selector")
+              nested = glob.glob(os.path.join(pkg_dir, "tests", "*", "main.rs"))
+              if nested:
+                  errors.append(f"package {pkg} has nested tests/*/main.rs targets: {nested}")
+
+          covered = set(whole_pkgs) | split_pkgs
+          missing = sorted(set(workspace_pkgs) - covered)
+          extra = sorted(covered - set(workspace_pkgs))
+          if missing:
+              errors.append(f"missing workspace packages: {missing}")
+          if extra:
+              errors.append(f"unknown workspace packages: {extra}")
+
+          # Verify gate.needs and gate's shard table include every test-* job + lint-and-wasm
+          gate_body = "\n".join(jobs.get("gate", []))
+          test_jobs = sorted(j for j in jobs if j.startswith("test-"))
+          for j in ["lint-and-wasm"] + test_jobs:
+              if f"- {j}" not in gate_body:
+                  errors.append(f"gate.needs is missing job {j}")
+          for j in test_jobs:
+              if f'("{j}",' not in gate_body:
+                  errors.append(f"gate verdict tally is missing shard {j}")
+
           print(
-              f"product-gate shard partition: {len(workspace_pkgs)} workspace packages, "
-              f"{len(seen)} sharded across {len({j for j, _ in sharded})} shards"
+              f"product-gate shard partition: {len(workspace_pkgs)} workspace packages "
+              f"({len(whole_pkgs)} whole, {len(split_pkgs)} split/sharded) across {len(test_jobs)} test jobs"
           )
-          if missing or extra or dups:
-              sys.exit(
-                  f"product-gate: REFUSED shard partition drift: "
-                  f"missing={missing} extra={extra} duplicates={dups}"
-              )
+          if errors:
+              sys.exit("product-gate: REFUSED shard partition drift:\n  " + "\n  ".join(errors))
           PY
       - name: reclaim runner disk space
         run: |
@@ -137,8 +216,9 @@ jobs:
         run: |
           channel=$(sed -n 's/^channel = "\([^" ]*\)".*/\1/p' rust-toolchain.toml)
           test -n "$channel"
-          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown,wasm32-wasip1
+          rustup toolchain install "$channel" --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown,wasm32-wasip1
           rustc --version
+          cargo clippy --version
       - name: rustfmt
         # Format only this workspace's members (all 34 crates/tools). `--all`
         # descends into the sibling `../asupersync` path dependency.
@@ -258,7 +338,7 @@ jobs:
         id: tally
         if: always()
         run: |
-          python3 -I - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
+          python3 -I -S - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
           import os, re, sys
           log_path, out_path = sys.argv[1], sys.argv[2]
           log = open(log_path, encoding="utf-8", errors="replace").read() if os.path.isfile(log_path) else ""
@@ -353,7 +433,7 @@ jobs:
         id: tally
         if: always()
         run: |
-          python3 -I - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
+          python3 -I -S - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
           import os, re, sys
           log_path, out_path = sys.argv[1], sys.argv[2]
           log = open(log_path, encoding="utf-8", errors="replace").read() if os.path.isfile(log_path) else ""
@@ -365,98 +445,7 @@ jobs:
               fh.write(f"binaries={len(results)}\npassed={passed}\nfailed={failed}\n")
           PY
 
-  test-fln:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    outputs:
-      binaries: ${{ steps.tally.outputs.binaries }}
-      passed: ${{ steps.tally.outputs.passed }}
-      failed: ${{ steps.tally.outputs.failed }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Provision the locked suite dependency
-        run: bash scripts/ci/checkout_asupersync.sh
-      - name: reclaim runner disk space
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
-          df -h /
-      - name: install the pinned toolchain
-        run: |
-          channel=$(sed -n 's/^channel = "\([^" ]*\)".*/\1/p' rust-toolchain.toml)
-          test -n "$channel"
-          rustup toolchain install "$channel" --profile minimal
-          rustc --version
-      - name: install and verify the SUITE.lock Reference for source tests
-        id: reference
-        shell: bash
-        run: |
-          set -euo pipefail
-          tool_root="$RUNNER_TEMP/product-elan-bin"
-          archive="$RUNNER_TEMP/product-elan.tar.gz"
-          mkdir "$tool_root"
-          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
-            --fail --location --retry 3 --output "$archive" \
-            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
-          printf '%s  %s\n' \
-            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
-            "$archive" | sha256sum --check
-          tar -xzf "$archive" -C "$tool_root"
-          export ELAN_HOME="$HOME/.elan"
-          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
-          export PATH="$ELAN_HOME/bin:$PATH"
-          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
-          test "${#reference_rows[@]}" -eq 1
-          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
-          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
-          [[ "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
-          test -n "$pin_commit"
-          elan toolchain install "leanprover/lean4:$pin_tag"
-          elan default "leanprover/lean4:$pin_tag"
-          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
-          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
-          for suffix in olean olean.server olean.private; do
-            test -s "$toolchain_root/lib/lean/Init/Prelude.$suffix"
-            test -s "$toolchain_root/lib/lean/Init/Data/Repr.$suffix"
-          done
-          printf 'ELAN_HOME=%s\nFLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
-            "$ELAN_HOME" "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
-          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
-      - name: materialize and verify the pinned builtin census
-        if: ${{ !cancelled() && steps.reference.outcome == 'success' }}
-        shell: bash
-        run: |
-          scripts/extract/census_materialize.sh
-          printf 'FLN_REFERENCE_PARTITION=%s/contracts/builtin_partition.tsv\n' \
-            "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
-      - name: test shard (fln)
-        env:
-          CARGO_BUILD_JOBS: '2'
-        run: |
-          set -o pipefail
-          cargo test --locked --no-fail-fast \
-            -p fln \
-            2>&1 | tee "$RUNNER_TEMP/test.log"
-      - name: tally shard test counts
-        id: tally
-        if: always()
-        run: |
-          python3 -I - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
-          import os, re, sys
-          log_path, out_path = sys.argv[1], sys.argv[2]
-          log = open(log_path, encoding="utf-8", errors="replace").read() if os.path.isfile(log_path) else ""
-          results = re.findall(r"^test result: \w+\. (\d+) passed; (\d+) failed", log, re.M)
-          passed = sum(int(p) for p, _ in results)
-          failed = sum(int(f) for _, f in results)
-          print(f"shard test-fln: {len(results)} test binaries, {passed} passed, {failed} failed")
-          with open(out_path, "a", encoding="utf-8") as fh:
-              fh.write(f"binaries={len(results)}\npassed={passed}\nfailed={failed}\n")
-          PY
-
-  test-cli:
+  test-fln-0:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     outputs:
@@ -523,26 +512,901 @@ jobs:
           scripts/extract/census_materialize.sh
           printf 'FLN_REFERENCE_PARTITION=%s/contracts/builtin_partition.tsv\n' \
             "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
-      - name: test shard (fln-cli)
+      - name: test shard (fln 0/4)
         env:
-          CARGO_BUILD_JOBS: '2'
+          CARGO_BUILD_JOBS: '3'
+          SHARD_PKG: fln
+          SHARD_INDEX: '0'
+          SHARD_TOTAL: '4'
         run: |
           set -o pipefail
-          cargo test --locked --no-fail-fast \
-            -p fln-cli \
-            2>&1 | tee "$RUNNER_TEMP/test.log"
+          mapfile -t shard_targets < <(
+            python3 -I -S - "crates/fln/tests" "0" "4" <<'PY'
+          import glob, os, sys
+          directory, shard, total = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+          stems = sorted(os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(directory, "*.rs")))
+          for idx, stem in enumerate(stems):
+              if idx % total == shard:
+                  print(stem)
+          PY
+          )
+          test "${#shard_targets[@]}" -gt 0
+          shard_args=()
+          for stem in "${shard_targets[@]}"; do
+            shard_args+=(--test "$stem")
+          done
+          status=0
+          cargo test --locked --no-fail-fast -p fln --lib --bins --examples 2>&1 | tee "$RUNNER_TEMP/test.log" || status=$?
+          cargo test --locked --no-fail-fast -p fln --doc 2>&1 | tee -a "$RUNNER_TEMP/test.log" || status=$?
+          cargo test --locked --no-fail-fast -p fln "${shard_args[@]}" 2>&1 | tee -a "$RUNNER_TEMP/test.log" || status=$?
+          exit "$status"
       - name: tally shard test counts
         id: tally
         if: always()
         run: |
-          python3 -I - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
+          python3 -I -S - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
           import os, re, sys
           log_path, out_path = sys.argv[1], sys.argv[2]
           log = open(log_path, encoding="utf-8", errors="replace").read() if os.path.isfile(log_path) else ""
           results = re.findall(r"^test result: \w+\. (\d+) passed; (\d+) failed", log, re.M)
           passed = sum(int(p) for p, _ in results)
           failed = sum(int(f) for _, f in results)
-          print(f"shard test-cli: {len(results)} test binaries, {passed} passed, {failed} failed")
+          print(f"shard test-fln-0: {len(results)} test binaries, {passed} passed, {failed} failed")
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"binaries={len(results)}\npassed={passed}\nfailed={failed}\n")
+          PY
+
+  test-fln-1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      binaries: ${{ steps.tally.outputs.binaries }}
+      passed: ${{ steps.tally.outputs.passed }}
+      failed: ${{ steps.tally.outputs.failed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Provision the locked suite dependency
+        run: bash scripts/ci/checkout_asupersync.sh
+      - name: reclaim runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
+          df -h /
+      - name: install the pinned toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\([^" ]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version
+      - name: install and verify the SUITE.lock Reference for source tests
+        id: reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_root="$RUNNER_TEMP/product-elan-bin"
+          archive="$RUNNER_TEMP/product-elan.tar.gz"
+          mkdir "$tool_root"
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
+            --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' \
+            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$tool_root"
+          export ELAN_HOME="$HOME/.elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          test "${#reference_rows[@]}" -eq 1
+          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
+          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
+          [[ "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          test -n "$pin_commit"
+          elan toolchain install "leanprover/lean4:$pin_tag"
+          elan default "leanprover/lean4:$pin_tag"
+          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
+          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
+          for suffix in olean olean.server olean.private; do
+            test -s "$toolchain_root/lib/lean/Init/Prelude.$suffix"
+            test -s "$toolchain_root/lib/lean/Init/Data/Repr.$suffix"
+          done
+          printf 'ELAN_HOME=%s\nFLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
+            "$ELAN_HOME" "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+      - name: materialize and verify the pinned builtin census
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' }}
+        shell: bash
+        run: |
+          scripts/extract/census_materialize.sh
+          printf 'FLN_REFERENCE_PARTITION=%s/contracts/builtin_partition.tsv\n' \
+            "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+      - name: test shard (fln 1/4)
+        env:
+          CARGO_BUILD_JOBS: '3'
+          SHARD_PKG: fln
+          SHARD_INDEX: '1'
+          SHARD_TOTAL: '4'
+        run: |
+          set -o pipefail
+          mapfile -t shard_targets < <(
+            python3 -I -S - "crates/fln/tests" "1" "4" <<'PY'
+          import glob, os, sys
+          directory, shard, total = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+          stems = sorted(os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(directory, "*.rs")))
+          for idx, stem in enumerate(stems):
+              if idx % total == shard:
+                  print(stem)
+          PY
+          )
+          test "${#shard_targets[@]}" -gt 0
+          shard_args=()
+          for stem in "${shard_targets[@]}"; do
+            shard_args+=(--test "$stem")
+          done
+          status=0
+          cargo test --locked --no-fail-fast -p fln "${shard_args[@]}" 2>&1 | tee "$RUNNER_TEMP/test.log" || status=$?
+          exit "$status"
+      - name: tally shard test counts
+        id: tally
+        if: always()
+        run: |
+          python3 -I -S - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
+          import os, re, sys
+          log_path, out_path = sys.argv[1], sys.argv[2]
+          log = open(log_path, encoding="utf-8", errors="replace").read() if os.path.isfile(log_path) else ""
+          results = re.findall(r"^test result: \w+\. (\d+) passed; (\d+) failed", log, re.M)
+          passed = sum(int(p) for p, _ in results)
+          failed = sum(int(f) for _, f in results)
+          print(f"shard test-fln-1: {len(results)} test binaries, {passed} passed, {failed} failed")
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"binaries={len(results)}\npassed={passed}\nfailed={failed}\n")
+          PY
+
+  test-fln-2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      binaries: ${{ steps.tally.outputs.binaries }}
+      passed: ${{ steps.tally.outputs.passed }}
+      failed: ${{ steps.tally.outputs.failed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Provision the locked suite dependency
+        run: bash scripts/ci/checkout_asupersync.sh
+      - name: reclaim runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
+          df -h /
+      - name: install the pinned toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\([^" ]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version
+      - name: install and verify the SUITE.lock Reference for source tests
+        id: reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_root="$RUNNER_TEMP/product-elan-bin"
+          archive="$RUNNER_TEMP/product-elan.tar.gz"
+          mkdir "$tool_root"
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
+            --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' \
+            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$tool_root"
+          export ELAN_HOME="$HOME/.elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          test "${#reference_rows[@]}" -eq 1
+          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
+          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
+          [[ "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          test -n "$pin_commit"
+          elan toolchain install "leanprover/lean4:$pin_tag"
+          elan default "leanprover/lean4:$pin_tag"
+          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
+          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
+          for suffix in olean olean.server olean.private; do
+            test -s "$toolchain_root/lib/lean/Init/Prelude.$suffix"
+            test -s "$toolchain_root/lib/lean/Init/Data/Repr.$suffix"
+          done
+          printf 'ELAN_HOME=%s\nFLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
+            "$ELAN_HOME" "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+      - name: materialize and verify the pinned builtin census
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' }}
+        shell: bash
+        run: |
+          scripts/extract/census_materialize.sh
+          printf 'FLN_REFERENCE_PARTITION=%s/contracts/builtin_partition.tsv\n' \
+            "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+      - name: test shard (fln 2/4)
+        env:
+          CARGO_BUILD_JOBS: '3'
+          SHARD_PKG: fln
+          SHARD_INDEX: '2'
+          SHARD_TOTAL: '4'
+        run: |
+          set -o pipefail
+          mapfile -t shard_targets < <(
+            python3 -I -S - "crates/fln/tests" "2" "4" <<'PY'
+          import glob, os, sys
+          directory, shard, total = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+          stems = sorted(os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(directory, "*.rs")))
+          for idx, stem in enumerate(stems):
+              if idx % total == shard:
+                  print(stem)
+          PY
+          )
+          test "${#shard_targets[@]}" -gt 0
+          shard_args=()
+          for stem in "${shard_targets[@]}"; do
+            shard_args+=(--test "$stem")
+          done
+          status=0
+          cargo test --locked --no-fail-fast -p fln "${shard_args[@]}" 2>&1 | tee "$RUNNER_TEMP/test.log" || status=$?
+          exit "$status"
+      - name: tally shard test counts
+        id: tally
+        if: always()
+        run: |
+          python3 -I -S - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
+          import os, re, sys
+          log_path, out_path = sys.argv[1], sys.argv[2]
+          log = open(log_path, encoding="utf-8", errors="replace").read() if os.path.isfile(log_path) else ""
+          results = re.findall(r"^test result: \w+\. (\d+) passed; (\d+) failed", log, re.M)
+          passed = sum(int(p) for p, _ in results)
+          failed = sum(int(f) for _, f in results)
+          print(f"shard test-fln-2: {len(results)} test binaries, {passed} passed, {failed} failed")
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"binaries={len(results)}\npassed={passed}\nfailed={failed}\n")
+          PY
+
+  test-fln-3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      binaries: ${{ steps.tally.outputs.binaries }}
+      passed: ${{ steps.tally.outputs.passed }}
+      failed: ${{ steps.tally.outputs.failed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Provision the locked suite dependency
+        run: bash scripts/ci/checkout_asupersync.sh
+      - name: reclaim runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
+          df -h /
+      - name: install the pinned toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\([^" ]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version
+      - name: install and verify the SUITE.lock Reference for source tests
+        id: reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_root="$RUNNER_TEMP/product-elan-bin"
+          archive="$RUNNER_TEMP/product-elan.tar.gz"
+          mkdir "$tool_root"
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
+            --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' \
+            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$tool_root"
+          export ELAN_HOME="$HOME/.elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          test "${#reference_rows[@]}" -eq 1
+          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
+          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
+          [[ "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          test -n "$pin_commit"
+          elan toolchain install "leanprover/lean4:$pin_tag"
+          elan default "leanprover/lean4:$pin_tag"
+          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
+          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
+          for suffix in olean olean.server olean.private; do
+            test -s "$toolchain_root/lib/lean/Init/Prelude.$suffix"
+            test -s "$toolchain_root/lib/lean/Init/Data/Repr.$suffix"
+          done
+          printf 'ELAN_HOME=%s\nFLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
+            "$ELAN_HOME" "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+      - name: materialize and verify the pinned builtin census
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' }}
+        shell: bash
+        run: |
+          scripts/extract/census_materialize.sh
+          printf 'FLN_REFERENCE_PARTITION=%s/contracts/builtin_partition.tsv\n' \
+            "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+      - name: test shard (fln 3/4)
+        env:
+          CARGO_BUILD_JOBS: '3'
+          SHARD_PKG: fln
+          SHARD_INDEX: '3'
+          SHARD_TOTAL: '4'
+        run: |
+          set -o pipefail
+          mapfile -t shard_targets < <(
+            python3 -I -S - "crates/fln/tests" "3" "4" <<'PY'
+          import glob, os, sys
+          directory, shard, total = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+          stems = sorted(os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(directory, "*.rs")))
+          for idx, stem in enumerate(stems):
+              if idx % total == shard:
+                  print(stem)
+          PY
+          )
+          test "${#shard_targets[@]}" -gt 0
+          shard_args=()
+          for stem in "${shard_targets[@]}"; do
+            shard_args+=(--test "$stem")
+          done
+          status=0
+          cargo test --locked --no-fail-fast -p fln "${shard_args[@]}" 2>&1 | tee "$RUNNER_TEMP/test.log" || status=$?
+          exit "$status"
+      - name: tally shard test counts
+        id: tally
+        if: always()
+        run: |
+          python3 -I -S - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
+          import os, re, sys
+          log_path, out_path = sys.argv[1], sys.argv[2]
+          log = open(log_path, encoding="utf-8", errors="replace").read() if os.path.isfile(log_path) else ""
+          results = re.findall(r"^test result: \w+\. (\d+) passed; (\d+) failed", log, re.M)
+          passed = sum(int(p) for p, _ in results)
+          failed = sum(int(f) for _, f in results)
+          print(f"shard test-fln-3: {len(results)} test binaries, {passed} passed, {failed} failed")
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"binaries={len(results)}\npassed={passed}\nfailed={failed}\n")
+          PY
+
+  test-cli-lib:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      binaries: ${{ steps.tally.outputs.binaries }}
+      passed: ${{ steps.tally.outputs.passed }}
+      failed: ${{ steps.tally.outputs.failed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Provision the locked suite dependency
+        run: bash scripts/ci/checkout_asupersync.sh
+      - name: reclaim runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
+          df -h /
+      - name: install the pinned toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\([^" ]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version
+      - name: install and verify the SUITE.lock Reference for source tests
+        id: reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_root="$RUNNER_TEMP/product-elan-bin"
+          archive="$RUNNER_TEMP/product-elan.tar.gz"
+          mkdir "$tool_root"
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
+            --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' \
+            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$tool_root"
+          export ELAN_HOME="$HOME/.elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          test "${#reference_rows[@]}" -eq 1
+          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
+          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
+          [[ "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          test -n "$pin_commit"
+          elan toolchain install "leanprover/lean4:$pin_tag"
+          elan default "leanprover/lean4:$pin_tag"
+          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
+          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
+          for suffix in olean olean.server olean.private; do
+            test -s "$toolchain_root/lib/lean/Init/Prelude.$suffix"
+            test -s "$toolchain_root/lib/lean/Init/Data/Repr.$suffix"
+          done
+          printf 'ELAN_HOME=%s\nFLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
+            "$ELAN_HOME" "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+      - name: materialize and verify the pinned builtin census
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' }}
+        shell: bash
+        run: |
+          scripts/extract/census_materialize.sh
+          printf 'FLN_REFERENCE_PARTITION=%s/contracts/builtin_partition.tsv\n' \
+            "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+      - name: test shard (fln-cli --lib --bins --examples --doc)
+        env:
+          CARGO_BUILD_JOBS: '3'
+        run: |
+          set -o pipefail
+          status=0
+          cargo test --locked --no-fail-fast -p fln-cli --lib --bins --examples 2>&1 | tee "$RUNNER_TEMP/test.log" || status=$?
+          cargo test --locked --no-fail-fast -p fln-cli --doc 2>&1 | tee -a "$RUNNER_TEMP/test.log" || status=$?
+          exit "$status"
+      - name: tally shard test counts
+        id: tally
+        if: always()
+        run: |
+          python3 -I -S - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
+          import os, re, sys
+          log_path, out_path = sys.argv[1], sys.argv[2]
+          log = open(log_path, encoding="utf-8", errors="replace").read() if os.path.isfile(log_path) else ""
+          results = re.findall(r"^test result: \w+\. (\d+) passed; (\d+) failed", log, re.M)
+          passed = sum(int(p) for p, _ in results)
+          failed = sum(int(f) for _, f in results)
+          print(f"shard test-cli-lib: {len(results)} test binaries, {passed} passed, {failed} failed")
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"binaries={len(results)}\npassed={passed}\nfailed={failed}\n")
+          PY
+
+  test-cli-0:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      binaries: ${{ steps.tally.outputs.binaries }}
+      passed: ${{ steps.tally.outputs.passed }}
+      failed: ${{ steps.tally.outputs.failed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Provision the locked suite dependency
+        run: bash scripts/ci/checkout_asupersync.sh
+      - name: reclaim runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
+          df -h /
+      - name: install the pinned toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\([^" ]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version
+      - name: install and verify the SUITE.lock Reference for source tests
+        id: reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_root="$RUNNER_TEMP/product-elan-bin"
+          archive="$RUNNER_TEMP/product-elan.tar.gz"
+          mkdir "$tool_root"
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
+            --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' \
+            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$tool_root"
+          export ELAN_HOME="$HOME/.elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          test "${#reference_rows[@]}" -eq 1
+          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
+          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
+          [[ "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          test -n "$pin_commit"
+          elan toolchain install "leanprover/lean4:$pin_tag"
+          elan default "leanprover/lean4:$pin_tag"
+          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
+          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
+          for suffix in olean olean.server olean.private; do
+            test -s "$toolchain_root/lib/lean/Init/Prelude.$suffix"
+            test -s "$toolchain_root/lib/lean/Init/Data/Repr.$suffix"
+          done
+          printf 'ELAN_HOME=%s\nFLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
+            "$ELAN_HOME" "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+      - name: materialize and verify the pinned builtin census
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' }}
+        shell: bash
+        run: |
+          scripts/extract/census_materialize.sh
+          printf 'FLN_REFERENCE_PARTITION=%s/contracts/builtin_partition.tsv\n' \
+            "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+      - name: test shard (fln-cli 0/4)
+        env:
+          CARGO_BUILD_JOBS: '3'
+          SHARD_PKG: fln-cli
+          SHARD_INDEX: '0'
+          SHARD_TOTAL: '4'
+        run: |
+          set -o pipefail
+          mapfile -t shard_targets < <(
+            python3 -I -S - "crates/fln-cli/tests" "0" "4" <<'PY'
+          import glob, os, sys
+          directory, shard, total = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+          stems = sorted(os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(directory, "*.rs")))
+          for idx, stem in enumerate(stems):
+              if idx % total == shard:
+                  print(stem)
+          PY
+          )
+          test "${#shard_targets[@]}" -gt 0
+          shard_args=()
+          for stem in "${shard_targets[@]}"; do
+            shard_args+=(--test "$stem")
+          done
+          status=0
+          cargo test --locked --no-fail-fast -p fln-cli "${shard_args[@]}" 2>&1 | tee "$RUNNER_TEMP/test.log" || status=$?
+          exit "$status"
+      - name: tally shard test counts
+        id: tally
+        if: always()
+        run: |
+          python3 -I -S - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
+          import os, re, sys
+          log_path, out_path = sys.argv[1], sys.argv[2]
+          log = open(log_path, encoding="utf-8", errors="replace").read() if os.path.isfile(log_path) else ""
+          results = re.findall(r"^test result: \w+\. (\d+) passed; (\d+) failed", log, re.M)
+          passed = sum(int(p) for p, _ in results)
+          failed = sum(int(f) for _, f in results)
+          print(f"shard test-cli-0: {len(results)} test binaries, {passed} passed, {failed} failed")
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"binaries={len(results)}\npassed={passed}\nfailed={failed}\n")
+          PY
+
+  test-cli-1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      binaries: ${{ steps.tally.outputs.binaries }}
+      passed: ${{ steps.tally.outputs.passed }}
+      failed: ${{ steps.tally.outputs.failed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Provision the locked suite dependency
+        run: bash scripts/ci/checkout_asupersync.sh
+      - name: reclaim runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
+          df -h /
+      - name: install the pinned toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\([^" ]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version
+      - name: install and verify the SUITE.lock Reference for source tests
+        id: reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_root="$RUNNER_TEMP/product-elan-bin"
+          archive="$RUNNER_TEMP/product-elan.tar.gz"
+          mkdir "$tool_root"
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
+            --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' \
+            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$tool_root"
+          export ELAN_HOME="$HOME/.elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          test "${#reference_rows[@]}" -eq 1
+          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
+          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
+          [[ "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          test -n "$pin_commit"
+          elan toolchain install "leanprover/lean4:$pin_tag"
+          elan default "leanprover/lean4:$pin_tag"
+          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
+          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
+          for suffix in olean olean.server olean.private; do
+            test -s "$toolchain_root/lib/lean/Init/Prelude.$suffix"
+            test -s "$toolchain_root/lib/lean/Init/Data/Repr.$suffix"
+          done
+          printf 'ELAN_HOME=%s\nFLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
+            "$ELAN_HOME" "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+      - name: materialize and verify the pinned builtin census
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' }}
+        shell: bash
+        run: |
+          scripts/extract/census_materialize.sh
+          printf 'FLN_REFERENCE_PARTITION=%s/contracts/builtin_partition.tsv\n' \
+            "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+      - name: test shard (fln-cli 1/4)
+        env:
+          CARGO_BUILD_JOBS: '3'
+          SHARD_PKG: fln-cli
+          SHARD_INDEX: '1'
+          SHARD_TOTAL: '4'
+        run: |
+          set -o pipefail
+          mapfile -t shard_targets < <(
+            python3 -I -S - "crates/fln-cli/tests" "1" "4" <<'PY'
+          import glob, os, sys
+          directory, shard, total = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+          stems = sorted(os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(directory, "*.rs")))
+          for idx, stem in enumerate(stems):
+              if idx % total == shard:
+                  print(stem)
+          PY
+          )
+          test "${#shard_targets[@]}" -gt 0
+          shard_args=()
+          for stem in "${shard_targets[@]}"; do
+            shard_args+=(--test "$stem")
+          done
+          status=0
+          cargo test --locked --no-fail-fast -p fln-cli "${shard_args[@]}" 2>&1 | tee "$RUNNER_TEMP/test.log" || status=$?
+          exit "$status"
+      - name: tally shard test counts
+        id: tally
+        if: always()
+        run: |
+          python3 -I -S - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
+          import os, re, sys
+          log_path, out_path = sys.argv[1], sys.argv[2]
+          log = open(log_path, encoding="utf-8", errors="replace").read() if os.path.isfile(log_path) else ""
+          results = re.findall(r"^test result: \w+\. (\d+) passed; (\d+) failed", log, re.M)
+          passed = sum(int(p) for p, _ in results)
+          failed = sum(int(f) for _, f in results)
+          print(f"shard test-cli-1: {len(results)} test binaries, {passed} passed, {failed} failed")
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"binaries={len(results)}\npassed={passed}\nfailed={failed}\n")
+          PY
+
+  test-cli-2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      binaries: ${{ steps.tally.outputs.binaries }}
+      passed: ${{ steps.tally.outputs.passed }}
+      failed: ${{ steps.tally.outputs.failed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Provision the locked suite dependency
+        run: bash scripts/ci/checkout_asupersync.sh
+      - name: reclaim runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
+          df -h /
+      - name: install the pinned toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\([^" ]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version
+      - name: install and verify the SUITE.lock Reference for source tests
+        id: reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_root="$RUNNER_TEMP/product-elan-bin"
+          archive="$RUNNER_TEMP/product-elan.tar.gz"
+          mkdir "$tool_root"
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
+            --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' \
+            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$tool_root"
+          export ELAN_HOME="$HOME/.elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          test "${#reference_rows[@]}" -eq 1
+          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
+          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
+          [[ "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          test -n "$pin_commit"
+          elan toolchain install "leanprover/lean4:$pin_tag"
+          elan default "leanprover/lean4:$pin_tag"
+          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
+          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
+          for suffix in olean olean.server olean.private; do
+            test -s "$toolchain_root/lib/lean/Init/Prelude.$suffix"
+            test -s "$toolchain_root/lib/lean/Init/Data/Repr.$suffix"
+          done
+          printf 'ELAN_HOME=%s\nFLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
+            "$ELAN_HOME" "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+      - name: materialize and verify the pinned builtin census
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' }}
+        shell: bash
+        run: |
+          scripts/extract/census_materialize.sh
+          printf 'FLN_REFERENCE_PARTITION=%s/contracts/builtin_partition.tsv\n' \
+            "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+      - name: test shard (fln-cli 2/4)
+        env:
+          CARGO_BUILD_JOBS: '3'
+          SHARD_PKG: fln-cli
+          SHARD_INDEX: '2'
+          SHARD_TOTAL: '4'
+        run: |
+          set -o pipefail
+          mapfile -t shard_targets < <(
+            python3 -I -S - "crates/fln-cli/tests" "2" "4" <<'PY'
+          import glob, os, sys
+          directory, shard, total = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+          stems = sorted(os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(directory, "*.rs")))
+          for idx, stem in enumerate(stems):
+              if idx % total == shard:
+                  print(stem)
+          PY
+          )
+          test "${#shard_targets[@]}" -gt 0
+          shard_args=()
+          for stem in "${shard_targets[@]}"; do
+            shard_args+=(--test "$stem")
+          done
+          status=0
+          cargo test --locked --no-fail-fast -p fln-cli "${shard_args[@]}" 2>&1 | tee "$RUNNER_TEMP/test.log" || status=$?
+          exit "$status"
+      - name: tally shard test counts
+        id: tally
+        if: always()
+        run: |
+          python3 -I -S - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
+          import os, re, sys
+          log_path, out_path = sys.argv[1], sys.argv[2]
+          log = open(log_path, encoding="utf-8", errors="replace").read() if os.path.isfile(log_path) else ""
+          results = re.findall(r"^test result: \w+\. (\d+) passed; (\d+) failed", log, re.M)
+          passed = sum(int(p) for p, _ in results)
+          failed = sum(int(f) for _, f in results)
+          print(f"shard test-cli-2: {len(results)} test binaries, {passed} passed, {failed} failed")
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"binaries={len(results)}\npassed={passed}\nfailed={failed}\n")
+          PY
+
+  test-cli-3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      binaries: ${{ steps.tally.outputs.binaries }}
+      passed: ${{ steps.tally.outputs.passed }}
+      failed: ${{ steps.tally.outputs.failed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Provision the locked suite dependency
+        run: bash scripts/ci/checkout_asupersync.sh
+      - name: reclaim runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
+          df -h /
+      - name: install the pinned toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\([^" ]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version
+      - name: install and verify the SUITE.lock Reference for source tests
+        id: reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_root="$RUNNER_TEMP/product-elan-bin"
+          archive="$RUNNER_TEMP/product-elan.tar.gz"
+          mkdir "$tool_root"
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
+            --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' \
+            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$tool_root"
+          export ELAN_HOME="$HOME/.elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          test "${#reference_rows[@]}" -eq 1
+          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
+          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
+          [[ "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          test -n "$pin_commit"
+          elan toolchain install "leanprover/lean4:$pin_tag"
+          elan default "leanprover/lean4:$pin_tag"
+          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
+          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
+          for suffix in olean olean.server olean.private; do
+            test -s "$toolchain_root/lib/lean/Init/Prelude.$suffix"
+            test -s "$toolchain_root/lib/lean/Init/Data/Repr.$suffix"
+          done
+          printf 'ELAN_HOME=%s\nFLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
+            "$ELAN_HOME" "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+      - name: materialize and verify the pinned builtin census
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' }}
+        shell: bash
+        run: |
+          scripts/extract/census_materialize.sh
+          printf 'FLN_REFERENCE_PARTITION=%s/contracts/builtin_partition.tsv\n' \
+            "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+      - name: test shard (fln-cli 3/4)
+        env:
+          CARGO_BUILD_JOBS: '3'
+          SHARD_PKG: fln-cli
+          SHARD_INDEX: '3'
+          SHARD_TOTAL: '4'
+        run: |
+          set -o pipefail
+          mapfile -t shard_targets < <(
+            python3 -I -S - "crates/fln-cli/tests" "3" "4" <<'PY'
+          import glob, os, sys
+          directory, shard, total = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+          stems = sorted(os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(directory, "*.rs")))
+          for idx, stem in enumerate(stems):
+              if idx % total == shard:
+                  print(stem)
+          PY
+          )
+          test "${#shard_targets[@]}" -gt 0
+          shard_args=()
+          for stem in "${shard_targets[@]}"; do
+            shard_args+=(--test "$stem")
+          done
+          status=0
+          cargo test --locked --no-fail-fast -p fln-cli "${shard_args[@]}" 2>&1 | tee "$RUNNER_TEMP/test.log" || status=$?
+          exit "$status"
+      - name: tally shard test counts
+        id: tally
+        if: always()
+        run: |
+          python3 -I -S - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
+          import os, re, sys
+          log_path, out_path = sys.argv[1], sys.argv[2]
+          log = open(log_path, encoding="utf-8", errors="replace").read() if os.path.isfile(log_path) else ""
+          results = re.findall(r"^test result: \w+\. (\d+) passed; (\d+) failed", log, re.M)
+          passed = sum(int(p) for p, _ in results)
+          failed = sum(int(f) for _, f in results)
+          print(f"shard test-cli-3: {len(results)} test binaries, {passed} passed, {failed} failed")
           with open(out_path, "a", encoding="utf-8") as fh:
               fh.write(f"binaries={len(results)}\npassed={passed}\nfailed={failed}\n")
           PY
@@ -614,9 +1478,11 @@ jobs:
           scripts/extract/census_materialize.sh
           printf 'FLN_REFERENCE_PARTITION=%s/contracts/builtin_partition.tsv\n' \
             "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
-      - name: test shard (server, bench, conformance, structure-guard)
+      - name: test shard (server, bench, conformance except file_scale_t2_differential, structure-guard)
         env:
-          CARGO_BUILD_JOBS: '2'
+          CARGO_BUILD_JOBS: '3'
+          EXCLUDE_TEST_PKG: fln-conformance
+          EXCLUDE_TEST_NAME: file_scale_t2_differential
         # Five tests in `fln-conformance` are skipped here BY NAME, and only
         # these; each name is unique across the workspace, so no filter can drop
         # an unrelated test. They guard the main-tree checkout's own state, not
@@ -626,31 +1492,51 @@ jobs:
         # Measured in a fresh local clone at f644e6ef:
         # - the_unresolvable_citation_census_matches_the_measured_population:
         #   counts manifest citations of files that exist only untracked in the
-        #   main tree, so a clean checkout measures a different population;
-        # - real_workspace_policy_report_is_complete_and_read_only: runs the
-        #   operator's `br` binary against the live tracker; CI has no `br`;
+        #   main checkout, which are absent from a clone (41 vs 12).
+        # - real_workspace_policy_report_is_complete_and_read_only: reads the
+        #   untracked .beads/beads.db SQLite file.
         # Measured on this runner (run 36068215033):
         # - the three commit_anchor_reachability tests below classify cited
         #   anchors against refs/original and the pre-filter-branch backup refs,
         #   which exist only in the main repository and are never fetched.
         run: |
           set -o pipefail
+          mapfile -t shard_targets < <(
+            python3 -I -S - "crates/fln-conformance/tests" "file_scale_t2_differential" <<'PY'
+          import glob, os, sys
+          directory, exclude = sys.argv[1], sys.argv[2]
+          stems = sorted(os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(directory, "*.rs")))
+          for stem in stems:
+              if stem != exclude:
+                  print(stem)
+          PY
+          )
+          test "${#shard_targets[@]}" -gt 0
+          shard_args=()
+          for stem in "${shard_targets[@]}"; do
+            shard_args+=(--test "$stem")
+          done
+          status=0
           cargo test --locked --no-fail-fast \
             -p fln-server \
             -p fln-bench \
-            -p fln-conformance \
-            -p structure-guard -- \
+            -p structure-guard \
+            2>&1 | tee "$RUNNER_TEMP/test.log" || status=$?
+          cargo test --locked --no-fail-fast -p fln-conformance --lib --bins --examples 2>&1 | tee -a "$RUNNER_TEMP/test.log" || status=$?
+          cargo test --locked --no-fail-fast -p fln-conformance --doc 2>&1 | tee -a "$RUNNER_TEMP/test.log" || status=$?
+          cargo test --locked --no-fail-fast -p fln-conformance "${shard_args[@]}" -- \
             --skip the_unresolvable_citation_census_matches_the_measured_population \
             --skip real_workspace_policy_report_is_complete_and_read_only \
             --skip the_classifier_separates_a_reachable_anchor_from_a_backup_only_one \
             --skip the_allowance_carries_no_dead_or_zero_rows \
             --skip a_derived_zero_is_refused_as_a_broken_scan \
-            2>&1 | tee "$RUNNER_TEMP/test.log"
+            2>&1 | tee -a "$RUNNER_TEMP/test.log" || status=$?
+          exit "$status"
       - name: tally shard test counts
         id: tally
         if: always()
         run: |
-          python3 -I - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
+          python3 -I -S - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
           import os, re, sys
           log_path, out_path = sys.argv[1], sys.argv[2]
           log = open(log_path, encoding="utf-8", errors="replace").read() if os.path.isfile(log_path) else ""
@@ -662,6 +1548,98 @@ jobs:
               fh.write(f"binaries={len(results)}\npassed={passed}\nfailed={failed}\n")
           PY
 
+  test-t2-differential:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    outputs:
+      binaries: ${{ steps.tally.outputs.binaries }}
+      passed: ${{ steps.tally.outputs.passed }}
+      failed: ${{ steps.tally.outputs.failed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Provision the locked suite dependency
+        run: bash scripts/ci/checkout_asupersync.sh
+      - name: reclaim runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup
+          df -h /
+      - name: install the pinned toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\([^" ]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version
+      - name: install and verify the SUITE.lock Reference for source tests
+        id: reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_root="$RUNNER_TEMP/product-elan-bin"
+          archive="$RUNNER_TEMP/product-elan.tar.gz"
+          mkdir "$tool_root"
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
+            --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' \
+            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$tool_root"
+          export ELAN_HOME="$HOME/.elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          test "${#reference_rows[@]}" -eq 1
+          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
+          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
+          [[ "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          test -n "$pin_commit"
+          elan toolchain install "leanprover/lean4:$pin_tag"
+          elan default "leanprover/lean4:$pin_tag"
+          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
+          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
+          for suffix in olean olean.server olean.private; do
+            test -s "$toolchain_root/lib/lean/Init/Prelude.$suffix"
+            test -s "$toolchain_root/lib/lean/Init/Data/Repr.$suffix"
+          done
+          printf 'ELAN_HOME=%s\nFLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
+            "$ELAN_HOME" "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
+      - name: materialize and verify the pinned builtin census
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' }}
+        shell: bash
+        run: |
+          scripts/extract/census_materialize.sh
+          printf 'FLN_REFERENCE_PARTITION=%s/contracts/builtin_partition.tsv\n' \
+            "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+      - name: test shard (fln-conformance file_scale_t2_differential)
+        env:
+          CARGO_BUILD_JOBS: '3'
+        run: |
+          set -o pipefail
+          cargo test --locked --no-fail-fast \
+            -p fln-conformance \
+            --test file_scale_t2_differential \
+            2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: tally shard test counts
+        id: tally
+        if: always()
+        run: |
+          python3 -I -S - "$RUNNER_TEMP/test.log" "$GITHUB_OUTPUT" <<'PY'
+          import os, re, sys
+          log_path, out_path = sys.argv[1], sys.argv[2]
+          log = open(log_path, encoding="utf-8", errors="replace").read() if os.path.isfile(log_path) else ""
+          results = re.findall(r"^test result: \w+\. (\d+) passed; (\d+) failed", log, re.M)
+          passed = sum(int(p) for p, _ in results)
+          failed = sum(int(f) for _, f in results)
+          print(f"shard test-t2-differential: {len(results)} test binaries, {passed} passed, {failed} failed")
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"binaries={len(results)}\npassed={passed}\nfailed={failed}\n")
+          PY
+
   gate:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -669,9 +1647,17 @@ jobs:
       - lint-and-wasm
       - test-core
       - test-frontend
-      - test-fln
-      - test-cli
+      - test-fln-0
+      - test-fln-1
+      - test-fln-2
+      - test-fln-3
+      - test-cli-lib
+      - test-cli-0
+      - test-cli-1
+      - test-cli-2
+      - test-cli-3
       - test-conformance
+      - test-t2-differential
     if: ${{ always() && !cancelled() }}
     env:
       LINT_RESULT: ${{ needs.lint-and-wasm.result }}
@@ -683,22 +1669,54 @@ jobs:
       FRONTEND_BINARIES: ${{ needs.test-frontend.outputs.binaries }}
       FRONTEND_PASSED: ${{ needs.test-frontend.outputs.passed }}
       FRONTEND_FAILED: ${{ needs.test-frontend.outputs.failed }}
-      FLN_RESULT: ${{ needs.test-fln.result }}
-      FLN_BINARIES: ${{ needs.test-fln.outputs.binaries }}
-      FLN_PASSED: ${{ needs.test-fln.outputs.passed }}
-      FLN_FAILED: ${{ needs.test-fln.outputs.failed }}
-      CLI_RESULT: ${{ needs.test-cli.result }}
-      CLI_BINARIES: ${{ needs.test-cli.outputs.binaries }}
-      CLI_PASSED: ${{ needs.test-cli.outputs.passed }}
-      CLI_FAILED: ${{ needs.test-cli.outputs.failed }}
+      FLN_0_RESULT: ${{ needs.test-fln-0.result }}
+      FLN_0_BINARIES: ${{ needs.test-fln-0.outputs.binaries }}
+      FLN_0_PASSED: ${{ needs.test-fln-0.outputs.passed }}
+      FLN_0_FAILED: ${{ needs.test-fln-0.outputs.failed }}
+      FLN_1_RESULT: ${{ needs.test-fln-1.result }}
+      FLN_1_BINARIES: ${{ needs.test-fln-1.outputs.binaries }}
+      FLN_1_PASSED: ${{ needs.test-fln-1.outputs.passed }}
+      FLN_1_FAILED: ${{ needs.test-fln-1.outputs.failed }}
+      FLN_2_RESULT: ${{ needs.test-fln-2.result }}
+      FLN_2_BINARIES: ${{ needs.test-fln-2.outputs.binaries }}
+      FLN_2_PASSED: ${{ needs.test-fln-2.outputs.passed }}
+      FLN_2_FAILED: ${{ needs.test-fln-2.outputs.failed }}
+      FLN_3_RESULT: ${{ needs.test-fln-3.result }}
+      FLN_3_BINARIES: ${{ needs.test-fln-3.outputs.binaries }}
+      FLN_3_PASSED: ${{ needs.test-fln-3.outputs.passed }}
+      FLN_3_FAILED: ${{ needs.test-fln-3.outputs.failed }}
+      CLI_LIB_RESULT: ${{ needs.test-cli-lib.result }}
+      CLI_LIB_BINARIES: ${{ needs.test-cli-lib.outputs.binaries }}
+      CLI_LIB_PASSED: ${{ needs.test-cli-lib.outputs.passed }}
+      CLI_LIB_FAILED: ${{ needs.test-cli-lib.outputs.failed }}
+      CLI_0_RESULT: ${{ needs.test-cli-0.result }}
+      CLI_0_BINARIES: ${{ needs.test-cli-0.outputs.binaries }}
+      CLI_0_PASSED: ${{ needs.test-cli-0.outputs.passed }}
+      CLI_0_FAILED: ${{ needs.test-cli-0.outputs.failed }}
+      CLI_1_RESULT: ${{ needs.test-cli-1.result }}
+      CLI_1_BINARIES: ${{ needs.test-cli-1.outputs.binaries }}
+      CLI_1_PASSED: ${{ needs.test-cli-1.outputs.passed }}
+      CLI_1_FAILED: ${{ needs.test-cli-1.outputs.failed }}
+      CLI_2_RESULT: ${{ needs.test-cli-2.result }}
+      CLI_2_BINARIES: ${{ needs.test-cli-2.outputs.binaries }}
+      CLI_2_PASSED: ${{ needs.test-cli-2.outputs.passed }}
+      CLI_2_FAILED: ${{ needs.test-cli-2.outputs.failed }}
+      CLI_3_RESULT: ${{ needs.test-cli-3.result }}
+      CLI_3_BINARIES: ${{ needs.test-cli-3.outputs.binaries }}
+      CLI_3_PASSED: ${{ needs.test-cli-3.outputs.passed }}
+      CLI_3_FAILED: ${{ needs.test-cli-3.outputs.failed }}
       CONFORMANCE_RESULT: ${{ needs.test-conformance.result }}
       CONFORMANCE_BINARIES: ${{ needs.test-conformance.outputs.binaries }}
       CONFORMANCE_PASSED: ${{ needs.test-conformance.outputs.passed }}
       CONFORMANCE_FAILED: ${{ needs.test-conformance.outputs.failed }}
+      T2_DIFF_RESULT: ${{ needs.test-t2-differential.result }}
+      T2_DIFF_BINARIES: ${{ needs.test-t2-differential.outputs.binaries }}
+      T2_DIFF_PASSED: ${{ needs.test-t2-differential.outputs.passed }}
+      T2_DIFF_FAILED: ${{ needs.test-t2-differential.outputs.failed }}
     steps:
       - name: executed-test floor and shard verdict
         run: |
-          python3 -I - <<'PY'
+          python3 -I -S - <<'PY'
           import os, sys
 
           floor = int(os.environ["FLOOR"])
@@ -706,9 +1724,17 @@ jobs:
           shards = [
               ("test-core", "CORE"),
               ("test-frontend", "FRONTEND"),
-              ("test-fln", "FLN"),
-              ("test-cli", "CLI"),
+              ("test-fln-0", "FLN_0"),
+              ("test-fln-1", "FLN_1"),
+              ("test-fln-2", "FLN_2"),
+              ("test-fln-3", "FLN_3"),
+              ("test-cli-lib", "CLI_LIB"),
+              ("test-cli-0", "CLI_0"),
+              ("test-cli-1", "CLI_1"),
+              ("test-cli-2", "CLI_2"),
+              ("test-cli-3", "CLI_3"),
               ("test-conformance", "CONFORMANCE"),
+              ("test-t2-differential", "T2_DIFF"),
           ]
 
           failures = []
