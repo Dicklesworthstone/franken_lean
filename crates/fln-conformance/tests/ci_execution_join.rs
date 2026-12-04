@@ -669,6 +669,39 @@ const IGNORED_PRODUCER_ALLOWANCE: &[(&str, &str, &str)] = &[
          delta_priority_ranks_regular_zero_strictly_above_theorems_and_opaque_hints}`; no \
          coverage row may cite this ignored function as CI-executed evidence",
     ),
+    (
+        "crates/fln-admission/tests/pg1_phase_profile.rs",
+        "pg1_profile_prelude_and_target_modules",
+        "an on-demand PG-1 phase-profiling harness against pinned v4.32.0 stdlib .olean files \
+         (bead fln-kfdr): intended for manual release-mode wall-time attribution rather than \
+         per-commit CI gating. Compensated per commit for the Wave 1/Wave 2 hot-path invariants \
+         by `fln-checker::defeq::a_chain_of_same_head_steps_compares_its_arguments_once`, \
+         `fln-checker::defeq::lazy_delta_resources_cancellation_and_recursion_are_typed_and_recoverable`, \
+         and `fln-checker::whnf::conversion_normalizes_its_own_results_without_copying_them_again`; \
+         no coverage row may cite this ignored profiler as CI-executed evidence",
+    ),
+    (
+        "crates/fln-parse/tests/pin_syntax_frontier.rs",
+        "pin_syntax_frontier_stage5_generated_registry",
+        "an on-demand Stage 5 measurement lane over the ~/.cache/fln/pin-syntax corpus cache \
+         (71,015 Init+Std commands; bead franken_lean-z8j.1.10), matching its sibling \
+         `pin_syntax_frontier_a_measures_the_production_parser`. Compensated per commit by \
+         `fln-parse::pin_syntax_frontier::generated_registry_parses_scopes_open_in_verso_and_local_syntax` \
+         and `fln-parse::pin_syntax_frontier::mutant_changing_builtin_arrow_precedence_fails_reference_tree_comparison`; \
+         no coverage row may cite this ignored corpus run as CI-executed evidence",
+    ),
+    (
+        "crates/fln-wasm/tests/verify_capsule.rs",
+        "wasm32_wasip1_judge_matches_native_bit_for_bit_in_node_wasi",
+        "an explicit-artifact WASI parity test requiring a prebuilt wasm32-wasip1 \
+         `fln-wasm-judge.wasm` binary and Node `node:wasi` (bead franken_lean-gii). Actively \
+         executed per commit in `product-gate.yml`'s `lint-and-wasm` job via `cargo build \
+         --locked --target wasm32-wasip1 -p fln-wasm --bin fln-wasm-judge` followed by \
+         `cargo test --locked -p fln-wasm --test verify_capsule \
+         wasm32_wasip1_judge_matches_native_bit_for_bit_in_node_wasi -- --ignored --exact`; \
+         native in-process capsule verification runs per commit in the non-ignored tests of \
+         `crates/fln-wasm/tests/verify_capsule.rs`",
+    ),
 ];
 
 /// The ratchet for [`IGNORED_PRODUCER_ALLOWANCE`], by equality, for the reason
@@ -782,7 +815,14 @@ const IGNORED_PRODUCER_ALLOWANCE: &[(&str, &str, &str)] = &[
 /// (`selected_real_module_units_resource_probe` and
 /// `s26_k1_step_regression_units_accept_within_their_step_ceilings`), disclosed rather than
 /// smoothed, alongside removing the ignored citation from `uvm6`'s coverage row.
-const IGNORED_PRODUCER_CEILING: usize = 34;
+///
+/// 34 -> 37 on 2026-12-04: declare three `#[ignore]`d lanes that landed undeclared on `main`
+/// (`crates/fln-admission/tests/pg1_phase_profile.rs::pg1_profile_prelude_and_target_modules`,
+/// `crates/fln-parse/tests/pin_syntax_frontier.rs::pin_syntax_frontier_stage5_generated_registry`,
+/// and `crates/fln-wasm/tests/verify_capsule.rs::wasm32_wasip1_judge_matches_native_bit_for_bit_in_node_wasi`,
+/// the third actively dispatched per commit in `product-gate.yml`'s `lint-and-wasm` job),
+/// alongside migrating `fln-kfdr`'s coverage row off its coarse ignored-only file citation.
+const IGNORED_PRODUCER_CEILING: usize = 37;
 
 /// Scenario tokens that name a gate stage rather than an `fln.e2e/2` lane.
 const NON_E2E_SCENARIOS: &[&str] = &["quality_gate", "gate_self_test"];
@@ -2380,7 +2420,12 @@ fn judge_granularity(d: &Derivation, allowance: &[&str], ceiling: usize) -> Vec<
     // `the_ignored_producer_citation_census_matches_the_measured_population` fails in BOTH
     // directions when any field moves without the population, or the population without it:
     //
-    // ignored-producer-citation-census: surfaces=19 rows=13 citations=14 all-rows-declared=true
+    // ignored-producer-citation-census: surfaces=21 rows=13 citations=14 all-rows-declared=true
+    //
+    // `surfaces` rose 19 -> 21 with the declarations of `crates/fln-admission/tests/pg1_phase_profile.rs`
+    // and `crates/fln-wasm/tests/verify_capsule.rs` (2026-12-04; `pin_syntax_frontier.rs` was already
+    // a declared surface). `rows` and `citations` are unmoved because `fln-kfdr` was migrated off the
+    // ignored-only `pg1_phase_profile.rs` file citation onto per-commit `fln-checker` functions.
     //
     // `surfaces` rose 15 -> 16 with the declaration of the String extern probe differential in
     // crates/fln-cli/tests/string_extern_probes.rs (2026-10-26). `rows` and `citations` are

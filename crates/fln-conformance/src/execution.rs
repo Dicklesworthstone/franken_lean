@@ -511,11 +511,37 @@ pub fn feature_gated_modules(source: &str) -> Vec<(String, String)> {
     found
 }
 
-fn contains_cargo_feature_predicate(line: &str) -> bool {
+fn strip_line_comment_outside_strings(line: &str) -> &str {
     let bytes = line.as_bytes();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else if b == b'"' {
+            in_string = true;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn contains_cargo_feature_predicate(line: &str) -> bool {
+    let code = strip_line_comment_outside_strings(line);
+    let bytes = code.as_bytes();
     let needle = b"feature";
     let mut offset = 0;
-    while let Some(pos) = line[offset..].find("feature") {
+    while let Some(pos) = code[offset..].find("feature") {
         let start = offset + pos;
         let end = start + needle.len();
         let left_ok =
@@ -1870,6 +1896,7 @@ fn discussion_only() {\n\
             "#[cfg(any(feature = \"either\", feature = \"or\"))]\npub mod either;\n",
             "#[cfg(all(target_feature = \"avx2\", feature = \"simd\"))]\npub mod combined_simd;\n",
             "#[cfg(target_feature = \"avx2\")]\nfn avx2_only() {}\n",
+            "#[cfg(unix)] // host-only feature note\npub mod host_only_comment;\n",
             "#[cfg(unix)]\npub mod host_only;\n",
         );
         let unmodelled = unmodelled_feature_cfgs(source);
@@ -1892,6 +1919,7 @@ fn discussion_only() {\n\
             !unmodelled
                 .iter()
                 .any(|attribute| attribute == "#[cfg(unix)]"
+                    || attribute == "#[cfg(unix)] // host-only feature note"
                     || attribute == "#[cfg(target_feature = \"avx2\")]"),
             "{unmodelled:?}"
         );

@@ -171,9 +171,9 @@ Honest framing. FrankenLean is not the first project to re-check Lean's kernel; 
 | Runs mathlib's tactics | target: ✓ unmodified, on our VM. Today: no mathlib tactic has run on Golem | ✓ | ✗ | ✗ |
 | `.olean` write / ABI / LSP | target: ✓ / ✓ / ✓ (byte-compatible). Today: pinned-format `.olean` emission for checked modules (`lake build +Module:olean`) and an LSP serving diagnostics, goals, hover, completion and definition for supported syntax; byte-identity with the Reference's output for the same source is not claimed | ✓ / ✓ / ✓ | ✗ | ✗ |
 | Deterministic parallel elaboration | target: ✓ invariant, tested per commit. Today: `fln-elab`'s deterministic scheduler is tested on its own, but no front door uses it; `--jobs` parallelises `.olean` import admission only | ✗ (`Elab.async` is schedule-sensitive) | n/a | n/a |
-| Incremental granularity | Declaration (true dependency cone) | File (import cone) | n/a | n/a |
-| Server import cost | Once per daemon, shared pages | ≈60 s + GBs *per worker* | n/a | n/a |
-| External tools | 0 mandatory (cc/git optional) | cc mandatory for executables; git; CaDiCaL for `bv_decide` | — | — |
+| Incremental granularity | target: Declaration (true dependency cone). Today: module-granular import-reuse cache; declaration-granular Ledger invalidation remains open | File (import cone) | n/a | n/a |
+| Server import cost | target: Once per daemon, shared pages. Today: per-process reuse-verified rebuild with in-process `LeanImportBaseCache`; shared-page daemon remains open | ≈60 s + GBs *per worker* | n/a | n/a |
+| External tools | target: 0 mandatory (`cc`/`git` optional). Today: non-`prelude` builds load pinned Reference `Init` `.olean`s via `LEAN_PATH`/`~/.elan` until G3 builds `Init` from source; `cc`/`git` remain optional | cc mandatory for executables; git; CaDiCaL for `bv_decide` | — | — |
 | Proof certificates / transparency log | target: ✓ by default. Today: receipts on request (`fln check-olean --receipts`) and sealed `.olean` capsules rechecked by the kernel and independent checker; certificate replay acceleration and a transparency log remain open | ✗ | export formats exist | partial |
 
 ## The `fln` CLI
