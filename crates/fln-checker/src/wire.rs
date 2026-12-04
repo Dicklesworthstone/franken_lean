@@ -323,7 +323,8 @@ pub enum MetadataValue {
 /// Up to 3 universe levels are stored inline without heap allocation; larger
 /// lists (or explicitly over-provisioned vectors whose spare capacity must be
 /// retained for byte-budget accounting) spill behind a thin `Box<Vec<_>>`,
-/// keeping `size_of::<SmallLevels>() == 16` and `size_of::<ExprNode>() == 32`.
+/// keeping `size_of::<SmallLevels>() == 16` and `size_of::<ExprNode>() <= 32`
+/// (32B on 64-bit, 24B on 32-bit/wasm32).
 #[derive(Clone)]
 pub struct SmallLevels(SmallLevelsRepr);
 
@@ -333,7 +334,7 @@ enum SmallLevelsRepr {
         len: u8,
         elems: [LevelId; 3],
     },
-    /// Thin 8-byte pointer so `SmallLevels` stays 16 bytes and `ExprNode` stays 32 bytes.
+    /// Thin pointer so `SmallLevels` stays 16 bytes and `ExprNode` stays <= 32 bytes.
     #[allow(clippy::box_collection)]
     Heap(Box<Vec<LevelId>>),
 }
@@ -605,7 +606,7 @@ enum SmallLimbsRepr {
         len: u8,
         limb: u64,
     },
-    /// Thin 8-byte pointer so `SmallLimbs` stays 16 bytes and `ExprNode` stays 32 bytes.
+    /// Thin pointer so `SmallLimbs` stays 16 bytes and `ExprNode` stays <= 32 bytes.
     #[allow(clippy::box_collection)]
     Heap(Box<Vec<u64>>),
 }
@@ -885,7 +886,11 @@ pub enum ExprNode {
 
 const _: () = assert!(std::mem::size_of::<SmallLevels>() == 16);
 const _: () = assert!(std::mem::size_of::<SmallLimbs>() == 16);
+const _: () = assert!(std::mem::size_of::<ExprNode>() <= 32);
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<ExprNode>() == 32);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<ExprNode>() == 24);
 
 impl ExprNode {
     /// Structural node equality ignoring binder names, binder styles, let
