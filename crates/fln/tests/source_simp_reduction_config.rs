@@ -42,12 +42,14 @@ theorem reductionControl (f : Nat → Nat) (x y : Nat) (h : f x = y) :
 
 #[test]
 fn iota_controls_normalization_and_matching() {
+    // Annotate the minor's domain: beta remains enabled and would otherwise
+    // normalize the inferred `(fun _ => Nat) n` domain independently of iota.
     checked(
         r#"
 theorem reductionControl (f : Nat → Nat) (x y : Nat) (h : f x = y) :
-    f (Nat.rec (motive := fun _ => Nat) x (fun _ r => r) 0) = y := by
+    f (Nat.rec (motive := fun _ => Nat) x (fun (_ : Nat) (r : Nat) => r) Nat.zero) = y := by
   simp -iota -failIfUnchanged only [h]
-  guard_target =ₛ f (Nat.rec (motive := fun _ => Nat) x (fun _ r => r) 0) = y
+  guard_target =ₛ f (Nat.rec (motive := fun _ => Nat) x (fun (_ : Nat) (r : Nat) => r) Nat.zero) = y
   fail_if_success simp -iota only [h]
   simp only [h]
 "#,
@@ -160,6 +162,49 @@ theorem explicitUnfolding (f : Nat → Nat) (x y : Nat) (h : f x = y) :
   simp -beta only [configuredIdentity, h]
 theorem ruleElaboration (f : Nat → Nat) (x y : Nat) (h : f x = y) : f x = y := by
   simp -beta only [(show (fun p : Prop => p) (f x = y) from h)]
+"#,
+    );
+}
+
+#[test]
+fn global_index_keys_and_local_proof_keys_follow_their_distinct_configurations() {
+    checked(include_str!("source_simp_index_config.lean"));
+}
+
+#[test]
+fn named_projection_receiver_cannot_bypass_disabled_beta() {
+    checked(
+        r#"
+structure ReductionCell where
+  value : Nat
+
+theorem projectionControl (n m : Nat) (h : n = m) :
+    ((fun c : ReductionCell => c) (ReductionCell.mk n)).value = m := by
+  dsimp -beta -failIfUnchanged only
+  guard_target =ₛ ((fun c : ReductionCell => c) (ReductionCell.mk n)).value = m
+  fail_if_success dsimp -beta only
+  dsimp only
+  guard_target =ₛ n = m
+  exact h
+"#,
+    );
+}
+
+#[test]
+fn custom_dischargers_use_ordinary_reduction_while_matching_keeps_its_configuration() {
+    checked(
+        r#"
+theorem dischargerReductionScope
+    (P : Prop) (h : (fun p : Prop => p) P)
+    (a b : Nat) (step : P → a = b) : a = b := by
+  simp -beta (disch := assumption) only [step]
+
+theorem dischargerMatchingScope
+    (P : Prop) (h : (fun p : Prop => p) P)
+    (f : Nat → Nat) (x y : Nat) (step : P → f x = y) :
+    f ((fun z => z) x) = y := by
+  fail_if_success simp -beta (disch := assumption) only [step]
+  simp (disch := assumption) only [step]
 "#,
     );
 }

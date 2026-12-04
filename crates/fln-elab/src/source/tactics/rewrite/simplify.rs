@@ -12,6 +12,7 @@ mod conditional;
 mod config;
 mod decide;
 mod dsimp;
+mod index_config;
 mod locations;
 mod simpa;
 mod simproc;
@@ -1622,6 +1623,11 @@ impl Context {
             {
                 continue;
             }
+            if self.simp_uses_global_index(&selected.value)?
+                && !self.simp_global_index_proves(&reduced, target, rule.reverse())?
+            {
+                continue;
+            }
             let Some(universe) = self.known_type(&type_)? else {
                 continue;
             };
@@ -1711,6 +1717,10 @@ impl Context {
             return Err(failure(SourceInferenceError::ResourceLimit));
         }
         let mut trial = Box::new(self.rewrite_trial());
+        // The pin scopes `withSimpMetaConfig` to theorem matching, then runs
+        // user dischargers with ordinary elaboration and tactic reduction.
+        trial.simp_reductions = None;
+        trial.simp_active_reductions = None;
         trial.simp_discharge_depth += 1;
         trial.attempt_depth += 1;
         trial.start_simp_discharge_scope();
@@ -2680,6 +2690,22 @@ fn simp_key_arguments(
     args: &[&Expr],
     level: usize,
 ) -> Vec<SimpArgKey> {
+    simp_key_argument_visibility(env, head, args)
+        .into_iter()
+        .zip(args)
+        .map(|(keyed, arg)| {
+            if keyed {
+                simp_rule_arg_key(env, table, arg, level)
+            } else {
+                SimpArgKey::Any
+            }
+        })
+        .collect()
+}
+
+/// Keep ignored proof, instance and non-type implicit arguments out of both
+/// the cached key and the configuration-sensitive retrieval check.
+fn simp_key_argument_visibility(env: &Environment, head: &Name, args: &[&Expr]) -> Vec<bool> {
     let Some(info) = env.find(head) else {
         return Vec::new();
     };
@@ -2703,11 +2729,7 @@ fn simp_key_arguments(
                         !simp_key_arg_is_proof(env, binder_type, &binders, args, args[keys.len()])
                     }
                 };
-                keys.push(if keyed {
-                    simp_rule_arg_key(env, table, args[keys.len()], level)
-                } else {
-                    SimpArgKey::Any
-                });
+                keys.push(keyed);
                 binders.push(binder_type);
                 type_ = body;
             }
@@ -3958,6 +3980,63 @@ mod tests {
             assert_eq!(context.txn.budget.current_rec_depth, 0);
             assert_eq!(context.simp_discharge_depth, 0);
             assert!(context.txn.budget.heartbeats_consumed > before);
+        }
+    }
+
+    #[test]
+    fn custom_dischargers_use_ordinary_reduction_without_changing_simp_policy() {
+        let (mut initial, _, _) = discharger_context();
+        let target = Expr::fvar(FVarId(n("Q")));
+        initial.txn.lctx.add_param(
+            FVarId(n("Q")),
+            n("Q"),
+            Expr::sort(Level::zero()),
+            BinderInfo::Default,
+        );
+        let wrapped = Expr::app(
+            Expr::lam(
+                Name::anonymous(),
+                Expr::sort(Level::zero()),
+                Expr::bvar(0).unwrap(),
+                BinderInfo::Default,
+            ),
+            target.clone(),
+        );
+        initial.txn.lctx.add_param(
+            FVarId(n("wrapped")),
+            n("wrapped"),
+            wrapped.clone(),
+            BinderInfo::Default,
+        );
+        let policy = crate::source::reduce::SimpReductionConfig {
+            beta: false,
+            ..Default::default()
+        };
+        initial.simp_reductions = Some(policy);
+        initial.simp_active_reductions = Some(policy);
+        assert!(!initial.proof_types_match(&wrapped, &target).unwrap());
+        for (tactic, expected) in [
+            ("assumption", Some(Expr::fvar(FVarId(n("wrapped"))))),
+            ("assumption; fail", None),
+        ] {
+            let parsed = fln_parse::parse_definition(
+                format!("theorem t : True := by simp (discharger := {tactic}) only").as_bytes(),
+            )
+            .unwrap();
+            let mut context = initial.clone();
+            let result = context
+                .simp_tactic_discharge(discharger_body(&parsed), &target)
+                .unwrap();
+            assert_eq!(result, expected, "{tactic}");
+            assert_eq!(context.simp_reductions, Some(policy));
+            assert_eq!(context.simp_active_reductions, Some(policy));
+            assert_eq!(context.txn.mvars, initial.txn.mvars);
+            assert_eq!(context.txn.lctx, initial.txn.lctx);
+            if expected.is_none() {
+                assert_eq!(context.next, initial.next);
+            }
+            assert_eq!(context.txn.budget.current_rec_depth, 0);
+            assert!(!context.proof_types_match(&wrapped, &target).unwrap());
         }
     }
 

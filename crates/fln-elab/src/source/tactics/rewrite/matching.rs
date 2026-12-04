@@ -741,6 +741,7 @@ impl Context {
         selected_rules: &[SimpRule<'_>],
         occurrences: Occurrences<'_>,
     ) -> Result<Option<RewriteMatch>, NatDefinitionElabError> {
+        let global_index = inside_out && self.simp_uses_global_index(&rule.value)?;
         let root_only = matches!(
             occurrences,
             Occurrences::Root | Occurrences::PreRoot | Occurrences::RootDeferred
@@ -1077,6 +1078,9 @@ impl Context {
             let mut trial = template.rewrite_trial();
             trial.txn.budget = self.txn.budget.clone();
             let attempt = (|| {
+                if global_index && !trial.simp_global_index_admits(&pattern, term)? {
+                    return Ok(None);
+                }
                 let matched = if reflexive {
                     // The pattern selects `l = l` (or `l ↔ l`); whether `r` is `l` is the pin's
                     // reducible test alone, which instances-transparency selection would widen.

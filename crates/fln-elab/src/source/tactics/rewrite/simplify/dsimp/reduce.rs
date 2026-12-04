@@ -502,11 +502,9 @@ impl Context {
                 // alone at the pin and rewrote it to `x.add y` here, then claimed progress.
                 && !self.instance_registry()?.is_class(&projection.structure)
             {
-                let receiver = self.whnf_with_transparency(
-                    receiver,
-                    UnificationTransparency::Instances,
-                    false,
-                )?;
+                let receiver = self.with_simp_reduction_config(|this| {
+                    this.whnf_with_transparency(receiver, UnificationTransparency::Instances, false)
+                })?;
                 let (receiver_head, mut receiver_args) = self.dsimp_spine(&receiver)?;
                 receiver_args.reverse();
                 if let Some(field) = crate::records::constructor_field(

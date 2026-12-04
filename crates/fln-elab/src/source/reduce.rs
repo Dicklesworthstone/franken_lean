@@ -191,9 +191,16 @@ impl Context {
                             && !non_dep
                             && matches!(body.node(), ExprNode::BVar { idx: 0 }) =>
                     {
+                        let ascription = decl_name.is_anonymous()
+                            && !non_dep
+                            && matches!(body.node(), ExprNode::BVar { idx: 0 });
                         changed = true;
                         head = self.substitute(body, value)?;
-                        exposed_arguments = arguments.len();
+                        // Erasing source scaffolding must not turn a direct
+                        // lambda application into a beta-exempt let reduction.
+                        if !ascription {
+                            exposed_arguments = arguments.len();
+                        }
                     }
                     ExprNode::Lam { body, .. }
                         if !arguments.is_empty()
@@ -1514,6 +1521,66 @@ mod tests {
         assert_eq!(context.txn.mvars, metavariables);
         assert_eq!(context.txn.universes, universes);
         assert_eq!(context.txn.env, env);
+    }
+
+    #[test]
+    fn source_ascriptions_do_not_enable_disabled_beta_reduction() {
+        let env = environment();
+        let mut ctx = Context::new(&env, Budget::DEFAULT);
+        let identity = Expr::lam(
+            Name::anonymous(),
+            bool_(),
+            Expr::bvar(0).unwrap(),
+            BinderInfo::Default,
+        );
+        let function_type =
+            Expr::forall_e(Name::anonymous(), bool_(), bool_(), BinderInfo::Default);
+        let ascription = Expr::let_e(
+            Name::anonymous(),
+            function_type.clone(),
+            identity.clone(),
+            Expr::bvar(0).unwrap(),
+            false,
+        );
+        let input = Expr::app(ascription.clone(), truth());
+        ctx.simp_reductions = Some(SimpReductionConfig {
+            beta: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            ctx.with_simp_reduction_config(|this| {
+                this.whnf_with_transparency(&input, UnificationTransparency::None, false)
+            })
+            .unwrap(),
+            Expr::app(identity, truth())
+        );
+        // A genuine let still exposes a function, including through an erased
+        // annotation. Preserve that step's permission to consume its arguments.
+        let named_let = Expr::app(
+            Expr::let_e(
+                Name::from_components(["function"]),
+                function_type,
+                ascription,
+                Expr::bvar(0).unwrap(),
+                false,
+            ),
+            truth(),
+        );
+        assert_eq!(
+            ctx.with_simp_reduction_config(|this| {
+                this.whnf_with_transparency(&named_let, UnificationTransparency::None, false)
+            })
+            .unwrap(),
+            truth()
+        );
+        ctx.simp_reductions = Some(SimpReductionConfig::default());
+        assert_eq!(
+            ctx.with_simp_reduction_config(|this| {
+                this.whnf_with_transparency(&input, UnificationTransparency::None, false)
+            })
+            .unwrap(),
+            truth()
+        );
     }
 
     #[test]

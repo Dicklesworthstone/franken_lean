@@ -6,6 +6,32 @@ fn context() -> Context {
     let env = crate::seed::bootstrap_nat_environment(budget).unwrap();
     Context::new(&env, budget)
 }
+fn context_with_nat_recursor() -> Context {
+    use fln_core::outcome::Outcome;
+    use fln_env::environment::{DeclarationBudget, Environment};
+    use fln_env::pmap::CollisionBudget;
+    use fln_kernel::capability::{Published, admit};
+    use fln_kernel::council::{Council, CouncilOutcome, convene};
+
+    let budget = Budget::for_stack_bytes(2 * 1024 * 1024);
+    let env = Environment::new();
+    let Outcome::Complete(admitted) =
+        admit(&env, crate::seed::nat_inductive_seed_declaration(), budget)
+    else {
+        panic!("Nat recursor fixture admission did not complete");
+    };
+    let CouncilOutcome::Agreed(checked) = convene(&Council::nobody_was_asked(), admitted) else {
+        panic!("Nat recursor fixture was rejected");
+    };
+    let Outcome::Complete(Published::BlockCommitted(publication)) = checked.publish(
+        DeclarationBudget::default(),
+        CollisionBudget::default(),
+        None,
+    ) else {
+        panic!("Nat recursor fixture publication did not complete");
+    };
+    Context::new(&publication.environment, budget)
+}
 fn local(context: &mut Context, text: &str, type_: Expr) -> Expr {
     let name = Name::from_components([text]);
     let id = FVarId(name.clone());
@@ -91,7 +117,7 @@ fn zeta_unused_is_independent_of_used_let_substitution() {
 
 #[test]
 fn iota_configuration_keeps_a_constructor_recursor_application() {
-    let mut ctx = context();
+    let mut ctx = context_with_nat_recursor();
     let x = local(&mut ctx, "n", nat_const());
     let recursor = app(
         Expr::const_(Name::from_components(["Nat", "rec"]), vec![Level::one()]),
@@ -153,7 +179,7 @@ fn simp_matching_honors_reduction_flags_without_restricting_ordinary_inference()
 
 #[test]
 fn iota_does_not_enable_beta_for_a_new_application_in_the_selected_minor() {
-    let mut ctx = context();
+    let mut ctx = context_with_nat_recursor();
     let x = local(&mut ctx, "n", nat_const());
     let application = Expr::app(lambda(nat_const(), Expr::bvar(0).unwrap()), x.clone());
     let recursor = app(
