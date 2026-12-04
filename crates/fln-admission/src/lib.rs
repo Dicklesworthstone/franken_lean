@@ -211,7 +211,13 @@ pub enum IndependentReading {
 /// `fln-rt` or `fln-kernel` function the linker keeps reachable from here.
 pub fn independent_reading(parts: &[&[u8]], limits: OleanDecodeLimits) -> IndependentReading {
     match fln_checker::olean::read_constants(parts, limits.declarations.max_objects) {
-        Ok(reading) => independent_constant_digests(reading),
+        Ok(reading) => IndependentReading::Read(
+            reading
+                .constants
+                .iter()
+                .map(|constant| (constant.name().clone(), constant.reading_digest()))
+                .collect(),
+        ),
         Err(error) => IndependentReading::Unread(error.to_string()),
     }
 }
@@ -897,13 +903,10 @@ fn decode_olean_artifact_with(
     })
 }
 
-/// The direct imports of one `.olean`, read from its exported part without
-/// decoding its declarations: enough to compute an import closure before
-/// deciding which artifacts to read in full.
-pub fn olean_module_imports(
+fn olean_module_header_info(
     artifact: &[u8],
     limits: OleanDecodeLimits,
-) -> Result<Vec<Name>, OleanDecodeError> {
+) -> Result<(bool, Vec<Name>), OleanDecodeError> {
     if artifact.len() > limits.max_bytes {
         return Err(OleanDecodeError::ArtifactTooLarge {
             bytes: artifact.len(),
@@ -913,11 +916,24 @@ pub fn olean_module_imports(
     let view = OleanView::parse(artifact)?;
     require_pinned_header(artifact, None)?;
     let module = view.module_data(limits.module)?;
-    Ok(module
-        .imports
-        .iter()
-        .map(|import| import.module.clone())
-        .collect())
+    Ok((
+        module.is_module,
+        module
+            .imports
+            .iter()
+            .map(|import| import.module.clone())
+            .collect(),
+    ))
+}
+
+/// The direct imports of one `.olean`, read from its exported part without
+/// decoding its declarations: enough to compute an import closure before
+/// deciding which artifacts to read in full.
+pub fn olean_module_imports(
+    artifact: &[u8],
+    limits: OleanDecodeLimits,
+) -> Result<Vec<Name>, OleanDecodeError> {
+    olean_module_header_info(artifact, limits).map(|(_, imports)| imports)
 }
 
 /// Audit and decode one complete module-system `.olean` artifact chain.
@@ -3503,12 +3519,28 @@ fn olean_module_input_imports(
             },
         });
     }
-    olean_module_imports(module.artifact, limits.decode).map_err(|error| {
-        OleanCheckError::ModuleDecode {
+    let (is_module, imports) =
+        olean_module_header_info(module.artifact, limits.decode).map_err(|error| {
+            OleanCheckError::ModuleDecode {
+                module: module.name.clone(),
+                error,
+            }
+        })?;
+    match (is_module, module.server_artifact, module.private_artifact) {
+        (true, Some(_), Some(_)) | (false, None, None) => Ok(imports),
+        (true, server, private) => Err(OleanCheckError::MissingCompanionParts {
+            module: Some(module.name.clone()),
+            missing_server: server.is_none(),
+            missing_private: private.is_none(),
+        }),
+        (false, Some(_), Some(_)) => Err(OleanCheckError::ModuleDecode {
             module: module.name.clone(),
-            error,
-        }
-    })
+            error: OleanDecodeError::UnexpectedCompanionParts,
+        }),
+        (false, _, _) => Err(OleanCheckError::Decode(
+            OleanDecodeError::UnexpectedCompanionParts,
+        )),
+    }
 }
 
 pub fn plan_olean_declarations(
