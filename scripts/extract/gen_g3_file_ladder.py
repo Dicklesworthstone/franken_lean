@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I -S
 """Derive the canonical G3 from-source file ladder from the pinned grammar censuses.
 
 Bead: fln-vokf (acceptance criterion: "The ladder order for z8j.1.12 is derived

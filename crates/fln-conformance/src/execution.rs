@@ -511,8 +511,30 @@ pub fn feature_gated_modules(source: &str) -> Vec<(String, String)> {
     found
 }
 
-/// Every `#[cfg(…)]` attribute naming a feature that [`feature_gated_modules`] does **not**
-/// decide — `all(…)`, `any(…)`, `not(…)`, or any nesting.
+fn contains_cargo_feature_predicate(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let needle = b"feature";
+    let mut offset = 0;
+    while let Some(pos) = line[offset..].find("feature") {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let left_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let right_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+/// Every `#[cfg(…)]` attribute naming a Cargo `feature` that [`feature_gated_modules`] does
+/// **not** decide — `all(…)`, `any(…)`, `not(…)`, or any nesting.
+///
+/// Host/CPU predicates such as `unix` or `target_feature = "avx2"` are not Cargo features and
+/// are deliberately excluded (they depend on the target/host, not manifest `[features]`).
 ///
 /// Measured at `c0f2ace5`: zero in member `src/` trees, so the simple form is exact today. The
 /// one `not(feature = …)` in this workspace sits in an integration test and carries the opposite
@@ -525,7 +547,7 @@ pub fn unmodelled_feature_cfgs(source: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|line| {
             line.starts_with("#[cfg(")
-                && line.contains("feature")
+                && contains_cargo_feature_predicate(line)
                 && !line.starts_with("#[cfg(feature")
         })
         .map(str::to_string)
@@ -1846,10 +1868,12 @@ fn discussion_only() {\n\
             "#[cfg(all(feature = \"combined\", unix))]\npub mod combined;\n",
             "#[cfg(not(feature = \"inverted\"))]\npub mod inverted;\n",
             "#[cfg(any(feature = \"either\", feature = \"or\"))]\npub mod either;\n",
+            "#[cfg(all(target_feature = \"avx2\", feature = \"simd\"))]\npub mod combined_simd;\n",
+            "#[cfg(target_feature = \"avx2\")]\nfn avx2_only() {}\n",
             "#[cfg(unix)]\npub mod host_only;\n",
         );
         let unmodelled = unmodelled_feature_cfgs(source);
-        for shape in ["combined", "inverted", "either"] {
+        for shape in ["combined", "inverted", "either", "simd"] {
             assert!(
                 unmodelled.iter().any(|attribute| attribute.contains(shape)),
                 "{shape} must be refused rather than guessed: {unmodelled:?}"
@@ -1862,12 +1886,13 @@ fn discussion_only() {\n\
                 .any(|attribute| attribute.contains("\"plain\"")),
             "{unmodelled:?}"
         );
-        // A host `#[cfg]` names no feature at all. It IS a property of a run rather than of the
-        // source layout — the half of residue item 4 that stays undecidable.
+        // Host/CPU `#[cfg]` predicates (`unix`, `target_feature`) name no Cargo feature at all.
+        // They are properties of a run/target rather than of the manifest `[features]` layout.
         assert!(
             !unmodelled
                 .iter()
-                .any(|attribute| attribute == "#[cfg(unix)]"),
+                .any(|attribute| attribute == "#[cfg(unix)]"
+                    || attribute == "#[cfg(target_feature = \"avx2\")]"),
             "{unmodelled:?}"
         );
     }

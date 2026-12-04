@@ -6,7 +6,7 @@ schema	fln-reference-g3-ladder/1
 reference	v4.32.0	8c9756b28d64dab099da31a4c09229a9e6a2ef35	tree=15bccb750e9d73cd2a40f488bec389504a87896c
 grammar-census-sha256	06819ed210f9bd970e8fcd84b6d232834c461ca4cc2516f919979ce532a5e3a4
 kind-use-census-sha256	fdd9f51afa2315f24693559c54c5e2d333dfb72e31e5ac0c5f31ec7608ae20f9
-generator-sha256	c05dc179dc9cd63bc461ba7bea86e6c4e84ec5c5c9eb8d9c7e5b74b44c25ea81
+generator-sha256	e580487beb8d058b1046e2a8eb2bb658aa75e13e76cb3a61d63f67da12056984
 count	modules	1077
 count	distinct-kinds	934
 count	max-depth	116

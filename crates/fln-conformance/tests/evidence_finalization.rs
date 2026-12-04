@@ -5726,15 +5726,23 @@ fn the_rch_fuzz_corpus_exclusion_is_still_inert() {
 /// bound to its file. A declared line is cut out before the file is re-scanned, so any OTHER
 /// git mention in the same file is still a miss; and a declaration whose line has moved or
 /// gone is refused as stale.
-const NAMES_GIT_WITHOUT_RUNNING_IT: &[(&str, &str)] = &[(
-    // `fln doctor` reports whether the optional D2 `git` is on PATH by a PATH lookup; it
-    // never spawns it (the probe is `doctor_path_tool`).
-    "crates/fln-cli/src/lib.rs",
-    r#"doctor_path_tool(
+const NAMES_GIT_WITHOUT_RUNNING_IT: &[(&str, &str)] = &[
+    (
+        // `fln doctor` reports whether the optional D2 `git` is on PATH by a PATH lookup; it
+        // never spawns it (the probe is `doctor_path_tool`).
+        "crates/fln-cli/src/lib.rs",
+        r#"doctor_path_tool(
         "git",
         "optional D2 tool for Lake dependency fetching",
     )"#,
-)];
+    ),
+    (
+        // `lake_config_and_actions` parses JSON manifest fixtures containing `"type":"git",`
+        // package entries without spawning `git`.
+        "crates/fln-lake/tests/lake_config_and_actions.rs",
+        r#""type":"git","#,
+    ),
+];
 
 /// The independent spelling: chosen to overlap the primary needle rather than to agree by
 /// construction.

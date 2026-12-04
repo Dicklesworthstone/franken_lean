@@ -40,7 +40,7 @@ else
     done
 fi
 cp -a "$REPO/.beads/issues.jsonl" "$REPO/.beads/config.yaml" "$REPO/.beads/metadata.json" "$TORN/.beads/"
-python3 - "$TORN/.beads/beads.db-shm" <<'PY'
+python3 -I -S - "$TORN/.beads/beads.db-shm" <<'PY'
 import sys
 with open(sys.argv[1], "r+b") as fh:
     fh.write(b"CORRUPT_SHM_HEADER_TORN_RECOVERY_MARKER")
