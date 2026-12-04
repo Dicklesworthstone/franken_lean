@@ -72,6 +72,19 @@ pub struct UnificationBudget {
     pub max_assignments: usize,
     pub max_metavar_depth: u32,
     pub transparency: UnificationTransparency,
+    /// Reduce applications whose original head is a lambda. Applying arguments
+    /// to a function exposed by another reduction remains part of that step.
+    pub beta: bool,
+    /// Reduce admitted recursors and quotient eliminators.
+    pub iota: bool,
+    /// Substitute local `let` expressions, independently of local declarations.
+    pub zeta: bool,
+    /// Include nondependent `have` expressions in zeta reduction.
+    pub zeta_have: bool,
+    /// Discard unused let/have binders even when zeta reduction is disabled.
+    pub zeta_unused: bool,
+    /// Reduce structure projections, including class projection shortcuts.
+    pub proj: bool,
     /// Unfold local let declarations. This is independent of global delta
     /// transparency; automatic `simp` closure leaves these names closed.
     pub zeta_delta: bool,
@@ -95,6 +108,12 @@ impl UnificationBudget {
             max_assignments: 256,
             max_metavar_depth: 0,
             transparency: UnificationTransparency::Abbreviations,
+            beta: true,
+            iota: true,
+            zeta: true,
+            zeta_have: true,
+            zeta_unused: true,
+            proj: true,
             zeta_delta: true,
             proof_irrelevance: true,
             offset_constraints: false,

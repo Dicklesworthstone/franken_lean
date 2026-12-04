@@ -195,6 +195,341 @@ fn beta_zeta_and_metadata_are_reduced_natively() {
 }
 
 #[test]
+fn beta_policy_controls_both_whnf_and_conversion() {
+    // Lean/Meta/WHNF.lean:668-680: a direct lambda application stays closed
+    // when beta is disabled, including when a theorem matcher compares it.
+    let mut txn = transaction();
+    let expression = Expr::app(identity(), numeral(9));
+    let mut restricted = budget();
+    restricted.beta = false;
+    let before = txn.clone();
+    assert_eq!(
+        txn.whnf_with(&expression, &before.lctx, restricted)
+            .unwrap(),
+        expression
+    );
+    assert!(matches!(
+        txn.unify(&expression, &numeral(9), restricted),
+        Err(UnificationError::Deferred(_))
+    ));
+    assert_semantics_unchanged(&txn, &before);
+    txn.unify(&expression, &numeral(9), budget()).unwrap();
+}
+
+#[test]
+fn zeta_policy_distinguishes_used_unused_lets_and_haves() {
+    // The pin's whnfCore independently controls ordinary let substitution,
+    // nondependent have substitution and removal of unused declarations.
+    for nondependent in [false, true] {
+        for zeta in [false, true] {
+            for zeta_have in [false, true] {
+                for zeta_unused in [false, true] {
+                    for used in [false, true] {
+                        let mut txn = transaction();
+                        let expression = Expr::let_e(
+                            name("selected"),
+                            nat(),
+                            numeral(9),
+                            if used { bvar(0) } else { numeral(11) },
+                            nondependent,
+                        );
+                        let mut policy = budget();
+                        policy.zeta = zeta;
+                        policy.zeta_have = zeta_have;
+                        policy.zeta_unused = zeta_unused;
+                        let reduces = zeta && (!nondependent || zeta_have) || !used && zeta_unused;
+                        let value = numeral(if used { 9 } else { 11 });
+                        let expected = if reduces { &value } else { &expression };
+                        let before = txn.clone();
+                        assert_eq!(
+                            &txn.whnf_with(&expression, &before.lctx, policy).unwrap(),
+                            expected,
+                            "nondep={nondependent} used={used} zeta={zeta} \
+                             zetaHave={zeta_have} zetaUnused={zeta_unused}"
+                        );
+                        let comparison = txn.unify(&expression, &value, policy);
+                        if reduces {
+                            comparison.unwrap();
+                        } else {
+                            assert!(matches!(comparison, Err(UnificationError::Deferred(_))));
+                        }
+                        assert_semantics_unchanged(&txn, &before);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn local_let_unfolding_remains_independent_of_expression_zeta() {
+    let mut txn = transaction();
+    let id = FVarId(name("localLet"));
+    txn.lctx
+        .add_let(id.clone(), id.0.clone(), nat(), numeral(9));
+    let expression = Expr::fvar(id);
+    let locals = txn.lctx.clone();
+    let mut policy = budget();
+    policy.zeta = false;
+    policy.zeta_have = false;
+    policy.zeta_unused = false;
+    assert_eq!(
+        txn.whnf_with(&expression, &locals, policy).unwrap(),
+        numeral(9)
+    );
+    policy.zeta = true;
+    policy.zeta_delta = false;
+    assert_eq!(
+        txn.whnf_with(&expression, &locals, policy).unwrap(),
+        expression
+    );
+}
+
+#[test]
+fn disabling_beta_keeps_function_application_during_delta_and_zeta() {
+    use fln_env::constants::{ConstantVal, DefinitionSafety, DefinitionVal, ReducibilityHints};
+    let mut txn = transaction();
+    publish_in(
+        &mut txn,
+        fln_kernel::Declaration::Defn(DefinitionVal {
+            base: ConstantVal {
+                name: name("namedIdentity"),
+                level_params: Vec::new(),
+                type_: pi(nat(), nat()),
+            },
+            value: identity(),
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: vec![name("namedIdentity")],
+        }),
+    );
+    let local_function = Expr::let_e(
+        name("function"),
+        pi(nat(), nat()),
+        identity(),
+        bvar(0),
+        false,
+    );
+    // WHNF deliberately beta-applies a lambda exposed by another reduction,
+    // even though an original lambda application is blocked by the same flag.
+    let mut policy = budget();
+    policy.beta = false;
+    let before = txn.clone();
+    for function in [
+        Expr::const_(name("namedIdentity"), Vec::new()),
+        local_function,
+    ] {
+        let expression = Expr::app(function, numeral(9));
+        assert_eq!(
+            txn.whnf_with(&expression, &before.lctx, policy).unwrap(),
+            numeral(9)
+        );
+        txn.unify(&expression, &numeral(9), policy).unwrap();
+    }
+    assert_semantics_unchanged(&txn, &before);
+}
+
+#[test]
+fn projection_policy_is_independent_of_beta_and_iota() {
+    use fln_elab::lctx::LocalDecl;
+    use fln_elab::records::{RecordBudget, RecordSpec, record_declarations};
+    let mut txn = transaction();
+    let record = RecordSpec {
+        name: name("FunctionBox"),
+        level_params: Vec::new(),
+        parameters: Vec::new(),
+        fields: vec![LocalDecl {
+            id: FVarId(name("function")),
+            user_name: name("function"),
+            type_: pi(nat(), nat()),
+            value: None,
+            binder_info: BinderInfo::Default,
+            index: 0,
+        }],
+        result_level: Level::one(),
+        is_class: false,
+    };
+    let block = record_declarations(&record, RecordBudget::default())
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    publish_in(&mut txn, block);
+    let receiver = Expr::app(
+        Expr::const_(Name::from_components(["FunctionBox", "mk"]), Vec::new()),
+        identity(),
+    );
+    let expression = Expr::app(Expr::proj(name("FunctionBox"), 0, receiver), numeral(9));
+    let before = txn.clone();
+    let mut policy = budget();
+    policy.beta = false;
+    policy.iota = false;
+    assert_eq!(
+        txn.whnf_with(&expression, &before.lctx, policy).unwrap(),
+        numeral(9)
+    );
+    txn.unify(&expression, &numeral(9), policy).unwrap();
+    policy.beta = true;
+    policy.iota = true;
+    policy.proj = false;
+    assert_eq!(
+        txn.whnf_with(&expression, &before.lctx, policy).unwrap(),
+        expression
+    );
+    assert!(matches!(
+        txn.unify(&expression, &numeral(9), policy),
+        Err(UnificationError::Deferred(_))
+    ));
+    assert_semantics_unchanged(&txn, &before);
+}
+
+#[test]
+fn quotient_policy_preserves_a_disabled_iota_or_beta_step() {
+    use fln_env::constants::{ConstantVal, DefinitionSafety, DefinitionVal, ReducibilityHints};
+    let mut txn = inductive_nat_transaction();
+    publish_in(&mut txn, fln_elab::seed::eq_seed_declaration());
+    publish_in(&mut txn, fln_elab::seed::quotient_seed_declaration());
+    let eq = |left: Expr, right: Expr| {
+        [nat(), left, right]
+            .into_iter()
+            .fold(Expr::const_(name("Eq"), vec![Level::one()]), Expr::app)
+    };
+    let lambda = |domain, body| Expr::lam(Name::anonymous(), domain, body, BinderInfo::Default);
+    let relation = lambda(nat(), lambda(nat(), eq(bvar(1), bvar(0))));
+    let respects = lambda(nat(), lambda(nat(), lambda(eq(bvar(1), bvar(0)), bvar(0))));
+    let representative = [nat(), relation.clone(), numeral(9)].into_iter().fold(
+        Expr::const_(Name::from_components(["Quot", "mk"]), vec![Level::one()]),
+        Expr::app,
+    );
+    let expression = [nat(), relation, nat(), identity(), respects, representative]
+        .into_iter()
+        .fold(
+            Expr::const_(
+                Name::from_components(["Quot", "lift"]),
+                vec![Level::one(), Level::one()],
+            ),
+            Expr::app,
+        );
+    // The original quotient application, including its relation proof, must
+    // type-check independently of any erasure performed by the reducer.
+    let computation = fln_kernel::Declaration::Defn(DefinitionVal {
+        base: ConstantVal {
+            name: name("quotientPolicyComputation"),
+            level_params: Vec::new(),
+            type_: eq(expression.clone(), numeral(9)),
+        },
+        value: [nat(), numeral(9)].into_iter().fold(
+            Expr::const_(Name::from_components(["Eq", "refl"]), vec![Level::one()]),
+            Expr::app,
+        ),
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: vec![name("quotientPolicyComputation")],
+    });
+    assert!(matches!(
+        fln_kernel::check(&txn.env, &computation, budget().kernel),
+        Outcome::Complete(Verdict::Accepted { .. })
+    ));
+    let before = txn.clone();
+    let mut policy = budget();
+    policy.iota = false;
+    assert_eq!(
+        txn.whnf_with(&expression, &before.lctx, policy).unwrap(),
+        expression
+    );
+    assert!(matches!(
+        txn.unify(&expression, &numeral(9), policy),
+        Err(UnificationError::Deferred(_))
+    ));
+    policy.iota = true;
+    policy.beta = false;
+    // WHNF.reduceQuotRec builds `f a`; contracting it is a separate beta step.
+    assert_eq!(
+        txn.whnf_with(&expression, &before.lctx, policy).unwrap(),
+        Expr::app(identity(), numeral(9))
+    );
+    assert!(matches!(
+        txn.unify(&expression, &numeral(9), policy),
+        Err(UnificationError::Deferred(_))
+    ));
+    assert_semantics_unchanged(&txn, &before);
+    txn.unify(&expression, &numeral(9), budget()).unwrap();
+}
+
+#[test]
+fn instance_argument_comparison_restores_full_reduction_only_inside_its_scope() {
+    use fln_env::constants::{AxiomVal, ConstantVal};
+    let mut txn = inductive_nat_transaction();
+    for (text, binder_info) in [
+        ("instanceParameter", BinderInfo::InstImplicit),
+        ("explicitParameter", BinderInfo::Default),
+    ] {
+        publish_in(
+            &mut txn,
+            fln_kernel::Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: name(text),
+                    level_params: Vec::new(),
+                    type_: Expr::forall_e(Name::anonymous(), nat(), nat(), binder_info),
+                },
+                is_unsafe: false,
+            }),
+        );
+    }
+    let id = FVarId(name("instanceLocal"));
+    txn.lctx
+        .add_let(id.clone(), id.0.clone(), nat(), numeral(9));
+    let recursor = [
+        Expr::lam(Name::anonymous(), nat(), nat(), BinderInfo::Default),
+        numeral(9),
+        Expr::lam(Name::anonymous(), nat(), identity(), BinderInfo::Default),
+        numeral(0),
+    ]
+    .into_iter()
+    .fold(
+        Expr::const_(Name::from_components(["Nat", "rec"]), vec![Level::one()]),
+        Expr::app,
+    );
+    let mut policy = budget();
+    policy.beta = false;
+    policy.iota = false;
+    policy.zeta = false;
+    policy.zeta_have = false;
+    policy.zeta_unused = false;
+    policy.zeta_delta = false;
+    policy.proj = false;
+    for argument in [
+        Expr::app(identity(), numeral(9)),
+        Expr::let_e(name("usedLet"), nat(), numeral(9), bvar(0), false),
+        Expr::let_e(name("usedHave"), nat(), numeral(9), bvar(0), true),
+        Expr::fvar(id),
+        recursor,
+    ] {
+        let implicit =
+            |value| Expr::app(Expr::const_(name("instanceParameter"), Vec::new()), value);
+        let explicit =
+            |value| Expr::app(Expr::const_(name("explicitParameter"), Vec::new()), value);
+        let before = txn.clone();
+        // The pin's withImplicitConfig forces the reduction rules back on
+        // for instance arguments, while explicit arguments retain the caller's policy.
+        txn.unify(&implicit(argument.clone()), &implicit(numeral(9)), policy)
+            .unwrap();
+        assert!(matches!(
+            txn.unify_many_with(
+                &[
+                    (implicit(argument.clone()), implicit(numeral(9))),
+                    (explicit(argument), explicit(numeral(9))),
+                ],
+                policy,
+                &|| false,
+            ),
+            Err(UnificationError::Deferred(_))
+        ));
+        assert_semantics_unchanged(&txn, &before);
+    }
+}
+
+#[test]
 fn a_later_assignment_unblocks_an_earlier_nonpattern_equation() {
     let mut txn = transaction();
     let f = natural(&mut txn, "f", pi(nat(), nat()));
@@ -1223,6 +1558,37 @@ fn literal_nat_offsets_refute_their_own_base_without_the_compiled_body() {
             assert_semantics_unchanged(&txn, &base);
         }
     }
+}
+
+#[test]
+fn symbolic_nat_smart_unfolding_respects_reductions_but_closed_arithmetic_is_independent() {
+    let mut txn = arithmetic_transaction();
+    let x = local(&mut txn, "configuredNatBase", nat());
+    let symbolic = nat_operation("add", &[x.clone(), numeral(0)]);
+    let closed = nat_operation("add", &[numeral(7), numeral(5)]);
+    let before = txn.clone();
+    for (beta, iota) in [(false, true), (true, false), (false, false)] {
+        let mut policy = default_budget();
+        policy.beta = beta;
+        policy.iota = iota;
+        assert_ne!(
+            txn.whnf_with(&symbolic, &before.lctx, policy).unwrap(),
+            x,
+            "smart unfolding must retain a disabled step: beta={beta}, iota={iota}"
+        );
+        assert_eq!(
+            txn.whnf_with(&closed, &before.lctx, policy).unwrap(),
+            numeral(12),
+            "the pin's closed native arithmetic is independent of beta/iota"
+        );
+        assert_semantics_unchanged(&txn, &before);
+    }
+    assert_eq!(
+        txn.whnf_with(&symbolic, &before.lctx, default_budget())
+            .unwrap(),
+        x
+    );
+    assert_semantics_unchanged(&txn, &before);
 }
 
 #[test]

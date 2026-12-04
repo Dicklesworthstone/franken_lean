@@ -130,7 +130,7 @@ impl Engine<'_> {
                         struct_name,
                         idx,
                         expr,
-                    } => {
+                    } if self.budget.proj => {
                         continuations.push(Continuation::Projection {
                             structure: struct_name.clone(),
                             index: *idx,
@@ -140,13 +140,24 @@ impl Engine<'_> {
                         (head, args, complete) =
                             self.demand(expr.clone(), &mut memo, &mut continuations)?;
                     }
-                    ExprNode::MData { expr, .. } => head = expr.clone(),
-                    ExprNode::LetE { value, body, .. } => {
+                    ExprNode::MData { expr, .. } => {
+                        head = expr.clone();
+                        head = self.apply_exposed_function(head, &mut args)?;
+                    }
+                    ExprNode::LetE {
+                        value,
+                        body,
+                        non_dep,
+                        ..
+                    } if self.budget.zeta && (!non_dep || self.budget.zeta_have)
+                        || self.budget.zeta_unused && !body.has_loose_bvars() =>
+                    {
                         head = if body.has_loose_bvars() {
                             self.substitute(body, value)?
                         } else {
                             body.clone()
                         };
+                        head = self.apply_exposed_function(head, &mut args)?;
                     }
                     ExprNode::App { f, a } => {
                         args.push(a.clone());
@@ -155,6 +166,7 @@ impl Engine<'_> {
                     ExprNode::MVar { id } => {
                         if let Some(value) = self.work.mvars.get_assigned_expr(id) {
                             head = value.clone();
+                            head = self.apply_exposed_function(head, &mut args)?;
                         } else {
                             break;
                         }
@@ -163,11 +175,12 @@ impl Engine<'_> {
                         if let Some(value) = locals.find(id).and_then(|local| local.value.as_ref())
                         {
                             head = value.clone();
+                            head = self.apply_exposed_function(head, &mut args)?;
                         } else {
                             break;
                         }
                     }
-                    ExprNode::Lam { body, .. } if !args.is_empty() => {
+                    ExprNode::Lam { body, .. } if self.budget.beta && !args.is_empty() => {
                         // Every binder the closed arguments reach, in one substitution.
                         let mut values = vec![args.pop().expect("nonempty application spine")];
                         let mut body = body;
@@ -249,9 +262,11 @@ impl Engine<'_> {
                                     &parameters,
                                     levels,
                                 )?;
+                                head = self.apply_exposed_function(head, &mut args)?;
                             }
                             Some(ConstantInfo::Defn(definition))
-                                if self.budget.transparency
+                                if self.budget.proj
+                                    && self.budget.transparency
                                     == UnificationTransparency::Instances
                                     && definition.base.level_params.len() == levels.len()
                                     && (!lazy_outer_delta || !continuations.is_empty()) =>
@@ -292,7 +307,7 @@ impl Engine<'_> {
                                 (head, args, complete) =
                                     self.demand(receiver, &mut memo, &mut continuations)?;
                             }
-                            Some(ConstantInfo::Quot(_)) => {
+                            Some(ConstantInfo::Quot(_)) if self.budget.iota => {
                                 let Some(major) = self.quotient_major_index(&head, args.len())?
                                 else {
                                     break;
@@ -306,7 +321,7 @@ impl Engine<'_> {
                                 (head, args, complete) =
                                     self.demand(value, &mut memo, &mut continuations)?;
                             }
-                            Some(ConstantInfo::Rec(recursor)) => {
+                            Some(ConstantInfo::Rec(recursor)) if self.budget.iota => {
                                 // Iota is independent of delta transparency. Do not
                                 // guess the layout of unsupported recursor families. A
                                 // nested block's recursor has a motive per auxiliary
@@ -509,6 +524,7 @@ impl Engine<'_> {
                         ) {
                             head = field;
                             args = outer;
+                            head = self.apply_exposed_function(head, &mut args)?;
                             continue 'reduce;
                         }
                         head = self.rebuild_application(head, args)?;
@@ -530,6 +546,7 @@ impl Engine<'_> {
                             outer.truncate(outer.len() - projection.parameters - 1);
                             head = field;
                             args = outer;
+                            head = self.apply_exposed_function(head, &mut args)?;
                             continue 'reduce;
                         }
                         head = projection_head;
@@ -621,6 +638,30 @@ impl Engine<'_> {
             .arguments
             .truncate(comparison.arguments.len() - comparison.major - 1);
         Ok((comparison.candidate.result, comparison.arguments, false))
+    }
+
+    /// `whnfCore` applies the arguments of a function exposed by another
+    /// reduction even when raw beta reduction is disabled (pinned
+    /// `Lean/Meta/WHNF.lean`, `whnfCore` and `deltaBetaDefinition`). Only the
+    /// exposed lambda telescope is consumed: a beta redex in its result is
+    /// still governed by the caller's policy.
+    fn apply_exposed_function(
+        &mut self,
+        mut head: Expr,
+        arguments: &mut Vec<Expr>,
+    ) -> Result<Expr, UnificationError> {
+        if self.budget.beta {
+            return Ok(head);
+        }
+        while !arguments.is_empty() {
+            let ExprNode::Lam { body, .. } = head.node() else {
+                break;
+            };
+            self.meter.tick()?;
+            let argument = arguments.pop().expect("nonempty application spine");
+            head = self.substitute(body, &argument)?;
+        }
+        Ok(head)
     }
 
     fn rebuild_application(
@@ -729,7 +770,9 @@ impl Engine<'_> {
             &candidate.parameters,
             &candidate.levels,
         )?;
-        self.rebuild_application(value, candidate.arguments)
+        let mut arguments = candidate.arguments;
+        let value = self.apply_exposed_function(value, &mut arguments)?;
+        self.rebuild_application(value, arguments)
     }
 
     /// The ordinary conversion rung from the pin's `isDefEqDelta` and
