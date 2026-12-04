@@ -598,6 +598,68 @@ impl Context {
         self.unfold_definition_at_spine(term, definition, SelectedUnfolding::Coercion)
     }
 
+    /// `Simp.reduceProjFn?` selects class fields at instances transparency.
+    /// Semireducible fields use `unfoldProjInst?`: the receiver must expose its
+    /// admitted constructor, or the named application stays unchanged. Only
+    /// the receiver receives that transparency; the returned field does not.
+    fn unfold_simp_class_projection(
+        &mut self,
+        term: &Expr,
+        definition: &DefinitionVal,
+        arguments: &[Expr],
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let env = self.txn.env.clone();
+        let Some(projection) =
+            crate::records::projection::class_projection(&env, definition, || self.tick())?
+        else {
+            return Ok(None);
+        };
+        if !self.instance_registry()?.is_class(&projection.structure) {
+            return Ok(None);
+        }
+        let status = crate::reducibility::table(&env)
+            .map_err(|error| {
+                failure(SourceInferenceError::Unification(Box::new(
+                    UnificationError::Reducibility(error),
+                )))
+            })?
+            .status(&definition.base.name);
+        if self
+            .simp_active_reductions
+            .is_some_and(|config| !config.proj)
+            || arguments.len() <= projection.parameters
+            || status == crate::reducibility::Reducibility::Irreducible
+        {
+            return Ok(Some(term.clone()));
+        }
+        // A field already unfoldable at instances transparency takes the
+        // ordinary delta branch of `unfoldDefinition?`, not its conditional
+        // class-projection fallback. Its exposed `.proj` retains simp policy.
+        if status.unfolds_at_instances() {
+            return Ok(None);
+        }
+        let receiver = &arguments[arguments.len() - projection.parameters - 1];
+        let mut receiver =
+            self.reduce_source_head(receiver, UnificationTransparency::Instances, false)?;
+        let mut receiver_arguments = Vec::new();
+        while let ExprNode::App { f, a } = receiver.node() {
+            self.tick()?;
+            receiver_arguments.push(a.clone());
+            receiver = f.clone();
+        }
+        let Some(field) = crate::records::constructor_field(
+            &env,
+            &projection.structure,
+            projection.index,
+            &receiver,
+            &receiver_arguments,
+        ) else {
+            return Ok(Some(term.clone()));
+        };
+        let trailing = arguments[..arguments.len() - projection.parameters - 1].to_vec();
+        Ok(Some(self.rebuild_unfolded_application(field, trailing)?))
+    }
+
     fn unfold_definition_at_spine(
         &mut self,
         term: &Expr,
@@ -619,6 +681,12 @@ impl Context {
         }
         if definition.base.level_params.len() != levels.len() {
             return Err(failure(SourceInferenceError::Scope));
+        }
+        if matches!(mode, SelectedUnfolding::Simp { .. })
+            && let Some(projected) =
+                self.unfold_simp_class_projection(term, definition, &arguments)?
+        {
+            return Ok(projected);
         }
         let (transparency, zeta_delta, endpoint) = match mode {
             SelectedUnfolding::Coercion => (

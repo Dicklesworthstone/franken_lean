@@ -398,15 +398,47 @@ fn closed_numerals_and_custom_instances_keep_their_transparency_and_values() {
         Reducibility::ImplicitReducible,
     );
     env = crate::instances::register_instance(&env, &name("customZero"), 1000).unwrap();
+    let Some(ConstantInfo::Defn(projection)) = env.find(&name("OfNat.ofNat")).cloned() else {
+        panic!("admitted OfNat field must be a definition");
+    };
     let mut ctx = Context::new(&env, limits());
-    for (instance, answer) in [
-        (Expr::app(constant("instOfNatNat"), number(0)), number(7)),
-        (constant("customZero"), number(9)),
+    for (instance, value, answer) in [
+        (
+            Expr::app(constant("instOfNatNat"), number(0)),
+            number(0),
+            number(7),
+        ),
+        (constant("customZero"), number(1), number(9)),
     ] {
         let major = app(
             Expr::const_(name("OfNat.ofNat"), vec![Level::zero()]),
             [constant("Nat"), number(0), instance],
         );
+        assert_eq!(
+            ctx.unfold_simp_definition(&major, &projection, false)
+                .unwrap(),
+            value
+        );
+        ctx.simp_reductions = Some(SimpReductionConfig {
+            proj: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            ctx.unfold_simp_definition(&major, &projection, false)
+                .unwrap(),
+            major
+        );
+        ctx.simp_reductions = Some(SimpReductionConfig {
+            beta: false,
+            ..Default::default()
+        });
+        // Delta still consumes the named instance's own parameters.
+        assert_eq!(
+            ctx.unfold_simp_definition(&major, &projection, false)
+                .unwrap(),
+            value
+        );
+        ctx.simp_reductions = None;
         let input = app(
             Expr::const_(name("Nat.rec"), vec![Level::one()]),
             [
@@ -423,6 +455,44 @@ fn closed_numerals_and_custom_instances_keep_their_transparency_and_values() {
             answer
         );
     }
+
+    let local = FVarId(name("localNumeralDictionary"));
+    ctx.txn.lctx.add_let(
+        local.clone(),
+        local.0.clone(),
+        app(
+            Expr::const_(name("OfNat"), vec![Level::zero()]),
+            [constant("Nat"), number(0)],
+        ),
+        constant("customZero"),
+    );
+    let local_major = app(
+        Expr::const_(name("OfNat.ofNat"), vec![Level::zero()]),
+        [constant("Nat"), number(0), Expr::fvar(local)],
+    );
+    assert_eq!(
+        ctx.unfold_simp_definition(&local_major, &projection, false)
+            .unwrap(),
+        local_major
+    );
+    ctx.simp_reductions = Some(SimpReductionConfig {
+        zeta_delta: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        ctx.unfold_simp_definition(&local_major, &projection, false)
+            .unwrap(),
+        number(1)
+    );
+    let partial = app(
+        Expr::const_(name("OfNat.ofNat"), vec![Level::zero()]),
+        [constant("Nat"), number(0)],
+    );
+    assert_eq!(
+        ctx.unfold_simp_definition(&partial, &projection, true)
+            .unwrap(),
+        partial
+    );
 }
 
 #[test]

@@ -21,7 +21,13 @@ const ACCEPTED: &[(&str, &str)] = &[
     ),
     (
         "iota_controls_normalization_and_matching",
-        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f (Nat.rec (motive := fun _ => Nat) x (fun _ r => r) 0) = y := by\n  fail_if_success simp -iota only [h]\n  simp only [h]\n",
+        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f (Nat.rec (motive := fun _ => Nat) x (fun (_ : Nat) (r : Nat) => r) Nat.zero) = y := by\n  fail_if_success simp -iota only [h]\n  simp only [h]\n",
+    ),
+    // `reduceRec` demands full reducible WHNF for its major; it does not
+    // enable global head delta for simp or the selected branch.
+    (
+        "constructor_demands_unfold_reducible_aliases",
+        "abbrev demandedFlag : Bool := Bool.true\nabbrev keptValue (n : Nat) : Nat := n\nexample (f : Nat → Nat) (x y z : Nat) (h : f z = y) : f (Bool.rec (motive := fun _ => Nat) x z demandedFlag) = y := by\n  simp only [h]\nexample (f : Nat → Nat) (x y z : Nat) (h : f (keptValue z) = y) : f (Bool.rec (motive := fun _ => Nat) x (keptValue z) demandedFlag) = y := by\n  dsimp only\n  guard_target =ₛ f (keptValue z) = y\n  exact h\n",
     ),
     (
         "zeta_controls_normalization_and_matching",
@@ -45,7 +51,7 @@ const ACCEPTED: &[(&str, &str)] = &[
     ),
     (
         "dsimp_iota_is_scoped_to_one_call",
-        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f (Nat.rec (motive := fun _ => Nat) x (fun _ r => r) 0) = y := by\n  fail_if_success dsimp -iota only\n  dsimp only\n  exact h\n",
+        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f (Nat.rec (motive := fun _ => Nat) x (fun (_ : Nat) (r : Nat) => r) Nat.zero) = y := by\n  fail_if_success dsimp -iota only\n  dsimp only\n  exact h\n",
     ),
     (
         "dsimp_retains_have_but_simplifies_its_value_and_body",

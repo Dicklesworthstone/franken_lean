@@ -57,6 +57,110 @@ theorem reductionControl (f : Nat → Nat) (x y : Nat) (h : f x = y) :
 }
 
 #[test]
+fn constructor_demands_unfold_reducible_aliases_in_simp_and_dsimp() {
+    // Also accepted by the exact 4.32.0 oracle: the major uses reducible WHNF,
+    // but the selected branch returns to simp's no-head-delta policy.
+    checked(
+        r#"
+abbrev demandedFlag : Bool := Bool.true
+abbrev keptValue (n : Nat) : Nat := n
+
+theorem demandedSimp (f : Nat → Nat) (x y z : Nat) (h : f z = y) :
+    f (Bool.rec (motive := fun _ => Nat) x z demandedFlag) = y := by
+  simp only [h]
+
+theorem demandedDsimp (f : Nat → Nat) (x y z : Nat) (h : f (keptValue z) = y) :
+    f (Bool.rec (motive := fun _ => Nat) x (keptValue z) demandedFlag) = y := by
+  dsimp only
+  guard_target =ₛ f (keptValue z) = y
+  exact h
+
+theorem demandedIotaControl (f : Nat → Nat) (x y z : Nat) (h : f z = y) :
+    f (Bool.rec (motive := fun _ => Nat) x z demandedFlag) = y := by
+  fail_if_success dsimp -iota only
+  dsimp only
+  exact h
+"#,
+    );
+}
+
+#[test]
+fn constructor_demands_preserve_ordinary_definitions_and_neutral_majors() {
+    checked(
+        r#"
+def ordinaryFlag : Bool := Bool.true
+abbrev flagIdentity (b : Bool) : Bool := b
+
+theorem demandedOpacity (f : Nat → Nat) (x y z : Nat) (h : f z = y) :
+    f (Bool.rec (motive := fun _ => Nat) x z ordinaryFlag) = y := by
+  fail_if_success simp only [h]
+  simp only [ordinaryFlag, h]
+
+theorem demandedNeutral (f : Nat → Nat) (x y z : Nat) (b : Bool)
+    (h : f (Bool.rec (motive := fun _ => Nat) x z (flagIdentity b)) = y) :
+    f (Bool.rec (motive := fun _ => Nat) x z (flagIdentity b)) = y := by
+  dsimp -failIfUnchanged only
+  guard_target =ₛ f (Bool.rec (motive := fun _ => Nat) x z (flagIdentity b)) = y
+  exact h
+"#,
+    );
+}
+
+#[test]
+fn overloaded_numeral_majors_keep_class_projection_transparency() {
+    // At the pin a bare `0` keeps its semireducible OfNat projection; unlike
+    // Nat.zero it does not expose a constructor until that field is selected.
+    checked(
+        r#"
+theorem ordinaryNumeralMajor (f : Nat → Nat) (x y : Nat) (h : f x = y) :
+    f (Nat.rec (motive := fun _ => Nat) x (fun (_ : Nat) (r : Nat) => r) 0) = y := by
+  fail_if_success simp only [h]
+  simp -failIfUnchanged only
+  guard_target =ₛ f (Nat.rec (motive := fun _ => Nat) x (fun (_ : Nat) (r : Nat) => r) 0) = y
+  simp only [OfNat.ofNat, h]
+"#,
+    );
+}
+
+#[test]
+fn selected_class_fields_reduce_instance_receivers_with_scoped_controls() {
+    checked(
+        r#"
+class DemandPicker where
+  pick : Nat → Nat
+
+instance demandPicker : DemandPicker where
+  pick := fun n => n
+
+def hiddenPicker : DemandPicker := demandPicker
+abbrev keptArgument (n : Nat) : Nat := n
+
+theorem selectedClassProjection (f : Nat → Nat) (x y : Nat)
+    (h : f (keptArgument x) = y) : f (DemandPicker.pick (keptArgument x)) = y := by
+  dsimp -beta only [DemandPicker.pick]
+  guard_target =ₛ f (keptArgument x) = y
+  exact h
+
+theorem hiddenClassReceiver (f : Nat → Nat) (x y : Nat) (h : f x = y) :
+    f (@DemandPicker.pick hiddenPicker x) = y := by
+  fail_if_success dsimp only [DemandPicker.pick]
+  guard_target =ₛ f (@DemandPicker.pick hiddenPicker x) = y
+  exact h
+
+theorem classReceiverBetaControl (f : Nat → Nat) (x y : Nat) (h : f x = y) :
+    f (@DemandPicker.pick ((fun d : DemandPicker => d) demandPicker) x) = y := by
+  fail_if_success dsimp -beta only [DemandPicker.pick]
+  dsimp only [DemandPicker.pick]
+  exact h
+
+theorem selectedClassSimpWithoutBeta (f : Nat → Nat) (x y : Nat)
+    (h : f (keptArgument x) = y) : f (DemandPicker.pick (keptArgument x)) = y := by
+  simp -beta only [DemandPicker.pick, h]
+"#,
+    );
+}
+
+#[test]
 fn zeta_controls_matching_and_retains_used_have_bindings() {
     checked(
         r#"

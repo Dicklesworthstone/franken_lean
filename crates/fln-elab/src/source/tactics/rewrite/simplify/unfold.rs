@@ -337,28 +337,39 @@ impl Context {
         root: &Expr,
         selection: Option<&Selection>,
     ) -> Result<Expr, NatDefinitionElabError> {
-        let mut done: HashMap<usize, Expr> = HashMap::new();
-        let mut work = vec![(root, false)];
-        while let Some((term, exit)) = work.pop() {
+        // A curried function prefix belongs to its enclosing application.
+        // Unfolding it first can expose a lambda and lose the original
+        // arguments' permission to instantiate a selected definition under
+        // `-beta`. Standalone occurrences still need their own reduction.
+        let mut done: HashMap<(usize, bool), Expr> = HashMap::new();
+        let mut work = vec![(root, false, false)];
+        while let Some((term, exit, function_position)) = work.pop() {
             self.tick()?;
-            let key = term.allocation_identity();
+            let key = (term.allocation_identity(), function_position);
             if done.contains_key(&key) {
                 continue;
             }
             if !exit {
-                work.push((term, true));
-                work.extend(
-                    children(term)
-                        .into_iter()
-                        .rev()
-                        .flatten()
-                        .map(|child| (child, false)),
-                );
+                work.push((term, true, function_position));
+                if let ExprNode::App { f, a } = term.node() {
+                    work.push((a, false, false));
+                    work.push((f, false, true));
+                } else {
+                    work.extend(
+                        children(term)
+                            .into_iter()
+                            .rev()
+                            .flatten()
+                            .map(|child| (child, false, false)),
+                    );
+                }
                 continue;
             }
-            let child = |term: &Expr| done[&term.allocation_identity()].clone();
+            let child = |term: &Expr| done[&(term.allocation_identity(), false)].clone();
             let rebuilt = match term.node() {
-                ExprNode::App { f, a } => Expr::app(child(f), child(a)),
+                ExprNode::App { f, a } => {
+                    Expr::app(done[&(f.allocation_identity(), true)].clone(), child(a))
+                }
                 ExprNode::Lam {
                     binder_name,
                     binder_type,
@@ -407,6 +418,7 @@ impl Context {
                 _ => term.clone(),
             };
             let rebuilt = match selection {
+                _ if function_position => rebuilt,
                 Some(Selection::Global(definition)) if self.unfold_tactic => {
                     self.unfold_selected_definition(&rebuilt, definition)?
                 }
@@ -422,15 +434,25 @@ impl Context {
             // already reduced, and reducing the node again would only strip the annotation. A
             // `borrowed` mark that `Nat.add`'s `@&` binder leaves on a numeral's type then counted
             // as progress where the pin's `simp only` makes none.
-            let normalized = if matches!(rebuilt.node(), ExprNode::MData { .. }) {
-                rebuilt
+            let normalized =
+                if function_position || matches!(rebuilt.node(), ExprNode::MData { .. }) {
+                    rebuilt
+                } else {
+                    self.simp_beta_zeta(&rebuilt)?
+                };
+            // Different occurrence roles must not split an unchanged shared
+            // DAG. Compare with metered pair memoization, then reuse the node.
+            let normalized = if let Some(other) = done.get(&(key.0, !key.1)).cloned()
+                && self.rewrite_same(&normalized, &other)?
+            {
+                other
             } else {
-                self.simp_beta_zeta(&rebuilt)?
+                normalized
             };
             done.insert(key, normalized);
         }
         Ok(done
-            .remove(&root.allocation_identity())
+            .remove(&(root.allocation_identity(), false))
             .expect("selected unfolding finishes the root"))
     }
 
