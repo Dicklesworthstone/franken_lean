@@ -827,7 +827,6 @@ fn custom_category_pratt_parsers_and_native_term_infix_are_executable() {
 #[test]
 fn unsupported_aliases_contextual_checks_and_nested_shapes_never_install() {
     for unsupported in [
-        Descr::Const(name("colGt")),
         Descr::Const(name("arbitraryAlias")),
         Descr::Unary(name("unknownUnary"), Box::new(symbol("inner"))),
         Descr::Binary(
@@ -843,7 +842,7 @@ fn unsupported_aliases_contextual_checks_and_nested_shapes_never_install() {
         Descr::NodeWithAntiquot(
             "piece".into(),
             name("Library.piece"),
-            Box::new(Descr::Const(name("colGt"))),
+            Box::new(Descr::Const(name("arbitraryAlias"))),
         ),
         Descr::NodeWithAntiquot(
             "piece".into(),

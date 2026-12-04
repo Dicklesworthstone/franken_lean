@@ -281,8 +281,16 @@ fn artifact_zero_width_repetitions_refuse_atomically_and_resource_stops_recover(
             file.import_artifact(&ImportedSyntaxModule { entries }),
             Err("artifact parser repeats a nullable production")
         );
-        assert!(parse(&file, "def x := bad! done!").is_err());
-        assert!(parse(&file, "def x := atomic! a b done!").is_err());
+        assert!(!file.grammar().table().contains("bad!"));
+        assert!(!file.grammar().table().contains("atomic!"));
+        assert!(file.export_native().unwrap().is_empty());
+        // `bad!`, `atomic!`, and `done!` are valid Lean identifiers, so Lean
+        // parses them as ordinary term applications when the rejected module
+        // did not install any syntax rules.
+        let bad_parsed = parse(&file, "def x := bad! done!").unwrap();
+        assert!(nodes(&bad_parsed, "Bad.loop").is_empty());
+        let atomic_parsed = parse(&file, "def x := atomic! a b done!").unwrap();
+        assert!(nodes(&atomic_parsed, "Library.atomic").is_empty());
         assert!(parse(&file, "def x := 42").is_ok());
     }
     let mut file = grammar(&[]);
