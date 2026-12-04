@@ -146,8 +146,10 @@ fn simp_matching_honors_reduction_flags_without_restricting_ordinary_inference()
     let mut ctx = context();
     let x = local(&mut ctx, "n", nat_const());
     let redex = Expr::app(lambda(nat_const(), Expr::bvar(0).unwrap()), x.clone());
-    let mut config = crate::source::reduce::SimpReductionConfig::default();
-    config.beta = false;
+    let mut config = crate::source::reduce::SimpReductionConfig {
+        beta: false,
+        ..Default::default()
+    };
     ctx.simp_reductions = Some(config);
     assert_eq!(ctx.simp_beta_zeta(&redex).unwrap(), redex);
     assert!(!ctx.proof_types_match(&redex, &x).unwrap());
@@ -182,19 +184,40 @@ fn iota_does_not_enable_beta_for_a_new_application_in_the_selected_minor() {
     let mut ctx = context_with_nat_recursor();
     let x = local(&mut ctx, "n", nat_const());
     let application = Expr::app(lambda(nat_const(), Expr::bvar(0).unwrap()), x.clone());
+    let motive = lambda(nat_const(), nat_const());
+    let successor = lambda(nat_const(), lambda(nat_const(), Expr::bvar(0).unwrap()));
     let recursor = app(
         Expr::const_(Name::from_components(["Nat", "rec"]), vec![Level::one()]),
         [
-            lambda(nat_const(), nat_const()),
+            motive.clone(),
             application.clone(),
-            lambda(nat_const(), lambda(nat_const(), Expr::bvar(0).unwrap())),
+            successor.clone(),
             Expr::const_(Name::from_components(["Nat", "zero"]), Vec::new()),
         ],
     );
-    let mut config = crate::source::reduce::SimpReductionConfig::default();
-    config.beta = false;
+    let config = crate::source::reduce::SimpReductionConfig {
+        beta: false,
+        ..Default::default()
+    };
     ctx.simp_reductions = Some(config);
-    assert_eq!(ctx.simp_beta_zeta(&recursor).unwrap(), application);
+    // The pin's reduceRec applies the admitted rule with mkAppRange. With
+    // beta disabled, both the rule lambda and its minor's redex remain intact.
+    let reduced = ctx.simp_beta_zeta(&recursor).unwrap();
+    let mut head = &reduced;
+    let mut reversed_arguments = Vec::new();
+    while let ExprNode::App { f, a } = head.node() {
+        reversed_arguments.push(a.clone());
+        head = f;
+    }
+    assert_eq!(reversed_arguments, vec![successor, application, motive]);
+    for _ in 0..3 {
+        let ExprNode::Lam { body, .. } = head.node() else {
+            panic!("iota must retain the rule lambda when beta is disabled");
+        };
+        head = body;
+    }
+    // Nat.rec's zero rule is `fun motive zero succ => zero`.
+    assert_eq!(head, &Expr::bvar(1).unwrap());
     ctx.simp_reductions = None;
     assert_eq!(ctx.simp_beta_zeta(&recursor).unwrap(), x);
 }
@@ -209,8 +232,10 @@ fn unused_let_reduction_waits_for_the_outer_binder_scope() {
         Expr::bvar(1).unwrap(),
         true,
     );
-    let mut config = crate::source::reduce::SimpReductionConfig::default();
-    config.zeta = false;
+    let config = crate::source::reduce::SimpReductionConfig {
+        zeta: false,
+        ..Default::default()
+    };
     ctx.simp_reductions = Some(config);
     // The pin's raw reduceStep only drops a let whose body has no loose variables.
     assert_eq!(ctx.simp_beta_zeta(&raw).unwrap(), raw);
