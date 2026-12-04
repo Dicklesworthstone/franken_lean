@@ -17,7 +17,15 @@ fn main() -> std::process::ExitCode {
             stderr: "fln: serve-lsp does not accept arguments\n".to_owned(),
             exit_code: 2,
         },
-        _ => module_check::dispatch(arguments),
+        _ => {
+            if matches!(
+                arguments.first().and_then(|arg| arg.to_str()),
+                Some("check-source" | "run")
+            ) {
+                fln_cli::enable_cli_process_exit_fast_drop();
+            }
+            module_check::dispatch(arguments)
+        }
     };
     support::write_output(output)
 }

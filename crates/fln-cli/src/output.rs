@@ -3,7 +3,77 @@
 
 use crate::MultiplexerOutput;
 use std::io::Write;
+use std::ops::{Deref, DerefMut};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static CLI_PROCESS_SKIP_EXIT_DROP: AtomicBool = AtomicBool::new(false);
+
+/// Opt into deferring teardown of large in-memory imported `.olean` worlds
+/// until OS process exit (bead `fln-f0ux`, item 5).
+///
+/// Only one-shot CLI entry points (`fln`, `lean`) call this before flushing
+/// stdout/stderr and exiting; library callers, tests, `lake`, and `serve-lsp` /
+/// `--server` leave it disabled so every allocation drops normally.
+pub fn enable_cli_process_exit_fast_drop() {
+    CLI_PROCESS_SKIP_EXIT_DROP.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn cli_process_exit_fast_drop_enabled() -> bool {
+    CLI_PROCESS_SKIP_EXIT_DROP.load(Ordering::Relaxed)
+}
+
+/// Pure-memory wrapper that skips `Drop` on one-shot CLI process exit when
+/// [`enable_cli_process_exit_fast_drop`] is active, letting the OS reclaim the
+/// address space after stdout and stderr have been flushed.
+///
+/// Must only wrap pure in-memory data structures holding no open file handles,
+/// locks, or temporary-file cleanup guards.
+pub(crate) struct CliFastExit<T> {
+    value: Option<T>,
+    skip_drop: bool,
+}
+
+impl<T> CliFastExit<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self::with_skip(value, cli_process_exit_fast_drop_enabled())
+    }
+
+    pub(crate) const fn with_skip(value: T, skip_drop: bool) -> Self {
+        Self {
+            value: Some(value),
+            skip_drop,
+        }
+    }
+}
+
+impl<T> Deref for CliFastExit<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        self.value
+            .as_ref()
+            .expect("CliFastExit value is only taken during Drop")
+    }
+}
+
+impl<T> DerefMut for CliFastExit<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.value
+            .as_mut()
+            .expect("CliFastExit value is only taken during Drop")
+    }
+}
+
+impl<T> Drop for CliFastExit<T> {
+    fn drop(&mut self) {
+        if self.skip_drop
+            && let Some(value) = self.value.take()
+        {
+            std::mem::forget(value);
+        }
+    }
+}
 
 /// Write a completed response and return its process status.
 ///

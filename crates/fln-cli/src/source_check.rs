@@ -572,10 +572,10 @@ pub(super) fn run(
         // Imports are admitted on this thread under the `.olean` depth budget.
         .stack_size(OLEAN_CHECK_KERNEL_STACK_BYTES)
         .spawn(move || {
-            let loaded = match imports::load(&paths, sources, total, max_bytes) {
+            let loaded = crate::output::CliFastExit::new(match imports::load(&paths, sources, total, max_bytes) {
                 Ok(loaded) => loaded,
                 Err(error) => return failed(error.class, &error.detail, error.authority, json, error.exit),
-            };
+            });
             let admission = fln::EngineAdmissionLimits::new(fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES));
             let seed = || match fln::Engine::with_coercion_seed(admission) {
                 Ok(fln::Outcome::Complete(engine)) => Ok(engine),
@@ -601,10 +601,12 @@ pub(super) fn run(
             {
                 return failed(error.class, &error.detail, error.authority, json, error.exit);
             }
-            let (engine, mut olean_base) = match loaded.base_engine(seed, jobs, posture) {
+            let (engine, olean_base) = match loaded.base_engine(seed, jobs, posture) {
                 Ok(base) => base,
                 Err(error) => return failed(error.class, &error.detail, error.authority, json, error.exit),
             };
+            let engine = crate::output::CliFastExit::new(engine);
+            let mut olean_base = crate::output::CliFastExit::new(olean_base);
             let checked = if let Some(inputs) = macro_inputs {
                 inputs.check(&loaded, olean_base.as_mut(), limits)
                     .map(|outcome| outcome.map_complete(|(checked, report)| (checked, Some(report))))
@@ -618,6 +620,7 @@ pub(super) fn run(
                 Ok(fln::Outcome::InternalFault(_)) => return failed("internal-fault", "source check encountered an internal fault", false, json, 4),
                 Err(error) => return failed(error.class, &error.detail, error.authority, json, error.exit),
             };
+            let result = crate::output::CliFastExit::new(result);
             let olean_json = olean_base.as_ref().map_or_else(String::new, |base| base.json());
             let executed = macro_report.as_ref().is_some_and(|report| report.vm_steps != 0);
             let macro_json = macro_report.as_ref().map_or_else(String::new, |report| report.json());
@@ -669,10 +672,10 @@ pub(super) fn run(
                 );
                 format!("Checked {} source commands ({} theorems{axioms}{sorries}) in {} files{base}; K1 and independent checker agreed. {execution}\n", result.commands, result.theorems, result.files)
             };
-            // The process ends with this answer. Tearing down an imported closure
-            // (65,404 declarations for `Init`) node by node took seconds; the
-            // operating system reclaims it at exit in one step.
-            std::mem::forget((engine, olean_base, result, loaded));
+            // When invoked through the one-shot CLI entry point (`fln`), the
+            // `CliFastExit` guards around `engine`, `olean_base`, `result`, and
+            // `loaded` skip node-by-node teardown at process exit while library
+            // and test callers drop them normally.
             MultiplexerOutput::success(stdout)
         });
     match worker {

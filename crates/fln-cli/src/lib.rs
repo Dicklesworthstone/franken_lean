@@ -26,7 +26,7 @@ mod source_evaluation;
 mod source_main;
 mod stdout_capture;
 
-pub use output::write_output;
+pub use output::{enable_cli_process_exit_fast_drop, write_output};
 
 /// Install the binary's once-only panic router before starting workers. JSON
 /// execution workers render caught panics themselves; other threads retain
@@ -12084,6 +12084,20 @@ fn decode_why_trusts_directory(
     root: &Path,
     max_bytes: usize,
 ) -> Result<Vec<DecodedTrustModule>, TrustSurfaceError> {
+    let module_limit = fln::OleanCheckLimits::new(
+        max_bytes,
+        fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
+    )
+    .max_modules;
+    decode_why_trusts_directory_with_limit(target_display, root, max_bytes, module_limit)
+}
+
+fn decode_why_trusts_directory_with_limit(
+    target_display: &str,
+    root: &Path,
+    max_bytes: usize,
+    module_limit: usize,
+) -> Result<Vec<DecodedTrustModule>, TrustSurfaceError> {
     const MAX_PROBE_CACHE: usize = 16;
 
     let entries = index_olean_directory(root).map_err(TrustSurfaceError::Read)?;
@@ -12095,16 +12109,19 @@ fn decode_why_trusts_directory(
         }
     }
 
-    let module_limit = fln::OleanCheckLimits::new(
-        max_bytes,
-        fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
-    )
-    .max_modules;
-
     let mut total_bytes = 0_usize;
+    let mut probed = 0_usize;
     let mut probe_cache: BTreeMap<String, DecodedTrustModule> = BTreeMap::new();
     let mut owner: Option<(String, DecodedTrustModule)> = None;
     for candidate in why_trusts_probe_order(target_display, &by_name) {
+        probed = probed.saturating_add(1);
+        if probed > module_limit {
+            return Err(TrustSurfaceError::Read(BoundedReadFailure::TooLarge {
+                subject: ".olean module count",
+                observed: probed,
+                limit: module_limit,
+            }));
+        }
         let entry = by_name[&candidate];
         let raw = read_olean_module_bytes(entry, &mut total_bytes, max_bytes)
             .map_err(TrustSurfaceError::Read)?;
@@ -12231,7 +12248,7 @@ fn load_trust_modules(
     if metadata.file_type().is_symlink() {
         return Err(BoundedReadFailure::Input {
             subject: "trust-surface root",
-            detail: format!("refusing symlink {} ", path.display()),
+            detail: format!("refusing symlink {}", path.display()),
         });
     }
     if metadata.is_dir() {
@@ -12431,7 +12448,7 @@ fn why_trusts(
         if metadata.file_type().is_symlink() {
             return Err(TrustSurfaceError::Read(BoundedReadFailure::Input {
                 subject: "trust-surface root",
-                detail: format!("refusing symlink {} ", path.display()),
+                detail: format!("refusing symlink {}", path.display()),
             }));
         }
         let decoded = if metadata.is_dir() {
@@ -21603,6 +21620,29 @@ mod tests {
             scan.stderr.contains(&expected_fragment),
             "must report configured limit {limit}, not leftover remainder: {}",
             scan.stderr
+        );
+    }
+
+    #[test]
+    fn why_trusts_probe_loop_enforces_module_limit_before_unbounded_scan() {
+        let dir = unique_scratch_root("why-trusts-module-limit");
+        let empty = empty_olean_fixture(&[]);
+        std::fs::write(dir.join("A.olean"), &empty).expect("write A.olean");
+        std::fs::write(dir.join("B.olean"), &empty).expect("write B.olean");
+
+        let Err(err) = super::decode_why_trusts_directory_with_limit(
+            "NoSuch.Constant",
+            &dir,
+            empty.len() * 16,
+            1,
+        ) else {
+            panic!("probing past module_limit must fail with TooLarge");
+        };
+        assert_eq!(err.class(), "resource");
+        assert_eq!(err.exit_code(), 3);
+        assert!(
+            err.to_string().contains(".olean module count"),
+            "unexpected error: {err}"
         );
     }
 

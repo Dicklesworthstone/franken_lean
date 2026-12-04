@@ -511,6 +511,7 @@ fn run_loaded(
                 Ok(loaded) => loaded,
                 Err(error) => return Some(failure(error, presentation)),
             };
+            let loaded = crate::output::CliFastExit::new(loaded);
             let Inputs::Modules { names, sources } = &loaded.inputs else {
                 return None;
             };
@@ -663,7 +664,7 @@ fn run_loaded(
                 } else {
                     None
                 };
-            let mut base = if cached_receipt.is_some() {
+            let mut base = crate::output::CliFastExit::new(if cached_receipt.is_some() {
                 None
             } else {
                 match loaded.base_engine(
@@ -674,7 +675,7 @@ fn run_loaded(
                     Ok((_, base)) => base,
                     Err(error) => return Some(failure(error, presentation)),
                 }
-            };
+            });
             let mut empty;
             if macro_inputs.is_some()
                 && matches!(&publication, SourcePublication::Flbc { sidecar: Some(_), .. })
@@ -697,7 +698,7 @@ fn run_loaded(
                 }
             };
             let execution = if let Some(prepared) = macro_inputs {
-                let receipt = match &mut base {
+                let receipt = match &mut *base {
                     Some(base) => &mut base.receipt,
                     None => {
                         empty = SourceOleanImport::empty(&fln::KVMap::new());
@@ -755,7 +756,7 @@ fn run_loaded(
             } else if ordinary_lean {
                 let receipt: &SourceOleanImport = match cached_receipt.as_deref() {
                     Some(receipt) => receipt,
-                    None => match &base {
+                    None => match &*base {
                         Some(base) => &base.receipt,
                         None => {
                             empty = SourceOleanImport::empty(&fln::KVMap::new());
@@ -799,7 +800,7 @@ fn run_loaded(
                     ).map_err(execution_failure)
                 }
             } else {
-                let receipt = match &base {
+                let receipt = match &*base {
                     Some(base) => &base.receipt,
                     None => {
                         empty = SourceOleanImport::empty(&fln::KVMap::new());
@@ -811,7 +812,7 @@ fn run_loaded(
                 )
                 .map_err(|error| module_failure(error, presentation, &names[0], &sources[0], &display))
             };
-            let completed = match execution {
+            let completed = crate::output::CliFastExit::new(match execution {
                 Ok(Outcome::Complete(completed)) => completed,
                 Ok(Outcome::Inconclusive(reason)) => return Some(with_observed_prefix(failure(Failure::new(
                     "inconclusive", &format!("source program did not finish: {reason:?}"), false, 3,
@@ -820,7 +821,7 @@ fn run_loaded(
                     "internal-fault", &format!("source program faulted: {fault:?}"), false, 4,
                 ), presentation), observed_prefix)),
                 Err(output) => return Some(with_observed_prefix(output, observed_prefix)),
-            };
+            });
             Some(match presentation {
                 Presentation::Lean => match lean_output(
                     &completed,

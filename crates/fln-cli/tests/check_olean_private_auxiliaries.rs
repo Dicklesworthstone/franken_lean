@@ -1234,26 +1234,30 @@ fn assert_json_private_companion_residual_report(report: &fln_cli::MultiplexerOu
     assert_eq!(
         [
             cli_source_lines
-                .windows(2)
+                .windows(3)
                 .filter(|lines| {
                     lines[0].trim()
-                        == r##""{{\"schema\":{},\"outcome\":\"complete\",\"authority\":true,\"trust\":\"recheck\",","##
+                        == r##""{{\"schema\":{},\"outcome\":\"complete\",\"authority\":{},\"trust\":\"recheck\",","##
                         && lines[1].trim()
+                            == r##""\"policy\":{},\"policySchema\":{},\"attestable\":{},\"g1Eligible\":{},\"checkerPolicy\":{},","##
+                        && lines[2].trim()
                             == r##""\"scope\":\"decoded-declarations\",\"artifactBytes\":{},","##
                 })
                 .count(),
             cli_source_lines
-                .windows(2)
+                .windows(3)
                 .filter(|lines| {
                     lines[0].trim()
-                        == r##""{{\"schema\":{},\"outcome\":\"complete\",\"authority\":true,\"trust\":\"recheck\",","##
+                        == r##""{{\"schema\":{},\"outcome\":\"complete\",\"authority\":{},\"trust\":\"recheck\",","##
                         && lines[1].trim()
+                            == r##""\"policy\":{},\"policySchema\":{},\"attestable\":{},\"g1Eligible\":{},\"checkerPolicy\":{},","##
+                        && lines[2].trim()
                             == r##""\"scope\":\"closed-module-set-declarations\",\"artifactBytes\":{},","##
                 })
                 .count(),
         ],
         [1, 1],
-        "both check-olean JSON render paths keep the complete authority header beside scope",
+        "both check-olean JSON render paths keep the complete authority and policy header beside scope",
     );
     assert_eq!(
         cli_source_lines

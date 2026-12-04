@@ -13,6 +13,7 @@ fn main() -> std::process::ExitCode {
     ) {
         support::serve_lsp()
     } else {
+        fln_cli::enable_cli_process_exit_fast_drop();
         let stdin = std::io::stdin();
         let mut stdin = stdin.lock();
         fln_cli::run_lean_with_input(arguments, &mut stdin)

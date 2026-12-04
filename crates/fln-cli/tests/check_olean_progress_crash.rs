@@ -38,11 +38,12 @@ fn copy_module(lib: &Path, module: &str, to: &Path, as_module: &str, corrupt: bo
     for extension in ["olean", "olean.server", "olean.private"] {
         let mut bytes = std::fs::read(from.with_extension(extension))
             .unwrap_or_else(|error| panic!("read {module}.{extension}: {error}"));
-        if corrupt && extension == "olean" {
-            // The header stays valid; the object region does not decode.
-            let middle = bytes.len() / 2;
-            bytes[middle] ^= 0xFF;
-            bytes[middle + 1] ^= 0xFF;
+        if corrupt && extension == "olean.private" {
+            // The exported `.olean` header and empty import table stay valid so
+            // streaming DAG planning dispatches this independent root concurrently
+            // with position 1, while worker companion decode fails immediately.
+            bytes[0] ^= 0xFF;
+            bytes[1] ^= 0xFF;
         }
         std::fs::write(target.with_extension(extension), bytes)
             .unwrap_or_else(|error| panic!("write {as_module}.{extension}: {error}"));
@@ -57,7 +58,10 @@ fn a_run_killed_with_a_module_in_the_council_keeps_every_settled_row() {
     };
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("check_olean_progress_crash");
     copy_module(&lib, "Init.Prelude", &dir, "Init.Prelude", false);
-    copy_module(&lib, "Init.Coe", &dir, "Zzz.Corrupt", true);
+    // Copy an import-free root (`Init.Prelude`, not `Init.Coe` which imports
+    // `Init.Prelude`) so streaming DAG planning dispatches `Zzz.Corrupt`
+    // concurrently at position 2 rather than waiting for position 1 to decide.
+    copy_module(&lib, "Init.Prelude", &dir, "Zzz.Corrupt", true);
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_fln"))
         .args(["check-olean", "--continue", "--progress", "--jobs", "2"])

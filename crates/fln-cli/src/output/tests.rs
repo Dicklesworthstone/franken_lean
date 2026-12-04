@@ -146,3 +146,41 @@ fn native_stdout_flush_failure_is_not_success_with_empty_cli_output() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(output.stderr.is_empty(), "{:?}", output.stderr);
 }
+
+#[test]
+fn cli_fast_exit_defaults_to_dropping_and_only_skips_drop_when_opted_in() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountDrop(Arc<AtomicUsize>);
+    impl Drop for CountDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    assert!(
+        !super::cli_process_exit_fast_drop_enabled(),
+        "library and test callers must drop imported worlds normally by default"
+    );
+
+    let dropped = Arc::new(AtomicUsize::new(0));
+    {
+        let normal = super::CliFastExit::new(CountDrop(Arc::clone(&dropped)));
+        assert_eq!(normal.0.load(Ordering::Relaxed), 0);
+    }
+    assert_eq!(dropped.load(Ordering::Relaxed), 1);
+
+    let skipped = Arc::new(AtomicUsize::new(0));
+    {
+        let mut fast = super::CliFastExit::with_skip(CountDrop(Arc::clone(&skipped)), true);
+        assert_eq!(fast.0.load(Ordering::Relaxed), 0);
+        // Exercise DerefMut without triggering Drop.
+        let _ = &mut *fast;
+    }
+    assert_eq!(
+        skipped.load(Ordering::Relaxed),
+        0,
+        "opted-in CliFastExit must defer Drop until OS process exit"
+    );
+}
