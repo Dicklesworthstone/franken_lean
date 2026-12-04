@@ -1,7 +1,7 @@
 //! Native recursor equations through ElabTxn, not a model of the solver.
 #![forbid(unsafe_code)]
 
-use fln_core::expr::{BinderInfo, Expr, FVarId, Literal, MVarId, NatLit};
+use fln_core::expr::{BinderInfo, Expr, ExprNode, FVarId, Literal, MVarId, NatLit};
 use fln_core::level::Level;
 use fln_core::name::Name;
 use fln_core::options::KVMap;
@@ -120,6 +120,119 @@ fn both_bool_rules_compute_with_delta_disabled() {
         assert_eq!(report.kernel_checks, 0);
         unchanged(&txn, &before);
     }
+}
+
+#[test]
+fn iota_disabled_does_not_demand_a_recursor_major() {
+    let mut txn = transaction();
+    let major = Expr::app(lam(constant("Bool"), bvar(0)), constant("Bool.true"));
+    let expression = select(major);
+    let before = txn.clone();
+    let mut policy = budget();
+    policy.iota = false;
+    // beta remains enabled, but WHNF must not enter the major of a recursor
+    // whose iota step is disabled (Lean/Meta/WHNF.lean:685-697).
+    assert_eq!(
+        txn.whnf_with(&expression, &before.lctx, policy).unwrap(),
+        expression
+    );
+    assert!(matches!(
+        txn.unify(&expression, &constant("Bool.true"), policy),
+        Err(UnificationError::Deferred(_))
+    ));
+    policy.iota = true;
+    policy.beta = false;
+    // Conversely, iota cannot expose a constructor hidden by disabled beta.
+    assert_eq!(
+        txn.whnf_with(&expression, &before.lctx, policy).unwrap(),
+        expression
+    );
+    assert!(matches!(
+        txn.unify(&expression, &constant("Bool.true"), policy),
+        Err(UnificationError::Deferred(_))
+    ));
+    unchanged(&txn, &before);
+    txn.unify(&expression, &constant("Bool.true"), budget())
+        .unwrap();
+}
+
+#[test]
+fn iota_with_beta_disabled_preserves_the_applied_rule_body() {
+    let mut txn = transaction();
+    let expression = select(constant("Bool.true"));
+    let before = txn.clone();
+    let mut policy = budget();
+    policy.beta = false;
+    // The pin's reduceRec applies the rule with mkAppRange, not betaRev.
+    // Bool.rec's true rule is `(fun motive falseCase trueCase => trueCase)`.
+    let reduced = txn.whnf_with(&expression, &before.lctx, policy).unwrap();
+    let mut head = &reduced;
+    let mut reversed_arguments = Vec::new();
+    while let ExprNode::App { f, a } = head.node() {
+        reversed_arguments.push(a.clone());
+        head = f;
+    }
+    assert_eq!(
+        reversed_arguments,
+        vec![
+            constant("Bool.true"),
+            constant("Bool.false"),
+            lam(constant("Bool"), constant("Bool")),
+        ]
+    );
+    for _ in 0..3 {
+        let ExprNode::Lam { body, .. } = head.node() else {
+            panic!("iota must retain the uncontracted rule lambda when beta is disabled");
+        };
+        head = body;
+    }
+    assert_eq!(head, &bvar(0));
+    assert!(matches!(
+        txn.unify(&expression, &constant("Bool.true"), policy),
+        Err(UnificationError::Deferred(_))
+    ));
+    unchanged(&txn, &before);
+    txn.unify(&expression, &constant("Bool.true"), budget())
+        .unwrap();
+    kernel_bool_conversion(&txn, &expression, &constant("Bool.true"));
+}
+
+#[test]
+fn recursor_major_reduction_obeys_zeta_and_zeta_unused() {
+    let mut txn = transaction();
+    let used = select(Expr::let_e(
+        name("flag"),
+        constant("Bool"),
+        constant("Bool.true"),
+        bvar(0),
+        false,
+    ));
+    let unused = select(Expr::let_e(
+        name("unused"),
+        constant("Bool"),
+        constant("Bool.false"),
+        constant("Bool.true"),
+        false,
+    ));
+    let before = txn.clone();
+    let mut policy = budget();
+    policy.zeta = false;
+    assert_eq!(txn.whnf_with(&used, &before.lctx, policy).unwrap(), used);
+    assert!(matches!(
+        txn.unify(&used, &constant("Bool.true"), policy),
+        Err(UnificationError::Deferred(_))
+    ));
+    assert_eq!(
+        txn.whnf_with(&unused, &before.lctx, policy).unwrap(),
+        constant("Bool.true")
+    );
+    policy.zeta_unused = false;
+    assert_eq!(
+        txn.whnf_with(&unused, &before.lctx, policy).unwrap(),
+        unused
+    );
+    unchanged(&txn, &before);
+    txn.unify(&used, &constant("Bool.true"), budget()).unwrap();
 }
 
 #[test]

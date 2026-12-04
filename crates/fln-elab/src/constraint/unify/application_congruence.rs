@@ -15,6 +15,17 @@ pub(super) enum CongruenceResult {
     Refused { made_assignments: bool },
 }
 
+/// The pin's `withImplicitConfig` restores these reductions when comparing
+/// instance arguments and their types. `zetaUnused` retains the caller's setting.
+fn enable_implicit_reductions(budget: &mut UnificationBudget) {
+    budget.beta = true;
+    budget.iota = true;
+    budget.zeta = true;
+    budget.zeta_have = true;
+    budget.zeta_delta = true;
+    budget.proj = true;
+}
+
 impl Engine<'_> {
     pub(super) fn try_definition_congruence(
         &mut self,
@@ -203,10 +214,11 @@ impl Engine<'_> {
         // checking `[..]` arguments at `Instances` transparency. If `inst_pass`
         // defers (e.g. waiting on a sibling outer equation), `self` keeps those
         // checked assignments and postpones the outer application for replay.
-        let saved_transparency = self.budget.transparency;
+        let saved_budget = self.budget;
         self.budget.transparency = UnificationTransparency::Instances;
+        enable_implicit_reductions(&mut self.budget);
         let inst_result = self.try_congruence_equations(&inst_pass, self.fail_fast, true);
-        self.budget.transparency = saved_transparency;
+        self.budget = saved_budget;
         let outcome = match inst_result? {
             CongruenceResult::Solved => CongruenceResult::Solved,
             CongruenceResult::Refused { made_assignments } => CongruenceResult::Refused {
@@ -351,6 +363,7 @@ impl Engine<'_> {
         let saved_budget = self.budget;
         let mut query_budget = self.budget;
         query_budget.transparency = UnificationTransparency::Instances;
+        enable_implicit_reductions(&mut query_budget);
         query_budget.max_assignments = 0;
 
         let saved_constraints = if self.work.constraints.is_empty() {

@@ -655,6 +655,12 @@ impl Engine<'_> {
         arguments: &[Expr],
         locals: &LocalContext,
     ) -> Result<Option<Expr>, UnificationError> {
+        // This shortcut includes the matcher's beta and iota steps. Closed
+        // arithmetic uses the independent native evaluator, but a symbolic
+        // branch must not bypass the caller's reduction configuration.
+        if !self.budget.beta || !self.budget.iota {
+            return Ok(None);
+        }
         let [second, first] = arguments else {
             return Ok(None);
         };
