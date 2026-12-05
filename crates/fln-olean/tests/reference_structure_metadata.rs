@@ -17,10 +17,20 @@ fn actual_prelude_structure_journal_decodes_exact_parent_interfaces() {
         self, DecodeLimits, StructureEntry, StructureField, StructureParent,
     };
 
-    let library = PathBuf::from(
-        std::env::var_os("FLN_REFERENCE_LIB")
-            .expect("actual pinned artifacts are mandatory; set FLN_REFERENCE_LIB"),
-    );
+    let library = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let tag = include_str!("../../../SUITE.lock")
+                .lines()
+                .find(|line| line.starts_with("reference "))?
+                .split_whitespace()
+                .find_map(|field| field.strip_prefix("tag="))?;
+            let home = std::env::var_os("HOME")?;
+            let path = PathBuf::from(home)
+                .join(format!(".elan/toolchains/leanprover--lean4---{tag}/lib/lean"));
+            path.is_dir().then_some(path)
+        })
+        .expect("actual pinned artifacts are mandatory; set FLN_REFERENCE_LIB or install the SUITE.lock toolchain");
     let path = library.join("Init/Prelude.olean");
     let exported = std::fs::read(&path).expect("actual exported Prelude");
     let server = std::fs::read(path.with_extension("olean.server")).expect("actual server Prelude");
