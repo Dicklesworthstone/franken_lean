@@ -11878,6 +11878,11 @@ enum TrustSurfaceError {
         module: String,
         error: fln::OleanDecodeError,
     },
+    MissingCompanionParts {
+        module: String,
+        missing_server: bool,
+        missing_private: bool,
+    },
     MissingImports {
         module: String,
         missing: Vec<String>,
@@ -11892,7 +11897,7 @@ impl TrustSurfaceError {
         match self {
             Self::Read(error) => error.class(),
             Self::Decode { error, .. } => error.disposition().0,
-            Self::MissingImports { .. } => "decode",
+            Self::MissingCompanionParts { .. } | Self::MissingImports { .. } => "decode",
             Self::DuplicateModule(_) | Self::EmptySet | Self::ConstantNotFound(_) => "input",
         }
     }
@@ -11910,6 +11915,24 @@ impl fmt::Display for TrustSurfaceError {
             Self::Read(error) => error.fmt(formatter),
             Self::Decode { module, error } => {
                 write!(formatter, "module {module}: {error}")
+            }
+            Self::MissingCompanionParts {
+                module,
+                missing_server,
+                missing_private,
+            } => {
+                let mut missing = Vec::new();
+                if *missing_server {
+                    missing.push(".olean.server");
+                }
+                if *missing_private {
+                    missing.push(".olean.private");
+                }
+                write!(
+                    formatter,
+                    "module {module}: missing module-system companion part(s): {}",
+                    missing.join(", ")
+                )
             }
             Self::MissingImports { module, missing } => {
                 let list = missing.join(", ");
@@ -11969,7 +11992,23 @@ fn decode_one_trust_module(
             private,
             fln::OleanDecodeLimits::new(usize::MAX),
         ),
-        _ => fln::decode_olean_artifact(&module.bytes, fln::OleanDecodeLimits::new(usize::MAX)),
+        (server, private) => {
+            let decoded =
+                fln::decode_olean_artifact(&module.bytes, fln::OleanDecodeLimits::new(usize::MAX));
+            match decoded {
+                Ok(decoded) if decoded.module.is_module => {
+                    return Err(TrustSurfaceError::MissingCompanionParts {
+                        module: name,
+                        missing_server: server.is_none(),
+                        missing_private: private.is_none(),
+                    });
+                }
+                Ok(_) if server.is_some() || private.is_some() => {
+                    Err(fln::OleanDecodeError::UnexpectedCompanionParts)
+                }
+                other => other,
+            }
+        }
     };
     let decoded = match decoded {
         Ok(decoded) => decoded,
@@ -21643,6 +21682,61 @@ mod tests {
         assert!(
             err.to_string().contains(".olean module count"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn trust_surface_refuses_incomplete_module_system_and_stray_companion_parts() {
+        let incomplete = repository_path("tribunal/fixtures/c3/Init.BinderNameHint.olean");
+        let why_missing = run([
+            OsString::from("why-trusts"),
+            OsString::from("--json"),
+            OsString::from("Init.BinderNameHint.binderNameHint"),
+            incomplete.clone().into_os_string(),
+        ]);
+        assert_eq!(why_missing.exit_code, 1, "stderr: {}", why_missing.stderr);
+        assert!(
+            why_missing.stderr.contains("\"class\":\"decode\"")
+                && why_missing.stderr.contains(".olean.server")
+                && why_missing.stderr.contains(".olean.private"),
+            "why-trusts must fail closed on missing module-system companions: {}",
+            why_missing.stderr
+        );
+
+        let audit_missing = run([
+            OsString::from("audit"),
+            OsString::from("--tcb"),
+            OsString::from("--json"),
+            incomplete.into_os_string(),
+        ]);
+        assert_eq!(
+            audit_missing.exit_code, 1,
+            "stderr: {}",
+            audit_missing.stderr
+        );
+        assert!(
+            audit_missing.stderr.contains("\"class\":\"decode\"")
+                && audit_missing.stderr.contains(".olean.server")
+                && audit_missing.stderr.contains(".olean.private"),
+            "audit --tcb must fail closed on missing module-system companions: {}",
+            audit_missing.stderr
+        );
+
+        let dir = unique_scratch_root("why-trusts-stray-companion");
+        let empty = empty_olean_fixture(&[]);
+        std::fs::write(dir.join("Legacy.olean"), &empty).expect("write Legacy.olean");
+        std::fs::write(dir.join("Legacy.olean.server"), &empty).expect("write stray server part");
+        let stray = run([
+            OsString::from("audit"),
+            OsString::from("--tcb"),
+            OsString::from("--json"),
+            dir.join("Legacy.olean").into_os_string(),
+        ]);
+        assert_eq!(stray.exit_code, 1, "stderr: {}", stray.stderr);
+        assert!(
+            stray.stderr.contains("\"class\":\"decode\""),
+            "non-module artifact with stray single companion must fail closed: {}",
+            stray.stderr
         );
     }
 
