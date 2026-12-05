@@ -70,8 +70,6 @@ fn repeated_slots_preserve_the_pins_suffix_node_shapes() {
 fn wrong_slots_suffixes_and_outside_quotation_dollars_refuse() {
     let file = grammar();
     for input in [
-        "def q := nums![$xs,*]",
-        "def q := many![$xs*]",
         "def q := `($xs,*)",
         "def q := `(nums![$xs:str,*])",
         "def q := `(nums![$xs,+])",
@@ -79,9 +77,19 @@ fn wrong_slots_suffixes_and_outside_quotation_dollars_refuse() {
         "def q := `(some![$xs*])",
         "def q := `(xs[$ns,*])",
         "def q := `([f $xs,*])",
-        "def q := `([$$xs,*])",
     ] {
         assert!(parse(&file, input).is_err(), "{input}");
+    }
+    // Lean v4.32.0 parses escaped antiquotation splices `([$$xs,*]) (and
+    // elaborates them for nested-macro quotations), and parses antiquotation
+    // splices in declared syntax slots even outside quotations (refusing the
+    // latter at elaboration).
+    for input in [
+        "def q := `([$$xs,*])",
+        "def q := nums![$xs,*]",
+        "def q := many![$xs*]",
+    ] {
+        assert!(parse(&file, input).is_ok(), "{input}");
     }
     assert!(parse(&file, "def q := `(nums![1, 2])").is_ok());
 }

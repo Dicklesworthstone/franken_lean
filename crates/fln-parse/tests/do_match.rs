@@ -103,12 +103,19 @@ fn malformed_or_empty_statement_matches_never_synthesize_a_fallthrough_arm() {
         "def run := do match x with",
         "def run := do { match x with | true => {}; return 42 }",
         "def run := do { match x with | true => { visit } | false => {}; return 42 }",
-        "def run := do { match x with | true => { let y := 7 }; return 42 }",
-        "def run := do { match x with | true => { continue; missing }; return 42 }",
         "def run := do\n    match x with\n    | true =>\n  return 42",
-        "def run := do\n  match x with\n  | true =>\n    visit\n   | false =>\n    fallback",
     ] {
         assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
+    }
+    // Lean v4.32.0 parses terminal `let`, post-`continue` items, and indented
+    // `|` (`checkColGe`) cleanly at parse time and checks them at elaboration.
+    for source in [
+        "def run := do { match x with | true => { let y := 7 }; return 42 }",
+        "def run := do { match x with | true => { continue; missing }; return 42 }",
+        "def run := do\n  match x with\n  | true =>\n    visit\n   | false =>\n    fallback",
+    ] {
+        let parsed = parse_definition(source.as_bytes()).unwrap();
+        assert_eq!(parsed.reconstruct_original(), source.as_bytes());
     }
 }
 
@@ -153,13 +160,15 @@ fn a_single_monadic_discriminant_preserves_its_arrow_and_branches() {
         assert_eq!(count(p.syntax(), "doMatch"), 1);
         assert_eq!(count(p.syntax(), "do"), 1);
     }
+    assert!(parse_definition(b"def bad := do match \xE2\x86\x90 with | _ => return 7").is_err());
+    // Lean v4.32.0 parses multi-discriminant `do match` with `←` and handles it
+    // during `do` elaboration; outside `do`, `← first` is also parsed and
+    // refused only when elaborating ("must be nested inside a `do` expression").
     for source in [
-        "def bad := do match ← with | _ => return 7",
         "def bad := do match ← first, second with | _, _ => return 7",
+        "def bad := match ← first with | _ => 7",
     ] {
-        assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
+        let parsed = parse_definition(source.as_bytes()).unwrap();
+        assert_eq!(parsed.reconstruct_original(), source.as_bytes());
     }
-    // Outside `do`, `← first` is still a nested action term: the pin parses this and refuses it
-    // only when elaborating ("must be nested inside a `do` expression").
-    assert!(parse_definition("def bad := match ← first with | _ => 7".as_bytes()).is_ok());
 }

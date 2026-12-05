@@ -188,10 +188,14 @@ fn incomplete_assertions_never_drop_a_type_value_or_continuation() {
         "def x : Nat := show Nat",
         "def x : Nat := show from 0",
         "def x : Nat := show Nat from",
-        "def x : Nat := have h Nat := 0; h",
     ] {
         assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
     }
+    // Lean v4.32.0 parses `have h Nat := 0; h` as a local function `h` taking
+    // parameter `Nat`.
+    let binder = "def x : Nat := have h Nat := 0; h";
+    let parsed = parse_definition(binder.as_bytes()).unwrap();
+    assert_eq!(parsed.reconstruct_original(), binder.as_bytes());
 }
 #[test]
 fn nested_assertions_use_heap_frames_on_a_small_stack() {
@@ -326,12 +330,16 @@ fn incomplete_multiline_assertions_fail_without_inventing_evidence() {
     for source in [
         "def x : Nat :=\n  have h :=\n  h",
         "def x : Nat :=\n  have h := 0",
-        "def x : Nat :=\n  have h := by\n  h",
         "def x : Nat :=\n  suffices Nat from this",
         "def x : Nat :=\n  suffices Nat by\n    exact this",
     ] {
         assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
     }
+    // Lean v4.32.0 parses `have h := by\n  h` cleanly (`by` followed by
+    // same-column `h` tactic) and rejects it during elaboration.
+    let tactic_have = "def x : Nat :=\n  have h := by\n  h";
+    let parsed = parse_definition(tactic_have.as_bytes()).unwrap();
+    assert_eq!(parsed.reconstruct_original(), tactic_have.as_bytes());
 }
 
 #[test]

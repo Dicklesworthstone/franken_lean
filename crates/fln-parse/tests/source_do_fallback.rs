@@ -109,13 +109,22 @@ fn malformed_failures_never_discard_source() {
     for source in [
         "def f : Nat := do\n  let Maybe.some x ← action |\n",
         "def f : Nat := do\n  let Maybe.some x ← | return 0\n  return x",
-        "def f : Nat := do\n  let Maybe.some x ← action | return 0; hidden\n  return x",
         "def f : Nat := do\n  let Maybe.some x ← action | return 0\n | return x",
-        "def f : Nat := do\n  let mut Maybe.some x ← action | return 0\n  return x",
-        "def f : Nat := do\n  let rec Maybe.some x ← action | return 0\n  return x",
-        "def f : Nat := do\n  let Maybe.some x ← action | { return 0 }\n  return x",
     ] {
         assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
+    }
+    // Lean v4.32.0 parses `{ return 0 }` (as a singleton term, rejected at
+    // `Singleton` synthesis), `; hidden`, `let mut <pat> ← ... | ...`, and
+    // `let rec <pat> ← ... | ...` at parse time and checks them during `do`
+    // elaboration.
+    for source in [
+        "def f : Nat := do\n  let Maybe.some x ← action | { return 0 }\n  return x",
+        "def f : Nat := do\n  let Maybe.some x ← action | return 0; hidden\n  return x",
+        "def f : Nat := do\n  let mut Maybe.some x ← action | return 0\n  return x",
+        "def f : Nat := do\n  let rec Maybe.some x ← action | return 0\n  return x",
+    ] {
+        let parsed = parse_definition(source.as_bytes()).unwrap();
+        assert_eq!(parsed.reconstruct_original(), source.as_bytes());
     }
 }
 

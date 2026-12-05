@@ -32,9 +32,16 @@ fn funext_keeps_root_kind_names_holes_and_original_unicode_source() {
 
 #[test]
 fn malformed_funext_arguments_do_not_disappear() {
-    for tail in ["funext 2", "funext x, y", "funext [x]", "funext := x"] {
+    for tail in ["funext x, y", "funext := x"] {
         let source = format!("theorem t (f : Nat -> Nat) : f = f := by {tail}");
         assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
+    }
+    // `Init/NotationExtra.lean:279` defines `syntax "funext" (ppSpace colGt term:max)* : tactic`,
+    // so Lean v4.32.0 parses literal/list `term:max` patterns and checks them at elaboration.
+    for tail in ["funext 2", "funext [x]"] {
+        let source = format!("theorem t (f : Nat -> Nat) : f = f := by {tail}");
+        let parsed = parse_definition(source.as_bytes()).unwrap();
+        assert_eq!(parsed.reconstruct_original(), source.as_bytes());
     }
 }
 

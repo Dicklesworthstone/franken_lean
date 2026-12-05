@@ -66,14 +66,22 @@ fn named_lambda_payload_does_not_capture_the_next_binder() {
 #[test]
 fn malformed_or_unsupported_binders_are_not_silently_repaired() {
     for source in [
-        "def f := fun whole @⟨x, y⟩ => x",
         "def f := fun whole@ => whole",
-        "def f := fun whole@h:Nat => whole",
         "def f := fun (whole@⟨x, y)) => x",
-        "def f := let whole@h : Nat := value; whole",
         "def f := let whole@ := value; whole",
     ] {
         assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
+    }
+    // Lean v4.32.0 parses `fun whole @⟨x, y⟩`, `fun whole@h:Nat`, and
+    // `let whole@h : Nat := value` as valid grammar forms (rejected or checked
+    // at elaboration).
+    for source in [
+        "def f := fun whole @⟨x, y⟩ => x",
+        "def f := fun whole@h:Nat => whole",
+        "def f := let whole@h : Nat := value; whole",
+    ] {
+        let parsed = parse_definition(source.as_bytes()).unwrap();
+        assert_eq!(parsed.reconstruct_original(), source.as_bytes());
     }
 }
 

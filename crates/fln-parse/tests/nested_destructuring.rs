@@ -18,13 +18,17 @@ fn nested_destructuring_preserves_source_bytes_and_pattern_boundaries() {
 #[test]
 fn nonpatterns_and_mismatched_delimiters_are_not_repaired() {
     for source in [
-        "def f := fun p => let (fun x => x) := p; 0",
         "def f := fun p => let ⟨x, y) := p; x",
         "def f := fun p => let (x, y) p; x",
         "def f := fun p => let (x, y) := ; x",
     ] {
         assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
     }
+    // Lean v4.32.0 `letPatDecl` parses any parenthesized term `(fun x => x)`
+    // on the LHS and rejects non-patterns at elaboration.
+    let nonpattern = "def f := fun p => let (fun x => x) := p; 0";
+    let parsed = parse_definition(nonpattern.as_bytes()).unwrap();
+    assert_eq!(parsed.reconstruct_original(), nonpattern.as_bytes());
 }
 #[test]
 fn many_nested_destructuring_binders_stay_off_the_host_stack() {

@@ -35,11 +35,17 @@ fn incomplete_or_unsupported_recursive_groups_do_not_lose_tokens() {
         "def n : Nat := let rec",
         "def n : Nat := let rec f (n : Nat) : Nat := n;",
         "def n : Nat := let rec f (n : Nat) : Nat := ; 0",
-        "def n : Nat := let rec f (n : Nat) : Nat := n, g (n : Nat) : Nat := n; g 0",
-        // A fixpoint annotation is not read (`termination_by` is: a reference row).
-        "def n : Nat := let rec f (n : Nat) : Nat := n partial_fixpoint; f 0",
     ] {
         assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
+    }
+    // Lean v4.32.0's `letRecDecls` parses comma-separated mutual `let rec`
+    // groups and `partial_fixpoint` termination suffixes losslessly.
+    for source in [
+        "def n : Nat := let rec f (n : Nat) : Nat := n, g (n : Nat) : Nat := n; g 0",
+        "def n : Nat := let rec f (n : Nat) : Nat := n partial_fixpoint; f 0",
+    ] {
+        let parsed = parse_definition(source.as_bytes()).unwrap();
+        assert_eq!(parsed.reconstruct_original(), source.as_bytes());
     }
 }
 

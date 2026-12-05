@@ -67,11 +67,15 @@ fn malformed_record_patterns_are_not_accepted_as_constructor_binders() {
         "def f : R -> Nat | { value := x, , other := y } => 0",
         "def f : R -> Nat | { .., value := x } => 0",
         "def f : R -> Nat | { value := x : } => 0",
-        "def f : R -> Nat | { old with value := x } => 0",
         "def f : R -> Nat | { value := (x } => 0",
     ] {
         assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
     }
+    // Lean v4.32.0 parses struct-update syntax `{ old with value := x }` as a
+    // term inside `matchAlt` and rejects it as an invalid pattern at elaboration.
+    let update = "def f : R -> Nat | { old with value := x } => 0";
+    let parsed = parse_definition(update.as_bytes()).unwrap();
+    assert_eq!(parsed.reconstruct_original(), update.as_bytes());
 }
 
 #[test]
@@ -186,12 +190,15 @@ fn do_headers_use_named_pattern_slots_not_explicit_application() {
 
 #[test]
 fn named_equality_assumptions_are_not_reclassified_as_do_annotations() {
+    // Lean v4.32.0 parses `let whole@h : T <- ...` / `let whole@h:T := ...`
+    // as valid grammar forms and resolves/rejects them during elaboration.
     for source in [
         "def f : Nat := do let whole@h : Nat <- action; return whole",
         "def f : Nat := do let whole@h:Nat := value; return whole",
         "def f : Nat := do let whole@h:(Pair.mk x y) <- action; return x",
     ] {
-        assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
+        let parsed = parse_definition(source.as_bytes()).unwrap();
+        assert_eq!(parsed.reconstruct_original(), source.as_bytes());
     }
     // A parenthesized payload is complete before the binding's type annotation.
     let parsed =

@@ -107,7 +107,18 @@ fn primitive_quotations_reject_wrong_types_annotations_and_partial_payloads() {
         let source = format!("def q := `({category}| {bad})");
         assert!(parse(&source).is_err(), "accepted {source}");
     }
-    assert!(parse("def outside := $x:num").is_err());
+    // Lean v4.32.0 `parseCommand` parses antiquotation syntax outside quotations
+    // into `num.antiquot` and rejects it during elaboration.
+    let outside = parse("def outside := $x:num").unwrap();
+    assert_eq!(
+        outside.kind(),
+        Some(&Name::from_components([
+            "Lean",
+            "Parser",
+            "Command",
+            "declaration"
+        ]))
+    );
     assert!(parse("def recovered := `(num| 7)").is_ok());
 }
 
@@ -141,9 +152,13 @@ fn escaped_antiquotations_keep_each_dollar_and_the_primitive_capture_kind() {
 
 #[test]
 fn nested_antiquotation_expressions_obey_quotation_depth_and_recover_on_error() {
+    // Lean v4.32.0 parses antiquotations inside `$(...)` and trailing function
+    // application arguments after quotations, checking quotation depth at
+    // elaboration.
     for source in ["def q := `(num| $(f $x))", "def q := `(num| $(f)) trailing"] {
-        assert!(parse(source).is_err(), "accepted {source}");
+        assert!(parse(source).is_ok(), "{source}");
     }
+    assert!(parse("def q := `(num| $(f)").is_err());
     let source = "def q := `(num| $(f `(str| \"λ\")))";
     assert!(parse(source).is_ok(), "{source}");
     assert!(parse("def q := `(ident| «some identifier»)").is_ok());
@@ -210,13 +225,15 @@ fn binder_captures_preserve_the_pins_ident_hole_choice() {
             }
         }
     }
+    assert!(parse("def q := `(∀ ($x:num : Type), $x)").is_err());
+    // Lean v4.32.0 parses antiquotations outside quotations and inside `let`
+    // pattern positions, checking them at elaboration instead of parse time.
     for source in [
         "def q := fun {$x : Type} => $x",
         "def q := let $x := 3; $x",
-        "def q := `(∀ ($x:num : Type), $x)",
         "def q := `(let $x:num := 3; $x)",
     ] {
-        assert!(parse(source).is_err(), "accepted {source}");
+        assert!(parse(source).is_ok(), "{source}");
     }
 }
 
@@ -236,7 +253,8 @@ fn leading_macros_own_their_final_term_and_bound_host_reentry() {
             .unwrap_or_else(|error| panic!("{source}: {error:?}"));
         assert_eq!(command.reconstruct_original(), source.as_bytes());
     }
-    let source = format!("def excessive := {}0", "bodyFn x => ".repeat(64));
+    let depth = fln_parse::builtin_interpreter::DEFAULT_MAX_DEPTH + 2;
+    let source = format!("def excessive := {}0", "bodyFn x => ".repeat(depth));
     assert!(with_grammar(&file.grammar(), || parse_source_command(source.as_bytes())).is_err());
     let source = "def recovered := bodyFn n => n + 1";
     assert!(with_grammar(&file.grammar(), || parse_source_command(source.as_bytes())).is_ok());

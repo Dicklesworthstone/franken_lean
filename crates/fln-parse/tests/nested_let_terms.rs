@@ -76,11 +76,15 @@ fn malformed_nested_bindings_are_never_silently_dropped() {
         "let x := ; x",
         "let x := 1",
         "let x := 1;",
-        "let x Nat := 1; x",
     ] {
         let source = format!("def f : Nat -> Nat := fun n => {tail}");
         assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
     }
+    // Lean v4.32.0 parses `let x Nat := 1; x` as a function binder `x` taking
+    // an untyped parameter named `Nat`.
+    let binder = "def f : Nat -> Nat := fun n => let x Nat := 1; x";
+    let parsed = parse_definition(binder.as_bytes()).unwrap();
+    assert_eq!(parsed.reconstruct_original(), binder.as_bytes());
 }
 
 fn count_kind(syntax: &fln_syntax::tree::Syntax, expected: &str) -> usize {

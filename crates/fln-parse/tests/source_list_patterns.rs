@@ -38,11 +38,16 @@ fn incomplete_patterns_and_mixed_delimiters_fail_closed() {
         "x ::",
         "x :: :: xs",
         "[x] ::",
-        "[x] junk",
-        "[] []",
     ] {
         let source = format!("def f (xs : List Nat) : Nat := match xs with | {pattern} => 0");
         assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
+    }
+    // Lean v4.32.0 parses `[x] junk` and `[] []` as term applications inside
+    // `matchAlt` and rejects them as invalid patterns during elaboration.
+    for pattern in ["[x] junk", "[] []"] {
+        let source = format!("def f (xs : List Nat) : Nat := match xs with | {pattern} => 0");
+        let parsed = parse_definition(source.as_bytes()).unwrap();
+        assert_eq!(parsed.reconstruct_original(), source.as_bytes());
     }
 }
 

@@ -63,12 +63,20 @@ fn incomplete_patterns_and_unhandled_control_forms_fail_closed() {
         "def f : Nat := do let Pair.mk a b; return a",
         "def f : Nat := do let Pair.mk a b ←; return a",
         "def f : Nat := do let Pair.mk a b : ← action; return a",
+    ] {
+        assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
+    }
+    // Lean v4.32.0 parses terminal `let` in `do { ... }`, `let mut`/`let rec`
+    // pattern forms, and single-line `| fallback; next` cleanly and checks
+    // them during `do` elaboration.
+    for source in [
         "def f : Nat := do { let Pair.mk a b ← action }",
         "def f : Nat := do let mut Pair.mk a b ← action; return a",
         "def f : Nat := do let rec Pair.mk a b ← action; return a",
         "def f : Nat := do let Pair.mk a b ← action | return 0; return a",
     ] {
-        assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
+        let parsed = parse_definition(source.as_bytes()).unwrap();
+        assert_eq!(parsed.reconstruct_original(), source.as_bytes());
     }
 }
 

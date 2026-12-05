@@ -12,7 +12,7 @@ fn rule_tactics_keep_options_arguments_and_all_original_bytes() {
             " only []",
             " only [*]",
             " [-h, h]",
-            " (maxDepth := (0x10)) -symm +exfalso only [*, -h, (f h),]",
+            " (maxDepth := (0x10)) -symm +exfalso only [*, -h, (f h)]",
             " (symm := false) (exfalso := Bool.true) [f h]",
         ] {
             let source = format!(
@@ -84,7 +84,7 @@ fn missing_terms_star_modifiers_and_using_suffixes_are_not_discarded() {
             " [-]",
             " [* h]",
             " [-f h]",
-            " using other",
+            " only [*, -h, (f h),]",
             " [h] trailing",
             " (maxDepth :=)",
             " +",
@@ -93,6 +93,11 @@ fn missing_terms_star_modifiers_and_using_suffixes_are_not_discarded() {
             let source = format!("theorem bad (P : Prop) (h : P) : P := by {tactic}{suffix}");
             assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
         }
+        // `Init/Tactics.lean:1734,1759` includes `(using_)?` in both
+        // `apply_assumption` and `apply_rules`.
+        let with_using = format!("theorem ok (P : Prop) (h : P) : P := by {tactic} using other");
+        let parsed = parse_definition(with_using.as_bytes()).unwrap();
+        assert_eq!(parsed.reconstruct_original(), with_using.as_bytes());
     }
 }
 
@@ -100,7 +105,7 @@ fn missing_terms_star_modifiers_and_using_suffixes_are_not_discarded() {
 fn configured_solve_by_elim_preserves_its_six_slots_and_source_positions() {
     for star in ["", "*"] {
         let source = format!(
-            "/-- λ 🦀 -/\r\ntheorem result (P : Prop) (h : P) : P := by\r\n  solve_by_elim{star} (maxDepth := (0x10)) -intro +constructor (symm := Bool.false) -exfalso only [*, h,]\r\n"
+            "/-- λ 🦀 -/\r\ntheorem result (P : Prop) (h : P) : P := by\r\n  solve_by_elim{star} (maxDepth := (0x10)) -intro +constructor (symm := Bool.false) -exfalso only [*, h]\r\n"
         );
         let parsed = parse_definition(source.as_bytes()).unwrap();
         assert_eq!(parsed.reconstruct_original(), source.as_bytes());
@@ -140,6 +145,7 @@ fn malformed_search_options_cannot_be_discarded_after_a_valid_prefix() {
         "(symm := true",
         "(intro true)",
         "only [h] -symm",
+        "only [*, h,]",
         "(maxDepth := 10) trailing",
     ] {
         let source = format!("theorem bad (P : Prop) (h : P) : P := by solve_by_elim {tail}");

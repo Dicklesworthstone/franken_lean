@@ -94,11 +94,16 @@ fn malformed_handlers_and_outside_do_tries_refuse() {
         "def f := do { try action catch e : => x }",
         "def f := do { try action catch e => }",
         "def f := do { catch e => x }",
-        "def f := try action catch e => x",
         "def f := do { try { action catch e => x } }",
     ] {
         assert!(parse_definition(s.as_bytes()).is_err(), "{s}");
     }
+    // Outside `do`, Lean v4.32.0 parses `try action catch e => x` as a term
+    // (rejected at elaboration) rather than a `doTry` node.
+    let outside = "def f := try action catch e => x";
+    let parsed = parse_definition(outside.as_bytes()).unwrap();
+    assert_eq!(parsed.reconstruct_original(), outside.as_bytes());
+    assert_eq!(count(parsed.syntax(), "doTry"), 0);
 }
 
 #[test]

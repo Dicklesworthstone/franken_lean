@@ -31,13 +31,20 @@ fn malformed_braces_and_incomplete_statements_are_refused() {
         "def f : Id Nat := do { return 7",
         "def f : Id Nat := do { return 7 )",
         "def f : Id Nat := do { return 7 }}",
-        "def f : Id Nat := do { let x := 7 }",
-        "def f : Id Nat := do { let x ← a; }",
-        "def f : Id Nat := do { return 7; return 8 }",
         "def f : Id Nat := do { a;; return 7 }",
         "def f : Id Nat := do { let x : Nat }",
     ] {
         assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
+    }
+    // Lean v4.32.0 parses terminal `let` / consecutive `return` items inside
+    // `do { ... }` and rejects them at elaboration, not parse time.
+    for source in [
+        "def f : Id Nat := do { let x := 7 }",
+        "def f : Id Nat := do { let x ← a; }",
+        "def f : Id Nat := do { return 7; return 8 }",
+    ] {
+        let parsed = parse_definition(source.as_bytes()).unwrap();
+        assert_eq!(parsed.reconstruct_original(), source.as_bytes());
     }
 }
 

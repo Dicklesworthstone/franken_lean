@@ -118,11 +118,15 @@ fn malformed_or_orphaned_until_never_becomes_an_action_call() {
         "def run := do repeat step until ; return 42",
         "def run := do repeat step until ready until other",
         "def run := do { repeat { step until ready }; return 42 }",
-        "def run := do repeat let x := 7 until ready",
         "def run := repeat step until ready",
     ] {
         assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
     }
+    // Lean v4.32.0 parses a single `let` inside `repeat ... until` and checks
+    // it during `do` elaboration.
+    let single_let = "def run := do repeat let x := 7 until ready";
+    let single = parse_definition(single_let.as_bytes()).unwrap();
+    assert_eq!(single.reconstruct_original(), single_let.as_bytes());
     let p = parsed("def run := do repeat «until» 7; break");
     assert_eq!(nodes(p.syntax(), "doRepeat").len(), 1);
     assert!(nodes(p.syntax(), "doRepeatUntil").is_empty());

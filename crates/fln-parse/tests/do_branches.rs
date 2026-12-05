@@ -156,12 +156,20 @@ fn malformed_and_empty_branches_are_not_absent_else() {
         "def run := do { if flag then { action } else {}; return 42 }",
         "def run := do { if flag then action else; return 42 }",
         "def run := do { if then action; return 42 }",
+    ] {
+        assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
+    }
+    // Lean v4.32.0 parses `break 7` (application term), post-`continue`
+    // statements, and same-column branch bodies cleanly and rejects them during
+    // `do` elaboration.
+    for source in [
         "def run := do { if flag then { break 7 }; return 42 }",
         "def run := do { if flag then { continue; unreachable }; return 42 }",
         "def run := do\n  if flag then\n  return 42",
         "def run := do\n  if flag then\n    action\n  else\n  return 42",
     ] {
-        assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
+        let parsed = parse_definition(source.as_bytes()).unwrap();
+        assert_eq!(parsed.reconstruct_original(), source.as_bytes());
     }
 }
 

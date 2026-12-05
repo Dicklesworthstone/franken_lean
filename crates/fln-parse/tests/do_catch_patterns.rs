@@ -108,12 +108,16 @@ fn malformed_or_multidiscriminant_catches_are_refused() {
         "def f := do { try action catch | => recover }",
         "def f := do { try action catch | .bad n => }",
         "def f := do { try action catch | .bad n => recover n | }",
-        "def f := do { try action catch | .bad n, .other => recover n }",
         "def f := do { catch | .bad n => recover n }",
         "def f := do { try action finally cleanup catch | _ => recover }",
     ] {
         assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
     }
+    // Lean v4.32.0 `doCatchMatch` reuses `matchAlt` (comma-separated patterns)
+    // and rejects multiple catch discriminants at elaboration, not parse time.
+    let multi = "def f := do { try action catch | .bad n, .other => recover n }";
+    let parsed = parse_definition(multi.as_bytes()).unwrap();
+    assert_eq!(parsed.reconstruct_original(), multi.as_bytes());
 }
 
 #[test]
