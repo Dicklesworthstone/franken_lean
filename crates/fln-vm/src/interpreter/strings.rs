@@ -186,11 +186,11 @@ impl Intrinsic {
         let operation = self.operation();
         match self {
             Self::Hash => {
-                let buffer = string_buffer(&args[0], operation, 0)?;
-                return Ok(uint64_result(fln_core::lean_hash::murmur_hash_64a(
-                    &buffer[..buffer.len() - 1],
-                    11,
-                )));
+                let _ = string_buffer(&args[0], operation, 0)?;
+                let hash = args[0]
+                    .try_string_hash()
+                    .ok_or(VmRefusal::InvalidStringObject)?;
+                return Ok(uint64_result(hash));
             }
             Self::SliceHash | Self::SliceLt => {
                 return self.invoke_slice(args);

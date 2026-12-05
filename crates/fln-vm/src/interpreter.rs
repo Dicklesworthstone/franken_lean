@@ -35,6 +35,7 @@
 //! Scheduled tasks, concurrent thunk forcing, and stream operations beyond
 //! bounded stdout putStr remain outside this slice.
 
+use crate::dispatch::{DispatchRefusal, IntrinsicImpl, IntrinsicRegistry, ResolveVerdict};
 use crate::extern_row::{
     ArgumentOwnership as ContractArgumentOwnership, Ownership as ExternOwnership,
     ResultOwnership as ContractResultOwnership,
@@ -55,8 +56,14 @@ use fln_core::options::{
 use fln_core::outcome::{Inconclusive, InternalFault, Outcome, ResourceUsage};
 use fln_hash::domain::{Digest, Domain, hash};
 use fln_rt::abi;
-use fln_rt::obj::{FileIoError, FileReadError, Obj, StdioPutStrError};
+use fln_rt::obj::vm_trampoline::{VmTrampolineFault, VmTrampolineGuard, install_vm_trampoline};
+use fln_rt::obj::{
+    AbiIntBinOp, AbiIntCmp, AbiNatBinOp, AbiNatCmp, FileIoError, FileReadError, NativeApplyError,
+    Obj, StdioPutStrError,
+};
+use std::cell::RefCell;
 use std::fmt;
+use std::sync::OnceLock;
 
 mod array_construction;
 mod arrays;
@@ -2975,6 +2982,43 @@ fn run(
                                 });
                             }
                         };
+                        if closure.is_callable_native_closure() {
+                            let value = match execute_native_closure_apply(
+                                program,
+                                &closure,
+                                vec![Obj::mk_nat(0)],
+                                limits,
+                                stack.len() as u64,
+                                command_context,
+                                &mut steps,
+                                &mut peak_stack_depth,
+                            )? {
+                                Ok(value) => value,
+                                Err(refusal) => {
+                                    return Ok(VmExit::Refused {
+                                        refusal,
+                                        usage: usage(steps, peak_stack_depth),
+                                    });
+                                }
+                            };
+                            let value = match finish_intrinsic_result(
+                                plan.row,
+                                result_ownership,
+                                IntrinsicResult::owned(value),
+                            ) {
+                                Ok(value) => value,
+                                Err(refusal) => {
+                                    return Ok(VmExit::Refused {
+                                        refusal,
+                                        usage: usage(steps, peak_stack_depth),
+                                    });
+                                }
+                            };
+                            cache_thunk_value(&thunk, &value)?;
+                            set_register(current_frame_mut(&mut stack)?, dst, value)?;
+                            advance(current_frame_mut(&mut stack)?)?;
+                            continue;
+                        }
                         match prepare_thunk_apply(program, &closure) {
                             Ok(PreparedApply::Partial { function, captures }) => {
                                 let value = make_golem_closure(program, function, captures)?;
@@ -3580,6 +3624,39 @@ fn run(
                     }
                     continue;
                 }
+                if closure.is_callable_native_closure() {
+                    let args = transfer_apply_arguments(
+                        current_frame_mut(&mut stack)?,
+                        args,
+                        argument_ownership,
+                    )?;
+                    let value = match execute_native_closure_apply(
+                        program,
+                        &closure,
+                        args,
+                        limits,
+                        stack.len() as u64,
+                        command_context,
+                        &mut steps,
+                        &mut peak_stack_depth,
+                    )? {
+                        Ok(value) => value,
+                        Err(refusal) => {
+                            return Ok(VmExit::Refused {
+                                refusal,
+                                usage: usage(steps, peak_stack_depth),
+                            });
+                        }
+                    };
+                    if tail {
+                        tail_calls::prepare_return(current_frame_mut(&mut stack)?, dst);
+                    }
+                    set_register(current_frame_mut(&mut stack)?, dst, value)?;
+                    if !tail {
+                        advance(current_frame_mut(&mut stack)?)?;
+                    }
+                    continue;
+                }
                 let plan = match plan_cached_apply(
                     program,
                     &closure,
@@ -3782,6 +3859,32 @@ fn run(
                                                 steps,
                                                 peak_stack_depth,
                                             );
+                                        }
+                                    };
+                                    set_register(
+                                        current_frame_mut(&mut stack)?,
+                                        destination,
+                                        result,
+                                    )?;
+                                    continue;
+                                }
+                                if value.is_callable_native_closure() {
+                                    let result = match execute_native_closure_apply(
+                                        program,
+                                        &value,
+                                        args,
+                                        limits,
+                                        stack.len() as u64,
+                                        command_context,
+                                        &mut steps,
+                                        &mut peak_stack_depth,
+                                    )? {
+                                        Ok(result) => result,
+                                        Err(refusal) => {
+                                            return Ok(VmExit::Refused {
+                                                refusal,
+                                                usage: usage(steps, peak_stack_depth),
+                                            });
                                         }
                                     };
                                     set_register(
@@ -4232,7 +4335,220 @@ fn make_golem_closure(
     let mut fixed = Vec::with_capacity(captures.len() + 1);
     fixed.push(Obj::mk_nat(target_word));
     fixed.extend(captures);
-    Ok(Obj::mk_closure(encoded_arity, fixed))
+    Ok(Obj::mk_vm_closure(encoded_arity, fixed))
+}
+
+// ---------------------------------------------------------------------------
+// Single-calling-convention re-entrant VM trampoline bridge (z8j.1.24).
+// ---------------------------------------------------------------------------
+
+struct ActiveVmCallbackFrame {
+    program: ValidatedProgram,
+    remaining_steps: u64,
+    remaining_stack_depth: u64,
+    max_nat_magnitude_bytes: u64,
+    command_context: CommandExecutionContext,
+    consumed_steps: u64,
+    peak_nested_depth: u64,
+    latched_stop: Option<Stop>,
+    latched_refusal: Option<VmRefusal>,
+}
+
+thread_local! {
+    static ACTIVE_VM_CALLBACKS: RefCell<Vec<ActiveVmCallbackFrame>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ActiveVmCallbackGuard {
+    _abi_guard: VmTrampolineGuard,
+    active: bool,
+}
+
+impl ActiveVmCallbackGuard {
+    fn push(frame: ActiveVmCallbackFrame) -> Self {
+        ACTIVE_VM_CALLBACKS.with(|stack| stack.borrow_mut().push(frame));
+        let abi_guard = install_vm_trampoline(vm_trampoline_dispatch, vm_trampoline_arity);
+        Self {
+            _abi_guard: abi_guard,
+            active: true,
+        }
+    }
+
+    fn finish(mut self) -> Option<ActiveVmCallbackFrame> {
+        self.active = false;
+        ACTIVE_VM_CALLBACKS.with(|stack| stack.borrow_mut().pop())
+    }
+}
+
+impl Drop for ActiveVmCallbackGuard {
+    fn drop(&mut self) {
+        if self.active {
+            ACTIVE_VM_CALLBACKS.with(|stack| {
+                let _ = stack.borrow_mut().pop();
+            });
+        }
+    }
+}
+
+fn vm_trampoline_arity(target_word: usize) -> Option<usize> {
+    let raw_id = u32::try_from(target_word).ok()?;
+    ACTIVE_VM_CALLBACKS.with(|stack| {
+        let borrow = stack.borrow();
+        let top = borrow.last()?;
+        top.program
+            .function(FunctionId::new(raw_id))
+            .map(|func| usize::from(func.arity))
+    })
+}
+
+fn vm_trampoline_dispatch(target_word: usize, args: Vec<Obj>) -> Result<Obj, VmTrampolineFault> {
+    let raw_id = u32::try_from(target_word).map_err(|_| VmTrampolineFault::InvalidTargetWord)?;
+    let function_id = FunctionId::new(raw_id);
+    // Snapshot the active execution context without holding the RefCell borrow
+    // across `run(...)`, so nested VM -> native -> VM callbacks work cleanly.
+    let (program, sub_limits, command_context) = ACTIVE_VM_CALLBACKS.with(|stack| {
+        let borrow = stack.borrow();
+        let Some(top) = borrow.last() else {
+            return Err(VmTrampolineFault::NoActiveHandler);
+        };
+        let remaining_steps = top.remaining_steps.saturating_sub(top.consumed_steps);
+        let sub_limits = ExecutionLimits {
+            max_steps: remaining_steps,
+            max_stack_depth: top.remaining_stack_depth,
+            max_nat_magnitude_bytes: top.max_nat_magnitude_bytes,
+        };
+        Ok((top.program.clone(), sub_limits, top.command_context))
+    })?;
+
+    let outcome = run(
+        &program,
+        sub_limits,
+        command_context,
+        None,
+        None,
+        Some((function_id, args)),
+        None,
+    );
+
+    ACTIVE_VM_CALLBACKS.with(|stack| {
+        let mut borrow = stack.borrow_mut();
+        let Some(top) = borrow.last_mut() else {
+            return Err(VmTrampolineFault::NoActiveHandler);
+        };
+        match outcome {
+            Ok(VmExit::Returned(completed)) => {
+                top.consumed_steps = top.consumed_steps.saturating_add(completed.usage.steps);
+                top.peak_nested_depth = top.peak_nested_depth.max(completed.usage.peak_stack_depth);
+                Ok(completed.value)
+            }
+            Ok(VmExit::Panicked { message, usage }) => {
+                top.consumed_steps = top.consumed_steps.saturating_add(usage.steps);
+                top.peak_nested_depth = top.peak_nested_depth.max(usage.peak_stack_depth);
+                Err(VmTrampolineFault::CallbackRefused(format!(
+                    "VM callback panicked: {message}"
+                )))
+            }
+            Ok(VmExit::Refused { refusal, usage }) => {
+                top.consumed_steps = top.consumed_steps.saturating_add(usage.steps);
+                top.peak_nested_depth = top.peak_nested_depth.max(usage.peak_stack_depth);
+                let message = refusal.to_string();
+                if top.latched_refusal.is_none() {
+                    top.latched_refusal = Some(refusal);
+                }
+                Err(VmTrampolineFault::CallbackRefused(message))
+            }
+            Err(stop) => {
+                let fault = match &stop {
+                    Stop::Inconclusive(inc) => {
+                        VmTrampolineFault::CallbackInconclusive(format!("{inc:?}"))
+                    }
+                    Stop::InternalFault(fault) => {
+                        VmTrampolineFault::CallbackInternalFault(format!("{fault:?}"))
+                    }
+                };
+                if top.latched_stop.is_none() {
+                    top.latched_stop = Some(stop);
+                }
+                Err(fault)
+            }
+        }
+    })
+}
+
+/// Install a thread-local VM trampoline context so native C code (including
+/// Reference-built plugins) can invoke VM closures belonging to `program`
+/// directly through Lean's `lean_apply_*` calling convention.
+pub fn with_program_trampoline<R>(
+    program: &ValidatedProgram,
+    limits: ExecutionLimits,
+    command_context: CommandExecutionContext,
+    f: impl FnOnce() -> R,
+) -> R {
+    let _guard = ActiveVmCallbackGuard::push(ActiveVmCallbackFrame {
+        program: program.clone(),
+        remaining_steps: limits.max_steps,
+        remaining_stack_depth: limits.max_stack_depth,
+        max_nat_magnitude_bytes: limits.max_nat_magnitude_bytes,
+        command_context,
+        consumed_steps: 0,
+        peak_nested_depth: 0,
+        latched_stop: None,
+        latched_refusal: None,
+    });
+    f()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_native_closure_apply(
+    program: &ValidatedProgram,
+    closure: &Obj,
+    args: Vec<Obj>,
+    limits: ExecutionLimits,
+    current_stack_depth: u64,
+    command_context: CommandExecutionContext,
+    steps: &mut u64,
+    peak_stack_depth: &mut u64,
+) -> Result<Result<Obj, VmRefusal>, Stop> {
+    let remaining_steps = limits.max_steps.saturating_sub(*steps);
+    let remaining_stack_depth = limits.max_stack_depth.saturating_sub(current_stack_depth);
+    let guard = ActiveVmCallbackGuard::push(ActiveVmCallbackFrame {
+        program: program.clone(),
+        remaining_steps,
+        remaining_stack_depth,
+        max_nat_magnitude_bytes: limits.max_nat_magnitude_bytes,
+        command_context,
+        consumed_steps: 0,
+        peak_nested_depth: 0,
+        latched_stop: None,
+        latched_refusal: None,
+    });
+    let apply_result = closure.clone_ref().try_apply_native(args);
+    let frame = guard.finish();
+    if let Some(frame) = frame {
+        *steps = steps.saturating_add(frame.consumed_steps);
+        *peak_stack_depth =
+            (*peak_stack_depth).max(current_stack_depth.saturating_add(frame.peak_nested_depth));
+        if let Some(stop) = frame.latched_stop {
+            return Err(stop);
+        }
+        if let Some(refusal) = frame.latched_refusal {
+            return Ok(Err(refusal));
+        }
+    }
+    match apply_result {
+        Ok(value) => Ok(Ok(value)),
+        Err(NativeApplyError::EmptyArgs) => Ok(Err(VmRefusal::MalformedClosure {
+            reason: "native closure application requires at least one argument",
+        })),
+        Err(NativeApplyError::NotCallable) => {
+            Ok(Err(type_mismatch("apply", 0, "callable closure", closure)))
+        }
+        Err(NativeApplyError::UnboundShellClosure | NativeApplyError::QuarantinedStdioClosure) => {
+            Ok(Err(VmRefusal::UnsupportedNativeClosure))
+        }
+        Err(NativeApplyError::CallbackFault(fault)) => Err(Stop::InternalFault(
+            InternalFault::new("FLBC-NATIVE-CALLBACK-FAULT", fault.to_string()),
+        )),
+    }
 }
 
 fn prepare_thunk_apply(
@@ -4776,6 +5092,29 @@ fn clone_registers(
         .collect()
 }
 
+/// Live [`IntrinsicRegistry`] populated once from [`EXTERN_ROWS`] and wired
+/// directly into [`resolve_intrinsic_plan`] so bijection accounting reflects
+/// the interpreter's actual dispatch surface (bead `franken_lean-z8j.1.24`).
+pub fn interpreter_registry() -> &'static IntrinsicRegistry {
+    static REGISTRY: OnceLock<IntrinsicRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut registry = IntrinsicRegistry::new();
+        for generated in EXTERN_ROWS {
+            if IntrinsicImplementation::for_row(generated.id)
+                != IntrinsicImplementation::Unsupported
+            {
+                registry
+                    .register(IntrinsicImpl {
+                        row: generated.id,
+                        name: generated.symbol,
+                    })
+                    .expect("interpreter_registry rows come directly from EXTERN_ROWS without duplicates");
+            }
+        }
+        registry
+    })
+}
+
 fn resolve_intrinsic_plan(
     row: &str,
     declared_arguments: &[ArgumentOwnership],
@@ -4817,6 +5156,19 @@ fn resolve_intrinsic_plan(
             implementation: IntrinsicImplementation::for_row(mirror.id),
         });
     }
+    let verdict = match interpreter_registry().resolve(row) {
+        Ok(verdict) => verdict,
+        Err(DispatchRefusal::UnknownRow { .. }) => {
+            return Err(VmRefusal::UnknownIntrinsic {
+                row: row.to_string(),
+            });
+        }
+        Err(_) => {
+            return Err(VmRefusal::UnknownIntrinsic {
+                row: row.to_string(),
+            });
+        }
+    };
     let generated = EXTERN_ROWS
         .iter()
         .find(|generated| generated.id == row)
@@ -4869,9 +5221,13 @@ fn resolve_intrinsic_plan(
             actual: declared_result,
         });
     }
+    let implementation = match verdict {
+        ResolveVerdict::Resolved(entry) => IntrinsicImplementation::for_row(entry.row),
+        ResolveVerdict::NotImplemented => IntrinsicImplementation::Unsupported,
+    };
     Ok(IntrinsicPlan {
         row: generated.id,
-        implementation: IntrinsicImplementation::for_row(generated.id),
+        implementation,
     })
 }
 
@@ -5168,67 +5524,15 @@ fn set_register(frame: &mut Frame, register: Register, value: Obj) -> Result<(),
     Ok(())
 }
 
-/// The scalar branch of the pin's `Nat` primitives: `lean_nat_add` and its
-/// siblings (`lean.h:1423` onwards) test `lean_is_scalar` on every operand
-/// before reaching GMP.
-///
-/// Answers only when every operand is a tagged scalar and the bignum arm
-/// below would pass each magnitude check and return a tagged scalar too, so
-/// it changes how fast a row answers, never what it answers or refuses.
-/// `None` leaves the call to that arm, which also owns every arity and
-/// operand-type refusal.
-fn scalar_nat_result(
-    implementation: IntrinsicImplementation,
-    args: &[Obj],
-) -> Option<IntrinsicResult> {
-    // An operand below this has at most `usize::BITS - 2` significant bits,
-    // so the bignum arm's bound for a sum is at most `usize::BITS - 1` bits:
-    // zero magnitude bytes (`nat_magnitude_bytes`) and a tagged scalar.
-    const SUM_OPERAND_LIMIT: usize = 1 << (usize::BITS - 2);
-    let bits = |value: usize| usize::BITS - value.leading_zeros();
-    let truth = |holds: bool| Some(IntrinsicResult::scalar(Obj::mk_nat(usize::from(holds))));
-    match (implementation, args) {
-        (IntrinsicImplementation::NatPred, [value]) if value.is_scalar() => Some(
-            IntrinsicResult::owned(Obj::mk_nat(value.unbox().saturating_sub(1))),
-        ),
-        (_, [left, right]) if left.is_scalar() && right.is_scalar() => {
-            let (left, right) = (left.unbox(), right.unbox());
-            let value = match implementation {
-                IntrinsicImplementation::NatAdd
-                    if left < SUM_OPERAND_LIMIT && right < SUM_OPERAND_LIMIT =>
-                {
-                    left + right
-                }
-                // A scalar minuend has at most `usize::BITS - 1` bits, the
-                // bignum arm's whole check here.
-                IntrinsicImplementation::NatSub => left.saturating_sub(right),
-                // The bignum arm's bound for a product is the sum of the bit
-                // lengths; below `usize::BITS` it is a tagged scalar.
-                IntrinsicImplementation::NatMul
-                    if left == 0 || right == 0 || bits(left) + bits(right) < usize::BITS =>
-                {
-                    left * right
-                }
-                // Lean's laws: `x / 0 = 0` and `x % 0 = x`.
-                IntrinsicImplementation::NatDiv | IntrinsicImplementation::NatDivExact => {
-                    left.checked_div(right).unwrap_or(0)
-                }
-                IntrinsicImplementation::NatMod | IntrinsicImplementation::NatModCore => {
-                    left.checked_rem(right).unwrap_or(left)
-                }
-                IntrinsicImplementation::NatBeq | IntrinsicImplementation::NatDecEq => {
-                    return truth(left == right);
-                }
-                IntrinsicImplementation::NatBle | IntrinsicImplementation::NatDecLe => {
-                    return truth(left <= right);
-                }
-                IntrinsicImplementation::NatDecLt => return truth(left < right),
-                _ => return None,
-            };
-            Some(IntrinsicResult::owned(Obj::mk_nat(value)))
-        }
-        _ => None,
+fn finish_abi_bignum_result(
+    value: Obj,
+    max_nat_magnitude_bytes: u64,
+) -> Result<IntrinsicResult, IntrinsicFailure> {
+    if let Some((_, _, limbs)) = value.try_mpz_view() {
+        let bits = BigNatView::from_limbs_le(limbs).bit_length();
+        ensure_nat_bits(max_nat_magnitude_bytes, u128::from(bits))?;
     }
+    Ok(IntrinsicResult::owned(value))
 }
 
 fn invoke_intrinsic(
@@ -5237,6 +5541,11 @@ fn invoke_intrinsic(
     args: Vec<Obj>,
     max_nat_magnitude_bytes: u64,
 ) -> Result<IntrinsicResult, IntrinsicFailure> {
+    let max_nat_magnitude_bytes = max_nat_magnitude_bytes.min(
+        u64::try_from(MAX_LIMBS)
+            .expect("the bignum limb ceiling fits u64")
+            .saturating_mul(8),
+    );
     if implementation == IntrinsicImplementation::VoidMk {
         // The pin's lean_void_mk consumes any owned ABI value before returning
         // lean_box(0). Keep its argument evaluation and ownership transfer;
@@ -5247,7 +5556,20 @@ fn invoke_intrinsic(
     }
     // The validated row has already transferred owned operands out of their
     // registers. Keep those handles owned here: borrowing and cloning them
-    // again would make every unique array look shared at its mutation boundary.
+    // again would make every unique array or string look shared at its
+    // mutation boundary.
+    if implementation == IntrinsicImplementation::StringAppend {
+        expect_arity(row, &args, 2)?;
+        string_bytes(&args[0], "String.append", 0)?;
+        string_bytes(&args[1], "String.append", 1)?;
+        let mut args = args.into_iter();
+        let lhs = args.next().expect("checked string append arity");
+        let rhs = args.next().expect("checked string append arity");
+        return lhs
+            .try_string_append(&rhs)
+            .map(IntrinsicResult::owned)
+            .ok_or_else(|| VmRefusal::InvalidStringObject.into());
+    }
     if implementation == IntrinsicImplementation::ArrayPush {
         expect_arity(row, &args, 2)?;
         array_value(&args[0], "Array.push", 0)?;
@@ -5341,9 +5663,6 @@ fn invoke_intrinsic(
             .map(IntrinsicResult::owned)
             .map_err(|_| VmRefusal::InvalidByteArrayObject.into());
     }
-    if let Some(result) = scalar_nat_result(implementation, &args) {
-        return Ok(result);
-    }
     dispatch_intrinsic(implementation, row, &args, max_nat_magnitude_bytes)
 }
 
@@ -5369,6 +5688,7 @@ fn dispatch_intrinsic(
         IntrinsicImplementation::ArrayConstruction(intrinsic) => intrinsic.invoke(row, args),
         IntrinsicImplementation::ArrayExtra(_)
         | IntrinsicImplementation::FloatArray(_)
+        | IntrinsicImplementation::StringAppend
         | IntrinsicImplementation::ArrayPush
         | IntrinsicImplementation::ByteArrayPush
         | IntrinsicImplementation::ByteArraySet
@@ -5414,175 +5734,187 @@ fn dispatch_intrinsic(
             };
             Ok(uint8_result(u8::from(value)))
         }
+        // Nat rows bound directly to Marrow's single-source-of-truth exported
+        // `lean_nat_*` ABI (bead franken_lean-z8j.1.24). Golem validates
+        // operand tags and charges `max_nat_magnitude_bytes` before calling
+        // the ABI primitive so resource exhaustion stays typed `Inconclusive`.
         IntrinsicImplementation::NatAdd => {
             expect_arity(row, args, 2)?;
-            let sum = with_nat_views(
+            with_nat_views(
                 &args[0],
                 &args[1],
                 "Nat.add",
-                |left, right| -> Result<_, IntrinsicFailure> {
+                |left, right| -> Result<(), IntrinsicFailure> {
                     let result_bits = if left.is_zero() && right.is_zero() {
                         0
                     } else {
                         u128::from(left.bit_length().max(right.bit_length())) + 1
                     };
-                    ensure_nat_bits(max_nat_magnitude_bytes, result_bits)?;
-                    Ok(left.add(right))
+                    ensure_nat_bits(max_nat_magnitude_bytes, result_bits)
                 },
             )??;
-            finish_nat_result(sum, max_nat_magnitude_bytes)
+            finish_abi_bignum_result(
+                args[0].abi_nat_binop(AbiNatBinOp::Add, &args[1]),
+                max_nat_magnitude_bytes,
+            )
         }
         IntrinsicImplementation::NatBeq => {
             expect_arity(row, args, 2)?;
-            let equal =
-                with_nat_views(&args[0], &args[1], "Nat.beq", |left, right| left.beq(right))?;
-            Ok(IntrinsicResult::scalar(Obj::mk_nat(if equal {
-                1
-            } else {
-                0
-            })))
+            with_nat_views(&args[0], &args[1], "Nat.beq", |_, _| ())?;
+            let equal = args[0].abi_nat_cmp(AbiNatCmp::Eq, &args[1]);
+            Ok(IntrinsicResult::scalar(Obj::mk_nat(usize::from(equal))))
         }
         IntrinsicImplementation::NatBle => {
             expect_arity(row, args, 2)?;
-            let less_or_equal =
-                with_nat_views(&args[0], &args[1], "Nat.ble", |left, right| left.ble(right))?;
-            Ok(IntrinsicResult::scalar(Obj::mk_nat(if less_or_equal {
-                1
-            } else {
-                0
-            })))
+            with_nat_views(&args[0], &args[1], "Nat.ble", |_, _| ())?;
+            let less_or_equal = args[0].abi_nat_cmp(AbiNatCmp::Le, &args[1]);
+            Ok(IntrinsicResult::scalar(Obj::mk_nat(usize::from(
+                less_or_equal,
+            ))))
         }
         IntrinsicImplementation::NatSub => {
             expect_arity(row, args, 2)?;
-            let difference = with_nat_views(
+            with_nat_views(
                 &args[0],
                 &args[1],
                 "Nat.sub",
-                |left, right| -> Result<_, IntrinsicFailure> {
-                    ensure_nat_bits(max_nat_magnitude_bytes, u128::from(left.bit_length()))?;
-                    Ok(left.sub(right))
+                |left, _| -> Result<(), IntrinsicFailure> {
+                    ensure_nat_bits(max_nat_magnitude_bytes, u128::from(left.bit_length()))
                 },
             )??;
-            finish_nat_result(difference, max_nat_magnitude_bytes)
+            finish_abi_bignum_result(
+                args[0].abi_nat_binop(AbiNatBinOp::Sub, &args[1]),
+                max_nat_magnitude_bytes,
+            )
         }
         IntrinsicImplementation::NatMul => {
             expect_arity(row, args, 2)?;
-            let product = with_nat_views(
+            with_nat_views(
                 &args[0],
                 &args[1],
                 "Nat.mul",
-                |left, right| -> Result<_, IntrinsicFailure> {
+                |left, right| -> Result<(), IntrinsicFailure> {
                     let result_bits = if left.is_zero() || right.is_zero() {
                         0
                     } else {
                         u128::from(left.bit_length()) + u128::from(right.bit_length())
                     };
-                    ensure_nat_bits(max_nat_magnitude_bytes, result_bits)?;
-                    Ok(left.mul(right))
+                    ensure_nat_bits(max_nat_magnitude_bytes, result_bits)
                 },
             )??;
-            finish_nat_result(product, max_nat_magnitude_bytes)
+            finish_abi_bignum_result(
+                args[0].abi_nat_binop(AbiNatBinOp::Mul, &args[1]),
+                max_nat_magnitude_bytes,
+            )
         }
         // Nat.divExact shares Nat.div's runtime: the pin's definition is
         // `x / y` with the divisibility proof erased before the call
         // (Init/Data/Nat/Div/Basic.lean:110).
         IntrinsicImplementation::NatDiv | IntrinsicImplementation::NatDivExact => {
             expect_arity(row, args, 2)?;
-            let quotient = with_nat_views(
+            with_nat_views(
                 &args[0],
                 &args[1],
                 "Nat.div",
-                |dividend, divisor| -> Result<_, IntrinsicFailure> {
-                    ensure_nat_bits(max_nat_magnitude_bytes, u128::from(dividend.bit_length()))?;
-                    Ok(dividend.div(divisor))
+                |dividend, _| -> Result<(), IntrinsicFailure> {
+                    ensure_nat_bits(max_nat_magnitude_bytes, u128::from(dividend.bit_length()))
                 },
             )??;
-            finish_nat_result(quotient, max_nat_magnitude_bytes)
+            finish_abi_bignum_result(
+                args[0].abi_nat_binop(AbiNatBinOp::Div, &args[1]),
+                max_nat_magnitude_bytes,
+            )
         }
         IntrinsicImplementation::NatGcd => {
             expect_arity(row, args, 2)?;
-            let gcd = with_nat_views(
+            with_nat_views(
                 &args[0],
                 &args[1],
                 "Nat.gcd",
-                |left, right| -> Result<_, IntrinsicFailure> {
+                |left, right| -> Result<(), IntrinsicFailure> {
                     ensure_nat_bits(
                         max_nat_magnitude_bytes,
                         u128::from(left.bit_length().max(right.bit_length())),
-                    )?;
-                    Ok(left.gcd(right))
+                    )
                 },
             )??;
-            finish_nat_result(gcd, max_nat_magnitude_bytes)
+            finish_abi_bignum_result(
+                args[0].abi_nat_binop(AbiNatBinOp::Gcd, &args[1]),
+                max_nat_magnitude_bytes,
+            )
         }
         IntrinsicImplementation::NatLand => {
             expect_arity(row, args, 2)?;
-            let result = with_nat_views(
+            with_nat_views(
                 &args[0],
                 &args[1],
                 "Nat.land",
-                |left, right| -> Result<_, IntrinsicFailure> {
+                |left, right| -> Result<(), IntrinsicFailure> {
                     ensure_nat_bits(
                         max_nat_magnitude_bytes,
                         u128::from(left.bit_length().min(right.bit_length())),
-                    )?;
-                    Ok(left.land(right))
+                    )
                 },
             )??;
-            finish_nat_result(result, max_nat_magnitude_bytes)
+            finish_abi_bignum_result(
+                args[0].abi_nat_binop(AbiNatBinOp::Land, &args[1]),
+                max_nat_magnitude_bytes,
+            )
         }
         IntrinsicImplementation::NatLog2 => {
             expect_arity(row, args, 1)?;
-            let result = with_nat_view(&args[0], "Nat.log2", 0, |value| {
-                BigNat::from_u64(value.bit_length().saturating_sub(1))
-            })?;
-            finish_nat_result(result, max_nat_magnitude_bytes)
+            with_nat_view(&args[0], "Nat.log2", 0, |_| ())?;
+            finish_abi_bignum_result(args[0].abi_nat_log2(), max_nat_magnitude_bytes)
         }
         IntrinsicImplementation::NatLor => {
             expect_arity(row, args, 2)?;
-            let result = with_nat_views(
+            with_nat_views(
                 &args[0],
                 &args[1],
                 "Nat.lor",
-                |left, right| -> Result<_, IntrinsicFailure> {
+                |left, right| -> Result<(), IntrinsicFailure> {
                     ensure_nat_bits(
                         max_nat_magnitude_bytes,
                         u128::from(left.bit_length().max(right.bit_length())),
-                    )?;
-                    Ok(left.lor(right))
+                    )
                 },
             )??;
-            finish_nat_result(result, max_nat_magnitude_bytes)
+            finish_abi_bignum_result(
+                args[0].abi_nat_binop(AbiNatBinOp::Lor, &args[1]),
+                max_nat_magnitude_bytes,
+            )
         }
         // Nat.modCore x y = if 0 < y then x mod y else x (Init/Prelude.lean:2196):
         // the zero divisor yields the dividend, which is exactly Nat.mod's
         // runtime contract, so one handler serves both rows.
         IntrinsicImplementation::NatMod | IntrinsicImplementation::NatModCore => {
             expect_arity(row, args, 2)?;
-            let remainder = with_nat_views(
+            with_nat_views(
                 &args[0],
                 &args[1],
                 "Nat.mod",
-                |dividend, divisor| -> Result<_, IntrinsicFailure> {
-                    ensure_nat_bits(max_nat_magnitude_bytes, u128::from(dividend.bit_length()))?;
-                    Ok(dividend.rem(divisor))
+                |dividend, _| -> Result<(), IntrinsicFailure> {
+                    ensure_nat_bits(max_nat_magnitude_bytes, u128::from(dividend.bit_length()))
                 },
             )??;
-            finish_nat_result(remainder, max_nat_magnitude_bytes)
+            finish_abi_bignum_result(
+                args[0].abi_nat_binop(AbiNatBinOp::Mod, &args[1]),
+                max_nat_magnitude_bytes,
+            )
         }
         IntrinsicImplementation::NatPow => {
             expect_arity(row, args, 2)?;
-            let power = with_nat_views(
+            let short_circuit = with_nat_views(
                 &args[0],
                 &args[1],
                 "Nat.pow",
-                |base, exponent| -> Result<_, IntrinsicFailure> {
+                |base, exponent| -> Result<Option<usize>, IntrinsicFailure> {
                     if exponent.is_zero() {
-                        return Ok(BigNat::from_u64(1));
+                        return Ok(Some(1));
                     }
                     match base.to_u64() {
-                        Some(0) => return Ok(BigNat::zero()),
-                        Some(1) => return Ok(BigNat::from_u64(1)),
+                        Some(0) => return Ok(Some(0)),
+                        Some(1) => return Ok(Some(1)),
                         _ => {}
                     }
                     let base_bits = u128::from(base.bit_length());
@@ -5604,133 +5936,149 @@ fn dispatch_intrinsic(
                         max_nat_magnitude_bytes,
                         base_bits.saturating_mul(u128::from(exponent)),
                     )?;
-                    base.checked_pow(exponent)
-                        .ok_or_else(|| nat_magnitude_limit(max_nat_magnitude_bytes, observed))
+                    Ok(None)
                 },
             )??;
-            finish_nat_result(power, max_nat_magnitude_bytes)
+            if let Some(constant) = short_circuit {
+                return Ok(IntrinsicResult::owned(Obj::mk_nat(constant)));
+            }
+            finish_abi_bignum_result(
+                args[0].abi_nat_binop(AbiNatBinOp::Pow, &args[1]),
+                max_nat_magnitude_bytes,
+            )
         }
         IntrinsicImplementation::NatPred => {
             expect_arity(row, args, 1)?;
-            let predecessor = with_nat_view(&args[0], "Nat.pred", 0, |value| {
-                value.sub(BigNatView::from_limbs_le(&[1]))
-            })?;
-            finish_nat_result(predecessor, max_nat_magnitude_bytes)
+            with_nat_view(&args[0], "Nat.pred", 0, |_| ())?;
+            let one = Obj::mk_nat(1);
+            finish_abi_bignum_result(
+                args[0].abi_nat_binop(AbiNatBinOp::Sub, &one),
+                max_nat_magnitude_bytes,
+            )
         }
         IntrinsicImplementation::NatShiftLeft => {
             expect_arity(row, args, 2)?;
-            let shifted = with_nat_views(
+            let zero_base = with_nat_views(
                 &args[0],
                 &args[1],
                 "Nat.shiftLeft",
-                |value, amount| -> Result<_, IntrinsicFailure> {
+                |value, amount| -> Result<bool, IntrinsicFailure> {
                     if value.is_zero() {
-                        return Ok(BigNat::zero());
+                        return Ok(true);
                     }
                     let Some(amount) = amount.to_u64() else {
                         return Err(nat_magnitude_limit(max_nat_magnitude_bytes, u64::MAX));
                     };
                     let result_bits =
                         u128::from(value.bit_length()).saturating_add(u128::from(amount));
-                    ensure_nat_bits(max_nat_magnitude_bytes, result_bits)?;
-                    value.checked_shl(amount).ok_or_else(|| {
-                        nat_magnitude_limit(
+                    if amount > u64::from(u32::MAX) {
+                        return Err(nat_magnitude_limit(
                             max_nat_magnitude_bytes,
                             nat_magnitude_bytes(result_bits),
-                        )
-                    })
+                        ));
+                    }
+                    ensure_nat_bits(max_nat_magnitude_bytes, result_bits)?;
+                    Ok(false)
                 },
             )??;
-            finish_nat_result(shifted, max_nat_magnitude_bytes)
+            if zero_base {
+                return Ok(IntrinsicResult::owned(Obj::mk_nat(0)));
+            }
+            finish_abi_bignum_result(
+                args[0].abi_nat_binop(AbiNatBinOp::ShiftLeft, &args[1]),
+                max_nat_magnitude_bytes,
+            )
         }
         IntrinsicImplementation::NatShiftRight => {
             expect_arity(row, args, 2)?;
-            let shifted = with_nat_views(&args[0], &args[1], "Nat.shiftRight", |value, amount| {
-                amount
-                    .to_u64()
-                    .map_or_else(BigNat::zero, |amount| value.shr(amount))
-            })?;
-            finish_nat_result(shifted, max_nat_magnitude_bytes)
+            let clears_to_zero =
+                with_nat_views(&args[0], &args[1], "Nat.shiftRight", |value, amount| {
+                    amount
+                        .to_u64()
+                        .is_none_or(|shift| value.is_zero() || shift >= value.bit_length())
+                })?;
+            if clears_to_zero {
+                return Ok(IntrinsicResult::owned(Obj::mk_nat(0)));
+            }
+            finish_abi_bignum_result(
+                args[0].abi_nat_binop(AbiNatBinOp::ShiftRight, &args[1]),
+                max_nat_magnitude_bytes,
+            )
         }
         IntrinsicImplementation::NatXor => {
             expect_arity(row, args, 2)?;
-            let result = with_nat_views(
+            with_nat_views(
                 &args[0],
                 &args[1],
                 "Nat.xor",
-                |left, right| -> Result<_, IntrinsicFailure> {
+                |left, right| -> Result<(), IntrinsicFailure> {
                     ensure_nat_bits(
                         max_nat_magnitude_bytes,
                         u128::from(left.bit_length().max(right.bit_length())),
-                    )?;
-                    Ok(left.lxor(right))
+                    )
                 },
             )??;
-            finish_nat_result(result, max_nat_magnitude_bytes)
+            finish_abi_bignum_result(
+                args[0].abi_nat_binop(AbiNatBinOp::Xor, &args[1]),
+                max_nat_magnitude_bytes,
+            )
         }
-        // Int rows (bead franken_lean-m7vm). The pin's scalar plane is
-        // i32-ranged: every fast path computes in i64 and re-boxes through
-        // lean_int64_to_int (src/include/lean/lean.h:1611-1623), while big
-        // operands take the exact mpz paths (lean_int_big_*,
-        // src/runtime/object.cpp). Both planes produce the same mathematical
-        // value, so these handlers compute on sign + magnitude pairs and
-        // canonicalize once; only the zero-divisor contracts differ per row.
+        // Int rows bound directly to Marrow's single-source-of-truth exported
+        // `lean_int_big_*` ABI (bead franken_lean-z8j.1.24).
         IntrinsicImplementation::IntAdd | IntrinsicImplementation::IntSub => {
             expect_arity(row, args, 2)?;
             let is_add = implementation == IntrinsicImplementation::IntAdd;
-            let (negative, magnitude) = with_int_views(
+            with_int_views(
                 &args[0],
                 &args[1],
                 if is_add { "Int.add" } else { "Int.sub" },
-                |left, right| -> Result<_, IntrinsicFailure> {
+                |left, right| -> Result<(), IntrinsicFailure> {
                     let estimate = u128::from(
                         left.magnitude
                             .bit_length()
                             .max(right.magnitude.bit_length()),
                     ) + 1;
-                    ensure_nat_bits(max_nat_magnitude_bytes, estimate)?;
-                    Ok(if is_add {
-                        signed_add(left, right)
-                    } else {
-                        signed_sub(left, right)
-                    })
+                    ensure_nat_bits(max_nat_magnitude_bytes, estimate)
                 },
             )??;
-            finish_int_result(negative, magnitude, max_nat_magnitude_bytes)
+            let op = if is_add {
+                AbiIntBinOp::Add
+            } else {
+                AbiIntBinOp::Sub
+            };
+            finish_abi_bignum_result(args[0].abi_int_binop(op, &args[1]), max_nat_magnitude_bytes)
         }
         IntrinsicImplementation::IntMul => {
             expect_arity(row, args, 2)?;
-            let (negative, product) = with_int_views(
+            with_int_views(
                 &args[0],
                 &args[1],
                 "Int.mul",
-                |left, right| -> Result<_, IntrinsicFailure> {
+                |left, right| -> Result<(), IntrinsicFailure> {
                     let estimate = u128::from(left.magnitude.bit_length())
                         .saturating_add(u128::from(right.magnitude.bit_length()));
-                    ensure_nat_bits(max_nat_magnitude_bytes, estimate)?;
-                    Ok(signed_mul(left, right))
+                    ensure_nat_bits(max_nat_magnitude_bytes, estimate)
                 },
             )??;
-            finish_int_result(negative, product, max_nat_magnitude_bytes)
+            finish_abi_bignum_result(
+                args[0].abi_int_binop(AbiIntBinOp::Mul, &args[1]),
+                max_nat_magnitude_bytes,
+            )
         }
         IntrinsicImplementation::IntNeg => {
             expect_arity(row, args, 1)?;
-            let (negative, magnitude) = with_int_view(
+            with_int_view(
                 &args[0],
                 "Int.neg",
                 0,
-                |value| -> Result<_, IntrinsicFailure> {
+                |value| -> Result<(), IntrinsicFailure> {
                     ensure_nat_bits(
                         max_nat_magnitude_bytes,
                         u128::from(value.magnitude.bit_length()),
-                    )?;
-                    Ok((
-                        !value.negative && !value.magnitude.is_zero(),
-                        value.magnitude.to_owned(),
-                    ))
+                    )
                 },
             )??;
-            finish_int_result(negative, magnitude, max_nat_magnitude_bytes)
+            finish_abi_bignum_result(args[0].abi_int_neg(), max_nat_magnitude_bytes)
         }
         // Init/Data/Int/Basic.lean:61 — negSucc n is -(n + 1), never zero.
         IntrinsicImplementation::IntNegSucc => {
@@ -5772,34 +6120,20 @@ fn dispatch_intrinsic(
         | IntrinsicImplementation::IntDecLe
         | IntrinsicImplementation::IntDecLt => {
             expect_arity(row, args, 2)?;
-            use std::cmp::Ordering;
-            let operation: &'static str = match implementation {
-                IntrinsicImplementation::IntDecEq => "Int.decEq",
-                IntrinsicImplementation::IntDecLe => "Int.decLe",
-                _ => "Int.decLt",
+            let (operation, op) = match implementation {
+                IntrinsicImplementation::IntDecEq => ("Int.decEq", AbiIntCmp::Eq),
+                IntrinsicImplementation::IntDecLe => ("Int.decLe", AbiIntCmp::Le),
+                _ => ("Int.decLt", AbiIntCmp::Lt),
             };
-            let ordering =
-                with_int_views(
-                    &args[0],
-                    &args[1],
-                    operation,
-                    |left, right| match implementation {
-                        IntrinsicImplementation::IntDecEq => {
-                            left.magnitude.beq(right.magnitude) && left.negative == right.negative
-                        }
-                        _ => match signed_cmp(left, right) {
-                            Ordering::Equal => implementation == IntrinsicImplementation::IntDecLe,
-                            Ordering::Less => true,
-                            Ordering::Greater => false,
-                        },
-                    },
-                )?;
+            with_int_views(&args[0], &args[1], operation, |_, _| ())?;
+            let ordering = args[0].abi_int_cmp(op, &args[1]);
             Ok(IntrinsicResult::scalar(Obj::mk_nat(usize::from(ordering))))
         }
         // Init/Data/Int/Basic.lean:278.
         IntrinsicImplementation::IntDecNonneg => {
             expect_arity(row, args, 1)?;
-            let nonneg = with_int_view(&args[0], "Int.decNonneg", 0, |value| !value.negative)?;
+            with_int_view(&args[0], "Int.decNonneg", 0, |_| ())?;
+            let nonneg = args[0].abi_int_nonneg();
             Ok(IntrinsicResult::scalar(Obj::mk_nat(usize::from(nonneg))))
         }
         // T-rounding division: lean_int_div and lean_int_div_exact share one
@@ -5816,22 +6150,23 @@ fn dispatch_intrinsic(
                 IntrinsicImplementation::IntDivExact => "Int.divExact",
                 _ => "Int.ediv",
             };
-            let (negative, quotient) = with_int_views(
+            with_int_views(
                 &args[0],
                 &args[1],
                 operation,
-                |numerator, denominator| -> Result<_, IntrinsicFailure> {
+                |numerator, _| -> Result<(), IntrinsicFailure> {
                     ensure_nat_bits(
                         max_nat_magnitude_bytes,
                         u128::from(numerator.magnitude.bit_length()),
-                    )?;
-                    if denominator.magnitude.is_zero() {
-                        return Ok((false, BigNat::zero()));
-                    }
-                    Ok(signed_quotient(numerator, denominator, euclidean))
+                    )
                 },
             )??;
-            finish_int_result(negative, quotient, max_nat_magnitude_bytes)
+            let op = if euclidean {
+                AbiIntBinOp::EDiv
+            } else {
+                AbiIntBinOp::TDiv
+            };
+            finish_abi_bignum_result(args[0].abi_int_binop(op, &args[1]), max_nat_magnitude_bytes)
         }
         // T-rounding remainder follows the dividend's sign; a zero divisor
         // returns the dividend itself (lean.h:1749-1762). The Euclidean
@@ -5840,30 +6175,23 @@ fn dispatch_intrinsic(
             expect_arity(row, args, 2)?;
             let euclidean = implementation == IntrinsicImplementation::IntEMod;
             let operation: &'static str = if euclidean { "Int.emod" } else { "Int.tmod" };
-            let zero_divisor_identity = with_int_views(
+            with_int_views(
                 &args[0],
                 &args[1],
                 operation,
-                |numerator, denominator| -> Result<_, IntrinsicFailure> {
+                |numerator, _| -> Result<(), IntrinsicFailure> {
                     ensure_nat_bits(
                         max_nat_magnitude_bytes,
                         u128::from(numerator.magnitude.bit_length()),
-                    )?;
-                    Ok(denominator.magnitude.is_zero())
+                    )
                 },
             )??;
-            if zero_divisor_identity {
-                return Ok(IntrinsicResult::owned(args[0].clone_ref()));
-            }
-            let (negative, remainder) = with_int_views(
-                &args[0],
-                &args[1],
-                operation,
-                |numerator, denominator| -> Result<_, IntrinsicFailure> {
-                    Ok(signed_remainder(numerator, denominator, euclidean))
-                },
-            )??;
-            finish_int_result(negative, remainder, max_nat_magnitude_bytes)
+            let op = if euclidean {
+                AbiIntBinOp::EMod
+            } else {
+                AbiIntBinOp::TMod
+            };
+            finish_abi_bignum_result(args[0].abi_int_binop(op, &args[1]), max_nat_magnitude_bytes)
         }
         // UInt8 rows. The pin's inline C computes in the byte storage plane:
         // wrapping two's-complement arithmetic (lean.h uint8 section), C
@@ -7258,12 +7586,6 @@ fn dispatch_intrinsic(
             let value = isize_argument(&args[0], "ISize.toInt64", 0)?;
             signed_width_result(row, value as i64).map_err(Into::into)
         }
-        IntrinsicImplementation::StringAppend => {
-            expect_arity(row, args, 2)?;
-            let mut lhs = string_value(&args[0], "String.append", 0)?;
-            lhs.push_str(&string_value(&args[1], "String.append", 1)?);
-            Ok(IntrinsicResult::owned(Obj::mk_string(&lhs)))
-        }
         IntrinsicImplementation::StringOfByteArray => {
             // The census retains the constructor's UTF-8 proof as its second
             // logical argument. That proof is erased before this one-argument
@@ -7543,19 +7865,13 @@ fn dispatch_intrinsic(
         | IntrinsicImplementation::NatDecLe
         | IntrinsicImplementation::NatDecLt => {
             expect_arity(row, args, 2)?;
-            let operation: &'static str = match implementation {
-                IntrinsicImplementation::NatDecEq => "Nat.decEq",
-                IntrinsicImplementation::NatDecLe => "Nat.decLe",
-                _ => "Nat.decLt",
+            let (operation, op) = match implementation {
+                IntrinsicImplementation::NatDecEq => ("Nat.decEq", AbiNatCmp::Eq),
+                IntrinsicImplementation::NatDecLe => ("Nat.decLe", AbiNatCmp::Le),
+                _ => ("Nat.decLt", AbiNatCmp::Lt),
             };
-            let (left, right) = with_nat_views(&args[0], &args[1], operation, |left, right| {
-                (left.to_owned(), right.to_owned())
-            })?;
-            let ordering = match implementation {
-                IntrinsicImplementation::NatDecEq => left == right,
-                IntrinsicImplementation::NatDecLe => left <= right,
-                _ => left < right,
-            };
+            with_nat_views(&args[0], &args[1], operation, |_, _| ())?;
+            let ordering = args[0].abi_nat_cmp(op, &args[1]);
             Ok(IntrinsicResult::scalar(Obj::mk_nat(usize::from(ordering))))
         }
         // ByteArray.push transfers its consumed reference so the native export
@@ -7998,7 +8314,7 @@ fn dispatch_intrinsic(
         IntrinsicImplementation::ThunkNew => {
             expect_arity(row, args, 1)?;
             expect_value_kind(&args[0], "Thunk.mk", 0, "Golem closure", ValueKind::Closure)?;
-            if args[0].closure_shell_parts().is_none() {
+            if args[0].closure_shell_parts().is_none() && !args[0].is_callable_native_closure() {
                 return Err(VmRefusal::UnsupportedNativeClosure.into());
             }
             Ok(IntrinsicResult::owned(Obj::mk_thunk_closure(
@@ -8881,94 +9197,6 @@ fn with_int_views<R>(
     })?
 }
 
-fn subtract_magnitudes(minuend: IntView<'_>, subtrahend: IntView<'_>) -> (bool, BigNat) {
-    if minuend.magnitude.beq(subtrahend.magnitude) {
-        (false, BigNat::zero())
-    } else if minuend.magnitude.ble(subtrahend.magnitude) {
-        (true, subtrahend.magnitude.sub(minuend.magnitude))
-    } else {
-        (false, minuend.magnitude.sub(subtrahend.magnitude))
-    }
-}
-
-fn signed_add(left: IntView<'_>, right: IntView<'_>) -> (bool, BigNat) {
-    match (left.negative, right.negative) {
-        (false, false) => (false, left.magnitude.add(right.magnitude)),
-        (true, true) => (true, left.magnitude.add(right.magnitude)),
-        (true, false) => subtract_magnitudes(right, left),
-        (false, true) => subtract_magnitudes(left, right),
-    }
-}
-
-fn signed_sub(left: IntView<'_>, right: IntView<'_>) -> (bool, BigNat) {
-    match (left.negative, right.negative) {
-        (false, false) => subtract_magnitudes(left, right),
-        (true, true) => subtract_magnitudes(right, left),
-        (true, false) => (true, left.magnitude.add(right.magnitude)),
-        (false, true) => (false, left.magnitude.add(right.magnitude)),
-    }
-}
-
-fn signed_mul(left: IntView<'_>, right: IntView<'_>) -> (bool, BigNat) {
-    (
-        left.negative != right.negative,
-        left.magnitude.mul(right.magnitude),
-    )
-}
-
-fn cmp_magnitudes(left: BigNatView<'_>, right: BigNatView<'_>) -> std::cmp::Ordering {
-    if left.beq(right) {
-        std::cmp::Ordering::Equal
-    } else if left.ble(right) {
-        std::cmp::Ordering::Less
-    } else {
-        std::cmp::Ordering::Greater
-    }
-}
-
-fn signed_cmp(left: IntView<'_>, right: IntView<'_>) -> std::cmp::Ordering {
-    match (left.negative, right.negative) {
-        (false, true) => std::cmp::Ordering::Greater,
-        (true, false) => std::cmp::Ordering::Less,
-        (false, false) => cmp_magnitudes(left.magnitude, right.magnitude),
-        (true, true) => cmp_magnitudes(right.magnitude, left.magnitude),
-    }
-}
-
-/// Truncated division shares its body across tdiv and divExact; the Euclidean
-/// form bumps the quotient when the truncated remainder is negative so the
-/// final remainder lands in `0 <= r < |d|` (lean.h:1765-1805).
-fn signed_quotient(
-    numerator: IntView<'_>,
-    denominator: IntView<'_>,
-    euclidean: bool,
-) -> (bool, BigNat) {
-    let truncated = numerator.magnitude.div(denominator.magnitude);
-    let remainder = numerator.magnitude.rem(denominator.magnitude);
-    let quotient = if euclidean && numerator.negative && !remainder.is_zero() {
-        truncated.as_view().add(BigNatView::from_limbs_le(&[1]))
-    } else {
-        truncated
-    };
-    let negative = (numerator.negative != denominator.negative) && !quotient.is_zero();
-    (negative, quotient)
-}
-
-/// The T-rounding remainder keeps the dividend's sign; the E-rounding form
-/// normalizes into a nonnegative residue (lean.h:1749-1845).
-fn signed_remainder(
-    numerator: IntView<'_>,
-    denominator: IntView<'_>,
-    euclidean: bool,
-) -> (bool, BigNat) {
-    let truncated = numerator.magnitude.rem(denominator.magnitude);
-    if euclidean && numerator.negative && !truncated.is_zero() {
-        (false, denominator.magnitude.sub(truncated.as_view()))
-    } else {
-        (numerator.negative && !truncated.is_zero(), truncated)
-    }
-}
-
 /// Canonicalize a signed magnitude exactly as the pin re-boxes results:
 /// scalar when it fits the i32 plane (lean_int64_to_int), signed mpz
 /// otherwise, zero always positive.
@@ -9470,9 +9698,9 @@ pub fn value_kind(value: &Obj) -> ValueKind {
 mod tests {
     use super::*;
 
-    /// The scalar `Nat` branch answers exactly as the bignum arm it bypasses,
-    /// at every operand boundary and magnitude ceiling, and steps aside
-    /// wherever the bignum arm could refuse or box.
+    /// The single-source-of-truth ABI-backed `Nat` intrinsics agree with exact
+    /// `BigNat` arithmetic across every scalar/heap boundary and honor
+    /// `max_nat_magnitude_bytes` ceilings and arity refusals.
     #[test]
     fn the_scalar_nat_branch_agrees_with_the_bignum_arm() -> Result<(), String> {
         // `LEAN_MAX_SMALL_NAT` is `SIZE_MAX >> 1` (`lean.h:1380`).
@@ -9507,82 +9735,85 @@ mod tests {
             (IntrinsicImplementation::NatDecLe, "extern:Nat.decLe"),
             (IntrinsicImplementation::NatDecLt, "extern:Nat.decLt"),
         ];
-        let ceilings = [0, 7, 8, 16, u64::MAX];
-        let (mut answered, mut declined) = (0usize, 0usize);
-        let mut agree = |implementation, row: &str, values: &[usize]| -> Result<(), String> {
-            let args: Vec<Obj> = values.iter().map(|&value| Obj::mk_nat(value)).collect();
-            let Some(fast) = scalar_nat_result(implementation, &args) else {
-                declined += 1;
-                return Ok(());
-            };
-            answered += 1;
-            for ceiling in ceilings {
-                let slow =
-                    dispatch_intrinsic(implementation, row, &args, ceiling).map_err(|_| {
-                        format!("{row} {values:?} at {ceiling}: the bignum arm refused")
-                    })?;
-                assert_eq!(slow.ownership(), fast.ownership(), "{row} {values:?}");
-                let slow = slow.into_object();
-                assert!(
-                    slow.is_scalar() && fast.value.is_scalar(),
-                    "{row} {values:?}"
-                );
-                assert_eq!(
-                    slow.unbox(),
-                    fast.value.unbox(),
-                    "{row} {values:?} at {ceiling}"
-                );
+        let obj_to_bignat = |obj: &Obj| -> BigNat {
+            if obj.is_scalar() {
+                BigNat::from_u64(obj.unbox() as u64)
+            } else {
+                let (_, _, limbs) = obj.try_mpz_view().expect("Nat mpz");
+                BigNatView::from_limbs_le(limbs).to_owned()
             }
-            Ok(())
         };
         for (implementation, row) in rows {
-            for left in operands {
-                for right in operands {
-                    agree(implementation, row, &[left, right])?;
+            for &left in &operands {
+                for &right in &operands {
+                    let args = [Obj::mk_nat(left), Obj::mk_nat(right)];
+                    let got = dispatch_intrinsic(implementation, row, &args, u64::MAX)
+                        .map_err(|_| format!("{row} ({left}, {right}) refused"))?
+                        .into_object();
+                    let l = BigNat::from_u64(left as u64);
+                    let r = BigNat::from_u64(right as u64);
+                    let expected =
+                        match implementation {
+                            IntrinsicImplementation::NatAdd => l.add(&r),
+                            IntrinsicImplementation::NatSub => l.as_view().sub(r.as_view()),
+                            IntrinsicImplementation::NatMul => l.mul(&r),
+                            IntrinsicImplementation::NatDiv
+                            | IntrinsicImplementation::NatDivExact => l.as_view().div(r.as_view()),
+                            IntrinsicImplementation::NatMod
+                            | IntrinsicImplementation::NatModCore => l.as_view().rem(r.as_view()),
+                            IntrinsicImplementation::NatBeq | IntrinsicImplementation::NatDecEq => {
+                                BigNat::from_u64(u64::from(left == right))
+                            }
+                            IntrinsicImplementation::NatBle | IntrinsicImplementation::NatDecLe => {
+                                BigNat::from_u64(u64::from(left <= right))
+                            }
+                            IntrinsicImplementation::NatDecLt => {
+                                BigNat::from_u64(u64::from(left < right))
+                            }
+                            _ => unreachable!(),
+                        };
+                    assert_eq!(obj_to_bignat(&got), expected, "{row} ({left}, {right})");
                 }
             }
         }
-        for value in operands {
-            agree(
+        for &value in &operands {
+            let got = dispatch_intrinsic(
                 IntrinsicImplementation::NatPred,
                 "extern:Nat.pred",
-                &[value],
-            )?;
+                &[Obj::mk_nat(value)],
+                u64::MAX,
+            )
+            .map_err(|_| format!("Nat.pred {value} refused"))?
+            .into_object();
+            assert_eq!(got.unbox(), value.saturating_sub(1));
         }
-        // The branch fires for every predicate pair and steps aside where a
-        // sum or product could leave the scalar range.
+        // Zero magnitude budget refuses heap overflow while still accepting small sums.
         assert!(
-            answered > rows.len() * operands.len(),
-            "answered {answered}"
-        );
-        assert!(declined > 0, "declined {declined}");
-        assert!(
-            scalar_nat_result(
+            dispatch_intrinsic(
                 IntrinsicImplementation::NatAdd,
-                &[Obj::mk_nat(quarter), Obj::mk_nat(0)]
+                "extern:Nat.add",
+                &[Obj::mk_nat(max), Obj::mk_nat(1)],
+                0,
             )
-            .is_none()
+            .is_err()
         );
         assert!(
-            scalar_nat_result(
-                IntrinsicImplementation::NatMul,
-                &[Obj::mk_nat(1 << 32), Obj::mk_nat(1 << 31)]
+            dispatch_intrinsic(
+                IntrinsicImplementation::NatAdd,
+                "extern:Nat.add",
+                &[Obj::mk_nat(1)],
+                u64::MAX,
             )
-            .is_none()
+            .is_err()
         );
-        // A boxed operand and a wrong arity both stay with the bignum arm,
-        // which owns their answers and refusals.
-        let boxed = Obj::mk_mpz(&[0, 1], false);
         assert!(
-            scalar_nat_result(IntrinsicImplementation::NatAdd, &[boxed, Obj::mk_nat(1)]).is_none()
-        );
-        assert!(scalar_nat_result(IntrinsicImplementation::NatAdd, &[Obj::mk_nat(1)]).is_none());
-        assert!(
-            scalar_nat_result(
+            dispatch_intrinsic(
                 IntrinsicImplementation::NatPred,
-                &[Obj::mk_nat(1), Obj::mk_nat(1)]
+                "extern:Nat.pred",
+                &[Obj::mk_nat(1), Obj::mk_nat(1)],
+                u64::MAX,
             )
-            .is_none()
+            .is_err()
         );
         Ok(())
     }
