@@ -11,7 +11,11 @@ fn scratch(name: &str, bytes: &[u8]) -> PathBuf {
     // other agents can fill; scratch lives next to the build artifacts.
     let dir = fln_core::checked_manifest_dir!().join("../../target_local/fln-unsafe-region-tests");
     std::fs::create_dir_all(&dir).expect("scratch dir");
-    let path = dir.join(format!("{name}-{}", std::process::id()));
+    #[cfg(not(target_arch = "wasm32"))]
+    let tag = std::process::id();
+    #[cfg(target_arch = "wasm32")]
+    let tag = 0u32;
+    let path = dir.join(format!("{name}-{tag}"));
     let mut f = std::fs::File::create(&path).expect("create");
     f.write_all(bytes).expect("write");
     f.sync_all().expect("sync");
@@ -227,7 +231,7 @@ fn typed_failures_for_bad_sources() {
         Err(MapError::Io(_))
     ));
     assert!(matches!(
-        RegionMapping::map_file_private(&std::env::temp_dir()),
+        RegionMapping::map_file_private(empty.parent().expect("scratch dir")),
         Err(MapError::Io(_))
     ));
 }

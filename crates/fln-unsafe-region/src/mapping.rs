@@ -5,18 +5,25 @@
 //! Soundness invariant (the covenant argument for the safe slice views):
 //! a `RegionMapping` privately maps a REGULAR file that the region store
 //! treats as an immutable artifact (olean/CAS discipline — the same posture
-//! the Reference's own loader takes). Linux `MAP_PRIVATE` and Windows
-//! `FILE_MAP_COPY` keep writes private to this view. The store must not mutate
+//! the Reference's own loader takes). Linux/macOS `MAP_PRIVATE`, Windows
+//! `FILE_MAP_COPY`, and `wasm32` owned heap buffers keep writes private to
+//! this view. The store must not mutate
 //! or truncate a live artifact: such interference can produce an operating
 //! system paging fault. The mapping owns its range
 //! exclusively: slices borrow it under ordinary borrow rules, and `seal`
 //! refuses to run while a mutable borrow could exist (it takes `&mut self`).
 //!
-//! Page facts (`page_size`) come from `/proc/self/auxv` (`AT_PAGESZ`) on Linux
-//! and `GetSystemInfo` on Windows. No libc or additional crate is required.
+//! Page facts (`page_size`) come from `/proc/self/auxv` (`AT_PAGESZ`) on Linux,
+//! `sysconf(_SC_PAGESIZE)` on macOS, `GetSystemInfo` on Windows, and the fixed
+//! 64 KiB WebAssembly linear-memory page size on `wasm32`. No libc or
+//! additional crate is required.
 
+#[cfg(target_os = "macos")]
+use crate::macos;
 #[cfg(target_os = "linux")]
 use crate::sys;
+#[cfg(target_arch = "wasm32")]
+use crate::wasm;
 #[cfg(target_os = "windows")]
 use crate::windows;
 use std::fs::File;
@@ -55,14 +62,23 @@ impl std::fmt::Display for MapError {
 
 impl std::error::Error for MapError {}
 
-/// The operating system's page size. Linux reads `/proc/self/auxv`
-/// (`AT_PAGESZ` = 6), falling back to 4096 if auxv is unreadable; Windows
-/// queries `GetSystemInfo`. Windows fixed mappings additionally require its
-/// allocation granularity, which can be larger than this protection unit.
+/// The platform's page size: `/proc/self/auxv` (`AT_PAGESZ` = 6) on Linux
+/// (falling back to 4096 if unreadable), `sysconf(_SC_PAGESIZE)` on macOS,
+/// `GetSystemInfo` on Windows, and 65536 (WebAssembly linear memory page size)
+/// on `wasm32`. Windows fixed mappings additionally require its allocation
+/// granularity, which can be larger than this protection unit.
 pub fn page_size() -> usize {
     #[cfg(target_os = "windows")]
     {
         windows::page_geometry().0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::page_size()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm::PAGE_SIZE
     }
     #[cfg(target_os = "linux")]
     {
@@ -83,10 +99,35 @@ pub fn page_size() -> usize {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn round_up_pages(len: usize) -> usize {
     let page = page_size();
     len.div_ceil(page) * page
+}
+
+fn open_and_measure_region_file(path: &Path) -> Result<(File, usize), MapError> {
+    let file = File::open(path).map_err(MapError::Io)?;
+    let meta = file.metadata().map_err(MapError::Io)?;
+    if !meta.is_file() {
+        return Err(MapError::Io(std::io::Error::other(
+            "region source is not a regular file",
+        )));
+    }
+    // Both slice constructors require a range no larger than isize::MAX.
+    // Reject oversized artifacts before requesting any native mapping.
+    let len = usize::try_from(meta.len())
+        .ok()
+        .filter(|len| *len <= isize::MAX as usize)
+        .ok_or_else(|| {
+            MapError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "region file exceeds the maximum slice length",
+            ))
+        })?;
+    if len == 0 {
+        return Err(MapError::Empty);
+    }
+    Ok((file, len))
 }
 
 /// A private copy-on-write mapping of a region file. See the module
@@ -110,12 +151,12 @@ impl RegionMapping {
     /// means the address is unavailable (including the null address, which
     /// cannot back a Rust slice). The caller can use [`Self::map_file_private`]
     /// plus a relocation walk. Windows requires allocation-granularity
-    /// alignment; Linux requires page alignment.
+    /// alignment; Linux, macOS, and `wasm32` require page alignment.
     pub fn try_map_file_private_at(
         path: &Path,
         base: usize,
     ) -> Result<Option<RegionMapping>, MapError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_arch = "wasm32"))]
         let alignment = page_size();
         #[cfg(target_os = "windows")]
         let alignment = windows::page_geometry().1;
@@ -125,10 +166,19 @@ impl RegionMapping {
         if base == 0 {
             return Ok(None);
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // Validate the source file identically to native backends, then
+            // report fixed-base unavailability so callers run relocation.
+            let _ = open_and_measure_region_file(path)?;
+            Ok(None)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         match Self::map_common(path, Some(base)) {
-            // Older Linux kernels may ignore MAP_FIXED_NOREPLACE. Never
-            // publish an at-base success for a mapping at another address;
-            // dropping this owned view also releases the unexpected range.
+            // Older Linux kernels may ignore MAP_FIXED_NOREPLACE, and macOS
+            // treats non-MAP_FIXED addresses as hints. Never publish an
+            // at-base success for a mapping at another address; dropping this
+            // owned view also releases the unexpected range.
             Ok(mapping) if mapping.addr() != base => Ok(None),
             Ok(mapping) => Ok(Some(mapping)),
             #[cfg(target_os = "linux")]
@@ -145,27 +195,12 @@ impl RegionMapping {
     // UNSAFE-LEDGER: FLN-UL-0058
     #[allow(unsafe_code)]
     fn map_common(path: &Path, fixed: Option<usize>) -> Result<RegionMapping, MapError> {
-        let file = File::open(path).map_err(MapError::Io)?;
-        let meta = file.metadata().map_err(MapError::Io)?;
-        if !meta.is_file() {
-            return Err(MapError::Io(std::io::Error::other(
-                "region source is not a regular file",
-            )));
-        }
-        // Both slice constructors require a range no larger than isize::MAX.
-        // Reject oversized artifacts before requesting any native mapping.
-        let len = usize::try_from(meta.len())
-            .ok()
-            .filter(|len| *len <= isize::MAX as usize)
-            .ok_or_else(|| {
-                MapError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "region file exceeds the maximum slice length",
-                ))
-            })?;
-        if len == 0 {
-            return Err(MapError::Empty);
-        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = fixed;
+        #[cfg(target_arch = "wasm32")]
+        let (mut file, len) = open_and_measure_region_file(path)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let (file, len) = open_and_measure_region_file(path)?;
         #[cfg(target_os = "linux")]
         let (addr_hint, flags) = match fixed {
             Some(base) => (base, sys::MAP_PRIVATE | sys::MAP_FIXED_NOREPLACE),
@@ -189,11 +224,20 @@ impl RegionMapping {
             call: "mmap",
             errno,
         })?;
+        #[cfg(target_os = "macos")]
+        // SAFETY: len > 0 and slice-bounded; file is open and readable; fixed
+        // bases are page-aligned and nonnull. The returned range is uniquely
+        // owned by the new RegionMapping and released in Drop.
+        let addr = unsafe { macos::map_private(&file, len, fixed) }?;
         #[cfg(target_os = "windows")]
         // SAFETY: the readable regular file stays alive through the call;
         // len is nonzero and slice-bounded; fixed bases are nonnull and
         // allocation-aligned. The returned view belongs to this mapping.
         let addr = unsafe { windows::map_private(&file, len, fixed) }?;
+        #[cfg(target_arch = "wasm32")]
+        // SAFETY: len is nonzero and slice-bounded; alloc_private returns an
+        // initialized, PAGE_SIZE-aligned owned buffer released in Drop.
+        let addr = unsafe { wasm::alloc_private(&mut file, len) }?;
         let mapping = RegionMapping {
             addr,
             len,
@@ -266,10 +310,16 @@ impl RegionMapping {
                 errno,
             },
         )?;
+        #[cfg(target_os = "macos")]
+        // SAFETY: the range is an owned mapping; `&mut self` proves no live
+        // borrow exists while Darwin narrows its protections to PROT_READ.
+        unsafe { macos::protect_readonly(self.addr, round_up_pages(self.len)) }?;
         #[cfg(target_os = "windows")]
         // SAFETY: the entire range belongs to this view, and `&mut self`
         // excludes live borrows while Windows narrows its page protection.
         unsafe { windows::protect_readonly(self.addr, self.len) }?;
+        // On wasm32 linear memory there is no hardware page protection;
+        // setting `sealed = true` enforces immutability through the safe API.
         self.sealed = true;
         Ok(())
     }
@@ -284,9 +334,18 @@ impl Drop for RegionMapping {
         // failure here is unreachable for a well-formed mapping and is
         // deliberately ignored (nothing sound can be done in Drop).
         let _ = unsafe { sys::sys_munmap(self.addr, round_up_pages(self.len)) };
+        #[cfg(target_os = "macos")]
+        // SAFETY: the range is owned and all borrowed slices ended before Drop.
+        let _ = unsafe { macos::unmap(self.addr, round_up_pages(self.len)) };
         #[cfg(target_os = "windows")]
         // SAFETY: addr is the original base of this uniquely owned native
         // file view, and all borrowed slices ended before Drop.
         let _ = unsafe { windows::unmap(self.addr) };
+        #[cfg(target_arch = "wasm32")]
+        // SAFETY: addr was allocated by `wasm::alloc_private` with `self.len`,
+        // and all borrowed slices ended before Drop.
+        unsafe {
+            wasm::dealloc_private(self.addr, self.len);
+        }
     }
 }

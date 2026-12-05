@@ -23,8 +23,12 @@ use fln_unsafe_region::mapping::{MapError, RegionMapping};
 
 #[cfg(target_os = "linux")]
 const RAW_WRITE_FAULT: &str = "SIGSEGV terminates this process before the next fact";
+#[cfg(target_os = "macos")]
+const RAW_WRITE_FAULT: &str = "SIGBUS/SIGSEGV terminates this process before the next fact";
 #[cfg(target_os = "windows")]
 const RAW_WRITE_FAULT: &str = "access violation terminates this process before the next fact";
+#[cfg(target_arch = "wasm32")]
+const RAW_WRITE_FAULT: &str = "wasm32 linear memory has no hardware page protection";
 
 fn fact(kind: &str, body: &str) {
     // Stdout is line-buffered: each fact is flushed by its newline, so the
@@ -42,6 +46,7 @@ fn fact(kind: &str, body: &str) {
 /// it is trusted (a surviving write is reported and the lane fails).
 // UNSAFE-LEDGER: FLN-UL-0063
 #[allow(unsafe_code)]
+#[cfg(not(target_arch = "wasm32"))]
 fn raw_write(addr: usize) {
     // SAFETY: none claimed, deliberately — this is the invariant violation the drill
     // exists to punish, and the doc comment above states the full justification: the
@@ -124,18 +129,29 @@ fn main() {
             }
         },
         "raw-write" => {
-            fact(
-                "attempting_raw_write",
-                &format!("{{\"expected\":\"{RAW_WRITE_FAULT}\"}}"),
-            );
-            raw_write(mapping.addr());
-            // Reaching this line means the kernel let the write through:
-            // the hardening is broken and the lane must fail.
-            fact(
-                "verdict",
-                "{\"ok\":false,\"law\":\"raw write to a sealed region did not trap\"}",
-            );
-            std::process::exit(5);
+            #[cfg(target_arch = "wasm32")]
+            {
+                fact(
+                    "verdict",
+                    &format!("{{\"ok\":false,\"law\":\"{RAW_WRITE_FAULT}\"}}"),
+                );
+                std::process::exit(3);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                fact(
+                    "attempting_raw_write",
+                    &format!("{{\"expected\":\"{RAW_WRITE_FAULT}\"}}"),
+                );
+                raw_write(mapping.addr());
+                // Reaching this line means the kernel let the write through:
+                // the hardening is broken and the lane must fail.
+                fact(
+                    "verdict",
+                    "{\"ok\":false,\"law\":\"raw write to a sealed region did not trap\"}",
+                );
+                std::process::exit(5);
+            }
         }
         other => {
             eprintln!("unknown mode {other}");
