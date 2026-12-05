@@ -86,6 +86,67 @@ pub enum StdioPutStrError {
     MalformedResult { bytes_written: usize },
 }
 
+/// Typed refusal returned by [`Obj::try_apply_native`] (FL-INV-07).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NativeApplyError {
+    /// Application requires at least one argument.
+    EmptyArgs,
+    /// Callee is not a closure object.
+    NotCallable,
+    /// Callee is a non-callable layout shell (`m_fun == dangling`).
+    UnboundShellClosure,
+    /// Callee is one of the four unreviewed `IO.FS.Stream` methods still
+    /// quarantined from general VM application.
+    QuarantinedStdioClosure,
+    /// A re-entrant native->VM closure callback latched a typed fault.
+    CallbackFault(crate::vm_trampoline::VmTrampolineFault),
+}
+
+/// Binary `Nat` operations bound directly to Marrow's exported `lean_nat_*` ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AbiNatBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Land,
+    Lor,
+    Xor,
+    Gcd,
+    ShiftLeft,
+    ShiftRight,
+    Pow,
+}
+
+/// `Nat` order/equality comparisons bound to Marrow's exported `lean_nat_big_*` ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AbiNatCmp {
+    Eq,
+    Le,
+    Lt,
+}
+
+/// Binary signed `Int` operations bound directly to Marrow's exported `lean_int_big_*` ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AbiIntBinOp {
+    Add,
+    Sub,
+    Mul,
+    TDiv,
+    TMod,
+    EDiv,
+    EMod,
+}
+
+/// Signed `Int` comparisons bound to Marrow's exported `lean_int_big_*` ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AbiIntCmp {
+    Eq,
+    Le,
+    Lt,
+}
+
 // The single allowance for this module: every method body below manipulates
 // raw membrane objects under the documented linear-ownership invariant.
 
@@ -350,13 +411,13 @@ impl Obj {
     }
 
     /// Closure shell (function pointer dangling; layout/RC suites only). A
-    /// shell must never reach [`Obj::apply`] — the callable constructors are
-    /// the `mk_closure_fn*` family, where the arity comes from the TYPE.
+    /// shell must never reach [`Obj::apply`] — callable closures are built via
+    /// [`Obj::mk_vm_closure`], [`crate::plugin::NativePlugin::bind_boxed_closure`],
+    /// or the `mk_closure_fn*` family.
     pub fn mk_closure(arity: u16, fixed: Vec<Obj>) -> Obj {
         // SAFETY: fresh allocation; fixed slots initialized with owned refs;
         // the dangling fun pointer is inert layout data — the apply machinery
-        // (export.rs `apply_core`, 83r slice 4) is only reachable through the
-        // typed `mk_closure_fn*` constructors below.
+        // (export.rs `apply_core`, 83r slice 4) refuses dangling shells.
         unsafe {
             let o = object::alloc_closure(
                 core::ptr::dangling_mut::<c_void>(),
@@ -368,6 +429,47 @@ impl Obj {
             }
             Obj(o)
         }
+    }
+
+    /// Callable Golem VM closure backed by a real `extern "C"` trampoline
+    /// matching `arity` (bead `franken_lean-z8j.1.24`). `fixed[0]` holds the
+    /// tagged VM function-table word; native C code calling `lean_apply_*`
+    /// re-enters the active thread-local VM handler seamlessly.
+    pub fn mk_vm_closure(arity: u16, fixed: Vec<Obj>) -> Obj {
+        assert!(arity >= 1, "VM closure arity must be at least 1");
+        assert!(
+            !fixed.is_empty() && fixed[0].is_scalar(),
+            "VM closure fixed[0] must carry the scalar function target word"
+        );
+        assert!(
+            fixed.len() < usize::from(arity),
+            "VM closure must leave at least one open argument slot"
+        );
+        let trampoline = crate::vm_trampoline::trampoline_for_arity(arity);
+        // SAFETY: fresh closure allocation; `trampoline` is a real static
+        // `extern "C"` function matching Lean's boxed calling convention for
+        // `arity`; every fixed slot is initialized with an owned reference.
+        unsafe {
+            let o = object::alloc_closure(
+                trampoline,
+                arity,
+                u16::try_from(fixed.len()).expect("num_fixed"),
+            );
+            for (i, f) in fixed.into_iter().enumerate() {
+                object::closure_set(o, i, f.into_raw());
+            }
+            Obj(o)
+        }
+    }
+
+    /// Wrap an owned raw `lean_object*` pointer transferred across the crate-internal
+    /// ABI boundary into a linear RAII [`Obj`].
+    ///
+    /// # Safety
+    /// `raw` must be either a valid tagged scalar or a live membrane object
+    /// carrying one owned RC reference transferred to this handle.
+    pub(crate) unsafe fn from_raw(raw: *mut LeanObject) -> Obj {
+        Obj(raw)
     }
 
     /// Callable unary closure. The arity is derived from the function TYPE, so
@@ -419,7 +521,6 @@ impl Obj {
     /// arguments (the erased-proof arm). Consumes `self` and every argument;
     /// panics on an empty argument list (an application of nothing is a
     /// caller bug, not a runtime state).
-    #[allow(dead_code)]
     pub(crate) fn apply(self, args: Vec<Obj>) -> Obj {
         assert!(!args.is_empty(), "apply needs at least one argument");
         let mut f = self.into_raw();
@@ -440,6 +541,210 @@ impl Obj {
         }
         raw.clear();
         Obj(f)
+    }
+
+    /// True when `self` is a Golem VM closure backed by one of Marrow's real
+    /// `extern "C"` VM trampolines (never a dangling layout shell).
+    pub fn is_vm_trampoline_closure(&self) -> bool {
+        if self.is_scalar() || self.obj_tag() != usize::from(crate::contract::TAG_CLOSURE) {
+            return false;
+        }
+        // SAFETY: live closure object per tag check above; `fun` is inspected
+        // only by pointer equality and never dereferenced.
+        let (fun, _, _, _) = unsafe { object::closure_fields(self.0) };
+        crate::vm_trampoline::is_vm_trampoline(fun)
+    }
+
+    /// True when `self` is a callable native closure (excluding layout shells,
+    /// VM trampolines, and the four unreviewed `IO.FS.Stream` methods).
+    pub fn is_callable_native_closure(&self) -> bool {
+        if self.is_scalar() || self.obj_tag() != usize::from(crate::contract::TAG_CLOSURE) {
+            return false;
+        }
+        // SAFETY: live closure object per tag check above; `fun` is inspected
+        // only by pointer equality and never dereferenced.
+        let (fun, _, _, _) = unsafe { object::closure_fields(self.0) };
+        fun != core::ptr::dangling_mut::<c_void>()
+            && !crate::vm_trampoline::is_vm_trampoline(fun)
+            && !crate::stdio::is_unreviewed_stream_closure(fun)
+    }
+
+    /// Apply any callable closure (native plugin closure, `mk_closure_fn*`, or
+    /// VM-trampoline closure) to `args` through Lean's exported `lean_apply_*`
+    /// ABI. Refuses empty args, non-closures, dangling shells, and quarantined
+    /// stdio stream methods without invoking any function pointer, and surfaces
+    /// any [`crate::vm_trampoline::VmTrampolineFault`] latched during nested
+    /// native->VM callbacks.
+    pub fn try_apply_native(self, args: Vec<Obj>) -> Result<Obj, NativeApplyError> {
+        if args.is_empty() {
+            return Err(NativeApplyError::EmptyArgs);
+        }
+        if self.is_scalar() || self.obj_tag() != usize::from(crate::contract::TAG_CLOSURE) {
+            return Err(NativeApplyError::NotCallable);
+        }
+        // SAFETY: live closure object per tag check above.
+        let (fun, _, _, _) = unsafe { object::closure_fields(self.0) };
+        if fun == core::ptr::dangling_mut::<c_void>() {
+            return Err(NativeApplyError::UnboundShellClosure);
+        }
+        if crate::stdio::is_unreviewed_stream_closure(fun) {
+            return Err(NativeApplyError::QuarantinedStdioClosure);
+        }
+        let result = self.apply(args);
+        if let Some(fault) = crate::vm_trampoline::take_vm_trampoline_fault() {
+            drop(result);
+            return Err(NativeApplyError::CallbackFault(fault));
+        }
+        Ok(result)
+    }
+
+    fn assert_nat_operand(&self) {
+        if self.is_scalar() {
+            return;
+        }
+        assert!(
+            self.obj_tag() == usize::from(crate::contract::TAG_MPZ),
+            "ABI Nat operation requires scalar or mpz object, got tag {}",
+            self.obj_tag()
+        );
+        // SAFETY: tag checked to be `TAG_MPZ` directly above.
+        let (_, size, _, _) = unsafe { object::mpz_fields(self.0) };
+        assert!(size >= 0, "ABI Nat operation requires non-negative mpz");
+    }
+
+    fn assert_int_operand(&self) {
+        if self.is_scalar() {
+            return;
+        }
+        assert!(
+            self.obj_tag() == usize::from(crate::contract::TAG_MPZ),
+            "ABI Int operation requires scalar or mpz object, got tag {}",
+            self.obj_tag()
+        );
+    }
+
+    /// Execute a binary `Nat` operation through Marrow's single-source-of-truth
+    /// exported `lean_nat_*` ABI (bead `franken_lean-z8j.1.24`). Both operands
+    /// are borrowed; the result is a fresh normalized owned [`Obj`].
+    pub fn abi_nat_binop(&self, op: AbiNatBinOp, other: &Obj) -> Obj {
+        self.assert_nat_operand();
+        other.assert_nat_operand();
+        let raw = match op {
+            AbiNatBinOp::Add => export::nat_add_abi(self.0, other.0),
+            AbiNatBinOp::Sub => export::nat_sub_abi(self.0, other.0),
+            AbiNatBinOp::Mul => export::nat_mul_abi(self.0, other.0),
+            AbiNatBinOp::Div => export::nat_div_abi(self.0, other.0),
+            AbiNatBinOp::Mod => export::nat_mod_abi(self.0, other.0),
+            AbiNatBinOp::Land => export::nat_land_abi(self.0, other.0),
+            AbiNatBinOp::Lor => export::nat_lor_abi(self.0, other.0),
+            AbiNatBinOp::Xor => export::nat_xor_abi(self.0, other.0),
+            AbiNatBinOp::Gcd => export::export_lean_nat_gcd(self.0, other.0),
+            AbiNatBinOp::ShiftLeft => export::export_lean_nat_shiftl(self.0, other.0),
+            AbiNatBinOp::ShiftRight => export::nat_shiftr_abi(self.0, other.0),
+            AbiNatBinOp::Pow => export::export_lean_nat_pow(self.0, other.0),
+        };
+        Obj(raw)
+    }
+
+    /// Compare two `Nat` objects through Marrow's exported `lean_nat_big_*` ABI.
+    pub fn abi_nat_cmp(&self, op: AbiNatCmp, other: &Obj) -> bool {
+        self.assert_nat_operand();
+        other.assert_nat_operand();
+        match op {
+            AbiNatCmp::Eq => export::nat_eq_abi(self.0, other.0),
+            AbiNatCmp::Le => export::nat_le_abi(self.0, other.0),
+            AbiNatCmp::Lt => export::nat_lt_abi(self.0, other.0),
+        }
+    }
+
+    /// Compute `Nat.log2` through Marrow's exported `lean_nat_log2` ABI.
+    pub fn abi_nat_log2(&self) -> Obj {
+        self.assert_nat_operand();
+        Obj(export::export_lean_nat_log2(self.0))
+    }
+
+    /// Execute a binary signed `Int` operation through Marrow's exported
+    /// `lean_int_big_*` ABI. Both operands are borrowed; returns owned [`Obj`].
+    pub fn abi_int_binop(&self, op: AbiIntBinOp, other: &Obj) -> Obj {
+        self.assert_int_operand();
+        other.assert_int_operand();
+        let raw = match op {
+            AbiIntBinOp::Add => export::int_add_abi(self.0, other.0),
+            AbiIntBinOp::Sub => export::int_sub_abi(self.0, other.0),
+            AbiIntBinOp::Mul => export::int_mul_abi(self.0, other.0),
+            AbiIntBinOp::TDiv => export::int_div_abi(self.0, other.0),
+            AbiIntBinOp::TMod => export::int_mod_abi(self.0, other.0),
+            AbiIntBinOp::EDiv => export::int_ediv_abi(self.0, other.0),
+            AbiIntBinOp::EMod => export::int_emod_abi(self.0, other.0),
+        };
+        Obj(raw)
+    }
+
+    /// Negate a signed `Int` through Marrow's exported `lean_int_big_neg` ABI.
+    pub fn abi_int_neg(&self) -> Obj {
+        self.assert_int_operand();
+        Obj(export::int_neg_abi(self.0))
+    }
+
+    /// Compare two signed `Int` objects through Marrow's exported `lean_int_big_*` ABI.
+    pub fn abi_int_cmp(&self, op: AbiIntCmp, other: &Obj) -> bool {
+        self.assert_int_operand();
+        other.assert_int_operand();
+        match op {
+            AbiIntCmp::Eq => export::int_eq_abi(self.0, other.0),
+            AbiIntCmp::Le => export::int_le_abi(self.0, other.0),
+            AbiIntCmp::Lt => export::int_lt_abi(self.0, other.0),
+        }
+    }
+
+    /// Non-negativity predicate through Marrow's exported `lean_int_big_nonneg` ABI.
+    pub fn abi_int_nonneg(&self) -> bool {
+        self.assert_int_operand();
+        export::int_nonneg_abi(self.0)
+    }
+
+    /// Append `other` (borrowed) onto `self` (owned) through Marrow's exported
+    /// `lean_string_append` ABI, reusing exclusive capacity in-place. Returns
+    /// `None` without mutating if either operand is not a canonical `String`.
+    pub fn try_string_append(self, other: &Obj) -> Option<Obj> {
+        if self.is_scalar()
+            || other.is_scalar()
+            || self.obj_tag() != usize::from(crate::contract::TAG_STRING)
+            || other.obj_tag() != usize::from(crate::contract::TAG_STRING)
+        {
+            return None;
+        }
+        // SAFETY: both tags verified `TAG_STRING`; check non-empty NUL-terminated
+        // salient size before crossing into `export_lean_string_append`.
+        let (s1_ok, s2_ok) = unsafe {
+            let (n1, c1, _, b1) = object::string_fields(self.0);
+            let (n2, c2, _, b2) = object::string_fields(other.0);
+            (
+                n1 >= 1 && n1 <= c1 && b1.get(n1 - 1) == Some(&0),
+                n2 >= 1 && n2 <= c2 && b2.get(n2 - 1) == Some(&0),
+            )
+        };
+        if !s1_ok || !s2_ok {
+            return None;
+        }
+        Some(Obj(export::export_lean_string_append(
+            self.into_raw(),
+            other.0,
+        )))
+    }
+
+    /// Compute Lean's MurmurHash64A string hash through Marrow's exported
+    /// `lean_string_hash` ABI. Returns `None` if `self` is not a canonical `String`.
+    pub fn try_string_hash(&self) -> Option<u64> {
+        if self.is_scalar() || self.obj_tag() != usize::from(crate::contract::TAG_STRING) {
+            return None;
+        }
+        // SAFETY: tag verified `TAG_STRING`; check non-empty NUL-terminated size.
+        let ok = unsafe {
+            let (n, cap, _, bytes) = object::string_fields(self.0);
+            n >= 1 && n <= cap && bytes.get(n - 1) == Some(&0)
+        };
+        ok.then(|| export::export_lean_string_hash(self.0))
     }
 
     /// `IO.Ref` cell; consumes the value.
@@ -1074,19 +1379,23 @@ impl Obj {
         }
     }
 
-    /// Inspect a non-callable closure shell and retain each fixed argument.
+    /// Inspect a Golem VM closure (trampoline-backed or legacy layout shell)
+    /// and retain each fixed argument.
     ///
-    /// `None` distinguishes a native closure carrying a real function pointer
-    /// from the shells created by [`Obj::mk_closure`]. The returned children
-    /// are fresh owned references; no raw function or object pointer escapes.
+    /// `None` distinguishes native/plugin/stdio closures from Golem VM closures
+    /// ([`Obj::mk_vm_closure`]) and layout shells ([`Obj::mk_closure`]). The
+    /// returned children are fresh owned references; no raw function or object
+    /// pointer escapes.
     pub fn closure_shell_parts(&self) -> Option<(u16, Vec<Obj>)> {
         assert!(self.obj_tag() == usize::from(crate::contract::TAG_CLOSURE));
         // SAFETY: invariant + tag assertion. The function pointer is compared
-        // only with the shell sentinel and never dereferenced. Every child is
-        // retained before an owned handle escapes.
+        // only with the shell sentinel and our static VM trampolines and never
+        // dereferenced. Every child is retained before an owned handle escapes.
         unsafe {
             let (fun, arity, num_fixed, args) = object::closure_fields(self.0);
-            if fun != core::ptr::dangling_mut::<c_void>() {
+            if fun != core::ptr::dangling_mut::<c_void>()
+                && !crate::vm_trampoline::is_vm_trampoline(fun)
+            {
                 return None;
             }
             let mut fixed = Vec::with_capacity(usize::from(num_fixed));
@@ -1475,7 +1784,7 @@ impl Obj {
         unsafe { rc::mt_stress(self.0, threads, iters) };
     }
 
-    fn into_raw(self) -> *mut LeanObject {
+    pub(crate) fn into_raw(self) -> *mut LeanObject {
         let p = self.0;
         core::mem::forget(self);
         p

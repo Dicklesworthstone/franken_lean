@@ -386,6 +386,7 @@ pub(crate) extern "C" fn export_lean_alloc_small(sz: c_uint, slot_idx: c_uint) -
     if p.is_null() {
         internal_panic_impl("out of memory");
     }
+    membrane::note_alloc(p.cast::<LeanObject>(), sz as usize, 0);
     p.cast::<c_void>()
 }
 
@@ -394,8 +395,13 @@ pub(crate) extern "C" fn export_lean_alloc_small(sz: c_uint, slot_idx: c_uint) -
 #[allow(unsafe_code)]
 #[unsafe(export_name = "lean_free_small")]
 pub(crate) extern "C" fn export_lean_free_small(p: *mut c_void) {
-    // SAFETY: p was minted by the small heap per the ABI contract.
-    unsafe { membrane::small_free_raw(p.cast::<u8>()) };
+    if matches!(
+        crate::shadow::on_free(p as usize, 0, "export.free_small"),
+        crate::shadow::FreeVerdict::Release
+    ) {
+        // SAFETY: p was minted by the small heap per the ABI contract.
+        unsafe { membrane::small_free_raw(p.cast::<u8>()) };
+    }
 }
 
 /// `lean_small_mem_size` (`lean.h:402`): usable size of a small-heap block.
@@ -415,13 +421,14 @@ pub(crate) extern "C" fn export_lean_small_mem_size(p: *mut c_void) -> c_uint {
 #[allow(unsafe_code)]
 #[unsafe(export_name = "mi_malloc_small")]
 pub(crate) extern "C" fn export_mi_malloc_small(size: usize) -> *mut c_void {
-    if size == 0 {
-        // malloc(0) contract: a unique releasable pointer.
-        // SAFETY: 8-byte block stands in for the zero-size allocation.
-        return unsafe { membrane::small_alloc_raw(8) }.cast::<c_void>();
+    let alloc_sz = if size == 0 { 8 } else { size };
+    // SAFETY: alloc_sz > 0 (for size == 0, an 8-byte block stands in for a
+    // unique releasable pointer per malloc(0)).
+    let p = unsafe { membrane::small_alloc_raw(alloc_sz) };
+    if !p.is_null() {
+        membrane::note_alloc(p.cast::<LeanObject>(), alloc_sz, 0);
     }
-    // SAFETY: size > 0.
-    unsafe { membrane::small_alloc_raw(size) }.cast::<c_void>()
+    p.cast::<c_void>()
 }
 
 /// `mi_free` (mimalloc.h:115; membrane support): sizeless release,
@@ -433,8 +440,13 @@ pub(crate) extern "C" fn export_mi_free(p: *mut c_void) {
     if p.is_null() {
         return;
     }
-    // SAFETY: non-null p was minted by the small heap per the ABI contract.
-    unsafe { membrane::small_free_raw(p.cast::<u8>()) };
+    if matches!(
+        crate::shadow::on_free(p as usize, 0, "export.mi_free"),
+        crate::shadow::FreeVerdict::Release
+    ) {
+        // SAFETY: non-null p was minted by the small heap per the ABI contract.
+        unsafe { membrane::small_free_raw(p.cast::<u8>()) };
+    }
 }
 
 // ---- membrane: the big heap --------------------------------------------------
@@ -450,6 +462,7 @@ pub(crate) extern "C" fn export_lean_alloc_object(sz: usize) -> *mut LeanObject 
     if o.is_null() {
         internal_panic_impl("out of memory");
     }
+    membrane::note_alloc(o, sz, 0);
     o
 }
 
@@ -2135,7 +2148,10 @@ unsafe fn closure_call(fun: *mut c_void, a: &[*mut LeanObject]) -> *mut LeanObje
                 a[13], a[14], a[15],
             ),
             0 => unreachable!("curry at arity 0 (apply.cpp lean_unreachable)"),
-            _ => t::<*mut c_void, FnN>(fun)(a.as_ptr().cast_mut()),
+            _ => {
+                let _scoped_arity = crate::vm_trampoline::ScopedFnnArity::enter(a.len());
+                t::<*mut c_void, FnN>(fun)(a.as_ptr().cast_mut())
+            }
         }
     }
 }
@@ -5318,19 +5334,15 @@ pub(crate) extern "C" fn export_lean_int_big_emod(
     }
 }
 
-/// `lean_int_big_eq` (`object.cpp:1772-1783`): mixed scalar/mpz arms are
-/// unequal by the normalized representation invariant.
+/// `lean_int_big_eq` (`object.cpp:1772-1783`): compares by value across both
+/// scalar and mpz representations, matching `lean_int_big_le` and
+/// `lean_int_big_lt`.
 // UNSAFE-LEDGER: FLN-UL-0550
 #[allow(unsafe_code)]
 #[unsafe(export_name = "lean_int_big_eq")]
 pub(crate) extern "C" fn export_lean_int_big_eq(a1: *mut LeanObject, a2: *mut LeanObject) -> bool {
     // SAFETY: borrowed live Int operands.
-    unsafe {
-        if is_scalar(a1) || is_scalar(a2) {
-            return false;
-        }
-        with_int_view(a1, |left| with_int_view(a2, |right| left.beq(right)))
-    }
+    unsafe { with_int_view(a1, |left| with_int_view(a2, |right| left.beq(right))) }
 }
 
 /// `lean_int_big_le` (`object.cpp:1785-1795`).
@@ -6248,4 +6260,247 @@ pub(crate) extern "C" fn export_lean_io_allocprof(
     };
     dbg_eprintln(text.as_bytes());
     r
+}
+
+// ---------------------------------------------------------------------------
+// Single-source-of-truth ABI arithmetic dispatch (bead franken_lean-z8j.1.24).
+//
+// Matches `lean.h`'s inline scalar fast paths and delegates every non-scalar
+// or overflowing operand directly to the exported `export_lean_nat_*` and
+// `export_lean_int_big_*` functions above so VM and ABI share one canonical
+// implementation per operation.
+// ---------------------------------------------------------------------------
+
+pub(crate) fn nat_add_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let sum = crate::tagged::unbox(a).wrapping_add(crate::tagged::unbox(b));
+        if sum <= crate::tagged::MAX_SMALL_NAT {
+            return crate::tagged::boxi(sum);
+        }
+    }
+    export_lean_nat_big_add(a, b)
+}
+
+pub(crate) fn nat_sub_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        return crate::tagged::boxi(
+            crate::tagged::unbox(a).saturating_sub(crate::tagged::unbox(b)),
+        );
+    }
+    export_lean_nat_big_sub(a, b)
+}
+
+pub(crate) fn nat_mul_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let ua = crate::tagged::unbox(a);
+        let ub = crate::tagged::unbox(b);
+        if let Some(prod) = ua.checked_mul(ub)
+            && prod <= crate::tagged::MAX_SMALL_NAT
+        {
+            return crate::tagged::boxi(prod);
+        }
+        return export_lean_nat_overflow_mul(ua, ub);
+    }
+    export_lean_nat_big_mul(a, b)
+}
+
+pub(crate) fn nat_div_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        return crate::tagged::boxi(
+            crate::tagged::unbox(a)
+                .checked_div(crate::tagged::unbox(b))
+                .unwrap_or(0),
+        );
+    }
+    export_lean_nat_big_div(a, b)
+}
+
+pub(crate) fn nat_mod_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let ua = crate::tagged::unbox(a);
+        return crate::tagged::boxi(ua.checked_rem(crate::tagged::unbox(b)).unwrap_or(ua));
+    }
+    export_lean_nat_big_mod(a, b)
+}
+
+pub(crate) fn nat_eq_abi(a: *mut LeanObject, b: *mut LeanObject) -> bool {
+    if is_scalar(a) && is_scalar(b) {
+        return a == b;
+    }
+    export_lean_nat_big_eq(a, b)
+}
+
+pub(crate) fn nat_le_abi(a: *mut LeanObject, b: *mut LeanObject) -> bool {
+    if is_scalar(a) && is_scalar(b) {
+        return crate::tagged::unbox(a) <= crate::tagged::unbox(b);
+    }
+    export_lean_nat_big_le(a, b)
+}
+
+pub(crate) fn nat_lt_abi(a: *mut LeanObject, b: *mut LeanObject) -> bool {
+    if is_scalar(a) && is_scalar(b) {
+        return crate::tagged::unbox(a) < crate::tagged::unbox(b);
+    }
+    export_lean_nat_big_lt(a, b)
+}
+
+pub(crate) fn nat_land_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        return crate::tagged::boxi(crate::tagged::unbox(a) & crate::tagged::unbox(b));
+    }
+    export_lean_nat_big_land(a, b)
+}
+
+pub(crate) fn nat_lor_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        return crate::tagged::boxi(crate::tagged::unbox(a) | crate::tagged::unbox(b));
+    }
+    export_lean_nat_big_lor(a, b)
+}
+
+pub(crate) fn nat_xor_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        return crate::tagged::boxi(crate::tagged::unbox(a) ^ crate::tagged::unbox(b));
+    }
+    export_lean_nat_big_xor(a, b)
+}
+
+pub(crate) fn nat_shiftr_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let shift = crate::tagged::unbox(b);
+        return crate::tagged::boxi(if shift >= usize::BITS as usize {
+            0
+        } else {
+            crate::tagged::unbox(a) >> shift
+        });
+    }
+    export_lean_nat_big_shiftr(a, b)
+}
+
+pub(crate) fn int_add_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let sum = scalar_to_int(a) + scalar_to_int(b);
+        if (small_int_min()..=small_int_max()).contains(&sum) {
+            return box_small_int(sum);
+        }
+    }
+    export_lean_int_big_add(a, b)
+}
+
+pub(crate) fn int_sub_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let diff = scalar_to_int(a) - scalar_to_int(b);
+        if (small_int_min()..=small_int_max()).contains(&diff) {
+            return box_small_int(diff);
+        }
+    }
+    export_lean_int_big_sub(a, b)
+}
+
+pub(crate) fn int_mul_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let prod = scalar_to_int(a) * scalar_to_int(b);
+        if (small_int_min()..=small_int_max()).contains(&prod) {
+            return box_small_int(prod);
+        }
+    }
+    export_lean_int_big_mul(a, b)
+}
+
+pub(crate) fn int_neg_abi(a: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) {
+        let neg = -scalar_to_int(a);
+        if (small_int_min()..=small_int_max()).contains(&neg) {
+            return box_small_int(neg);
+        }
+    }
+    export_lean_int_big_neg(a)
+}
+
+pub(crate) fn int_div_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let rhs = scalar_to_int(b);
+        if rhs == 0 {
+            return box_small_int(0);
+        }
+        let q = scalar_to_int(a) / rhs;
+        if (small_int_min()..=small_int_max()).contains(&q) {
+            return box_small_int(q);
+        }
+    }
+    export_lean_int_big_div(a, b)
+}
+
+pub(crate) fn int_mod_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let lhs = scalar_to_int(a);
+        let rhs = scalar_to_int(b);
+        return box_small_int(if rhs == 0 { lhs } else { lhs % rhs });
+    }
+    export_lean_int_big_mod(a, b)
+}
+
+pub(crate) fn int_ediv_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let lhs = scalar_to_int(a);
+        let rhs = scalar_to_int(b);
+        if rhs == 0 {
+            return box_small_int(0);
+        }
+        let mut q = lhs / rhs;
+        let r = lhs % rhs;
+        if r < 0 {
+            q = if rhs > 0 { q - 1 } else { q + 1 };
+        }
+        if (small_int_min()..=small_int_max()).contains(&q) {
+            return box_small_int(q);
+        }
+    }
+    export_lean_int_big_ediv(a, b)
+}
+
+pub(crate) fn int_emod_abi(a: *mut LeanObject, b: *mut LeanObject) -> *mut LeanObject {
+    if is_scalar(a) && is_scalar(b) {
+        let lhs = scalar_to_int(a);
+        let rhs = scalar_to_int(b);
+        if rhs == 0 {
+            return box_small_int(lhs);
+        }
+        let mut r = lhs % rhs;
+        if r < 0 {
+            r += rhs.abs();
+        }
+        if (small_int_min()..=small_int_max()).contains(&r) {
+            return box_small_int(r);
+        }
+    }
+    export_lean_int_big_emod(a, b)
+}
+
+pub(crate) fn int_eq_abi(a: *mut LeanObject, b: *mut LeanObject) -> bool {
+    if is_scalar(a) && is_scalar(b) {
+        return scalar_to_int(a) == scalar_to_int(b);
+    }
+    export_lean_int_big_eq(a, b)
+}
+
+pub(crate) fn int_le_abi(a: *mut LeanObject, b: *mut LeanObject) -> bool {
+    if is_scalar(a) && is_scalar(b) {
+        return scalar_to_int(a) <= scalar_to_int(b);
+    }
+    export_lean_int_big_le(a, b)
+}
+
+pub(crate) fn int_lt_abi(a: *mut LeanObject, b: *mut LeanObject) -> bool {
+    if is_scalar(a) && is_scalar(b) {
+        return scalar_to_int(a) < scalar_to_int(b);
+    }
+    export_lean_int_big_lt(a, b)
+}
+
+pub(crate) fn int_nonneg_abi(a: *mut LeanObject) -> bool {
+    if is_scalar(a) {
+        return scalar_to_int(a) >= 0;
+    }
+    export_lean_int_big_nonneg(a)
 }

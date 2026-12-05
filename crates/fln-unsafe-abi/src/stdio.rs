@@ -1906,6 +1906,17 @@ pub(crate) unsafe fn stream_of_handle(h: *mut LeanObject) -> *mut LeanObject {
     }
 }
 
+/// True when `fun` is one of the four unreviewed `IO.FS.Stream` method
+/// closures (`flush`, `read`, `write`, `isTty`) that Golem still refuses with
+/// `UnsupportedNativeClosure` until their stream contracts are reviewed.
+pub(crate) fn is_unreviewed_stream_closure(fun: *mut c_void) -> bool {
+    let addr = fun as usize;
+    addr == stream_flush_fn as *const () as usize
+        || addr == stream_read_fn as *const () as usize
+        || addr == stream_write_fn as *const () as usize
+        || addr == stream_is_tty_fn as *const () as usize
+}
+
 // --------------------------------------------- the thread-current trio
 
 const IX_STDIN: usize = 0;

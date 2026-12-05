@@ -35,9 +35,21 @@ pub mod obj {
         CapturedStdout, StdoutCapture, StdoutCaptureError,
     };
     pub use fln_unsafe_abi::handle::{
-        EXTERNAL_FINALIZED, Obj, StdioPutStrError, flush_native_stdout,
+        AbiIntBinOp, AbiIntCmp, AbiNatBinOp, AbiNatCmp, EXTERNAL_FINALIZED, NativeApplyError, Obj,
+        StdioPutStrError, flush_native_stdout,
     };
     pub use fln_unsafe_abi::rc::Header;
+    /// Safe RAII native plugin handle over Lean-ABI shared libraries (z8j.1.24).
+    pub mod plugin {
+        pub use fln_unsafe_abi::plugin::NativePlugin;
+    }
+    /// Single-calling-convention VM closure trampoline registration (z8j.1.24).
+    pub mod vm_trampoline {
+        pub use fln_unsafe_abi::vm_trampoline::{
+            VmArityResolver, VmTrampolineFault, VmTrampolineGuard, VmTrampolineHandler,
+            install_vm_trampoline, take_vm_trampoline_fault,
+        };
+    }
     /// Ownership-shadow controls: deterministic replay events, quarantine
     /// discipline, and fault detection (plan §6.2 hardened builds).
     pub mod shadow {

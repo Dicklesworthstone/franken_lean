@@ -70,7 +70,7 @@ compile_error!(
 );
 
 mod contract;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod door;
 mod export;
 mod fs;
@@ -79,12 +79,14 @@ mod layout;
 mod libm_symbols;
 mod membrane;
 mod object;
+pub mod plugin;
 pub mod process;
 pub mod rc;
 pub mod shadow;
 mod stdio;
 mod tagged;
 mod task_manager;
+pub mod vm_trampoline;
 
 /// Read this runtime thread's allocation-linked heartbeat counter.
 ///

@@ -15,10 +15,13 @@ use core::ffi::{CStr, c_char, c_int, c_void};
 /// the whole-membrane bind the spike wants, where one missing export fails
 /// loudly with its name instead of lazily at first call.
 pub(crate) const RTLD_NOW: c_int = 0x2;
-/// `RTLD_GLOBAL` (`dlfcn.h`, glibc): the object's symbols join the global
-/// scope, so a later load (the plugin) can resolve against an earlier one
-/// (the initializer shim).
+/// `RTLD_GLOBAL` (`dlfcn.h`): the object's symbols join the global scope, so
+/// a later load (the plugin) can resolve against an earlier one (the
+/// initializer shim). Value is `0x100` on Linux glibc and `0x8` on Darwin.
+#[cfg(target_os = "linux")]
 pub(crate) const RTLD_GLOBAL: c_int = 0x100;
+#[cfg(target_os = "macos")]
+pub(crate) const RTLD_GLOBAL: c_int = 0x8;
 
 // UNSAFE-LEDGER: FLN-UL-0187
 #[allow(unsafe_code)]
