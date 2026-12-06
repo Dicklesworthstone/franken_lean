@@ -35,9 +35,14 @@ mod grind;
 pub use grind::GrindPatternEntry;
 pub mod macros;
 mod original_const_kinds;
+pub mod parser_attributes;
 pub mod parsers;
 pub use original_const_kinds::{
     OriginalConstKind, OriginalConstKindEntry, original_const_kind_extension_name,
+};
+pub use parser_attributes::{
+    ATTRIBUTE_EXTENSION, ParserAttributeEntry, decode as decode_parser_attribute_entries,
+    extension_name as parser_attribute_extension_name,
 };
 mod simp;
 pub use simp::{SimpEntry, SimpKind, SimpTheorem};

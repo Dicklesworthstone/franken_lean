@@ -9,9 +9,9 @@ use crate::source_extensions::parsers::{LeadingIdentBehavior, ParserEntry, Parse
 use crate::source_extensions::{
     AliasEntry, ClassEntry, CoeEntry, DefaultEntry, DeprecationEntry, DiscrTreeKey,
     ExternAttribute, ExternEntry, GrindPatternEntry, ImplementedByEntry, InlineEntry,
-    InstanceEntry, OriginalConstKindEntry, ProjectionEntry, ReducibilityEntry,
-    ReducibilityExtraEntry, SimpEntry, SimpKind, SimpTheorem, StructureEntry, StructureField,
-    StructureParent, SymmEntry,
+    InstanceEntry, OriginalConstKindEntry, ParserAttributeEntry, ProjectionEntry,
+    ReducibilityEntry, ReducibilityExtraEntry, SimpEntry, SimpKind, SimpTheorem, StructureEntry,
+    StructureField, StructureParent, SymmEntry,
 };
 use std::collections::HashSet;
 
@@ -42,6 +42,9 @@ pub struct SourceMetadata {
     /// Chronological global/scoped parser registrations. This writes data only:
     /// referenced parser declarations still require checked ownership and code.
     pub parsers: Vec<ParserEntry>,
+    /// Explicit chronological parser attribute builder registrations. A category
+    /// row alone does not imply one. These records install no native handlers.
+    pub parser_attributes: Vec<ParserAttributeEntry>,
     /// Owned declaration-level `meta` annotations, sorted by Name.quickLt.
     /// These do not grant code authority or supply an implementation.
     pub meta: Vec<Name>,
@@ -208,6 +211,9 @@ impl Encoder {
         let mut blocks = Vec::new();
         if !metadata.parsers.is_empty() {
             blocks.push(self.parser_block(&metadata.parsers)?);
+        }
+        if !metadata.parser_attributes.is_empty() {
+            blocks.push(self.parser_attribute_block(&metadata.parser_attributes)?);
         }
         if !metadata.meta.is_empty() {
             blocks.push(self.tagged_names_block_named(

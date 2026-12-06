@@ -10,13 +10,18 @@ use fln_olean::region::{OleanView, OpaqueExtensionBlock, WalkBudget};
 use fln_olean::source_extensions::parsers::{
     self, LeadingIdentBehavior, ParserEntry, ParserEntryKind,
 };
-use fln_olean::source_extensions::{self, DecodeLimits};
+use fln_olean::source_extensions::{
+    self, DecodeError, DecodeLimits, ParserAttributeEntry, parser_attributes,
+};
 use fln_olean::write::source::{
     CompilerSignature, SourceMetadata, encode_module_with_source_metadata,
 };
 use fln_olean::write::{
     EncodedModule, ModuleWriteInput, OleanWriteHeader, WriteBudget, WriteError, encode_module,
 };
+use fln_rt::convert::{Conversion, inject_name};
+use fln_rt::obj::Obj;
+use fln_rt::region::{audit, compact, materialize};
 
 fn n(text: &str) -> Name {
     Name::from_components(text.split('.'))
@@ -140,6 +145,380 @@ fn parser_rows_preserve_all_variants_scopes_priorities_and_registration_order() 
         namespaces.sort_by(Name::quick_cmp);
         assert_eq!(decoded.namespaces, namespaces);
     }
+}
+
+// Independent pin-shaped inputs: AttributeExtensionOLeanEntry is a three-pointer
+// structure; DataValue.ofName is constructor 2 and List uses nil 0 / cons 1.
+// These intentionally do not call the writer or use its generated offsets.
+fn attribute_names(values: Vec<Obj>) -> Obj {
+    values.into_iter().rev().fold(Obj::mk_nat(0), |tail, head| {
+        Obj::mk_ctor(1, vec![head, tail], &[])
+    })
+}
+
+fn attribute_name(value: &Name) -> Obj {
+    Obj::mk_ctor(2, vec![inject_name(value)], &[])
+}
+
+fn attribute_object(row: &ParserAttributeEntry) -> Obj {
+    Obj::mk_ctor(
+        0,
+        vec![
+            inject_name(&n("parserAttr")),
+            inject_name(&row.declaration),
+            attribute_names(vec![
+                attribute_name(&row.attribute),
+                attribute_name(&row.category),
+            ]),
+        ],
+        &[],
+    )
+}
+
+fn attribute_blocks(objects: &[Obj]) -> Vec<OpaqueExtensionBlock> {
+    vec![OpaqueExtensionBlock {
+        name: source_extensions::parser_attribute_extension_name(),
+        entries: objects
+            .iter()
+            .map(|object| compact(object, 0).unwrap())
+            .collect(),
+    }]
+}
+
+fn attribute_row() -> ParserAttributeEntry {
+    ParserAttributeEntry {
+        attribute: n("sample_parser"),
+        category: n("sample"),
+        declaration: n("Lean.Parser.Category.sample"),
+    }
+}
+
+#[test]
+fn parser_attribute_rows_preserve_explicit_order_and_structural_names() {
+    let rows = vec![
+        ParserAttributeEntry {
+            attribute: n("z_parser"),
+            category: n("z"),
+            declaration: n("Lean.Parser.Category.z"),
+        },
+        ParserAttributeEntry {
+            attribute: Name::str(Name::anonymous(), "literal.dot_parser"),
+            category: Name::str(Name::anonymous(), "literal.dot"),
+            declaration: Name::str(Name::num(n("_private.Example"), 7), "category"),
+        },
+        attribute_row(),
+    ];
+    let independently_constructed = rows.iter().map(attribute_object).collect::<Vec<_>>();
+    assert_eq!(
+        source_extensions::decode_parser_attribute_entries(
+            &attribute_blocks(&independently_constructed),
+            DecodeLimits::default(),
+        )
+        .unwrap(),
+        rows,
+    );
+    let metadata = SourceMetadata {
+        parser_attributes: rows.clone(),
+        ..SourceMetadata::default()
+    };
+    for version in fln_olean::format::OLEAN_ACCEPTED_VERSIONS {
+        let encoded = assert_exact_budget(&metadata, *version);
+        let blocks = blocks(&encoded.bytes);
+        assert_eq!(
+            parser_attributes::decode(&blocks, DecodeLimits::default()).unwrap(),
+            rows,
+        );
+        let raw = blocks
+            .iter()
+            .find(|block| block.name == n("Lean.attributeExtension"))
+            .unwrap();
+        assert_eq!(raw.entries.len(), rows.len());
+        let mut conversion = Conversion::new();
+        for (payload, row) in raw.entries.iter().zip(&rows) {
+            let object = materialize(payload, 0).unwrap();
+            assert_eq!((object.obj_tag(), object.header().other), (0, 3));
+            assert_eq!(
+                conversion
+                    .project_name(&object.try_ctor_child(0).unwrap())
+                    .unwrap(),
+                n("parserAttr"),
+            );
+            assert_eq!(
+                conversion
+                    .project_name(&object.try_ctor_child(1).unwrap())
+                    .unwrap(),
+                row.declaration,
+            );
+            let mut args = object.try_ctor_child(2).unwrap();
+            for name in [&row.attribute, &row.category] {
+                assert_eq!((args.obj_tag(), args.header().other), (1, 2));
+                let value = args.try_ctor_child(0).unwrap();
+                assert_eq!((value.obj_tag(), value.header().other), (2, 1));
+                assert_eq!(
+                    conversion
+                        .project_name(&value.try_ctor_child(0).unwrap())
+                        .unwrap(),
+                    *name,
+                );
+                args = args.try_ctor_child(1).unwrap();
+            }
+            assert!(args.is_scalar() && args.unbox() == 0);
+        }
+        assert!(
+            parsers::decode(&blocks, DecodeLimits::default())
+                .unwrap()
+                .is_empty()
+        );
+        let decoded = source_extensions::decode(&blocks, DecodeLimits::default()).unwrap();
+        assert!(
+            decoded.namespaces.is_empty(),
+            "references do not register namespaces"
+        );
+        assert_eq!(decoded.uninterpreted, [n("Lean.attributeExtension")]);
+    }
+
+    let category_only = SourceMetadata {
+        parsers: vec![ParserEntry {
+            scope: None,
+            kind: ParserEntryKind::Category {
+                category: n("sample"),
+                declaration: n("Lean.Parser.Category.sample"),
+                behavior: LeadingIdentBehavior::Default,
+            },
+        }],
+        ..SourceMetadata::default()
+    };
+    let encoded = encode(&category_only, 3, WriteBudget::default()).unwrap();
+    assert!(
+        parser_attributes::decode(&blocks(&encoded.bytes), DecodeLimits::default())
+            .unwrap()
+            .is_empty(),
+        "a category row alone never fabricates an attribute registration",
+    );
+}
+
+#[test]
+fn malformed_parser_attribute_builders_refuse_the_complete_selected_journal() {
+    let row = attribute_row();
+    let names = || {
+        vec![
+            attribute_name(&row.attribute),
+            attribute_name(&row.category),
+        ]
+    };
+    let fields = || {
+        vec![
+            inject_name(&n("parserAttr")),
+            inject_name(&row.declaration),
+            attribute_names(names()),
+        ]
+    };
+    let record = |arguments| {
+        Obj::mk_ctor(
+            0,
+            vec![
+                inject_name(&n("parserAttr")),
+                inject_name(&row.declaration),
+                arguments,
+            ],
+            &[],
+        )
+    };
+    let malformed = vec![
+        ("scalar row", Obj::mk_nat(0)),
+        ("row tag", Obj::mk_ctor(1, fields(), &[])),
+        (
+            "row fields",
+            Obj::mk_ctor(0, vec![inject_name(&n("parserAttr"))], &[]),
+        ),
+        ("row scalar payload", Obj::mk_ctor(0, fields(), &[1])),
+        (
+            "unknown builder",
+            Obj::mk_ctor(
+                0,
+                vec![
+                    inject_name(&n("otherBuilder")),
+                    inject_name(&row.declaration),
+                    attribute_names(names()),
+                ],
+                &[],
+            ),
+        ),
+        (
+            "qualified builder lookalike",
+            Obj::mk_ctor(
+                0,
+                vec![
+                    inject_name(&n("Lean.parserAttr")),
+                    inject_name(&row.declaration),
+                    attribute_names(names()),
+                ],
+                &[],
+            ),
+        ),
+        ("empty arguments", record(Obj::mk_nat(0))),
+        (
+            "one argument",
+            record(attribute_names(vec![attribute_name(&row.attribute)])),
+        ),
+        (
+            "three arguments",
+            record(attribute_names(vec![
+                attribute_name(&row.attribute),
+                attribute_name(&row.category),
+                attribute_name(&n("extra")),
+            ])),
+        ),
+        ("array arguments", record(Obj::mk_array(names()))),
+        (
+            "wrong DataValue",
+            record(attribute_names(vec![
+                Obj::mk_ctor(0, vec![Obj::mk_string("sample_parser")], &[]),
+                attribute_name(&row.category),
+            ])),
+        ),
+        (
+            "DataValue fields",
+            record(attribute_names(vec![
+                Obj::mk_ctor(
+                    2,
+                    vec![inject_name(&row.attribute), inject_name(&row.category)],
+                    &[],
+                ),
+                attribute_name(&row.category),
+            ])),
+        ),
+        (
+            "DataValue scalar payload",
+            record(attribute_names(vec![
+                Obj::mk_ctor(2, vec![inject_name(&row.attribute)], &[1]),
+                attribute_name(&row.category),
+            ])),
+        ),
+        (
+            "non-nil tail",
+            record(Obj::mk_ctor(
+                1,
+                vec![
+                    attribute_name(&row.attribute),
+                    Obj::mk_ctor(1, vec![attribute_name(&row.category), Obj::mk_nat(1)], &[]),
+                ],
+                &[],
+            )),
+        ),
+        (
+            "list scalar payload",
+            record(Obj::mk_ctor(
+                1,
+                vec![
+                    attribute_name(&row.attribute),
+                    attribute_names(vec![attribute_name(&row.category)]),
+                ],
+                &[1],
+            )),
+        ),
+    ];
+    for (label, object) in malformed {
+        let mut decoder = parser_attributes::Decoder::new(DecodeLimits::default());
+        let error = decoder
+            .decode(&attribute_blocks(&[attribute_object(&row), object]))
+            .expect_err(label);
+        assert!(!error.is_resource(), "{label}: {error}");
+        assert!(
+            matches!(decoder.decode(&[]), Err(DecodeError::Shape { .. })),
+            "{label}"
+        );
+    }
+    for field in 0..3 {
+        let mut row = row.clone();
+        match field {
+            0 => row.attribute = Name::anonymous(),
+            1 => row.category = Name::anonymous(),
+            2 => row.declaration = Name::anonymous(),
+            _ => unreachable!(),
+        }
+        assert!(
+            parser_attributes::decode(
+                &attribute_blocks(&[attribute_object(&row)]),
+                DecodeLimits::default()
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            encode(
+                &SourceMetadata {
+                    parser_attributes: vec![row],
+                    ..SourceMetadata::default()
+                },
+                3,
+                WriteBudget::default()
+            ),
+            Err(WriteError::Contract { .. }),
+        ));
+    }
+    let valid = attribute_blocks(&[attribute_object(&row)]);
+    assert!(
+        parser_attributes::decode(
+            &[valid[0].clone(), valid[0].clone()],
+            DecodeLimits::default()
+        )
+        .is_err()
+    );
+    let lookalike = OpaqueExtensionBlock {
+        name: Name::str(Name::anonymous(), "Lean.attributeExtension"),
+        entries: vec![vec![0]],
+    };
+    assert!(
+        parser_attributes::decode(&[lookalike], DecodeLimits::default())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn parser_attribute_rows_and_list_cells_share_cumulative_decoder_budgets() {
+    let input = attribute_blocks(&[attribute_object(&attribute_row())]);
+    let bytes = input[0].entries[0].len();
+    let objects = audit(&input[0].entries[0], 0).unwrap().objects;
+    let exact = DecodeLimits {
+        max_entries: 3,
+        max_bytes: bytes,
+        max_objects: objects,
+        ..DecodeLimits::default()
+    };
+    let mut decoder = parser_attributes::Decoder::new(exact);
+    assert_eq!(decoder.decode(&input).unwrap(), [attribute_row()]);
+    assert_eq!(decoder.remaining_limits().max_entries, 0);
+    assert_eq!(decoder.remaining_limits().max_bytes, 0);
+    assert_eq!(decoder.remaining_limits().max_objects, 0);
+    for limits in [
+        DecodeLimits {
+            max_entries: 2,
+            ..exact
+        },
+        DecodeLimits {
+            max_bytes: bytes - 1,
+            ..exact
+        },
+        DecodeLimits {
+            max_objects: objects - 1,
+            ..exact
+        },
+    ] {
+        let mut decoder = parser_attributes::Decoder::new(limits);
+        assert!(decoder.decode(&input).unwrap_err().is_resource());
+        assert!(decoder.decode(&[]).unwrap_err().is_resource());
+    }
+    let mut decoder = parser_attributes::Decoder::new(DecodeLimits {
+        max_entries: 6,
+        max_bytes: bytes * 2,
+        max_objects: objects * 2,
+        ..exact
+    });
+    for _ in 0..2 {
+        assert_eq!(decoder.decode(&input).unwrap(), [attribute_row()]);
+    }
+    assert!(decoder.decode(&input).unwrap_err().is_resource());
 }
 
 #[test]
@@ -321,6 +700,7 @@ fn actual_pinned_parser_and_phase_journals_survive_fresh_emission() {
     });
     let wanted = [
         parsers::extension_name(),
+        source_extensions::parser_attribute_extension_name(),
         source_extensions::meta_extension_name(),
         source_extensions::decl_meta_extension_name(),
     ];
@@ -339,6 +719,7 @@ fn actual_pinned_parser_and_phase_journals_survive_fresh_emission() {
         })
         .collect::<Vec<_>>();
     let parser = parsers::decode(&captured, DecodeLimits::default()).unwrap();
+    let attributes = parser_attributes::decode(&captured, DecodeLimits::default()).unwrap();
     let phase = source_extensions::decode(&captured, DecodeLimits::default()).unwrap();
     assert!(
         !parser.entries.is_empty(),
@@ -352,8 +733,17 @@ fn actual_pinned_parser_and_phase_journals_survive_fresh_emission() {
         !phase.decl_meta.is_empty(),
         "the private artifact must record its executable closure"
     );
+    assert!(
+        attributes.contains(&ParserAttributeEntry {
+            attribute: n("rawStx_parser"),
+            category: n("rawStx"),
+            declaration: n("Lean.Parser.Category.rawStx"),
+        }),
+        "Init.Notation must retain its declared rawStx parser attribute",
+    );
     let metadata = SourceMetadata {
         parsers: parser.entries,
+        parser_attributes: attributes,
         meta: phase.meta,
         decl_meta: phase.decl_meta,
         ..SourceMetadata::default()
@@ -365,6 +755,10 @@ fn actual_pinned_parser_and_phase_journals_survive_fresh_emission() {
             .unwrap()
             .entries,
         metadata.parsers
+    );
+    assert_eq!(
+        parser_attributes::decode(&emitted, DecodeLimits::default()).unwrap(),
+        metadata.parser_attributes,
     );
     let decoded = source_extensions::decode(&emitted, DecodeLimits::default()).unwrap();
     assert_eq!(decoded.meta, metadata.meta);

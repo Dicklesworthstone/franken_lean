@@ -3,6 +3,51 @@
 use super::*;
 
 impl Encoder {
+    pub(super) fn parser_attribute_block(&mut self, rows: &[ParserAttributeEntry]) -> WResult<Obj> {
+        self.source_array_bound(rows.len())?;
+        let mut entries = Vec::with_capacity(rows.len());
+        let builder = self.name(&Name::str(
+            Name::anonymous(),
+            layout::PARSER_ATTRIBUTE_BUILDER,
+        ))?;
+        for row in rows {
+            if [&row.attribute, &row.category, &row.declaration]
+                .iter()
+                .any(|name| name.is_anonymous())
+            {
+                return Err(WriteError::Contract {
+                    what: "anonymous parser attribute metadata name",
+                });
+            }
+            let mut arguments = Vec::with_capacity(2);
+            for name in [&row.attribute, &row.category] {
+                let mut fields = (0..layout::DATA_VALUE_NAME_POINTERS)
+                    .map(|_| Obj::mk_nat(0))
+                    .collect::<Vec<_>>();
+                fields[layout::DATA_VALUE_NAME_VALUE] = self.name(name)?;
+                arguments.push(self.ctor(
+                    layout::DATA_VALUE_NAME_TAG,
+                    fields,
+                    &[0; layout::DATA_VALUE_NAME_SCALAR_BYTES],
+                )?);
+            }
+            let mut fields = (0..layout::ATTRIBUTE_ENTRY_POINTERS)
+                .map(|_| Obj::mk_nat(0))
+                .collect::<Vec<_>>();
+            fields[layout::ATTRIBUTE_ENTRY_BUILDER_ID] = builder.clone_ref();
+            fields[layout::ATTRIBUTE_ENTRY_REF] = self.name(&row.declaration)?;
+            fields[layout::ATTRIBUTE_ENTRY_ARGS] = self.list(arguments)?;
+            entries.push(self.ctor(
+                layout::ATTRIBUTE_ENTRY_TAG,
+                fields,
+                &[0; layout::ATTRIBUTE_ENTRY_SCALAR_BYTES],
+            )?);
+        }
+        let entries = self.array(entries)?;
+        let name = self.name(&crate::source_extensions::parser_attribute_extension_name())?;
+        self.ctor(0, vec![name, entries], &[])
+    }
+
     pub(super) fn parser_block(&mut self, rows: &[ParserEntry]) -> WResult<Obj> {
         self.source_array_bound(rows.len())?;
         let mut entries = Vec::with_capacity(rows.len());

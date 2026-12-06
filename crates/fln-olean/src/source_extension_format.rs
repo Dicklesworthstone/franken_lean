@@ -60,6 +60,7 @@
 //! src/Lean/Data/NameMap/Basic.lean: sha256 b0b36f63b6870307f286f653af12c9a14f2e483b12de0890f78017ee23d45526
 //! stage0/stdlib/Lean/OriginalConstKind.c: sha256 72e54444edd9f4a43ea6fb83b09775bc65f7aedf488395a713f273886d4cabac
 //! stage0/stdlib/Lean/Environment.c: sha256 375b072838f6faf487c8eecde8700a0c8227f51e1a6a8c80c51259a83e69b71d
+//! src/Lean/Data/KVMap.lean: sha256 41b05306978e2acf64a482d7521958ee73bbee345e8af45530e23cab7867730e
 #![allow(dead_code)]
 
 pub const CLASS_NAME: usize = 0;
@@ -344,6 +345,19 @@ pub const PARSER_NAME_LITERAL_FORMS: &[(&str, usize)] = &[
 ];
 pub const PARSER_NAT_LITERAL_INSTANCE: &str = "instOfNatNat";
 pub const PARSER_NAT_LITERAL_PROJECTION: &str = "OfNat.ofNat";
+
+pub const ATTRIBUTE_EXTENSION: &str = "Lean.attributeExtension";
+pub const ATTRIBUTE_ENTRY_TAG: u8 = 0;
+pub const ATTRIBUTE_ENTRY_BUILDER_ID: usize = 0;
+pub const ATTRIBUTE_ENTRY_REF: usize = 1;
+pub const ATTRIBUTE_ENTRY_ARGS: usize = 2;
+pub const ATTRIBUTE_ENTRY_POINTERS: usize = 3;
+pub const ATTRIBUTE_ENTRY_SCALAR_BYTES: usize = 0;
+pub const DATA_VALUE_NAME_TAG: u8 = 2;
+pub const DATA_VALUE_NAME_VALUE: usize = 0;
+pub const DATA_VALUE_NAME_POINTERS: usize = 1;
+pub const DATA_VALUE_NAME_SCALAR_BYTES: usize = 0;
+pub const PARSER_ATTRIBUTE_BUILDER: &str = "parserAttr";
 
 pub const GRIND_EXTENSION: &str = "Lean.Meta.Grind.grindExt";
 pub const GRIND_THM_LEVEL_PARAMS: usize = 0;
