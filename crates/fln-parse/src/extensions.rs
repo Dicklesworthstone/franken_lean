@@ -1026,7 +1026,11 @@ pub(crate) fn doc_options() -> DocOptions {
 }
 
 impl ActiveGrammar {
-    fn new(tokens: BTreeSet<String>, decls: Vec<Arc<SyntaxDecl>>) -> ActiveGrammar {
+    fn new(
+        tokens: BTreeSet<String>,
+        decls: Vec<Arc<SyntaxDecl>>,
+        source_categories: BTreeSet<Name>,
+    ) -> ActiveGrammar {
         let mut operators: BTreeMap<String, Vec<(ExtensionInfix, Name, u32)>> = BTreeMap::new();
         let mut tactics: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut terms: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -1158,7 +1162,7 @@ impl ActiveGrammar {
                 }
                 (Some(category), true, descr @ Descr::Node { prec, body, .. })
                     if *category == term
-                        && (ends_with_atom(body, 0)
+                        && (ends_with_atom(body, 0, &source_categories)
                             || (*prec >= LEAD_PREC
                                 && (ends_with_term(body, 0) || symbol_then_argument(body)))) =>
                 {
@@ -1243,7 +1247,7 @@ impl ActiveGrammar {
             table: TokenTable::from_tokens(tokens),
             partition_table: None,
             partition_commands: BTreeSet::new(),
-            source_categories: BTreeSet::new(),
+            source_categories,
             source_quotation_categories: BTreeSet::new(),
             decls,
             infix,
@@ -1393,8 +1397,10 @@ fn symbol_then_argument(body: &Descr) -> bool {
 
 /// Whether every input `descr` reads has an atom-bounded endpoint. An argument-
 /// precedence term has the same boundary: `Run::term_end` reads one complete
-/// atom or bracketed term, not the remaining enclosing expression.
-fn ends_with_atom(descr: &Descr, depth: usize) -> bool {
+/// atom or bracketed term, not the remaining enclosing expression. A registered
+/// custom category owns its endpoint too: its bounded Pratt reader returns the
+/// consumed position before the enclosing term resumes application or operators.
+fn ends_with_atom(descr: &Descr, depth: usize, source_categories: &BTreeSet<Name>) -> bool {
     if depth > MAX_DESCR_DEPTH {
         return false;
     }
@@ -1410,16 +1416,24 @@ fn ends_with_atom(descr: &Descr, depth: usize) -> bool {
         // This applies to the final argument of a whole sequence, not just
         // `symbol_then_argument`'s one-argument spelling. Without it a valid
         // two-argument macro is registered but never offered to the parser.
-        Descr::Cat(category, prec) => simple(category).as_deref() == Some("term") && *prec >= 1023,
-        Descr::Node { body, .. } | Descr::NodeWithAntiquot(_, _, body) => {
-            ends_with_atom(body, depth + 1)
+        Descr::Cat(category, prec) => {
+            source_categories.contains(category)
+                || (simple(category).as_deref() == Some("term") && *prec >= 1023)
         }
-        Descr::Unary(name, body) if input_wrapper(name) => ends_with_atom(body, depth + 1),
+        Descr::Node { body, .. } | Descr::NodeWithAntiquot(_, _, body) => {
+            ends_with_atom(body, depth + 1, source_categories)
+        }
+        Descr::Unary(name, body) if input_wrapper(name) => {
+            ends_with_atom(body, depth + 1, source_categories)
+        }
         // An interpolated string ends with its closing chunk.
         Descr::Unary(name, _) if simple(name).as_deref() == Some("interpolatedStr") => true,
         Descr::Binary(name, left, right) => match simple(name).as_deref() {
-            Some("andthen") => ends_with_atom(right, depth + 1),
-            Some("orelse") => ends_with_atom(left, depth + 1) && ends_with_atom(right, depth + 1),
+            Some("andthen") => ends_with_atom(right, depth + 1, source_categories),
+            Some("orelse") => {
+                ends_with_atom(left, depth + 1, source_categories)
+                    && ends_with_atom(right, depth + 1, source_categories)
+            }
             _ => false,
         },
         _ => false,
@@ -2191,7 +2205,14 @@ impl FileGrammar {
             .filter_map(|declaration| self.artifact.quotations.get(&declaration.decl))
             .cloned()
             .collect();
-        let mut grammar = ActiveGrammar::new(tokens, decls);
+        let source_categories = self
+            .native_categories
+            .iter()
+            .chain(self.artifact.categories.iter())
+            .chain(self.declared_categories.keys())
+            .cloned()
+            .collect();
+        let mut grammar = ActiveGrammar::new(tokens, decls, source_categories);
         grammar.partition_table = partition_table;
         grammar.partition_commands = partition_commands;
         // These descriptors register the native quotation route. They must
@@ -2206,16 +2227,7 @@ impl FileGrammar {
                     .contains_key(&grammar.decls[index].decl)
             });
         }
-        grammar
-            .source_categories
-            .extend(self.native_categories.iter().cloned());
-        grammar
-            .source_categories
-            .extend(self.artifact.categories.iter().cloned());
         grammar.artifact_kinds = artifact_kinds;
-        grammar
-            .source_categories
-            .extend(self.declared_categories.keys().cloned());
         grammar
             .source_quotation_categories
             .extend(self.native_categories.iter().cloned());

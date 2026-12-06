@@ -756,7 +756,7 @@ fn category_seeding_preserves_receipt_requirement_row_order_and_parser_conflicts
             ImportedSyntaxEntry::Parser(Arc::new(physical)),
         ],
     };
-    let restore = |projection| {
+    let restore = |projection: Option<&ImportedSyntaxModule>| {
         SourceGrammar::for_engine_with_parsers(
             &checked,
             Some(&n("Next")),

@@ -1,6 +1,8 @@
 //! Authored MacroM fallback is backed by the actual checked Prelude primitive.
 use super::*;
 
+// The syntax's final `term` has precedence zero. Parenthesize each invocation
+// so the theorem's equality is outside the operand matched by these rules.
 const FALLBACK_SOURCE: &str = r#"
 open Lean
 export Lean.Macro (throwUnsupported)
@@ -9,8 +11,8 @@ macro_rules | `(chooseFallback! $x) => `(41)
 macro_rules
   | `(chooseFallback! 0) => do { let action := throwUnsupported; action }
   | `(chooseFallback! $x) => `(42)
-theorem older_registration : chooseFallback! 0 = (41 : Nat) := rfl
-theorem newer_registration : chooseFallback! 1 = (42 : Nat) := rfl
+theorem older_registration : (chooseFallback! 0) = (41 : Nat) := rfl
+theorem newer_registration : (chooseFallback! 1) = (42 : Nat) := rfl
 macro_rules | `(num| 7) => Macro.throwUnsupported
 theorem builtin_fallback : (7 : Nat) = 7 := rfl
 "#;

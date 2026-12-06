@@ -247,6 +247,26 @@ fn throwing_a_matched_clause_skips_its_registration_and_uses_an_older_macro() {
             .iter()
             .any(|value| value.erase_macro_scopes() == name("newer"))
     );
+    // An unrestricted final term includes the equality. Only a bounded call
+    // presents the literal zero to the throwing clause; the surrounding
+    // equality must survive that fallback rather than become its operand.
+    for (source, expected, keeps_original) in [
+        ("def answer := choose! 0 = original", "newer", false),
+        ("def answer := (choose! 0) = original", "older", true),
+        ("def answer := (choose! 1) = original", "newer", true),
+    ] {
+        let tree = expanded(&mut file, source);
+        let names: Vec<_> = identifiers(&tree)
+            .iter()
+            .map(Name::erase_macro_scopes)
+            .collect();
+        assert!(names.contains(&name(expected)), "{source}: {tree:?}");
+        assert_eq!(
+            names.contains(&name("original")),
+            keeps_original,
+            "{source}: {tree:?}"
+        );
+    }
 }
 
 #[test]

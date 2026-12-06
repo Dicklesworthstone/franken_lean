@@ -790,7 +790,7 @@ declare_syntax_cat zedExpr (behavior := both)
 syntax (name := zedAtom) "categoryAtom" : zedExpr
 syntax (name := zedWrapper) "categoryTerm% " zedExpr : term
 declare_syntax_cat alphaExpr (behavior := symbol)
-syntax (name := alphaAtom) "alphaAtom%" : alphaExpr
+syntax (name := alphaAtom) "alphaAtom" : alphaExpr
 syntax (name := alphaWrapper) "alphaTerm% " alphaExpr : term
 end Library
 "#;
@@ -934,7 +934,7 @@ end Library
                 "Library.zedWrapper",
             ),
             (
-                "def value := (alphaTerm% alphaAtom%)",
+                "def value := (alphaTerm% alphaAtom)",
                 "Library.alphaWrapper",
             ),
         ] {

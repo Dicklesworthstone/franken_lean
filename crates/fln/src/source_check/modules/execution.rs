@@ -636,7 +636,7 @@ impl imported::SourceOleanImport {
                 }
                 // Binding and complete-journal validation precede even the
                 // first partition, including an empty forwarding module.
-                let mut grammar = match ordinary_grammar {
+                let grammar = match ordinary_grammar {
                     Some(grammar) => grammar,
                     None => grammar::SourceGrammar::for_engine_with_parsers(
                         &engine,
