@@ -1086,3 +1086,6 @@ mod artifacts;
 
 #[path = "source_parser_descr_auxiliaries/categories.rs"]
 mod categories;
+
+#[path = "source_parser_descr_auxiliaries/macro_fallback.rs"]
+mod macro_fallback;

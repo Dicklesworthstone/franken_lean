@@ -168,3 +168,82 @@ pub(crate) fn check_local_grammar_prerequisites(
     );
     conversion(environment, &definitions[1].value, &macro_type)
 }
+
+/// Recognize the checked operation, not an arbitrary declaration which happens
+/// to use its global name. Its actual implementation must return the unsupported
+/// exception and preserve the complete state for the next macro registration.
+pub(crate) fn has_macro_throw_unsupported(
+    environment: &Environment,
+) -> Result<bool, EngineExecutionError> {
+    let Some(ConstantInfo::Defn(definition)) =
+        environment.find(&name("Lean.Macro.throwUnsupported"))
+    else {
+        return Ok(false);
+    };
+    if definition.safety != DefinitionSafety::Safe || !definition.base.level_params.is_empty() {
+        return Ok(false);
+    }
+    for (constructor, family, parameters, fields, index) in [
+        (
+            "Lean.Macro.Exception.unsupportedSyntax",
+            "Lean.Macro.Exception",
+            0,
+            0,
+            1,
+        ),
+        ("EStateM.Result.error", "EStateM.Result", 3, 2, 1),
+    ] {
+        if !matches!(environment.find(&name(constructor)), Some(ConstantInfo::Ctor(value))
+            if value.induct == name(family)
+                && value.num_params == parameters
+                && value.num_fields == fields
+                && value.cidx == index
+                && !value.is_unsafe)
+        {
+            return Ok(false);
+        }
+    }
+    let checked = (|| {
+        check_local_grammar_prerequisites(environment)?;
+        let alpha = Expr::bvar(0).expect("the fixed first de Bruijn index is representable");
+        let type_ = Expr::forall_e(
+            Name::anonymous(),
+            Expr::sort(Level::one()),
+            Expr::app(constant("Lean.MacroM"), alpha),
+            BinderInfo::Implicit,
+        );
+        conversion(environment, &definition.base.type_, &type_)?;
+        let mut result = Expr::const_(name("EStateM.Result.error"), vec![Level::zero()]);
+        for argument in [
+            constant("Lean.Macro.Exception"),
+            constant("Lean.Macro.State"),
+            Expr::bvar(2).expect("the fixed third de Bruijn index is representable"),
+            constant("Lean.Macro.Exception.unsupportedSyntax"),
+            Expr::bvar(0).expect("the fixed first de Bruijn index is representable"),
+        ] {
+            result = Expr::app(result, argument);
+        }
+        let value = Expr::lam(
+            Name::anonymous(),
+            Expr::sort(Level::one()),
+            Expr::lam(
+                Name::anonymous(),
+                constant("Lean.Macro.Context"),
+                Expr::lam(
+                    Name::anonymous(),
+                    constant("Lean.Macro.State"),
+                    result,
+                    BinderInfo::Default,
+                ),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Implicit,
+        );
+        conversion(environment, &definition.value, &value)
+    })();
+    match checked {
+        Ok(()) => Ok(true),
+        Err(EngineExecutionError::NotImplemented { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}

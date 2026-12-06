@@ -22,6 +22,7 @@ mod source;
 
 pub(crate) use source::{
     check_local_grammar_prerequisites, check_parser_description_prerequisites,
+    has_macro_throw_unsupported,
 };
 
 #[cfg(test)]

@@ -130,7 +130,10 @@ impl<'a> PublicWorld<'a> {
                 })
             })
             .collect::<Result<Vec<_>, EngineExecutionError>>()?;
-        let checked = match self.engine.admit_declarations(&interfaces, options, limits)? {
+        let checked = match self
+            .engine
+            .admit_declarations(&interfaces, options, limits)?
+        {
             Outcome::Complete(checked) => checked,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),

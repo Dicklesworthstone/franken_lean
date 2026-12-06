@@ -46,19 +46,40 @@ impl NotationRule {
             Syntax::Node { kind, args, .. } if !atoms::is_kind(kind) => args.as_slice(),
             _ => std::slice::from_ref(input),
         };
+        let Some(rule) = self.matching_case(operands, || Ok(()))? else {
+            return Ok(None);
+        };
+        let template = literal_source(rule, reference)?;
+        quotation::templates::instantiate_rhs(rule, &template, operands, context, macro_scope)
+            .map(Some)
+            .map_err(Into::into)
+    }
+
+    /// A matched unsupported result exits the entire macro function, not just
+    /// its current pattern clause. Keep the match budget across registrations;
+    /// the caller allocates each attempted registration's invocation scope.
+    pub(super) fn matching_case(
+        &self,
+        operands: &[Syntax],
+        mut begin_registration: impl FnMut() -> Result<(), &'static str>,
+    ) -> Result<Option<&Self>, &'static str> {
         let mut matched_nodes = 0;
+        let mut unsupported = false;
         for rule in self.cases() {
-            if quotation::matches_with_budget(rule, operands, &mut matched_nodes)? {
-                let template = literal_source(rule, reference)?;
-                return quotation::templates::instantiate_rhs(
-                    rule,
-                    &template,
-                    operands,
-                    context,
-                    macro_scope,
-                )
-                .map(Some)
-                .map_err(Into::into);
+            if rule.starts_registration {
+                unsupported = false;
+                begin_registration()?;
+            }
+            if unsupported || !quotation::matches_with_budget(rule, operands, &mut matched_nodes)? {
+                continue;
+            }
+            if rule.throws_unsupported {
+                if rule.rhs != Syntax::Missing || rule.prechecked {
+                    return Err("an unsupported macro clause carries a syntax template");
+                }
+                unsupported = true;
+            } else {
+                return Ok(Some(rule));
             }
         }
         Ok(None)
@@ -131,6 +152,7 @@ mod tests {
                 Name::from_components(["pair"]),
                 vec![literal, synthetic_ident(variable)],
             ),
+            throws_unsupported: false,
             prechecked: false,
             pattern: None,
             source: Some(Arc::from(definition.as_bytes())),
@@ -184,6 +206,7 @@ mod tests {
         let rule = NotationRule {
             variables: Vec::new(),
             rhs: null_node(vec![Syntax::Missing; MAX_TEMPLATE_NODES]),
+            throws_unsupported: false,
             prechecked: false,
             pattern: None,
             source: None,
@@ -204,6 +227,7 @@ mod tests {
         let clause = NotationRule {
             variables: Vec::new(),
             rhs: Syntax::Missing,
+            throws_unsupported: false,
             prechecked: false,
             pattern: Some(null_node(vec![Syntax::Missing])),
             source: None,
@@ -227,5 +251,61 @@ mod tests {
                 "quoted macro matching past the node budget"
             ))
         );
+    }
+
+    #[test]
+    fn a_throwing_clause_exits_its_macro_registration_without_emitting_syntax() {
+        let mut rule = NotationRule {
+            variables: Vec::new(),
+            rhs: Syntax::Missing,
+            throws_unsupported: true,
+            prechecked: false,
+            pattern: None,
+            source: None,
+            starts_registration: true,
+            fallbacks: Vec::new(),
+        };
+        rule.fallbacks.push(NotationRule {
+            rhs: Syntax::atom(SourceInfo::None, "unreachable"),
+            throws_unsupported: false,
+            starts_registration: false,
+            ..rule.clone()
+        });
+        let input = Syntax::node(Name::from_components(["choice"]), Vec::new());
+        assert_eq!(
+            rule.expand_root(&input, &Name::anonymous(), 1, SourceInfo::None),
+            Ok(None)
+        );
+        let mut attempts = 0;
+        assert!(
+            rule.matching_case(&[], || {
+                attempts += 1;
+                Ok(())
+            })
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(attempts, 1);
+        rule.fallbacks.push(NotationRule {
+            rhs: Syntax::atom(SourceInfo::None, "older"),
+            throws_unsupported: false,
+            starts_registration: true,
+            fallbacks: Vec::new(),
+            ..rule.clone()
+        });
+        let selected = rule
+            .matching_case(&[], || {
+                attempts += 1;
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.rhs, Syntax::atom(SourceInfo::None, "older"));
+        assert_eq!(attempts, 3);
+        rule.rhs = Syntax::atom(SourceInfo::None, "malformed");
+        assert!(matches!(
+            rule.expand_root(&input, &Name::anonymous(), 1, SourceInfo::None),
+            Err(TemplateExpansionError::Invalid(_))
+        ));
     }
 }

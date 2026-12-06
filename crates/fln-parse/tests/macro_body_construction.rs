@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use fln_core::name::Name;
-use fln_parse::extensions::{FileGrammar, with_grammar};
+use fln_parse::extensions::{FileGrammar, MacroBuiltin, with_grammar};
 use fln_parse::parse_source_command;
 use fln_syntax::tree::Syntax;
 
@@ -16,16 +16,31 @@ fn grammar() -> FileGrammar {
         .own_syntax_only()
 }
 
-fn pure(name_: &Name) -> bool {
-    ["pure", "Pure.pure", "_root_.Pure.pure"]
+fn builtin(name_: &Name) -> Option<MacroBuiltin> {
+    if ["pure", "Pure.pure", "_root_.Pure.pure"]
         .into_iter()
         .any(|candidate| *name_ == name(candidate))
+    {
+        Some(MacroBuiltin::Pure)
+    } else if [
+        "Lean.Macro.throwUnsupported",
+        "Macro.throwUnsupported",
+        "_root_.Lean.Macro.throwUnsupported",
+        "throwUnsupported",
+    ]
+    .into_iter()
+    .any(|candidate| *name_ == name(candidate))
+    {
+        Some(MacroBuiltin::ThrowUnsupported)
+    } else {
+        None
+    }
 }
 
 fn declare(file: &mut FileGrammar, source: &str) -> Result<(), &'static str> {
     let parsed = with_grammar(&file.grammar(), || parse_source_command(source.as_bytes()))
         .unwrap_or_else(|error| panic!("{source}: {error:?}"));
-    file.declare_with_macro_pure(parsed.syntax(), &pure)
+    file.declare_with_macro_builtins(parsed.syntax(), &builtin)
         .map(|_| ())
 }
 
@@ -139,6 +154,214 @@ fn pure_construction_replays_across_module_boundaries_and_rule_fallbacks() {
 }
 
 #[test]
+fn throwing_a_matched_clause_skips_its_registration_and_uses_an_older_macro() {
+    let mut file = grammar();
+    declare(&mut file, "syntax \"choose! \" term : term").unwrap();
+    declare(&mut file, "macro_rules | `(choose! $x) => `(older)").unwrap();
+    declare(
+        &mut file,
+        "macro_rules | `(choose! 0) => Macro.throwUnsupported | `(choose! $x) => `(newer)",
+    )
+    .unwrap();
+    let tree = expanded(&mut file, "def answer := choose! 0");
+    let names = identifiers(&tree);
+    let older = names
+        .iter()
+        .find(|value| value.erase_macro_scopes() == name("older"))
+        .expect("throwing exits the newer registration, including its wildcard clause");
+    assert_eq!(
+        fln_syntax::hygiene::extract_macro_scopes(older)
+            .unwrap()
+            .scopes,
+        [2],
+        "the throwing invocation and the older invocation use separate scopes"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|value| value.erase_macro_scopes() == name("newer"))
+    );
+    let tree = expanded(&mut file, "def answer := choose! 1");
+    assert!(
+        identifiers(&tree)
+            .iter()
+            .any(|value| value.erase_macro_scopes() == name("newer"))
+    );
+}
+
+#[test]
+fn throwing_actions_and_immutable_aliases_survive_native_module_replay() {
+    for body in [
+        "Macro.throwUnsupported",
+        "do Lean.Macro.throwUnsupported",
+        "let action := Macro.throwUnsupported; action",
+        "do { let action := Macro.throwUnsupported; action }",
+        "do { let saved ← `(ignored); Macro.throwUnsupported; return saved }",
+        "do { (do Macro.throwUnsupported); return x }",
+    ] {
+        let mut producer = grammar();
+        declare(&mut producer, "syntax \"pass! \" term : term").unwrap();
+        declare(&mut producer, "macro_rules | `(pass! $x) => return x").unwrap();
+        declare(
+            &mut producer,
+            &format!("macro_rules | `(pass! $x) => {body}"),
+        )
+        .unwrap();
+        let exported = producer.export_native().unwrap();
+        let head = exported.rules.values().next().unwrap();
+        assert!(head.throws_unsupported, "{body}");
+        assert_eq!(head.rhs, Syntax::Missing, "{body}");
+        let mut consumer = grammar();
+        consumer.import_native(&exported).unwrap();
+        let tree = expanded(&mut consumer, "def answer := pass! supplied");
+        assert!(
+            identifiers(&tree).contains(&name("supplied")),
+            "{body}: {tree:?}"
+        );
+        assert!(consumer.export_native().unwrap().is_empty());
+
+        let mut malformed = exported.clone();
+        std::sync::Arc::make_mut(malformed.rules.values_mut().next().unwrap()).rhs =
+            Syntax::atom(fln_syntax::source::SourceInfo::None, "unchecked");
+        let mut retry = grammar();
+        assert!(retry.import_native(&malformed).is_err());
+        assert!(retry.declared().is_empty());
+        assert!(retry.rules().next().is_none());
+        retry.import_native(&exported).unwrap();
+    }
+}
+
+#[test]
+fn all_throwing_macros_preserve_only_real_builtin_fallbacks() {
+    let mut file = grammar();
+    declare(
+        &mut file,
+        "macro \"blocked! \" x:term : term => Macro.throwUnsupported",
+    )
+    .unwrap();
+    let parsed = with_grammar(&file.grammar(), || {
+        parse_source_command(b"def answer := blocked! supplied")
+    })
+    .unwrap();
+    assert_eq!(
+        file.expand(parsed.syntax()),
+        Err("no matching quoted macro rule")
+    );
+
+    let mut file = grammar();
+    declare(
+        &mut file,
+        "macro_rules | `(num| 7) => Macro.throwUnsupported",
+    )
+    .unwrap();
+    let parsed =
+        with_grammar(&file.grammar(), || parse_source_command(b"def answer := 7")).unwrap();
+    assert_eq!(file.expand(parsed.syntax()).unwrap(), *parsed.syntax());
+}
+
+#[test]
+fn catch_all_throwing_atomic_rules_do_not_rewrite_generated_macro_declarations() {
+    for category in ["num", "str", "ident"] {
+        let mut file = grammar();
+        declare(
+            &mut file,
+            &format!("macro_rules | `($x:{category}) => Macro.throwUnsupported"),
+        )
+        .unwrap();
+        declare(&mut file, "macro \"pass! \" x:term : term => return x").unwrap();
+        let tree = file
+            .expand(
+                with_grammar(&file.grammar(), || {
+                    parse_source_command(b"def answer := pass! supplied")
+                })
+                .unwrap()
+                .syntax(),
+            )
+            .unwrap();
+        assert!(identifiers(&tree).contains(&name("supplied")));
+    }
+    let mut file = grammar();
+    declare(&mut file, "macro_rules | `(num| 0) => `(1)").unwrap();
+    declare(
+        &mut file,
+        "macro_rules | `($x:num) => Macro.throwUnsupported",
+    )
+    .unwrap();
+    assert_eq!(
+        declare(&mut file, "macro \"blocked! \" x:term : term => return x"),
+        Err("syntax declarations under active atomic macro rules"),
+        "a throwing registration cannot hide a real rewriting fallback"
+    );
+}
+
+#[test]
+fn local_throwing_registrations_expire_and_do_not_become_exports() {
+    let mut file = grammar();
+    declare(&mut file, "syntax \"pass! \" term : term").unwrap();
+    declare(&mut file, "macro_rules | `(pass! $x) => return x").unwrap();
+    let exported = file.export_native().unwrap();
+    file.apply(
+        &fln_parse::command_scope::parse(b"section")
+            .unwrap()
+            .unwrap(),
+    );
+    declare(
+        &mut file,
+        "local macro_rules | `(pass! $x) => Macro.throwUnsupported",
+    )
+    .unwrap();
+    assert_eq!(file.rules().next().unwrap().1.cases().count(), 2);
+    assert_eq!(file.export_native().unwrap(), exported);
+    let tree = expanded(&mut file, "def inside := pass! supplied");
+    assert!(identifiers(&tree).contains(&name("supplied")));
+    file.apply(&fln_parse::command_scope::parse(b"end").unwrap().unwrap());
+    assert_eq!(file.rules().next().unwrap().1.cases().count(), 1);
+    assert_eq!(file.export_native().unwrap(), exported);
+}
+
+#[test]
+fn throwing_primitives_require_resolved_identity_and_respect_lexical_shadowing() {
+    let mut file = grammar();
+    let parsed = with_grammar(&file.grammar(), || {
+        parse_source_command(b"macro \"blocked! \" : term => Macro.throwUnsupported")
+    })
+    .unwrap();
+    file.declare_with_macro_builtins(parsed.syntax(), &|_| None)
+        .unwrap();
+    assert!(
+        file.rules().next().is_none(),
+        "a shadowing global is not the builtin"
+    );
+    for body in [
+        "do { let throwUnsupported := x; throwUnsupported }",
+        "do { let action := Macro.throwUnsupported; let action := x; action }",
+        "do { Macro.throwUnsupported; return `(x) }",
+    ] {
+        let mut file = grammar();
+        assert!(
+            declare(
+                &mut file,
+                &format!("macro \"bad! \" x:term : term => {body}")
+            )
+            .is_err(),
+            "{body}"
+        );
+        assert!(file.rules().next().is_none());
+        assert!(file.declared().is_empty());
+    }
+    let mut file = grammar();
+    let parsed = with_grammar(&file.grammar(), || {
+        parse_source_command(b"macro \"alias!\" : term => resolvedAlias")
+    })
+    .unwrap();
+    file.declare_with_macro_builtins(parsed.syntax(), &|candidate| {
+        (*candidate == name("resolvedAlias")).then_some(MacroBuiltin::ThrowUnsupported)
+    })
+    .unwrap();
+    assert!(file.rules().next().unwrap().1.throws_unsupported);
+}
+
+#[test]
 fn monadic_and_capture_types_refuse_before_publishing_a_rule() {
     for declaration in [
         r#"macro "bad! " x:term : term => return `(Nat.add $x 1)"#,
@@ -161,7 +384,6 @@ fn monadic_and_capture_types_refuse_before_publishing_a_rule() {
 #[test]
 fn unsupported_effects_and_shadowed_pure_do_not_become_templates() {
     for body in [
-        "do { Lean.Macro.throwUnsupported; return x }",
         "do { let mut y := x; return y }",
         "do { let pure := x; pure x }",
         "do { let y ← unknownAction; return x }",
@@ -180,7 +402,7 @@ fn unsupported_effects_and_shadowed_pure_do_not_become_templates() {
         parse_source_command(b"macro \"blocked! \" x:term : term => pure x")
     })
     .unwrap();
-    file.declare_with_macro_pure(parsed.syntax(), &|_| false)
+    file.declare_with_macro_builtins(parsed.syntax(), &|_| None)
         .unwrap();
     assert!(file.rules().next().is_none());
 }

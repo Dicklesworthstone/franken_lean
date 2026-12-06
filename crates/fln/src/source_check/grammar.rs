@@ -54,7 +54,8 @@ use fln_core::options::KVMap;
 use fln_elab::source::scope::SourceScope;
 use fln_parse::command_scope::ScopeCommand;
 use fln_parse::extensions::{
-    FileGrammar, GrammarDeclarationError, NotationRule, TemplateSnapshot, with_grammar,
+    FileGrammar, GrammarDeclarationError, MacroBuiltin, NotationRule, TemplateSnapshot,
+    with_grammar,
 };
 use fln_syntax::tree::Syntax;
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,6 +66,8 @@ mod declarations;
 mod export;
 mod ir;
 mod journal;
+#[cfg(test)]
+mod macro_primitives;
 pub(in crate::source_check) use ir::{Limits as ParserIrLimits, compile_module_parser_ir};
 pub(in crate::source_check) use journal::artifacts::{artifact_export, supports_artifact_journal};
 pub(in crate::source_check) use journal::name as journal_name;
@@ -150,6 +153,9 @@ pub(crate) struct SourceGrammar {
     /// records the result from its actual imported environment and consults it
     /// only when a local grammar declaration is encountered.
     local_prerequisites: Option<Result<(), EngineExecutionError>>,
+    /// Only the actual checked, state-preserving primitive may compile to a
+    /// native unsupported outcome. Name resolution alone is not its authority.
+    has_macro_throw_unsupported: Result<bool, EngineExecutionError>,
     declared_syntax: bool,
     /// Every generated declaration must have a checked body and parser metadata
     /// before this file can publish physical artifacts. Local grammar still has
@@ -175,6 +181,7 @@ impl SourceGrammar {
             module_system: false,
             implicit_init: true,
             local_prerequisites: None,
+            has_macro_throw_unsupported: Ok(false),
             declared_syntax: false,
             complete_parser_data: true,
         }
@@ -204,6 +211,8 @@ impl SourceGrammar {
                 crate::imported_parsers::check_local_grammar_prerequisites(environment),
             );
         }
+        grammar.has_macro_throw_unsupported =
+            crate::imported_parsers::has_macro_throw_unsupported(environment);
         grammar.meta_parsers = journal::load(environment, &mut grammar.file, module_system)?;
         reserve_admitted_macro_scopes(environment, &mut grammar.file)?;
         Ok(grammar)
@@ -276,6 +285,7 @@ impl SourceGrammar {
             module_system,
             implicit_init: !prelude,
             local_prerequisites: None,
+            has_macro_throw_unsupported: Ok(false),
             declared_syntax: false,
             complete_parser_data: true,
         }
@@ -340,9 +350,8 @@ impl SourceGrammar {
                 *declaration = self.parser_declaration(declaration)?;
             }
             let mut quotations = self.category_quotations.iter().peekable();
-            let mut declarations = Vec::with_capacity(
-                module.declarations.len() + self.category_quotations.len(),
-            );
+            let mut declarations =
+                Vec::with_capacity(module.declarations.len() + self.category_quotations.len());
             let parser_count = module.declarations.len();
             for (position, declaration) in module.declarations.drain(..).enumerate() {
                 while let Some((before, quotation)) = quotations.peek()
@@ -508,8 +517,7 @@ impl SourceGrammar {
     }
 
     pub(crate) fn exports_parser(&self) -> bool {
-        self.module_system
-            && (self.declared_parser.is_some() || self.declared_category.is_some())
+        self.module_system && (self.declared_parser.is_some() || self.declared_category.is_some())
     }
 
     pub(crate) fn extend_scopes(&self, scopes: &mut super::scopes::Scopes) {
@@ -688,18 +696,41 @@ impl SourceGrammar {
         {
             prerequisites.clone()?;
         }
+        let has_macro_throw_unsupported = &self.has_macro_throw_unsupported;
+        let primitive_error = std::cell::RefCell::new(None);
+        // A deferred capability failure must not erase an older registration
+        // when the parser compiler refuses the newly requested primitive.
+        let previous_file = has_macro_throw_unsupported
+            .is_err()
+            .then(|| self.file.clone());
         let declaration = self
             .file
-            .try_declare_with_macro_pure(
+            .try_declare_with_macro_builtins(
                 syntax,
                 &|name| match resolve(name) {
                     Resolution::Global(resolved) => {
-                        resolved == Name::from_components(["Pure", "pure"])
+                        if resolved == Name::from_components(["Pure", "pure"]) {
+                            Some(MacroBuiltin::Pure)
+                        } else if resolved
+                            == Name::from_components(["Lean", "Macro", "throwUnsupported"])
+                        {
+                            match has_macro_throw_unsupported {
+                                Ok(true) => Some(MacroBuiltin::ThrowUnsupported),
+                                Ok(false) => None,
+                                Err(error) => {
+                                    primitive_error.replace(Some(error.clone()));
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
                     }
                     Resolution::Unchecked => ["pure", "Pure.pure", "_root_.Pure.pure"]
                         .into_iter()
-                        .any(|candidate| *name == Name::from_components(candidate.split('.'))),
-                    _ => false,
+                        .any(|candidate| *name == Name::from_components(candidate.split('.')))
+                        .then_some(MacroBuiltin::Pure),
+                    _ => None,
                 },
                 &is_declared,
             )
@@ -721,7 +752,12 @@ impl SourceGrammar {
                 GrammarDeclarationError::Unsupported(feature) => {
                     EngineExecutionError::NotImplemented { feature }
                 }
-            })?;
+            });
+        if let Some(error) = primitive_error.into_inner() {
+            self.file = previous_file.expect("only a failed primitive check records this error");
+            return Err(error);
+        }
+        let declaration = declaration?;
         if self.module_system {
             // Only parser data can leave a module. Local expansions must not
             // turn a public parser into an unchecked exported macro function.
@@ -1063,7 +1099,8 @@ impl SourceGrammar {
         };
         self.meta_parsers.insert(categories::owner(category));
         self.meta_parsers.insert(quotation.decl.clone());
-        self.category_quotations.push((position, Arc::new(quotation)));
+        self.category_quotations
+            .push((position, Arc::new(quotation)));
         Ok(Outcome::Complete(Some(admitted)))
     }
 

@@ -27,6 +27,9 @@ pub(super) fn valid_pattern(kind: &Name, operands: &[Syntax]) -> bool {
 }
 
 pub(super) fn captures_whole_kind(rule: &NotationRule) -> bool {
+    if rule.throws_unsupported {
+        return false;
+    }
     rule.pattern
         .as_ref()
         .and_then(node_args)

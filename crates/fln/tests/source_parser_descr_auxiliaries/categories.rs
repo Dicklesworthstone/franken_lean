@@ -1,7 +1,8 @@
 //! Category commands export both checked companions and their parser behavior.
 use super::*;
 
-const CATEGORY_BASE: &str = "module\nprelude\npublic import Init.Prelude\npublic structure Lean.Parser.Category where\n";
+const CATEGORY_BASE: &str =
+    "module\nprelude\npublic import Init.Prelude\npublic structure Lean.Parser.Category where\n";
 
 const CATEGORY_LIBRARY: &str = r#"module
 prelude
@@ -31,7 +32,10 @@ fn module_category_companions_are_checked_and_publicly_forwarded() {
         let mut session = parser_module_session(imported);
         let provider = checked_modules(
             &mut session,
-            &[("Library", CATEGORY_LIBRARY), ("CategoryBase", CATEGORY_BASE)],
+            &[
+                ("Library", CATEGORY_LIBRARY),
+                ("CategoryBase", CATEGORY_BASE),
+            ],
         )
         .unwrap()
         .into_complete()
@@ -55,7 +59,10 @@ fn module_category_companions_are_checked_and_publicly_forwarded() {
         for (declaration, type_name) in [
             ("Lean.Parser.Category.moduleExpr", "Lean.Parser.Category"),
             ("Lean.Parser.Category.moduleKnob", "Lean.Parser.Category"),
-            ("Lean.Parser.Category._root_.rootExpr", "Lean.Parser.Category"),
+            (
+                "Lean.Parser.Category._root_.rootExpr",
+                "Lean.Parser.Category",
+            ),
             ("Library.moduleExpr.quot", "Lean.ParserDescr"),
             ("Library.moduleKnob.quot", "Lean.ParserDescr"),
             ("rootExpr.quot", "Lean.ParserDescr"),
@@ -75,7 +82,10 @@ fn module_category_companions_are_checked_and_publicly_forwarded() {
                 panic!("category companion body escaped its module: {declaration:?}");
             };
             assert_eq!(implementation.base, signature.base);
-            assert_eq!(signature.base.type_, Expr::const_(name(type_name), Vec::new()));
+            assert_eq!(
+                signature.base.type_,
+                Expr::const_(name(type_name), Vec::new())
+            );
             assert_eq!(implementation.safety, DefinitionSafety::Safe);
             assert!(!signature.is_unsafe);
         }
@@ -87,9 +97,24 @@ fn module_category_companions_are_checked_and_publicly_forwarded() {
         else {
             panic!("the category marker is an admitted definition");
         };
-        assert_eq!(marker.value, Expr::const_(name("Lean.Parser.Category.mk"), Vec::new()));
-        assert!(!provider.checked.engine.environment().contains(&name("Library.Lean.Parser.Category.moduleExpr")));
-        assert!(!provider.checked.engine.environment().contains(&name("Library._root_.rootExpr.quot")));
+        assert_eq!(
+            marker.value,
+            Expr::const_(name("Lean.Parser.Category.mk"), Vec::new())
+        );
+        assert!(
+            !provider
+                .checked
+                .engine
+                .environment()
+                .contains(&name("Library.Lean.Parser.Category.moduleExpr"))
+        );
+        assert!(
+            !provider
+                .checked
+                .engine
+                .environment()
+                .contains(&name("Library._root_.rootExpr.quot"))
+        );
         assert_eq!(base.logical_root(&KVMap::new()), before);
     });
 }
@@ -180,7 +205,11 @@ fn categories_require_checked_algebra_public_dependencies_and_fresh_companions()
             let Err(error) = checked_modules(&mut session, &[("Main", source)]) else {
                 panic!("category companions require the exact checked empty marker structure");
             };
-            assert_eq!(error.disposition(), ("capability", false, 5), "{source}\n{error:?}");
+            assert_eq!(
+                error.disposition(),
+                ("capability", false, 5),
+                "{source}\n{error:?}"
+            );
         }
         let Err(error) = checked_modules(
             &mut session,
@@ -213,12 +242,21 @@ fn categories_require_checked_algebra_public_dependencies_and_fresh_companions()
         }
         let recovered = checked_modules(
             &mut session,
-            &[("Library", CATEGORY_LIBRARY), ("CategoryBase", CATEGORY_BASE)],
+            &[
+                ("Library", CATEGORY_LIBRARY),
+                ("CategoryBase", CATEGORY_BASE),
+            ],
         )
         .unwrap()
         .into_complete()
         .expect("failed category candidates leave no partial session successor");
-        assert!(recovered.checked.engine.environment().contains(&name("Library.moduleExpr.quot")));
+        assert!(
+            recovered
+                .checked
+                .engine
+                .environment()
+                .contains(&name("Library.moduleExpr.quot"))
+        );
         assert_eq!(base.logical_root(&KVMap::new()), before);
     });
 }

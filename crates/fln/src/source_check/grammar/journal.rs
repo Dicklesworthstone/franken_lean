@@ -14,7 +14,7 @@ use std::sync::Arc;
 pub(super) mod artifacts;
 mod descriptions;
 
-const MAGIC: &[u8] = b"FLNSOURCEGRAMMAR\x07";
+const MAGIC: &[u8] = b"FLNSOURCEGRAMMAR\x08";
 const MAX_ROWS: usize = 4096;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ROW_BYTES: usize = 4 * 1024 * 1024;
@@ -168,6 +168,7 @@ fn encode_case(
                     node("variables", variables),
                     atom(rule.prechecked),
                     atom(rule.starts_registration),
+                    atom(rule.throws_unsupported),
                 ],
             ),
             commands: std::iter::once(rule.rhs.clone())
@@ -196,7 +197,13 @@ fn decode_case(row: &Syntax) -> Result<NotationRule, EngineExecutionError> {
     if !trees.messages.is_empty() {
         return Err(malformed());
     }
-    let [variables, prechecked, starts_registration] = children(&trees.header, "template")? else {
+    let [
+        variables,
+        prechecked,
+        starts_registration,
+        throws_unsupported,
+    ] = children(&trees.header, "template")?
+    else {
         return Err(malformed());
     };
     let variables = children(variables, "variables")?
@@ -221,6 +228,7 @@ fn decode_case(row: &Syntax) -> Result<NotationRule, EngineExecutionError> {
     Ok(NotationRule {
         variables,
         rhs: rhs.clone(),
+        throws_unsupported: as_bool(throws_unsupported)?,
         prechecked: as_bool(prechecked)?,
         pattern: trees.commands.get(1).cloned(),
         source: Some(Arc::from(source)),
@@ -376,7 +384,11 @@ fn publish_with_completeness(
     for (category, behavior) in &module.categories {
         payloads.push(encode(
             node(
-                if module_system { "moduleCategory" } else { "category" },
+                if module_system {
+                    "moduleCategory"
+                } else {
+                    "category"
+                },
                 vec![ident(category), atom(*behavior as u8)],
             ),
             &[],
@@ -514,15 +526,18 @@ pub(super) fn load(
         // A module parser row comes only from a checked public meta definition;
         // legacy grammar rows cannot acquire that phase through an importer.
         let module_parser = trees.header.kind() == Some(&Name::str(name(), "moduleParser"));
-        let module_category =
-            trees.header.kind() == Some(&Name::str(name(), "moduleCategory"));
+        let module_category = trees.header.kind() == Some(&Name::str(name(), "moduleCategory"));
         if module_system && !module_parser && !module_category {
             return Err(SourceGrammar::module_phase_refusal());
         }
         let mut module = NativeSyntaxModule::default();
         if let Ok([category, behavior]) = children(
             &trees.header,
-            if module_category { "moduleCategory" } else { "category" },
+            if module_category {
+                "moduleCategory"
+            } else {
+                "category"
+            },
         ) {
             if !trees.commands.is_empty() {
                 return Err(malformed());
@@ -684,6 +699,7 @@ mod tests {
         let rule = Arc::new(NotationRule {
             variables: vec![(vec![1], Name::num(Name::anonymous(), 3))],
             rhs,
+            throws_unsupported: false,
             prechecked: true,
             pattern: None,
             source: Some(Arc::clone(&source)),
@@ -860,6 +876,7 @@ mod tests {
         let first = NotationRule {
             variables: Vec::new(),
             rhs: Syntax::Missing,
+            throws_unsupported: false,
             prechecked: false,
             pattern: None,
             source: None,
@@ -902,11 +919,33 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_older_journal_cannot_guess_registration_boundaries() {
+    fn unsupported_macro_outcomes_roundtrip_without_becoming_missing_syntax() {
+        let throwing = NotationRule {
+            variables: Vec::new(),
+            rhs: Syntax::Missing,
+            throws_unsupported: true,
+            prechecked: false,
+            pattern: None,
+            source: Some(Arc::from(&b""[..])),
+            starts_registration: true,
+            fallbacks: Vec::new(),
+        };
+        let (encoded, _) = encode_case(&throwing, &[]).unwrap();
+        let decoded = decode_case(&encoded).unwrap();
+        assert_eq!(decoded, throwing);
+        let input = Syntax::node(Name::from_components(["decliningMacro"]), Vec::new());
+        assert_eq!(
+            decoded.expand_root(&input, &Name::anonymous(), 1, SourceInfo::None),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_complete_older_journal_cannot_guess_macro_outcomes() {
         let mut payload = encode(node("usage", vec![atom(false)]), &[], &[])
             .unwrap()
             .to_vec();
-        payload[MAGIC.len() - 1] = 6;
+        payload[MAGIC.len() - 1] = 7;
         let environment = Environment::new()
             .register_extension(descriptor())
             .unwrap()

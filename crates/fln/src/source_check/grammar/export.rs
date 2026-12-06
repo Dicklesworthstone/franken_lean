@@ -128,7 +128,12 @@ fn scan(
             "module parser export with executable macro rules",
         ));
     }
-    if module.declarations.len().saturating_add(module.categories.len()) > MAX_DECLARATIONS {
+    if module
+        .declarations
+        .len()
+        .saturating_add(module.categories.len())
+        > MAX_DECLARATIONS
+    {
         return Err(limit("module parser declarations", MAX_DECLARATIONS));
     }
     let mut scanner = Scanner {
@@ -142,7 +147,9 @@ fn scan(
     for category in module.categories.keys() {
         scanner.category(category)?;
         if !matches!(category.leaf_view(), LeafView::Str(_)) {
-            return Err(unsupported("a module syntax category without a string name"));
+            return Err(unsupported(
+                "a module syntax category without a string name",
+            ));
         }
     }
     for declaration in &module.declarations {

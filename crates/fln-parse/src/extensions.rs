@@ -2257,19 +2257,19 @@ impl FileGrammar {
     /// declares, as the pin's elaborator does. `Ok(None)` for any other command; `Err` names
     /// what is not translated, and nothing is registered then.
     pub fn declare(&mut self, command: &Syntax) -> Result<Option<Arc<SyntaxDecl>>, &'static str> {
-        self.declare_with_macro_pure(command, &|_| false)
+        self.declare_with_macro_builtins(command, &|_| None)
     }
 
-    /// Register syntax while resolving a macro body's explicit `pure` calls.
-    /// The host must return true only for a name resolving to the ordinary
-    /// `Pure.pure` projection; lexical macro bindings still shadow that name.
+    /// Register syntax while resolving a macro body's native operations.
+    /// The host identifies the actual resolved declaration, never only its
+    /// spelling; lexical macro bindings still shadow that name.
     /// `return`, quotation, and immutable bindings need no name callback.
-    pub fn declare_with_macro_pure(
+    pub fn declare_with_macro_builtins(
         &mut self,
         command: &Syntax,
-        is_pure: &dyn Fn(&Name) -> bool,
+        builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
     ) -> Result<Option<Arc<SyntaxDecl>>, &'static str> {
-        self.try_declare_with_macro_pure(command, is_pure, &|_| false)
+        self.try_declare_with_macro_builtins(command, builtin, &|_| false)
             .map_err(|error| match error {
                 GrammarDeclarationError::DuplicateCategory(_) => "parser category already defined",
                 GrammarDeclarationError::NameSearchLimit { .. } => {
@@ -2284,10 +2284,10 @@ impl FileGrammar {
     /// without namespace resolution or aliases. Anonymous syntax names avoid
     /// both public and current-module private constants, as `elabSyntax` does.
     /// Parser-only callers can supply false: their names are not admission authority.
-    pub fn try_declare_with_macro_pure(
+    pub fn try_declare_with_macro_builtins(
         &mut self,
         command: &Syntax,
-        is_pure: &dyn Fn(&Name) -> bool,
+        builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
         is_declared: &dyn Fn(&Name) -> bool,
     ) -> Result<Option<Arc<SyntaxDecl>>, GrammarDeclarationError> {
         let Syntax::Node { kind, args, .. } = command else {
@@ -2303,11 +2303,13 @@ impl FileGrammar {
                 "Command",
                 "syntax" | "syntaxAbbrev" | "syntaxCat" | "notation" | "mixfix" | "macro"
             ]
-        ) && self.expander().rules.keys().any(atoms::is_kind)
-        {
+        ) && self.expander().rules.iter().any(|(kind, rule)| {
+            atoms::is_kind(kind) && rule.cases().any(|case| !case.throws_unsupported)
+        }) {
             // The pin elaborates generated parser-description definitions. Their
             // numeric priorities, tokens and helper references also see atom
             // macros; installing our direct descriptor would bypass that code.
+            // A chain containing only unsupported outcomes cannot rewrite them.
             return Err("syntax declarations under active atomic macro rules".into());
         }
         let mut rule = None;
@@ -2383,6 +2385,7 @@ impl FileGrammar {
                 rule = Some(NotationRule {
                     variables,
                     rhs: rhs.clone(),
+                    throws_unsupported: false,
                     prechecked: true,
                     pattern: None,
                     source: None,
@@ -2455,6 +2458,7 @@ impl FileGrammar {
                         vec![function.clone(), null_node(arguments)],
                     ),
                     variables,
+                    throws_unsupported: false,
                     prechecked: true,
                     pattern: None,
                     source: None,
@@ -2516,11 +2520,11 @@ impl FileGrammar {
                 // A template this does not translate leaves the syntax without a rule: its uses
                 // reach the elaborator unexpanded and are refused there.
                 let translated = macro_body::direct(
-                    template, &category, &variables, &items, is_pure,
+                    template, &category, &variables, &items, builtin,
                 )
-                .and_then(|rhs| {
-                    quotation::capture_kinds::direct(&rhs, &variables, &items)?;
-                    Ok(rhs)
+                .and_then(|body| {
+                    quotation::capture_kinds::direct(&body.template, &variables, &items)?;
+                    Ok(body)
                 });
                 let translated = match translated {
                     Err(reason) if quotation::capture_kinds::registration_error(reason) => {
@@ -2528,9 +2532,10 @@ impl FileGrammar {
                     }
                     translated => translated,
                 };
-                rule = translated.ok().map(|rhs| NotationRule {
+                rule = translated.ok().map(|body| NotationRule {
                     variables,
-                    rhs,
+                    rhs: body.template,
+                    throws_unsupported: body.throws_unsupported,
                     prechecked: false,
                     pattern: None,
                     source: None,
@@ -2547,7 +2552,7 @@ impl FileGrammar {
                 }
             }
             ["Lean", "Parser", "Command", "macro_rules"] => {
-                self.declare_macro_rules(args, is_pure)?;
+                self.declare_macro_rules(args, builtin)?;
                 return Ok(None);
             }
             _ => return Ok(None),
@@ -2598,9 +2603,9 @@ impl FileGrammar {
     fn declare_macro_rules(
         &mut self,
         args: &[Syntax],
-        is_pure: &dyn Fn(&Name) -> bool,
+        builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
     ) -> Result<(), &'static str> {
-        macro_rules::declare(self, args, is_pure)
+        macro_rules::declare(self, args, builtin)
     }
 
     fn expander(&self) -> Expander {
@@ -3220,12 +3225,7 @@ impl Expander {
                     let args = std::slice::from_ref(syntax);
                     let mut expansion = None;
                     if let Some(rule) = self.rules.get(&kind) {
-                        for candidate in rule.cases() {
-                            if quotation::matches(candidate, args)? {
-                                expansion = Some(self.instantiate(candidate, args)?);
-                                break;
-                            }
-                        }
+                        expansion = self.expand_rule(rule, args)?;
                     }
                     built.push(match expansion {
                         Some(expansion) => self.expand_at(&expansion, depth + 1)?,
@@ -3239,15 +3239,7 @@ impl Expander {
                         } else {
                             args
                         };
-                        let mut selected = None;
-                        for candidate in rule.cases() {
-                            if quotation::matches(candidate, operands)? {
-                                selected = Some(candidate);
-                                break;
-                            }
-                        }
-                        if let Some(selected) = selected {
-                            let expansion = self.instantiate(selected, operands)?;
+                        if let Some(expansion) = self.expand_rule(rule, operands)? {
                             built.push(self.expand_at(&expansion, depth + 1)?);
                             continue;
                         }
@@ -3440,16 +3432,32 @@ impl Expander {
         ))
     }
 
-    /// One use of `rule`: its template with `args` (the node's children) in place of the
-    /// variables, under a fresh macro scope.
-    fn instantiate(&self, rule: &NotationRule, args: &[Syntax]) -> Result<Syntax, &'static str> {
-        let scope = self
-            .expansions
-            .get()
-            .checked_add(1)
-            .ok_or("macro scope limit")?;
-        self.expansions.set(scope);
-        quotation::templates::instantiate(rule, args, &self.context, scope)
+    /// Every attempted registration receives a fresh scope, including one
+    /// which throws unsupported before an older registration succeeds.
+    fn expand_rule(
+        &self,
+        rule: &NotationRule,
+        args: &[Syntax],
+    ) -> Result<Option<Syntax>, &'static str> {
+        let selected = rule.matching_case(args, || {
+            let scope = self
+                .expansions
+                .get()
+                .checked_add(1)
+                .ok_or("macro scope limit")?;
+            self.expansions.set(scope);
+            Ok(())
+        })?;
+        selected
+            .map(|selected| {
+                quotation::templates::instantiate(
+                    selected,
+                    args,
+                    &self.context,
+                    self.expansions.get(),
+                )
+            })
+            .transpose()
     }
 }
 
@@ -3470,6 +3478,15 @@ pub fn raw_identifier_slot(kind: &Name, index: usize) -> bool {
     })
 }
 
+/// Native operations accepted by the pure source macro compiler after ordinary
+/// source name resolution. User declarations with the same spelling are not
+/// implementations of these operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacroBuiltin {
+    Pure,
+    ThrowUnsupported,
+}
+
 /// What a node of a notation the file declared expands to: `elabNotation`'s `macro_rules` (the
 /// right-hand side, each variable standing for the child it binds), or for a mixfix command
 /// `expandMixfix`'s notation (`f lhs rhs`, `f arg`).
@@ -3478,6 +3495,10 @@ pub struct NotationRule {
     /// Child-index path from the node's arguments, and the variable it binds.
     pub variables: Vec<(Vec<usize>, Name)>,
     pub rhs: Syntax,
+    /// This matched clause throws `Macro.throwUnsupported`, producing no
+    /// syntax. Its `rhs` is `Missing`; dispatch skips the remaining clauses of
+    /// this registration before trying an older macro registration.
+    pub throws_unsupported: bool,
     /// Whether the pin prechecks the template's names where it is declared: a notation's are,
     /// a `macro`'s or `macro_rules`' are not (an unknown name is refused only where it is used).
     pub prechecked: bool,

@@ -5,7 +5,7 @@ use super::*;
 pub(super) fn declare(
     file: &mut FileGrammar,
     args: &[Syntax],
-    is_pure: &dyn Fn(&Name) -> bool,
+    builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
 ) -> Result<(), &'static str> {
     let [_, _, attr_kind, _, opt_kind, alternatives] = args else {
         return Ok(());
@@ -86,11 +86,12 @@ pub(super) fn declare(
             continue;
         }
         let translated = quotation::variables(&children).and_then(|variables| {
-            macro_body::rule(rhs, &variables, &children, is_pure).and_then(|rhs| {
-                quotation::capture_kinds::pattern(&rhs, &variables, &children)?;
+            macro_body::rule(rhs, &variables, &children, builtin).and_then(|body| {
+                quotation::capture_kinds::pattern(&body.template, &variables, &children)?;
                 Ok(NotationRule {
                     variables,
-                    rhs,
+                    rhs: body.template,
+                    throws_unsupported: body.throws_unsupported,
                     prechecked: false,
                     pattern: Some(Syntax::node(kind.clone(), children)),
                     source: None,

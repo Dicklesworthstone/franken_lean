@@ -159,6 +159,9 @@ impl FileGrammar {
                     return Err("an imported macro registration has inconsistent scopes");
                 }
                 previous_scope = scope;
+                if rule.throws_unsupported && (rule.rhs != Syntax::Missing || rule.prechecked) {
+                    return Err("an unsupported macro clause carries a syntax template");
+                }
                 if let Some(pattern) = &rule.pattern {
                     let Syntax::Node {
                         kind: pattern_kind,
@@ -296,6 +299,7 @@ pub(super) fn flat_case(rule: &NotationRule) -> NotationRule {
     NotationRule {
         variables: rule.variables.clone(),
         rhs: rule.rhs.clone(),
+        throws_unsupported: rule.throws_unsupported,
         prechecked: rule.prechecked,
         pattern: rule.pattern.clone(),
         source: rule.source.clone(),

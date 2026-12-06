@@ -444,6 +444,7 @@ mod tests {
         NotationRule {
             variables,
             rhs,
+            throws_unsupported: false,
             prechecked: false,
             pattern: None,
             source: None,
@@ -475,6 +476,7 @@ mod tests {
         NotationRule {
             rhs: checked(&rhs, &variables).unwrap(),
             variables,
+            throws_unsupported: false,
             prechecked: false,
             pattern: None,
             source: None,

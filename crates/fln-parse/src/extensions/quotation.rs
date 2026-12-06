@@ -172,6 +172,7 @@ pub(super) fn variables(children: &[Syntax]) -> Result<Vec<(Vec<usize>, Name)>, 
     Ok(variables)
 }
 
+#[cfg(test)]
 pub(super) fn matches(rule: &NotationRule, args: &[Syntax]) -> Result<bool, &'static str> {
     matches_with_budget(rule, args, &mut 0)
 }
