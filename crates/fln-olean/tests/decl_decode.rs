@@ -32,14 +32,48 @@ fn fixture(name: &str) -> Vec<u8> {
 /// Locate real pinned `.olean` companion chains. A host without the pin cannot
 /// run this corpus regression, but must not replace it with a synthetic graph:
 /// the omission occurred only across the Reference module-system sidecars.
+/// Under `FLN_REQUIRE_REFERENCE`, absence fails closed.
 fn reference_lib() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("FLN_REFERENCE_LIB") {
+    let tag = fln_olean::format::PIN_TAG;
+    if let Some(dir) = std::env::var_os("FLN_REFERENCE_LIB") {
         let path = PathBuf::from(dir);
-        return path.is_dir().then_some(path);
+        if path.is_dir() {
+            return Some(path);
+        }
     }
-    let home = std::env::var("HOME").ok()?;
-    let path = PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean");
-    path.is_dir().then_some(path)
+    if let Some(bin) = std::env::var_os("FLN_REFERENCE_LEAN") {
+        let path = PathBuf::from(bin);
+        if let Some(root) = path.parent().and_then(|parent| parent.parent()) {
+            let candidate = root.join("lib/lean");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(elan) = std::env::var_os("ELAN_HOME") {
+        let path = PathBuf::from(elan)
+            .join("toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("lib/lean");
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let path = PathBuf::from(home)
+            .join(".elan/toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("lib/lean");
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    assert!(
+        std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "FLN_REQUIRE_REFERENCE is set, but pinned Reference stdlib ({tag}) was not found; \
+         set FLN_REFERENCE_LIB or install leanprover/lean4:{tag}"
+    );
+    None
 }
 
 /// The four modules named in the `franken_lean-timy` investigation contain the
@@ -791,10 +825,17 @@ fn the_cons_cell_scalar_area_is_empty_and_that_is_what_fixes_its_size() {
         None => false,
     };
     if !prelude_loaded {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "FLN_REQUIRE_REFERENCE is set, but Init/Prelude.olean could not be read from the pinned Reference stdlib ({})",
+            fln_olean::format::PIN_TAG
+        );
         eprintln!(
             "SKIP the_cons_cell_scalar_area_is_empty_and_that_is_what_fixes_\
-             its_size: pinned Reference stdlib absent (set FLN_REFERENCE_LIB \
-             or install leanprover--lean4---v4.32.0)"
+             its_size: pinned Reference stdlib ({}) absent (set FLN_REFERENCE_LIB \
+             or install leanprover/lean4:{})",
+            fln_olean::format::PIN_TAG,
+            fln_olean::format::PIN_TAG
         );
         return;
     }

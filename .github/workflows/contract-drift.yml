@@ -309,8 +309,7 @@ jobs:
           # Regenerate those bytes here and also execute the module target's
           # installed-pin companion case, which fails on absent artifacts.
           #
-          # real_module_fixtures_e2e declines with a plain `return` when the pinned
-          # lib/lean is absent; pinned_nat_council now fails closed when
+          # real_module_fixtures_e2e and pinned_nat_council both fail closed when
           # FLN_REQUIRE_REFERENCE is set (bead franken_lean-z8j.1.22). Name the
           # installed SUITE.lock toolchain's library and refuse to run without it.
           FLN_REFERENCE_LIB="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/lib/lean"
@@ -874,10 +873,9 @@ jobs:
           # fln-cli citations also fln-fur.1 and fln-frontier-oom-abort-w9dx. So this job
           # is the only place CI executes that evidence.
           #
-          # FLN_REQUIRE_REFERENCE turns a typed SKIP into a failure. fln-olean's stdlib
-          # tests read FLN_REFERENCE_LIB instead and decline with a plain return, as
-          # real_module_fixtures_e2e does above. So, as that step does, name the
-          # installed SUITE.lock toolchain's library and refuse to run without it.
+          # FLN_REQUIRE_REFERENCE turns every pin-absent skip (including fln-olean's
+          # stdlib tests and real_module_fixtures_e2e) into a hard failure. Name the
+          # installed SUITE.lock toolchain's library and binary and refuse to run without them.
           FLN_REFERENCE_LIB="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/lib/lean"
           FLN_REFERENCE_LEAN="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/bin/lean"
           if [[ ! -f "$FLN_REFERENCE_LIB/Init/Prelude.olean" || ! -x "$FLN_REFERENCE_LEAN" ]]; then
@@ -994,6 +992,9 @@ jobs:
           # fixed, so a red here is a kernel change, never sampling noise.
           toolchain_bin="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/bin"
           test -x "$toolchain_bin/lean"
+          export FLN_REFERENCE_LIB="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/lib/lean"
+          export FLN_REFERENCE_LEAN="$toolchain_bin/lean"
+          export FLN_REQUIRE_REFERENCE=1
           bemc_root="$RUNNER_TEMP/bemc-root"
           mkdir -p "$bemc_root"
           PATH="$toolchain_bin:$PATH" "$toolchain_bin/lean" --run \

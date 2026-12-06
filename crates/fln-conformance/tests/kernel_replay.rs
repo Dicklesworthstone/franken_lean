@@ -555,17 +555,51 @@ fn singleton_opaque_reaches_the_existing_kernel_admission_envelope() {
     );
 }
 
-/// Locate the pinned Reference stdlib. Override with FLN_REFERENCE_LIB; the
-/// elan-installed pin is the default. Absent toolchain = typed skip (the
-/// checked-in C3 fixtures cover decode; this rig needs the full Prelude).
+/// Locate the pinned Reference stdlib. Override with `FLN_REFERENCE_LIB` or
+/// `FLN_REFERENCE_LEAN`; the elan-installed SUITE.lock pin is the default.
+/// Under `FLN_REQUIRE_REFERENCE`, absence fails closed; otherwise callers
+/// record a typed skip.
 fn reference_lib() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("FLN_REFERENCE_LIB") {
+    let tag = fln_olean::format::PIN_TAG;
+    if let Some(dir) = std::env::var_os("FLN_REFERENCE_LIB") {
         let p = PathBuf::from(dir);
-        return p.is_dir().then_some(p);
+        if p.is_dir() {
+            return Some(p);
+        }
     }
-    let home = std::env::var("HOME").ok()?;
-    let p = PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean");
-    p.is_dir().then_some(p)
+    if let Some(bin) = std::env::var_os("FLN_REFERENCE_LEAN") {
+        let p = PathBuf::from(bin);
+        if let Some(root) = p.parent().and_then(|parent| parent.parent()) {
+            let candidate = root.join("lib/lean");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(elan) = std::env::var_os("ELAN_HOME") {
+        let p = PathBuf::from(elan)
+            .join("toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("lib/lean");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home)
+            .join(".elan/toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("lib/lean");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    assert!(
+        std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "FLN_REQUIRE_REFERENCE is set, but pinned Reference stdlib ({tag}) was not found; \
+         set FLN_REFERENCE_LIB or install leanprover/lean4:{tag}"
+    );
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -4634,6 +4668,12 @@ fn reference_import_adapter_preserves_one_name_authority_and_rejects_conflicts()
 #[test]
 fn module_system_private_part_restores_bodies_and_private_auxiliaries() {
     let Some(reference_lib) = reference_lib() else {
+        eprintln!(
+            "SKIP module_system_private_part_restores_bodies_and_private_auxiliaries: \
+             pinned Reference stdlib ({}) absent (set FLN_REFERENCE_LIB or install leanprover/lean4:{})",
+            fln_olean::format::PIN_TAG,
+            fln_olean::format::PIN_TAG
+        );
         return;
     };
     let module = reference_lib.join("Init/Data/List/ToArrayImpl.olean");

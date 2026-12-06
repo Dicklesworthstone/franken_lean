@@ -275,17 +275,48 @@ fn partial_opaque_completeness(modules: &[DecodedOleanModule]) -> Vec<Provenance
 fn real_private_companion_chains_commit_full_declarations_and_selected_extension_entries() {
     use fln_olean::decl::{ChainLimits, decode_chain_constants_from_parts};
     use fln_olean::region::{OleanView, WalkBudget};
+    let tag = fln_olean::format::PIN_TAG;
     let lib = std::env::var_os("FLN_REFERENCE_LIB")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
+        .filter(|path| path.is_dir())
+        .or_else(|| {
+            std::env::var_os("FLN_REFERENCE_LEAN")
+                .map(PathBuf::from)
+                .and_then(|bin| bin.parent()?.parent().map(|root| root.join("lib/lean")))
+                .filter(|path| path.is_dir())
+        })
+        .or_else(|| {
+            std::env::var_os("ELAN_HOME")
+                .map(PathBuf::from)
+                .map(|elan| {
+                    elan.join("toolchains")
+                        .join(format!("leanprover--lean4---{tag}"))
+                        .join("lib/lean")
+                })
+                .filter(|path| path.is_dir())
+        })
+        .or_else(|| {
             std::env::var_os("HOME")
                 .map(PathBuf::from)
-                .unwrap_or_default()
-                .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+                .map(|home| {
+                    home.join(".elan/toolchains")
+                        .join(format!("leanprover--lean4---{tag}"))
+                        .join("lib/lean")
+                })
+                .filter(|path| path.is_dir())
         });
-    if !lib.is_dir() {
+    let Some(lib) = lib else {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "FLN_REQUIRE_REFERENCE is set, but pinned Reference stdlib ({tag}) was not found; \
+             set FLN_REFERENCE_LIB or install leanprover/lean4:{tag}"
+        );
+        eprintln!(
+            "SKIP real_private_companion_chains_commit_full_declarations_and_selected_extension_entries: \
+             pinned Reference stdlib ({tag}) absent (set FLN_REFERENCE_LIB or install leanprover/lean4:{tag})"
+        );
         return;
-    }
+    };
     for module in ["Init/Data/List/ToArrayImpl", "Init/Data/Array/QSort/Basic"] {
         let read = |suffix| {
             fs::read(lib.join(format!("{module}.olean{suffix}")))

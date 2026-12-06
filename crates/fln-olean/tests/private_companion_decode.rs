@@ -40,18 +40,52 @@ use fln_olean::decl::{
 use fln_olean::region::{OleanView, WalkBudget};
 use fln_olean::write::{ModuleWriteInput, OleanWriteHeader, WriteBudget, encode_module};
 
-/// The pinned Reference stdlib. `FLN_REFERENCE_LIB` overrides; the
-/// elan-installed pin is the default. No checked-in fixture carries the
-/// `.olean.server`/`.olean.private` companion parts, so an absent toolchain is a
-/// loud skip rather than a silent pass.
+/// The pinned Reference stdlib. `FLN_REFERENCE_LIB` / `FLN_REFERENCE_LEAN`
+/// overrides; the elan-installed SUITE.lock pin is the default. No checked-in
+/// fixture carries the `.olean.server`/`.olean.private` companion parts, so an
+/// absent toolchain fails closed under `FLN_REQUIRE_REFERENCE` and is a loud
+/// skip otherwise.
 fn reference_lib() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("FLN_REFERENCE_LIB") {
+    let tag = fln_olean::format::PIN_TAG;
+    if let Some(dir) = std::env::var_os("FLN_REFERENCE_LIB") {
         let path = PathBuf::from(dir);
-        return path.is_dir().then_some(path);
+        if path.is_dir() {
+            return Some(path);
+        }
     }
-    let home = std::env::var("HOME").ok()?;
-    let path = PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean");
-    path.is_dir().then_some(path)
+    if let Some(bin) = std::env::var_os("FLN_REFERENCE_LEAN") {
+        let path = PathBuf::from(bin);
+        if let Some(root) = path.parent().and_then(|parent| parent.parent()) {
+            let candidate = root.join("lib/lean");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(elan) = std::env::var_os("ELAN_HOME") {
+        let path = PathBuf::from(elan)
+            .join("toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("lib/lean");
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let path = PathBuf::from(home)
+            .join(".elan/toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("lib/lean");
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    assert!(
+        std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "FLN_REQUIRE_REFERENCE is set, but pinned Reference stdlib ({tag}) was not found; \
+         set FLN_REFERENCE_LIB or install leanprover/lean4:{tag}"
+    );
+    None
 }
 
 macro_rules! lib_or_skip {

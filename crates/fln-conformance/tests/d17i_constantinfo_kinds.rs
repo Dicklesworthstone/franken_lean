@@ -42,18 +42,50 @@ use fln_env::constants::{
 use fln_olean::decl::DeclDecoder;
 use fln_olean::region::{ModuleDataView, OleanView, WalkBudget};
 
-/// Pin discovery: `FLN_REFERENCE_LIB` when set, otherwise the elan-installed
-/// toolchain. Absent pin is a loud skip rather than a silent pass — a remote
-/// worker has no `~/.elan`, and a quiet green there would be indistinguishable
-/// from a real one.
+/// Pin discovery: `FLN_REFERENCE_LIB` / `FLN_REFERENCE_LEAN` when set,
+/// otherwise the elan-installed SUITE.lock toolchain. Absent pin fails closed
+/// under `FLN_REQUIRE_REFERENCE` and is a loud skip otherwise.
 fn reference_lib() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("FLN_REFERENCE_LIB") {
+    let tag = fln_olean::format::PIN_TAG;
+    if let Some(path) = std::env::var_os("FLN_REFERENCE_LIB") {
         let path = PathBuf::from(path);
-        return path.is_dir().then_some(path);
+        if path.is_dir() {
+            return Some(path);
+        }
     }
-    let home = std::env::var("HOME").ok()?;
-    let path = PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean");
-    path.is_dir().then_some(path)
+    if let Some(bin) = std::env::var_os("FLN_REFERENCE_LEAN") {
+        let path = PathBuf::from(bin);
+        if let Some(root) = path.parent().and_then(|parent| parent.parent()) {
+            let candidate = root.join("lib/lean");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(elan) = std::env::var_os("ELAN_HOME") {
+        let path = PathBuf::from(elan)
+            .join("toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("lib/lean");
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let path = PathBuf::from(home)
+            .join(".elan/toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("lib/lean");
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    assert!(
+        std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "FLN_REQUIRE_REFERENCE is set, but pinned Reference stdlib ({tag}) was not found; \
+         set FLN_REFERENCE_LIB or install leanprover/lean4:{tag}"
+    );
+    None
 }
 
 macro_rules! lib_or_skip {
@@ -400,6 +432,12 @@ fn the_named_std_prefix_carries_no_postulates_and_restores_a_row_this_bead_names
     let lib = lib_or_skip!();
     let root = lib.join(STD_PREFIX);
     if !root.is_dir() {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "FLN_REQUIRE_REFERENCE is set, but required Std prefix {} is absent under {}",
+            STD_PREFIX,
+            lib.display()
+        );
         // A typed skip that NAMES the missing input, so an absent prefix can
         // never be read as a measured zero.
         eprintln!(

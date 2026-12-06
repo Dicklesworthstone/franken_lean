@@ -21,15 +21,49 @@ fn n(s: &str) -> Name {
 
 /// Locate the pinned Reference library for real `.olean` companion fixtures.
 /// An unprovisioned developer host is a typed absence, not a reason to replace
-/// the pin with a synthetic declaration graph.
+/// the pin with a synthetic declaration graph. Under `FLN_REQUIRE_REFERENCE`,
+/// absence fails closed.
 fn reference_lib() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("FLN_REFERENCE_LIB") {
+    let tag = fln_olean::format::PIN_TAG;
+    if let Some(dir) = std::env::var_os("FLN_REFERENCE_LIB") {
         let path = PathBuf::from(dir);
-        return path.is_dir().then_some(path);
+        if path.is_dir() {
+            return Some(path);
+        }
     }
-    let home = std::env::var("HOME").ok()?;
-    let path = PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean");
-    path.is_dir().then_some(path)
+    if let Some(bin) = std::env::var_os("FLN_REFERENCE_LEAN") {
+        let path = PathBuf::from(bin);
+        if let Some(root) = path.parent().and_then(|parent| parent.parent()) {
+            let candidate = root.join("lib/lean");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(elan) = std::env::var_os("ELAN_HOME") {
+        let path = PathBuf::from(elan)
+            .join("toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("lib/lean");
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let path = PathBuf::from(home)
+            .join(".elan/toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("lib/lean");
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    assert!(
+        std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "FLN_REQUIRE_REFERENCE is set, but pinned Reference stdlib ({tag}) was not found; \
+         set FLN_REFERENCE_LIB or install leanprover/lean4:{tag}"
+    );
+    None
 }
 
 fn numbered_private_auxiliary(name: &str, prefix: &str) -> bool {
@@ -56,6 +90,12 @@ fn numbered_private_auxiliary(name: &str, prefix: &str) -> bool {
 #[test]
 fn complete_olean_chain_restores_all_private_equation_compiler_auxiliary_families() {
     let Some(reference_lib) = reference_lib() else {
+        eprintln!(
+            "SKIP complete_olean_chain_restores_all_private_equation_compiler_auxiliary_families: \
+             pinned Reference stdlib ({}) absent (set FLN_REFERENCE_LIB or install leanprover/lean4:{})",
+            fln_olean::format::PIN_TAG,
+            fln_olean::format::PIN_TAG
+        );
         return;
     };
 
