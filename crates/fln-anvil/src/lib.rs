@@ -33,6 +33,7 @@ use std::fmt;
 use fln_core::expr::{Expr, ExprNode, Literal};
 use fln_core::name::Name;
 
+pub mod norm_num;
 pub mod omega;
 pub use omega::{LinearConstraint, OmegaOutcome};
 
