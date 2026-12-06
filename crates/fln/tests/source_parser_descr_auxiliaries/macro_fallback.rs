@@ -27,6 +27,8 @@ fn checked_prelude_throw_unsupported_drives_source_checks_and_execution() {
             panic!("the actual checked Prelude must supply the macro primitive");
         };
         assert_eq!(primitive.safety, DefinitionSafety::Safe);
+        fln::source_check::preflight_source_files(&[FALLBACK_SOURCE.as_bytes()])
+            .expect("preflight must preserve the checked primitive's fallback syntax");
         let checked = checked(&base, FALLBACK_SOURCE);
         for theorem in [
             "older_registration",
@@ -83,7 +85,40 @@ fn checked_prelude_throw_unsupported_drives_source_checks_and_execution() {
             .replace("macro_rules", "local macro_rules")
             .replace("theorem ", "public theorem ");
         let source = format!("module\npublic import Init.Prelude\n{local}");
-        let mut session = parser_module_session(prelude_import());
+        let imported = prelude_import();
+        // Reuse this same checked receipt for the ordinary module-execution
+        // door, whose unchecked body preflight runs before checked resolution.
+        let executable =
+            format!("{source}\n#eval Nat.add (chooseFallback! 0) (chooseFallback! 1)\n");
+        let program = with_parser_modules(
+            &[
+                ("Main", &executable),
+                ("Init", "prelude\nimport Init.Prelude\n"),
+            ],
+            |inputs, entry| {
+                imported.execute_lean_source_modules(
+                    inputs,
+                    entry,
+                    &KVMap::new(),
+                    SourceProgramLimits::new(EngineExecutionLimits::new(limits().kernel)),
+                    None,
+                )
+            },
+        )
+        .unwrap()
+        .into_complete()
+        .expect("module preflight and checked execution agree on supported fallback");
+        let main = program.modules.last().expect("the Main module executed");
+        assert_eq!(main.module, name("Main"));
+        let batch = &main.commands.batch;
+        let [index] = batch.source_evaluation_indices.as_slice() else {
+            panic!("exactly one fallback expression is evaluated");
+        };
+        assert_eq!(
+            fln::closed_vm_value(&batch.executions[*index].exit).unwrap(),
+            Some(fln::ClosedVmValue::Scalar(83))
+        );
+        let mut session = parser_module_session(imported);
         let projected = checked_modules(
             &mut session,
             &[
@@ -125,6 +160,8 @@ fn shadowed_and_counterfeit_throw_unsupported_do_not_acquire_builtin_behavior() 
                  macro_rules | `(shadowedFallback! $x) => {spelling}\n\
                  theorem refused : shadowedFallback! (41 : Nat) = 41 := rfl\nend Shadow\n"
             );
+            fln::source_check::preflight_source_files(&[source.as_bytes()])
+                .expect("preflight leaves lexical binding authority to checked resolution");
             assert!(
                 base.check_source_files(
                     &[source.as_bytes()],
@@ -145,6 +182,8 @@ macro_rules | `(counterfeitFallback! $x) => `($x)
 macro_rules | `(counterfeitFallback! $x) => Lean.Macro.throwUnsupported
 theorem refused : counterfeitFallback! (41 : Nat) = 41 := rfl
 "#;
+        fln::source_check::preflight_source_files(&[source.as_bytes()])
+            .expect("syntactic fallback is not evidence for the counterfeit declaration");
         assert!(
             counterfeit
                 .check_source_files(

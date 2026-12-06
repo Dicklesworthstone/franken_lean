@@ -1589,6 +1589,49 @@ pub struct FileGrammar {
 /// Grammars already built, by the trail and the declaration generation they were built for.
 type GrammarCache = BTreeMap<(Vec<Trail>, DocOptions, usize), Rc<ActiveGrammar>>;
 
+impl Clone for FileGrammar {
+    /// Snapshot declarations, lexical scopes and hygiene independently. Cached
+    /// active grammars contain expanders bound to the original scope counter,
+    /// so the snapshot rebuilds those derived views on demand.
+    fn clone(&self) -> Self {
+        Self {
+            module: self.module.clone(),
+            base_tokens: self.base_tokens.clone(),
+            imported: self.imported.clone(),
+            native_imported: self.native_imported.clone(),
+            native_scoped: self.native_scoped.clone(),
+            native_abbreviations: self.native_abbreviations.clone(),
+            native_categories: self.native_categories.clone(),
+            artifact: self.artifact.clone(),
+            native_rule_counts: self.native_rule_counts.clone(),
+            scoped: self.scoped.clone(),
+            scoped_tokens: self.scoped_tokens.clone(),
+            scoped_declared: self.scoped_declared.clone(),
+            categories: self.categories.clone(),
+            abbreviations: self.abbreviations.clone(),
+            constants: self.constants.clone(),
+            declared: self.declared.clone(),
+            local_declared: self.local_declared.clone(),
+            declared_categories: self.declared_categories.clone(),
+            native_export_refusal: self.native_export_refusal,
+            declared_tokens: self.declared_tokens.clone(),
+            generation: self.generation,
+            rules: Arc::clone(&self.rules),
+            local_rule_depths: self.local_rule_depths.clone(),
+            rule_scopes: self.rule_scopes.clone(),
+            runtime_macro_kinds: self.runtime_macro_kinds.clone(),
+            runtime_macro_namespaces: self.runtime_macro_namespaces.clone(),
+            initial_macro_scopes: self.initial_macro_scopes.clone(),
+            interpolation_kinds: Arc::clone(&self.interpolation_kinds),
+            expansions: Rc::new(Cell::new(self.expansions.get())),
+            imports_entered: self.imports_entered,
+            closure_kinds: Arc::clone(&self.closure_kinds),
+            scopes: self.scopes.clone(),
+            cache: RefCell::new(BTreeMap::new()),
+        }
+    }
+}
+
 impl FileGrammar {
     /// The state at the top of a file with this header. `module`, the file's own module name,
     /// names its `local` syntax (`mkPrivateName`); without it a `local` declaration is refused.

@@ -44,7 +44,7 @@ impl ImportedSyntaxModule {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ArtifactGrammar {
     pub(super) imported: Vec<Arc<SyntaxDecl>>,
     scoped: BTreeMap<Name, Vec<Arc<SyntaxDecl>>>,

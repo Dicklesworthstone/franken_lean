@@ -75,6 +75,66 @@ fn identifiers(syntax: &Syntax) -> Vec<Name> {
 }
 
 #[test]
+fn grammar_snapshot_keeps_rules_and_hygiene_independent_of_cached_views() {
+    let mut file = grammar();
+    declare(&mut file, "syntax \"snapshot! \" term : term").unwrap();
+    declare(&mut file, "macro_rules | `(snapshot! $x) => `(older)").unwrap();
+    let active = file.grammar();
+    let parsed = with_grammar(&active, || {
+        parse_source_command(b"def answer := snapshot! supplied")
+    })
+    .unwrap();
+    let snapshot = file.clone();
+    let before = snapshot.export_native().unwrap();
+    declare(&mut file, "macro_rules | `(snapshot! $x) => `(newer)").unwrap();
+    file.reserve_macro_scopes_through(40).unwrap();
+    assert_eq!(snapshot.export_native().unwrap(), before);
+    let restored = with_grammar(&snapshot.grammar(), || {
+        fln_parse::extensions::expand_active(parsed.syntax())
+    })
+    .unwrap()
+    .unwrap();
+    let names = identifiers(&restored);
+    let older = names
+        .iter()
+        .find(|value| value.erase_macro_scopes() == name("older"))
+        .expect("the snapshot retains the previous registration");
+    assert_eq!(
+        fln_syntax::hygiene::extract_macro_scopes(older)
+            .unwrap()
+            .scopes,
+        vec![1],
+        "a rebuilt cached expander uses the snapshot's own counter"
+    );
+    let current = expanded(&mut file, "def answer := snapshot! supplied");
+    let names = identifiers(&current);
+    let newer = names
+        .iter()
+        .find(|value| value.erase_macro_scopes() == name("newer"))
+        .expect("the original grammar retains its new registration");
+    assert_eq!(
+        fln_syntax::hygiene::extract_macro_scopes(newer)
+            .unwrap()
+            .scopes,
+        vec![41],
+        "expanding the snapshot does not consume the original's next scope"
+    );
+    // Restoring the saved file resumes after its own completed expansion.
+    file = snapshot;
+    let restored = expanded(&mut file, "def answer := snapshot! supplied");
+    let older = identifiers(&restored)
+        .into_iter()
+        .find(|value| value.erase_macro_scopes() == name("older"))
+        .unwrap();
+    assert_eq!(
+        fln_syntax::hygiene::extract_macro_scopes(&older)
+            .unwrap()
+            .scopes,
+        vec![2]
+    );
+}
+
+#[test]
 fn returning_captures_preserves_their_names_without_fresh_hygiene() {
     for body in [
         "return x",

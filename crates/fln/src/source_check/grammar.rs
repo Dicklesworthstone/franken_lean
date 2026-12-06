@@ -726,10 +726,26 @@ impl SourceGrammar {
                             None
                         }
                     }
-                    Resolution::Unchecked => ["pure", "Pure.pure", "_root_.Pure.pure"]
-                        .into_iter()
-                        .any(|candidate| *name == Name::from_components(candidate.split('.')))
-                        .then_some(MacroBuiltin::Pure),
+                    Resolution::Unchecked => {
+                        // Preflight only constructs syntax; the admitted pass
+                        // must still resolve and validate the actual operation.
+                        if ["pure", "Pure.pure", "_root_.Pure.pure"]
+                            .into_iter()
+                            .any(|candidate| *name == Name::from_components(candidate.split('.')))
+                        {
+                            Some(MacroBuiltin::Pure)
+                        } else {
+                            [
+                                "throwUnsupported",
+                                "Macro.throwUnsupported",
+                                "Lean.Macro.throwUnsupported",
+                                "_root_.Lean.Macro.throwUnsupported",
+                            ]
+                            .into_iter()
+                            .any(|candidate| *name == Name::from_components(candidate.split('.')))
+                            .then_some(MacroBuiltin::ThrowUnsupported)
+                        }
+                    }
                     _ => None,
                 },
                 &is_declared,
