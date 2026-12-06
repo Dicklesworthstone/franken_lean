@@ -375,7 +375,10 @@ fn publish_with_completeness(
     payloads.push(encode(node("usage", usage), &[], &[])?);
     for (category, behavior) in &module.categories {
         payloads.push(encode(
-            node("category", vec![ident(category), atom(*behavior as u8)]),
+            node(
+                if module_system { "moduleCategory" } else { "category" },
+                vec![ident(category), atom(*behavior as u8)],
+            ),
             &[],
             &[],
         )?);
@@ -511,11 +514,16 @@ pub(super) fn load(
         // A module parser row comes only from a checked public meta definition;
         // legacy grammar rows cannot acquire that phase through an importer.
         let module_parser = trees.header.kind() == Some(&Name::str(name(), "moduleParser"));
-        if module_system && !module_parser {
+        let module_category =
+            trees.header.kind() == Some(&Name::str(name(), "moduleCategory"));
+        if module_system && !module_parser && !module_category {
             return Err(SourceGrammar::module_phase_refusal());
         }
         let mut module = NativeSyntaxModule::default();
-        if let Ok([category, behavior]) = children(&trees.header, "category") {
+        if let Ok([category, behavior]) = children(
+            &trees.header,
+            if module_category { "moduleCategory" } else { "category" },
+        ) {
             if !trees.commands.is_empty() {
                 return Err(malformed());
             }
@@ -525,7 +533,25 @@ pub(super) fn load(
                 2 => IdentBehavior::Both,
                 _ => return Err(malformed()),
             };
-            module.categories.insert(as_name(category)?, behavior);
+            let category = as_name(category)?;
+            if module_category {
+                let expected = super::categories::definition(
+                    &category,
+                    environment,
+                    super::declarations::Limits::default(),
+                )?;
+                let valid = match environment.find(&expected.base.name) {
+                    Some(fln_env::constants::ConstantInfo::Axiom(value)) => {
+                        !value.is_unsafe && value.base == expected.base
+                    }
+                    Some(fln_env::constants::ConstantInfo::Defn(value)) => *value == expected,
+                    _ => false,
+                };
+                if !valid || !meta_parsers.insert(expected.base.name) {
+                    return Err(malformed());
+                }
+            }
+            module.categories.insert(category, behavior);
         } else if let Ok([kind, rules]) = children(&trees.header, "macroRules") {
             if !trees.commands.is_empty() {
                 return Err(malformed());

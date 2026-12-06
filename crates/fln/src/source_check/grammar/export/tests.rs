@@ -339,7 +339,10 @@ fn unsupported_or_ambiguous_registration_metadata_stays_refused() {
         "Library.custom",
         Descr::Cat(name("PrivateImport.category"), 0),
     )]);
-    capability(parser_dependencies(&custom).unwrap_err());
+    assert_eq!(
+        parser_dependencies(&custom).unwrap(),
+        BTreeSet::from([name("Lean.Parser.Category.PrivateImport.category")])
+    );
     let mut custom_target = module(vec![parser(
         "Library",
         "Library.customTarget",
@@ -347,5 +350,8 @@ fn unsupported_or_ambiguous_registration_metadata_stays_refused() {
     )]);
     Arc::make_mut(&mut custom_target.declarations[0]).category =
         Some(name("PrivateImport.category"));
-    capability(parser_dependencies(&custom_target).unwrap_err());
+    assert_eq!(
+        parser_dependencies(&custom_target).unwrap(),
+        BTreeSet::from([name("Lean.Parser.Category.PrivateImport.category")])
+    );
 }

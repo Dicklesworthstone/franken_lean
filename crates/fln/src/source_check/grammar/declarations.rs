@@ -147,7 +147,7 @@ fn definition(
         }
         _ => false,
     };
-    if !valid_root {
+    if !valid_root && super::categories::quotation_category(declaration).is_none() {
         return Err(unsupported(
             "a source parser description inconsistent with its declared kind or category",
         ));

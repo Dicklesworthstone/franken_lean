@@ -8,7 +8,7 @@
 //! The source driver must independently establish public-meta provenance for
 //! every name returned by `parser_dependencies` before activation or admission.
 
-use super::declarations;
+use super::{categories, declarations};
 use crate::{EngineExecutionError, Environment};
 use fln_core::name::{LeafView, Name};
 use fln_env::constants::{ConstantInfo, ConstantVal, DefinitionSafety};
@@ -26,10 +26,11 @@ fn limit(resource: &'static str, limit: usize) -> EngineExecutionError {
     EngineExecutionError::SourceScopeLimit { resource, limit }
 }
 
-/// Extract actual ParserDescr constant references, preserving structural names.
-/// Names quoted as combinators, syntax kinds or categories are not constants
-/// used by the generated definition. All work is bounded across the complete
-/// module, including descriptions without any parser references.
+/// Extract ParserDescr constant references and custom category owners,
+/// preserving structural names. Quoted combinators and syntax kinds are not
+/// logical dependencies; a custom category needs its checked public-meta
+/// registration even though its name appears only as data in the definition.
+/// Work is bounded across the complete module, including reference-free bodies.
 pub(super) fn parser_dependencies(
     module: &NativeSyntaxModule,
 ) -> Result<BTreeSet<Name>, EngineExecutionError> {
@@ -58,6 +59,22 @@ pub(super) fn validate_module_parsers(
                     "a module parser dependency unavailable through public imports",
                 ));
             }
+        }
+    }
+    for category in module.categories.keys() {
+        categories::validate_admitted(category, private, public)?;
+        if module
+            .declarations
+            .iter()
+            .filter(|declaration| {
+                categories::quotation_category(declaration).as_ref() == Some(category)
+            })
+            .count()
+            != 1
+        {
+            return Err(unsupported(
+                "a module category without its exact checked quotation parser",
+            ));
         }
     }
     for declaration in &module.declarations {
@@ -106,12 +123,12 @@ fn scan(
     module: &NativeSyntaxModule,
     limits: declarations::Limits,
 ) -> Result<BTreeSet<Name>, EngineExecutionError> {
-    if !module.categories.is_empty() || !module.rules.is_empty() || !module.rule_scopes.is_empty() {
+    if !module.rules.is_empty() || !module.rule_scopes.is_empty() {
         return Err(unsupported(
-            "module parser export with generated categories or executable macro rules",
+            "module parser export with executable macro rules",
         ));
     }
-    if module.declarations.len() > MAX_DECLARATIONS {
+    if module.declarations.len().saturating_add(module.categories.len()) > MAX_DECLARATIONS {
         return Err(limit("module parser declarations", MAX_DECLARATIONS));
     }
     let mut scanner = Scanner {
@@ -122,6 +139,12 @@ fn scan(
     };
     let mut names = BTreeSet::new();
     let mut owner = None;
+    for category in module.categories.keys() {
+        scanner.category(category)?;
+        if !matches!(category.leaf_view(), LeafView::Str(_)) {
+            return Err(unsupported("a module syntax category without a string name"));
+        }
+    }
     for declaration in &module.declarations {
         scanner.name(&declaration.module)?;
         scanner.name(&declaration.decl)?;
@@ -215,16 +238,16 @@ impl Scanner {
 
     fn category(&mut self, category: &Name) -> Result<(), EngineExecutionError> {
         self.name(category)?;
-        // A custom category needs a public-meta owner receipt. Its presence
-        // in the private parser table cannot authorize a public parser.
-        // All categories in the extracted builtin table have no import owner.
+        // A custom category's logical marker is part of the dependency set.
+        // Callers must bind it to a checked public-meta category journal, so an
+        // arbitrary same-typed private declaration cannot authorize a parser.
         if !reference_builtin_parser_table()
             .categories
             .contains_key(category)
         {
-            return Err(unsupported(
-                "module parser references to custom categories require checked public category provenance",
-            ));
+            let owner = categories::owner(category);
+            self.name(&owner)?;
+            self.dependencies.insert(owner);
         }
         Ok(())
     }

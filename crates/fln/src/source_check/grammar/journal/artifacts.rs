@@ -233,7 +233,9 @@ fn row(payload: &[u8], meter: &mut Meter) -> Result<Row, EngineExecutionError> {
             pure,
         });
     }
-    if let Ok([category, behavior]) = children(&trees.header, "category") {
+    if let Ok([category, behavior]) = children(&trees.header, "category")
+        .or_else(|_| children(&trees.header, "moduleCategory"))
+    {
         let _ = as_name(category)?;
         if as_u32(behavior)? > 2 {
             return Err(malformed());
