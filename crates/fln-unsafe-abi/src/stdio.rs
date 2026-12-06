@@ -1906,14 +1906,22 @@ pub(crate) unsafe fn stream_of_handle(h: *mut LeanObject) -> *mut LeanObject {
     }
 }
 
-/// True when `fun` is one of the four unreviewed `IO.FS.Stream` method
-/// closures (`flush`, `read`, `write`, `isTty`) that Golem still refuses with
-/// `UnsupportedNativeClosure` until their stream contracts are reviewed.
-pub(crate) fn is_unreviewed_stream_closure(fun: *mut c_void) -> bool {
+/// True when `fun` is any of the six `IO.FS.Stream` method closures (`flush`,
+/// `read`, `write`, `getLine`, `putStr`, `isTty`).
+///
+/// `getLine` and `putStr` have audited VM dispatch paths (`execute_stdio_apply`
+/// with `StdoutCapture` and world0 checks) in `Instruction::Apply` /
+/// `ReturnTo::Apply`; excluding all six from general `try_apply_native` and
+/// `is_callable_native_closure` guarantees neither `Thunk.mk`/`Thunk.get` nor
+/// direct `try_apply_native` can bypass those stream contracts, while the four
+/// unreviewed methods remain refused with `UnsupportedNativeClosure`.
+pub(crate) fn is_stdio_stream_closure(fun: *mut c_void) -> bool {
     let addr = fun as usize;
     addr == stream_flush_fn as *const () as usize
         || addr == stream_read_fn as *const () as usize
         || addr == stream_write_fn as *const () as usize
+        || addr == stream_get_line_fn as *const () as usize
+        || addr == stream_put_str_fn as *const () as usize
         || addr == stream_is_tty_fn as *const () as usize
 }
 

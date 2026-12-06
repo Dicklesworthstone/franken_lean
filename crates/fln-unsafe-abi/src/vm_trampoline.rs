@@ -124,6 +124,42 @@ pub fn take_vm_trampoline_fault() -> Option<VmTrampolineFault> {
     LATCHED_FAULT.with(|slot| slot.borrow_mut().take())
 }
 
+/// Crate-internal RAII guard isolating `LATCHED_FAULT` around one
+/// [`crate::handle::Obj::try_apply_native`] call so stale faults from unrelated
+/// direct C invocations cannot poison it and nested calls cannot erase an outer
+/// fault.
+pub(crate) struct ScopedFaultIsolation {
+    prev: Option<VmTrampolineFault>,
+}
+
+impl ScopedFaultIsolation {
+    pub(crate) fn enter() -> Self {
+        let prev = LATCHED_FAULT.with(|slot| slot.borrow_mut().take());
+        Self { prev }
+    }
+
+    pub(crate) fn finish(mut self) -> Option<VmTrampolineFault> {
+        let inner = LATCHED_FAULT.with(|slot| slot.borrow_mut().take());
+        if let Some(prev) = self.prev.take() {
+            LATCHED_FAULT.with(|slot| *slot.borrow_mut() = Some(prev));
+        }
+        inner
+    }
+}
+
+impl Drop for ScopedFaultIsolation {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            LATCHED_FAULT.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(prev);
+                }
+            });
+        }
+    }
+}
+
 fn latch_fault(fault: VmTrampolineFault) {
     LATCHED_FAULT.with(|slot| {
         let mut guard = slot.borrow_mut();

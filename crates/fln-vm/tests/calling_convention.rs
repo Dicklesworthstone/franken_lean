@@ -27,8 +27,8 @@ use fln_vm::dispatch::ResolveVerdict;
 use fln_vm::extern_row::{ArgumentOwnership as CA, Ownership, ResultOwnership as CR};
 use fln_vm::extern_table_generated::EXTERN_ROWS;
 use fln_vm::interpreter::{
-    CommandExecutionContext, CompletedExecution, ExecutionLimits, VmExit, execute_function,
-    interpreter_registry, nat_decimal, with_program_trampoline,
+    CommandExecutionContext, CompletedExecution, ExecutionLimits, VmExit, VmRefusal,
+    execute_function, interpreter_registry, nat_decimal, with_program_trampoline,
 };
 use std::path::PathBuf;
 use std::process::Command;
@@ -114,21 +114,41 @@ fn pinned_reference_tag() -> Option<&'static str> {
 }
 
 fn pinned_reference_bin() -> Option<PathBuf> {
-    let tag = pinned_reference_tag()?;
-    let home = std::env::var("HOME").ok()?;
-    let bin = PathBuf::from(home)
-        .join(".elan/toolchains")
-        .join(format!("leanprover--lean4---{tag}"))
-        .join("bin");
-    if bin.join("lean").is_file() && bin.join("leanc").is_file() {
+    let tag = pinned_reference_tag().expect("SUITE.lock carries a reference tag");
+    let has_toolchain =
+        |dir: &std::path::Path| dir.join("lean").is_file() && dir.join("leanc").is_file();
+
+    if let Some(lean_bin) = std::env::var_os("FLN_REFERENCE_LEAN").map(PathBuf::from)
+        && let Some(parent) = lean_bin.parent()
+        && has_toolchain(parent)
+    {
+        return Some(parent.to_path_buf());
+    }
+    if let Some(lib) = std::env::var_os("FLN_REFERENCE_LIB").map(PathBuf::from)
+        && let Some(bin) = lib
+            .parent()
+            .and_then(std::path::Path::parent)
+            .map(|r| r.join("bin"))
+        && has_toolchain(&bin)
+    {
         return Some(bin);
     }
-    if std::env::var("FLN_REQUIRE_REFERENCE").as_deref() == Ok("1") {
-        panic!(
-            "FLN_REQUIRE_REFERENCE=1 but pinned Reference toolchain {tag} was not found at {}",
-            bin.display()
-        );
+    let elan_root = std::env::var_os("ELAN_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".elan")));
+    if let Some(root) = elan_root {
+        let bin = root
+            .join("toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("bin");
+        if has_toolchain(&bin) {
+            return Some(bin);
+        }
     }
+    assert!(
+        std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "FLN_REQUIRE_REFERENCE is set but pinned Reference toolchain {tag} (lean + leanc) was not found"
+    );
     None
 }
 
@@ -267,6 +287,9 @@ def makeAdderBox (k : Nat) : Option (Nat → Nat) := some (fun x => x + k)
 
 @[export plug_thunk_val]
 def thunkVal (_ : Unit) : Nat := 777
+
+@[export plug_call_twice]
+def callTwice (f : Nat → Nat) (x : Nat) : Nat := f x + f (x + 1)
 "#;
 
     // Step 1: Compute independent expected outputs directly with the pinned
@@ -617,6 +640,23 @@ def thunkVal (_ : Unit) : Nat := 777
                 I::Return { src: r(4) },
             ],
         ),
+        // fn 13: Apply with stricter R::Owned contract on a scalar-returning native fn.
+        function(
+            13,
+            vec![A::Owned, A::Owned],
+            R::Erased,
+            3,
+            vec![
+                I::Apply {
+                    dst: r(2),
+                    closure: r(0),
+                    args: vec![r(1)],
+                    argument_ownership: vec![A::Owned],
+                    result_ownership: R::Owned,
+                },
+                I::Return { src: r(2) },
+            ],
+        ),
     ]);
 
     shadow::enable();
@@ -663,6 +703,9 @@ def thunkVal (_ : Unit) : Nat := 777
         let thunk_val = plug
             .bind_boxed_closure("plug_thunk_val", 1)
             .expect("bind plug_thunk_val");
+        let call_twice = plug
+            .bind_boxed_closure("plug_call_twice", 2)
+            .expect("bind plug_call_twice");
 
         assert!(add_five.is_callable_native_closure());
         assert!(!add_five.is_vm_trampoline_closure());
@@ -873,6 +916,62 @@ def thunkVal (_ : Unit) : Nat := 777
             matches!(stopped, Outcome::Inconclusive(_)),
             "step exhaustion inside C->VM callback must be Outcome::Inconclusive, got {stopped:?}"
         );
+
+        // 10. Multi-callback C plugin short-circuits the second VM callback once
+        //     the first callback latches a stop, preserving FL-INV-07 and zero leaks.
+        let stopped_twice = execute_function(
+            &program,
+            f(4),
+            vec![
+                call_twice.clone_ref(),
+                Obj::mk_nat(3),
+                Obj::mk_nat(7),
+                Obj::mk_nat(32),
+            ],
+            tight,
+            None,
+        );
+        assert!(
+            matches!(stopped_twice, Outcome::Inconclusive(_)),
+            "multi-callback stop must remain Outcome::Inconclusive, got {stopped_twice:?}"
+        );
+
+        // 11. Native closure Apply enforces its FLBC CallableResultOwnership
+        //     contract: plug_add_five(37) returns a Scalar, which R::Owned must refuse.
+        let bad_result = execute_function(
+            &program,
+            f(13),
+            vec![add_five.clone_ref(), Obj::mk_nat(37)],
+            limits,
+            None,
+        );
+        assert!(
+            matches!(
+                bad_result,
+                Outcome::Complete(VmExit::Refused {
+                    refusal: VmRefusal::TypeMismatch {
+                        operation: "native-apply-result",
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "Apply with R::Owned must refuse scalar return from native closure, got {bad_result:?}"
+        );
+
+        // 12. Cancellation probe stops before entering a native closure.
+        let cancelled_probe = || true;
+        let cancelled = execute_function(
+            &program,
+            f(1),
+            vec![add_five.clone_ref(), Obj::mk_nat(37)],
+            limits,
+            Some(&cancelled_probe),
+        );
+        assert!(
+            matches!(cancelled, Outcome::Inconclusive(_)),
+            "pre-cancelled probe must stop before native closure execution, got {cancelled:?}"
+        );
     }
 
     let (events, live) = shadow::disable_and_drain();
@@ -978,17 +1077,65 @@ fn wide_arity_vm_closure_and_host_trampoline_contracts() {
         Some(NativeApplyError::UnboundShellClosure)
     );
 
-    // Negative control 3: the 4 quarantined IO.FS.Stream methods stay quarantined.
+    // Negative control 3: ALL 6 IO.FS.Stream methods (including getLine=3 and
+    // putStr=4, whose stream/capture contracts live on dedicated Apply paths)
+    // are excluded from `is_callable_native_closure`, `try_apply_native`, and
+    // `Thunk.mk` so nothing can bypass `StdoutCapture` or world0 validation.
     if let Some(stream) = Obj::stdio_stdout() {
-        for field in [0usize, 1, 2, 5] {
+        let thunk_prog = validate(vec![
+            function(
+                0,
+                vec![],
+                R::Erased,
+                1,
+                vec![
+                    I::Nat {
+                        dst: r(0),
+                        value: 0,
+                    },
+                    I::Return { src: r(0) },
+                ],
+            ),
+            function(
+                1,
+                vec![A::Owned],
+                R::Erased,
+                2,
+                vec![
+                    intrinsic_inst(1, "extern:Thunk.mk", vec![0]),
+                    I::Return { src: r(1) },
+                ],
+            ),
+        ]);
+        for field in 0usize..6 {
             let method = stream.ctor_child(field);
             assert!(
                 !method.is_callable_native_closure(),
-                "IO.FS.Stream field {field} must stay quarantined"
+                "IO.FS.Stream field {field} must stay excluded from general native apply"
             );
             assert_eq!(
-                method.try_apply_native(vec![Obj::mk_nat(0)]).err(),
+                method
+                    .clone_ref()
+                    .try_apply_native(vec![Obj::mk_nat(0)])
+                    .err(),
                 Some(NativeApplyError::QuarantinedStdioClosure)
+            );
+            let thunk_refusal = execute_function(
+                &thunk_prog,
+                f(1),
+                vec![method],
+                ExecutionLimits::default(),
+                None,
+            );
+            assert!(
+                matches!(
+                    thunk_refusal,
+                    Outcome::Complete(VmExit::Refused {
+                        refusal: VmRefusal::UnsupportedNativeClosure,
+                        ..
+                    })
+                ),
+                "Thunk.mk must refuse IO.FS.Stream field {field}, got {thunk_refusal:?}"
             );
         }
     }

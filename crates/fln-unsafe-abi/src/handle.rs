@@ -556,7 +556,8 @@ impl Obj {
     }
 
     /// True when `self` is a callable native closure (excluding layout shells,
-    /// VM trampolines, and the four unreviewed `IO.FS.Stream` methods).
+    /// VM trampolines, and `IO.FS.Stream` method closures whose stream/capture
+    /// contracts are enforced on dedicated stdio paths).
     pub fn is_callable_native_closure(&self) -> bool {
         if self.is_scalar() || self.obj_tag() != usize::from(crate::contract::TAG_CLOSURE) {
             return false;
@@ -566,15 +567,15 @@ impl Obj {
         let (fun, _, _, _) = unsafe { object::closure_fields(self.0) };
         fun != core::ptr::dangling_mut::<c_void>()
             && !crate::vm_trampoline::is_vm_trampoline(fun)
-            && !crate::stdio::is_unreviewed_stream_closure(fun)
+            && !crate::stdio::is_stdio_stream_closure(fun)
     }
 
     /// Apply any callable closure (native plugin closure, `mk_closure_fn*`, or
     /// VM-trampoline closure) to `args` through Lean's exported `lean_apply_*`
-    /// ABI. Refuses empty args, non-closures, dangling shells, and quarantined
-    /// stdio stream methods without invoking any function pointer, and surfaces
-    /// any [`crate::vm_trampoline::VmTrampolineFault`] latched during nested
-    /// native->VM callbacks.
+    /// ABI. Refuses empty args, non-closures, dangling shells, and `IO.FS.Stream`
+    /// method closures without invoking any function pointer, and surfaces any
+    /// [`crate::vm_trampoline::VmTrampolineFault`] latched during nested
+    /// native->VM callbacks inside this invocation's isolated fault scope.
     pub fn try_apply_native(self, args: Vec<Obj>) -> Result<Obj, NativeApplyError> {
         if args.is_empty() {
             return Err(NativeApplyError::EmptyArgs);
@@ -587,11 +588,12 @@ impl Obj {
         if fun == core::ptr::dangling_mut::<c_void>() {
             return Err(NativeApplyError::UnboundShellClosure);
         }
-        if crate::stdio::is_unreviewed_stream_closure(fun) {
+        if crate::stdio::is_stdio_stream_closure(fun) {
             return Err(NativeApplyError::QuarantinedStdioClosure);
         }
+        let fault_scope = crate::vm_trampoline::ScopedFaultIsolation::enter();
         let result = self.apply(args);
-        if let Some(fault) = crate::vm_trampoline::take_vm_trampoline_fault() {
+        if let Some(fault) = fault_scope.finish() {
             drop(result);
             return Err(NativeApplyError::CallbackFault(fault));
         }

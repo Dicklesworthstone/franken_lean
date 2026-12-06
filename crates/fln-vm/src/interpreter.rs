@@ -2990,6 +2990,7 @@ fn run(
                                 limits,
                                 stack.len() as u64,
                                 command_context,
+                                cancellation,
                                 &mut steps,
                                 &mut peak_stack_depth,
                             )? {
@@ -3637,6 +3638,7 @@ fn run(
                         limits,
                         stack.len() as u64,
                         command_context,
+                        cancellation,
                         &mut steps,
                         &mut peak_stack_depth,
                     )? {
@@ -3648,6 +3650,12 @@ fn run(
                             });
                         }
                     };
+                    if let Err(refusal) = check_native_callable_result(result_ownership, &value) {
+                        return Ok(VmExit::Refused {
+                            refusal,
+                            usage: usage(steps, peak_stack_depth),
+                        });
+                    }
                     if tail {
                         tail_calls::prepare_return(current_frame_mut(&mut stack)?, dst);
                     }
@@ -3876,6 +3884,7 @@ fn run(
                                         limits,
                                         stack.len() as u64,
                                         command_context,
+                                        cancellation,
                                         &mut steps,
                                         &mut peak_stack_depth,
                                     )? {
@@ -3887,6 +3896,14 @@ fn run(
                                             });
                                         }
                                     };
+                                    if let Err(refusal) =
+                                        check_native_callable_result(result_ownership, &result)
+                                    {
+                                        return Ok(VmExit::Refused {
+                                            refusal,
+                                            usage: usage(steps, peak_stack_depth),
+                                        });
+                                    }
                                     set_register(
                                         current_frame_mut(&mut stack)?,
                                         destination,
@@ -4405,11 +4422,27 @@ fn vm_trampoline_dispatch(target_word: usize, args: Vec<Obj>) -> Result<Obj, VmT
     let function_id = FunctionId::new(raw_id);
     // Snapshot the active execution context without holding the RefCell borrow
     // across `run(...)`, so nested VM -> native -> VM callbacks work cleanly.
+    // If an earlier callback inside the same native call already latched a stop
+    // or refusal, short-circuit immediately so no extra VM work or side effects
+    // occur on subsequent callbacks.
     let (program, sub_limits, command_context) = ACTIVE_VM_CALLBACKS.with(|stack| {
         let borrow = stack.borrow();
         let Some(top) = borrow.last() else {
             return Err(VmTrampolineFault::NoActiveHandler);
         };
+        if let Some(ref stop) = top.latched_stop {
+            return Err(match stop {
+                Stop::Inconclusive(inc) => {
+                    VmTrampolineFault::CallbackInconclusive(format!("{inc:?}"))
+                }
+                Stop::InternalFault(fault) => {
+                    VmTrampolineFault::CallbackInternalFault(format!("{fault:?}"))
+                }
+            });
+        }
+        if let Some(ref refusal) = top.latched_refusal {
+            return Err(VmTrampolineFault::CallbackRefused(refusal.to_string()));
+        }
         let remaining_steps = top.remaining_steps.saturating_sub(top.consumed_steps);
         let sub_limits = ExecutionLimits {
             max_steps: remaining_steps,
@@ -4505,9 +4538,15 @@ fn execute_native_closure_apply(
     limits: ExecutionLimits,
     current_stack_depth: u64,
     command_context: CommandExecutionContext,
+    cancellation: Option<&dyn CancellationProbe>,
     steps: &mut u64,
     peak_stack_depth: &mut u64,
 ) -> Result<Result<Obj, VmRefusal>, Stop> {
+    if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+        return Err(Stop::Inconclusive(
+            Inconclusive::cancelled("native-closure-apply").with_progress("native-closure-apply"),
+        ));
+    }
     let remaining_steps = limits.max_steps.saturating_sub(*steps);
     let remaining_stack_depth = limits.max_stack_depth.saturating_sub(current_stack_depth);
     let guard = ActiveVmCallbackGuard::push(ActiveVmCallbackFrame {
@@ -4533,6 +4572,11 @@ fn execute_native_closure_apply(
         if let Some(refusal) = frame.latched_refusal {
             return Ok(Err(refusal));
         }
+    }
+    if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+        return Err(Stop::Inconclusive(
+            Inconclusive::cancelled("native-closure-apply").with_progress("native-closure-apply"),
+        ));
     }
     match apply_result {
         Ok(value) => Ok(Ok(value)),
@@ -5296,23 +5340,41 @@ fn finish_intrinsic_result(
     Ok(value)
 }
 
+fn matches_callable_result_ownership(expected: CallableResultOwnership, value: &Obj) -> bool {
+    match expected {
+        CallableResultOwnership::Owned => !value.is_scalar(),
+        CallableResultOwnership::Scalar => value.is_scalar(),
+        // Schema v12: a Nat is a tagged scalar or a nonnegative mpz.
+        // A String/Array/ctor is not a Nat just because the union exists.
+        CallableResultOwnership::OwnedOrScalar => is_nat_abi(value),
+        // Schema v16 explicitly permits any erased ABI representation. The
+        // register already owns this Obj; returning it transfers that handle
+        // without changing its tag, representation, or reference count.
+        CallableResultOwnership::Erased => true,
+    }
+}
+
+fn check_native_callable_result(
+    expected: CallableResultOwnership,
+    value: &Obj,
+) -> Result<(), VmRefusal> {
+    if !matches_callable_result_ownership(expected, value) {
+        return Err(VmRefusal::TypeMismatch {
+            operation: "native-apply-result",
+            argument: 0,
+            expected: expected.token(),
+            actual: value_kind(value),
+        });
+    }
+    Ok(())
+}
+
 fn finish_callable_result(
     function: FunctionId,
     expected: CallableResultOwnership,
     value: Obj,
 ) -> Result<Obj, VmRefusal> {
-    let matches = match expected {
-        CallableResultOwnership::Owned => !value.is_scalar(),
-        CallableResultOwnership::Scalar => value.is_scalar(),
-        // Schema v12: a Nat is a tagged scalar or a nonnegative mpz.
-        // A String/Array/ctor is not a Nat just because the union exists.
-        CallableResultOwnership::OwnedOrScalar => is_nat_abi(&value),
-        // Schema v16 explicitly permits any erased ABI representation. The
-        // register already owns this Obj; returning it transfers that handle
-        // without changing its tag, representation, or reference count.
-        CallableResultOwnership::Erased => true,
-    };
-    if !matches {
+    if !matches_callable_result_ownership(expected, &value) {
         return Err(VmRefusal::CallableResultKind {
             function,
             expected,
