@@ -1,8 +1,9 @@
 //! Receipt-bound source parser data for physical module publication.
 //!
-//! The append-only native journal is the authority for imported descriptions,
-//! including aliases whose public logical declaration is an axiom. The exact
-//! predecessor prefix is checked before collecting that data. The owned suffix
+//! The append-only native journal or a live checked parser receipt supplies
+//! imported descriptions, including aliases whose public declaration is an
+//! axiom. The exact predecessor prefix and receipt interfaces are checked
+//! before collecting that data. The owned suffix
 //! additionally needs the source driver's complete-parser marker and the
 //! independently admitted private definition/public signature pair.
 
@@ -28,6 +29,10 @@ pub(in crate::source_check) struct ArtifactParserData {
     /// alone are sorted by name and cannot establish that chronology.
     pub own_categories: Vec<ArtifactCategory>,
     pub imported_descriptions: BTreeMap<Name, SyntaxDecl>,
+    /// Static executable dependencies of flattened physical aliases. These
+    /// edges survive data reduction so later source overrides cannot make
+    /// inlining silently differ from the imported implementation.
+    pub imported_code_dependencies: BTreeMap<Name, BTreeSet<Name>>,
     pub all_meta_names: BTreeSet<Name>,
     /// Journal byte visits, prefix comparisons and structural description work.
     pub work: usize,
@@ -436,8 +441,8 @@ fn category_signature<'a>(
 /// RegisteredParsers receipt checked import membership and every dependency
 /// against the original engine. Rebind its category interfaces to this exact
 /// predecessor; an environment containing same-named constants alone is not
-/// sufficient. Parser descriptions are deliberately not imported here: their
-/// flattened projection does not retain transitive executable-override edges.
+/// sufficient. Parser aliases are bound separately below, with the static
+/// executable dependencies retained by their checked receipt.
 fn physical_categories(
     physical: Option<&fln_parse::extensions::ImportedSyntaxModule>,
     base: &Environment,
@@ -473,6 +478,76 @@ fn physical_categories(
         if !result.all_meta_names.insert(declaration.clone()) {
             return Err(unsupported("duplicate physical source category imports"));
         }
+    }
+    Ok(())
+}
+
+/// A receipt alias may be represented by its exact checked body or by the
+/// independently admitted public signature. A different safe definition with
+/// the same type is not the implementation that supplied the flattened value.
+pub(in crate::source_check::grammar) fn bind_physical_alias<'a>(
+    environment: &'a Environment,
+    name: &Name,
+    alias: &crate::imported_parsers::SourceParserAlias,
+) -> Result<&'a ConstantVal, EngineExecutionError> {
+    let declaration = alias.declaration().as_ref();
+    let owner = alias.owner();
+    if &declaration.decl != name
+        || declaration.category.is_some()
+        || !declaration.leading
+        || declaration.scope.is_some()
+        || !root_is_valid(declaration)
+        || owner.safety != DefinitionSafety::Safe
+    {
+        return Err(unsupported(
+            "a physical source parser alias without its exact identity",
+        ));
+    }
+    let actual = signature(environment, declaration)?;
+    if actual != &owner.base
+        || matches!(environment.find(name), Some(ConstantInfo::Defn(value)) if value != owner)
+    {
+        return Err(unsupported(
+            "a physical source parser alias differs from its checked implementation",
+        ));
+    }
+    Ok(actual)
+}
+
+fn physical_aliases(
+    physical: Option<&crate::imported_parsers::SourceParserProjection>,
+    base: &Environment,
+    private: &Environment,
+    result: &mut ArtifactParserData,
+    meter: &mut Meter,
+) -> Result<(), EngineExecutionError> {
+    let Some(physical) = physical else {
+        return Ok(());
+    };
+    for (name, alias) in physical.aliases() {
+        meter.charge(1)?;
+        if bind_physical_alias(base, name, alias)? != bind_physical_alias(private, name, alias)? {
+            return Err(malformed());
+        }
+        let declaration = alias.declaration().as_ref();
+        let dependencies = meter.description(declaration)?;
+        if !dependencies.is_subset(&result.all_meta_names) {
+            return Err(unsupported(
+                "a physical source parser alias lacks checked category provenance",
+            ));
+        }
+        if !result.all_meta_names.insert(name.clone()) {
+            return Err(unsupported("duplicate physical source parser aliases"));
+        }
+        for dependency in alias.code_dependencies() {
+            meter.structural_name(dependency)?;
+        }
+        result
+            .imported_descriptions
+            .insert(name.clone(), declaration.clone());
+        result
+            .imported_code_dependencies
+            .insert(name.clone(), alias.code_dependencies().clone());
     }
     Ok(())
 }
@@ -543,13 +618,14 @@ pub(in crate::source_check) fn supports_artifact_journal<'a>(
 /// Collect a module's exact checked parser records and its imported data closure.
 /// All work is read-only; any malformed, unsupported or exhausted batch returns
 /// no usable prefix. An imported axiom is usable only with its existing
-/// moduleParser journal identity and an earlier checked phase dependency chain.
+/// moduleParser journal or live physical alias receipt, and a checked phase
+/// dependency chain. Imported alias ownership is never added to the own suffix.
 pub(in crate::source_check) fn artifact_export(
     module: &Name,
     base: &Environment,
     private: &Environment,
     public: Option<&Environment>,
-    physical_imports: Option<&fln_parse::extensions::ImportedSyntaxModule>,
+    physical_imports: Option<&crate::imported_parsers::SourceParserProjection>,
     max_work: usize,
     max_bytes: usize,
 ) -> Result<ArtifactParserData, EngineExecutionError> {
@@ -558,7 +634,14 @@ pub(in crate::source_check) fn artifact_export(
     }
     let mut result = ArtifactParserData::default();
     let mut meter = Meter::new(max_work, max_bytes);
-    physical_categories(physical_imports, base, private, &mut result, &mut meter)?;
+    physical_categories(
+        physical_imports.map(crate::imported_parsers::SourceParserProjection::syntax),
+        base,
+        private,
+        &mut result,
+        &mut meter,
+    )?;
+    physical_aliases(physical_imports, base, private, &mut result, &mut meter)?;
     let base_state = base.extension(&name());
     let private_state = private.extension(&name());
     let Some(state) = private_state else {

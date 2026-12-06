@@ -852,7 +852,7 @@ pub(super) fn readmit(
             header,
             artifacts::ArtifactImports {
                 environment: imported.environment(),
-                categories: None,
+                parsers: None,
             },
             &engine,
             Some((public_imported.environment(), public_engine.environment())),
@@ -907,7 +907,7 @@ pub(super) fn readmit(
             header,
             artifacts::ArtifactImports {
                 environment: imported.environment(),
-                categories: None,
+                parsers: None,
             },
             &engine,
             None,

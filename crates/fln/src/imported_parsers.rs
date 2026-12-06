@@ -18,13 +18,17 @@ use fln_parse::extensions::{ImportedSyntaxEntry, ImportedSyntaxModule, SyntaxDec
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+mod aliases;
 mod data;
 mod descriptions;
 mod source;
 
+pub(crate) use aliases::{
+    SourceParserAlias, SourceParserProjection, check_parser_code_dependencies,
+};
 pub(crate) use source::{
     check_local_grammar_prerequisites, check_parser_description_prerequisites,
-    has_macro_throw_unsupported,
+    checked_macro_throw_unsupported, has_macro_throw_unsupported,
 };
 
 #[cfg(test)]
@@ -209,12 +213,20 @@ struct PreparedModule {
     /// Includes literal helpers and constructor interfaces, not just the parser
     /// owner. Rebinding any one of them invalidates the prepared product.
     bindings: BTreeMap<Name, ConstantInfo>,
+    aliases: BTreeMap<Name, aliases::PreparedAlias>,
 }
 
 /// Immutable checked descriptions; no source scope activation is retained here.
 #[derive(Debug, Clone)]
 pub struct RegisteredParsers {
     modules: Arc<BTreeMap<Name, PreparedModule>>,
+    limits: ParserRegistryLimits,
+}
+
+struct SourceAliases<'a> {
+    selected: &'a BTreeSet<Name>,
+    meta: &'a crate::source_check::modules::ImportedMetaAnnotations,
+    runtime_initializers: &'a BTreeSet<Name>,
 }
 
 impl RegisteredParsers {
@@ -226,6 +238,37 @@ impl RegisteredParsers {
         admitted: &Environment,
         limits: ParserRegistryLimits,
     ) -> Result<Self, ParserRegistrationError> {
+        Self::prepare_impl(ordered_modules, admitted, limits, None)
+    }
+
+    /// Retain source abbreviations only from explicitly selected modules and
+    /// the importer's checked metaExt annotations. The compiled declMeta
+    /// closure is not source-level phase evidence.
+    pub(crate) fn prepare_source(
+        ordered_modules: &[ParserRegistrationModule<'_>],
+        checked: &Engine,
+        limits: ParserRegistryLimits,
+        selected_alias_modules: &BTreeSet<Name>,
+        meta: &crate::source_check::modules::ImportedMetaAnnotations,
+    ) -> Result<Self, ParserRegistrationError> {
+        Self::prepare_impl(
+            ordered_modules,
+            checked.environment(),
+            limits,
+            Some(SourceAliases {
+                selected: selected_alias_modules,
+                meta,
+                runtime_initializers: &checked.runtime_initializers,
+            }),
+        )
+    }
+
+    fn prepare_impl(
+        ordered_modules: &[ParserRegistrationModule<'_>],
+        admitted: &Environment,
+        limits: ParserRegistryLimits,
+        source: Option<SourceAliases<'_>>,
+    ) -> Result<Self, ParserRegistrationError> {
         if ordered_modules.len() > limits.max_modules {
             return Err(ParserRegistrationError::Limit("modules"));
         }
@@ -234,17 +277,23 @@ impl RegisteredParsers {
         // The default macro-only path selects no parser journals. Retain its
         // exact module graph without indexing every unrelated declaration in
         // Init merely to construct an empty grammar.
-        let read_descriptions = ordered_modules.iter().any(|module| {
-            module
-                .extensions
-                .iter()
-                .any(|block| !block.entries.is_empty())
-        });
+        let read_descriptions = source
+            .as_ref()
+            .is_some_and(|source| !source.selected.is_empty())
+            || ordered_modules.iter().any(|module| {
+                module
+                    .extensions
+                    .iter()
+                    .any(|block| !block.entries.is_empty())
+            });
         let mut remaining = data::DataLimits {
             max_steps: limits.max_steps,
             max_depth: limits.max_depth,
             max_bytes: limits.max_bytes,
         };
+        if let Some(source) = &source {
+            debit_meta(&mut remaining, source.meta)?;
+        }
         for (index, input) in ordered_modules.iter().enumerate() {
             let checked = input.checked;
             if positions.insert(checked.name.clone(), index).is_some() {
@@ -273,6 +322,23 @@ impl RegisteredParsers {
                             "declaration has multiple checked owners",
                         ));
                     }
+                }
+            }
+        }
+        if let Some(source) = &source {
+            if source.selected.len() > limits.max_modules {
+                return Err(ParserRegistrationError::Limit(
+                    "selected parser abbreviation modules",
+                ));
+            }
+            for selected in source.selected {
+                charge(&mut remaining)?;
+                if !positions.contains_key(selected) {
+                    return Err(owner_error(
+                        selected,
+                        &Name::anonymous(),
+                        "selected parser abbreviation module has no checked artifact",
+                    ));
                 }
             }
         }
@@ -347,15 +413,19 @@ impl RegisteredParsers {
                 &mut remaining,
             )?;
             closures.push(closure);
+            let source_aliases = source
+                .as_ref()
+                .filter(|source| source.selected.contains(module));
             // Empty journals retain dependency identity without scanning every
             // unrelated declaration or allocating an unnecessary literal world.
-            if rows.is_empty() {
+            if rows.is_empty() && source_aliases.is_none() {
                 modules.insert(
                     module.clone(),
                     PreparedModule {
                         imports,
                         syntax: ImportedSyntaxModule::default(),
                         bindings: BTreeMap::new(),
+                        aliases: BTreeMap::new(),
                     },
                 );
                 continue;
@@ -386,6 +456,7 @@ impl RegisteredParsers {
             );
             let mut syntax = ImportedSyntaxModule::default();
             let mut bindings = BTreeMap::new();
+            let mut registrations = BTreeSet::new();
             for row in rows.entries {
                 let scope = row.scope;
                 let entry = match row.kind {
@@ -430,6 +501,7 @@ impl RegisteredParsers {
                         declaration,
                         priority,
                     } => {
+                        registrations.insert(declaration.clone());
                         let owner = checked_owner(module, &declaration, index, &owners, admitted)?;
                         let (leading, body) = description_body(module, &declaration, owner)?;
                         reader
@@ -480,17 +552,52 @@ impl RegisteredParsers {
                 })?;
                 bindings.insert(declaration, owner.clone());
             }
+            let aliases = if let Some(source) = source_aliases {
+                aliases::prepare(
+                    aliases::World {
+                        checked: input.checked,
+                        index,
+                        admitted,
+                        allowed: &allowed,
+                        origins: data::OwnerWorlds {
+                            owners: &owners,
+                            imports: &closures,
+                            base: &base,
+                        },
+                        meta_names: &source.meta.names,
+                        registrations: &registrations,
+                        limits,
+                    },
+                    &mut remaining,
+                    &mut nodes,
+                )?
+            } else {
+                BTreeMap::new()
+            };
             modules.insert(
                 module.clone(),
                 PreparedModule {
                     imports,
                     syntax,
                     bindings,
+                    aliases,
                 },
             );
         }
+        let empty_initializers = BTreeSet::new();
+        aliases::validate_overrides(
+            admitted,
+            modules
+                .values()
+                .flat_map(|module| module.aliases.values().map(|alias| &alias.source)),
+            source
+                .as_ref()
+                .map_or(&empty_initializers, |source| source.runtime_initializers),
+            &mut remaining,
+        )?;
         Ok(Self {
             modules: Arc::new(modules),
+            limits,
         })
     }
 
@@ -502,12 +609,27 @@ impl RegisteredParsers {
         ordered_imports: &[Name],
         engine: &Engine,
     ) -> Result<ImportedSyntaxModule, ParserRegistrationError> {
+        self.project_imports_in(ordered_imports, engine, engine.environment(), None)
+    }
+
+    fn project_imports_in(
+        &self,
+        ordered_imports: &[Name],
+        engine: &Engine,
+        environment: &Environment,
+        mut remaining: Option<&mut data::DataLimits>,
+    ) -> Result<ImportedSyntaxModule, ParserRegistrationError> {
         if ordered_imports.len() > self.modules.len() {
             return Err(ParserRegistrationError::Limit("projected modules"));
         }
+        let mut debit = || match remaining.as_deref_mut() {
+            Some(remaining) => charge(remaining),
+            None => Ok(()),
+        };
         let mut seen = BTreeSet::new();
         let mut result = ImportedSyntaxModule::default();
         for module in ordered_imports {
+            debit()?;
             let Some(prepared) = self.modules.get(module) else {
                 return Err(owner_error(
                     module,
@@ -526,6 +648,7 @@ impl RegisteredParsers {
                 ));
             }
             for dependency in &prepared.imports {
+                debit()?;
                 if !seen.contains(dependency) {
                     return Err(ParserRegistrationError::MissingImport {
                         module: module.clone(),
@@ -534,7 +657,8 @@ impl RegisteredParsers {
                 }
             }
             for (declaration, owner) in &prepared.bindings {
-                if engine.environment().find(declaration) != Some(owner) {
+                debit()?;
+                if environment.find(declaration) != Some(owner) {
                     return Err(owner_error(
                         module,
                         declaration,
@@ -546,11 +670,151 @@ impl RegisteredParsers {
                 .entries
                 .try_reserve(prepared.syntax.entries.len())
                 .map_err(|_| ParserRegistrationError::Limit("projected journal allocation"))?;
-            result
-                .entries
-                .extend(prepared.syntax.entries.iter().cloned());
+            for entry in &prepared.syntax.entries {
+                debit()?;
+                result.entries.push(entry.clone());
+            }
         }
         Ok(result)
+    }
+
+    /// The source driver receives exact selected abbreviation evidence in
+    /// addition to the ordered registration journal. Revalidate phase,
+    /// declaration bodies and executable attributes in this source world;
+    /// a preparation receipt cannot hide subsequently changed metadata.
+    pub(crate) fn project_source_imports(
+        &self,
+        ordered_imports: &[Name],
+        engine: &Engine,
+    ) -> Result<SourceParserProjection, ParserRegistrationError> {
+        let mut remaining = data::DataLimits {
+            max_steps: self.limits.max_steps,
+            max_depth: self.limits.max_depth,
+            max_bytes: self.limits.max_bytes,
+        };
+        // A public import deliberately exposes safe Axiom interfaces for
+        // opaque parser producers. Recover their exact checked implementations
+        // without inserting any private name into source logical visibility.
+        // The overlay also refuses removed/replaced public declarations before
+        // the visibility filter below can omit genuinely private aliases.
+        let runtime =
+            if engine.has_checked_runtime_imports() {
+                let (runtime, work, bytes) = engine
+                .runtime_environment_with_usage(fln_comp::ingress::IngressLimits {
+                    max_nodes: remaining.max_steps,
+                    max_literal_bytes: remaining.max_bytes,
+                    ..Default::default()
+                })
+                .map_err(|error| match error {
+                    fln_comp::ingress::IngressError::ResourceLimit { .. } => {
+                        ParserRegistrationError::Limit("parser implementation overlay")
+                    }
+                    _ => ParserRegistrationError::Description {
+                        module: Name::anonymous(),
+                        declaration: Name::anonymous(),
+                        reason: "parser implementation overlay differs from its checked imports",
+                    },
+                })?;
+                remaining.max_steps =
+                    remaining
+                        .max_steps
+                        .checked_sub(work)
+                        .ok_or(ParserRegistrationError::Limit(
+                            "parser implementation overlay work",
+                        ))?;
+                remaining.max_bytes = remaining.max_bytes.checked_sub(bytes).ok_or(
+                    ParserRegistrationError::Limit("parser implementation overlay bytes"),
+                )?;
+                Some(runtime)
+            } else {
+                None
+            };
+        let environment = runtime
+            .as_ref()
+            .map_or_else(|| engine.environment(), |runtime| &runtime.environment);
+        let syntax =
+            self.project_imports_in(ordered_imports, engine, environment, Some(&mut remaining))?;
+        if ordered_imports
+            .iter()
+            .all(|module| self.modules[module].aliases.is_empty())
+        {
+            return Ok(SourceParserProjection::from_syntax(syntax));
+        }
+        let meta = crate::source_check::modules::imported_meta_annotations(
+            engine.environment(),
+            remaining.max_steps,
+            remaining.max_bytes,
+        )
+        .map_err(|error| match error {
+            crate::EngineExecutionError::SourceScopeLimit { .. } => {
+                ParserRegistrationError::Limit("parser abbreviation meta annotations")
+            }
+            _ => ParserRegistrationError::Description {
+                module: Name::anonymous(),
+                declaration: Name::anonymous(),
+                reason: "invalid checked parser abbreviation meta annotations",
+            },
+        })?;
+        debit_meta(&mut remaining, &meta)?;
+        let mut aliases = BTreeMap::new();
+        for module in ordered_imports {
+            for (name, prepared) in &self.modules[module].aliases {
+                charge(&mut remaining)?;
+                match engine.environment().find(name) {
+                    None => continue,
+                    Some(ConstantInfo::Defn(definition))
+                        if definition == prepared.source.owner() => {}
+                    Some(ConstantInfo::Axiom(axiom))
+                        if !axiom.is_unsafe && axiom.base == prepared.source.owner().base => {}
+                    Some(_) => {
+                        return Err(owner_error(
+                            module,
+                            name,
+                            "source parser abbreviation interface differs from its checked owner",
+                        ));
+                    }
+                }
+                if !meta.names.contains(name) {
+                    return Err(owner_error(
+                        module,
+                        name,
+                        "parser abbreviation lost its checked meta annotation",
+                    ));
+                }
+                for (dependency, constant) in prepared.bindings.iter() {
+                    charge(&mut remaining)?;
+                    if environment.find(dependency) != Some(constant) {
+                        return Err(owner_error(
+                            module,
+                            dependency,
+                            "source engine differs from the checked parser abbreviation dependency",
+                        ));
+                    }
+                }
+                if aliases
+                    .insert(name.clone(), prepared.source.clone())
+                    .is_some()
+                {
+                    return Err(owner_error(
+                        module,
+                        name,
+                        "duplicate projected parser abbreviation",
+                    ));
+                }
+            }
+        }
+        let runtime_initializers = runtime
+            .as_ref()
+            .map_or(engine.runtime_initializers.as_ref(), |runtime| {
+                runtime.runtime_initializers.as_ref()
+            });
+        aliases::validate_overrides(
+            environment,
+            aliases.values(),
+            runtime_initializers,
+            &mut remaining,
+        )?;
+        Ok(SourceParserProjection::new(syntax, aliases))
     }
 
     /// Build the canonical per-closure syntax registry (extracted builtin baseline plus
@@ -564,6 +828,27 @@ impl RegisteredParsers {
         let imported = self.project_imports(ordered_imports, engine)?;
         Ok(ClosureSyntaxRegistry::from_imported(&imported))
     }
+}
+
+fn debit_meta(
+    remaining: &mut data::DataLimits,
+    meta: &crate::source_check::modules::ImportedMetaAnnotations,
+) -> Result<(), ParserRegistrationError> {
+    remaining.max_steps =
+        remaining
+            .max_steps
+            .checked_sub(meta.work)
+            .ok_or(ParserRegistrationError::Limit(
+                "parser abbreviation meta annotation work",
+            ))?;
+    remaining.max_bytes =
+        remaining
+            .max_bytes
+            .checked_sub(meta.bytes)
+            .ok_or(ParserRegistrationError::Limit(
+                "parser abbreviation meta annotation bytes",
+            ))?;
+    Ok(())
 }
 
 fn charge(remaining: &mut data::DataLimits) -> Result<(), ParserRegistrationError> {

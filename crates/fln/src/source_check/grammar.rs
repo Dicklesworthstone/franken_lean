@@ -223,7 +223,7 @@ impl SourceGrammar {
         module_system: bool,
         prelude: bool,
         imports: &[Name],
-        parsers: Option<&fln_parse::extensions::ImportedSyntaxModule>,
+        parsers: Option<&crate::imported_parsers::SourceParserProjection>,
     ) -> Result<Self, EngineExecutionError> {
         let mut grammar = Self::for_header(module, module_system, prelude, imports);
         if module_system && !prelude {
@@ -234,7 +234,7 @@ impl SourceGrammar {
         grammar.has_macro_throw_unsupported =
             crate::imported_parsers::has_macro_throw_unsupported(environment);
         if let Some(parsers) = parsers {
-            grammar.import_artifact_categories(parsers)?;
+            grammar.import_artifact_dependencies(environment, parsers)?;
         }
         grammar.meta_parsers = if parsers.is_some() {
             journal::load_with_meta(
@@ -248,9 +248,9 @@ impl SourceGrammar {
         };
         if let Some(parsers) = parsers {
             // Retain the complete ordered projection and all overlap checks.
-            // Only its category prerequisites were installed ahead of native
-            // source rows; imported parser implementations gain no provenance.
-            grammar.import_artifact(parsers)?;
+            // Categories and receipt-bound aliases were installed ahead of
+            // native source rows; no imported registration is republished.
+            grammar.import_artifact(parsers.syntax())?;
         }
         reserve_admitted_macro_scopes(environment, &mut grammar.file)?;
         Ok(grammar)
@@ -278,16 +278,16 @@ impl SourceGrammar {
     }
 
     /// The optional projection must come from the caller's live, receipt-bound
-    /// FileSession. A source predecessor can use an imported category without
-    /// owning it: seed those category prerequisites before replaying its native
-    /// journal, while ordinary entry points retain an empty provenance set.
+    /// FileSession. A source predecessor can use imported categories and data
+    /// aliases without owning them: seed those prerequisites before replaying
+    /// its native journal. Ordinary entry points retain no such provenance.
     pub(crate) fn for_engine_with_parsers(
         engine: &Engine,
         module: Option<&Name>,
         module_system: bool,
         prelude: bool,
         imports: &[Name],
-        parsers: Option<&fln_parse::extensions::ImportedSyntaxModule>,
+        parsers: Option<&crate::imported_parsers::SourceParserProjection>,
     ) -> Result<Self, EngineExecutionError> {
         let mut grammar = Self::for_environment_with_parsers(
             engine.environment(),
@@ -297,6 +297,10 @@ impl SourceGrammar {
             imports,
             parsers,
         )?;
+        // Public module interfaces can hide the primitive body. Its checked
+        // executable receipt supplies validation only, never logical visibility.
+        grammar.has_macro_throw_unsupported =
+            crate::imported_parsers::checked_macro_throw_unsupported(engine);
         grammar
             .file
             .retain_imported_expansions(|module| engine.imported_modules.contains(module));
@@ -489,8 +493,8 @@ impl SourceGrammar {
     /// by the module driver's checked import world, including module-system
     /// sources; it is independent of native source-template export semantics.
     /// Canonical global category owners retain their checked meta provenance
-    /// for subsequent syntax declarations. Physical parser aliases still need
-    /// a retained executable-dependency graph before they can be recompiled.
+    /// for subsequent syntax declarations. Data aliases are seeded separately
+    /// from the receipt's checked owners and executable-dependency graph.
     pub(crate) fn import_artifact(
         &mut self,
         module: &fln_parse::extensions::ImportedSyntaxModule,
@@ -545,6 +549,43 @@ impl SourceGrammar {
                 .collect(),
         };
         self.import_artifact(&categories)
+    }
+
+    /// Seed receipt-bound categories and data aliases transactionally. The
+    /// native import path registers expanded alias values without adding tokens
+    /// or parser registrations. It retains their logical Parser identities and
+    /// exports none of these imported declarations.
+    pub(crate) fn import_artifact_dependencies(
+        &mut self,
+        environment: &Environment,
+        projection: &crate::imported_parsers::SourceParserProjection,
+    ) -> Result<(), EngineExecutionError> {
+        let limit = declarations::Limits::default().max_nodes;
+        if projection.aliases().len() > limit {
+            return Err(EngineExecutionError::SourceScopeLimit {
+                resource: "imported source parser aliases",
+                limit,
+            });
+        }
+        let mut aliases = fln_parse::extensions::NativeSyntaxModule::default();
+        for (name, alias) in projection.aliases() {
+            journal::artifacts::bind_physical_alias(environment, name, alias)?;
+            aliases.declarations.push(Arc::clone(alias.declaration()));
+        }
+        let previous_file = self.file.clone();
+        let previous_meta = self.meta_parsers.clone();
+        let installed = (|| {
+            self.import_artifact_categories(projection.syntax())?;
+            if !aliases.declarations.is_empty() {
+                self.import_native(&aliases, true)?;
+            }
+            Ok(())
+        })();
+        if installed.is_err() {
+            self.file = previous_file;
+            self.meta_parsers = previous_meta;
+        }
+        installed
     }
 
     pub(crate) fn export_native(
@@ -737,6 +778,23 @@ impl SourceGrammar {
     /// Advance past one scope command.
     pub(crate) fn observe(&mut self, scope: &ScopeCommand) {
         self.file.apply(scope);
+    }
+
+    /// Recheck executable primitive evidence after preceding source attributes.
+    /// The result stays deferred inside `declare`: an unrelated syntax command
+    /// never fails merely because this optional primitive is unavailable.
+    pub(crate) fn declare_checked(
+        &mut self,
+        engine: &Engine,
+        command: &[u8],
+        resolve: impl Fn(&Name) -> Resolution,
+        is_declared: impl Fn(&Name) -> bool,
+    ) -> Result<bool, EngineExecutionError> {
+        if may_declare(command) {
+            self.has_macro_throw_unsupported =
+                crate::imported_parsers::checked_macro_throw_unsupported(engine);
+        }
+        self.declare(command, resolve, is_declared)
     }
 
     /// Register `command` if it declares syntax: `Ok(true)` then, and the caller follows

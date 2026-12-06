@@ -263,7 +263,8 @@ pub struct SourceOleanImport {
 }
 
 impl SourceOleanImport {
-    /// Enable the complete parser journals of named admitted artifact modules.
+    /// Enable the complete parser journals and checked data aliases of named
+    /// admitted artifact modules.
     ///
     /// Every selected row is decoded, reconstructed from checked declarations
     /// and validated against the native grammar, including inactive scoped
@@ -306,7 +307,7 @@ impl SourceOleanImport {
                 .iter()
                 .map(|(name, _)| name.clone())
                 .collect();
-            let syntax = prepared.project_imports(&order, &self.contexts.complete)?;
+            let projection = prepared.project_source_imports(&order, &self.contexts.complete)?;
             let mut grammar =
                 fln_parse::extensions::FileGrammar::new(false, &[], Some(Name::anonymous()))
                     .expect("invariant: the grammar census describes Init")
@@ -314,22 +315,28 @@ impl SourceOleanImport {
             grammar.retain_imported_expansions(|module| {
                 self.contexts.complete.imported_modules().contains(module)
             });
-            grammar.import_artifact(&syntax).map_err(|reason| {
-                if matches!(
-                    reason,
-                    "artifact parser description work past the budget"
-                        | "artifact parser description depth past the budget"
-                        | "artifact syntax token past the budget"
-                ) {
-                    ParserRegistrationError::Limit("artifact parser descriptions")
-                } else {
-                    ParserRegistrationError::Description {
-                        module: Name::anonymous(),
-                        declaration: Name::anonymous(),
-                        reason,
+            let aliases = fln_parse::extensions::NativeSyntaxModule {
+                declarations: projection
+                    .aliases()
+                    .values()
+                    .map(|alias| std::sync::Arc::clone(alias.declaration()))
+                    .collect(),
+                ..Default::default()
+            };
+            grammar
+                .import_artifact(projection.syntax())
+                .and_then(|()| grammar.import_native(&aliases))
+                .map_err(|reason| {
+                    if reason.ends_with("past the budget") {
+                        ParserRegistrationError::Limit("artifact parser descriptions")
+                    } else {
+                        ParserRegistrationError::Description {
+                            module: Name::anonymous(),
+                            declaration: Name::anonymous(),
+                            reason,
+                        }
                     }
-                }
-            })?;
+                })?;
         }
         self.parser_selection = selected;
         Ok(())
@@ -422,7 +429,35 @@ impl SourceOleanImport {
                     })
                 })
                 .collect::<std::result::Result<Vec<_>, ParserRegistrationError>>()?;
-        RegisteredParsers::prepare(&modules, self.contexts.complete.environment(), limits)
+        let Some(selected) = selected.filter(|selected| !selected.is_empty()) else {
+            return RegisteredParsers::prepare(
+                &modules,
+                self.contexts.complete.environment(),
+                limits,
+            );
+        };
+        let meta = super::imported_meta_annotations(
+            self.contexts.complete.environment(),
+            limits.max_steps,
+            limits.max_bytes,
+        )
+        .map_err(|error| match error {
+            EngineExecutionError::SourceScopeLimit { resource, .. } => {
+                ParserRegistrationError::Limit(resource)
+            }
+            _ => ParserRegistrationError::Owner {
+                module: Name::anonymous(),
+                declaration: Name::anonymous(),
+                reason: "selected parser aliases require valid imported meta annotations",
+            },
+        })?;
+        RegisteredParsers::prepare_source(
+            &modules,
+            &self.contexts.complete,
+            limits,
+            selected,
+            &meta,
+        )
     }
 
     /// Compile this import closure's complete macro table from its captured

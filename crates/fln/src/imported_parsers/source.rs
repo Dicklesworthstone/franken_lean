@@ -14,7 +14,18 @@ use fln_env::constants::{ConstantInfo, DefinitionSafety};
 use fln_kernel::verdict::Verdict;
 use std::collections::BTreeSet;
 
+mod macro_primitive;
+
 const STEPS: usize = 1 << 16;
+
+/// Validate the current checked executable implementation without exposing its
+/// private body to source elaboration. Callers retain any failure until a macro
+/// registration actually requests the primitive.
+pub(crate) fn checked_macro_throw_unsupported(
+    engine: &crate::Engine,
+) -> Result<bool, EngineExecutionError> {
+    macro_primitive::checked(engine)
+}
 
 fn unsupported() -> EngineExecutionError {
     EngineExecutionError::NotImplemented {

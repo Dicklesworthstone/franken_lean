@@ -9,8 +9,9 @@
 //!
 //! This is an encoding step, not an admission or phase authority. Own declarations
 //! must pass the independent logical/public-body validator. Imported descriptions
-//! must come from the caller's checked moduleParser journals, with compile-time
-//! phase and public-import visibility established before this call.
+//! must come from checked moduleParser journals or a live physical parser
+//! receipt. The caller checks compile-time phase, public-import visibility and
+//! every static executable dependency before inlining these data values.
 
 use crate::{EngineExecutionError, Environment};
 use fln_core::name::{LeafView, Name};
@@ -70,9 +71,10 @@ fn name(spelling: &str) -> Name {
 
 /// Compile only the exact generated, independently checked module declarations.
 ///
-/// The imported map is data from admitted native module-parser journals, not an
-/// arbitrary association with same-named axioms. The caller must already have
-/// checked its compile-time origin and the public import closure. No logical
+/// The imported map is data from admitted native module-parser journals or a
+/// checked physical alias receipt, not an association with same-named axioms.
+/// The caller must already have checked its compile-time origin, static helper
+/// overrides and the public import closure. No logical
 /// body or imported implementation is copied into the public environment.
 pub(in crate::source_check) fn compile_module_parser_ir(
     private: &Environment,

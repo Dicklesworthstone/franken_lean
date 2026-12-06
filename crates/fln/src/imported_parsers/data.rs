@@ -151,7 +151,6 @@ impl<'a> Reader<'a> {
         self.remaining
     }
 
-    #[cfg(test)]
     pub(super) fn used(&self) -> &BTreeSet<Name> {
         &self.used
     }
@@ -160,7 +159,7 @@ impl<'a> Reader<'a> {
         self.used
     }
 
-    fn tick(&mut self) -> Result<(), DataError> {
+    pub(super) fn tick(&mut self) -> Result<(), DataError> {
         self.remaining.max_steps = self
             .remaining
             .max_steps
@@ -169,14 +168,14 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn depth(&self, depth: usize) -> Result<(), DataError> {
+    pub(super) fn depth(&self, depth: usize) -> Result<(), DataError> {
         if depth > self.remaining.max_depth {
             return Err(DataError::Resource("parser-description data depth"));
         }
         Ok(())
     }
 
-    fn bytes(&mut self, bytes: usize) -> Result<(), DataError> {
+    pub(super) fn bytes(&mut self, bytes: usize) -> Result<(), DataError> {
         self.remaining.max_bytes = self
             .remaining
             .max_bytes
@@ -230,8 +229,10 @@ impl<'a> Reader<'a> {
                     .is_some_and(|(module, _)| imports.contains(module))
         };
         let mut pending = vec![&declaration.constant_val().type_];
-        if let ConstantInfo::Defn(definition) = declaration {
-            pending.push(&definition.value);
+        match declaration {
+            ConstantInfo::Defn(definition) => pending.push(&definition.value),
+            ConstantInfo::Opaque(definition) => pending.push(&definition.value),
+            _ => {}
         }
         while let Some(expression) = pending.pop() {
             self.tick()?;

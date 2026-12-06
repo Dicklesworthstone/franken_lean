@@ -261,7 +261,7 @@ struct Progress {
 /// and file boundaries and are returned only with a complete checked batch.
 pub(crate) struct FileSession<'a> {
     registry: &'a RegisteredMacros,
-    parsers: fln_parse::extensions::ImportedSyntaxModule,
+    parsers: crate::imported_parsers::SourceParserProjection,
     context: &'a MacroContext,
     hygiene: Option<hygiene::CommandHygiene>,
     state: MacroState,
@@ -344,7 +344,7 @@ impl<'a> FileSession<'a> {
     pub(crate) fn new(invocation: SourceMacroInvocation<'a>) -> Self {
         Self {
             registry: invocation.registry,
-            parsers: fln_parse::extensions::ImportedSyntaxModule::default(),
+            parsers: crate::imported_parsers::SourceParserProjection::default(),
             context: invocation.context,
             hygiene: None,
             state: invocation.state,
@@ -519,11 +519,11 @@ impl<'a> FileSession<'a> {
         self.registry.clone()
     }
 
-    pub(crate) fn set_parsers(&mut self, parsers: fln_parse::extensions::ImportedSyntaxModule) {
+    pub(crate) fn set_parsers(&mut self, parsers: crate::imported_parsers::SourceParserProjection) {
         self.parsers = parsers;
     }
 
-    pub(crate) fn parsers(&self) -> &fln_parse::extensions::ImportedSyntaxModule {
+    pub(crate) fn parsers(&self) -> &crate::imported_parsers::SourceParserProjection {
         &self.parsers
     }
 
@@ -1041,7 +1041,7 @@ impl<'a> FileSession<'a> {
             return false;
         }
         let command = Name::from_components(["command"]);
-        self.parsers.entries.iter().any(|entry| {
+        self.parsers.syntax().entries.iter().any(|entry| {
             matches!(entry, ImportedSyntaxEntry::Parser(parser)
                 if parser.category.as_ref() == Some(&command)
                     && parser.leading

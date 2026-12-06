@@ -2,9 +2,10 @@
 //! This is a syntax pass only: quotation references are checked later in each
 //! module's admitted declaration world, and no preflight result is published.
 use super::*;
+use crate::imported_parsers::SourceParserProjection;
 use crate::source_check::grammar::{Resolution, SourceGrammar};
 use fln_parse::command_scope::ScopeCommand;
-use fln_parse::extensions::{ImportedSyntaxModule, NativeSyntaxModule};
+use fln_parse::extensions::NativeSyntaxModule;
 use std::collections::BTreeSet;
 
 pub(super) fn check(
@@ -12,8 +13,8 @@ pub(super) fn check(
     limits: SourceModuleCheckLimits,
     implicit_init: bool,
 ) -> Result<(), SourceModuleCheckError> {
-    check_with_parsers(modules, limits, implicit_init, |_| {
-        Ok(ImportedSyntaxModule::default())
+    check_mode(modules, limits, implicit_init, false, None, |_| {
+        Ok(SourceParserProjection::default())
     })
 }
 
@@ -24,9 +25,17 @@ pub(super) fn check_with_parsers(
     modules: &[SourceModuleInput<'_>],
     limits: SourceModuleCheckLimits,
     implicit_init: bool,
-    project: impl FnMut(&Name) -> Result<ImportedSyntaxModule, SourceModuleCheckError>,
+    environment: &Environment,
+    project: impl FnMut(&Name) -> Result<SourceParserProjection, SourceModuleCheckError>,
 ) -> Result<(), SourceModuleCheckError> {
-    check_mode(modules, limits, implicit_init, false, project)
+    check_mode(
+        modules,
+        limits,
+        implicit_init,
+        false,
+        Some(environment),
+        project,
+    )
 }
 
 /// Artifact syntax cannot parse until its checked import receipt exists. Keep
@@ -36,8 +45,8 @@ pub(super) fn check_headers(
     limits: SourceModuleCheckLimits,
     implicit_init: bool,
 ) -> Result<(), SourceModuleCheckError> {
-    check_mode(modules, limits, implicit_init, true, |_| {
-        Ok(ImportedSyntaxModule::default())
+    check_mode(modules, limits, implicit_init, true, None, |_| {
+        Ok(SourceParserProjection::default())
     })
 }
 
@@ -46,7 +55,8 @@ fn check_mode(
     limits: SourceModuleCheckLimits,
     implicit_init: bool,
     defer_commands: bool,
-    mut project: impl FnMut(&Name) -> Result<ImportedSyntaxModule, SourceModuleCheckError>,
+    environment: Option<&Environment>,
+    mut project: impl FnMut(&Name) -> Result<SourceParserProjection, SourceModuleCheckError>,
 ) -> Result<(), SourceModuleCheckError> {
     if modules.len() > limits.max_modules {
         return Err(SourceModuleCheckError::Limit {
@@ -131,9 +141,11 @@ fn check_mode(
                 &header.imports,
             );
             let parsers = project(module.name)?;
-            grammar
-                .import_artifact_categories(&parsers)
-                .map_err(|error| source_error(module.name, error))?;
+            if let Some(environment) = environment {
+                grammar
+                    .import_artifact_dependencies(environment, &parsers)
+                    .map_err(|error| source_error(module.name, error))?;
+            }
             let mut seen = BTreeSet::new();
             for &dependency in &dependencies[index] {
                 for predecessor in graph::postorder(dependency, &dependencies, modules, &mut meter)?
@@ -149,7 +161,7 @@ fn check_mode(
                 }
             }
             grammar
-                .import_artifact(&parsers)
+                .import_artifact(parsers.syntax())
                 .map_err(|error| source_error(module.name, error))?;
             let commands = grammar.enter(|| super::commands(module.name, module.source, header))?;
             for (command, (at, source)) in commands.into_iter().enumerate() {

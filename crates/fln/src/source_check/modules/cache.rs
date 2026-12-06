@@ -871,14 +871,13 @@ pub(super) fn run_collecting(
                 let source = &module.source[header.body_start.0..];
                 let mut source_limits = limits.source;
                 source_limits.max_commands = source_limits.max_commands.saturating_sub(commands);
-                let mut physical_categories = None;
+                let mut physical_parsers = None;
                 let mut check = |session: Option<
                     &mut crate::imported_macros::source::FileSession<'_>,
                 >| {
                     if collect_artifacts {
-                        physical_categories = session
-                            .as_deref()
-                            .map(|session| artifacts::category_imports(session.parsers()));
+                        physical_parsers =
+                            session.as_deref().map(|session| session.parsers().clone());
                     }
                     if source.is_empty() {
                         if let Some(session) = session {
@@ -991,7 +990,7 @@ pub(super) fn run_collecting(
                         header,
                         artifacts::ArtifactImports {
                             environment: imported.environment(),
-                            categories: physical_categories.as_ref(),
+                            parsers: physical_parsers.as_ref(),
                         },
                         &checked.engine,
                         public_base.as_ref().zip(public_environment.as_ref()),

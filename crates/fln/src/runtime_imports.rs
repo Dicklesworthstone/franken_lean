@@ -171,6 +171,17 @@ impl Engine {
         &self,
         limits: IngressLimits,
     ) -> Result<(RuntimeEnvironment, usize), IngressError> {
+        self.runtime_environment_with_usage(limits)
+            .map(|(environment, work, _)| (environment, work))
+    }
+
+    /// Preserve both allowance dimensions when a checked implementation view
+    /// feeds another bounded analysis. Journal comparisons and copied suffixes
+    /// spend bytes independently of declaration and journal-row visits.
+    pub(crate) fn runtime_environment_with_usage(
+        &self,
+        limits: IngressLimits,
+    ) -> Result<(RuntimeEnvironment, usize, usize), IngressError> {
         let Some(imports) = &self.checked_runtime_imports else {
             return Ok((
                 RuntimeEnvironment {
@@ -178,6 +189,7 @@ impl Engine {
                     executable_opaques: Arc::clone(&self.executable_opaques),
                     runtime_initializers: Arc::clone(&self.runtime_initializers),
                 },
+                0,
                 0,
             ));
         };
@@ -208,7 +220,7 @@ impl Engine {
                 Arc::make_mut(&mut result.runtime_initializers).insert(name.clone());
             }
         }
-        Ok((result, meter.work))
+        Ok((result, meter.work, meter.bytes))
     }
 }
 

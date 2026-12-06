@@ -179,6 +179,68 @@ fn aliases_expand_their_exact_antiquotation_collectors_without_registering_the_a
 }
 
 #[test]
+fn flattened_aliases_retain_only_used_static_helpers_for_override_checks() {
+    // These are data products for the producer walk, not import receipts.
+    // The real receipt/admission door is covered by alias_source_tests.
+    let first = declaration("firstAlias", Descr::Symbol("first%".into()));
+    let second = declaration("secondAlias", Descr::Symbol("second%".into()));
+    let unused = declaration("unusedAlias", Descr::Symbol("unused%".into()));
+    let helper = Name::from_components(["Dependency", "helper"]);
+    let unused_helper = Name::from_components(["Dependency", "unusedHelper"]);
+    let imported = [first.clone(), second.clone(), unused.clone()]
+        .into_iter()
+        .map(|declaration| (declaration.decl.clone(), declaration))
+        .collect();
+    let dependencies = BTreeMap::from([
+        (
+            first.decl.clone(),
+            BTreeSet::from([second.decl.clone(), helper.clone()]),
+        ),
+        (second.decl.clone(), BTreeSet::from([helper.clone()])),
+        (unused.decl.clone(), BTreeSet::from([unused_helper.clone()])),
+    ]);
+    let own = module(vec![declaration(
+        "useAliases",
+        Descr::Binary(
+            name("andthen"),
+            Box::new(Descr::Parser(first.decl.clone())),
+            Box::new(Descr::Parser(second.decl.clone())),
+        ),
+    )]);
+    let producers = code_producers(
+        &name("Library"),
+        &own,
+        &imported,
+        &dependencies,
+        &mut meter(),
+    )
+    .unwrap();
+    assert_eq!(
+        producers,
+        BTreeSet::from([
+            own.declarations[0].decl.clone(),
+            first.decl.clone(),
+            second.decl.clone(),
+            helper,
+        ]),
+    );
+    assert!(!producers.contains(&unused.decl));
+    assert!(!producers.contains(&unused_helper));
+    let mut bounded = meter();
+    bounded.limits.max_work = 1;
+    assert!(matches!(
+        code_producers(
+            &name("Library"),
+            &own,
+            &imported,
+            &dependencies,
+            &mut bounded
+        ),
+        Err(SourceModuleCheckError::Limit { .. })
+    ));
+}
+
+#[test]
 fn repetition_registers_splice_tokens_and_kinds_in_pinned_composition_order() {
     let repeated = declaration(
         "manyAtoms",
@@ -314,6 +376,9 @@ fn registration_work_bytes_and_recursive_alias_expansion_remain_bounded() {
 
 #[test]
 fn categories_precede_their_quotations_and_keep_source_order_with_attribute_builders() {
+    // Qualified source names have separate components. The collector's helper
+    // deliberately constructs a single leaf for parser-combinator spellings.
+    let name = |value: &str| Name::from_components(value.split('.'));
     let categories = [
         ArtifactCategory {
             category: name("Zebra.expr"),

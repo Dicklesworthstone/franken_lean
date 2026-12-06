@@ -1533,7 +1533,8 @@ impl Engine {
                 // Syntax registration also admits its generated parser definition when
                 // the checked parser algebra is available in this source world.
                 if grammar
-                    .declare(
+                    .declare_checked(
+                        &engine,
                         command,
                         grammar::resolver(engine.environment(), &scopes.current),
                         |name| engine.environment().contains(name),

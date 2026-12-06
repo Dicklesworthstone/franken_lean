@@ -581,7 +581,7 @@ fn base() -> &'static Engine {
 }
 
 #[test]
-fn compilation_requires_the_exact_checked_private_body_and_public_axiom() {
+fn compilation_requires_the_exact_checked_private_body_and_public_interface() {
     let declaration = syntax(
         "ParserCode.entry",
         Descr::Node {
@@ -604,8 +604,9 @@ fn compilation_requires_the_exact_checked_private_body_and_public_axiom() {
         base: definition.base.clone(),
         is_unsafe: false,
     });
-    let private = admit(base(), &[candidate]);
+    let private = admit(base(), &[candidate.clone()]);
     let public = admit(base(), &[signature]);
+    let exposed = admit(base(), &[candidate]);
     let own = module(vec![declaration.clone()]);
     let declarations = compile_module_parser_ir(
         private.environment(),
@@ -620,27 +621,36 @@ fn compilation_requires_the_exact_checked_private_body_and_public_axiom() {
         &execute(&declarations, &name("ParserCode.entry")),
         &declaration.descr,
     );
-    assert!(
-        matches!(
-            compile_module_parser_ir(
-                private.environment(),
-                Some(private.environment()),
-                &own,
-                &BTreeMap::new(),
-                Limits::default(),
-            ),
-            Err(EngineExecutionError::NotImplemented { .. })
-        ),
-        "the public logical body must remain hidden"
+    let exposed_declarations = compile_module_parser_ir(
+        private.environment(),
+        Some(exposed.environment()),
+        &own,
+        &BTreeMap::new(),
+        Limits::default(),
+    )
+    .expect("explicit exposure permits the exact independently checked definition")
+    .declarations;
+    assert_eq!(
+        exposed_declarations, declarations,
+        "an opaque signature and the exact exposed definition compile the same parser data",
     );
-    let forged = module(vec![syntax(
+    let forged_declaration = syntax(
         "ParserCode.entry",
         Descr::Node {
             kind: name("ParserCode.entry"),
             prec: 0,
             body: Box::new(Descr::Symbol("different".into())),
         },
-    )]);
+    );
+    let changed = super::super::declarations::generate_with_meta(
+        &forged_declaration,
+        base().environment(),
+        Default::default(),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    let changed = admit(base(), &[changed]);
+    let forged = module(vec![forged_declaration]);
     assert!(
         matches!(
             compile_module_parser_ir(
@@ -654,6 +664,25 @@ fn compilation_requires_the_exact_checked_private_body_and_public_axiom() {
         ),
         "a same-name descriptor cannot replace the admitted implementation"
     );
+    for (private, public) in [
+        (private.environment(), changed.environment()),
+        (changed.environment(), changed.environment()),
+        (changed.environment(), exposed.environment()),
+    ] {
+        assert!(
+            matches!(
+                compile_module_parser_ir(
+                    private,
+                    Some(public),
+                    &own,
+                    &BTreeMap::new(),
+                    Limits::default(),
+                ),
+                Err(EngineExecutionError::NotImplemented { .. })
+            ),
+            "an exposed definition cannot replace either exact checked parser body",
+        );
+    }
 }
 
 #[test]

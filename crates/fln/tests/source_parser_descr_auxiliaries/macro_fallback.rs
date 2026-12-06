@@ -75,8 +75,9 @@ fn checked_prelude_throw_unsupported_drives_source_checks_and_execution() {
             Some(fln::ClosedVmValue::Scalar(83))
         );
 
-        // Prelude exposes these definitions, so a real source module's public
-        // import projection retains the checked primitive as well.
+        // Prelude exposes MacroM/Macro abbreviations but closes its expose
+        // section before namespace Lean. The public throwUnsupported interface
+        // is opaque; only the checked runtime receipt supplies its real body.
         let local = FALLBACK_SOURCE
             .replace("export Lean.Macro (throwUnsupported)\n", "")
             .replace(
@@ -120,6 +121,13 @@ fn checked_prelude_throw_unsupported_drives_source_checks_and_execution() {
             fln::closed_vm_value(&batch.executions[*index].exit).unwrap(),
             Some(fln::ClosedVmValue::Scalar(83))
         );
+        assert!(matches!(
+            batch
+                .engine
+                .environment()
+                .find(&name("Lean.Macro.throwUnsupported")),
+            Some(ConstantInfo::Axiom(_))
+        ));
         let mut session = parser_module_session(imported);
         let projected = checked_modules(
             &mut session,
@@ -138,6 +146,14 @@ fn checked_prelude_throw_unsupported_drives_source_checks_and_execution() {
                 .environment()
                 .find(&name("older_registration")),
             Some(ConstantInfo::Thm(_))
+        ));
+        assert!(matches!(
+            projected
+                .checked
+                .engine
+                .environment()
+                .find(&name("Lean.Macro.throwUnsupported")),
+            Some(ConstantInfo::Axiom(_))
         ));
         assert_eq!(base.logical_root(&KVMap::new()), before);
     });
@@ -195,5 +211,134 @@ theorem refused : counterfeitFallback! (41 : Nat) = 41 := rfl
                 )
                 .is_err()
         );
+    });
+}
+
+#[test]
+fn source_cannot_override_imported_macro_dependencies() {
+    on_stack(|| {
+        use fln::source_check::SourceCheckError;
+        use fln::source_check::modules::SourceModuleCheckError;
+        use fln_elab::externs::ExternTable;
+
+        const PREFIX: &str = r#"
+open Lean
+syntax "lateGuard! " term : term
+macro_rules | `(lateGuard! $x) => `(41)
+macro_rules | `(lateGuard! 0) => Macro.throwUnsupported
+theorem beforeLateOverride : (lateGuard! 0) = (41 : Nat) := rfl
+"#;
+        const ATTRIBUTE: &str = "attribute [extern \"franken_lean_late_unsupported\"] Lean.Macro.Exception.unsupportedSyntax\n";
+        const STILL_QUOTED: &str = "theorem stillQuoted : (lateGuard! 1) = (41 : Nat) := rfl\n";
+
+        fn assert_no_override(engine: &Engine) {
+            assert!(
+                ExternTable::read(engine.environment())
+                    .unwrap()
+                    .get(&name("Lean.Macro.Exception.unsupportedSyntax"))
+                    .is_none()
+            );
+        }
+
+        fn assert_attribute_refusal(error: SourceCheckError, source: &str) {
+            let SourceCheckError::Scope {
+                offset, message, ..
+            } = error
+            else {
+                panic!("the imported-declaration attribute must refuse: {error:?}");
+            };
+            assert_eq!(source[offset..].trim(), ATTRIBUTE.trim());
+            assert_eq!(
+                message,
+                "executable attributes cannot modify imported declarations"
+            );
+        }
+
+        let base = imported_prelude();
+        let root = base.logical_root(&KVMap::new());
+        let prefix = checked(&base, PREFIX);
+        assert_no_override(&prefix);
+        assert!(matches!(
+            prefix.environment().find(&name("beforeLateOverride")),
+            Some(ConstantInfo::Thm(_))
+        ));
+        let prefix_root = prefix.logical_root(&KVMap::new());
+
+        // Standalone externs may target owned constructors, but source cannot
+        // modify this constructor from the checked Prelude import. Prove the
+        // complete preceding macro/proof prefix works before checking that
+        // exact ownership refusal at the attribute command.
+        let source = format!("{PREFIX}{ATTRIBUTE}");
+        let error = base
+            .check_source_files(
+                &[source.as_bytes()],
+                &KVMap::new(),
+                SourceCheckLimits::new(limits()),
+            )
+            .expect_err("source must not override an imported primitive dependency");
+        assert_attribute_refusal(error, &source);
+        // Retrying the successful prefix with an ordinary theorem still uses
+        // its earlier quoted clause. No partial registration or metadata can
+        // escape the failed source transaction into this branch.
+        let still_quoted = checked(&base, &format!("{PREFIX}{STILL_QUOTED}"));
+        assert!(matches!(
+            still_quoted.environment().find(&name("stillQuoted")),
+            Some(ConstantInfo::Thm(_))
+        ));
+        assert_eq!(prefix.logical_root(&KVMap::new()), prefix_root);
+        assert_eq!(base.logical_root(&KVMap::new()), root);
+        assert_no_override(&base);
+
+        // Repeat through a public module import, where the primitive's logical
+        // declaration is an axiom and its checked body lives only in the
+        // receipt-bound runtime overlay. That implementation access grants no
+        // authority to rewrite its imported executable dependencies.
+        let local_prefix = PREFIX
+            .replace("syntax \"", "local syntax \"")
+            .replace("macro_rules", "local macro_rules")
+            .replace("theorem ", "public theorem ");
+        let module_prefix = format!("module\npublic import Init.Prelude\n{local_prefix}");
+        let module_source = format!("{module_prefix}{ATTRIBUTE}");
+        let init = "prelude\nimport Init.Prelude\n";
+        let mut session = parser_module_session(prelude_import());
+        let projected = checked_modules(&mut session, &[("Main", &module_prefix), ("Init", init)])
+            .unwrap()
+            .into_complete()
+            .expect("the module prefix uses the real imported macro primitive");
+        assert_no_override(&projected.checked.engine);
+        assert!(matches!(
+            projected
+                .checked
+                .engine
+                .environment()
+                .find(&name("Lean.Macro.throwUnsupported")),
+            Some(ConstantInfo::Axiom(_))
+        ));
+        let projected_root = projected.checked.engine.logical_root(&KVMap::new());
+        let error = checked_modules(&mut session, &[("Main", &module_source), ("Init", init)])
+            .expect_err("public imports must retain imported-dependency attribute protection");
+        let SourceModuleCheckError::Source { module, error } = error else {
+            panic!("the later module source command must refuse: {error:?}");
+        };
+        assert_eq!(module, name("Main"));
+        assert_attribute_refusal(error, &module_source);
+        let continued = format!("{module_prefix}public {STILL_QUOTED}");
+        let still_quoted = checked_modules(&mut session, &[("Main", &continued), ("Init", init)])
+            .unwrap()
+            .into_complete()
+            .expect("a refused attribute leaves ordinary quoted rules usable");
+        assert!(matches!(
+            still_quoted
+                .checked
+                .engine
+                .environment()
+                .find(&name("stillQuoted")),
+            Some(ConstantInfo::Thm(_))
+        ));
+        assert_eq!(
+            projected.checked.engine.logical_root(&KVMap::new()),
+            projected_root
+        );
+        assert_no_override(&projected.checked.engine);
     });
 }

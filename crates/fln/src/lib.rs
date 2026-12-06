@@ -3290,7 +3290,7 @@ impl Engine {
         let grammar_for_file =
             |engine: &Engine,
              source: &[u8],
-             parsers: Option<&fln_parse::extensions::ImportedSyntaxModule>| {
+             parsers: Option<&imported_parsers::SourceParserProjection>| {
                 if private_module.is_some() {
                     let header = source_check::modules::parse_source_header(source)
                         .map_err(NatDefinitionFrontendError::Parse)
@@ -3840,7 +3840,8 @@ impl Engine {
                 }
                 // Syntax registration admits generated parser data without executing it.
                 if grammar
-                    .declare(
+                    .declare_checked(
+                        &engine,
                         command_source,
                         source_check::grammar::resolver(engine.environment(), &scopes.current),
                         |name| engine.environment().contains(name),

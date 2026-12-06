@@ -271,9 +271,9 @@ impl ModuleMacroSession {
         &self,
         ordered_imports: &[Name],
         artifacts: &Engine,
-    ) -> Result<fln_parse::extensions::ImportedSyntaxModule, SourceCheckError> {
+    ) -> Result<crate::imported_parsers::SourceParserProjection, SourceCheckError> {
         self.parsers
-            .project_imports(ordered_imports, artifacts)
+            .project_source_imports(ordered_imports, artifacts)
             .map_err(parser_binding_error)
     }
 
@@ -300,7 +300,7 @@ impl ModuleMacroSession {
         registry
             .validate_source_engine(engine)
             .map_err(binding_error)?;
-        let parsers = match self.parsers.project_imports(ordered_imports, engine) {
+        let parsers = match self.parsers.project_source_imports(ordered_imports, engine) {
             Ok(parsers) => parsers,
             Err(error) => {
                 let error = parser_binding_error(error);

@@ -642,12 +642,14 @@ fn physical_category_projection_binds_the_checked_predecessor_and_public_import(
     };
     let capture =
         |projection: &ImportedSyntaxModule, predecessor: &Environment, public: &Environment| {
+            let projection =
+                crate::imported_parsers::SourceParserProjection::from_syntax(projection.clone());
             artifact_export(
                 &n("Consumer"),
                 predecessor,
                 &private,
                 Some(public),
-                Some(projection),
+                Some(&projection),
                 MAX_BYTES * 4,
                 MAX_BYTES,
             )
@@ -757,13 +759,16 @@ fn category_seeding_preserves_receipt_requirement_row_order_and_parser_conflicts
         ],
     };
     let restore = |projection: Option<&ImportedSyntaxModule>| {
+        let projection = projection
+            .cloned()
+            .map(crate::imported_parsers::SourceParserProjection::from_syntax);
         SourceGrammar::for_engine_with_parsers(
             &checked,
             Some(&n("Next")),
             true,
             true,
             &[],
-            projection,
+            projection.as_ref(),
         )
     };
     assert!(

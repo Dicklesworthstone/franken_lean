@@ -176,25 +176,7 @@ pub(super) struct PendingArtifact {
 
 pub(super) struct ArtifactImports<'a> {
     pub environment: &'a Environment,
-    pub categories: Option<&'a fln_parse::extensions::ImportedSyntaxModule>,
-}
-
-/// Retain only category ownership from the module's already verified parser
-/// projection. These rows are dependencies, never this module's own exports.
-/// Parser alias code needs additional transitive executable provenance and is
-/// deliberately not reconstructed from a flattened imported description here.
-pub(super) fn category_imports(
-    parsers: &fln_parse::extensions::ImportedSyntaxModule,
-) -> fln_parse::extensions::ImportedSyntaxModule {
-    use fln_parse::extensions::{ImportedSyntaxEntry, ImportedSyntaxModule};
-    ImportedSyntaxModule {
-        entries: parsers
-            .entries
-            .iter()
-            .filter(|entry| matches!(entry, ImportedSyntaxEntry::Category { .. }))
-            .cloned()
-            .collect(),
-    }
+    pub parsers: Option<&'a crate::imported_parsers::SourceParserProjection>,
 }
 
 #[derive(Debug)]
@@ -1440,9 +1422,9 @@ impl PendingArtifact {
         let parser_data = parsers::capture(
             name,
             base,
-            checked.environment(),
+            checked,
             public.map(|(_, checked)| checked),
-            imports.categories,
+            imports.parsers,
             meter,
         )?;
         let public_environment = public

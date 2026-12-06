@@ -29,6 +29,9 @@ mod macro_bindings;
 #[path = "parser_attribute_tests.rs"]
 mod parser_attribute_tests;
 
+#[path = "aliases/tests.rs"]
+mod alias_tests;
+
 fn c(symbol: &str) -> Expr {
     Expr::const_(name(symbol), vec![])
 }
