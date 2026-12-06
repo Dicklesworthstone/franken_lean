@@ -1925,16 +1925,35 @@ mod tests {
         );
     }
 
-    /// The pinned Reference stdlib, or `None`. `FLN_REFERENCE_LIB` overrides.
+    /// The pinned Reference stdlib, or `None`. `FLN_REFERENCE_LIB` overrides;
+    /// fails closed when `FLN_REQUIRE_REFERENCE` is set and the pin is absent.
     fn reference_lib() -> Option<std::path::PathBuf> {
-        if let Ok(dir) = std::env::var("FLN_REFERENCE_LIB") {
-            let path = std::path::PathBuf::from(dir);
-            return path.is_dir().then_some(path);
+        let tag = crate::format::PIN_TAG;
+        let is_valid = |p: &std::path::Path| p.join("Init/Prelude.olean").is_file();
+        if let Some(dir) = std::env::var_os("FLN_REFERENCE_LIB").map(std::path::PathBuf::from)
+            && is_valid(&dir)
+        {
+            return Some(dir);
         }
-        let home = std::env::var("HOME").ok()?;
-        let path = std::path::PathBuf::from(home)
-            .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean");
-        path.is_dir().then_some(path)
+        let elan_root = std::env::var_os("ELAN_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".elan"))
+            });
+        if let Some(root) = elan_root {
+            let path = root
+                .join("toolchains")
+                .join(format!("leanprover--lean4---{tag}"))
+                .join("lib/lean");
+            if is_valid(&path) {
+                return Some(path);
+            }
+        }
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "FLN_REQUIRE_REFERENCE is set but pinned Reference stdlib {tag} is absent"
+        );
+        None
     }
 
     /// Every declaration at the pin that is `_private.`-prefixed, carries an

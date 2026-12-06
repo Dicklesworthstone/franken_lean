@@ -28,25 +28,47 @@ use fln_olean::region::{OleanView, WalkBudget};
 type RawModule = (fln_core::name::Name, Vec<u8>, Vec<u8>, Vec<u8>);
 
 fn reference_lib() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("FLN_REFERENCE_LIB") {
-        let path = PathBuf::from(path);
-        if path.is_dir() {
-            return Some(path);
-        }
-    }
-    for candidate in [
-        std::env::var("HOME").ok().map(PathBuf::from),
-        Some(PathBuf::from("/home/ubuntu")),
-        Some(PathBuf::from("/root")),
-    ]
-    .into_iter()
-    .flatten()
+    let tag = fln_olean::format::PIN_TAG;
+    let is_valid = |p: &Path| p.join("Init/Prelude.olean").is_file();
+    if let Some(path) = std::env::var_os("FLN_REFERENCE_LIB").map(PathBuf::from)
+        && is_valid(&path)
     {
-        let path = candidate.join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean");
-        if path.is_dir() {
+        return Some(path);
+    }
+    if let Some(lean_bin) = std::env::var_os("FLN_REFERENCE_LEAN").map(PathBuf::from)
+        && let Some(lib) = lean_bin
+            .parent()
+            .and_then(Path::parent)
+            .map(|root| root.join("lib/lean"))
+        && is_valid(&lib)
+    {
+        return Some(lib);
+    }
+    if let Some(elan_home) = std::env::var_os("ELAN_HOME").map(PathBuf::from) {
+        let path = elan_home
+            .join("toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("lib/lean");
+        if is_valid(&path) {
             return Some(path);
         }
     }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let path = home
+            .join(".elan/toolchains")
+            .join(format!("leanprover--lean4---{tag}"))
+            .join("lib/lean");
+        if is_valid(&path) {
+            return Some(path);
+        }
+    }
+    assert!(
+        std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "FLN_REQUIRE_REFERENCE is set but pinned Reference stdlib {tag} (Init/Prelude.olean) is absent"
+    );
+    eprintln!(
+        "SKIP: pinned Reference stdlib {tag} not installed (set FLN_REQUIRE_REFERENCE=1 to fail)"
+    );
     None
 }
 

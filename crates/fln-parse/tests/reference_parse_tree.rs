@@ -1392,9 +1392,45 @@ fn hygiene_normalization_is_narrow_and_preserves_structure() {
     );
 }
 
+fn pinned_reference_tag() -> &'static str {
+    include_str!("../../../SUITE.lock")
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("reference ") {
+                return None;
+            }
+            trimmed
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix("tag="))
+        })
+        .expect("SUITE.lock carries a reference tag")
+}
+
 fn pinned_reference_binary() -> Result<PathBuf, &'static str> {
-    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-    let binary = Path::new(&home).join(".elan/toolchains/leanprover--lean4---v4.32.0/bin/lean");
+    if let Some(binary) = std::env::var_os("FLN_REFERENCE_LEAN").map(PathBuf::from)
+        && binary.is_file()
+    {
+        return Ok(binary);
+    }
+    if let Some(lib) = std::env::var_os("FLN_REFERENCE_LIB").map(PathBuf::from)
+        && let Some(binary) = lib
+            .parent()
+            .and_then(Path::parent)
+            .map(|r| r.join("bin/lean"))
+        && binary.is_file()
+    {
+        return Ok(binary);
+    }
+    let tag = pinned_reference_tag();
+    let elan_root = std::env::var_os("ELAN_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".elan")))
+        .ok_or("HOME and ELAN_HOME are not set")?;
+    let binary = elan_root
+        .join("toolchains")
+        .join(format!("leanprover--lean4---{tag}"))
+        .join("bin/lean");
     binary
         .is_file()
         .then_some(binary)
@@ -1406,6 +1442,10 @@ fn installed_reference_identity_matches_the_frozen_provenance_or_skips_typed() {
     let binary = match pinned_reference_binary() {
         Ok(binary) => binary,
         Err(reason) => {
+            assert!(
+                std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+                "FLN_REQUIRE_REFERENCE is set but reference_parse_tree pin probe failed: {reason}"
+            );
             println!("SKIP reference_parse_tree: {reason}; frozen fixtures still run");
             return;
         }

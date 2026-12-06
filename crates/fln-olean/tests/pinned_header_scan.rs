@@ -7,17 +7,24 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 fn pinned_lib() -> Option<PathBuf> {
-    let lib = std::env::var_os("HOME")
+    let is_valid = |lib: &Path| lib.join("Init/Prelude.olean").is_file();
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
         .map(PathBuf::from)
-        .map(|home| {
-            home.join(".elan/toolchains")
-                .join(format!("leanprover--lean4---{PIN_TAG}"))
-                .join("lib/lean")
-        })
-        .filter(|lib| lib.join("Init/Prelude.olean").is_file());
+        .filter(|lib| is_valid(lib))
+        .or_else(|| {
+            std::env::var_os("ELAN_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".elan")))
+                .map(|root| {
+                    root.join("toolchains")
+                        .join(format!("leanprover--lean4---{PIN_TAG}"))
+                        .join("lib/lean")
+                })
+                .filter(|lib| is_valid(lib))
+        });
     assert!(
         lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
-        "FLN_REQUIRE_REFERENCE is set but the pinned Reference lib/lean is absent"
+        "FLN_REQUIRE_REFERENCE is set but the pinned Reference lib/lean ({PIN_TAG}) is absent"
     );
     lib
 }

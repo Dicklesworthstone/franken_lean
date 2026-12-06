@@ -34,10 +34,49 @@ fn inventory_path() -> PathBuf {
     fln_core::checked_manifest_dir!().join("fixtures/PARSER_CATEGORY_INVENTORY.txt")
 }
 
+fn pinned_reference_tag() -> &'static str {
+    include_str!("../../../SUITE.lock")
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("reference ") {
+                return None;
+            }
+            trimmed
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix("tag="))
+        })
+        .expect("SUITE.lock carries a reference tag")
+}
+
 /// The pin's Lean source root, or `None` when the toolchain is not installed.
 fn pin_source_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".elan/toolchains/leanprover--lean4---v4.32.0/src/lean");
+    if let Some(lib) = std::env::var_os("FLN_REFERENCE_LIB").map(PathBuf::from)
+        && let Some(src) = lib
+            .parent()
+            .and_then(Path::parent)
+            .map(|r| r.join("src/lean"))
+        && src.is_dir()
+    {
+        return Some(src);
+    }
+    if let Some(lean) = std::env::var_os("FLN_REFERENCE_LEAN").map(PathBuf::from)
+        && let Some(src) = lean
+            .parent()
+            .and_then(Path::parent)
+            .map(|r| r.join("src/lean"))
+        && src.is_dir()
+    {
+        return Some(src);
+    }
+    let tag = pinned_reference_tag();
+    let elan_root = std::env::var_os("ELAN_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".elan")))?;
+    let root = elan_root
+        .join("toolchains")
+        .join(format!("leanprover--lean4---{tag}"))
+        .join("src/lean");
     root.is_dir().then_some(root)
 }
 
@@ -167,6 +206,10 @@ fn frozen() -> (BTreeMap<String, String>, Vec<String>) {
 }
 
 fn skip(reason: &str) {
+    assert!(
+        std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "FLN_REQUIRE_REFERENCE is set but parser_category_inventory skipped: {reason}"
+    );
     println!("SKIP parser_category_inventory: {reason}");
 }
 

@@ -42,7 +42,13 @@ HOST="$(uname -sr)"
 start_ns=$(date +%s%N)
 
 PIN_TAG="$(awk '/^reference /{for(i=1;i<=NF;i++) if ($i ~ /^tag=/) {sub(/^tag=/,"",$i); print $i}}' "$ROOT/SUITE.lock")"
-ELAN_TC="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG"
+if [ -n "${FLN_REFERENCE_LIB:-}" ] && [ -f "$(dirname "$(dirname "$FLN_REFERENCE_LIB")")/include/lean/lean.h" ]; then
+    ELAN_TC="$(dirname "$(dirname "$FLN_REFERENCE_LIB")")"
+elif [ -n "${FLN_REFERENCE_LEAN:-}" ] && [ -f "$(dirname "$(dirname "$FLN_REFERENCE_LEAN")")/include/lean/lean.h" ]; then
+    ELAN_TC="$(dirname "$(dirname "$FLN_REFERENCE_LEAN")")"
+else
+    ELAN_TC="${ELAN_HOME:-$HOME/.elan}/toolchains/leanprover--lean4---$PIN_TAG"
+fi
 GCC_BIN="${FLN_E2E_CC:-gcc}"
 STATUS_FILE="$ROOT/ci/ABI_EXPORT_STATUS.txt"
 
@@ -159,6 +165,9 @@ if [ "${FLN_E2E_DEEP:-0}" = "1" ]; then
     STAGE0_TUS+=("Init/Core.c")
 fi
 if [ -n "$skip_reference" ]; then
+    if [ -n "${FLN_REQUIRE_REFERENCE:-}" ]; then
+        fail reference_required "\"detail\":\"FLN_REQUIRE_REFERENCE is set but $skip_reference\""
+    fi
     note "lanes 4-8 SKIPPED (typed limitation): $skip_reference"
     emit stage0_demand_audit skipped "\"limitation\":\"$skip_reference\",\"level\":\"L1-local-only\""
     emit link_gauntlet skipped "\"limitation\":\"$skip_reference\""

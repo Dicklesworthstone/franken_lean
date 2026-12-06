@@ -725,22 +725,50 @@ fn native_arrays_refuse_bad_operand_types_and_generated_contracts() {
 
 #[test]
 fn byte_array_hash_matches_the_exact_reference_pin_with_all_uint64_bits() {
-    let Some(reference) = std::env::var_os("FLN_REFERENCE_LEAN") else {
-        assert_ne!(
-            std::env::var("FLN_REQUIRE_REFERENCE").as_deref(),
-            Ok("1"),
-            "FLN_REFERENCE_LEAN is required for the live Array oracle"
-        );
-        eprintln!("SKIP live ByteArray.hash oracle: FLN_REFERENCE_LEAN is not configured");
-        return;
-    };
-    let pin = include_str!("../../../SUITE.lock")
+    let reference_line = include_str!("../../../SUITE.lock")
         .lines()
         .find(|line| line.starts_with("reference leanprover/lean4 "))
-        .unwrap()
+        .unwrap();
+    let tag = reference_line
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("tag="))
+        .unwrap();
+    let pin = reference_line
         .split_whitespace()
         .find_map(|word| word.strip_prefix("commit="))
         .unwrap();
+    let reference = std::env::var_os("FLN_REFERENCE_LEAN")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            std::env::var_os("FLN_REFERENCE_LIB")
+                .map(std::path::PathBuf::from)
+                .and_then(|lib| lib.parent()?.parent().map(|root| root.join("bin/lean")))
+                .filter(|p| p.is_file())
+        })
+        .or_else(|| {
+            std::env::var_os("ELAN_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".elan"))
+                })
+                .map(|root| {
+                    root.join("toolchains")
+                        .join(format!("leanprover--lean4---{tag}"))
+                        .join("bin/lean")
+                })
+                .filter(|p| p.is_file())
+        });
+    let Some(reference) = reference else {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "FLN_REQUIRE_REFERENCE is set but pinned Reference lean ({tag}) is absent for the live Array oracle"
+        );
+        eprintln!(
+            "SKIP live ByteArray.hash oracle: pinned Reference lean ({tag}) is not installed"
+        );
+        return;
+    };
     let identity = Command::new(&reference).arg("--githash").output().unwrap();
     assert!(identity.status.success());
     assert_eq!(String::from_utf8(identity.stdout).unwrap().trim(), pin);

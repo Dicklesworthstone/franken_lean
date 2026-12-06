@@ -309,18 +309,18 @@ jobs:
           # Regenerate those bytes here and also execute the module target's
           # installed-pin companion case, which fails on absent artifacts.
           #
-          # real_module_fixtures_e2e and pinned_nat_council decline with a plain
-          # `return` when the pinned lib/lean is absent, and read no
-          # FLN_REQUIRE_REFERENCE, so a missing pin, or a SUITE.lock tag that is not
-          # the v4.32.0 their default path names, would pass them as silent skips.
-          # Name the installed SUITE.lock toolchain's library (both read
-          # FLN_REFERENCE_LIB first) and refuse to run without it.
+          # real_module_fixtures_e2e declines with a plain `return` when the pinned
+          # lib/lean is absent; pinned_nat_council now fails closed when
+          # FLN_REQUIRE_REFERENCE is set (bead franken_lean-z8j.1.22). Name the
+          # installed SUITE.lock toolchain's library and refuse to run without it.
           FLN_REFERENCE_LIB="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/lib/lean"
-          if [[ ! -f "$FLN_REFERENCE_LIB/Init/Prelude.olean" ]]; then
-            echo "pinned Reference library absent at $FLN_REFERENCE_LIB: these pin-gated targets would skip, not run" >&2
+          FLN_REFERENCE_LEAN="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/bin/lean"
+          if [[ ! -f "$FLN_REFERENCE_LIB/Init/Prelude.olean" || ! -x "$FLN_REFERENCE_LEAN" ]]; then
+            echo "pinned Reference toolchain absent at $FLN_REFERENCE_LIB / $FLN_REFERENCE_LEAN: these pin-gated targets would skip, not run" >&2
             exit 2
           fi
           export FLN_REFERENCE_LIB
+          export FLN_REFERENCE_LEAN
           export FLN_REQUIRE_REFERENCE=1
           artifact_root="target/e2e/contract-drift-imported-tags-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           python3 -I -S scripts/extract/gen_attribute_state_census.py \
@@ -427,6 +427,7 @@ jobs:
           mkdir "$step_root"
           FLN_E2E_ART_ROOT="$PWD/$step_root" \
             FLN_E2E_CACHE_STATE="github-actions-contract-drift" \
+            FLN_REQUIRE_REFERENCE=1 \
             ./scripts/e2e/bignum_vectors.sh
           mapfile -d '' -t bundles < <(
             find "$step_root" -mindepth 1 -maxdepth 1 -type d -print0
@@ -878,11 +879,13 @@ jobs:
           # real_module_fixtures_e2e does above. So, as that step does, name the
           # installed SUITE.lock toolchain's library and refuse to run without it.
           FLN_REFERENCE_LIB="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/lib/lean"
-          if [[ ! -f "$FLN_REFERENCE_LIB/Init/Prelude.olean" ]]; then
-            echo "pinned Reference library absent at $FLN_REFERENCE_LIB: these pin-gated targets would skip, not run" >&2
+          FLN_REFERENCE_LEAN="$HOME/.elan/toolchains/leanprover--lean4---$PIN_TAG/bin/lean"
+          if [[ ! -f "$FLN_REFERENCE_LIB/Init/Prelude.olean" || ! -x "$FLN_REFERENCE_LEAN" ]]; then
+            echo "pinned Reference toolchain absent at $FLN_REFERENCE_LIB / $FLN_REFERENCE_LEAN: these pin-gated targets would skip, not run" >&2
             exit 2
           fi
           export FLN_REFERENCE_LIB
+          export FLN_REFERENCE_LEAN
           export FLN_REQUIRE_REFERENCE=1
           rc=0
           # Raw import fixtures must activate the pin's class journals, and the
@@ -924,6 +927,16 @@ jobs:
           # Reference-REJECTED cases (D23: accepting one is release-blocking). Until
           # this line it ran nowhere with the pin installed (bead fln-lst4).
           cargo test --locked -p fln-kernel --test reference_differential --no-fail-fast || rc=1
+          # Real Reference-built plugin door + single-calling-convention + live
+          # Reference oracle suites (beads franken_lean-z8j.1.22, franken_lean-z8j.1.24).
+          cargo test --locked -p fln-unsafe-abi --lib \
+            door_loads_a_reference_built_plugin_end_to_end -- --exact --nocapture || rc=1
+          cargo test --locked -p fln-vm \
+            --test calling_convention --test runtime_arrays --no-fail-fast -- --nocapture || rc=1
+          # Parser Reference pin identity, category inventory, and scoped-layout differential.
+          cargo test --locked -p fln-parse \
+            --test reference_parse_tree --test parser_category_inventory \
+            --test scoped_layout --no-fail-fast || rc=1
           exit "$rc"
 
       - name: run the installed Init import regression with the pin required (7vn7)

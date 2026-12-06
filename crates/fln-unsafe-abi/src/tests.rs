@@ -4046,14 +4046,45 @@ fn door_loads_a_reference_built_plugin_end_to_end() {
 
     // Env-gated on the pinned toolchain (the kernel_replay pattern): the
     // committed fixture is the SOURCE plus the build protocol; the .so is
-    // regenerable platform-bound output, never committed.
-    let home = std::env::var("HOME").unwrap_or_default();
-    let bin =
-        std::path::PathBuf::from(&home).join(".elan/toolchains/leanprover--lean4---v4.32.0/bin");
-    if !bin.join("lean").is_file() {
-        eprintln!("SKIP: pinned Reference toolchain not installed");
+    // regenerable platform-bound output, never committed. When
+    // `FLN_REQUIRE_REFERENCE` is set, a missing toolchain fails closed rather
+    // than returning a hollow green (bead `franken_lean-z8j.1.22`).
+    let tag = crate::contract::PIN_TAG;
+    let has_toolchain =
+        |dir: &std::path::Path| dir.join("lean").is_file() && dir.join("leanc").is_file();
+    let bin = std::env::var_os("FLN_REFERENCE_LEAN")
+        .map(std::path::PathBuf::from)
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        .filter(|d| has_toolchain(d))
+        .or_else(|| {
+            std::env::var_os("FLN_REFERENCE_LIB")
+                .map(std::path::PathBuf::from)
+                .and_then(|lib| lib.parent()?.parent().map(|root| root.join("bin")))
+                .filter(|d| has_toolchain(d))
+        })
+        .or_else(|| {
+            std::env::var_os("ELAN_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".elan"))
+                })
+                .map(|root| {
+                    root.join("toolchains")
+                        .join(format!("leanprover--lean4---{tag}"))
+                        .join("bin")
+                })
+                .filter(|d| has_toolchain(d))
+        });
+    let Some(bin) = bin else {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "FLN_REQUIRE_REFERENCE is set but pinned Reference toolchain {tag} (lean + leanc) is absent"
+        );
+        eprintln!(
+            "SKIP: pinned Reference toolchain {tag} not installed (set FLN_REQUIRE_REFERENCE=1 to fail)"
+        );
         return;
-    }
+    };
     let plug_lean = g03_fixture("plug.lean");
     let work = std::env::temp_dir().join(format!("fln-g03-door-{}", std::process::id()));
     std::fs::create_dir_all(&work).expect("workdir");
