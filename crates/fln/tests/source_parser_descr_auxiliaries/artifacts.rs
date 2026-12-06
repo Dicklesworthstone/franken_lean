@@ -772,3 +772,178 @@ end Consumer
         assert_eq!(original.logical_root(&KVMap::new()), original_root);
     });
 }
+
+#[test]
+fn physical_categories_publish_checked_markers_attributes_and_fresh_consumer_syntax() {
+    on_stack(|| {
+        let imported = prelude_import();
+        let original = imported.engine.clone();
+        let original_root = original.logical_root(&KVMap::new());
+        let mut session = parser_module_session(imported);
+        let category_base = "module\nprelude\npublic import Init.Prelude\npublic structure Lean.Parser.Category where\n";
+        let library = r#"module
+prelude
+public import CategoryBase
+namespace Library
+syntax (name := preceding) "categoryBefore%" : term
+declare_syntax_cat zedExpr (behavior := both)
+syntax (name := zedAtom) "categoryAtom" : zedExpr
+syntax (name := zedWrapper) "categoryTerm% " zedExpr : term
+declare_syntax_cat alphaExpr (behavior := symbol)
+syntax (name := alphaAtom) "alphaAtom%" : alphaExpr
+syntax (name := alphaWrapper) "alphaTerm% " alphaExpr : term
+end Library
+"#;
+        let files = [
+            ("Main", "module\nprelude\npublic import Forward\n"),
+            ("Forward", "module\nprelude\npublic import Library\n"),
+            ("Library", library),
+            ("CategoryBase", category_base),
+        ];
+        let mut built = compile(&mut session, &files)
+            .expect("checked category commands have complete physical export data")
+            .into_complete()
+            .unwrap();
+        let warm = compile(&mut session, &files)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert_eq!(warm.reused_modules, files.len());
+        for (cold, cached) in built.artifacts.iter().zip(&warm.artifacts) {
+            assert_eq!(cold.bytes, cached.bytes);
+            let cold = cold.companions.as_ref().unwrap();
+            let cached = cached.companions.as_ref().unwrap();
+            assert_eq!(cold.server, cached.server);
+            assert_eq!(cold.private, cached.private);
+        }
+
+        let library = built
+            .artifacts
+            .iter_mut()
+            .find(|artifact| artifact.name == name("Library"))
+            .unwrap();
+        let expected_attributes = vec![
+            source_extensions::ParserAttributeEntry {
+                attribute: name("zedExpr_parser"),
+                category: name("zedExpr"),
+                declaration: name("Lean.Parser.Category.zedExpr"),
+            },
+            source_extensions::ParserAttributeEntry {
+                attribute: name("alphaExpr_parser"),
+                category: name("alphaExpr"),
+                declaration: name("Lean.Parser.Category.alphaExpr"),
+            },
+        ];
+        let companions = library.companions.as_ref().unwrap();
+        for bytes in [&library.bytes, &companions.server, &companions.private] {
+            let payloads = blocks(bytes);
+            assert_eq!(
+                source_extensions::decode_parser_attribute_entries(
+                    &payloads,
+                    DecodeLimits::default(),
+                )
+                .unwrap(),
+                expected_attributes,
+                "every companion retains attribute builders in declaration order",
+            );
+            let rows =
+                source_extensions::parsers::decode(&payloads, DecodeLimits::default()).unwrap();
+            let events: Vec<_> = rows
+                .entries
+                .iter()
+                .filter_map(|row| match &row.kind {
+                    ParserEntryKind::Category { category, .. } => Some((true, category.clone())),
+                    ParserEntryKind::Parser { declaration, .. } => {
+                        Some((false, declaration.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                events,
+                vec![
+                    (false, name("Library.preceding")),
+                    (true, name("zedExpr")),
+                    (false, name("Library.zedExpr.quot")),
+                    (false, name("Library.zedAtom")),
+                    (false, name("Library.zedWrapper")),
+                    (true, name("alphaExpr")),
+                    (false, name("Library.alphaExpr.quot")),
+                    (false, name("Library.alphaAtom")),
+                    (false, name("Library.alphaWrapper")),
+                ],
+                "category dispatch is installed immediately before its quotation parser",
+            );
+            let code = embedded_ir(bytes);
+            let meta = metadata(bytes);
+            for category in &expected_attributes {
+                assert!(meta.meta.contains(&category.declaration));
+                assert!(matches!(
+                    code.decls.iter().find(|decl| decl.name() == &category.declaration),
+                    Some(IrDecl::Function { params, result: IrType::Tagged, .. })
+                        if params.is_empty()
+                ));
+            }
+            assert!(code.initializers.is_empty());
+        }
+        let executable = library
+            .compile_ir(SourceModuleIrLimits::new(EngineExecutionLimits::new(
+                limits().kernel,
+            )))
+            .expect("category markers stay in the meta facet without runtime recompilation")
+            .into_complete()
+            .unwrap();
+        let runtime = fln::decode_ir_artifact(&executable.bytes, 16 << 20).unwrap();
+        let embedded = embedded_ir(&library.bytes);
+        for attribute in &expected_attributes {
+            let marker = embedded
+                .decls
+                .iter()
+                .find(|decl| decl.name() == &attribute.declaration)
+                .unwrap();
+            assert_eq!(
+                runtime
+                    .decls
+                    .iter()
+                    .find(|decl| decl.name() == marker.name()),
+                Some(marker),
+            );
+        }
+
+        // This door council-checks only the emitted artifacts and the pinned
+        // Prelude. It has no copy of the provider's source or previous engine.
+        let mut imported = load(&built);
+        imported
+            .enable_imported_syntax(&[name("Library")], ParserRegistryLimits::default())
+            .expect("category owners and attribute builder references bind to checked imports");
+        let prepared = imported
+            .prepare_imported_parsers(ParserRegistryLimits::default())
+            .unwrap();
+        let mut imports = vec![name("Init.Prelude")];
+        imports.extend(built.artifacts.iter().map(|artifact| artifact.name.clone()));
+        let product = prepared
+            .project_imports(&imports, &imported.engine)
+            .unwrap();
+        let mut grammar = FileGrammar::new(false, &[], Some(name("FreshConsumer")))
+            .unwrap()
+            .own_syntax_only();
+        grammar.import_artifact(&product).unwrap();
+        for (source, expected) in [
+            (
+                "def value := (categoryTerm% categoryAtom)",
+                "Library.zedWrapper",
+            ),
+            (
+                "def value := (alphaTerm% alphaAtom%)",
+                "Library.alphaWrapper",
+            ),
+        ] {
+            let syntax = parse(&grammar, source).unwrap();
+            assert!(contains(&syntax, expected), "{source}: {syntax:?}");
+        }
+        // The explicit source-consumer check/build door is exercised by the
+        // internal category_source_tests module, which can supply its existing
+        // test-only execution policy without requiring an external census file.
+        assert_eq!(original.logical_root(&KVMap::new()), original_root);
+    });
+}

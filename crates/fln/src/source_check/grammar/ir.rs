@@ -1,6 +1,6 @@
 //! Native IR for the checked source parser-description data algebra.
 //!
-//! Generated parser declarations are immutable nullary data producers. Compile
+//! Generated parser and category declarations are immutable nullary data producers. Compile
 //! their exact receipt-bound descriptions, including imported data aliases,
 //! instead of routing their computed Name fields through the general source
 //! compiler. Aliases are inlined under a shared work/depth budget, so every
@@ -114,12 +114,17 @@ fn compile_descriptions(
         }
     }
 
+    let declaration_count = own
+        .declarations
+        .len()
+        .checked_add(own.categories.len())
+        .ok_or_else(|| limit("source parser IR declarations", limits.max_nodes))?;
     let mut declarations = Vec::new();
     declarations
-        .try_reserve_exact(own.declarations.len())
+        .try_reserve_exact(declaration_count)
         .map_err(|_| EngineExecutionError::AllocationFailure {
             resource: "source parser IR declarations",
-            requested: own.declarations.len(),
+            requested: declaration_count,
         })?;
     for declaration in &own.declarations {
         meter.work()?;
@@ -141,6 +146,15 @@ fn compile_descriptions(
             },
             sorry_dep: None,
         });
+    }
+    for category in own.categories.keys() {
+        let owner = super::categories::owner(category);
+        if descriptions.contains_key(&owner) {
+            return Err(unsupported(
+                "a source category owner also names a parser producer",
+            ));
+        }
+        declarations.push(category_marker(category, owner, &mut meter)?);
     }
     declarations.sort_by(|left, right| left.name().quick_cmp(right.name()));
     let module = IrModule {
@@ -181,6 +195,53 @@ fn compile_descriptions(
         declarations: module.decls,
         work,
         bytes: meter.bytes,
+    })
+}
+
+fn category_marker(
+    category: &Name,
+    owner: Name,
+    meter: &mut Meter,
+) -> Result<IrDecl, EngineExecutionError> {
+    meter.work()?;
+    if !matches!(category.leaf_view(), LeafView::Str(_)) {
+        return Err(unsupported(
+            "a source category IR producer without a string name",
+        ));
+    }
+    let mut current = owner.clone();
+    let mut depth = 0;
+    while !current.is_anonymous() {
+        meter.work()?;
+        meter.depth(depth)?;
+        if current.component_overflowed() {
+            return Err(unsupported("an unrepresentable source category IR name"));
+        }
+        match current.leaf_view() {
+            LeafView::Str(component) => meter.bytes(component.len())?,
+            LeafView::Num(_) => meter.bytes(std::mem::size_of::<u64>())?,
+            LeafView::Anonymous => unreachable!("only nonanonymous components are visited"),
+        }
+        current = current.parent();
+        depth += 1;
+    }
+    meter.work()?;
+    // The checked empty Category structure is represented by its nullary
+    // constructor, scalar zero. The pin's CompilerData result is Tagged: an
+    // Object or UInt8 signature would give importers the wrong calling ABI.
+    Ok(IrDecl::Function {
+        name: owner,
+        params: Vec::new(),
+        result: IrType::Tagged,
+        body: IrBody {
+            stmts: vec![IrStmt::VDecl {
+                x: 1,
+                ty: IrType::Tagged,
+                expr: IrExpr::Lit(IrLit::Num(IrNat::Small(0))),
+            }],
+            terminal: Box::new(IrTerminal::Ret(IrArg::Var(1))),
+        },
+        sorry_dep: None,
     })
 }
 

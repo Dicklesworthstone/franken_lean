@@ -242,9 +242,10 @@ pub struct SourceOleanImport {
     /// journals used by admission, in import replay order. Keep these private:
     /// callers need not pair artifact payloads with public checking records.
     pub(super) macro_journals: Vec<(Name, Vec<OpaqueExtensionBlock>)>,
-    /// Parser rows from those same complete journals. They remain inert on
-    /// ordinary source paths. The imported-macro adapter installs only modules
-    /// explicitly enabled by `enable_imported_syntax`.
+    /// Parser rows and their attribute-builder companions from those same
+    /// complete journals. They remain inert on ordinary source paths. The
+    /// imported-macro adapter installs only modules explicitly enabled by
+    /// `enable_imported_syntax`; it never executes an attribute builder.
     pub(super) parser_journals: Vec<(Name, Vec<OpaqueExtensionBlock>)>,
     /// Whole journals selected by the caller, never a filtered set of rows.
     /// Empty by default so native syntax and imported macros remain usable when
@@ -1212,6 +1213,7 @@ fn prepare_source_metadata_view<'artifact>(
         Name::from_components(metadata::macros::NO_FALLBACK_EXTENSION.split('.'));
     let mut parser_journals = Vec::new();
     let parser_extension = metadata::parsers::extension_name();
+    let parser_attribute_extension = metadata::parser_attribute_extension_name();
     let retained: BTreeSet<_> = selected
         .iter()
         .cloned()
@@ -1219,6 +1221,7 @@ fn prepare_source_metadata_view<'artifact>(
             macro_extension.clone(),
             no_fallback_extension.clone(),
             parser_extension.clone(),
+            parser_attribute_extension.clone(),
         ])
         .collect();
     let MetadataBudget {
@@ -1406,7 +1409,8 @@ fn prepare_source_metadata_view<'artifact>(
                 };
                 if block.name == macro_extension || block.name == no_fallback_extension {
                     macro_blocks.push(block);
-                } else if block.name == parser_extension {
+                } else if block.name == parser_extension || block.name == parser_attribute_extension
+                {
                     parser_blocks.push(block);
                 }
             }
@@ -4121,6 +4125,7 @@ pub(super) mod tests {
 
         let first = n("Foreign.first");
         let empty = n("Foreign.empty");
+        let attribute = metadata::parser_attribute_extension_name();
         let last = n("Foreign.last");
         let encode = |imports: &[OleanModuleImport]| {
             encode_module_with_extensions(
@@ -4138,6 +4143,12 @@ pub(super) mod tests {
                     ModuleExtensionInput {
                         name: &empty,
                         entries: &[],
+                    },
+                    ModuleExtensionInput {
+                        name: &attribute,
+                        // Retention does not interpret or execute even malformed
+                        // attribute builders on ordinary source-import paths.
+                        entries: &[Obj::mk_string("retained attribute builder")],
                     },
                     ModuleExtensionInput {
                         name: &last,
@@ -4203,7 +4214,19 @@ pub(super) mod tests {
                 vec![&base, &main]
             );
             for report in &prepared.reports {
-                assert_eq!(report.uninterpreted, vec![first.clone(), last.clone()]);
+                assert_eq!(
+                    report.uninterpreted,
+                    vec![first.clone(), attribute.clone(), last.clone()]
+                );
+            }
+            for (_, blocks) in &prepared.parser_journals {
+                assert_eq!(blocks.len(), 1);
+                assert_eq!(blocks[0].name, attribute);
+                assert_eq!(blocks[0].entries.len(), 1);
+                assert!(matches!(
+                    metadata::decode_parser_attribute_entries(blocks, DecodeLimits::default()),
+                    Err(metadata::DecodeError::Shape { .. })
+                ));
             }
             assert_eq!(prepared.decoded, metadata::SourceExtensions::default());
             bounds.max_capture_bytes -= 1;

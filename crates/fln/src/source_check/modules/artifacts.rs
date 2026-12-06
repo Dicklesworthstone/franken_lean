@@ -174,6 +174,29 @@ pub(super) struct PendingArtifact {
     compiler: Arc<ir::CompilerInput>,
 }
 
+pub(super) struct ArtifactImports<'a> {
+    pub environment: &'a Environment,
+    pub categories: Option<&'a fln_parse::extensions::ImportedSyntaxModule>,
+}
+
+/// Retain only category ownership from the module's already verified parser
+/// projection. These rows are dependencies, never this module's own exports.
+/// Parser alias code needs additional transitive executable provenance and is
+/// deliberately not reconstructed from a flattened imported description here.
+pub(super) fn category_imports(
+    parsers: &fln_parse::extensions::ImportedSyntaxModule,
+) -> fln_parse::extensions::ImportedSyntaxModule {
+    use fln_parse::extensions::{ImportedSyntaxEntry, ImportedSyntaxModule};
+    ImportedSyntaxModule {
+        entries: parsers
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry, ImportedSyntaxEntry::Category { .. }))
+            .cloned()
+            .collect(),
+    }
+}
+
 #[derive(Debug)]
 struct ArtifactData {
     name: Name,
@@ -1395,12 +1418,13 @@ impl PendingArtifact {
     pub(super) fn capture(
         name: &Name,
         header: &SourceHeader,
-        base: &Environment,
+        imports: ArtifactImports<'_>,
         checked: &Engine,
         public: Option<(&Environment, &Environment)>,
         options: &KVMap,
         meter: &mut Meter,
     ) -> Result<Self, SourceModuleCheckError> {
+        let base = imports.environment;
         let computed = computed::models(name, base, checked.environment(), meter)?;
         let imported_meta = super::phase::read_metered(
             checked.environment(),
@@ -1418,6 +1442,7 @@ impl PendingArtifact {
             base,
             checked.environment(),
             public.map(|(_, checked)| checked),
+            imports.categories,
             meter,
         )?;
         let public_environment = public

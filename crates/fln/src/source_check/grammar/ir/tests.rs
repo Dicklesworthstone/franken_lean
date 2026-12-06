@@ -657,6 +657,145 @@ fn compilation_requires_the_exact_checked_private_body_and_public_axiom() {
 }
 
 #[test]
+fn checked_category_marker_executes_as_tagged_scalar_after_artifact_round_trip() {
+    use fln_elab::inductive::{ConstructorSpec, InductiveSpec, inductive_declaration};
+    let category_type = inductive_declaration(
+        &InductiveSpec {
+            name: name("Lean.Parser.Category"),
+            level_params: Vec::new(),
+            parameters: Vec::new(),
+            indices: Vec::new(),
+            constructors: vec![ConstructorSpec {
+                name: name("mk"),
+                fields: Vec::new(),
+                result_indices: Vec::new(),
+            }],
+            result_level: fln_core::level::Level::one(),
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let base = admit(base(), &[category_type]);
+    let category = name("compiledCategory");
+    let quotation = super::super::categories::quotation(
+        &name("ParserCode"),
+        &name("ParserCode.compiledCategory.quot"),
+        &category,
+    )
+    .unwrap();
+    let marker =
+        super::super::categories::definition(&category, base.environment(), Default::default())
+            .unwrap();
+    let owner = marker.base.name.clone();
+    let candidates = vec![
+        super::super::declarations::generate_with_meta(
+            &quotation,
+            base.environment(),
+            Default::default(),
+            &BTreeSet::new(),
+        )
+        .unwrap(),
+        Declaration::Defn(marker),
+    ];
+    let signatures: Vec<_> = candidates
+        .iter()
+        .map(|candidate| {
+            let Declaration::Defn(value) = candidate else {
+                panic!()
+            };
+            Declaration::Axiom(AxiomVal {
+                base: value.base.clone(),
+                is_unsafe: false,
+            })
+        })
+        .collect();
+    let private = admit(&base, &candidates);
+    let public = admit(&base, &signatures);
+    let mut own = module(vec![quotation]);
+    own.categories
+        .insert(category, fln_parse::extensions::IdentBehavior::Default);
+    let compiled = compile_module_parser_ir(
+        private.environment(),
+        Some(public.environment()),
+        &own,
+        &BTreeMap::new(),
+        Limits::default(),
+    )
+    .unwrap();
+    let marker = compiled
+        .declarations
+        .iter()
+        .find(|declaration| declaration.name() == &owner)
+        .unwrap();
+    assert!(
+        matches!(marker, IrDecl::Function { params, result: IrType::Tagged, .. } if params.is_empty())
+    );
+    assert!(marker.callees().is_empty());
+    let metadata = SourceMetadata {
+        meta: vec![owner.clone()],
+        decl_meta: vec![owner.clone()],
+        compiler_signatures: vec![CompilerSignature::from_ir(marker, false)],
+        meta_ir: vec![marker.clone()],
+        ..SourceMetadata::default()
+    };
+    let encoded = encode_module_with_source_metadata(
+        ModuleWriteInput {
+            is_module: false,
+            imports: &[],
+            constants: &[],
+            extra_const_names: &[],
+        },
+        &metadata,
+        OleanWriteHeader {
+            version: fln_olean::format::OLEAN_ACCEPTED_VERSIONS[0],
+            flags: 1,
+            lean_version: fln_olean::format::PIN_TAG.strip_prefix('v').unwrap(),
+            githash: fln_olean::format::PIN_COMMIT,
+            base_addr: 2 * fln_olean::format::REGION_ALIGN as u64,
+        },
+        WriteBudget::default(),
+    )
+    .unwrap();
+    let blocks = OleanView::parse(&encoded.bytes)
+        .unwrap()
+        .extension_payloads(WalkBudget::default(), 1 << 20)
+        .unwrap();
+    let replay = decode_ir(&blocks, IrDecodeLimits::default()).unwrap();
+    assert_eq!(replay.decls, vec![marker.clone()]);
+    let executable = compile(
+        &[replay],
+        &owner,
+        &[],
+        &VerifiedPartition::user_fixture(),
+        &BTreeSet::from([owner.clone()]),
+        Default::default(),
+    )
+    .unwrap();
+    assert!(executable.native_externs().is_empty());
+    let value = returned(executable.execute(ExecutionLimits::default(), None).outcome);
+    assert!(value.is_scalar());
+    assert_eq!(value.unbox(), 0);
+
+    for limits in [
+        Limits {
+            max_nodes: compiled.work - 1,
+            max_bytes: compiled.bytes,
+            ..Limits::default()
+        },
+        Limits {
+            max_nodes: compiled.work,
+            max_bytes: compiled.bytes - 1,
+            ..Limits::default()
+        },
+    ] {
+        assert!(matches!(
+            compile_descriptions(&own, &BTreeMap::new(), limits),
+            Err(EngineExecutionError::SourceScopeLimit { .. })
+        ));
+    }
+}
+
+#[test]
 fn compiler_reports_replayable_exact_work_and_byte_allowances() {
     let own = module(vec![syntax(
         "ParserCode.entry",

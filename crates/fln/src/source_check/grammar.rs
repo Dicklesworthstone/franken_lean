@@ -69,7 +69,9 @@ mod journal;
 #[cfg(test)]
 mod macro_primitives;
 pub(in crate::source_check) use ir::{Limits as ParserIrLimits, compile_module_parser_ir};
-pub(in crate::source_check) use journal::artifacts::{artifact_export, supports_artifact_journal};
+pub(in crate::source_check) use journal::artifacts::{
+    ArtifactCategory, artifact_export, supports_artifact_journal,
+};
 pub(in crate::source_check) use journal::name as journal_name;
 #[cfg(test)]
 pub(in crate::source_check) use journal::publish_module;
@@ -205,6 +207,24 @@ impl SourceGrammar {
         prelude: bool,
         imports: &[Name],
     ) -> Result<Self, EngineExecutionError> {
+        Self::for_environment_with_parsers(
+            environment,
+            module,
+            module_system,
+            prelude,
+            imports,
+            None,
+        )
+    }
+
+    fn for_environment_with_parsers(
+        environment: &Environment,
+        module: Option<&Name>,
+        module_system: bool,
+        prelude: bool,
+        imports: &[Name],
+        parsers: Option<&fln_parse::extensions::ImportedSyntaxModule>,
+    ) -> Result<Self, EngineExecutionError> {
         let mut grammar = Self::for_header(module, module_system, prelude, imports);
         if module_system && !prelude {
             grammar.local_prerequisites = Some(
@@ -213,7 +233,25 @@ impl SourceGrammar {
         }
         grammar.has_macro_throw_unsupported =
             crate::imported_parsers::has_macro_throw_unsupported(environment);
-        grammar.meta_parsers = journal::load(environment, &mut grammar.file, module_system)?;
+        if let Some(parsers) = parsers {
+            grammar.import_artifact_categories(parsers)?;
+        }
+        grammar.meta_parsers = if parsers.is_some() {
+            journal::load_with_meta(
+                environment,
+                &mut grammar.file,
+                module_system,
+                std::mem::take(&mut grammar.meta_parsers),
+            )?
+        } else {
+            journal::load(environment, &mut grammar.file, module_system)?
+        };
+        if let Some(parsers) = parsers {
+            // Retain the complete ordered projection and all overlap checks.
+            // Only its category prerequisites were installed ahead of native
+            // source rows; imported parser implementations gain no provenance.
+            grammar.import_artifact(parsers)?;
+        }
         reserve_admitted_macro_scopes(environment, &mut grammar.file)?;
         Ok(grammar)
     }
@@ -236,12 +274,28 @@ impl SourceGrammar {
         prelude: bool,
         imports: &[Name],
     ) -> Result<Self, EngineExecutionError> {
-        let mut grammar = Self::for_environment_with_header(
+        Self::for_engine_with_parsers(engine, module, module_system, prelude, imports, None)
+    }
+
+    /// The optional projection must come from the caller's live, receipt-bound
+    /// FileSession. A source predecessor can use an imported category without
+    /// owning it: seed those category prerequisites before replaying its native
+    /// journal, while ordinary entry points retain an empty provenance set.
+    pub(crate) fn for_engine_with_parsers(
+        engine: &Engine,
+        module: Option<&Name>,
+        module_system: bool,
+        prelude: bool,
+        imports: &[Name],
+        parsers: Option<&fln_parse::extensions::ImportedSyntaxModule>,
+    ) -> Result<Self, EngineExecutionError> {
+        let mut grammar = Self::for_environment_with_parsers(
             engine.environment(),
             module,
             module_system,
             prelude,
             imports,
+            parsers,
         )?;
         grammar
             .file
@@ -434,6 +488,9 @@ impl SourceGrammar {
     /// the source grammar journal. Their module/phase visibility is supplied
     /// by the module driver's checked import world, including module-system
     /// sources; it is independent of native source-template export semantics.
+    /// Canonical global category owners retain their checked meta provenance
+    /// for subsequent syntax declarations. Physical parser aliases still need
+    /// a retained executable-dependency graph before they can be recompiled.
     pub(crate) fn import_artifact(
         &mut self,
         module: &fln_parse::extensions::ImportedSyntaxModule,
@@ -447,7 +504,47 @@ impl SourceGrammar {
             } else {
                 EngineExecutionError::NotImplemented { feature }
             }
-        })
+        })?;
+        for entry in &module.entries {
+            if let fln_parse::extensions::ImportedSyntaxEntry::Category {
+                scope: None,
+                category,
+                declaration,
+                ..
+            } = entry
+                && *declaration == categories::owner(category)
+            {
+                self.meta_parsers.insert(declaration.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Establish only the prerequisites for replaying dependent source grammar.
+    /// The caller must subsequently install the same complete projection so
+    /// its parser rows still undergo ordinary overlap and quotation validation.
+    pub(crate) fn import_artifact_categories(
+        &mut self,
+        module: &fln_parse::extensions::ImportedSyntaxModule,
+    ) -> Result<(), EngineExecutionError> {
+        use fln_parse::extensions::{ImportedSyntaxEntry, ImportedSyntaxModule};
+        // A prerequisite copy must not make a malformed parser-before-category
+        // journal look ordered. Validate the untouched complete projection
+        // first; installing it again after native replay retains conflict
+        // checks against those additional source declarations.
+        let mut validated = self.file.clone();
+        validated
+            .import_artifact(module)
+            .map_err(Self::parser_data_error)?;
+        let categories = ImportedSyntaxModule {
+            entries: module
+                .entries
+                .iter()
+                .filter(|entry| matches!(entry, ImportedSyntaxEntry::Category { .. }))
+                .cloned()
+                .collect(),
+        };
+        self.import_artifact(&categories)
     }
 
     pub(crate) fn export_native(
@@ -830,7 +927,7 @@ impl SourceGrammar {
             self.rule_sources.insert(kind, Arc::clone(&source));
         }
         self.declared_syntax = true;
-        self.complete_parser_data &= public_parser;
+        self.complete_parser_data &= public_parser || (self.module_system && category.is_some());
         if self.module_system {
             self.declared_category = category;
         }

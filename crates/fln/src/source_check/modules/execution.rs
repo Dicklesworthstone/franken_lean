@@ -471,29 +471,24 @@ impl imported::SourceOleanImport {
                 .enumerate()
                 .map(|(index, module)| (module.name, index))
                 .collect();
-            preflight::check_with_parsers(
-                modules,
-                limits.modules,
-                implicit_init,
-                |module, grammar| {
-                    let index = *indices.get(module).expect("planned source module");
-                    let steps = self.contexts.order(index, &plan, modules, &mut meter)?;
-                    self.contexts.require_syntax_views(&steps)?;
-                    let imports: Vec<_> = steps
-                        .iter()
-                        .filter_map(|step| match step {
-                            contexts::Step::External(name, _) => Some(name.clone()),
-                            contexts::Step::Source(_, _) => None,
-                        })
-                        .collect();
-                    session
-                        .install_parsers_for_preflight(&imports, &self.contexts.complete, grammar)
-                        .map_err(|error| SourceModuleCheckError::Source {
-                            module: module.clone(),
-                            error,
-                        })
-                },
-            )?;
+            preflight::check_with_parsers(modules, limits.modules, implicit_init, |module| {
+                let index = *indices.get(module).expect("planned source module");
+                let steps = self.contexts.order(index, &plan, modules, &mut meter)?;
+                self.contexts.require_syntax_views(&steps)?;
+                let imports: Vec<_> = steps
+                    .iter()
+                    .filter_map(|step| match step {
+                        contexts::Step::External(name, _) => Some(name.clone()),
+                        contexts::Step::Source(_, _) => None,
+                    })
+                    .collect();
+                session
+                    .parsers_for_preflight(&imports, &self.contexts.complete)
+                    .map_err(|error| SourceModuleCheckError::Source {
+                        module: module.clone(),
+                        error,
+                    })
+            })?;
         }
         let mut exports = BTreeMap::<usize, replay::Export>::new();
         let mut completed_modules = Vec::new();
@@ -632,25 +627,27 @@ impl imported::SourceOleanImport {
                 visibility::PublicWorld::new(module.name, engine, &mut meter, cancellation)
             });
             let retain_evaluation_candidates = artifacts.is_none();
+            let mut physical_categories = None;
             let execute = |session: Option<&mut FileSession<'_>>| {
+                if !retain_evaluation_candidates {
+                    physical_categories = session
+                        .as_deref()
+                        .map(|session| super::artifacts::category_imports(session.parsers()));
+                }
                 // Binding and complete-journal validation precede even the
                 // first partition, including an empty forwarding module.
                 let mut grammar = match ordinary_grammar {
                     Some(grammar) => grammar,
-                    None => grammar::SourceGrammar::for_engine_with_header(
+                    None => grammar::SourceGrammar::for_engine_with_parsers(
                         &engine,
                         Some(module.name),
                         header.module_system,
                         header.prelude,
                         &header.imports,
+                        session.as_deref().map(|session| session.parsers()),
                     )
                     .map_err(source_command_error)?,
                 };
-                if let Some(session) = session.as_deref() {
-                    grammar
-                        .import_artifact(session.parsers())
-                        .map_err(source_command_error)?;
-                }
                 let body = grammar
                     .enter(|| command_bytes(module.source, header))
                     .map_err(|error| {
@@ -793,7 +790,10 @@ impl imported::SourceOleanImport {
                     let product = super::artifacts::PendingArtifact::capture(
                         module.name,
                         header,
-                        engine.environment(),
+                        super::artifacts::ArtifactImports {
+                            environment: engine.environment(),
+                            categories: physical_categories.as_ref(),
+                        },
                         &checked,
                         public_artifact_base
                             .as_ref()

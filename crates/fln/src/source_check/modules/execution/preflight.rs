@@ -4,7 +4,7 @@
 use super::*;
 use crate::source_check::grammar::{Resolution, SourceGrammar};
 use fln_parse::command_scope::ScopeCommand;
-use fln_parse::extensions::NativeSyntaxModule;
+use fln_parse::extensions::{ImportedSyntaxModule, NativeSyntaxModule};
 use std::collections::BTreeSet;
 
 pub(super) fn check(
@@ -12,7 +12,9 @@ pub(super) fn check(
     limits: SourceModuleCheckLimits,
     implicit_init: bool,
 ) -> Result<(), SourceModuleCheckError> {
-    check_with_parsers(modules, limits, implicit_init, |_, _| Ok(()))
+    check_with_parsers(modules, limits, implicit_init, |_| {
+        Ok(ImportedSyntaxModule::default())
+    })
 }
 
 /// Install each module's checked artifact grammar before the syntax-only pass.
@@ -22,9 +24,9 @@ pub(super) fn check_with_parsers(
     modules: &[SourceModuleInput<'_>],
     limits: SourceModuleCheckLimits,
     implicit_init: bool,
-    install: impl FnMut(&Name, &mut SourceGrammar) -> Result<(), SourceModuleCheckError>,
+    project: impl FnMut(&Name) -> Result<ImportedSyntaxModule, SourceModuleCheckError>,
 ) -> Result<(), SourceModuleCheckError> {
-    check_mode(modules, limits, implicit_init, false, install)
+    check_mode(modules, limits, implicit_init, false, project)
 }
 
 /// Artifact syntax cannot parse until its checked import receipt exists. Keep
@@ -34,7 +36,9 @@ pub(super) fn check_headers(
     limits: SourceModuleCheckLimits,
     implicit_init: bool,
 ) -> Result<(), SourceModuleCheckError> {
-    check_mode(modules, limits, implicit_init, true, |_, _| Ok(()))
+    check_mode(modules, limits, implicit_init, true, |_| {
+        Ok(ImportedSyntaxModule::default())
+    })
 }
 
 fn check_mode(
@@ -42,7 +46,7 @@ fn check_mode(
     limits: SourceModuleCheckLimits,
     implicit_init: bool,
     defer_commands: bool,
-    mut install: impl FnMut(&Name, &mut SourceGrammar) -> Result<(), SourceModuleCheckError>,
+    mut project: impl FnMut(&Name) -> Result<ImportedSyntaxModule, SourceModuleCheckError>,
 ) -> Result<(), SourceModuleCheckError> {
     if modules.len() > limits.max_modules {
         return Err(SourceModuleCheckError::Limit {
@@ -126,6 +130,10 @@ fn check_mode(
                 header.prelude,
                 &header.imports,
             );
+            let parsers = project(module.name)?;
+            grammar
+                .import_artifact_categories(&parsers)
+                .map_err(|error| source_error(module.name, error))?;
             let mut seen = BTreeSet::new();
             for &dependency in &dependencies[index] {
                 for predecessor in graph::postorder(dependency, &dependencies, modules, &mut meter)?
@@ -140,7 +148,9 @@ fn check_mode(
                     }
                 }
             }
-            install(module.name, &mut grammar)?;
+            grammar
+                .import_artifact(&parsers)
+                .map_err(|error| source_error(module.name, error))?;
             let commands = grammar.enter(|| super::commands(module.name, module.source, header))?;
             for (command, (at, source)) in commands.into_iter().enumerate() {
                 count = count

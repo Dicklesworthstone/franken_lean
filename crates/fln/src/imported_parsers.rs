@@ -7,10 +7,12 @@
 
 use crate::{CheckedOleanModule, Engine, Environment};
 use fln_core::expr::{Expr, ExprNode};
-use fln_core::name::Name;
+use fln_core::name::{LeafView, Name, hygiene::extract_macro_scopes};
 use fln_env::constants::{ConstantInfo, DefinitionSafety};
 use fln_olean::region::OpaqueExtensionBlock;
-use fln_olean::source_extensions::{DecodeError, DecodeLimits, parsers};
+use fln_olean::source_extensions::{
+    DecodeError, DecodeLimits, ParserAttributeEntry, parser_attributes, parsers,
+};
 use fln_parse::closure_registry::ClosureSyntaxRegistry;
 use fln_parse::extensions::{ImportedSyntaxEntry, ImportedSyntaxModule, SyntaxDecl};
 use std::collections::{BTreeMap, BTreeSet};
@@ -286,11 +288,28 @@ impl RegisteredParsers {
                 }
             }
         }
+        // Both extension families spend one metadata allowance. Decode parser
+        // journals first so each incremental decoder also retains its own
+        // cumulative Name-conversion accounting across the entire closure.
         let mut decoder = parsers::Decoder::new(limits.metadata);
+        let mut journals = Vec::new();
+        journals
+            .try_reserve_exact(ordered_modules.len())
+            .map_err(|_| ParserRegistrationError::Limit("parser journals"))?;
+        for input in ordered_modules {
+            journals.push(decoder.decode(input.extensions).map_err(|error| {
+                ParserRegistrationError::Decode {
+                    module: input.checked.name.clone(),
+                    error,
+                }
+            })?);
+        }
+        let mut attribute_decoder = parser_attributes::Decoder::new(decoder.remaining_limits());
+        let mut attributes = BTreeSet::new();
         let mut nodes = limits.max_description_nodes;
         let mut modules = BTreeMap::new();
         let mut closures: Vec<BTreeSet<usize>> = Vec::new();
-        for (index, input) in ordered_modules.iter().enumerate() {
+        for (index, (input, rows)) in ordered_modules.iter().zip(journals).enumerate() {
             let module = &input.checked.name;
             let mut closure = BTreeSet::from([index]);
             let mut imports = Vec::new();
@@ -314,12 +333,19 @@ impl RegisteredParsers {
                 }
                 imports.push(import.module.clone());
             }
-            let rows = decoder.decode(input.extensions).map_err(|error| {
-                ParserRegistrationError::Decode {
+            let attribute_rows = attribute_decoder
+                .decode(input.extensions)
+                .map_err(|error| ParserRegistrationError::Decode {
                     module: module.clone(),
                     error,
-                }
-            })?;
+                })?;
+            validate_parser_attributes(
+                module,
+                &rows,
+                &attribute_rows,
+                &mut attributes,
+                &mut remaining,
+            )?;
             closures.push(closure);
             // Empty journals retain dependency identity without scanning every
             // unrelated declaration or allocating an unnecessary literal world.
@@ -548,6 +574,95 @@ fn charge(remaining: &mut data::DataLimits) -> Result<(), ParserRegistrationErro
             .ok_or(ParserRegistrationError::Limit(
                 "description preparation steps",
             ))?;
+    Ok(())
+}
+
+/// `parserAttr` describes a category's attribute factory. Validate its data
+/// against this module's complete category journal, without installing an
+/// attribute handler or treating the builder name as executable authority.
+/// `addParserCategory` can legitimately export a category without a companion.
+fn validate_parser_attributes(
+    module: &Name,
+    parsers: &parsers::ModuleParsers,
+    entries: &[ParserAttributeEntry],
+    attributes: &mut BTreeSet<Name>,
+    remaining: &mut data::DataLimits,
+) -> Result<(), ParserRegistrationError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut categories = BTreeMap::new();
+    for row in &parsers.entries {
+        charge(remaining)?;
+        if let parsers::ParserEntryKind::Category {
+            category,
+            declaration,
+            ..
+        } = &row.kind
+            && categories
+                .insert(category.clone(), (declaration, row.scope.is_some()))
+                .is_some()
+        {
+            return Err(owner_error(
+                module,
+                declaration,
+                "parser attribute category has multiple registrations",
+            ));
+        }
+    }
+    for entry in entries {
+        charge(remaining)?;
+        let Some(&(declaration, scoped)) = categories.get(&entry.category) else {
+            return Err(owner_error(
+                module,
+                &entry.declaration,
+                "parser attribute has no category registration in its owning module",
+            ));
+        };
+        if declaration != &entry.declaration {
+            return Err(owner_error(
+                module,
+                &entry.declaration,
+                "parser attribute reference differs from its category owner",
+            ));
+        }
+        if scoped {
+            return Err(owner_error(
+                module,
+                declaration,
+                "parser attribute requires a global category registration",
+            ));
+        }
+        // Match Name.appendAfter, including escaped string components,
+        // numeric prefixes and the original hygienic scope decoration.
+        let mut view = extract_macro_scopes(&entry.category).map_err(|_| {
+            owner_error(
+                module,
+                declaration,
+                "parser attribute category has malformed macro scopes",
+            )
+        })?;
+        view.name = match view.name.leaf_view() {
+            LeafView::Str(leaf) => Name::str(view.name.parent(), format!("{leaf}_parser")),
+            LeafView::Anonymous | LeafView::Num(_) => Name::str(view.name, "_parser"),
+        };
+        if entry.attribute != view.review() {
+            return Err(owner_error(
+                module,
+                declaration,
+                "parser attribute name differs from its category's structural suffix",
+            ));
+        }
+        if !attributes.insert(entry.attribute.clone()) {
+            return Err(owner_error(
+                module,
+                declaration,
+                "duplicate parser attribute registration",
+            ));
+        }
+    }
+    // Every matched category proceeds through the ordinary checked-owner and
+    // Category-interface validation below and becomes a projection binding.
     Ok(())
 }
 

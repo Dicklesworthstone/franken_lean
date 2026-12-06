@@ -1213,7 +1213,7 @@ impl Engine {
             } else {
                 None
             };
-            let mut grammar = grammar::SourceGrammar::for_engine_with_header(
+            let mut grammar = grammar::SourceGrammar::for_engine_with_parsers(
                 &engine,
                 source_module,
                 private_module.is_some(),
@@ -1224,12 +1224,10 @@ impl Engine {
                 grammar_header
                     .as_ref()
                     .map_or(&[], |header| header.imports.as_slice()),
+                macros.as_deref().map(|session| session.parsers()),
             )
             .map_err(|error| command_error(file, count, fln_parse::BytePos(0), error))?;
             if let Some(session) = macros.as_deref() {
-                grammar
-                    .import_artifact(session.parsers())
-                    .map_err(|error| command_error(file, count, fln_parse::BytePos(0), error))?;
                 grammar.bind_imported_macros(&session.registry());
             }
             grammar.extend_scopes(&mut scopes);

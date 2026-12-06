@@ -471,7 +471,18 @@ pub(super) fn load(
     file: &mut FileGrammar,
     module_system: bool,
 ) -> Result<BTreeSet<Name>, EngineExecutionError> {
-    let mut meta_parsers = BTreeSet::new();
+    load_with_meta(environment, file, module_system, BTreeSet::new())
+}
+
+/// The initial names are canonical category owners from the caller's verified
+/// artifact projection. They are dependency authority for native rows, never
+/// owned source exports or a substitute for complete artifact installation.
+pub(super) fn load_with_meta(
+    environment: &Environment,
+    file: &mut FileGrammar,
+    module_system: bool,
+    mut meta_parsers: BTreeSet<Name>,
+) -> Result<BTreeSet<Name>, EngineExecutionError> {
     let Some(state) = environment.extension(&name()) else {
         return Ok(meta_parsers);
     };

@@ -99,6 +99,7 @@ fn export(
         predecessor,
         private,
         public,
+        None,
         MAX_BYTES * 4,
         MAX_BYTES,
     )
@@ -145,6 +146,7 @@ fn complete_owned_parser_data_is_bound_to_both_checked_logical_views() {
                 base().environment(),
                 &private,
                 Some(&public),
+                None,
                 limits.0,
                 limits.1,
             ),
@@ -156,6 +158,7 @@ fn complete_owned_parser_data_is_bound_to_both_checked_logical_views() {
         base().environment(),
         &private,
         Some(&public),
+        None,
         data.work,
         data.bytes,
     )
@@ -392,4 +395,404 @@ fn the_structural_gate_preserves_resource_errors_and_refuses_legacy_rows() {
         Err(EngineExecutionError::NotImplemented { .. })
     ));
     assert!(!supports_artifact_journal(&descriptor(), std::iter::empty::<&[u8]>(),).unwrap());
+}
+
+fn category_base() -> Engine {
+    use fln_elab::inductive::{ConstructorSpec, InductiveSpec, inductive_declaration};
+    let family = inductive_declaration(
+        &InductiveSpec {
+            name: n("Lean.Parser.Category"),
+            level_params: Vec::new(),
+            parameters: Vec::new(),
+            indices: Vec::new(),
+            constructors: vec![ConstructorSpec {
+                name: n("mk"),
+                fields: Vec::new(),
+                result_indices: Vec::new(),
+            }],
+            result_level: fln_core::level::Level::one(),
+        },
+        Default::default(),
+    )
+    .unwrap();
+    admit(base(), &[family])
+}
+
+fn category_module() -> NativeSyntaxModule {
+    let quotation = |category: &str| {
+        super::super::super::categories::quotation(
+            &n("Owned"),
+            &n(&format!("Namespace.{category}.quot")),
+            &n(category),
+        )
+        .unwrap()
+    };
+    NativeSyntaxModule {
+        categories: BTreeMap::from([
+            (n("alphaCategory"), IdentBehavior::Symbol),
+            (n("zetaCategory"), IdentBehavior::Both),
+        ]),
+        declarations: vec![
+            Arc::new(parser(
+                "Owned",
+                "Owned.before",
+                Descr::Symbol("before%".into()),
+            )),
+            Arc::new(quotation("zetaCategory")),
+            Arc::new(parser(
+                "Owned",
+                "Owned.useZeta",
+                Descr::Cat(n("zetaCategory"), 0),
+            )),
+            Arc::new(quotation("alphaCategory")),
+        ],
+        ..NativeSyntaxModule::default()
+    }
+}
+
+fn category_candidates(base: &Environment, own: &NativeSyntaxModule) -> Vec<Declaration> {
+    let mut candidates = Vec::new();
+    for declaration in &own.declarations {
+        candidates.push(candidate(base, declaration, &BTreeSet::new()));
+        if let Some(category) = super::super::super::categories::quotation_category(declaration) {
+            candidates.push(Declaration::Defn(
+                super::super::super::categories::definition(&category, base, Default::default())
+                    .unwrap(),
+            ));
+        }
+    }
+    candidates
+}
+
+fn record_categories(environment: &Environment, own: &NativeSyntaxModule) -> Environment {
+    super::super::publish_module(environment, own, &BTreeMap::new(), true, true).unwrap()
+}
+
+#[test]
+fn category_artifacts_bind_both_companions_and_preserve_command_order() {
+    let base = category_base();
+    let own = category_module();
+    let candidates = category_candidates(base.environment(), &own);
+    let private = admit(&base, &candidates);
+    let public = admit(&base, &candidates.iter().map(header).collect::<Vec<_>>());
+    let private = record_categories(private.environment(), &own);
+    let public = record_categories(public.environment(), &own);
+    assert!(supported(&private).unwrap());
+    let data = export(&n("Owned"), base.environment(), &private, Some(&public)).unwrap();
+    assert_eq!(data.own, own);
+    assert_eq!(
+        data.own_categories,
+        vec![
+            ArtifactCategory {
+                category: n("zetaCategory"),
+                declaration: n("Lean.Parser.Category.zetaCategory"),
+                behavior: IdentBehavior::Both,
+                quotation: n("Namespace.zetaCategory.quot"),
+            },
+            ArtifactCategory {
+                category: n("alphaCategory"),
+                declaration: n("Lean.Parser.Category.alphaCategory"),
+                behavior: IdentBehavior::Symbol,
+                quotation: n("Namespace.alphaCategory.quot"),
+            },
+        ]
+    );
+    for category in &data.own_categories {
+        assert!(data.all_meta_names.contains(&category.declaration));
+        assert!(data.all_meta_names.contains(&category.quotation));
+    }
+    for (work, bytes) in [(data.work - 1, data.bytes), (data.work, data.bytes - 1)] {
+        assert!(matches!(
+            artifact_export(
+                &n("Owned"),
+                base.environment(),
+                &private,
+                Some(&public),
+                None,
+                work,
+                bytes
+            ),
+            Err(EngineExecutionError::SourceScopeLimit { .. })
+        ));
+    }
+    for remove in [1, 3] {
+        let mut missing_quotation = own.clone();
+        missing_quotation.declarations.remove(remove);
+        let bad = record_categories(admit(&base, &candidates).environment(), &missing_quotation);
+        assert!(export(&n("Owned"), base.environment(), &bad, Some(&public)).is_err());
+    }
+    let mut reordered = own.clone();
+    reordered.declarations.swap(1, 2);
+    let reordered = record_categories(admit(&base, &candidates).environment(), &reordered);
+    assert!(
+        export(&n("Owned"), base.environment(), &reordered, Some(&public)).is_err(),
+        "sorted category rows must not authorize a use before the category command"
+    );
+    let signatures: Vec<_> = candidates.iter().map(header).collect();
+    let fake_private = record_categories(admit(&base, &signatures).environment(), &own);
+    assert!(
+        export(
+            &n("Owned"),
+            base.environment(),
+            &fake_private,
+            Some(&public)
+        )
+        .is_err(),
+        "checked signatures cannot replace generated private implementations"
+    );
+    let mut wrong_public = signatures;
+    let marker = n("Lean.Parser.Category.zetaCategory");
+    for declaration in &mut wrong_public {
+        if let Declaration::Axiom(value) = declaration
+            && value.base.name == marker
+        {
+            value.base.type_ = Expr::const_(n("Nat"), Vec::new());
+        }
+    }
+    let wrong_public = record_categories(admit(&base, &wrong_public).environment(), &own);
+    assert!(
+        export(
+            &n("Owned"),
+            base.environment(),
+            &private,
+            Some(&wrong_public)
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn imported_categories_require_their_predecessor_journal_and_public_visibility() {
+    let base = category_base();
+    let own = category_module();
+    let candidates = category_candidates(base.environment(), &own);
+    let public = admit(&base, &candidates.iter().map(header).collect::<Vec<_>>());
+    let predecessor = record_categories(public.environment(), &own);
+    let imported = Engine::from_environment(predecessor.clone());
+    let declaration = parser("Consumer", "Consumer.use", Descr::Cat(n("zetaCategory"), 0));
+    let definition = candidate(&predecessor, &declaration, &BTreeSet::new());
+    let signature = header(&definition);
+    let private = record(
+        admit(&imported, &[definition.clone()]).environment(),
+        &declaration,
+        true,
+    );
+    let visible_public = record(
+        admit(&imported, &[signature.clone()]).environment(),
+        &declaration,
+        true,
+    );
+    let data = export(
+        &n("Consumer"),
+        &predecessor,
+        &private,
+        Some(&visible_public),
+    )
+    .unwrap();
+    assert!(data.own_categories.is_empty());
+    assert!(data.own.categories.is_empty());
+    assert!(
+        data.all_meta_names
+            .contains(&n("Lean.Parser.Category.zetaCategory"))
+    );
+    let hidden_public = record(admit(&base, &[signature]).environment(), &declaration, true);
+    assert!(export(&n("Consumer"), &predecessor, &private, Some(&hidden_public)).is_err());
+    let unproven = record(
+        admit(&public, &[definition]).environment(),
+        &declaration,
+        true,
+    );
+    assert!(
+        export(&n("Consumer"), public.environment(), &unproven, None).is_err(),
+        "a category marker signature is not imported parser registration provenance"
+    );
+}
+
+#[test]
+fn physical_category_projection_binds_the_checked_predecessor_and_public_import() {
+    use fln_parse::extensions::{ImportedSyntaxEntry, ImportedSyntaxModule};
+
+    let base = category_base();
+    let producer = category_module();
+    let candidates = category_candidates(base.environment(), &producer);
+    // Physical imports retain their checked public interfaces and registered
+    // parser projection, but do not invent a native source grammar journal.
+    let imported = admit(&base, &candidates.iter().map(header).collect::<Vec<_>>());
+    let declaration = parser("Consumer", "Consumer.use", Descr::Cat(n("zetaCategory"), 0));
+    let definition = candidate(imported.environment(), &declaration, &BTreeSet::new());
+    let signature = header(&definition);
+    let private = record(
+        admit(&imported, &[definition]).environment(),
+        &declaration,
+        true,
+    );
+    let public = record(
+        admit(&imported, &[signature.clone()]).environment(),
+        &declaration,
+        true,
+    );
+    let owner = n("Lean.Parser.Category.zetaCategory");
+    let projection = ImportedSyntaxModule {
+        entries: vec![ImportedSyntaxEntry::Category {
+            scope: None,
+            category: n("zetaCategory"),
+            declaration: owner.clone(),
+            behavior: IdentBehavior::Both,
+        }],
+    };
+    let capture =
+        |projection: &ImportedSyntaxModule, predecessor: &Environment, public: &Environment| {
+            artifact_export(
+                &n("Consumer"),
+                predecessor,
+                &private,
+                Some(public),
+                Some(projection),
+                MAX_BYTES * 4,
+                MAX_BYTES,
+            )
+        };
+    let data = capture(&projection, imported.environment(), &public).unwrap();
+    assert_eq!(data.own, module(&declaration));
+    assert!(data.own_categories.is_empty());
+    assert!(data.imported_descriptions.is_empty());
+    assert_eq!(
+        data.all_meta_names,
+        BTreeSet::from([owner, declaration.decl.clone()])
+    );
+    assert!(
+        export(
+            &n("Consumer"),
+            imported.environment(),
+            &private,
+            Some(&public)
+        )
+        .is_err(),
+        "a checked marker interface alone grants no physical registration provenance"
+    );
+    assert!(
+        capture(&projection, base.environment(), &public).is_err(),
+        "the receipt projection must bind to this exact predecessor"
+    );
+    let hidden = record(admit(&base, &[signature]).environment(), &declaration, true);
+    assert!(
+        capture(&projection, imported.environment(), &hidden).is_err(),
+        "a private physical category import cannot enter a public parser interface"
+    );
+
+    let mut wrong_owner = projection.clone();
+    let ImportedSyntaxEntry::Category { declaration, .. } = &mut wrong_owner.entries[0] else {
+        panic!()
+    };
+    *declaration = n("Lean.Parser.Category.alphaCategory");
+    assert!(capture(&wrong_owner, imported.environment(), &public).is_err());
+    let mut scoped = projection.clone();
+    let ImportedSyntaxEntry::Category { scope, .. } = &mut scoped.entries[0] else {
+        panic!()
+    };
+    *scope = Some(n("Hidden"));
+    assert!(capture(&scoped, imported.environment(), &public).is_err());
+    let mut duplicate = projection.clone();
+    duplicate.entries.extend(projection.entries.clone());
+    assert!(capture(&duplicate, imported.environment(), &public).is_err());
+}
+
+#[test]
+fn category_seeding_preserves_receipt_requirement_row_order_and_parser_conflicts() {
+    use crate::source_check::grammar::SourceGrammar;
+    use fln_parse::extensions::{ImportedSyntaxEntry, ImportedSyntaxModule};
+
+    let base = category_base();
+    let producer = category_module();
+    let mut physical = parser(
+        "Physical",
+        "Physical.atom",
+        Descr::Symbol("physicalAtom%".into()),
+    );
+    physical.category = Some(n("zetaCategory"));
+    let native = NativeSyntaxModule {
+        declarations: vec![
+            Arc::new(parser(
+                "Consumer",
+                "Consumer.use",
+                Descr::Cat(n("zetaCategory"), 0),
+            )),
+            Arc::new(parser(
+                "Consumer",
+                "Consumer.shared",
+                Descr::Symbol("sharedHead%".into()),
+            )),
+        ],
+        ..NativeSyntaxModule::default()
+    };
+    let mut conflict = parser(
+        "Physical",
+        "Physical.conflict",
+        Descr::Symbol("sharedHead%".into()),
+    );
+    let Descr::Node { prec, .. } = &mut conflict.descr else {
+        panic!()
+    };
+    *prec = 1;
+    let mut definitions = category_candidates(base.environment(), &producer);
+    for declaration in native
+        .declarations
+        .iter()
+        .map(Arc::as_ref)
+        .chain([&physical, &conflict])
+    {
+        definitions.push(candidate(base.environment(), declaration, &BTreeSet::new()));
+    }
+    let checked = admit(&base, &definitions);
+    let checked = Engine::from_environment(record_categories(checked.environment(), &native));
+    let projection = ImportedSyntaxModule {
+        entries: vec![
+            ImportedSyntaxEntry::Category {
+                scope: None,
+                category: n("zetaCategory"),
+                declaration: n("Lean.Parser.Category.zetaCategory"),
+                behavior: IdentBehavior::Both,
+            },
+            ImportedSyntaxEntry::Parser(Arc::new(physical)),
+        ],
+    };
+    let restore = |projection| {
+        SourceGrammar::for_engine_with_parsers(
+            &checked,
+            Some(&n("Next")),
+            true,
+            true,
+            &[],
+            projection,
+        )
+    };
+    assert!(
+        restore(None).is_err(),
+        "checked constants do not replace an imported category receipt"
+    );
+    assert!(restore(Some(&ImportedSyntaxModule::default())).is_err());
+    assert!(
+        restore(Some(&projection)).is_ok(),
+        "the complete physical receipt supplies the native parser's prerequisite"
+    );
+    let mut out_of_order = projection.clone();
+    out_of_order.entries.swap(0, 1);
+    assert!(
+        restore(Some(&out_of_order)).is_err(),
+        "category seeding cannot repair an invalid physical row order"
+    );
+    let mut duplicate = projection.clone();
+    duplicate.entries.push(projection.entries[1].clone());
+    assert!(
+        restore(Some(&duplicate)).is_err(),
+        "the complete projection still rejects duplicate parsers"
+    );
+    let mut overlap = projection;
+    overlap
+        .entries
+        .push(ImportedSyntaxEntry::Parser(Arc::new(conflict)));
+    assert!(
+        restore(Some(&overlap)).is_err(),
+        "native/artifact shared-head conflicts are checked after source replay"
+    );
 }

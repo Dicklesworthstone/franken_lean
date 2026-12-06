@@ -5,15 +5,18 @@
 //! hash-map traversal and are global even for a scoped parser registration.
 //! Unclassified aliases refuse the artifact rather than inventing registrations.
 use super::*;
+use crate::source_check::grammar::ArtifactCategory;
 use fln_core::name::LeafView;
 use fln_olean::ir::IrDecl;
-use fln_olean::source_extensions::parsers::{ParserEntry, ParserEntryKind};
-use fln_parse::extensions::{Descr, NativeSyntaxModule, SyntaxDecl};
+use fln_olean::source_extensions::ParserAttributeEntry;
+use fln_olean::source_extensions::parsers::{LeadingIdentBehavior, ParserEntry, ParserEntryKind};
+use fln_parse::extensions::{Descr, IdentBehavior, NativeSyntaxModule, SyntaxDecl};
 
 const MAX_DEPTH: usize = 64;
 
 pub(super) struct ParserArtifacts {
     entries: Vec<ParserEntry>,
+    attributes: Vec<ParserAttributeEntry>,
     meta: Vec<Name>,
     signatures: Vec<CompilerSignature>,
     declarations: Vec<IrDecl>,
@@ -23,6 +26,9 @@ pub(super) struct ParserArtifacts {
 impl ParserArtifacts {
     pub fn install(&self, metadata: &mut SourceMetadata, private: bool) {
         metadata.parsers.extend(self.entries.iter().cloned());
+        metadata
+            .parser_attributes
+            .extend(self.attributes.iter().cloned());
         metadata.meta.extend(self.meta.iter().cloned());
         if private {
             metadata.decl_meta.extend(self.meta.iter().cloned());
@@ -53,6 +59,7 @@ pub(super) fn capture(
     base: &Environment,
     private: &Environment,
     public: Option<&Environment>,
+    physical_categories: Option<&fln_parse::extensions::ImportedSyntaxModule>,
     meter: &mut Meter,
 ) -> Result<ParserArtifacts, SourceModuleCheckError> {
     let data = crate::source_check::grammar::artifact_export(
@@ -60,16 +67,28 @@ pub(super) fn capture(
         base,
         private,
         public,
+        physical_categories,
         meter.limits.max_work.saturating_sub(meter.work),
         meter.limits.max_extension_bytes.saturating_sub(meter.bytes),
     )
     .map_err(|cause| error(name, cause))?;
     meter.work(data.work)?;
     meter.bytes(data.bytes)?;
-    let entries = registrations(name, &data.own, &data.imported_descriptions, meter)?;
-    let producers = code_producers(name, &data.own, &data.imported_descriptions, meter)?;
+    let entries = registrations(
+        name,
+        &data.own,
+        &data.own_categories,
+        &data.imported_descriptions,
+        meter,
+    )?;
+    let attributes = category_attributes(name, &data.own_categories, meter)?;
+    let mut producers = code_producers(name, &data.own, &data.imported_descriptions, meter)?;
+    for category in &data.own_categories {
+        meter.work(1)?;
+        producers.insert(category.declaration.clone());
+    }
     reject_executable_overrides(name, private, &producers, meter)?;
-    let declarations = if data.own.declarations.is_empty() {
+    let declarations = if data.own.declarations.is_empty() && data.own_categories.is_empty() {
         Vec::new()
     } else {
         let defaults = crate::source_check::grammar::ParserIrLimits::default();
@@ -98,6 +117,11 @@ pub(super) fn capture(
         .declarations
         .iter()
         .map(|declaration| declaration.decl.clone())
+        .chain(
+            data.own_categories
+                .iter()
+                .map(|category| category.declaration.clone()),
+        )
         .collect();
     meta.sort_by(Name::quick_cmp);
     let signatures = declarations
@@ -106,11 +130,42 @@ pub(super) fn capture(
         .collect();
     Ok(ParserArtifacts {
         entries,
+        attributes,
         meta,
         signatures,
         declarations,
         all_meta_names: data.all_meta_names,
     })
+}
+
+/// `registerParserCategory` registers the category's parser attribute separately
+/// from its parser-extension entry. Only exact source category receipts confer
+/// that authority; a generic category entry need not have an attribute builder.
+fn category_attributes(
+    module: &Name,
+    categories: &[ArtifactCategory],
+    meter: &mut Meter,
+) -> Result<Vec<ParserAttributeEntry>, SourceModuleCheckError> {
+    let mut attributes = Vec::new();
+    for category in categories {
+        meter.work(1)?;
+        let LeafView::Str(leaf) = category.category.leaf_view() else {
+            return Err(unsupported(
+                module,
+                "source category lacks an attribute name",
+            ));
+        };
+        let attribute = Name::str(category.category.parent(), format!("{leaf}_parser"));
+        for entry in [&attribute, &category.category, &category.declaration] {
+            meter.bytes(entry.to_canonical_bytes().len())?;
+        }
+        attributes.push(ParserAttributeEntry {
+            attribute,
+            category: category.category.clone(),
+            declaration: category.declaration.clone(),
+        });
+    }
+    Ok(attributes)
 }
 
 /// Inlining a saved alias description is valid only while its actual executable
@@ -523,6 +578,7 @@ fn ordered_kinds(
 fn registrations(
     module: &Name,
     own: &NativeSyntaxModule,
+    categories: &[ArtifactCategory],
     imported: &BTreeMap<Name, SyntaxDecl>,
     meter: &mut Meter,
 ) -> Result<Vec<ParserEntry>, SourceModuleCheckError> {
@@ -546,7 +602,30 @@ fn registrations(
         meter,
     };
     let mut entries = Vec::new();
+    let mut categories = categories.iter().peekable();
     for declaration in &own.declarations {
+        // The category command installs its dispatch table before registering
+        // its generated quotation parser. Interleaving these entries preserves
+        // the original command order even when categories sort differently.
+        if categories
+            .peek()
+            .is_some_and(|category| category.quotation == declaration.decl)
+        {
+            let category = categories.next().expect("the category was just inspected");
+            collector.meter.work(1)?;
+            entries.push(ParserEntry {
+                scope: None,
+                kind: ParserEntryKind::Category {
+                    category: category.category.clone(),
+                    declaration: category.declaration.clone(),
+                    behavior: match category.behavior {
+                        IdentBehavior::Default => LeadingIdentBehavior::Default,
+                        IdentBehavior::Symbol => LeadingIdentBehavior::Symbol,
+                        IdentBehavior::Both => LeadingIdentBehavior::Both,
+                    },
+                },
+            });
+        }
         let Some(category) = &declaration.category else {
             continue; // Syntax abbreviations are meta definitions, not registrations.
         };
@@ -575,8 +654,16 @@ fn registrations(
             },
         });
     }
+    if categories.next().is_some() {
+        return Err(unsupported(
+            module,
+            "source category lacks its ordered quotation registration",
+        ));
+    }
     Ok(entries)
 }
 
+#[cfg(test)]
+mod category_source_tests;
 #[cfg(test)]
 mod tests;

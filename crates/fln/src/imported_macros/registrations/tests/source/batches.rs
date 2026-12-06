@@ -1130,6 +1130,109 @@ fn mixed_source_rules_extend_imported_kinds_with_registration_and_clause_fallbac
 }
 
 #[test]
+fn authored_throw_skips_its_native_registration_before_imported_vm_fallback() {
+    use fln_parse::extensions::{FileGrammar, MacroBuiltin, with_grammar};
+
+    let (engine, registry) = artifact_fixture();
+    let before = engine.logical_root(&KVMap::new());
+    let mut grammar = FileGrammar::new(false, &[], Some(name("Main")))
+        .unwrap()
+        .own_syntax_only();
+    registry.bind_source_grammar(&mut grammar);
+    let command = with_grammar(&grammar.grammar(), || {
+        fln_parse::parse_source_command(
+            b"macro_rules | `(7 + $rhs) => Macro.throwUnsupported | `($lhs + $rhs) => `(999)",
+        )
+    })
+    .unwrap();
+    // This cell isolates the template/VM dispatcher boundary. The explicit
+    // parser callback grants no checked declaration authority: this fixture's
+    // Macro alias is deliberately synthetic. Real Prelude primitive identity
+    // and lexical resolution are tested in source_parser_descr_auxiliaries.
+    grammar
+        .declare_with_macro_builtins(command.syntax(), &|symbol| {
+            (*symbol == name("Macro.throwUnsupported")).then_some(MacroBuiltin::ThrowUnsupported)
+        })
+        .unwrap();
+    let mixed = registry
+        .with_source_templates(&grammar.active_template_snapshot().unwrap(), &name("Main"))
+        .unwrap();
+    let bytes = b"def result : Nat := 7 + 11";
+    let source = SourceText::from_utf8(bytes).unwrap();
+    let parsed = with_grammar(&grammar.grammar(), || {
+        fln_parse::parse_source_command(bytes)
+    })
+    .unwrap();
+    let mut pending = vec![parsed.syntax()];
+    let input = loop {
+        let node = pending.pop().expect("the parsed addition is present");
+        if node.kind() == Some(&name("term_+_")) {
+            break node.clone();
+        }
+        if let Syntax::Node { args, .. } = node {
+            pending.extend(args.iter().rev());
+        }
+    };
+    let Syntax::Node { args, .. } = &input else {
+        unreachable!("the addition is a syntax node");
+    };
+    let expected = args[2].clone();
+    let initial = MacroState {
+        macro_scope: 17,
+        trace_messages: vec![(name("beforeFallback"), "retained trace".into())],
+        expanded_macro_declarations: vec![name("Previous.macro")],
+    };
+    let run =
+        |limits| mixed.expand_root(&input, &source, &context(), initial.clone(), limits, None);
+    let limited = run(MacroDispatchLimits {
+        max_attempts: 2,
+        ..MacroDispatchLimits::default()
+    });
+    assert!(
+        matches!(limited.outcome, Outcome::Inconclusive(_)),
+        "{limited:?}"
+    );
+    assert_eq!(limited.attempts.len(), 2);
+    assert_eq!(limited.attempts[1].declaration, name("SourceLibrary.skip"));
+    assert!(limited.attempts[0].vm_usage.is_none());
+    assert!(limited.attempts[1].vm_usage.is_some());
+
+    let report = run(MacroDispatchLimits::default());
+    let Outcome::Complete(Ok(RegisteredExpansion::Expanded {
+        declaration,
+        syntax,
+        state,
+        ..
+    })) = &report.outcome
+    else {
+        panic!("{report:?}");
+    };
+    assert_eq!(*declaration, name("SourceLibrary.right"));
+    assert_eq!(
+        *syntax, expected,
+        "the second native clause must not return 999"
+    );
+    assert_eq!(report.attempts.len(), 3);
+    assert_eq!(
+        report.attempts[0].native_functions,
+        vec!["source-template:quoted"]
+    );
+    assert_eq!(report.attempts[1].declaration, name("SourceLibrary.skip"));
+    assert_eq!(report.attempts[2].declaration, name("SourceLibrary.right"));
+    assert!(report.attempts[2].vm_usage.is_some());
+    assert_eq!(
+        state.macro_scope, 20,
+        "each attempted registration gets one scope"
+    );
+    assert_eq!(state.trace_messages, initial.trace_messages);
+    assert_eq!(
+        state.expanded_macro_declarations,
+        vec![name("SourceLibrary.right"), name("Previous.macro")]
+    );
+    assert_eq!(engine.logical_root(&KVMap::new()), before);
+}
+
+#[test]
 fn mixed_same_kind_scopes_follow_activation_and_registration_chronology() {
     let (engine, registry) = artifact_fixture();
     let source = b"macro_rules | `(7 + 11) => `(23)\n\

@@ -26,6 +26,9 @@ use std::sync::OnceLock;
 #[path = "../imported_macros/registrations/parsers.rs"]
 mod macro_bindings;
 
+#[path = "parser_attribute_tests.rs"]
+mod parser_attribute_tests;
+
 fn c(symbol: &str) -> Expr {
     Expr::const_(name(symbol), vec![])
 }
@@ -428,11 +431,15 @@ fn imported_data_function_retains_the_callers_legitimate_argument_world() {
 }
 
 fn category_journal(declaration: &str) -> Vec<OpaqueExtensionBlock> {
+    category_journal_for(&name("userCategory"), &name(declaration))
+}
+
+fn category_journal_for(category: &Name, declaration: &Name) -> Vec<OpaqueExtensionBlock> {
     let mut pointers: Vec<_> = (0..wire::PARSER_CATEGORY_POINTERS)
         .map(|_| Obj::mk_nat(0))
         .collect();
-    pointers[wire::PARSER_CATEGORY_CAT_NAME] = inject_name(&name("userCategory"));
-    pointers[wire::PARSER_CATEGORY_DECL_NAME] = inject_name(&name(declaration));
+    pointers[wire::PARSER_CATEGORY_CAT_NAME] = inject_name(category);
+    pointers[wire::PARSER_CATEGORY_DECL_NAME] = inject_name(declaration);
     let mut scalars = vec![0; wire::PARSER_CATEGORY_SCALAR_BYTES];
     scalars[wire::PARSER_CATEGORY_BEHAVIOR_SCALAR] = wire::PARSER_IDENT_DEFAULT;
     let row = Obj::mk_ctor(wire::PARSER_ENTRY_CATEGORY, pointers, &scalars);
@@ -448,25 +455,7 @@ fn category_journal(declaration: &str) -> Vec<OpaqueExtensionBlock> {
 
 #[test]
 fn category_rows_require_the_checked_category_marker_type() {
-    use fln_elab::inductive::{ConstructorSpec, InductiveSpec, inductive_declaration};
-    use fln_elab::records::RecordBudget;
-    let family = inductive_declaration(
-        &InductiveSpec {
-            name: name("Lean.Parser.Category"),
-            level_params: vec![],
-            parameters: vec![],
-            indices: vec![],
-            constructors: vec![ConstructorSpec {
-                name: name("mk"),
-                fields: vec![],
-                result_indices: vec![],
-            }],
-            result_level: Level::one(),
-        },
-        RecordBudget::default(),
-    )
-    .unwrap();
-    let family = checked("CategoryBase", &flatten(family), &[]);
+    let family = category_family();
     let good = checked(
         "Good",
         &[definition(
@@ -527,6 +516,28 @@ fn category_rows_require_the_checked_category_marker_type() {
             ..
         })
     ));
+}
+
+fn category_family() -> CheckedOleanModule {
+    use fln_elab::inductive::{ConstructorSpec, InductiveSpec, inductive_declaration};
+    use fln_elab::records::RecordBudget;
+    let family = inductive_declaration(
+        &InductiveSpec {
+            name: name("Lean.Parser.Category"),
+            level_params: vec![],
+            parameters: vec![],
+            indices: vec![],
+            constructors: vec![ConstructorSpec {
+                name: name("mk"),
+                fields: vec![],
+                result_indices: vec![],
+            }],
+            result_level: Level::one(),
+        },
+        RecordBudget::default(),
+    )
+    .unwrap();
+    checked("CategoryBase", &flatten(family), &[])
 }
 
 #[test]
