@@ -2350,6 +2350,10 @@ pub enum InductiveFault {
         parameter: usize,
         fault: Box<InferenceFault>,
     },
+    /// Reducing a recursive field's telescope faulted.
+    TelescopeWhnf {
+        fault: Box<WhnfFault>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2377,8 +2381,8 @@ pub enum InductiveStop {
         parameter: usize,
         stop: Box<InferenceStop>,
     },
-    /// Reducing an inductive family's telescope hit an inconclusive WHNF stop
-    /// that must propagate (e.g., on-demand theorem hydration).
+    /// Reducing a family or recursive-field telescope hit an inconclusive
+    /// WHNF stop that must propagate (e.g., on-demand theorem hydration).
     TelescopeWhnf {
         stop: Box<WhnfStop>,
     },

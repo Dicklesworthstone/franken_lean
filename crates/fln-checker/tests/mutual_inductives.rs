@@ -414,6 +414,93 @@ fn function_valued_mutual_children_preserve_their_dependent_argument_telescopes(
     accepts(&fixture(true, false, true, 3, Mutation::None));
     accepts(&fixture(true, true, true, 2, Mutation::None));
 }
+
+/// Wrap only the two recursive fields, wherever their original types occur in
+/// the constructor, minor, or rule. The independently written IH and recursive
+/// call keep the same dependent argument telescope.
+fn beta_function_children(term: &Expr) -> Expr {
+    match term.node() {
+        ExprNode::ForallE {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        }
+        | ExprNode::Lam {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } => {
+            let mut domain = beta_function_children(binder_type);
+            if binder_name == &fixtures::name("children0")
+                || binder_name == &fixtures::name("children1")
+            {
+                domain = Expr::app(
+                    Expr::lam(
+                        fixtures::name("field_alias"),
+                        Expr::sort(Level::succ(Level::param(fixtures::name("u"))).unwrap()),
+                        Expr::bvar(0).unwrap(),
+                        BinderInfo::Default,
+                    ),
+                    domain,
+                );
+            }
+            let body = beta_function_children(body);
+            if matches!(term.node(), ExprNode::Lam { .. }) {
+                Expr::lam(binder_name.clone(), domain, body, *binder_info)
+            } else {
+                Expr::forall_e(binder_name.clone(), domain, body, *binder_info)
+            }
+        }
+        ExprNode::App { f, a } => Expr::app(beta_function_children(f), beta_function_children(a)),
+        _ => term.clone(),
+    }
+}
+
+fn reduced_function_children_fixture(mutation: Mutation) -> Fixture {
+    let mut f = fixture(true, false, true, 2, mutation);
+    for constructor in &mut f.ctors {
+        constructor.ty = beta_function_children(&constructor.ty);
+    }
+    for recursor in &mut f.recs {
+        recursor.ty = beta_function_children(&recursor.ty);
+        for rule in &mut recursor.rules {
+            rule.rhs = beta_function_children(&rule.rhs);
+        }
+    }
+    // The pin's KR-607 flag inspects the written field head; its recursor
+    // still takes the function-valued IH exposed by WHNF (KR-605/801).
+    f.reflexive = false;
+    f
+}
+
+#[test]
+fn reduced_mutual_function_fields_keep_written_reflexivity_and_positivity() {
+    accepts(&reduced_function_children_fixture(Mutation::None));
+
+    let mut forged = reduced_function_children_fixture(Mutation::None);
+    forged.reflexive = true;
+    let result = verdict(&rows(&forged));
+    assert!(
+        matches!(
+            result,
+            InductiveVerdict::Rejected(InductiveRejection::ConstructorShape { .. })
+        ),
+        "forged reflexivity: {result:?}"
+    );
+
+    let negative = reduced_function_children_fixture(Mutation::NegativeCrossFamily);
+    let result = verdict(&rows(&negative));
+    assert!(
+        matches!(
+            result,
+            InductiveVerdict::Rejected(InductiveRejection::ConstructorShape { .. })
+        ),
+        "hidden negative cross-family occurrence: {result:?}"
+    );
+}
+
 #[test]
 fn decoded_row_order_cannot_change_the_declared_mutual_order() {
     let rs = rows(&fixture(true, true, true, 2, Mutation::None));
