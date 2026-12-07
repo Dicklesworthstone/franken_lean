@@ -13,17 +13,36 @@
 
 #![forbid(unsafe_code)]
 
+pub mod capability;
+pub mod orchestration;
+pub mod snapshot;
+
 use std::fmt;
 
 use fln_core::expr::Expr;
 use fln_core::name::Name;
+
+pub use capability::{
+    CapabilityScope, CapabilityToken, Caveat, ConsensusPolicy, EnvoyDispatcher, HandlerOutput,
+    MacaroonSecret, ResolvedCapability, RobotToolResult, ToolProvenance, WriteToolAction,
+    WriteToolRequest,
+};
+pub use orchestration::{
+    AgentAssignment, KernelProposalVerdict, MissionCoordinator, MissionDeclState,
+    MissionExecutionResult, PatchProposal, compute_env_root,
+};
+pub use snapshot::{
+    McpError, McpInconclusive, McpLimits, SNAPSHOT_CODEC_VERSION, SNAPSHOT_WIRE_MAGIC,
+    SnapshotEnvelope, SnapshotStore, StoredSnapshot, decode_snapshot, decode_snapshot_envelope,
+    encode_snapshot, encode_snapshot_envelope,
+};
 
 // ---------------------------------------------------------------------------
 // §16.3 — MCP tool definitions
 // ---------------------------------------------------------------------------
 
 /// An MCP tool identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum McpTool {
     /// Inspect the current goal state.
     GoalState,
@@ -51,7 +70,7 @@ pub enum McpTool {
 ///
 /// Schema-registered and canonically serialized; O(1) fork from a Lantern
 /// session handle.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofStateSnapshot {
     /// Unique snapshot identifier.
     pub snapshot_id: u64,
@@ -64,7 +83,7 @@ pub struct ProofStateSnapshot {
 }
 
 /// A single goal in a proof state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Goal {
     /// Goal index (0-based).
     pub index: u32,
@@ -77,7 +96,7 @@ pub struct Goal {
 }
 
 /// A hypothesis in a goal's local context.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hypothesis {
     /// Hypothesis name.
     pub name: Name,
@@ -92,7 +111,7 @@ pub struct Hypothesis {
 // ---------------------------------------------------------------------------
 
 /// Budget parameters for tool execution.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolBudget {
     /// Maximum wall-clock time in milliseconds.
     pub wall_ms: u64,
@@ -113,7 +132,7 @@ impl Default for ToolBudget {
 }
 
 /// A tool request envelope.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolRequest {
     /// Which tool to invoke.
     pub tool: McpTool,
@@ -135,7 +154,7 @@ pub enum DataGrade {
 }
 
 /// A tool response envelope.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolResponse {
     /// Which tool produced this response.
     pub tool: McpTool,
@@ -148,7 +167,7 @@ pub struct ToolResponse {
 }
 
 /// Resource consumption facts for a tool invocation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceFacts {
     /// Wall-clock time used (milliseconds).
     pub wall_ms: u64,
@@ -163,7 +182,7 @@ pub struct ResourceFacts {
 // ---------------------------------------------------------------------------
 
 /// A mission receipt from multi-agent orchestration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissionReceipt {
     /// Mission identifier.
     pub mission_id: String,
@@ -176,7 +195,7 @@ pub struct MissionReceipt {
 }
 
 /// Record of a single agent's contribution.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentRecord {
     /// Agent identifier.
     pub agent_id: String,
