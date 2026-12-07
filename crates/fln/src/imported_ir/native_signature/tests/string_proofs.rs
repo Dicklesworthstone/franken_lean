@@ -323,6 +323,7 @@ fn pinned_string_artifacts_agree_with_native_and_boxed_proof_telescopes() {
         "Init/Data/String/Bootstrap.ir",
         "Init/Data/String/PosRaw.ir",
         "Init/Data/String/Basic.ir",
+        "Init/Data/String/Pattern/Basic.ir",
     ] {
         let module = crate::decode_ir_artifact(
             &std::fs::read(library.join(file)).unwrap(),
@@ -330,7 +331,7 @@ fn pinned_string_artifacts_agree_with_native_and_boxed_proof_telescopes() {
         )
         .unwrap();
         for declaration in &module.decls {
-            for target in targets() {
+            for target in targets().chain(["String.Slice.Pattern.Internal.memcmpStr"]) {
                 let native = name(target);
                 let row = crate::imported_ir::native_row(&native).unwrap();
                 if declaration.name() == &native {
@@ -351,7 +352,7 @@ fn pinned_string_artifacts_agree_with_native_and_boxed_proof_telescopes() {
             }
         }
     }
-    for target in targets() {
+    for target in targets().chain(["String.Slice.Pattern.Internal.memcmpStr"]) {
         for expected in [name(target), Name::str(name(target), "_boxed")] {
             assert!(
                 found.contains(&expected),

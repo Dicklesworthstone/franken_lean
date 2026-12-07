@@ -119,9 +119,9 @@ impl BoxedNative {
         if let Some(signature) = string_proofs::signature(row)? {
             return Ok(Some(Self {
                 erased_prefix: 0,
-                erased_suffix: 1,
+                erased_suffix: signature.proof_suffix,
                 world_suffix: false,
-                parameters: &[IrType::Object, IrType::TObject],
+                parameters: signature.parameters,
                 result: signature.result,
                 exact_borrowed: Some(signature.borrowed),
             }));

@@ -94,6 +94,20 @@ jobs:
           test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
           printf 'FLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\n' \
             "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+      - name: Verify native slice equality and erased proof closures
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p fln --lib native_signature::tests::string_memcmp:: \
+            -- --nocapture --test-threads=1 --skip live_pinned_slice_equality_and_partial_memcmp_match_reference \
+            2>&1 | tee target/imported-ir-reference/string-memcmp.log
+          cargo test --locked -p fln --lib native_signature::tests::string_proofs:: \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/string-proofs.log
+          scripts/extract/census_materialize.sh
+          cargo test --locked -p fln --lib live_pinned_slice_equality_and_partial_memcmp_match_reference \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/string-slice-reference.log
       - name: Check native Thunk linkage against real pinned IR
         shell: bash
         run: |
