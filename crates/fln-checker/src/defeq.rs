@@ -316,6 +316,12 @@ pub enum DefEqMismatch {
         left: DefEqLocation,
         right: DefEqLocation,
     },
+    /// A rigid type former (`Sort`, `Forall`, or a saturated registered
+    /// inductive family) and a neutral term headed by a non-let local variable.
+    RigidTypeVar {
+        left: DefEqLocation,
+        right: DefEqLocation,
+    },
     SortLevels {
         left: DefEqLocation,
         right: DefEqLocation,
@@ -1848,6 +1854,32 @@ fn compare_pair(
                     left: left_reference.location(),
                     right: right_reference.location(),
                 }));
+            }
+            if !injective {
+                let left_sat_ind = matches!(
+                    control.spines.get(&left_reference),
+                    Some(spine::Demand::Inductive { remaining: 0, .. })
+                );
+                let right_sat_ind = matches!(
+                    control.spines.get(&right_reference),
+                    Some(spine::Demand::Inductive { remaining: 0, .. })
+                );
+                if (left_sat_ind
+                    && has_rigid_var_head(right_reference, sources, context, control, cancelled)?)
+                    || (right_sat_ind
+                        && has_rigid_var_head(
+                            left_reference,
+                            sources,
+                            context,
+                            control,
+                            cancelled,
+                        )?)
+                {
+                    return Ok(PairAction::NotEqual(DefEqMismatch::RigidTypeVar {
+                        left: left_reference.location(),
+                        right: right_reference.location(),
+                    }));
+                }
             }
             Ok(PairAction::Push2 {
                 first: (
@@ -3426,6 +3458,44 @@ fn unit_like_argument_matches(
     Ok(true)
 }
 
+fn has_rigid_var_head(
+    reference: DefEqTerm,
+    sources: TermSources<'_>,
+    context: &WhnfContext,
+    control: &mut SlowControl,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<bool, SlowHalt> {
+    let mut current = reference;
+    loop {
+        control.comparison(cancelled)?;
+        let term = sources.source(current)?;
+        let node =
+            term.node(current.root)
+                .ok_or(SlowHalt::Fault(DefEqFault::MissingExpression {
+                    location: current.location(),
+                }))?;
+        match node {
+            ExprNode::Apply { function, .. } => {
+                current = child(current, *function)?;
+            }
+            ExprNode::Metadata { expression, .. } => {
+                current = child(current, *expression)?;
+            }
+            ExprNode::Free { name } => {
+                for binding in context.free_bindings() {
+                    control.comparison(cancelled)?;
+                    if binding.name() == name {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            ExprNode::Bound { .. } => return Ok(true),
+            _ => return Ok(false),
+        }
+    }
+}
+
 /// Recover a fully applied inductive head from the metered spine classification.
 /// Its cached constant node belongs to the same immutable arena as the spine.
 fn saturated_inductive_head(
@@ -4662,18 +4732,31 @@ fn run_slow_eta_inductive_phase(
     // A negative answer from a child compared by congruence does
     // not decide its parents: their function might erase it.
     if !decomposed {
-        let mut head = |reference| {
-            saturated_inductive_head(
-                reference,
-                TermSources::new(left, right, generated),
-                context,
-                control,
-                cancelled,
-            )
+        let sources = TermSources::new(left, right, generated);
+        let left_head = match need.left_class {
+            ExpressionClass::Apply | ExpressionClass::Constant => {
+                saturated_inductive_head(left_reference, sources, context, control, cancelled)?
+            }
+            _ => None,
         };
+        let right_head = match need.right_class {
+            ExpressionClass::Apply | ExpressionClass::Constant => {
+                saturated_inductive_head(right_reference, sources, context, control, cancelled)?
+            }
+            _ => None,
+        };
+        let left_rigid_type = matches!(
+            need.left_class,
+            ExpressionClass::Sort | ExpressionClass::Forall
+        ) || left_head.is_some();
+        let right_rigid_type = matches!(
+            need.right_class,
+            ExpressionClass::Sort | ExpressionClass::Forall
+        ) || right_head.is_some();
+
         let mismatch = match (need.left_class, need.right_class) {
             (ExpressionClass::Forall, ExpressionClass::Apply | ExpressionClass::Constant)
-                if head(right_reference)?.is_some() =>
+                if right_head.is_some() =>
             {
                 Some(DefEqMismatch::ForallInductive {
                     left: left_reference.location(),
@@ -4681,7 +4764,7 @@ fn run_slow_eta_inductive_phase(
                 })
             }
             (ExpressionClass::Apply | ExpressionClass::Constant, ExpressionClass::Forall)
-                if head(left_reference)?.is_some() =>
+                if left_head.is_some() =>
             {
                 Some(DefEqMismatch::ForallInductive {
                     left: left_reference.location(),
@@ -4689,7 +4772,7 @@ fn run_slow_eta_inductive_phase(
                 })
             }
             (ExpressionClass::Sort, ExpressionClass::Apply | ExpressionClass::Constant)
-                if head(right_reference)?.is_some() =>
+                if right_head.is_some() =>
             {
                 Some(DefEqMismatch::SortInductive {
                     left: left_reference.location(),
@@ -4697,7 +4780,7 @@ fn run_slow_eta_inductive_phase(
                 })
             }
             (ExpressionClass::Apply | ExpressionClass::Constant, ExpressionClass::Sort)
-                if head(left_reference)?.is_some() =>
+                if left_head.is_some() =>
             {
                 Some(DefEqMismatch::SortInductive {
                     left: left_reference.location(),
@@ -4707,13 +4790,28 @@ fn run_slow_eta_inductive_phase(
             (
                 ExpressionClass::Apply | ExpressionClass::Constant,
                 ExpressionClass::Apply | ExpressionClass::Constant,
-            ) => match (head(left_reference)?, head(right_reference)?) {
-                (Some(a), Some(b)) if a != b => Some(DefEqMismatch::InductiveHeads {
+            ) if matches!((&left_head, &right_head), (Some(a), Some(b)) if a != b) => {
+                Some(DefEqMismatch::InductiveHeads {
                     left: left_reference.location(),
                     right: right_reference.location(),
-                }),
-                _ => None,
-            },
+                })
+            }
+            _ if left_rigid_type
+                && has_rigid_var_head(right_reference, sources, context, control, cancelled)? =>
+            {
+                Some(DefEqMismatch::RigidTypeVar {
+                    left: left_reference.location(),
+                    right: right_reference.location(),
+                })
+            }
+            _ if right_rigid_type
+                && has_rigid_var_head(left_reference, sources, context, control, cancelled)? =>
+            {
+                Some(DefEqMismatch::RigidTypeVar {
+                    left: left_reference.location(),
+                    right: right_reference.location(),
+                })
+            }
             _ => None,
         };
         if let Some(mismatch) = mismatch {

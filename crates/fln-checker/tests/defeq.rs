@@ -3493,3 +3493,148 @@ fn unit_like_structure_argument_satisfies_eta_contraction() {
         DefEqOutcome::Equal(_)
     ));
 }
+
+#[test]
+fn rigid_type_formers_clash_with_unbound_vars_without_false_rejecting_lets_or_erased_args() {
+    let prop = Expr::sort(Level::zero());
+    let type_ = Expr::sort(Level::one());
+    let arrow = Expr::forall_e(
+        name("x"),
+        constant("Nat"),
+        constant("Nat"),
+        BinderInfo::Default,
+    );
+    let family_type = Expr::forall_e(name("p"), prop.clone(), type_.clone(), BinderInfo::Default);
+    let entry = |label: &str, ty: &Expr, parameters, indices| {
+        let id = checker_name(label);
+        ConstantEntry::new(
+            id.clone(),
+            ConstantDeclaration::inductive(
+                Vec::new(),
+                decoded(ty),
+                ConstantSafety::Safe,
+                InductiveDeclaration::new(
+                    parameters,
+                    indices,
+                    vec![id],
+                    Vec::new(),
+                    0,
+                    false,
+                    false,
+                ),
+            ),
+        )
+    };
+    let environment = match ConstantEnvironment::build(
+        vec![
+            entry("Nat", &type_, 0, 0),
+            entry("Family", &family_type, 1, 0),
+        ],
+        EnvironmentBudget::unlimited(),
+    ) {
+        EnvironmentOutcome::Complete { environment, .. } => environment,
+        other => panic!("environment did not build: {other:?}"),
+    };
+    let let_nat = FreeBinding::new(checker_name("let_nat"), decoded(&constant("Nat")));
+    let context = WhnfContext::new(vec![let_nat], Vec::new(), environment);
+    let compare =
+        |a: &Expr, b: &Expr| def_eq(&decoded(a), &decoded(b), &context, DefEqBudget::unlimited());
+
+    let rigid_var = Expr::fvar(FVarId(name("alpha")));
+    let rigid_app = Expr::app(Expr::fvar(FVarId(name("F"))), constant("Nat"));
+    let saturated_family = Expr::app(constant("Family"), prop.clone());
+
+    // Every rigid type former (`Sort`, `Forall`, saturated registered `Inductive`)
+    // clashes decisively with a bare unbound `Free` variable or neutral `Apply`
+    // headed by one, in both orientations and under injective `Forall` binders.
+    for rigid_type in [
+        prop.clone(),
+        type_.clone(),
+        arrow.clone(),
+        constant("Nat"),
+        saturated_family,
+    ] {
+        for var_term in [rigid_var.clone(), rigid_app.clone()] {
+            for (a, b) in [(&rigid_type, &var_term), (&var_term, &rigid_type)] {
+                assert!(
+                    matches!(
+                        compare(a, b),
+                        DefEqOutcome::NotEqual {
+                            mismatch: DefEqMismatch::RigidTypeVar { .. },
+                            ..
+                        }
+                    ),
+                    "expected RigidTypeVar for ({a:?}, {b:?})"
+                );
+                // Speculative argument position under an ordinary constant must STILL defer.
+                assert!(matches!(
+                    compare(
+                        &Expr::app(constant("f"), a.clone()),
+                        &Expr::app(constant("f"), b.clone())
+                    ),
+                    DefEqOutcome::Deferred { .. }
+                ));
+                // Erasing beta redex must STILL compare Equal.
+                let erase = Expr::lam(
+                    name("T"),
+                    type_.clone(),
+                    nat_literal(7),
+                    BinderInfo::Default,
+                );
+                assert!(matches!(
+                    compare(
+                        &Expr::app(erase.clone(), a.clone()),
+                        &Expr::app(erase, b.clone())
+                    ),
+                    DefEqOutcome::Equal(_)
+                ));
+            }
+        }
+    }
+
+    // Injective `Forall` exposes a rigid `Bound` variable: `∀ (T : Type), T` vs `∀ (T : Type), Nat`.
+    let forall_bvar = Expr::forall_e(
+        name("T"),
+        type_.clone(),
+        Expr::bvar(0).expect("bvar 0"),
+        BinderInfo::Default,
+    );
+    let forall_nat = Expr::forall_e(
+        name("T"),
+        type_.clone(),
+        constant("Nat"),
+        BinderInfo::Default,
+    );
+    for (a, b) in [(&forall_bvar, &forall_nat), (&forall_nat, &forall_bvar)] {
+        assert!(matches!(
+            compare(a, b),
+            DefEqOutcome::NotEqual {
+                mismatch: DefEqMismatch::RigidTypeVar { .. },
+                ..
+            }
+        ));
+    }
+
+    // Positive controls that MUST NOT false-reject:
+    // 1. A `let`-bound `Free` variable unfolds to `Nat` and compares Equal.
+    let bound_fvar = Expr::fvar(FVarId(name("let_nat")));
+    assert!(matches!(
+        compare(&bound_fvar, &constant("Nat")),
+        DefEqOutcome::Equal(_)
+    ));
+    assert!(matches!(
+        compare(&constant("Nat"), &bound_fvar),
+        DefEqOutcome::Equal(_)
+    ));
+    // 2. Two distinct unbound `Free` variables might be proofs of a `Prop` -> Deferred.
+    let other_var = Expr::fvar(FVarId(name("beta")));
+    assert!(matches!(
+        compare(&rigid_var, &other_var),
+        DefEqOutcome::Deferred { .. }
+    ));
+    // 3. An unsaturated inductive family is NOT a saturated type -> Deferred.
+    assert!(matches!(
+        compare(&rigid_var, &constant("Family")),
+        DefEqOutcome::Deferred { .. }
+    ));
+}

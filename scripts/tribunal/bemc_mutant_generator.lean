@@ -19,14 +19,24 @@ Outputs in <outDir>:
   <TargetModule>.bemc.tsv     — one row per mutant:
       origin  fresh  operator  pin_verdict  pin_class
 
-Operator table (grows toward the bead's full list; each anchors the
-KERNEL_CONTRACT.md rule family it aims at):
-  swap_args      — swap the two arguments of a sampled 2-ary application
-                   (application typing, KR-2xx app rules)
-  bump_univ      — `u` becomes `u+1` at a sampled sort (universe discipline,
-                   KR-30x sort/level rules)
-  nat_lit        — a sampled Nat literal changes value (literal typing and
-                   defeq, KR-31x literal rules)
+Operator table (anchors the KERNEL_CONTRACT.md rule family each operator aims at):
+  swap_args        — swap the two arguments of a sampled 2-ary application
+                     (application typing, KR-2xx app rules)
+  bump_univ        — `u` becomes `u+1` at a sampled sort (universe discipline,
+                     KR-30x sort/level rules)
+  nat_lit          — a sampled Nat literal changes value (literal typing and
+                     defeq, KR-31x literal rules)
+  proj_idx         — increment the field index of a sampled projection
+                     (structure projection typing & cache-key adversary, KR-20x)
+  str_lit          — mutate a sampled String literal (string literal typing &
+                     defeq, KR-31x)
+  const_level_bump — bump the leading universe level on a polymorphic constant
+                     reference (universe instantiation & cache-key adversary,
+                     KR-105 / KR-30x)
+  binder_info_flip — flip `BinderInfo` on a lambda or forall binder
+                     (cache-key adversary for binder-info irrelevance, KR-302)
+  swap_forall_dom  — swap two adjacent non-dependent forall binder domains
+                     (dependent Pi / binder typing, KR-107 / KR-302)
 -/
 import Lean
 
@@ -102,6 +112,12 @@ structure Op where
   pick : Expr → Bool
   rw : Expr → Expr
 
+def flipBinderInfo : BinderInfo → BinderInfo
+  | .default => .implicit
+  | .implicit => .default
+  | .strictImplicit => .default
+  | .instImplicit => .default
+
 def ops : Array Op := #[
   { name := "swap_args"
     pick := fun e => match e with | .app (.app _ _) _ => true | _ => false
@@ -117,8 +133,56 @@ def ops : Array Op := #[
     pick := fun e => match e with | .lit (.natVal _) => true | _ => false
     rw := fun e => match e with
       | .lit (.natVal v) => .lit (.natVal (v + 1))
+      | e => e },
+  { name := "proj_idx"
+    pick := fun e => match e with | .proj _ _ _ => true | _ => false
+    rw := fun e => match e with
+      | .proj s idx inner => .proj s (idx + 1) inner
+      | e => e },
+  { name := "str_lit"
+    pick := fun e => match e with | .lit (.strVal _) => true | _ => false
+    rw := fun e => match e with
+      | .lit (.strVal s) => .lit (.strVal (s ++ "!"))
+      | e => e },
+  { name := "const_level_bump"
+    pick := fun e => match e with | .const _ (_ :: _) => true | _ => false
+    rw := fun e => match e with
+      | .const n (u :: us) => .const n ((.succ u) :: us)
+      | e => e },
+  { name := "binder_info_flip"
+    pick := fun e => match e with | .lam _ _ _ _ | .forallE _ _ _ _ => true | _ => false
+    rw := fun e => match e with
+      | .lam n t b bi => .lam n t b (flipBinderInfo bi)
+      | .forallE n t b bi => .forallE n t b (flipBinderInfo bi)
+      | e => e },
+  { name := "swap_forall_dom"
+    pick := fun e => match e with
+      | .forallE _ t₁ (.forallE _ t₂ _ _) _ => !t₂.hasLooseBVars && t₁ != t₂
+      | _ => false
+    rw := fun e => match e with
+      | .forallE n₁ t₁ (.forallE n₂ t₂ b bi₂) bi₁ =>
+        .forallE n₁ t₂ (.forallE n₂ t₁ b bi₂) bi₁
       | e => e }
 ]
+
+private def applyOpByName (name : String) (e : Expr) : Option Expr :=
+  (ops.find? (·.name == name)).bind fun op => rewriteSite op.pick op.rw e 0
+
+#guard applyOpByName "proj_idx" (.proj `Prod 0 (.const `p [])) ==
+    some (.proj `Prod 1 (.const `p []))
+#guard applyOpByName "str_lit" (.lit (.strVal "abc")) ==
+    some (.lit (.strVal "abc!"))
+#guard applyOpByName "const_level_bump" (.const `Eq [.zero]) ==
+    some (.const `Eq [.succ .zero])
+#guard match applyOpByName "binder_info_flip" (.lam `x (.const `Nat []) (.bvar 0) .default) with
+  | some (.lam _ _ _ .implicit) => true
+  | _ => false
+#guard match applyOpByName "binder_info_flip" (.lam `x (.const `Nat []) (.bvar 0) .default) with
+  | some e => !Expr.equal e (.lam `x (.const `Nat []) (.bvar 0) .default)
+  | none => false
+#guard applyOpByName "swap_forall_dom"
+    (.forallE `a (.const `Nat []) (.forallE `b (.const `Bool []) (.bvar 0) .default) .default) ==
+    some (.forallE `a (.const `Bool []) (.forallE `b (.const `Nat []) (.bvar 0) .default) .default)
 
 structure Row where
   origin : Name
@@ -152,24 +216,53 @@ unsafe def run (target : Name) (seed mutantsPerDecl maxDecls : Nat)
   let mut transport := env
   let mut rng := mkStdGen seed
   let mut idx := 0
+  let mut skippedUnmutated := 0
   for (n, ci) in chosen do
-    let value := match ci.value? with
-      | some v => v
-      | none => ci.type
+    -- Extract the REAL declaration body. `ConstantInfo.value?` defaults to
+    -- `allowOpaque := false` and returns `none` for EVERY `.thmInfo`, which
+    -- previously caused every theorem to fall back to `ci.type` and die
+    -- vacuously at `declTypeMismatch` even without mutation!
+    let some value :=
+      (match ci with
+        | .thmInfo t => some t.value
+        | .defnInfo d => some d.value
+        | _ => none)
+      | continue
+    -- Anti-vacuity invariant: verify the unmutated declaration itself is
+    -- accepted by the pinned kernel before generating any mutants from it,
+    -- guaranteeing every pin=reject row fails because of the mutation.
+    let baselineName := Name.str n "_bemc_baseline"
+    let baseDecl : Declaration := match ci with
+      | .defnInfo d => .defnDecl { d with name := baselineName, value }
+      | _ => .thmDecl {
+          name := baselineName
+          levelParams := ci.levelParams
+          type := ci.type
+          value := value
+        }
+    match env.addDeclCore 0 baseDecl none (doCheck := true) with
+    | .ok _ => pure ()
+    | .error _ =>
+      skippedUnmutated := skippedUnmutated + 1
+      continue
+    let applicable := ops.filterMap fun op =>
+      let sites := countSites op.pick value
+      if sites > 0 then some (op, sites) else none
+    if applicable.isEmpty then
+      continue
     for _ in [0:mutantsPerDecl] do
       idx := idx + 1
-      -- operator, then a site within its site count, both from the seeded RNG
-      let (opIx, rng') := randNat rng 0 (ops.size - 1)
+      -- operator (from applicable set), then a site within its site count, both from the seeded RNG
+      let (opIx, rng') := randNat rng 0 (applicable.size - 1)
       rng := rng'
-      let some op := ops[opIx]? | continue
-      let sites := countSites op.pick value
-      if sites == 0 then
-        continue
+      let some (op, sites) := applicable[opIx]? | continue
       let (siteIx, rng'') := randNat rng 0 (sites - 1)
       rng := rng''
       let some mutated := rewriteSite op.pick op.rw value siteIx
         | throw <| IO.userError s!"missing mutation site {siteIx}/{sites} for {n} ({op.name})"
-      if mutated == value then
+      -- Use structural equality (`Expr.equal`), not alpha/binder-info-ignoring `==`,
+      -- so `binder_info_flip` cache-key adversaries are preserved rather than filtered out.
+      if Expr.equal mutated value then
         continue
       let fresh := Name.str n s!"_bemc_{idx}"
       -- preserve the declaration kind: a def mutant stays a def (hints and
@@ -217,8 +310,11 @@ unsafe def run (target : Name) (seed mutantsPerDecl maxDecls : Nat)
   let rejects := rows.filter (·.verdict == "reject") |>.size
   let accepts := rows.filter (·.verdict == "accept") |>.size
   let inconclusive := rows.size - rejects - accepts
-  IO.println s!"bemc-generator module={target} decls={chosen.length} mutants={rows.size} \
-pin_reject={rejects} pin_accept={accepts} pin_inconclusive={inconclusive} seed={seed}"
+  let opSummary := String.intercalate " " <| ops.toList.map fun op =>
+    let count := rows.filter (·.op == op.name) |>.size
+    s!"{op.name}={count}"
+  IO.println s!"bemc-generator module={target} decls={chosen.length} skipped_unmutated={skippedUnmutated} mutants={rows.size} \
+pin_reject={rejects} pin_accept={accepts} pin_inconclusive={inconclusive} seed={seed} {opSummary}"
 
 unsafe def main (args : List String) : IO Unit := do
   match args with

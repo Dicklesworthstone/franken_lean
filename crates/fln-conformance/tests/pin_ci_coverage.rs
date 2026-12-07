@@ -391,12 +391,41 @@ const REQUIRED_INVOCATIONS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "fln-conformance kernel_replay bemc",
+        "fln-conformance kernel_replay bemc (Nat.Basic)",
         &[
+            "FLN_BEMC_MODULE=Bemc.Init.Data.Nat.Basic",
             "cargo test",
             "-p fln-conformance",
             "--test kernel_replay",
             "bemc_synthetic_module_pin_and_kernel_verdicts_join",
+        ],
+    ),
+    (
+        "fln-conformance kernel_replay bemc (List.Basic)",
+        &[
+            "FLN_BEMC_MODULE=Bemc.Init.Data.List.Basic",
+            "cargo test",
+            "-p fln-conformance",
+            "--test kernel_replay",
+            "bemc_synthetic_module_pin_and_kernel_verdicts_join",
+        ],
+    ),
+    (
+        "fln-conformance kernel_replay bemc (Prelude)",
+        &[
+            "FLN_BEMC_MODULE=Bemc.Init.Prelude",
+            "cargo test",
+            "-p fln-conformance",
+            "--test kernel_replay",
+            "bemc_synthetic_module_pin_and_kernel_verdicts_join",
+        ],
+    ),
+    (
+        "fln-conformance reference_reject_council",
+        &[
+            "cargo test",
+            "-p fln-conformance",
+            "--test reference_reject_council",
         ],
     ),
     ("fln-olean stdlib suite", &["cargo test", "-p fln-olean"]),
@@ -636,6 +665,7 @@ fn hardened_pin_dependent_surfaces_honor_fln_require_reference() {
         "crates/fln-conformance/tests/d17i_constantinfo_kinds.rs",
         "crates/fln-conformance/tests/kernel_replay.rs",
         "crates/fln-conformance/tests/norm_num_kernel_replay.rs",
+        "crates/fln-conformance/tests/reference_reject_council.rs",
         "crates/fln-conformance/tests/unfold_differential.rs",
         "crates/fln/tests/source_norm_num.rs",
         "crates/fln-kernel/tests/reference_differential.rs",
