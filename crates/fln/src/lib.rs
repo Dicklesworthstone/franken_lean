@@ -194,16 +194,16 @@ pub use fln_admission::{
     ProvisionalModuleVerdict, ProvisionalRootSummary, VerificationPolicy,
     check_decoded_olean_per_declaration, classify_blocked_eligibility, classify_declaration_risks,
     compute_root_dominators, declaration_content_digest, decode_olean_artifact,
-    decode_olean_module_artifacts, install_host_allocation_failure_hook, olean_module_imports,
+    decode_olean_module_artifacts, decode_olean_module_input, install_host_allocation_failure_hook,
+    olean_module_imports,
 };
 // Council internals that `fln`'s own unit tests still drive through an `Engine`.
 #[cfg(test)]
 use fln_admission::{
     ArtifactReadingsError, CheckerReading, FrontierAccepted, FrontierDone, FrontierEngines,
     FrontierJob, FrontierRetained, ReadingObjection, checked_olean_declaration, checker_name_text,
-    decode_checker_name, decode_olean_module_input, decode_olean_module_input_with,
-    decode_olean_module_inputs_using, frontier_base_of, frontier_error_verdict, frontier_guarded,
-    olean_host_memory_refusal,
+    decode_checker_name, decode_olean_module_input_with, decode_olean_module_inputs_using,
+    frontier_base_of, frontier_error_verdict, frontier_guarded, olean_host_memory_refusal,
 };
 
 /// Authoritative result of checking every decoded declaration in one

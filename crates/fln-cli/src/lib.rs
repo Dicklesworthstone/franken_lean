@@ -11883,6 +11883,11 @@ enum TrustSurfaceError {
         missing: Vec<String>,
     },
     DuplicateModule(String),
+    DuplicateConstant {
+        name: String,
+        first_module: String,
+        second_module: String,
+    },
     EmptySet,
     ConstantNotFound(String),
 }
@@ -11893,7 +11898,10 @@ impl TrustSurfaceError {
             Self::Read(error) => error.class(),
             Self::Decode(error) => check_olean_error_disposition(error).0,
             Self::MissingImports { .. } => "decode",
-            Self::DuplicateModule(_) | Self::EmptySet | Self::ConstantNotFound(_) => "input",
+            Self::DuplicateModule(_)
+            | Self::DuplicateConstant { .. }
+            | Self::EmptySet
+            | Self::ConstantNotFound(_) => "input",
         }
     }
     fn exit_code(&self) -> u8 {
@@ -11920,6 +11928,14 @@ impl fmt::Display for TrustSurfaceError {
             Self::DuplicateModule(module) => {
                 write!(formatter, "module {module} appears more than once")
             }
+            Self::DuplicateConstant {
+                name,
+                first_module,
+                second_module,
+            } => write!(
+                formatter,
+                "constant {name} is declared more than once (modules {first_module} and {second_module})"
+            ),
             Self::ConstantNotFound(name) => {
                 write!(
                     formatter,
@@ -11957,7 +11973,7 @@ struct DecodedTrustModule {
 fn decode_one_trust_module(
     module: &NamedOleanBytes,
 ) -> Result<DecodedTrustModule, TrustSurfaceError> {
-    let decoded = fln::decode_olean_module_input_with(
+    let decoded = fln::decode_olean_module_input(
         &fln::OleanModuleInput {
             name: &module.name,
             artifact: &module.bytes,
@@ -11968,7 +11984,6 @@ fn decode_one_trust_module(
             usize::MAX,
             fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
         ),
-        fln::CheckerReading::Read,
     )
     .map_err(TrustSurfaceError::Decode)?;
     Ok(DecodedTrustModule {
@@ -12408,10 +12423,21 @@ fn why_trusts(
             let modules = load_trust_modules(path, max_bytes).map_err(TrustSurfaceError::Read)?;
             decode_trust_surface(modules)?
         };
-        let mut index = BTreeMap::new();
+        let mut index: BTreeMap<&fln::Name, (&fln::Name, &fln::ConstantInfo)> = BTreeMap::new();
         for module in &decoded {
             for info in &module.decoded.constants {
-                index.entry(info.name()).or_insert((&module.name, info));
+                match index.entry(info.name()) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert((&module.name, info));
+                    }
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        return Err(TrustSurfaceError::DuplicateConstant {
+                            name: info.name().to_display_string(),
+                            first_module: entry.get().0.to_display_string(),
+                            second_module: module.name.to_display_string(),
+                        });
+                    }
+                }
             }
         }
         let Some(&(target_module, target_info)) = index.get(&wanted) else {
@@ -21625,6 +21651,71 @@ mod tests {
                 .stderr
                 .contains("module Mid appears more than once")
         );
+
+        // Reject an owner-module definition that masks an imported axiom
+        // with the same structural name. Previously first-wins indexing
+        // reported Shadow.target's closure as complete and axiom-free.
+        let shadow = unique_scratch_root("why-trusts-duplicate-constant");
+        let definition = |name: fln::Name, value: fln::Expr| {
+            fln::ConstantInfo::Defn(fln::DefinitionVal {
+                all: vec![name.clone()],
+                base: fln::ConstantVal {
+                    name,
+                    level_params: vec![],
+                    type_: fln::Expr::sort(fln::Level::zero()),
+                },
+                value,
+                hints: fln::ReducibilityHints::Regular(1),
+                safety: fln::DefinitionSafety::Safe,
+            })
+        };
+        let shadow_bytes = encode_module(
+            &[fln::OleanModuleImport {
+                module: fln::Name::from_components(["Base"]),
+                import_all: false,
+                is_exported: false,
+                is_meta: false,
+            }],
+            &[
+                definition(
+                    base_prop.clone(),
+                    fln::Expr::forall_e(
+                        fln::Name::from_components(["A"]),
+                        fln::Expr::sort(fln::Level::zero()),
+                        fln::Expr::bvar(0),
+                        fln::BinderInfo::Default,
+                    ),
+                ),
+                definition(
+                    fln::Name::from_components(["Shadow", "target"]),
+                    fln::Expr::const_(base_prop, vec![]),
+                ),
+            ],
+        );
+        std::fs::write(shadow.join("Shadow.olean"), &shadow_bytes).unwrap();
+        for (first, second) in [(&shadow, &toolchain), (&toolchain, &shadow)] {
+            for json in [false, true] {
+                let output = why_trusts(
+                    "Shadow.target",
+                    first,
+                    std::slice::from_ref(second),
+                    shadow_bytes.len() + base_bytes.len(),
+                    16,
+                    json,
+                );
+                assert_eq!(output.exit_code, 1, "{}", output.stdout);
+                assert!(output.stdout.is_empty());
+                assert!(
+                    output
+                        .stderr
+                        .contains("constant Base.P is declared more than once")
+                );
+                assert!(output.stderr.contains("modules Shadow and Base"));
+                if json {
+                    assert!(output.stderr.contains(r#""class":"input""#));
+                }
+            }
+        }
 
         // A missing transitive import inside the target's closure is still refused.
         let missing = run([
