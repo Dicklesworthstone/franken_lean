@@ -1,4 +1,10 @@
-import Init.Data.String.Slice
+module
+
+prelude
+public import Init.Data.String.Slice
+public meta import Init.System.IO
+
+public section
 
 -- Keep the native comparator first class after both byte ranges have been
 -- captured. Its two proof parameters must survive in the boxed closure.

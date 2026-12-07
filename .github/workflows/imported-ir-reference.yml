@@ -104,6 +104,9 @@ jobs:
           cargo test --locked -p fln --lib native_signature::tests::string_proofs:: \
             -- --nocapture --test-threads=1 \
             2>&1 | tee target/imported-ir-reference/string-proofs.log
+          cargo test --locked -p fln --lib native_signature::tests::string_views:: \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/string-views.log
           scripts/extract/census_materialize.sh
           cargo test --locked -p fln --lib live_pinned_slice_equality_and_partial_memcmp_match_reference \
             -- --nocapture --test-threads=1 \

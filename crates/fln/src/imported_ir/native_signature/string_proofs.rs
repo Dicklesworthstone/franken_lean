@@ -109,30 +109,31 @@ pub(super) fn signature(
         ),
         _ => return Ok(None),
     };
-    let (parameters, proof_suffix, ownership): (&'static [IrType], _, _) =
-        if symbol == "lean_string_memcmp" {
-            (
-                &[
-                    IrType::Object,
-                    IrType::Object,
-                    IrType::TObject,
-                    IrType::TObject,
-                    IrType::TObject,
-                ],
-                2,
-                "abi((s1: borrowed_arg, s2: borrowed_arg, lstart: borrowed_arg, rstart: borrowed_arg, len: borrowed_arg) -> value)",
-            )
-        } else {
-            (
-                &[IrType::Object, IrType::TObject],
-                1,
-                if symbol == "lean_string_utf8_next_fast" {
-                    "abi((s: borrowed_arg, i: borrowed_arg) -> owned_res)"
-                } else {
-                    "abi((s: borrowed_arg, i: borrowed_arg) -> value)"
-                },
-            )
-        };
+    let (parameters, proof_suffix, ownership): (&'static [IrType], _, _) = if symbol
+        == "lean_string_memcmp"
+    {
+        (
+            &[
+                IrType::Object,
+                IrType::Object,
+                IrType::TObject,
+                IrType::TObject,
+                IrType::TObject,
+            ],
+            2,
+            "abi((s1: borrowed_arg, s2: borrowed_arg, lstart: borrowed_arg, rstart: borrowed_arg, len: borrowed_arg) -> value)",
+        )
+    } else {
+        (
+            &[IrType::Object, IrType::TObject],
+            1,
+            if symbol == "lean_string_utf8_next_fast" {
+                "abi((s: borrowed_arg, i: borrowed_arg) -> owned_res)"
+            } else {
+                "abi((s: borrowed_arg, i: borrowed_arg) -> value)"
+            },
+        )
+    };
     if row.name != name
         || row.symbol != symbol
         || row.module != module

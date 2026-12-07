@@ -22,6 +22,9 @@ mod string_proofs;
 #[path = "tests/string_memcmp.rs"]
 mod string_memcmp;
 
+#[path = "tests/string_views.rs"]
+mod string_views;
+
 #[path = "tests/string_traversals.rs"]
 mod string_traversals;
 

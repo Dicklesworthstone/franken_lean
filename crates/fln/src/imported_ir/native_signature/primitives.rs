@@ -9,6 +9,7 @@ mod expressions;
 mod levels;
 mod names;
 mod signed_words;
+mod string_views;
 
 #[derive(Clone, Copy)]
 pub(super) struct PrimitiveSignature {
@@ -34,6 +35,7 @@ pub(super) fn signature(
     let Some(review) = natural(row)
         .or_else(|| integer(row))
         .or_else(|| string(row))
+        .or_else(|| string_views::review(row))
         .or_else(|| word(row))
         .or_else(|| signed_words::review(row))
         .or_else(|| float_word_conversion(row))
