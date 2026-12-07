@@ -65,6 +65,14 @@ pub(super) struct RecordParts<'a> {
     pub(super) annotation: Option<&'a Syntax>,
     pub(super) sources: Vec<&'a Syntax>,
 }
+
+/// Keep nested assignments as paths until their expected record type is known.
+/// A group owns only its remaining paths, not a recursive syntax/tree value.
+enum RecordField<'a> {
+    Value(&'a Syntax),
+    Nested(Vec<(Name, &'a Syntax)>),
+}
+
 pub(super) struct RecordBuild<'a> {
     // Parent subobjects use heap continuations, never recursive elaboration.
     frames: Vec<RecordFrame<'a>>,
@@ -82,7 +90,7 @@ impl RecordBuild<'_> {
 struct RecordFrame<'a> {
     parents: HashMap<Name, Vec<Name>>,
     return_codomain: Option<Expr>,
-    fields: HashMap<Name, &'a Syntax>,
+    fields: HashMap<Name, RecordField<'a>>,
     constructor: Typed,
     remaining: u32,
     expected: Expr,
@@ -106,6 +114,12 @@ pub(super) enum RecordStep<'a> {
     },
     Copy {
         value: Typed,
+        target: RecordTarget,
+    },
+    Nested {
+        parts: RecordParts<'a>,
+        domain: Expr,
+        sources: Vec<Typed>,
         target: RecordTarget,
     },
     Complete(Typed),
@@ -1794,15 +1808,47 @@ impl Context {
                 2,
                 "field label",
             )?;
-            expect_empty_null(&label[1], "unsupported nested field path")?;
             let Syntax::Ident { val: name, .. } = &label[0] else {
                 return Err(failure(SourceInferenceError::Scope));
             };
+            // Syntax.identComponents erases hygiene before splitting names at
+            // the pin. Structural components preserve an escaped `«a.b»` as
+            // one field, while `a.b` remains a two-field path.
+            let mut name = name.erase_macro_scopes();
+            let suffixes = expect_null_args(&label[1], "record field path")?;
+            for suffix in suffixes {
+                self.tick()?;
+                let suffix = expect_node(
+                    suffix,
+                    &Name::from_components(["group"]),
+                    2,
+                    "record field path component",
+                )?;
+                expect_atom(&suffix[0], ".", "record field path separator")?;
+                let Syntax::Ident { val, .. } = &suffix[1] else {
+                    return Err(NatDefinitionElabError::UnexpectedSyntax {
+                        expected: "a named record field path component",
+                    });
+                };
+                let component = val.erase_macro_scopes();
+                if component.is_anonymous() {
+                    return Err(failure(SourceInferenceError::Scope));
+                }
+                name = name.append_core(&component);
+            }
+            if name.is_anonymous() {
+                return Err(failure(SourceInferenceError::Scope));
+            }
             if !names.insert(name.clone()) {
-                return Err(error(RecordTermError::DuplicateField(name.clone())));
+                return Err(error(RecordTermError::DuplicateField(name)));
             }
             let value = match expect_null_args(&field[1], "field value")? {
-                [] => &label[0],
+                [] if suffixes.is_empty() => &label[0],
+                [] => {
+                    return Err(NatDefinitionElabError::UnexpectedSyntax {
+                        expected: "an identifier for a record field abbreviation",
+                    });
+                }
                 [binders, annotation, value] => {
                     expect_empty_null(binders, "unsupported field method binders")?;
                     expect_empty_null(annotation, "unsupported field value annotation")?;
@@ -1818,12 +1864,158 @@ impl Context {
                 }
                 _ => return Err(failure(SourceInferenceError::Scope)),
             };
-            fields.push((name.clone(), value));
+            fields.push((name, value));
         }
         Ok(RecordParts {
             fields,
             annotation,
             sources,
+        })
+    }
+
+    /// Normalize parent projections before grouping the first field. The pin's
+    /// `normalizeField` consumes `toParent.x` as the inherited `x`, validating
+    /// it in that parent's structure rather than in an unrelated sibling.
+    fn record_field_path(
+        &mut self,
+        record: &Name,
+        parents: &RecordParents,
+        structures: &ImportedStructures,
+        path: &Name,
+    ) -> Result<(Name, Name), NatDefinitionElabError> {
+        if path.parent().is_anonymous() {
+            return Ok((path.clone(), Name::anonymous()));
+        }
+        let mut parts = Vec::new();
+        let mut cursor = path.clone();
+        while !cursor.is_anonymous() {
+            self.tick()?;
+            if parts.len() >= RecordBudget::default().max_binders {
+                return Err(failure(SourceInferenceError::ResourceLimit));
+            }
+            let LeafView::Str(component) = cursor.leaf_view() else {
+                return Err(NatDefinitionElabError::UnexpectedSyntax {
+                    expected: "a named record field path component",
+                });
+            };
+            parts.push(Name::str(Name::anonymous(), component));
+            cursor = cursor.parent();
+        }
+        let mut owner = record.clone();
+        let mut first = parts
+            .pop()
+            .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+        loop {
+            self.tick()?;
+            // The pin searches the declared parent DAG before physical fields.
+            // A copied parent in a diamond has a projection but no constructor
+            // field, so RecordParents alone cannot recognize `toRight.x`.
+            let mut ancestors = vec![owner.clone()];
+            let mut visited = HashSet::new();
+            let mut projected_parent = None;
+            while let Some(ancestor) = ancestors.pop() {
+                self.tick()?;
+                if !visited.insert(ancestor.clone()) {
+                    continue;
+                }
+                let Some(structure) = structures.get(&ancestor) else {
+                    continue;
+                };
+                for parent in &structure.parents {
+                    self.tick()?;
+                    if let LeafView::Str(component) = parent.projection.leaf_view()
+                        && Name::str(Name::anonymous(), component) == first
+                    {
+                        projected_parent = Some(parent.name.clone());
+                        break;
+                    }
+                }
+                if projected_parent.is_some() {
+                    break;
+                }
+                ancestors.extend(
+                    structure
+                        .parents
+                        .iter()
+                        .rev()
+                        .map(|parent| parent.name.clone()),
+                );
+            }
+            if !parts.is_empty()
+                && let Some(parent) = projected_parent
+            {
+                owner = parent;
+                first = parts.pop().expect("a nonterminal parent projection");
+                continue;
+            }
+            let visible = parents
+                .fields(&self.txn.env, &owner, RecordBudget::default())
+                .map_err(|problem| failure(SourceInferenceError::Record(problem)))?;
+            let mut selected = None;
+            for field in visible {
+                self.tick()?;
+                if field.name == first {
+                    selected = Some(field);
+                    break;
+                }
+            }
+            let selected =
+                selected.ok_or_else(|| error(RecordTermError::UnknownField(first.clone())))?;
+            let (declaring, index) = selected
+                .path
+                .last()
+                .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+            let parent = parents
+                .parents(declaring)
+                .iter()
+                .find(|parent| parent.field == *index);
+            if !parts.is_empty()
+                && let Some(parent) = parent
+            {
+                owner = parent.parent.clone();
+                first = parts.pop().expect("a nonterminal parent projection");
+                continue;
+            }
+            let mut rest = Name::anonymous();
+            while let Some(component) = parts.pop() {
+                self.tick()?;
+                rest = rest.append_core(&component);
+            }
+            return Ok((first, rest));
+        }
+    }
+
+    /// Sources are already strict, checked local bindings. Project every
+    /// compatible source in its written order, as StructInst.addSourceFields
+    /// and processField do, so different nested leaves can use different sources.
+    fn nested_record_field<'a>(
+        &mut self,
+        fields: Vec<(Name, &'a Syntax)>,
+        name: &Name,
+        domain: Expr,
+        sources: &[Typed],
+        target: RecordTarget,
+    ) -> Result<RecordStep<'a>, NatDefinitionElabError> {
+        let mut projected = Vec::new();
+        for source in sources {
+            self.tick()?;
+            match self.record_field_from_record(source.clone(), name) {
+                Ok(value) => projected.push(value),
+                Err(NatDefinitionElabError::Inference(SourceInferenceError::RecordTerm(
+                    RecordTermError::UnknownField(_),
+                ))) => {}
+                Err(problem) => return Err(problem),
+            }
+        }
+        Ok(RecordStep::Nested {
+            parts: RecordParts {
+                fields,
+                annotation: None,
+                sources: Vec::new(),
+            },
+            domain,
+            sources: projected,
+            target,
         })
     }
 
@@ -1950,6 +2142,16 @@ impl Context {
         }
         let inherited = RecordParents::read(&self.txn.env)
             .map_err(|e| failure(SourceInferenceError::Record(e)))?;
+        let structures = if parts
+            .fields
+            .iter()
+            .any(|(path, _)| !path.parent().is_anonymous())
+        {
+            ImportedStructures::read(&self.txn.env)
+                .map_err(|e| failure(SourceInferenceError::Record(e)))?
+        } else {
+            ImportedStructures::default()
+        };
         let mut parents = HashMap::new();
         let mut remaining = RecordBudget::default().max_nodes;
         let physical = direct_fields(&self.txn.env, name, &mut remaining)
@@ -1971,18 +2173,43 @@ impl Context {
                     )));
                 }
             }
-            // Supplying both a parent object and one of its flattened fields is
-            // ambiguous in this profile, never an excuse to discard a value.
-            if parts.fields.iter().any(|(field, _)| field == label)
-                && parts.fields.iter().any(|(field, _)| labels.contains(field))
-            {
-                return Err(error(RecordTermError::DuplicateField(label.clone())));
-            }
             parents.insert(label.clone(), labels);
         }
-        for (label, _) in &parts.fields {
-            if !known.contains(label) {
-                return Err(error(RecordTermError::UnknownField(label.clone())));
+        let mut fields = HashMap::new();
+        for (path, syntax) in parts.fields {
+            let (label, rest) = self.record_field_path(name, &inherited, &structures, &path)?;
+            if !known.contains(&label) {
+                return Err(error(RecordTermError::UnknownField(label)));
+            }
+            match fields.entry(label.clone()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(if rest.is_anonymous() {
+                        RecordField::Value(syntax)
+                    } else {
+                        RecordField::Nested(vec![(rest, syntax)])
+                    });
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    // Whole-field and nested assignments conflict in either
+                    // order. Nested siblings merge in source order and are
+                    // validated again against their own expected record type.
+                    if let RecordField::Nested(nested) = entry.get_mut()
+                        && !rest.is_anonymous()
+                    {
+                        nested.push((rest, syntax));
+                    } else {
+                        return Err(error(RecordTermError::DuplicateField(label)));
+                    }
+                }
+            }
+        }
+        for (parent, labels) in &parents {
+            self.tick()?;
+            // Supplying a whole parent and any of its flattened fields is a
+            // duplicate even when that field came from a nested path.
+            if fields.contains_key(parent) && labels.iter().any(|label| fields.contains_key(label))
+            {
+                return Err(error(RecordTermError::DuplicateField(parent.clone())));
             }
         }
         let registry = crate::records::defaults::RecordDefaults::read(&self.txn.env)
@@ -2040,7 +2267,7 @@ impl Context {
         Ok(RecordFrame {
             parents,
             return_codomain: None,
-            fields: parts.fields.into_iter().collect(),
+            fields,
             constructor,
             remaining: ctor.num_fields,
             expected,
@@ -2229,8 +2456,16 @@ impl Context {
             let mut fields = Vec::new();
             for label in labels {
                 self.tick()?;
-                if let Some(syntax) = frame.fields.remove(&label) {
-                    fields.push((label, syntax));
+                if let Some(field) = frame.fields.remove(&label) {
+                    match field {
+                        RecordField::Value(syntax) => fields.push((label, syntax)),
+                        RecordField::Nested(nested) => {
+                            for (path, syntax) in nested {
+                                self.tick()?;
+                                fields.push((label.append_core(&path), syntax));
+                            }
+                        }
+                    }
                 }
             }
             let sources = frame.sources.clone();
@@ -2301,7 +2536,7 @@ impl Context {
         else {
             return Err(failure(SourceInferenceError::Scope));
         };
-        let Some(syntax) = state.fields.remove(binder_name) else {
+        let Some(field) = state.fields.remove(binder_name) else {
             // Source order is semantic: the first source providing a field wins.
             // Copied fields remain real constructor arguments; K1 checks any
             // dependency invalidated by a preceding explicit replacement.
@@ -2398,11 +2633,20 @@ impl Context {
             }
             return Err(error(RecordTermError::MissingField(binder_name.clone())));
         };
-        Ok(RecordStep::Field {
-            syntax,
-            domain: binder_type.clone(),
-            target: RecordTarget::Constructor(body.clone()),
-        })
+        match field {
+            RecordField::Value(syntax) => Ok(RecordStep::Field {
+                syntax,
+                domain: binder_type.clone(),
+                target: RecordTarget::Constructor(body.clone()),
+            }),
+            RecordField::Nested(fields) => self.nested_record_field(
+                fields,
+                binder_name,
+                binder_type.clone(),
+                &state.sources,
+                RecordTarget::Constructor(body.clone()),
+            ),
+        }
     }
 
     pub(super) fn accept_record_field(

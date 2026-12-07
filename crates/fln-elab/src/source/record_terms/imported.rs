@@ -37,7 +37,7 @@ pub(super) struct ImportedLayout {
 }
 
 enum Input<'a> {
-    Explicit(&'a Syntax),
+    Explicit(RecordField<'a>),
     Copy(Typed),
     Missing,
 }
@@ -429,13 +429,23 @@ impl Context {
             self.tick()?;
             let index = state.cursor;
             let field = &mut state.fields[index];
-            match &field.input {
-                Input::Explicit(syntax) => {
+            match &mut field.input {
+                Input::Explicit(RecordField::Value(syntax)) => {
                     return Ok(RecordStep::Field {
-                        syntax,
+                        syntax: *syntax,
                         domain: self.instantiate(&field.type_)?,
                         target: RecordTarget::Imported(index),
                     });
+                }
+                Input::Explicit(RecordField::Nested(fields)) => {
+                    let domain = self.instantiate(&field.type_)?;
+                    return self.nested_record_field(
+                        std::mem::take(fields),
+                        &field.name,
+                        domain,
+                        &state.frame.sources,
+                        RecordTarget::Imported(index),
+                    );
                 }
                 Input::Copy(value) => {
                     return Ok(RecordStep::Copy {

@@ -228,6 +228,32 @@ fn check_native(engine: &Engine, source: &str, trace: &str, expected: ClosedVmVa
 }
 
 #[test]
+fn nested_record_updates_evaluate_shared_effectful_sources_once_on_native_and_flbc() {
+    fixture(|engine, compiler| {
+        check(
+            engine,
+            compiler,
+            r#"
+structure Point where
+  x : Nat
+  y : Nat
+structure Pair where
+  left : Point
+  right : Point
+def produce (n : Nat) : Pair := dbg_trace "source"; {
+  left.x := n, left.y := n + 1, right.x := n + 2, right.y := n + 3
+}
+def revise (n : Nat) : Pair := { produce n with left.x := 17, right.y := 20 }
+#eval let result := revise 2; result.left.x + result.left.y + result.right.x + result.right.y - 2
+"#,
+            "source\n",
+            ClosedVmValue::Scalar(42),
+            "42",
+        );
+    });
+}
+
+#[test]
 fn checked_thunks_share_forces_keep_allocations_distinct_and_delay_only_the_body() {
     fixture(|engine, compiler| {
         for (source, trace, constructor) in [

@@ -4772,6 +4772,19 @@ impl Context {
                                         self.accept_record_field(&mut state, &target, value)?;
                                         tasks.push(Task::RecordNext(state));
                                     }
+                                    record_terms::RecordStep::Nested {
+                                        parts,
+                                        domain,
+                                        sources,
+                                        target,
+                                    } => {
+                                        tasks.push(Task::RecordField(state, target));
+                                        tasks.push(Task::RecordPrepare(
+                                            parts,
+                                            Some(domain),
+                                            sources,
+                                        ));
+                                    }
                                     record_terms::RecordStep::Complete(term) => {
                                         if state.empty_braces()
                                             && self.empty_braces_ambiguous(&term.type_)?

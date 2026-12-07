@@ -61,6 +61,20 @@ fn record_updates_and_chained_projections_preserve_nested_owned_fields() {
         "42",
     );
 }
+
+#[test]
+fn nested_field_paths_construct_update_and_run_through_native_record_layouts() {
+    let engine = base(
+        "structure Item where\n  label : String\n  count : Nat\nstructure Box where\n  item : Item\n  flag : Bool",
+    );
+    run(
+        &engine,
+        "def before : Box := { item.label := \"hello\", item.count := 7, flag := true }\n\
+         def update (value : Box) : Box := { value with item.count := 37 }\n\
+         #eval let result := update before; result.item.count + String.length result.item.label",
+        "42",
+    );
+}
 #[test]
 fn records_are_captured_and_returned_by_local_closures() {
     let engine = base("structure Item where\n  count : Nat\n  label : String");
