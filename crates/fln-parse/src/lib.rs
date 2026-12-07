@@ -5969,14 +5969,10 @@ fn parse_definition_with_grammar(
     .then(|| deriving_start(&tokens, value_index))
     .flatten();
     let token_end = deriving_at.unwrap_or(tokens.len());
-    // A trailing `where` block of a `:=` definition or theorem (`declValSimple`'s
-    // `whereDecls`). An instance's own `where` is its structure body, never this.
-    let where_index = (!equations
-        && !is_instance
-        && !structure_where
-        && !bare_opaque
-        && grammar == DefinitionGrammar::Scalar)
-        .then(|| where_decls::start(&tokens, value_index))
+    // All three declVal forms end in optional whereDecls. In a structure body
+    // the first `where` is the body opener, so search only after that token.
+    let where_index = (!bare_opaque && grammar == DefinitionGrammar::Scalar)
+        .then(|| where_decls::start(&tokens[..token_end], value_index))
         .flatten();
     let (let_bindings, body_start) = if equations || structure_where || bare_opaque {
         (Vec::new(), assignment_index)
@@ -6051,7 +6047,7 @@ fn parse_definition_with_grammar(
             &leaves,
             &view,
             &tokens,
-            assignment_index..termination_at.unwrap_or(token_end),
+            assignment_index..termination_at.unwrap_or(value_end),
             grammar,
         )?
     } else {
@@ -6065,7 +6061,12 @@ fn parse_definition_with_grammar(
         )?
     };
     let where_decls = match where_index {
-        Some(at) => null_node(vec![where_decls::syntax(&leaves, &view, &tokens, at)?]),
+        Some(at) => null_node(vec![where_decls::syntax(
+            &leaves,
+            &view,
+            &tokens[..token_end],
+            at,
+        )?]),
         None => null_node(Vec::new()),
     };
     let termination = match termination_at {
@@ -6078,7 +6079,13 @@ fn parse_definition_with_grammar(
     let declaration_value = if bare_opaque {
         null_node(Vec::new())
     } else if structure_where {
-        where_decls::struct_instance(&leaves, &view, &tokens, assignment_index)?
+        where_decls::struct_instance(
+            &leaves,
+            &view,
+            &tokens[..value_end],
+            assignment_index,
+            where_decls,
+        )?
     } else if equations {
         // `declValEqns := matchAltsWhereDecls` (`Lean/Parser/Command.lean`): the
         // alternatives, termination hints and `where` block sit in one node.
@@ -6086,7 +6093,7 @@ fn parse_definition_with_grammar(
             parser_kind(&["Command", "declValEqns"]),
             vec![Syntax::node(
                 parser_kind(&["Term", "matchAltsWhereDecls"]),
-                vec![value, termination, null_node(Vec::new())],
+                vec![value, termination, where_decls],
             )],
         )
     } else {

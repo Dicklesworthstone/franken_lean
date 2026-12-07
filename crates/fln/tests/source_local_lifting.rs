@@ -70,6 +70,55 @@ fn local_and_where_helpers_have_public_checked_names() {
 }
 
 #[test]
+fn where_helpers_scope_over_equations_and_structure_fields() {
+    let base = check(
+        &engine(),
+        "structure Box where\n  val : Nat\n\
+         def choose (offset : Nat) : Bool → Nat\n  | true => add 1\n  | false => add 2\n\
+         where\n  add (n : Nat) : Nat := offset + n\n\
+         def boxed (n : Nat) : Box where\n  val := value\n\
+         where\n  value : Nat := n\n\
+         class Choice (A : Type) where\n  val : A\n\
+         instance natChoice : Choice Nat where\n  val := value\n\
+         where\n  value : Nat := 3\n\
+         instance boolChoice : Choice Bool := { val := value } where\n  value : Bool := true",
+    );
+    for (owner, local) in [
+        ("choose", "add"),
+        ("boxed", "value"),
+        ("natChoice", "value"),
+        ("boolChoice", "value"),
+    ] {
+        helper(&base, &[owner, local]);
+    }
+    check(
+        &base,
+        "theorem first : choose 4 true = 5 := rfl\n\
+         theorem second : choose 4 false = 6 := rfl\n\
+         theorem captured : choose.add 5 2 = 7 := rfl\n\
+         theorem field : (boxed 8).val = 8 := rfl\n\
+         theorem fromFields : natChoice.val = 3 := rfl\n\
+         theorem fromTerm : boolChoice.val = true := rfl",
+    );
+}
+
+#[test]
+fn pattern_variables_do_not_escape_to_a_where_helper() {
+    let base = engine();
+    let before = base.logical_root(&KVMap::new());
+    let source = b"def bad : Nat -> Nat\n  | n => helper\nwhere\n  helper : Nat := n";
+    assert!(
+        base.check_source_files(
+            &[source],
+            &KVMap::new(),
+            SourceCheckLimits::new(EngineAdmissionLimits::new(budget())),
+        )
+        .is_err()
+    );
+    assert_eq!(before, base.logical_root(&KVMap::new()));
+}
+
+#[test]
 fn recursive_helpers_close_only_used_parameters_in_the_original_order() {
     let base = check(
         &engine(),

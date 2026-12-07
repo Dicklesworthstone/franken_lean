@@ -308,7 +308,7 @@ fn rec_declaration(declaration: Syntax, doc: Syntax, attributes: Syntax, suffix:
 }
 
 /// `instance … where fields` (`Command.whereStructInst`, `"where" structInstFields
-/// optDeriving`): one `structInstField` per field, `name binders [: type] := value`, delimited like
+/// (whereDecls)?`): one `structInstField` per field, `name binders [: type] := value`, delimited like
 /// `where` declarations. The elaborator reads it as the structure instance `{ fields }`,
 /// with a field's binders abstracted over its value.
 pub(super) fn struct_instance(
@@ -316,6 +316,7 @@ pub(super) fn struct_instance(
     view: &SourceView,
     tokens: &[LexedToken],
     keyword: usize,
+    where_decls: Syntax,
 ) -> Result<Syntax, NatDefinitionParseError> {
     // `instance … where` with no field: every field takes its default.
     let starts = if keyword + 1 == tokens.len() {
@@ -339,7 +340,7 @@ pub(super) fn struct_instance(
                 parser_kind(&["Term", "structInstFields"]),
                 vec![null_node(fields)],
             ),
-            null_node(Vec::new()),
+            where_decls,
         ],
     ))
 }
@@ -512,6 +513,39 @@ mod tests {
             panic!("expected a syntax node");
         };
         args
+    }
+
+    #[test]
+    fn trailing_helpers_occupy_the_where_slot_of_each_declaration_value() {
+        for (source, owner, slot) in [
+            (
+                "def pick : Bool → Nat\n  | true => helper\n  | false => 0\nwhere\n  helper := 1",
+                parser_kind(&["Term", "matchAltsWhereDecls"]),
+                2,
+            ),
+            (
+                "instance get : Get Nat where\r\n  get := helper\r\nwhere\r\n  helper := 1",
+                parser_kind(&["Command", "whereStructInst"]),
+                2,
+            ),
+            (
+                "instance get : Get Nat := { get := helper } where\n  helper := 1",
+                parser_kind(&["Command", "declValSimple"]),
+                3,
+            ),
+        ] {
+            let parsed = parse_definition(source.as_bytes()).unwrap();
+            assert_eq!(parsed.reconstruct_original(), source.as_bytes());
+            let mut bodies = Vec::new();
+            nodes(parsed.syntax(), &owner, &mut bodies);
+            let [body] = bodies.as_slice() else {
+                panic!("expected one {owner:?} in {source}");
+            };
+            let [helpers] = children(&body[slot]) else {
+                panic!("missing helper block in {source}");
+            };
+            assert_eq!(helpers.kind(), Some(&parser_kind(&["Term", "whereDecls"])));
+        }
     }
 
     #[test]

@@ -8676,12 +8676,12 @@ fn definition_elaboration(
     let equations = definition[3].kind() == Some(&parser_kind(&["Command", "declValEqns"]));
     let struct_instance;
     let empty_suffix;
-    let empty_where;
     // `whereStructInst` is any declaration's value (`declVal`, `Lean/Parser/Command.lean`).
     let (body, termination, where_clause) =
         // ubs:ignore[rust.security.constant-time-compare] Public parser-node kinds carry no secret.
         if definition[3].kind() == Some(&parser_kind(&["Command", "whereStructInst"])) {
-            struct_instance = where_struct_instance(&definition[3])?;
+            let where_clause;
+            (struct_instance, where_clause) = where_struct_instance(&definition[3])?;
             empty_suffix = Syntax::node(
                 parser_kind(&["Termination", "suffix"]),
                 vec![
@@ -8689,8 +8689,7 @@ fn definition_elaboration(
                     Syntax::node(Name::from_components(["null"]), Vec::new()),
                 ],
             );
-            empty_where = Syntax::node(Name::from_components(["null"]), Vec::new());
-            (&struct_instance, &empty_suffix, &empty_where)
+            (&struct_instance, &empty_suffix, where_clause)
         } else if equations {
             let parts = expect_node(
                 &definition[3],
@@ -8734,18 +8733,6 @@ fn definition_elaboration(
             expected: "no termination_by or decreasing_by on partial def",
         });
     }
-    // `where` declarations scope over the body as `let rec` declarations, the pin's
-    // `expandWhereDecls`; each is its own group here, so a later one may call an
-    // earlier one.
-    let with_where;
-    let body = match expect_null_args(where_clause, "where clause")? {
-        [] => body,
-        [where_decls] if !equations => {
-            with_where = where_body(where_decls, body)?;
-            &with_where
-        }
-        _ => return Err(failure(SourceInferenceError::Scope)),
-    };
     if !is_theorem && !is_instance && !is_abbrev && !is_opaque {
         expect_empty_null(&definition[4], "absent definition clauses")?;
     }
@@ -8767,6 +8754,18 @@ fn definition_elaboration(
         &generated
     } else {
         body
+    };
+    // `where` declarations scope over the body as `let rec` declarations, the pin's
+    // `expandWhereDecls`; each is its own group here, so a later one may call an
+    // earlier one.
+    let with_where;
+    let body = match expect_null_args(where_clause, "where clause")? {
+        [] => body,
+        [where_decls] => {
+            with_where = where_body(where_decls, body)?;
+            &with_where
+        }
+        _ => return Err(failure(SourceInferenceError::Scope)),
     };
     context.watch_equation_patterns(body);
     let body_result = context.definition_body(
@@ -10055,7 +10054,7 @@ fn field_equations_as_lambda(field: &Syntax) -> Syntax {
     )
 }
 
-fn where_struct_instance(syntax: &Syntax) -> Result<Syntax, NatDefinitionElabError> {
+fn where_struct_instance(syntax: &Syntax) -> Result<(Syntax, &Syntax), NatDefinitionElabError> {
     let parts = expect_node(
         syntax,
         &parser_kind(&["Command", "whereStructInst"]),
@@ -10063,7 +10062,6 @@ fn where_struct_instance(syntax: &Syntax) -> Result<Syntax, NatDefinitionElabErr
         "instance where block",
     )?;
     expect_atom(&parts[0], "where", "instance where keyword")?;
-    expect_empty_null(&parts[2], "instance deriving clause")?;
     let fields = expect_node(
         &parts[1],
         &parser_kind(&["Term", "structInstFields"]),
@@ -10088,19 +10086,22 @@ fn where_struct_instance(syntax: &Syntax) -> Result<Syntax, NatDefinitionElabErr
         )?;
         rows.push(field_equations_as_lambda(item));
     }
-    Ok(Syntax::node(
-        parser_kind(&["Term", "structInst"]),
-        vec![
-            atom("{"),
-            null(Vec::new()),
-            Syntax::node(parser_kind(&["Term", "structInstFields"]), vec![null(rows)]),
-            Syntax::node(
-                parser_kind(&["Term", "optEllipsis"]),
-                vec![null(Vec::new())],
-            ),
-            null(Vec::new()),
-            atom("}"),
-        ],
+    Ok((
+        Syntax::node(
+            parser_kind(&["Term", "structInst"]),
+            vec![
+                atom("{"),
+                null(Vec::new()),
+                Syntax::node(parser_kind(&["Term", "structInstFields"]), vec![null(rows)]),
+                Syntax::node(
+                    parser_kind(&["Term", "optEllipsis"]),
+                    vec![null(Vec::new())],
+                ),
+                null(Vec::new()),
+                atom("}"),
+            ],
+        ),
+        &parts[2],
     ))
 }
 
