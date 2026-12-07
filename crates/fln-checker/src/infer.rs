@@ -4625,7 +4625,7 @@ impl<'a> InferenceEngine<'a> {
                 },
             ));
         }
-        let always_data = proof_conversion::inductive_result_sort_is_nonzero(structure);
+        let always_data = structure.inductive_result_sort_is_nonzero();
         let reduced_reference = self.store_generated(Arc::new(reduced));
         let telescope = ProjectionTelescope {
             state,

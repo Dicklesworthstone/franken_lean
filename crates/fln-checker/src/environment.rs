@@ -640,6 +640,27 @@ impl ConstantDeclaration {
             _ => None,
         }
     }
+
+    /// Whether an inductive declaration's telescope terminates in a statically
+    /// nonzero `Sort`, guaranteeing no term of that inductive (or partial
+    /// application of its constructors) can ever inhabit `Prop`.
+    pub(crate) fn inductive_result_sort_is_nonzero(&self) -> bool {
+        let ty = self.type_();
+        let mut id = ty.root();
+        let mut budget = ty.nodes().len().saturating_add(1);
+        while budget > 0 {
+            budget -= 1;
+            match ty.node(id) {
+                Some(crate::wire::ExprNode::Forall { body, .. }) => id = *body,
+                Some(crate::wire::ExprNode::Metadata { expression, .. }) => id = *expression,
+                Some(crate::wire::ExprNode::Sort { level }) => {
+                    return crate::universe::level_is_always_nonzero(ty.levels(), *level);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
 }
 
 /// One input row. The name becomes the immutable map key on successful build.

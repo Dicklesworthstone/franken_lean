@@ -129,19 +129,36 @@ def isNatLit : Expr → Bool
   | .lit (.natVal _) => true
   | _ => false
 
+private partial def visitSiteWithHit (pick : Expr → Bool) (rw : Expr → Expr) (e : Expr) :
+    StateM (Option Nat × Option Expr) Expr := do
+  let (some remaining, hit) ← get | return e
+  if pick e then
+    match remaining with
+    | 0 =>
+      set ((none : Option Nat), some e)
+      return rw e
+    | n + 1 => set (some n, hit)
+  e.traverseChildren (visitSiteWithHit pick rw)
+
 def applyNatCollide (e : Expr) (siteIx sites : Nat) : Option Expr :=
-  let first := rewriteSite isNatLit
-    (fun lit => match lit with
-      | .lit (.natVal v) =>
-        .lit (.natVal (if v == natCollideLow then natCollideHigh else natCollideLow))
-      | other => other)
-    e siteIx
-  if sites < 2 then
-    first
-  else
-    let secondSite := (siteIx + 1) % sites
-    first.bind fun e1 =>
-      rewriteSite isNatLit (fun _ => .lit (.natVal natCollideHigh)) e1 secondSite
+  let (e1, (_, hit)) :=
+    (visitSiteWithHit isNatLit
+      (fun lit => match lit with
+        | .lit (.natVal v) =>
+          .lit (.natVal (if v == natCollideLow then natCollideHigh else natCollideLow))
+        | other => other)
+      e).run (some siteIx, none)
+  match hit with
+  | none => none
+  | some orig =>
+    if sites < 2 then
+      some e1
+    else
+      let secondSite := (siteIx + 1) % sites
+      let secondVal := match orig with
+        | .lit (.natVal v) => if v == natCollideLow then natCollideLow else natCollideHigh
+        | _ => natCollideHigh
+      rewriteSite isNatLit (fun _ => .lit (.natVal secondVal)) e1 secondSite
 
 def flipBinderInfo : BinderInfo → BinderInfo
   | .default => .implicit
@@ -208,6 +225,8 @@ private def applyOpByName (name : String) (e : Expr) : Option Expr :=
 #guard applyOpByName "nat_collide" (mkRawNatLit natCollideLow) == some (mkRawNatLit natCollideHigh)
 #guard applyOpByName "nat_collide" (mkApp2 (mkConst `Nat.add) (mkRawNatLit 1) (mkRawNatLit 2)) ==
     some (mkApp2 (mkConst `Nat.add) (mkRawNatLit natCollideLow) (mkRawNatLit natCollideHigh))
+#guard applyOpByName "nat_collide" (mkApp2 (mkConst `Nat.add) (mkRawNatLit natCollideLow) (mkRawNatLit 0)) ==
+    some (mkApp2 (mkConst `Nat.add) (mkRawNatLit natCollideHigh) (mkRawNatLit natCollideLow))
 
 #guard applyOpByName "proj_idx" (.proj `Prod 0 (.const `p [])) ==
     some (.proj `Prod 1 (.const `p []))

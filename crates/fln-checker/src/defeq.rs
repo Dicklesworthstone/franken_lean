@@ -3542,24 +3542,6 @@ fn unit_like_argument_matches(
     Ok(true)
 }
 
-fn inductive_sort_always_nonzero(inductive: &crate::environment::ConstantDeclaration) -> bool {
-    let ty = inductive.type_();
-    let mut id = ty.root();
-    let mut budget = ty.nodes().len().saturating_add(1);
-    while budget > 0 {
-        budget -= 1;
-        match ty.node(id) {
-            Some(ExprNode::Forall { body, .. }) => id = *body,
-            Some(ExprNode::Metadata { expression, .. }) => id = *expression,
-            Some(ExprNode::Sort { level }) => {
-                return crate::universe::level_is_always_nonzero(ty.levels(), *level);
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
 /// Recover a fully applied constructor of a statically non-`Prop` inductive
 /// family with at least two constructors (e.g. `Nat`, `Bool`, `List`, `Option`).
 ///
@@ -3612,7 +3594,7 @@ fn saturated_non_prop_multi_ctor(
                 let Some(ind_meta) = ind.inductive_metadata() else {
                     return Ok(None);
                 };
-                if ind_meta.constructors().len() < 2 || !inductive_sort_always_nonzero(ind) {
+                if ind_meta.constructors().len() < 2 || !ind.inductive_result_sort_is_nonzero() {
                     return Ok(None);
                 }
                 return Ok(Some(name.clone()));

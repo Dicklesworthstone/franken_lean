@@ -2250,7 +2250,9 @@ impl Probe<'_> {
             let inductive = ctor.inductive().clone();
             self.constant_lookup
                 .find(constants, &inductive)
-                .is_some_and(inductive_result_sort_is_nonzero)
+                .is_some_and(
+                    crate::environment::ConstantDeclaration::inductive_result_sort_is_nonzero,
+                )
         } else {
             false
         };
@@ -4140,32 +4142,6 @@ fn head_constant(term: &WireExpr) -> Option<&WireName> {
     }
 }
 
-/// Whether `root` is strictly nonzero (`>= 1`) for every universe-parameter
-/// instantiation (`Succ(_)`, `Max` containing a nonzero branch, or `IMax` with
-/// a nonzero second argument).
-/// Whether an inductive declaration's telescope terminates in a statically
-/// nonzero `Sort`, guaranteeing no term of that inductive (or partial
-/// application of its constructors) can ever inhabit `Prop`.
-pub(super) fn inductive_result_sort_is_nonzero(
-    inductive: &crate::environment::ConstantDeclaration,
-) -> bool {
-    let ty = inductive.type_();
-    let mut id = ty.root();
-    let mut budget = ty.nodes().len().saturating_add(1);
-    while budget > 0 {
-        budget -= 1;
-        match ty.node(id) {
-            Some(ExprNode::Forall { body, .. }) => id = *body,
-            Some(ExprNode::Metadata { expression, .. }) => id = *expression,
-            Some(ExprNode::Sort { level }) => {
-                return crate::universe::level_is_always_nonzero(ty.levels(), *level);
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
 /// Whether an application headed by `name` is statically guaranteed NOT to be
 /// a proof (`Inductive` type constructors and constructors of statically
 /// non-`Prop` inductives).
@@ -4182,7 +4158,7 @@ fn is_statically_non_proof_head(
     constant
         .constructor_metadata()
         .and_then(|ctor| constants.find(ctor.inductive()))
-        .is_some_and(inductive_result_sort_is_nonzero)
+        .is_some_and(crate::environment::ConstantDeclaration::inductive_result_sort_is_nonzero)
 }
 
 /// Whether direct applications of `name` obey exact (iff) structural
@@ -4308,7 +4284,7 @@ fn is_exact_injective_head(
     }
     constants
         .find(ctor.inductive())
-        .is_some_and(inductive_result_sort_is_nonzero)
+        .is_some_and(crate::environment::ConstantDeclaration::inductive_result_sort_is_nonzero)
 }
 
 /// Whether `term` has a Nat/String literal or `Nat.*` head where untyped
