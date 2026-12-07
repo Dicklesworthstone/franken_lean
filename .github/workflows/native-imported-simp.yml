@@ -6,6 +6,8 @@ on:
       - '.github/workflows/native-imported-simp.yml'
       - 'rust-toolchain.toml'
       - 'Cargo.lock'
+      - 'SUITE.lock'
+      - 'scripts/ci/checkout_asupersync.sh'
       - 'crates/fln-elab/src/source/scope/simp*'
       - 'crates/fln-elab/src/source/scope/simp/**'
       - 'crates/fln-elab/src/source/tactics/rewrite.rs'
@@ -14,6 +16,7 @@ on:
       - 'crates/fln-env/src/extensions.rs'
       - 'crates/fln-olean/examples/simp_journal_population.rs'
       - 'crates/fln/tests/source_default_simp.rs'
+      - 'crates/fln/tests/source_module_artifacts/simp.rs'
       - 'crates/fln-olean/src/source_extensions*'
       - 'crates/fln-olean/src/source_extensions/**'
       - 'crates/fln-conformance/fixtures/tag_attributes/prelude.*'
@@ -33,6 +36,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Provision the locked suite dependency
+        run: bash scripts/ci/checkout_asupersync.sh
       - name: Install repository toolchain
         run: |
           channel=$(python3 -I -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml","rb"))["toolchain"]["channel"])')
@@ -43,6 +48,8 @@ jobs:
         run: cargo test --locked -p fln-elab --lib source::scope::simp::imports -- --nocapture
       - name: Test imported rules and the required checked-in Prelude
         run: cargo test --locked -p fln --lib source_check::modules::imported::simp::tests -- --nocapture --test-threads=1
+      - name: Test ordered rewriting across a physical module import
+        run: cargo test --locked -p fln --test source_module_artifacts classes::simp::permutative_default_rule_orders_rewrites_after_physical_import -- --exact
       - name: Test ordinary source default simp
         run: cargo test --locked -p fln --test source_default_simp -- --nocapture --test-threads=1
       - name: Fetch the pinned library as artifact data
@@ -61,16 +68,15 @@ jobs:
             'lean-4.32.0-linux/lib/lean/*.olean.private'
           echo "FLN_REFERENCE_LIB=$RUNNER_TEMP/fln-reference/lean-4.32.0-linux/lib/lean" >> "$GITHUB_ENV"
           echo "FLN_REQUIRE_REFERENCE=1" >> "$GITHUB_ENV"
-      - name: Derive the pinned Init simp population natively
+      - name: Measure pinned Init, Std and Lean simp journals
         if: ${{ !cancelled() && steps.pinned.outcome == 'success' }}
         run: |
           cargo test --locked -p fln-olean --example simp_journal_population
-          cargo run --locked --release -p fln-olean --example simp_journal_population -- "$FLN_REFERENCE_LIB" Init
+          cargo run --locked --release -p fln-olean --example simp_journal_population -- "$FLN_REFERENCE_LIB" Init Std Lean
       - name: Import real Init and use its default List and Nat simp rules
         if: ${{ !cancelled() && steps.pinned.outcome == 'success' }}
         run: cargo test --locked --release -p fln --lib source_check::modules::imported::simp::tests::pinned_init_restores_the_reported_list_and_nat_default_simp_goals -- --exact --nocapture --test-threads=1
-      - name: Derive the pinned Std and Lean simp populations natively
+      - name: Check measured journal bounds and typed refusal
         if: ${{ !cancelled() && steps.pinned.outcome == 'success' }}
         run: |
-          cargo run --locked --release -p fln-olean --example simp_journal_population -- "$FLN_REFERENCE_LIB" Std Lean
           cargo test --locked --release -p fln --lib source_check::modules::imported::simp::tests::pinned_init_std_and_lean_populations_match_derived_journal_bounds_and_oversize_refuses_typed -- --exact --nocapture --test-threads=1

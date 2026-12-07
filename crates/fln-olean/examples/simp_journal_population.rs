@@ -127,14 +127,16 @@ fn entry_native_metrics(entry: &SimpEntry) -> Result<(u64, u128), String> {
     let max_bytes = match &entry.kind {
         SimpKind::Theorem(theorem) => {
             let erase_bytes = source_payload_bytes(&theorem.origin)?;
-            if theorem.post
-                && !theorem.origin_reverse
-                && !theorem.permutation
+            if !theorem.origin_reverse
                 && let ExprNode::Const { name, .. } = theorem.proof.node()
             {
                 let origin_bytes = structural_name_bytes(&theorem.origin)?;
                 let proof_name_bytes = structural_name_bytes(name)?;
-                let proof_bytes = 14usize
+                // fln-elab::source::scope::simp::in_phase prefixes pre-rules
+                // with its eight-byte phase envelope. Permutations use the
+                // same proof payload as every other forward theorem.
+                let header_bytes = if theorem.post { 14usize } else { 22usize };
+                let proof_bytes = header_bytes
                     .checked_add(origin_bytes)
                     .and_then(|n| n.checked_add(proof_name_bytes))
                     .ok_or("simp proof payload overflow")?;
@@ -429,6 +431,33 @@ mod tests {
         assert!(population.metrics.max_payload_bytes > 0);
         assert!(population.imports.is_empty());
         assert!(inspect(public, None).is_err());
+    }
+
+    #[test]
+    fn counts_forward_permutations_and_pre_phase_envelopes() {
+        use fln_core::expr::Expr;
+        use fln_olean::source_extensions::SimpTheorem;
+
+        for (post, reverse, expected_bytes) in
+            [(true, false, 35), (false, false, 43), (false, true, 26)]
+        {
+            let entry = SimpEntry {
+                scope: None,
+                kind: SimpKind::Theorem(SimpTheorem {
+                    origin: Name::from_components(["rule"]),
+                    proof: Expr::const_(Name::from_components(["eqn"]), vec![]),
+                    level_params: vec![],
+                    origin_reverse: reverse,
+                    priority: 1000,
+                    post,
+                    permutation: true,
+                    reflexive: false,
+                    backward_reflexive: false,
+                    keys: vec![],
+                }),
+            };
+            assert_eq!(entry_native_metrics(&entry).unwrap(), (1, expected_bytes));
+        }
     }
 
     #[test]
