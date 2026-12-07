@@ -28,19 +28,29 @@
 #![forbid(unsafe_code)]
 
 use fln_core::expr::Expr;
-use fln_core::name::Name;
 
 pub mod dtree;
 pub mod egraph;
+pub mod grind;
 pub mod norm_num;
 pub mod omega;
+pub mod portfolio;
 pub mod simp;
 pub use dtree::{
     CompiledDTree, DTREE_AUTOMATON_VERSION, DTree, DTreeCodecError, DTreeInconclusive, DTreeKey,
     DTreeLimits, DTreeLiteral, DiscriminationTree, flatten,
 };
 pub use egraph::{EClassId, EGraphConfig, EGraphOutcome, ENode, RewriteJustification};
+pub use grind::{
+    GrindConfig, GrindEngine, GrindGoal, GrindHypothesis, GrindOutcome, GrindRewriteRule,
+    GrindTheoryHook, NormNumTheoryHook, OmegaLinearHook, TheoryHookId, TheoryHookResult,
+    TheoryLemma,
+};
 pub use omega::{LinearConstraint, OmegaOutcome};
+pub use portfolio::{
+    PortfolioConfig, PortfolioLaneOutcome, PortfolioLaneStatus, PortfolioOutcome, PortfolioReport,
+    RacingPolicy, expr_ast_size, race, race_with_report,
+};
 pub use simp::{
     HeadSignature, SimpCompileError, SimpConfig, SimpContext, SimpEngine, SimpOutcome, SimpRule,
     SimpSet, Transparency,
@@ -50,10 +60,9 @@ pub use simp::{
 // §12.1 — simp driver (implemented in `simp`)
 // §12.2 — discrimination-tree indexes (implemented in `dtree`)
 // §12.3 — e-graph saturation lane (implemented in `egraph`)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// §12.4 — norm_num / omega
+// §12.4 — norm_num / omega (implemented in `norm_num` and `omega`)
+// §12.6 — grind (implemented in `grind`)
+// §12.7 — portfolio racing (implemented in `portfolio`)
 // ---------------------------------------------------------------------------
 
 /// Outcome of `norm_num` evaluation.
@@ -65,54 +74,6 @@ pub enum NormNumOutcome {
     Unsupported,
     /// Budget exhausted.
     Inconclusive,
-}
-
-// ---------------------------------------------------------------------------
-// §12.6 — grind (congruence closure + e-matching + theories)
-// ---------------------------------------------------------------------------
-
-/// A theory-hook identifier for pluggable `grind` extensions.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TheoryHookId(pub Name);
-
-/// Outcome of the `grind` tactic.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GrindOutcome {
-    /// Closed the goal with a proof.
-    Proved { proof: Expr },
-    /// Simplified the goal but did not close it.
-    Simplified { new_goal: Expr },
-    /// No progress was made.
-    Stuck,
-    /// Budget exhausted.
-    Inconclusive { steps_used: u64 },
-}
-
-// ---------------------------------------------------------------------------
-// §12.7 — portfolio / speculative tactic racing
-// ---------------------------------------------------------------------------
-
-/// Policy for selecting the winner among speculative tactic runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RacingPolicy {
-    /// First to succeed wins; losers are cancelled.
-    FirstSuccess,
-    /// All run to completion; shortest proof wins.
-    ShortestProof,
-}
-
-/// Outcome of a portfolio race.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PortfolioOutcome {
-    /// A tactic won the race.
-    Winner {
-        /// Index of the winning tactic in the input list.
-        index: usize,
-        /// The proof produced by the winner.
-        proof: Expr,
-    },
-    /// All tactics failed or were inconclusive.
-    AllFailed,
 }
 
 // ---------------------------------------------------------------------------

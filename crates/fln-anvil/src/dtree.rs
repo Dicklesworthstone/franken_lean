@@ -611,6 +611,14 @@ impl CompiledDTree {
         cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<Name>, DTreeCodecError> {
         let mut meter = DTreeMeter::new(limits, cancel);
+        self.candidates_with_meter(term, &mut meter)
+    }
+
+    fn candidates_with_meter(
+        &self,
+        term: &Expr,
+        meter: &mut DTreeMeter<'_>,
+    ) -> Result<Vec<Name>, DTreeCodecError> {
         let keys = flatten(term);
         let mut matches = Vec::new();
         let mut work = vec![(0usize, 0usize)];
@@ -646,6 +654,10 @@ impl CompiledDTree {
         cancel: &mut dyn FnMut() -> bool,
     ) -> Result<DTree, DTreeCodecError> {
         let mut meter = DTreeMeter::new(limits, cancel);
+        self.to_dtree_with_meter(&mut meter)
+    }
+
+    fn to_dtree_with_meter(&self, meter: &mut DTreeMeter<'_>) -> Result<DTree, DTreeCodecError> {
         // Bottom-up assembly in reverse topological order (valid because every
         // edge satisfies `target > parent`). Zero recursion.
         let mut built: Vec<Option<DTreeNode>> = (0..self.nodes.len()).map(|_| None).collect();
@@ -692,7 +704,8 @@ impl DiscriminationTree {
         limits: DTreeLimits,
         cancel: &mut dyn FnMut() -> bool,
     ) -> Result<CompiledDTree, DTreeCodecError> {
-        self.parse_flat(limits, cancel)
+        let mut meter = DTreeMeter::new(limits, cancel);
+        self.parse_flat_with_meter(&mut meter)
     }
 
     /// Validate integrity (magic, version, SHA-256 content hash, canonical
@@ -703,7 +716,8 @@ impl DiscriminationTree {
         limits: DTreeLimits,
         cancel: &mut dyn FnMut() -> bool,
     ) -> Result<(), DTreeCodecError> {
-        let _ = self.parse_flat(limits, cancel)?;
+        let mut meter = DTreeMeter::new(limits, cancel);
+        let _ = self.parse_flat_with_meter(&mut meter)?;
         Ok(())
     }
 
@@ -714,14 +728,16 @@ impl DiscriminationTree {
     }
 
     /// Decode this compiled CAS artifact back into a live [`DTree`] under
-    /// explicit limits and cancellation.
+    /// explicit limits and cancellation (enforcing one cumulative step budget
+    /// across validation and trie assembly).
     pub fn decode_with_limits(
         &self,
         limits: DTreeLimits,
         cancel: &mut dyn FnMut() -> bool,
     ) -> Result<DTree, DTreeCodecError> {
-        let loaded = self.parse_flat(limits, cancel)?;
-        loaded.to_dtree(limits, cancel)
+        let mut meter = DTreeMeter::new(limits, cancel);
+        let loaded = self.parse_flat_with_meter(&mut meter)?;
+        loaded.to_dtree_with_meter(&mut meter)
     }
 
     /// One-shot candidate query over the serialized CAS artifact. Prefer
@@ -731,23 +747,24 @@ impl DiscriminationTree {
         self.candidates_with_limits(term, DTreeLimits::default(), &mut || false)
     }
 
-    /// One-shot metered candidate query over the serialized CAS artifact.
+    /// One-shot metered candidate query over the serialized CAS artifact
+    /// (enforcing one cumulative step budget across validation and lookup).
     pub fn candidates_with_limits(
         &self,
         term: &Expr,
         limits: DTreeLimits,
         cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<Name>, DTreeCodecError> {
-        let loaded = self.parse_flat(limits, cancel)?;
-        loaded.candidates_with_limits(term, limits, cancel)
+        let mut meter = DTreeMeter::new(limits, cancel);
+        let loaded = self.parse_flat_with_meter(&mut meter)?;
+        loaded.candidates_with_meter(term, &mut meter)
     }
 
-    fn parse_flat(
+    fn parse_flat_with_meter(
         &self,
-        limits: DTreeLimits,
-        cancel: &mut dyn FnMut() -> bool,
+        meter: &mut DTreeMeter<'_>,
     ) -> Result<CompiledDTree, DTreeCodecError> {
-        let mut meter = DTreeMeter::new(limits, cancel);
+        let limits = meter.limits;
         meter.tick(1)?;
         if self.automaton.len() > limits.max_bytes {
             return Err(DTreeInconclusive::ByteLimit.into());
@@ -823,7 +840,7 @@ impl DiscriminationTree {
         let mut names: Vec<Name> = Vec::with_capacity(name_count.min(1024));
         for _ in 0..name_count {
             meter.tick(1)?;
-            let name = decode_name(&mut reader, &mut meter)?;
+            let name = decode_name(&mut reader, meter)?;
             if let Some(prev) = names.last()
                 && prev.cmp(&name) != Ordering::Less
             {
@@ -873,7 +890,7 @@ impl DiscriminationTree {
             let mut prev_key: Option<DTreeKey> = None;
             for _ in 0..node.edge_len {
                 meter.tick(1)?;
-                let key = decode_key(&mut reader, &names, &mut meter)?;
+                let key = decode_key(&mut reader, &names, meter)?;
                 let target = reader.read_u32()? as usize;
                 if target <= parent_idx || target >= node_count {
                     return Err(DTreeCodecError::Encoding("invalid edge target"));
@@ -1608,6 +1625,32 @@ mod tests {
         assert_eq!(
             compiled.decode_with_limits(tiny, &mut || false),
             Err(DTreeCodecError::Inconclusive(DTreeInconclusive::ByteLimit))
+        );
+
+        // Cumulative step budget is shared across parse + trie assembly: a cap that
+        // barely allows `load_with_limits` must still stop `decode_with_limits`.
+        let mut load_min_steps = 1u64;
+        while matches!(
+            compiled.load_with_limits(
+                DTreeLimits {
+                    max_steps: load_min_steps,
+                    ..DTreeLimits::default()
+                },
+                &mut || false,
+            ),
+            Err(DTreeCodecError::Inconclusive(DTreeInconclusive::StepLimit))
+        ) {
+            load_min_steps += 1;
+        }
+        assert_eq!(
+            compiled.decode_with_limits(
+                DTreeLimits {
+                    max_steps: load_min_steps,
+                    ..DTreeLimits::default()
+                },
+                &mut || false,
+            ),
+            Err(DTreeCodecError::Inconclusive(DTreeInconclusive::StepLimit))
         );
     }
 }

@@ -253,7 +253,7 @@ impl SimpContext {
     /// Decompose `expr` into `(signature, head_expr, args)` when a prefix of
     /// `expr`'s application spine matches a registered [`HeadSignature`] with
     /// exact remaining arity.
-    fn match_head_application<'a>(
+    pub(crate) fn match_head_application<'a>(
         &'a self,
         expr: &Expr,
     ) -> Option<(&'a HeadSignature, Expr, Vec<Expr>)> {
@@ -320,6 +320,7 @@ impl From<DTreeCodecError> for SimpCompileError {
 
 #[derive(Debug, Clone)]
 struct CompiledRule {
+    key: Name,
     rule: SimpRule,
     var_order: Vec<Name>,
 }
@@ -340,22 +341,33 @@ impl SimpEngine {
         Ok(Self::build_from_loaded(set, index))
     }
 
+    /// Construct a [`SimpEngine`] from an already-loaded [`CompiledDTree`]
+    /// verified against a Ledger-pinned `expected_hash` without recompiling
+    /// `set` (the O(1)-check CAS fast path of §12.2).
+    pub fn from_loaded_index(
+        set: &SimpSet,
+        index: CompiledDTree,
+        expected_hash: [u8; 32],
+    ) -> Result<Self, SimpCompileError> {
+        if index.source_hash() != expected_hash {
+            return Err(SimpCompileError::StaleIndex {
+                expected_hash,
+                artifact_hash: index.source_hash(),
+            });
+        }
+        Ok(Self::build_from_loaded(set, index))
+    }
+
     /// Construct a [`SimpEngine`] from a pre-compiled CAS [`DiscriminationTree`]
-    /// artifact, verifying its SHA-256 `source_hash` matches `set` so stale
+    /// artifact, cross-checking its SHA-256 `source_hash` against `set` so stale
     /// indexes are impossible by construction (§12.2).
     pub fn from_cached_index(
         set: &SimpSet,
         artifact: &DiscriminationTree,
     ) -> Result<Self, SimpCompileError> {
         let expected = set.compile_index()?;
-        if artifact.source_hash != expected.source_hash {
-            return Err(SimpCompileError::StaleIndex {
-                expected_hash: expected.source_hash,
-                artifact_hash: artifact.source_hash,
-            });
-        }
         let index = artifact.load()?;
-        Ok(Self::build_from_loaded(set, index))
+        Self::from_loaded_index(set, index, expected.source_hash)
     }
 
     fn build_from_loaded(set: &SimpSet, index: CompiledDTree) -> Self {
@@ -373,6 +385,7 @@ impl SimpEngine {
                 rules.insert(
                     name.clone(),
                     CompiledRule {
+                        key: name.clone(),
                         rule: rule.clone(),
                         var_order,
                     },
@@ -538,7 +551,7 @@ impl SimpEngine {
                         .iter()
                         .fold(head.clone(), |acc, a| Expr::app(acc, a.clone()));
                     let Some(congr_proof) =
-                        build_head_congruence_proof(&head, &sig, &orig_args, &child_results)
+                        build_head_congruence_proof(&head, &sig, &orig_args, &child_results, ctx)
                     else {
                         return Err(SimpStop::Inconclusive);
                     };
@@ -615,12 +628,14 @@ impl SimpEngine {
             .filter(|name| allowed_rules.is_none_or(|allowed| allowed.contains(*name)))
             .filter_map(|name| self.rules.get(name))
             .collect();
-        // Deterministic FL-INV-01 ordering: lower priority fires first, tie-broken by Name.
+        // Deterministic FL-INV-01 ordering: lower priority fires first, tie-broken
+        // totally by `(rule.name, map key)`.
         candidates.sort_by(|a, b| {
             a.rule
                 .priority
                 .cmp(&b.rule.priority)
                 .then_with(|| a.rule.name.cmp(&b.rule.name))
+                .then_with(|| a.key.cmp(&b.key))
         });
 
         for compiled in candidates {
@@ -704,10 +719,25 @@ fn build_head_congruence_proof(
     sig: &HeadSignature,
     orig_args: &[Expr],
     child_results: &[(Expr, Option<Expr>)],
+    ctx: &SimpContext,
 ) -> Option<Expr> {
     let n = orig_args.len();
     if n == 0 || n != sig.arg_types.len() || n != child_results.len() {
         return None;
+    }
+
+    for i in 0..n {
+        let param_ty = &sig.arg_types[i];
+        if let Some(orig_ty) = ctx.infer_type(&orig_args[i])
+            && orig_ty != *param_ty
+        {
+            return None;
+        }
+        if let Some(new_ty) = ctx.infer_type(&child_results[i].0)
+            && new_ty != *param_ty
+        {
+            return None;
+        }
     }
 
     let mut suffix_types: Vec<TypedExpr> = vec![sig.return_type.clone(); n + 1];
