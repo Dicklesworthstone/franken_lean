@@ -108,6 +108,7 @@ fn reviewed_boxed_primitives_bind_the_generated_row_before_admitting_a_wrapper()
                 .into_iter()
                 .map(|family| format!("{family}.ofNatLT")),
         )
+        .chain(["Char.ofNatAux".to_owned()])
     {
         let original = row(&target);
         assert!(BoxedNative::from_row(original).unwrap().is_some());
@@ -815,141 +816,174 @@ fn bounded_word_literals_preserve_width_proofs_and_borrowing_through_replay() {
         ("UInt64", IrType::UInt64, IrType::Object, u64::MAX),
         ("USize", IrType::USize, IrType::TObject, usize::MAX as u64),
     ] {
-        let target = format!("{family}.ofNatLT");
-        let natural = if matches!(scalar, IrType::UInt8 | IrType::UInt16) {
-            IrType::Tagged
-        } else {
-            IrType::TObject
-        };
-        for value in [0, 1, maximum / 2 + 1, maximum - 1, maximum] {
-            // Direct primitive, full boxed call, and closures capturing zero
-            // or one argument all retain the erased proof until saturation.
-            for style in 0..4 {
-                let mut statements = vec![num(1, value)];
-                if style >= 2 {
-                    statements.push(IrStmt::VDecl {
-                        x: 2,
-                        ty: IrType::Object,
-                        expr: IrExpr::Pap {
-                            function: name(&format!("{target}._boxed")),
-                            args: if style == 2 { vec![] } else { vec![var(1)] },
-                        },
-                    });
-                }
-                for x in [3, 6] {
-                    let expression = match style {
-                        0 | 1 => IrExpr::Fap {
-                            function: name(&if style == 0 {
-                                target.clone()
-                            } else {
-                                format!("{target}._boxed")
-                            }),
-                            args: vec![var(1), IrArg::Erased],
-                        },
-                        _ => IrExpr::Ap {
-                            x: 2,
-                            args: if style == 2 {
-                                vec![var(1), IrArg::Erased]
-                            } else {
-                                vec![IrArg::Erased]
-                            },
-                        },
-                    };
-                    statements.push(IrStmt::VDecl {
-                        x,
-                        ty: if style == 0 {
-                            scalar.clone()
-                        } else {
-                            boxed.clone()
-                        },
-                        expr: expression,
-                    });
-                    if style != 0 {
-                        statements.push(IrStmt::VDecl {
-                            x: x + 1,
-                            ty: scalar.clone(),
-                            expr: IrExpr::Unbox { x },
-                        });
-                    }
-                    statements.push(IrStmt::VDecl {
-                        x: x + 2,
-                        ty: natural.clone(),
-                        expr: IrExpr::Fap {
-                            function: name(&format!("{family}.toNat")),
-                            args: vec![var(if style == 0 { x } else { x + 1 })],
-                        },
-                    });
-                }
-                statements.push(call(9, "Nat.add", &[5, 8]));
-                // The borrowed Nat must survive both calls and both uses of
-                // a captured closure, including large heap-backed naturals.
-                statements.push(call(10, "Nat.add", &[9, 1]));
-                let compiled = compile_declarations(vec![entry(statements, 10)])
-                    .unwrap_or_else(|error| panic!("{target} style={style}: {error:?}"));
-                assert_nat(&compiled, &(u128::from(value) * 3).to_string());
-            }
-        }
-        for proof in [var(1), var(999)] {
-            let declaration = entry(
-                vec![
-                    num(1, 42),
-                    IrStmt::VDecl {
-                        x: 2,
-                        ty: scalar.clone(),
-                        expr: IrExpr::Fap {
-                            function: name(&target),
-                            args: vec![var(1), proof],
-                        },
-                    },
-                ],
-                2,
-            );
-            assert!(matches!(
-                compile_declarations(vec![declaration]),
-                Err(IrExecutionError::Unsupported {
-                    form: "unreviewed native erased operand",
-                    ..
-                })
-            ));
-        }
-        let raw_partial = entry(
-            vec![
-                num(1, 42),
-                bind(
-                    2,
-                    IrExpr::Pap {
-                        function: name(&target),
-                        args: vec![var(1), IrArg::Erased],
-                    },
-                ),
-            ],
-            2,
+        check_bounded_nat_conversion(
+            &format!("{family}.ofNatLT"),
+            &format!("{family}.toNat"),
+            scalar,
+            boxed,
+            &[0, 1, maximum / 2 + 1, maximum - 1, maximum],
         );
-        assert!(matches!(
-            compile_declarations(vec![raw_partial]),
-            Err(IrExecutionError::Unsupported {
-                form: "first-class erased native primitive",
-                ..
-            })
-        ));
     }
 }
 
 #[test]
-fn bounded_word_literal_signatures_reject_width_and_erasure_changes() {
-    for (family, scalar, boxed) in [
-        ("UInt8", IrType::UInt8, IrType::Tagged),
-        ("UInt16", IrType::UInt16, IrType::Tagged),
-        ("UInt32", IrType::UInt32, IrType::TObject),
-        ("UInt64", IrType::UInt64, IrType::Object),
-        ("USize", IrType::USize, IrType::TObject),
+fn character_of_nat_aux_preserves_unicode_boundaries_and_reused_closures() {
+    // These are valid Unicode scalars, including both sides of the surrogate
+    // interval. The erased proof is a caller precondition; neither this bridge
+    // nor the native UInt32 primitive proves validity or replaces Char.ofNat's
+    // separate handling of invalid input.
+    check_bounded_nat_conversion(
+        "Char.ofNatAux",
+        "UInt32.toNat",
+        IrType::UInt32,
+        IrType::TObject,
+        &[
+            0, 0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xe000, 0xffff, 0x10000, 0x10ffff,
+        ],
+    );
+}
+
+fn check_bounded_nat_conversion(
+    target: &str,
+    to_nat: &str,
+    scalar: IrType,
+    boxed: IrType,
+    values: &[u64],
+) {
+    let natural = if matches!(scalar, IrType::UInt8 | IrType::UInt16) {
+        IrType::Tagged
+    } else {
+        IrType::TObject
+    };
+    for &value in values {
+        // Direct primitive, full boxed call, and closures capturing zero
+        // or one argument all retain the erased proof until saturation.
+        for style in 0..4 {
+            let mut statements = vec![num(1, value)];
+            if style >= 2 {
+                statements.push(IrStmt::VDecl {
+                    x: 2,
+                    ty: IrType::Object,
+                    expr: IrExpr::Pap {
+                        function: name(&format!("{target}._boxed")),
+                        args: if style == 2 { vec![] } else { vec![var(1)] },
+                    },
+                });
+            }
+            for x in [3, 6] {
+                let expression = match style {
+                    0 | 1 => IrExpr::Fap {
+                        function: name(&if style == 0 {
+                            target.to_owned()
+                        } else {
+                            format!("{target}._boxed")
+                        }),
+                        args: vec![var(1), IrArg::Erased],
+                    },
+                    _ => IrExpr::Ap {
+                        x: 2,
+                        args: if style == 2 {
+                            vec![var(1), IrArg::Erased]
+                        } else {
+                            vec![IrArg::Erased]
+                        },
+                    },
+                };
+                statements.push(IrStmt::VDecl {
+                    x,
+                    ty: if style == 0 {
+                        scalar.clone()
+                    } else {
+                        boxed.clone()
+                    },
+                    expr: expression,
+                });
+                if style != 0 {
+                    statements.push(IrStmt::VDecl {
+                        x: x + 1,
+                        ty: scalar.clone(),
+                        expr: IrExpr::Unbox { x },
+                    });
+                }
+                statements.push(IrStmt::VDecl {
+                    x: x + 2,
+                    ty: natural.clone(),
+                    expr: IrExpr::Fap {
+                        function: name(to_nat),
+                        args: vec![var(if style == 0 { x } else { x + 1 })],
+                    },
+                });
+            }
+            statements.push(call(9, "Nat.add", &[5, 8]));
+            // The borrowed Nat must survive both calls and both uses of
+            // a captured closure, including large heap-backed naturals.
+            statements.push(call(10, "Nat.add", &[9, 1]));
+            let compiled = compile_declarations(vec![entry(statements, 10)])
+                .unwrap_or_else(|error| panic!("{target} style={style}: {error:?}"));
+            assert_nat(&compiled, &(u128::from(value) * 3).to_string());
+        }
+    }
+    for proof in [var(1), var(999)] {
+        let declaration = entry(
+            vec![
+                num(1, 42),
+                IrStmt::VDecl {
+                    x: 2,
+                    ty: scalar.clone(),
+                    expr: IrExpr::Fap {
+                        function: name(target),
+                        args: vec![var(1), proof],
+                    },
+                },
+            ],
+            2,
+        );
+        assert!(matches!(
+            compile_declarations(vec![declaration]),
+            Err(IrExecutionError::Unsupported {
+                form: "unreviewed native erased operand",
+                ..
+            })
+        ));
+    }
+    let raw_partial = entry(
+        vec![
+            num(1, 42),
+            bind(
+                2,
+                IrExpr::Pap {
+                    function: name(target),
+                    args: vec![var(1), IrArg::Erased],
+                },
+            ),
+        ],
+        2,
+    );
+    assert!(matches!(
+        compile_declarations(vec![raw_partial]),
+        Err(IrExecutionError::Unsupported {
+            form: "first-class erased native primitive",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn bounded_nat_conversion_signatures_reject_width_and_erasure_changes() {
+    for (target, scalar, boxed) in [
+        ("UInt8.ofNatLT", IrType::UInt8, IrType::Tagged),
+        ("UInt16.ofNatLT", IrType::UInt16, IrType::Tagged),
+        ("UInt32.ofNatLT", IrType::UInt32, IrType::TObject),
+        ("UInt64.ofNatLT", IrType::UInt64, IrType::Object),
+        ("USize.ofNatLT", IrType::USize, IrType::TObject),
+        ("Char.ofNatAux", IrType::UInt32, IrType::TObject),
     ] {
-        let row = row(&format!("{family}.ofNatLT"));
+        let row = row(target);
         let bridge = BoxedNative::from_row(row).unwrap().unwrap();
         for is_boxed in [false, true] {
             let declaration = IrDecl::Extern {
                 name: name(&format!(
-                    "{family}.ofNatLT{}",
+                    "{target}{}",
                     if is_boxed { "._boxed" } else { "" }
                 )),
                 params: vec![

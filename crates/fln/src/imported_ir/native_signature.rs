@@ -212,10 +212,11 @@ fn natural_division_operands(
     }))
 }
 
-/// Bounded word literals retain a bounds proof in Prelude.ir, including
-/// Char.utf8Size's UInt32 thresholds and Name.hash's UInt64 constants. Their
-/// native conversions accept only the Nat. Bind each result to its exact
-/// scalar representation instead of borrowing a supplied extern's type.
+/// Bounded word literals and character construction retain a proof in
+/// Prelude.ir. Their native conversions accept only the Nat. Bind each result
+/// to its exact scalar representation instead of borrowing a supplied extern's
+/// type. Char.ofNatAux uses UInt32 storage and requires an already-proved valid
+/// Unicode scalar; this adaptation does not establish that logical precondition.
 /// Keep the proof in boxed closures until saturation, and erase only literal
 /// placeholders on direct calls; this grants no proof or kernel authority.
 fn word_literal_signature(
@@ -227,6 +228,7 @@ fn word_literal_signature(
         "extern:UInt32.ofNatLT" => ("UInt32.ofNatLT", "lean_uint32_of_nat", &IrType::UInt32),
         "extern:UInt64.ofNatLT" => ("UInt64.ofNatLT", "lean_uint64_of_nat", &IrType::UInt64),
         "extern:USize.ofNatLT" => ("USize.ofNatLT", "lean_usize_of_nat", &IrType::USize),
+        "extern:Char.ofNatAux" => ("Char.ofNatAux", "lean_uint32_of_nat", &IrType::UInt32),
         _ => return Ok(None),
     };
     if row.name != name
@@ -247,7 +249,8 @@ fn word_literal_signature(
     {
         return Err(IrExecutionError::NativeContract {
             declaration: Name::from_components(row.name.split('.')),
-            detail: "bounded word literal differs from its reviewed erased proof bridge".to_owned(),
+            detail: "bounded Nat conversion differs from its reviewed erased proof bridge"
+                .to_owned(),
         });
     }
     Ok(Some((

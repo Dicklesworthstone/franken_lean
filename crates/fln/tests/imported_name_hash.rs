@@ -24,6 +24,7 @@ fn name(text: &str) -> Name {
 #[derive(Clone, Copy)]
 struct WordLiteral {
     family: &'static str,
+    constructor: &'static str,
     scalar: &'static IrType,
     boxed: &'static IrType,
     natural: &'static IrType,
@@ -33,6 +34,7 @@ struct WordLiteral {
 const WORD_LITERALS: [WordLiteral; 5] = [
     WordLiteral {
         family: "UInt8",
+        constructor: "UInt8.ofNatLT",
         scalar: &IrType::UInt8,
         boxed: &IrType::Tagged,
         natural: &IrType::Tagged,
@@ -40,6 +42,7 @@ const WORD_LITERALS: [WordLiteral; 5] = [
     },
     WordLiteral {
         family: "UInt16",
+        constructor: "UInt16.ofNatLT",
         scalar: &IrType::UInt16,
         boxed: &IrType::Tagged,
         natural: &IrType::Tagged,
@@ -47,6 +50,7 @@ const WORD_LITERALS: [WordLiteral; 5] = [
     },
     WordLiteral {
         family: "UInt32",
+        constructor: "UInt32.ofNatLT",
         scalar: &IrType::UInt32,
         boxed: &IrType::TObject,
         natural: &IrType::TObject,
@@ -54,6 +58,7 @@ const WORD_LITERALS: [WordLiteral; 5] = [
     },
     WordLiteral {
         family: "UInt64",
+        constructor: "UInt64.ofNatLT",
         scalar: &IrType::UInt64,
         boxed: &IrType::Object,
         natural: &IrType::TObject,
@@ -61,12 +66,23 @@ const WORD_LITERALS: [WordLiteral; 5] = [
     },
     WordLiteral {
         family: "USize",
+        constructor: "USize.ofNatLT",
         scalar: &IrType::USize,
         boxed: &IrType::TObject,
         natural: &IrType::TObject,
         maximum: usize::MAX as u64,
     },
 ];
+
+const CHARACTER_LITERAL: WordLiteral = WordLiteral {
+    // Char's runtime representation is the UInt32 field; validity is erased.
+    family: "UInt32",
+    constructor: "Char.ofNatAux",
+    scalar: &IrType::UInt32,
+    boxed: &IrType::TObject,
+    natural: &IrType::TObject,
+    maximum: 0x10ffff,
+};
 
 #[derive(Debug, Clone, Copy)]
 enum WordCall {
@@ -82,7 +98,7 @@ fn word_literal_caller(word: WordLiteral, style: WordCall, proof: IrArg) -> IrDe
         args,
     };
     let var = IrArg::Var;
-    let primitive = format!("{}.ofNatLT", word.family);
+    let primitive = word.constructor;
     let boxed = format!("{primitive}._boxed");
     let to_nat = format!("{}.toNat", word.family);
     let mut stmts = Vec::new();
@@ -139,7 +155,7 @@ fn word_literal_caller(word: WordLiteral, style: WordCall, proof: IrArg) -> IrDe
         stmts.push(bind(
             2,
             word.scalar.clone(),
-            call(&primitive, vec![var(1), proof]),
+            call(primitive, vec![var(1), proof]),
         ));
         stmts.push(bind(3, word.natural.clone(), call(&to_nat, vec![var(2)])));
         stmts.push(bind(
@@ -207,7 +223,7 @@ fn check_word_literal_bridge(
             compiled
                 .native_externs()
                 .iter()
-                .any(|row| row == &format!("extern:{}.ofNatLT", word.family))
+                .any(|row| row == &format!("extern:{}", word.constructor))
         );
         let bytes =
             flbc::encode_canonical(compiled.program(), flbc::CodecLimits::default()).unwrap();
@@ -226,10 +242,7 @@ fn check_word_literal_bridge(
                     None,
                 );
                 let Outcome::Complete(VmExit::Returned(value_out)) = outcome else {
-                    panic!(
-                        "{}.ofNatLT {style:?}, value={value}: {outcome:?}",
-                        word.family
-                    )
+                    panic!("{} {style:?}, value={value}: {outcome:?}", word.constructor)
                 };
                 assert_eq!(
                     nat_decimal(&value_out.value).as_deref(),
@@ -307,7 +320,7 @@ fn check_word_literal_bridge(
     else {
         unreachable!()
     };
-    *function = name(&format!("{}.ofNatLT", word.family));
+    *function = name(word.constructor);
     args.push(IrArg::Erased);
     assert!(matches!(
         compile_word_literal(partition, declarations, raw_partial),
@@ -443,10 +456,10 @@ fn live_pinned_name_hash_direct_and_closure_match_reference_and_replay() {
     assert!(params[0].borrow);
     assert_eq!(params[0].ty, IrType::TObject);
     assert_eq!(*result, IrType::UInt64);
-    for word in WORD_LITERALS {
-        let word_declarations: Vec<_> = ["ofNatLT", "ofNatLT._boxed"]
+    for word in WORD_LITERALS.into_iter().chain([CHARACTER_LITERAL]) {
+        let word_declarations: Vec<_> = ["", "._boxed"]
             .map(|suffix| {
-                let target = name(&format!("{}.{suffix}", word.family));
+                let target = name(&format!("{}{suffix}", word.constructor));
                 loaded
                     .modules()
                     .iter()
