@@ -32,6 +32,25 @@ use std::fmt;
 use fln_core::name::Name;
 use fln_core::pos::Position;
 
+pub mod diff_merge;
+pub mod graph;
+pub mod journal;
+
+pub use diff_merge::{
+    DeclDiffEntry, DeclSemanticSnapshot, SemanticConflictKind, SemanticDiffReport,
+    SemanticMergeOutcome, semantic_diff, semantic_merge,
+};
+pub use graph::{
+    AuthoritativeCompleteness, AuthoritativeEdge, AuthoritativeGraphView, CausalProofGraph,
+    ConservativePotentialCone, RichGraphEdge,
+};
+pub use journal::{
+    EdgeMetadata, EdgeSpan, JournalEvent, JournalEventPayload, RedactionPolicy,
+    TRACE_CODEC_VERSION, TRACE_WIRE_MAGIC, TraceError, TraceInconclusive, TraceLimits, TracePhase,
+    TraceRingBuffer, decode_events, encode_events, journal_digest, pack_replay_bundle,
+    redact_events, unpack_replay_bundle,
+};
+
 // ---------------------------------------------------------------------------
 // §15.1 — causal proof graph: node and edge vocabulary
 // ---------------------------------------------------------------------------
@@ -76,7 +95,7 @@ pub enum ProofGraphNodeKind {
 }
 
 /// A node in the causal proof graph.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofGraphNode {
     /// Unique identifier.
     pub id: TraceId,
@@ -108,7 +127,7 @@ pub enum CompletenessClass {
 // ---------------------------------------------------------------------------
 
 /// The family of a causal edge, determining the semantic relationship.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EdgeFamily {
     // declaration/type dependencies
     Imports,
@@ -149,7 +168,7 @@ pub enum EdgeFamily {
 }
 
 /// A directed edge in the causal proof graph.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofGraphEdge {
     /// Source node.
     pub from: TraceId,
@@ -179,7 +198,7 @@ pub enum ImpactConeKind {
 }
 
 /// An impact cone: the set of declarations transitively affected by an edit.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImpactCone {
     /// What kind of cone this is.
     pub kind: ImpactConeKind,
@@ -210,7 +229,7 @@ pub struct UnificationDisagreement {
 
 /// A minimal causal subgraph explaining a failure, instance choice, slow
 /// build, or invalidation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticBlameSlice {
     /// The node whose behavior is being explained.
     pub target: TraceId,
@@ -232,7 +251,7 @@ pub struct WhyNotNode {
 }
 
 /// Advisory evidence-backed fragility signal per declaration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FragilitySignal {
     /// Declaration this signal applies to.
     pub declaration: Name,
@@ -265,7 +284,7 @@ pub enum DiffLevel {
 
 /// A trust cone: the walk of `CHECKED_BY` / `LOADS_LIBRARY` edges for
 /// `fln why-trusts`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustCone {
     /// The declaration being explained.
     pub root: Name,
@@ -274,7 +293,7 @@ pub struct TrustCone {
 }
 
 /// An entry in a trust cone path.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustConeEntry {
     /// The declaration at this point in the chain.
     pub name: Name,
@@ -289,7 +308,7 @@ pub struct TrustConeEntry {
 // ---------------------------------------------------------------------------
 
 /// A deterministic replay / bug-report bundle.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayBundle {
     /// Content hash of the bundle.
     pub hash: [u8; 32],
