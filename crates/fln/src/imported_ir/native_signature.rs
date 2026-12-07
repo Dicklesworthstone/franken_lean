@@ -74,7 +74,7 @@ pub(super) fn erase_type_arguments(
             array_proofs::erased_operands(row)?
                 .or(string_proofs::erased_operands(row)?)
                 .or(natural_division_operands(row)?)
-                .or(word_literal_operands(row)?)
+                .or(word_literal_signature(row)?.map(|(_, operands)| operands))
         };
         if let Some(bridge) = bridge {
             bridges.insert(
@@ -212,18 +212,25 @@ fn natural_division_operands(
     }))
 }
 
-/// UInt64 literals, including Name.hash's anonymous-name branch, retain a
-/// bounds proof in Prelude.ir. Its native conversion accepts only the Nat.
+/// Bounded word literals retain a bounds proof in Prelude.ir, including
+/// Char.utf8Size's UInt32 thresholds and Name.hash's UInt64 constants. Their
+/// native conversions accept only the Nat. Bind each result to its exact
+/// scalar representation instead of borrowing a supplied extern's type.
 /// Keep the proof in boxed closures until saturation, and erase only literal
 /// placeholders on direct calls; this grants no proof or kernel authority.
-fn word_literal_operands(
+fn word_literal_signature(
     row: &GeneratedExternRow,
-) -> Result<Option<ErasedOperands>, IrExecutionError> {
-    if row.id != "extern:UInt64.ofNatLT" {
-        return Ok(None);
-    }
-    if row.name != "UInt64.ofNatLT"
-        || row.symbol != "lean_uint64_of_nat"
+) -> Result<Option<(&'static IrType, ErasedOperands)>, IrExecutionError> {
+    let (name, symbol, result) = match row.id {
+        "extern:UInt8.ofNatLT" => ("UInt8.ofNatLT", "lean_uint8_of_nat", &IrType::UInt8),
+        "extern:UInt16.ofNatLT" => ("UInt16.ofNatLT", "lean_uint16_of_nat", &IrType::UInt16),
+        "extern:UInt32.ofNatLT" => ("UInt32.ofNatLT", "lean_uint32_of_nat", &IrType::UInt32),
+        "extern:UInt64.ofNatLT" => ("UInt64.ofNatLT", "lean_uint64_of_nat", &IrType::UInt64),
+        "extern:USize.ofNatLT" => ("USize.ofNatLT", "lean_usize_of_nat", &IrType::USize),
+        _ => return Ok(None),
+    };
+    if row.name != name
+        || row.symbol != symbol
         || row.module != "Init.Prelude"
         || row.kind != "defn"
         || row.levels != 0
@@ -240,14 +247,17 @@ fn word_literal_operands(
     {
         return Err(IrExecutionError::NativeContract {
             declaration: Name::from_components(row.name.split('.')),
-            detail: "UInt64.ofNatLT differs from its reviewed erased proof bridge".to_owned(),
+            detail: "bounded word literal differs from its reviewed erased proof bridge".to_owned(),
         });
     }
-    Ok(Some(ErasedOperands {
-        runtime: 1,
-        type_prefix: 0,
-        proof_suffix: 1,
-    }))
+    Ok(Some((
+        result,
+        ErasedOperands {
+            runtime: 1,
+            type_prefix: 0,
+            proof_suffix: 1,
+        },
+    )))
 }
 
 fn erased_type_runtime_arity(row: &GeneratedExternRow) -> Result<Option<usize>, IrExecutionError> {

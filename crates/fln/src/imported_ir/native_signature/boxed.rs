@@ -15,7 +15,7 @@
 use super::{
     ErasedOperands, GeneratedExternRow, IrDecl, IrExecutionError, IrParam, IrType, Name, Ownership,
     array_proofs, base_io_tasks, erased_type_runtime_arity, extern_row, natural_division_operands,
-    primitives, state_runtime_arity, string_proofs, tasks, word_literal_operands,
+    primitives, state_runtime_arity, string_proofs, tasks, word_literal_signature,
 };
 
 /// Recognize the compiler's structural suffix, not a dotted-name string or
@@ -95,13 +95,13 @@ impl BoxedNative {
                 exact_borrowed: None,
             }));
         }
-        if let Some(operands) = word_literal_operands(row)? {
+        if let Some((result, operands)) = word_literal_signature(row)? {
             return Ok(Some(Self {
                 erased_prefix: 0,
                 erased_suffix: operands.proof_suffix,
                 world_suffix: false,
                 parameters: &[IrType::TObject],
-                result: &IrType::UInt64,
+                result,
                 exact_borrowed: None,
             }));
         }

@@ -103,6 +103,11 @@ fn reviewed_boxed_primitives_bind_the_generated_row_before_admitting_a_wrapper()
         .chain(STRING_PREDICATES.into_iter().map(str::to_owned))
         .chain(STRING_CURSORS.into_iter().map(str::to_owned))
         .chain(STRING_TRAVERSALS.into_iter().map(str::to_owned))
+        .chain(
+            WORD_FAMILIES
+                .into_iter()
+                .map(|family| format!("{family}.ofNatLT")),
+        )
     {
         let original = row(&target);
         assert!(BoxedNative::from_row(original).unwrap().is_some());
@@ -797,6 +802,221 @@ fn boxed_words_execute_native_arithmetic_decisions_and_conversions() {
                     .iter()
                     .all(|function| function.name == name("Arity.main"))
             );
+        }
+    }
+}
+
+#[test]
+fn bounded_word_literals_preserve_width_proofs_and_borrowing_through_replay() {
+    for (family, scalar, boxed, maximum) in [
+        ("UInt8", IrType::UInt8, IrType::Tagged, u8::MAX as u64),
+        ("UInt16", IrType::UInt16, IrType::Tagged, u16::MAX as u64),
+        ("UInt32", IrType::UInt32, IrType::TObject, u32::MAX as u64),
+        ("UInt64", IrType::UInt64, IrType::Object, u64::MAX),
+        ("USize", IrType::USize, IrType::TObject, usize::MAX as u64),
+    ] {
+        let target = format!("{family}.ofNatLT");
+        let natural = if matches!(scalar, IrType::UInt8 | IrType::UInt16) {
+            IrType::Tagged
+        } else {
+            IrType::TObject
+        };
+        for value in [0, 1, maximum / 2 + 1, maximum - 1, maximum] {
+            // Direct primitive, full boxed call, and closures capturing zero
+            // or one argument all retain the erased proof until saturation.
+            for style in 0..4 {
+                let mut statements = vec![num(1, value)];
+                if style >= 2 {
+                    statements.push(IrStmt::VDecl {
+                        x: 2,
+                        ty: IrType::Object,
+                        expr: IrExpr::Pap {
+                            function: name(&format!("{target}._boxed")),
+                            args: if style == 2 { vec![] } else { vec![var(1)] },
+                        },
+                    });
+                }
+                for x in [3, 6] {
+                    let expression = match style {
+                        0 | 1 => IrExpr::Fap {
+                            function: name(&if style == 0 {
+                                target.clone()
+                            } else {
+                                format!("{target}._boxed")
+                            }),
+                            args: vec![var(1), IrArg::Erased],
+                        },
+                        _ => IrExpr::Ap {
+                            x: 2,
+                            args: if style == 2 {
+                                vec![var(1), IrArg::Erased]
+                            } else {
+                                vec![IrArg::Erased]
+                            },
+                        },
+                    };
+                    statements.push(IrStmt::VDecl {
+                        x,
+                        ty: if style == 0 {
+                            scalar.clone()
+                        } else {
+                            boxed.clone()
+                        },
+                        expr: expression,
+                    });
+                    if style != 0 {
+                        statements.push(IrStmt::VDecl {
+                            x: x + 1,
+                            ty: scalar.clone(),
+                            expr: IrExpr::Unbox { x },
+                        });
+                    }
+                    statements.push(IrStmt::VDecl {
+                        x: x + 2,
+                        ty: natural.clone(),
+                        expr: IrExpr::Fap {
+                            function: name(&format!("{family}.toNat")),
+                            args: vec![var(if style == 0 { x } else { x + 1 })],
+                        },
+                    });
+                }
+                statements.push(call(9, "Nat.add", &[5, 8]));
+                // The borrowed Nat must survive both calls and both uses of
+                // a captured closure, including large heap-backed naturals.
+                statements.push(call(10, "Nat.add", &[9, 1]));
+                let compiled = compile_declarations(vec![entry(statements, 10)])
+                    .unwrap_or_else(|error| panic!("{target} style={style}: {error:?}"));
+                assert_nat(&compiled, &(u128::from(value) * 3).to_string());
+            }
+        }
+        for proof in [var(1), var(999)] {
+            let declaration = entry(
+                vec![
+                    num(1, 42),
+                    IrStmt::VDecl {
+                        x: 2,
+                        ty: scalar.clone(),
+                        expr: IrExpr::Fap {
+                            function: name(&target),
+                            args: vec![var(1), proof],
+                        },
+                    },
+                ],
+                2,
+            );
+            assert!(matches!(
+                compile_declarations(vec![declaration]),
+                Err(IrExecutionError::Unsupported {
+                    form: "unreviewed native erased operand",
+                    ..
+                })
+            ));
+        }
+        let raw_partial = entry(
+            vec![
+                num(1, 42),
+                bind(
+                    2,
+                    IrExpr::Pap {
+                        function: name(&target),
+                        args: vec![var(1), IrArg::Erased],
+                    },
+                ),
+            ],
+            2,
+        );
+        assert!(matches!(
+            compile_declarations(vec![raw_partial]),
+            Err(IrExecutionError::Unsupported {
+                form: "first-class erased native primitive",
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn bounded_word_literal_signatures_reject_width_and_erasure_changes() {
+    for (family, scalar, boxed) in [
+        ("UInt8", IrType::UInt8, IrType::Tagged),
+        ("UInt16", IrType::UInt16, IrType::Tagged),
+        ("UInt32", IrType::UInt32, IrType::TObject),
+        ("UInt64", IrType::UInt64, IrType::Object),
+        ("USize", IrType::USize, IrType::TObject),
+    ] {
+        let row = row(&format!("{family}.ofNatLT"));
+        let bridge = BoxedNative::from_row(row).unwrap().unwrap();
+        for is_boxed in [false, true] {
+            let declaration = IrDecl::Extern {
+                name: name(&format!(
+                    "{family}.ofNatLT{}",
+                    if is_boxed { "._boxed" } else { "" }
+                )),
+                params: vec![
+                    IrParam {
+                        x: 1,
+                        borrow: !is_boxed,
+                        ty: IrType::TObject,
+                    },
+                    IrParam {
+                        x: 2,
+                        borrow: false,
+                        ty: if is_boxed {
+                            IrType::TObject
+                        } else {
+                            IrType::Erased
+                        },
+                    },
+                ],
+                result: if is_boxed {
+                    boxed.clone()
+                } else {
+                    scalar.clone()
+                },
+                entries: vec![],
+            };
+            let validate = |declaration: &IrDecl| {
+                let IrDecl::Extern { params, result, .. } = declaration else {
+                    unreachable!()
+                };
+                if is_boxed {
+                    bridge.validate_declaration(declaration)
+                } else {
+                    bridge.validate_extern(row, params, result)
+                }
+            };
+            validate(&declaration).unwrap();
+            for change in 0..6 {
+                let mut wrong = declaration.clone();
+                let IrDecl::Extern { params, result, .. } = &mut wrong else {
+                    unreachable!()
+                };
+                match change {
+                    0 | 1 => params[change].borrow = !params[change].borrow,
+                    2 => params[0].ty = IrType::Erased,
+                    3 => {
+                        params[1].ty = if is_boxed {
+                            IrType::Erased
+                        } else {
+                            IrType::TObject
+                        }
+                    }
+                    4 => {
+                        params.pop();
+                    }
+                    _ => {
+                        *result = if *result == IrType::UInt32 {
+                            IrType::UInt64
+                        } else {
+                            IrType::UInt32
+                        }
+                    }
+                }
+                assert!(matches!(
+                    validate(&wrong),
+                    Err(IrExecutionError::NativeContract { .. })
+                ));
+            }
         }
     }
 }
