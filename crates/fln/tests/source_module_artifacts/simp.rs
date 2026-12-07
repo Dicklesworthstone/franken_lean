@@ -595,6 +595,40 @@ fn registered_definition_unfolding_survives_physical_import() {
 }
 
 #[test]
+fn permutative_default_rule_orders_rewrites_after_physical_import() {
+    let source = format!(
+        "prelude\n{EQUALITY}\
+         axiom N : Type\n\
+         axiom combine : N → N → N\n\
+         axiom swapLaw (x y : N) : Eq (combine x y) (combine y x)\n\
+         @[simp] theorem swap (x y : N) : Eq (combine x y) (combine y x) := swapLaw x y"
+    );
+    let built = compiled(&[("Main", &source)]);
+    let rows = metadata(&built.artifacts[0].bytes).simps;
+    assert!(matches!(
+        rows.as_slice(),
+        [row] if matches!(&row.kind, SimpKind::Theorem(rule)
+            if rule.origin == name("swap") && rule.permutation)
+    ));
+
+    let receipt = imported(&built);
+    assert_eq!(receipt.modules[0].activated_simps, 1);
+    assert_eq!(receipt.modules[0].deferred_simps, 0);
+    let proof = "theorem rearrange (x y : N) : Eq (combine x y) (combine y x) := by simp";
+    accepted(&receipt.engine, proof);
+    let erased = format!("attribute [-simp] swap\n{proof}");
+    refused(&receipt.engine, &erased);
+    reference_simp_artifacts(
+        &built,
+        &[("Main", &source)],
+        &[
+            (&format!("prelude\nimport Main\n{proof}"), true),
+            (&format!("prelude\nimport Main\n{erased}"), false),
+        ],
+    );
+}
+
+#[test]
 fn pre_theorem_phase_survives_physical_export_and_fresh_import() {
     let source = format!(
         "prelude\n{EQUALITY}\

@@ -156,7 +156,7 @@ fn scoped_rules_are_dormant_and_deferred_globals_withdraw_stale_rules() {
         };
         match variant {
             0 => deferred.scope = Some(n("Scope")),
-            1 => t.permutation = true,
+            1 => t.proof = Expr::const_(n("proof"), vec![Level::one()]),
             2 => t.origin_reverse = true,
             _ => unreachable!(),
         }
@@ -945,9 +945,7 @@ fn pinned_init_std_and_lean_populations_match_derived_journal_bounds_and_oversiz
                 };
                 let erase_len = erase.encoded_payload_len().unwrap();
                 let active_len = match &entry.kind {
-                    SimpKind::Theorem(theorem)
-                        if !theorem.origin_reverse && !theorem.permutation =>
-                    {
+                    SimpKind::Theorem(theorem) if !theorem.origin_reverse => {
                         if let ExprNode::Const { name, .. } = theorem.proof.node() {
                             ImportedSimpRule::Proof {
                                 origin: theorem.origin.clone(),
