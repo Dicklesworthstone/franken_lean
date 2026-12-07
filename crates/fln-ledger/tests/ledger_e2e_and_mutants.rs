@@ -905,3 +905,122 @@ fn rewrite_index_key_epoch_bridge_hermeticity_and_thread_determinism() {
     }
     let _ = CasStore::new();
 }
+
+#[test]
+fn fresh_eyes_regressions_transitive_option_propagation_and_oversized_recovery_bounds() {
+    // 1. Transitive option propagation: `root -> optReader (reads pp.all) -> downstream (ReadsType optReader,
+    //    does NOT read pp.all)`. Changing `pp.all` invalidates `optReader`, whose output may change, so
+    //    `downstream` MUST be included in the invalidation cone (whereas an unrelated sibling is bypassed).
+    let mut graph = LedgerGraph::new();
+    let root = graph
+        .insert_input(
+            base_input(
+                &["OptMod", "root"],
+                "s_root",
+                Some("v_root"),
+                BodyClass::Definition,
+            ),
+            Some(n(&["OptMod"])),
+        )
+        .unwrap();
+    let mut reader_in = base_input(
+        &["OptMod", "optReader"],
+        "s_reader",
+        Some("v_reader"),
+        BodyClass::Theorem,
+    );
+    reader_in.dep_edges.push(DeclDepEdge {
+        dependency: root,
+        kind: DependencyEdgeKind::ReadsType,
+    });
+    reader_in.read_options.push(n(&["pp", "all"]));
+    let reader = graph.insert_input(reader_in, Some(n(&["OptMod"]))).unwrap();
+
+    let mut downstream_in = base_input(
+        &["OptMod", "downstream"],
+        "s_down",
+        Some("v_down"),
+        BodyClass::Theorem,
+    );
+    downstream_in.dep_edges.push(DeclDepEdge {
+        dependency: reader,
+        kind: DependencyEdgeKind::ReadsType,
+    });
+    let downstream = graph
+        .insert_input(downstream_in, Some(n(&["OptMod"])))
+        .unwrap();
+
+    let mut non_reader_in = base_input(
+        &["OptMod", "nonReader"],
+        "s_non",
+        Some("v_non"),
+        BodyClass::Theorem,
+    );
+    non_reader_in.dep_edges.push(DeclDepEdge {
+        dependency: root,
+        kind: DependencyEdgeKind::ReadsType,
+    });
+    let non_reader = graph
+        .insert_input(non_reader_in, Some(n(&["OptMod"])))
+        .unwrap();
+
+    let cone = graph
+        .compute_invalidation_cone(
+            root,
+            ChangeClass::Options,
+            Some(&n(&["pp", "all"])),
+            LedgerLimits::default(),
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(cone.affected, vec![root, reader, downstream]);
+    assert!(!cone.affected.contains(&non_reader));
+
+    // 2. DiskCasStore::open_and_recover checks manifest/blob sizes via metadata BEFORE reading.
+    let dir = unique_temp_dir("oversized_recovery");
+    let mut disk = DiskCasStore::open_and_recover(&dir, LedgerLimits::default()).unwrap();
+    let small_cand = CasCandidate::from_bytes(
+        LedgerPlane::Build,
+        RetentionTier::T2Interactive,
+        Epoch(432),
+        Mode::Sound,
+        5,
+        1,
+        vec![0xCD; 512],
+    );
+    let entry = disk
+        .promote_and_commit(small_cand, 0, |_| {
+            Ok(ValidationEvidence {
+                validator_id: "ok".to_owned(),
+                receipt_digest: None,
+            })
+        })
+        .unwrap();
+    drop(disk);
+
+    // Manifest size > max_bytes returns typed ByteLimit cleanly.
+    let tiny_limits = LedgerLimits {
+        max_bytes: 16,
+        ..LedgerLimits::default()
+    };
+    assert_eq!(
+        DiskCasStore::open_and_recover(&dir, tiny_limits).unwrap_err(),
+        LedgerError::Inconclusive(LedgerInconclusive::ByteLimit)
+    );
+
+    // Manifest fits (e.g. <= 400 bytes), but 512-byte blob exceeds max_bytes -> quarantined without OOM.
+    let blob_cap_limits = LedgerLimits {
+        max_bytes: 400,
+        ..LedgerLimits::default()
+    };
+    let recovered = DiskCasStore::open_and_recover(&dir, blob_cap_limits).unwrap();
+    assert!(recovered.store().get(&entry.hash).is_none());
+    assert_eq!(recovered.store().quarantine_records().len(), 1);
+    assert!(
+        recovered.store().quarantine_records()[0]
+            .reason
+            .contains("exceeds byte limit")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

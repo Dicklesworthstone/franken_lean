@@ -186,6 +186,11 @@ pub fn semantic_merge(
     let mut conflicts = Vec::new();
     let mut left_changed: BTreeSet<Name> = BTreeSet::new();
     let mut right_changed: BTreeSet<Name> = BTreeSet::new();
+    // Declarations where one branch differs from the other (convergent identical
+    // edits `l == r != b` are already seen identically by both sides and must not
+    // trigger false cross-branch hazards).
+    let mut left_exclusive: BTreeSet<Name> = BTreeSet::new();
+    let mut right_exclusive: BTreeSet<Name> = BTreeSet::new();
 
     let all_names: BTreeSet<Name> = base
         .keys()
@@ -200,21 +205,28 @@ pub fn semantic_merge(
         let r = right.get(name);
         let l_diff = l != b;
         let r_diff = r != b;
+        let sides_differ = l != r;
         if l_diff {
             left_changed.insert(name.clone());
+            if sides_differ {
+                left_exclusive.insert(name.clone());
+            }
         }
         if r_diff {
             right_changed.insert(name.clone());
+            if sides_differ {
+                right_exclusive.insert(name.clone());
+            }
         }
-        if l_diff && r_diff && l != r {
+        if l_diff && r_diff && sides_differ {
             conflicts.push(SemanticConflictKind::SameDeclarationDivergence { name: name.clone() });
         }
     }
 
-    // Check read-after-write hazards between changed declarations on opposite sides.
-    for l_name in &left_changed {
+    // Check read-after-write hazards between branch-exclusive changes on opposite sides.
+    for l_name in &left_exclusive {
         if let Some(l_snap) = left.get(l_name) {
-            for r_name in &right_changed {
+            for r_name in &right_exclusive {
                 if l_name == r_name {
                     continue;
                 }
@@ -227,9 +239,9 @@ pub fn semantic_merge(
             }
         }
     }
-    for r_name in &right_changed {
+    for r_name in &right_exclusive {
         if let Some(r_snap) = right.get(r_name) {
-            for l_name in &left_changed {
+            for l_name in &left_exclusive {
                 if l_name == r_name {
                     continue;
                 }
@@ -283,12 +295,12 @@ pub fn semantic_merge(
                 .unwrap_or_default()
         };
 
-    for l_name in &left_changed {
+    for l_name in &left_exclusive {
         let l_ext_w = ext_writes(left, l_name);
         let l_ext_r = ext_reads(left, l_name);
         let l_gram_w = gram_writes(left, l_name);
         let l_gram_r = gram_reads(left, l_name);
-        for r_name in &right_changed {
+        for r_name in &right_exclusive {
             if l_name == r_name {
                 continue;
             }

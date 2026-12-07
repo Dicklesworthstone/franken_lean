@@ -152,6 +152,12 @@ impl CausalProofGraph {
     }
 
     pub fn add_node(&mut self, node: ProofGraphNode) {
+        if let Some(prev) = self.nodes.get(&node.id)
+            && let ProofGraphNodeKind::Declaration { name: ref old_name } = prev.kind
+            && self.decl_nodes.get(old_name) == Some(&node.id)
+        {
+            self.decl_nodes.remove(old_name);
+        }
         if let ProofGraphNodeKind::Declaration { ref name } = node.kind {
             self.decl_nodes.insert(name.clone(), node.id);
         }
@@ -525,15 +531,22 @@ impl<'a> AuthoritativeGraphView<'a> {
             });
         };
 
-        let mut visited: BTreeSet<TraceId> = BTreeSet::new();
+        // Separate upstream-dependency traversal (`walk_incoming = true`) from
+        // outgoing verifier/library/tool traversal (`walk_incoming = false`) so
+        // walking `declA -> CheckedBy -> K1` NEVER walks incoming edges of `K1`
+        // into unrelated declarations `declB -> CheckedBy -> K1`.
+        let mut visited_upstream: BTreeSet<TraceId> = BTreeSet::new();
+        let mut visited_verifier: BTreeSet<TraceId> = BTreeSet::new();
+        let mut visited_any: BTreeSet<TraceId> = BTreeSet::new();
         let mut seen_entries: BTreeSet<(Name, EdgeFamily, u8)> = BTreeSet::new();
-        let mut queue: VecDeque<TraceId> = VecDeque::new();
+        let mut queue: VecDeque<(TraceId, bool)> = VecDeque::new();
         let mut path: Vec<TrustConeEntry> = Vec::new();
         let mut steps = 0u64;
-        visited.insert(root_id);
-        queue.push_back(root_id);
+        visited_upstream.insert(root_id);
+        visited_any.insert(root_id);
+        queue.push_back((root_id, true));
 
-        while let Some(cur) = queue.pop_front() {
+        while let Some((cur, walk_incoming)) = queue.pop_front() {
             if cancel() {
                 return Err(TraceInconclusive::Cancelled.into());
             }
@@ -541,8 +554,9 @@ impl<'a> AuthoritativeGraphView<'a> {
             if steps > limits.max_steps {
                 return Err(TraceInconclusive::StepLimit.into());
             }
-            // Walk incoming trust/dependency edges (e.g. axiom/import/checker/library -> decl).
-            if let Some(in_ids) = self.incoming.get(&cur) {
+            // Walk incoming trust/dependency edges ONLY for upstream dependencies,
+            // never for shared verifier/checker/library targets.
+            if walk_incoming && let Some(in_ids) = self.incoming.get(&cur) {
                 for &idx in in_ids {
                     let e = &self.edges[idx];
                     if !is_trust_edge(e.family()) {
@@ -562,25 +576,35 @@ impl<'a> AuthoritativeGraphView<'a> {
                             });
                         }
                     }
-                    if visited.insert(e.from()) {
-                        if visited.len() > limits.max_nodes {
+                    if visited_upstream.insert(e.from()) {
+                        visited_any.insert(e.from());
+                        if visited_any.len() > limits.max_nodes {
                             return Err(TraceInconclusive::NodeLimit.into());
                         }
-                        queue.push_back(e.from());
+                        queue.push_back((e.from(), true));
                     }
                 }
             }
-            // Also walk outgoing `CheckedBy`/`CrossCheckedBy`/`LoadsLibrary` links from the decl.
+            // Walk outgoing verifier/library/tool links; targets of those edges
+            // may load further libraries or spawn tools, but do NOT walk incoming.
             if let Some(out_ids) = self.outgoing.get(&cur) {
                 for &idx in out_ids {
                     let e = &self.edges[idx];
-                    if !matches!(
-                        e.family(),
-                        EdgeFamily::CheckedBy
-                            | EdgeFamily::CrossCheckedBy
-                            | EdgeFamily::LoadsLibrary
-                            | EdgeFamily::SpawnsTool
-                    ) {
+                    let allowed_outgoing = if walk_incoming {
+                        matches!(
+                            e.family(),
+                            EdgeFamily::CheckedBy
+                                | EdgeFamily::CrossCheckedBy
+                                | EdgeFamily::LoadsLibrary
+                                | EdgeFamily::SpawnsTool
+                        )
+                    } else {
+                        matches!(
+                            e.family(),
+                            EdgeFamily::LoadsLibrary | EdgeFamily::SpawnsTool
+                        )
+                    };
+                    if !allowed_outgoing {
                         continue;
                     }
                     if let Some(dst_node) = self.nodes.get(&e.to()) {
@@ -597,11 +621,12 @@ impl<'a> AuthoritativeGraphView<'a> {
                             });
                         }
                     }
-                    if visited.insert(e.to()) {
-                        if visited.len() > limits.max_nodes {
+                    if visited_verifier.insert(e.to()) {
+                        visited_any.insert(e.to());
+                        if visited_any.len() > limits.max_nodes {
                             return Err(TraceInconclusive::NodeLimit.into());
                         }
-                        queue.push_back(e.to());
+                        queue.push_back((e.to(), false));
                     }
                 }
             }

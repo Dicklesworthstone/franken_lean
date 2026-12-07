@@ -244,11 +244,14 @@ impl LedgerGraph {
                     }
                     // Conservative transitive propagation once a downstream node
                     // is invalidated (unless cut off early during recomputation).
+                    // In particular, once a node is invalidated by an option
+                    // change, its own elaborated output may change, so its
+                    // downstream dependents must propagate conservatively as
+                    // `Interface` even if they did not directly read that option.
                     let next_change = match cur_change {
                         ChangeClass::Body if *edge_kind == DependencyEdgeKind::ReadsValue => {
                             ChangeClass::Body
                         }
-                        ChangeClass::Options => ChangeClass::Options,
                         ChangeClass::EpochBump => ChangeClass::EpochBump,
                         _ => ChangeClass::Interface,
                     };

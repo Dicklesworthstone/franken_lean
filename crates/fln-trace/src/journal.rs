@@ -484,13 +484,27 @@ pub fn pack_replay_bundle(
     redaction: Option<&RedactionPolicy>,
 ) -> ReplayBundle {
     let (exported_decls, exported_events) = match redaction {
-        Some(policy) => (
-            declarations
-                .iter()
-                .map(|d| maybe_pseudo_name("decl", d, policy.pseudonymize_names))
-                .collect::<Vec<_>>(),
-            redact_events(events, policy),
-        ),
+        Some(policy) => {
+            let mut tainted_decls: BTreeSet<Name> = BTreeSet::new();
+            if policy.drop_secret_tainted {
+                for ev in events {
+                    if ev.secret_tainted
+                        && let JournalEventPayload::Node(ref node) = ev.payload
+                        && let ProofGraphNodeKind::Declaration { ref name } = node.kind
+                    {
+                        tainted_decls.insert(name.clone());
+                    }
+                }
+            }
+            (
+                declarations
+                    .iter()
+                    .filter(|d| !tainted_decls.contains(*d))
+                    .map(|d| maybe_pseudo_name("decl", d, policy.pseudonymize_names))
+                    .collect::<Vec<_>>(),
+                redact_events(events, policy),
+            )
+        }
         None => (declarations.to_vec(), events.to_vec()),
     };
 

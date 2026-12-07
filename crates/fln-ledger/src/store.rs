@@ -435,6 +435,11 @@ impl DiskCasStore {
         let mut store = CasStore::new();
         let manifest_path = root.join("manifest.flnldgr");
         if manifest_path.is_file() {
+            let manifest_meta =
+                fs::metadata(&manifest_path).map_err(|e| LedgerError::Io(e.to_string()))?;
+            if manifest_meta.len() > limits.max_bytes as u64 {
+                return Err(LedgerInconclusive::ByteLimit.into());
+            }
             let manifest_bytes =
                 fs::read(&manifest_path).map_err(|e| LedgerError::Io(e.to_string()))?;
             let decoded = decode_manifest(&manifest_bytes, limits)?;
@@ -443,6 +448,31 @@ impl DiskCasStore {
 
             for row in decoded.rows {
                 let blob_path = blob_path_for(&root, row.hash);
+                match fs::metadata(&blob_path) {
+                    Ok(meta) if meta.len() > limits.max_bytes as u64 => {
+                        store.quarantine.push(QuarantineRecord {
+                            claimed_hash: row.hash,
+                            actual_hash: None,
+                            reason: format!(
+                                "disk blob size {} exceeds byte limit {} during recovery",
+                                meta.len(),
+                                limits.max_bytes
+                            ),
+                            generation: store.generation,
+                        });
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        store.quarantine.push(QuarantineRecord {
+                            claimed_hash: row.hash,
+                            actual_hash: None,
+                            reason: format!("disk blob missing/unreadable during recovery: {err}"),
+                            generation: store.generation,
+                        });
+                        continue;
+                    }
+                }
                 match fs::read(&blob_path) {
                     Ok(bytes) => {
                         let actual = hash(Domain::ArtifactProduct, &bytes);
@@ -587,13 +617,24 @@ fn blob_path_for(root: &Path, digest: Digest) -> PathBuf {
 }
 
 fn atomic_write_file(tmp_path: &Path, dest_path: &Path, bytes: &[u8]) -> Result<(), LedgerError> {
-    let mut file = File::create(tmp_path).map_err(|e| LedgerError::Io(e.to_string()))?;
-    file.write_all(bytes)
-        .map_err(|e| LedgerError::Io(e.to_string()))?;
-    file.sync_all()
-        .map_err(|e| LedgerError::Io(e.to_string()))?;
-    drop(file);
-    fs::rename(tmp_path, dest_path).map_err(|e| LedgerError::Io(e.to_string()))
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp_path, dest_path)?;
+        if let Some(parent) = dest_path.parent()
+            && let Ok(dir) = File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(tmp_path);
+        return Err(LedgerError::Io(err.to_string()));
+    }
+    Ok(())
 }
 
 struct DecodedManifestRow {

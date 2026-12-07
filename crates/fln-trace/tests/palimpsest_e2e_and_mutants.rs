@@ -631,3 +631,145 @@ fn semantic_diff_verifies_proof_only_changes_and_semantic_merge_blocks_silent_gi
             })
     ));
 }
+
+#[test]
+fn fresh_eyes_regressions_trust_cone_isolation_stale_decl_cleanup_privacy_and_convergent_merge() {
+    // 1. Shared verifier isolation: `declA -> CheckedBy -> K1` and `declB -> CheckedBy -> K1`
+    //    must NEVER leak unrelated `declB` into `why-trusts declA`!
+    let mut graph = CausalProofGraph::new();
+    graph.add_node(decl_node(
+        1,
+        &["Mod", "declA"],
+        CompletenessClass::Complete,
+        1,
+    ));
+    graph.add_node(decl_node(
+        2,
+        &["Mod", "declB"],
+        CompletenessClass::Complete,
+        2,
+    ));
+    graph.add_node(ProofGraphNode {
+        id: TraceId(3),
+        kind: ProofGraphNodeKind::KernelVerdict {
+            declaration: n(&["Crucible", "K1"]),
+            accepted: true,
+        },
+        completeness: CompletenessClass::Complete,
+        timestamp_ns: 3,
+    });
+    graph.add_node(ProofGraphNode {
+        id: TraceId(4),
+        kind: ProofGraphNodeKind::BuildFacet {
+            target: n(&["Extern", "sharedLib"]),
+        },
+        completeness: CompletenessClass::Complete,
+        timestamp_ns: 4,
+    });
+    graph
+        .add_edge(
+            edge(1, 3, EdgeFamily::CheckedBy, CompletenessClass::Complete),
+            EdgeMetadata::default(),
+        )
+        .unwrap();
+    graph
+        .add_edge(
+            edge(2, 3, EdgeFamily::CheckedBy, CompletenessClass::Complete),
+            EdgeMetadata::default(),
+        )
+        .unwrap();
+    graph
+        .add_edge(
+            edge(3, 4, EdgeFamily::LoadsLibrary, CompletenessClass::Complete),
+            EdgeMetadata::default(),
+        )
+        .unwrap();
+
+    let auth = graph.authoritative_view();
+    let trust_a = auth
+        .compute_trust_cone(&n(&["Mod", "declA"]), TraceLimits::default(), &mut || false)
+        .unwrap();
+    assert!(
+        trust_a
+            .path
+            .iter()
+            .any(|e| e.name == n(&["Crucible", "K1"]) && e.edge == EdgeFamily::CheckedBy)
+    );
+    assert!(
+        trust_a
+            .path
+            .iter()
+            .any(|e| e.name == n(&["Extern", "sharedLib"]) && e.edge == EdgeFamily::LoadsLibrary)
+    );
+    assert!(
+        !trust_a.path.iter().any(|e| e.name == n(&["Mod", "declB"])),
+        "unrelated declB leaked through shared kernel K1: {:?}",
+        trust_a.path
+    );
+
+    // 2. Overwriting a node's TraceId clears stale `decl_nodes` entries.
+    graph.add_node(decl_node(
+        2,
+        &["Mod", "declB_renamed"],
+        CompletenessClass::Complete,
+        5,
+    ));
+    assert_eq!(graph.declaration_node(&n(&["Mod", "declB"])), None);
+    assert_eq!(
+        graph.declaration_node(&n(&["Mod", "declB_renamed"])),
+        Some(TraceId(2))
+    );
+
+    // 3. `pack_replay_bundle` strips secret-tainted declarations from `bundle.declarations`
+    //    even when `pseudonymize_names == false`!
+    let mut ring = TraceRingBuffer::with_capacity(8);
+    ring.record_node(
+        decl_node(1, &["Pub", "ok"], CompletenessClass::Complete, 10),
+        false,
+    );
+    ring.record_node(
+        decl_node(2, &["Priv", "secretDecl"], CompletenessClass::Complete, 20),
+        true,
+    );
+    let policy = RedactionPolicy {
+        pseudonymize_names: false,
+        strip_file_paths: true,
+        strip_timestamps: true,
+        drop_secret_tainted: true,
+        allowed_edge_families: None,
+    };
+    let bundle = pack_replay_bundle(
+        &[n(&["Pub", "ok"]), n(&["Priv", "secretDecl"])],
+        &ring.snapshot(),
+        Some(&policy),
+    );
+    assert_eq!(bundle.declarations, vec![n(&["Pub", "ok"])]);
+
+    // 4. Convergent identical edits on `helperB` (`left == right != base`) plus `left`
+    //    updating `usesB` (reading `helperB`) must merge cleanly without false ReadAfterWriteHazard.
+    let mut base = BTreeMap::new();
+    let helper_v1 =
+        DeclSemanticSnapshot::new(n(&["Lib", "helperB"])).with_level(DiffLevel::Interface, [1; 32]);
+    let helper_v2 =
+        DeclSemanticSnapshot::new(n(&["Lib", "helperB"])).with_level(DiffLevel::Interface, [2; 32]);
+    base.insert(n(&["Lib", "helperB"]), helper_v1);
+
+    let mut left = base.clone();
+    left.insert(n(&["Lib", "helperB"]), helper_v2.clone());
+    let mut uses_b =
+        DeclSemanticSnapshot::new(n(&["Lib", "usesB"])).with_level(DiffLevel::Interface, [9; 32]);
+    uses_b.reads_decls.insert(n(&["Lib", "helperB"]));
+    left.insert(n(&["Lib", "usesB"]), uses_b);
+
+    let mut right = base.clone();
+    right.insert(n(&["Lib", "helperB"]), helper_v2.clone());
+
+    let merged_lr = semantic_merge(&base, &left, &right);
+    let merged_rl = semantic_merge(&base, &right, &left);
+    assert_eq!(merged_lr, merged_rl);
+    let SemanticMergeOutcome::Merged { merged } = merged_lr else {
+        panic!("convergent identical helperB update must not trigger false ReadAfterWriteHazard");
+    };
+    assert_eq!(merged.get(&n(&["Lib", "helperB"])), Some(&helper_v2));
+    assert!(merged.contains_key(&n(&["Lib", "usesB"])));
+}
