@@ -224,37 +224,27 @@ impl CanonPool {
         Ok(id)
     }
 
-    pub(crate) fn intern_ground(
-        &mut self,
-        term: &GroundTerm,
+    /// Iteratively verify that canonical node `root_id` is structurally equal to
+    /// `expected` without allocating new nodes into `self`.
+    pub(crate) fn matches_ground(
+        &self,
+        root_id: u32,
+        expected: &GroundTerm,
         meter: &mut EGraphMeter<'_>,
-    ) -> Checked<u32> {
-        enum Task<'a> {
-            Visit(&'a GroundTerm, usize),
-            Build(&'a Name, usize),
-        }
-        let mut stack = vec![Task::Visit(term, 0)];
-        let mut out: Vec<u32> = Vec::new();
-        while let Some(task) = stack.pop() {
+    ) -> Checked<bool> {
+        let mut stack = vec![(root_id, expected, 0usize)];
+        while let Some((node_id, term, depth)) = stack.pop() {
             meter.tick(1)?;
-            match task {
-                Task::Visit(node, depth) => {
-                    meter.check_depth(depth)?;
-                    meter.check_arity(node.args.len())?;
-                    stack.push(Task::Build(&node.head, node.args.len()));
-                    for arg in node.args.iter().rev() {
-                        stack.push(Task::Visit(arg, depth + 1));
-                    }
-                }
-                Task::Build(head, arity) => {
-                    let start = out.len() - arity;
-                    let args = out.split_off(start);
-                    let id = self.intern(head.clone(), args, meter)?;
-                    out.push(id);
-                }
+            meter.check_depth(depth)?;
+            let node = &self.nodes[node_id as usize];
+            if node.head != term.head || node.args.len() != term.args.len() {
+                return Ok(false);
+            }
+            for (&child_id, child_term) in node.args.iter().zip(term.args.iter()).rev() {
+                stack.push((child_id, child_term, depth + 1));
             }
         }
-        Ok(out.pop().expect("ground term interned"))
+        Ok(true)
     }
 
     pub(crate) fn instantiate_pattern(
@@ -362,11 +352,11 @@ pub(crate) fn replay_internal(
         cert_to_canon.push(cid);
     }
 
-    let expected_lhs_canon = pool.intern_ground(expected_lhs, meter)?;
-    let expected_rhs_canon = pool.intern_ground(expected_rhs, meter)?;
     let cert_lhs_canon = cert_to_canon[certificate.lhs as usize];
     let cert_rhs_canon = cert_to_canon[certificate.rhs as usize];
-    if cert_lhs_canon != expected_lhs_canon || cert_rhs_canon != expected_rhs_canon {
+    if !pool.matches_ground(cert_lhs_canon, expected_lhs, meter)?
+        || !pool.matches_ground(cert_rhs_canon, expected_rhs, meter)?
+    {
         return Err(EGraphCertificateError::InputMismatch);
     }
 
@@ -481,7 +471,7 @@ pub(crate) fn replay_internal(
     }
 
     let (concl_lhs, concl_rhs) = step_endpoints[certificate.conclusion as usize];
-    if concl_lhs != expected_lhs_canon || concl_rhs != expected_rhs_canon {
+    if concl_lhs != cert_lhs_canon || concl_rhs != cert_rhs_canon {
         return Err(EGraphCertificateError::Conclusion);
     }
 

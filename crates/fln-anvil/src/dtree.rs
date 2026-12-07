@@ -535,7 +535,16 @@ struct FlatEdge {
     target: usize,
 }
 
-struct ParsedAutomaton {
+/// A loaded, validated, read-only compiled discrimination-tree automaton.
+///
+/// Built once from a [`DiscriminationTree`] CAS artifact via
+/// [`DiscriminationTree::load`] (verifying magic, version, SHA-256 content
+/// hash, canonical ordering, and tree topology once) and then queried
+/// repeatedly via [`CompiledDTree::candidates`] in `O(depth * log branching)`
+/// with zero re-parsing or re-hashing.
+#[derive(Debug, Clone)]
+pub struct CompiledDTree {
+    source_hash: [u8; 32],
     names: Vec<Name>,
     nodes: Vec<FlatNode>,
     edges: Vec<FlatEdge>,
@@ -543,7 +552,149 @@ struct ParsedAutomaton {
     rule_count: u32,
 }
 
+impl CompiledDTree {
+    /// Content hash of the backing automaton.
+    pub const fn source_hash(&self) -> [u8; 32] {
+        self.source_hash
+    }
+
+    /// Number of rule entries indexed.
+    pub const fn rule_count(&self) -> u32 {
+        self.rule_count
+    }
+
+    /// Number of trie nodes in the flat automaton.
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Number of directed edges in the flat automaton.
+    pub fn edge_count(&self) -> usize {
+        self.edges.len()
+    }
+
+    /// Query candidate rewrite rules directly over the loaded flat automaton
+    /// using binary search on sorted edge slices (matching [`DTree::candidates`]
+    /// bit-for-bit without re-hashing or rebuilding a `BTreeMap` trie).
+    pub fn candidates(&self, term: &Expr) -> Vec<Name> {
+        let keys = flatten(term);
+        let mut matches = Vec::new();
+        let mut work = vec![(0usize, 0usize)];
+        while let Some((node_idx, position)) = work.pop() {
+            let node = self.nodes[node_idx];
+            let Some(key) = keys.get(position) else {
+                for &rule_id in &self.rules[node.rule_start..node.rule_start + node.rule_len] {
+                    matches.push(self.names[rule_id as usize].clone());
+                }
+                continue;
+            };
+            let edges = &self.edges[node.edge_start..node.edge_start + node.edge_len];
+            if let Ok(found) = edges.binary_search_by(|edge| edge.key.cmp(key)) {
+                work.push((edges[found].target, position + 1));
+            }
+            if *key != DTreeKey::Star
+                && let Ok(star_pos) = edges.binary_search_by(|edge| edge.key.cmp(&DTreeKey::Star))
+            {
+                work.push((edges[star_pos].target, subterm_end(&keys, position)));
+            }
+        }
+        matches.sort();
+        matches.dedup();
+        matches
+    }
+
+    /// Metered, cancellable candidate query over the loaded flat automaton.
+    pub fn candidates_with_limits(
+        &self,
+        term: &Expr,
+        limits: DTreeLimits,
+        cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<Name>, DTreeCodecError> {
+        let mut meter = DTreeMeter::new(limits, cancel);
+        let keys = flatten(term);
+        let mut matches = Vec::new();
+        let mut work = vec![(0usize, 0usize)];
+        while let Some((node_idx, position)) = work.pop() {
+            meter.tick(1)?;
+            let node = self.nodes[node_idx];
+            let Some(key) = keys.get(position) else {
+                for &rule_id in &self.rules[node.rule_start..node.rule_start + node.rule_len] {
+                    meter.tick(1)?;
+                    matches.push(self.names[rule_id as usize].clone());
+                }
+                continue;
+            };
+            let edges = &self.edges[node.edge_start..node.edge_start + node.edge_len];
+            if let Ok(found) = edges.binary_search_by(|edge| edge.key.cmp(key)) {
+                work.push((edges[found].target, position + 1));
+            }
+            if *key != DTreeKey::Star
+                && let Ok(star_pos) = edges.binary_search_by(|edge| edge.key.cmp(&DTreeKey::Star))
+            {
+                work.push((edges[star_pos].target, subterm_end(&keys, position)));
+            }
+        }
+        matches.sort();
+        matches.dedup();
+        Ok(matches)
+    }
+
+    /// Convert this loaded flat automaton into a mutable live [`DTree`].
+    pub fn to_dtree(
+        &self,
+        limits: DTreeLimits,
+        cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<DTree, DTreeCodecError> {
+        let mut meter = DTreeMeter::new(limits, cancel);
+        // Bottom-up assembly in reverse topological order (valid because every
+        // edge satisfies `target > parent`). Zero recursion.
+        let mut built: Vec<Option<DTreeNode>> = (0..self.nodes.len()).map(|_| None).collect();
+        for idx in (0..self.nodes.len()).rev() {
+            meter.tick(1)?;
+            let flat = self.nodes[idx];
+            let mut children = BTreeMap::new();
+            for edge in &self.edges[flat.edge_start..flat.edge_start + flat.edge_len] {
+                meter.tick(1)?;
+                let child_node = built[edge.target]
+                    .take()
+                    .ok_or(DTreeCodecError::Encoding("shared or invalid child node"))?;
+                children.insert(edge.key.clone(), child_node);
+            }
+            let mut rules = BTreeSet::new();
+            for &rule_name_id in &self.rules[flat.rule_start..flat.rule_start + flat.rule_len] {
+                meter.tick(1)?;
+                rules.insert(self.names[rule_name_id as usize].clone());
+            }
+            built[idx] = Some(DTreeNode { children, rules });
+        }
+        let root = built
+            .first_mut()
+            .and_then(Option::take)
+            .ok_or(DTreeCodecError::Encoding("missing root node"))?;
+        Ok(DTree {
+            root,
+            rule_count: self.rule_count,
+        })
+    }
+}
+
 impl DiscriminationTree {
+    /// Load and validate this CAS artifact once into a reusable [`CompiledDTree`]
+    /// matcher under default limits.
+    pub fn load(&self) -> Result<CompiledDTree, DTreeCodecError> {
+        self.load_with_limits(DTreeLimits::default(), &mut || false)
+    }
+
+    /// Load and validate this CAS artifact once into a reusable [`CompiledDTree`]
+    /// matcher under explicit limits and cancellation.
+    pub fn load_with_limits(
+        &self,
+        limits: DTreeLimits,
+        cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<CompiledDTree, DTreeCodecError> {
+        self.parse_flat(limits, cancel)
+    }
+
     /// Validate integrity (magic, version, SHA-256 content hash, canonical
     /// sorting, acyclic tree topology, and absence of trailing bytes) without
     /// rebuilding a `BTreeMap` trie.
@@ -569,89 +720,33 @@ impl DiscriminationTree {
         limits: DTreeLimits,
         cancel: &mut dyn FnMut() -> bool,
     ) -> Result<DTree, DTreeCodecError> {
-        let parsed = self.parse_flat(limits, cancel)?;
-        let mut meter = DTreeMeter::new(limits, cancel);
-        // Bottom-up assembly in reverse topological order (valid because every
-        // edge satisfies `target > parent`). Zero recursion.
-        let mut built: Vec<Option<DTreeNode>> = (0..parsed.nodes.len()).map(|_| None).collect();
-        for idx in (0..parsed.nodes.len()).rev() {
-            meter.tick(1)?;
-            let flat = parsed.nodes[idx];
-            let mut children = BTreeMap::new();
-            for edge in &parsed.edges[flat.edge_start..flat.edge_start + flat.edge_len] {
-                meter.tick(1)?;
-                let child_node = built[edge.target]
-                    .take()
-                    .ok_or(DTreeCodecError::Encoding("shared or invalid child node"))?;
-                children.insert(edge.key.clone(), child_node);
-            }
-            let mut rules = BTreeSet::new();
-            for &rule_name_id in &parsed.rules[flat.rule_start..flat.rule_start + flat.rule_len] {
-                meter.tick(1)?;
-                rules.insert(parsed.names[rule_name_id as usize].clone());
-            }
-            built[idx] = Some(DTreeNode { children, rules });
-        }
-        let root = built
-            .first_mut()
-            .and_then(Option::take)
-            .ok_or(DTreeCodecError::Encoding("missing root node"))?;
-        Ok(DTree {
-            root,
-            rule_count: parsed.rule_count,
-        })
+        let loaded = self.parse_flat(limits, cancel)?;
+        loaded.to_dtree(limits, cancel)
     }
 
-    /// Query candidate rewrite rules directly over the compiled automaton using
-    /// binary search on sorted edge slices (matching [`DTree::candidates`]
-    /// bit-for-bit without rebuilding a `BTreeMap` trie).
+    /// One-shot candidate query over the serialized CAS artifact. Prefer
+    /// [`DiscriminationTree::load`] + [`CompiledDTree::candidates`] when
+    /// querying the same artifact repeatedly.
     pub fn candidates(&self, term: &Expr) -> Result<Vec<Name>, DTreeCodecError> {
         self.candidates_with_limits(term, DTreeLimits::default(), &mut || false)
     }
 
-    /// Query candidate rewrite rules directly over the compiled automaton under
-    /// explicit resource limits and cancellation.
+    /// One-shot metered candidate query over the serialized CAS artifact.
     pub fn candidates_with_limits(
         &self,
         term: &Expr,
         limits: DTreeLimits,
         cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<Name>, DTreeCodecError> {
-        let parsed = self.parse_flat(limits, cancel)?;
-        let mut meter = DTreeMeter::new(limits, cancel);
-        let keys = flatten(term);
-        let mut matches = Vec::new();
-        let mut work = vec![(0usize, 0usize)];
-        while let Some((node_idx, position)) = work.pop() {
-            meter.tick(1)?;
-            let node = parsed.nodes[node_idx];
-            let Some(key) = keys.get(position) else {
-                for &rule_id in &parsed.rules[node.rule_start..node.rule_start + node.rule_len] {
-                    meter.tick(1)?;
-                    matches.push(parsed.names[rule_id as usize].clone());
-                }
-                continue;
-            };
-            let edges = &parsed.edges[node.edge_start..node.edge_start + node.edge_len];
-            if let Ok(found) = edges.binary_search_by(|edge| edge.key.cmp(key)) {
-                work.push((edges[found].target, position + 1));
-            }
-            if *key != DTreeKey::Star
-                && let Ok(star_pos) = edges.binary_search_by(|edge| edge.key.cmp(&DTreeKey::Star))
-            {
-                work.push((edges[star_pos].target, subterm_end(&keys, position)));
-            }
-        }
-        matches.sort();
-        matches.dedup();
-        Ok(matches)
+        let loaded = self.parse_flat(limits, cancel)?;
+        loaded.candidates_with_limits(term, limits, cancel)
     }
 
     fn parse_flat(
         &self,
         limits: DTreeLimits,
         cancel: &mut dyn FnMut() -> bool,
-    ) -> Result<ParsedAutomaton, DTreeCodecError> {
+    ) -> Result<CompiledDTree, DTreeCodecError> {
         let mut meter = DTreeMeter::new(limits, cancel);
         meter.tick(1)?;
         if self.automaton.len() > limits.max_bytes {
@@ -826,7 +921,8 @@ impl DiscriminationTree {
             return Err(DTreeCodecError::Encoding("trailing bytes"));
         }
 
-        Ok(ParsedAutomaton {
+        Ok(CompiledDTree {
+            source_hash: header_hash,
             names,
             nodes,
             edges,
@@ -1395,10 +1491,21 @@ mod tests {
             nat(43),
             constant("unknown"),
         ];
+        // Direct compiled lookup (both one-shot and loaded reusable matcher) matches live DTree bit-for-bit.
+        let loaded = compiled.load().expect("load compiled automaton once");
+        assert_eq!(loaded.source_hash(), compiled.source_hash);
+        assert_eq!(loaded.rule_count(), 6);
+        assert_eq!(loaded.edge_count() + 1, loaded.node_count());
         for q in &queries {
+            let expected = tree.candidates(q);
+            assert_eq!(
+                loaded.candidates(q),
+                expected,
+                "loaded CompiledDTree diverged from live DTree on {q:?}"
+            );
             assert_eq!(
                 compiled.candidates(q).expect("direct query"),
-                tree.candidates(q),
+                expected,
                 "compiled automaton diverged from live DTree on {q:?}"
             );
         }

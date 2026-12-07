@@ -410,8 +410,10 @@ pub fn prove_equality_with_cancel(
                 };
             }
         };
-        let forward_ok = rhs_vars.is_subset(&lhs_vars);
-        let reverse_ok = rule.bidirectional && lhs_vars.is_subset(&rhs_vars);
+        let forward_ok = lhs_vars.len() == rule.var_count as usize && rhs_vars.is_subset(&lhs_vars);
+        let reverse_ok = rule.bidirectional
+            && rhs_vars.len() == rule.var_count as usize
+            && lhs_vars.is_subset(&rhs_vars);
         if forward_ok || reverse_ok {
             eligible_rules.push(EligibleRule {
                 rule_index,
@@ -659,8 +661,8 @@ struct ProofEdge {
 struct EClassData {
     /// Canonical e-nodes paired with one concrete `TermId` witnessing each e-node.
     nodes: BTreeMap<ENode, TermId>,
-    /// Parent `(enode, term_id)` entries whose children include this e-class.
-    parents: Vec<(ENode, TermId)>,
+    /// Parent `TermId` entries whose children include this e-class.
+    parents: Vec<TermId>,
     /// Representative concrete term chosen deterministically by `(ast_size, term_id)`.
     rep_term: TermId,
     rep_size: u64,
@@ -710,6 +712,9 @@ impl<'a> EGraphMeter<'a> {
 struct EGraphState {
     terms: Vec<TermNode>,
     term_sizes: Vec<u64>,
+    /// Current canonical `ENode` last registered for each `TermId` (keeps `hashcons`
+    /// and `EClassData::nodes` free of stale keys across cascading child merges).
+    term_enode: Vec<ENode>,
     term_intern: BTreeMap<TermNode, TermId>,
     uf_parent: Vec<EClassId>,
     proof_parent: Vec<Option<ProofEdge>>,
@@ -724,6 +729,7 @@ impl EGraphState {
         Self {
             terms: Vec::new(),
             term_sizes: Vec::new(),
+            term_enode: Vec::new(),
             term_intern: BTreeMap::new(),
             uf_parent: Vec::new(),
             proof_parent: Vec::new(),
@@ -871,6 +877,7 @@ impl EGraphState {
 
         self.terms.push(key.clone());
         self.term_sizes.push(size);
+        self.term_enode.push(enode.clone());
         self.term_intern.insert(key, id);
         let class_id = EClassId(id.0);
         self.uf_parent.push(class_id);
@@ -896,11 +903,14 @@ impl EGraphState {
                 self.union_terms(id, existing_term, ProofReason::Congruence, meter)?;
             }
         } else {
-            self.hashcons.insert(enode.clone(), (class_id, id));
-            for child in canon_children {
+            self.hashcons.insert(enode, (class_id, id));
+            let mut unique_children = canon_children;
+            unique_children.sort();
+            unique_children.dedup();
+            for child in unique_children {
                 let c = self.find(child);
                 if let Some(data) = self.classes.get_mut(&c) {
-                    data.parents.push((enode.clone(), id));
+                    data.parents.push(id);
                 }
             }
         }
@@ -1012,41 +1022,59 @@ impl EGraphState {
         meter: &mut EGraphMeter<'_>,
     ) -> Result<(), EGraphInconclusive> {
         let root = self.find(cid);
-        let parents = {
+        let mut parents = {
             let Some(data) = self.classes.get_mut(&root) else {
                 return Ok(());
             };
             std::mem::take(&mut data.parents)
         };
+        parents.sort();
+        parents.dedup();
 
         let mut new_parents: BTreeMap<ENode, TermId> = BTreeMap::new();
-        for (old_enode, term_id) in parents {
+        for term_id in parents {
             meter.tick(1)?;
+            let prev_enode = self.term_enode[term_id.0 as usize].clone();
             let canonical_enode = ENode {
-                head: old_enode.head.clone(),
-                children: old_enode.children.iter().map(|&c| self.find(c)).collect(),
+                head: prev_enode.head.clone(),
+                children: self.terms[term_id.0 as usize]
+                    .args
+                    .clone()
+                    .into_iter()
+                    .map(|a| self.find_term(a))
+                    .collect(),
             };
-            if old_enode != canonical_enode {
-                self.hashcons.remove(&old_enode);
+            if prev_enode != canonical_enode {
+                if self
+                    .hashcons
+                    .get(&prev_enode)
+                    .is_some_and(|&(_, owner)| owner == term_id)
+                {
+                    self.hashcons.remove(&prev_enode);
+                }
+                let cur_owner = self.find_term(term_id);
+                if let Some(owner_data) = self.classes.get_mut(&cur_owner)
+                    && owner_data.nodes.get(&prev_enode) == Some(&term_id)
+                {
+                    owner_data.nodes.remove(&prev_enode);
+                }
+                self.term_enode[term_id.0 as usize] = canonical_enode.clone();
             }
             let owner_class = self.find_term(term_id);
             if let Some(&(other_class, other_term)) = self.hashcons.get(&canonical_enode) {
                 let other_root = self.find(other_class);
                 if owner_class != other_root {
                     self.union_terms(term_id, other_term, ProofReason::Congruence, meter)?;
-                } else {
-                    self.hashcons
-                        .insert(canonical_enode.clone(), (owner_class, other_term));
                 }
+                let updated_root = self.find_term(other_term);
+                self.hashcons
+                    .insert(canonical_enode.clone(), (updated_root, other_term));
             } else {
                 self.hashcons
                     .insert(canonical_enode.clone(), (owner_class, term_id));
             }
             let final_owner = self.find_term(term_id);
             if let Some(owner_data) = self.classes.get_mut(&final_owner) {
-                if old_enode != canonical_enode {
-                    owner_data.nodes.remove(&old_enode);
-                }
                 owner_data
                     .nodes
                     .entry(canonical_enode.clone())
@@ -1065,7 +1093,7 @@ impl EGraphState {
 
         let final_root = self.find(root);
         if let Some(data) = self.classes.get_mut(&final_root) {
-            data.parents.extend(new_parents);
+            data.parents.extend(new_parents.into_values());
         }
         Ok(())
     }

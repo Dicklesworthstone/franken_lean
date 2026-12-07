@@ -124,7 +124,7 @@ impl fmt::Display for EGraphProofError {
     }
 }
 
-fn eq_prop_expr(level: &Level, ty: &Expr, lhs: &Expr, rhs: &Expr) -> Expr {
+pub(crate) fn eq_prop_expr(level: &Level, ty: &Expr, lhs: &Expr, rhs: &Expr) -> Expr {
     let eq = Expr::const_(Name::from_components(["Eq"]), vec![level.clone()]);
     Expr::app(
         Expr::app(Expr::app(eq, ty.clone()), lhs.clone()),
@@ -132,12 +132,12 @@ fn eq_prop_expr(level: &Level, ty: &Expr, lhs: &Expr, rhs: &Expr) -> Expr {
     )
 }
 
-fn eq_refl_expr(level: &Level, ty: &Expr, term: &Expr) -> Expr {
+pub(crate) fn eq_refl_expr(level: &Level, ty: &Expr, term: &Expr) -> Expr {
     let refl = Expr::const_(Name::from_components(["Eq", "refl"]), vec![level.clone()]);
     Expr::app(Expr::app(refl, ty.clone()), term.clone())
 }
 
-fn eq_symm_expr(level: &Level, ty: &Expr, a: &Expr, b: &Expr, proof: Expr) -> Expr {
+pub(crate) fn eq_symm_expr(level: &Level, ty: &Expr, a: &Expr, b: &Expr, proof: Expr) -> Expr {
     let symm = Expr::const_(Name::from_components(["Eq", "symm"]), vec![level.clone()]);
     Expr::app(
         Expr::app(Expr::app(Expr::app(symm, ty.clone()), a.clone()), b.clone()),
@@ -145,7 +145,7 @@ fn eq_symm_expr(level: &Level, ty: &Expr, a: &Expr, b: &Expr, proof: Expr) -> Ex
     )
 }
 
-fn eq_trans_expr(
+pub(crate) fn eq_trans_expr(
     level: &Level,
     ty: &Expr,
     a: &Expr,
@@ -171,7 +171,7 @@ fn eq_trans_expr(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn congr_arg_expr(
+pub(crate) fn congr_arg_expr(
     u: &Level,
     v: &Level,
     alpha: &Expr,
@@ -201,7 +201,7 @@ fn congr_arg_expr(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn congr_expr(
+pub(crate) fn congr_expr(
     u: &Level,
     v: &Level,
     alpha: &Expr,

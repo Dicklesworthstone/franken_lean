@@ -1869,10 +1869,10 @@ struct ExpectedCall {
     count: usize,
 }
 
-const EXPECTED_ANVIL_RUST_ITEMS: usize = 516;
+const EXPECTED_ANVIL_RUST_ITEMS: usize = 573;
 const EXPECTED_ANVIL_DEPENDENCY_ROWS: usize = 4;
 
-const EXPECTED_ANVIL_EXTRA_RUST_SOURCES: [&str; 15] = [
+const EXPECTED_ANVIL_EXTRA_RUST_SOURCES: [&str; 16] = [
     "crates/fln-anvil/src/dtree.rs",
     "crates/fln-anvil/src/egraph.rs",
     "crates/fln-anvil/src/egraph/certificate.rs",
@@ -1888,6 +1888,7 @@ const EXPECTED_ANVIL_EXTRA_RUST_SOURCES: [&str; 15] = [
     "crates/fln-anvil/src/omega/branch/tests.rs",
     "crates/fln-anvil/src/omega/certificate.rs",
     "crates/fln-anvil/src/omega/tests.rs",
+    "crates/fln-anvil/src/simp.rs",
 ];
 
 const EXPECTED_ANVIL_WORKSPACE_CONSUMERS: [&str; 2] =

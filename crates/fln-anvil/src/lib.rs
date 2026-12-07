@@ -27,9 +27,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-use std::fmt;
-
 use fln_core::expr::Expr;
 use fln_core::name::Name;
 
@@ -37,94 +34,20 @@ pub mod dtree;
 pub mod egraph;
 pub mod norm_num;
 pub mod omega;
+pub mod simp;
 pub use dtree::{
-    DTREE_AUTOMATON_VERSION, DTree, DTreeCodecError, DTreeInconclusive, DTreeKey, DTreeLimits,
-    DTreeLiteral, DiscriminationTree, flatten,
+    CompiledDTree, DTREE_AUTOMATON_VERSION, DTree, DTreeCodecError, DTreeInconclusive, DTreeKey,
+    DTreeLimits, DTreeLiteral, DiscriminationTree, flatten,
 };
 pub use egraph::{EClassId, EGraphConfig, EGraphOutcome, ENode, RewriteJustification};
 pub use omega::{LinearConstraint, OmegaOutcome};
+pub use simp::{
+    HeadSignature, SimpCompileError, SimpConfig, SimpContext, SimpEngine, SimpOutcome, SimpRule,
+    SimpSet, Transparency,
+};
 
 // ---------------------------------------------------------------------------
-// §12.1 — simp driver
-// ---------------------------------------------------------------------------
-
-/// Transparency mode governing how `simp` unfolds definitions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transparency {
-    /// Unfold all definitions (default `simp`).
-    All,
-    /// Unfold only reducible definitions.
-    Reducible,
-    /// Unfold only instance-relevant definitions.
-    Instances,
-    /// No unfolding (`dsimp`-like behavior).
-    None,
-}
-
-/// A single oriented rewrite rule in a `SimpSet`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SimpRule {
-    /// Fully qualified name of the lemma backing this rule.
-    pub name: Name,
-    /// Universe parameters bound in this rule.
-    pub level_params: Vec<Name>,
-    /// Left-hand side pattern (the discrimination-tree key).
-    pub lhs: Expr,
-    /// Right-hand side replacement.
-    pub rhs: Expr,
-    /// Proof term witnessing `lhs = rhs` (or `lhs ↔ rhs`).
-    pub proof: Expr,
-    /// Priority for rule ordering (lower fires first).
-    pub priority: u32,
-}
-
-/// A configured set of rewrite rules driving `simp`.
-#[derive(Debug, Clone)]
-pub struct SimpSet {
-    /// Named rules keyed by their lemma name.
-    pub rules: BTreeMap<Name, SimpRule>,
-}
-
-/// Configuration for a `simp` invocation.
-#[derive(Debug, Clone)]
-pub struct SimpConfig {
-    /// Which definitions to unfold.
-    pub transparency: Transparency,
-    /// Maximum number of rewrite steps before declaring inconclusive.
-    pub max_steps: u64,
-    /// Whether to use congruence closure.
-    pub use_congruence: bool,
-    /// `simp only` mode: restrict to the named rules.
-    pub only: bool,
-}
-
-impl Default for SimpConfig {
-    fn default() -> Self {
-        Self {
-            transparency: Transparency::All,
-            max_steps: 1_000_000,
-            use_congruence: true,
-            only: false,
-        }
-    }
-}
-
-/// Outcome of a `simp` invocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SimpOutcome {
-    /// Successfully simplified to a new expression with a proof.
-    Simplified {
-        result: Expr,
-        proof: Expr,
-        steps: u64,
-    },
-    /// The expression was already in normal form under the given rules.
-    Unchanged,
-    /// Budget exhausted before completing.
-    Inconclusive { steps_used: u64, limit: u64 },
-}
-
-// ---------------------------------------------------------------------------
+// §12.1 — simp driver (implemented in `simp`)
 // §12.2 — discrimination-tree indexes (implemented in `dtree`)
 // §12.3 — e-graph saturation lane (implemented in `egraph`)
 // ---------------------------------------------------------------------------
@@ -193,31 +116,8 @@ pub enum PortfolioOutcome {
 }
 
 // ---------------------------------------------------------------------------
-// display impls
+// display impls (Transparency/SimpOutcome in `simp`, EClassId in `egraph`)
 // ---------------------------------------------------------------------------
-
-impl fmt::Display for Transparency {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::All => write!(f, "all"),
-            Self::Reducible => write!(f, "reducible"),
-            Self::Instances => write!(f, "instances"),
-            Self::None => write!(f, "none"),
-        }
-    }
-}
-
-impl fmt::Display for SimpOutcome {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Simplified { steps, .. } => write!(f, "simplified in {steps} steps"),
-            Self::Unchanged => write!(f, "unchanged"),
-            Self::Inconclusive {
-                steps_used, limit, ..
-            } => write!(f, "inconclusive ({steps_used}/{limit} steps)"),
-        }
-    }
-}
 
 #[cfg(test)]
 mod dtree_tests {

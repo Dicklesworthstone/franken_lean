@@ -25,27 +25,32 @@ Tracking: open W7 owner `fln-h1k`; census reconciliation and out-of-line
   `8af4c7d388445542384b95cbc68e2be10a14231de8249ad60c0fd5f15f7c0bca`
   (4 dependencies: `fln-bignum`, `fln-core`, `fln-elab`, `fln-env`; zero
   dependencies on `fln-kernel`, `fln-checker`, or `fln-admission`).
-- Production Rust sources (516 items/modules across 12 files; 4 test-only files
+- Production Rust sources (573 items/modules across 13 files; 4 test-only files
   under `#![cfg(test)]`):
   - `crates/fln-anvil/src/lib.rs`:
-    `d24b9e50e01cf35183a8e28ff600626742c5c87eaab4e8d643bdc22ed1a9f17a`
-    (module roots + re-exports for `dtree`, `egraph`, `norm_num`, `omega` +
-    non-executing `Simp*`/`Grind*`/`Portfolio*` data types; zero certificate
+    `ddd5b841c163c2c61dbb2cfe4738cb7eb2541d74e2da554ea10afeb88b22b6ed`
+    (module roots + re-exports for `dtree`, `egraph`, `norm_num`, `omega`,
+    `simp` + non-executing `Grind*`/`Portfolio*` data types; zero certificate
     joins).
   - `crates/fln-anvil/src/dtree.rs`:
-    `782793ff1540a5c8fd5aa5d57d10e3cb7019fa974eb87ddcc7d936272b96a2a4`
+    `f98ac7a50c0bf7e41729770db6f2d95c879c6c47607f092a2063a3ef3975ca1b`
     (first-order `DTree` lookup + canonical `FLNDTREE` V1 SHA-256 compiled CAS
-    automaton codec and direct lookup pre-filter; zero proof or admission
-    authority).
+    automaton codec + reusable `CompiledDTree` direct matcher; zero proof or
+    admission authority).
+  - `crates/fln-anvil/src/simp.rs`:
+    `0eb3dc90edf5468596b225e2e8d16fbfc3e3282b6d93a2ffb04571328d6f6089`
+    (native bottom-up `CompiledDTree`-indexed `simp` rewrite core emitting
+    ordinary untrusted pure-`Init.Prelude` `Expr` proofs; zero certificate
+    joins or admission authority).
   - `crates/fln-anvil/src/egraph.rs`:
-    `68347cc1e678aa8e93bb990cbccda033605359d42dd8b15ad2098fac293327f8`
+    `95afbc796711eb30832c1549f3cd417a08374821d55333ae5d34dfa6d77f6621`
     (deterministic congruence-closure & equality-saturation engine +
     Nieuwenhuis–Oliveras proof-forest `extract_certificate` producer).
   - `crates/fln-anvil/src/egraph/certificate.rs`:
-    `ce30bdb4551a0bab08fd695b06915969653aa8b2dc7b20c7c9f5c79ac2146aa1`
+    `9095aa3686e82cd3888d4c4c14e7ef946d92baa87be71233f7811527b21f91ab`
     (`egraph` linear DAG replay checker + canonical V1 `FLNEGRPH` codec).
   - `crates/fln-anvil/src/egraph/proof.rs`:
-    `d86192db8a5a7b0633aa3ba5ce72a01753189b9649c57c462c545067803dc435`
+    `86a699e07b84b9073962fcbb8c3f695ef65b80fe741a06383a2690695e90ce7c`
     (verified `EGraphCertificate` -> pure `Init.Prelude` Lean `Expr` proof-term
     synthesizer using `Eq.refl`/`Eq.symm`/`Eq.trans`/`congrArg`/`congr`;
     emits untrusted `Expr` data only).
@@ -139,11 +144,12 @@ Established:
   resource/cancellation stops (`Inconclusive`) from malformed certificates;
 - `fln-anvil` cannot directly mutate an `Environment` or forge a checked
   declaration capability;
-- workspace consumers (`fln` -> `ArithmeticProvider`, `source_norm_num`, and
-  `source_egraph`) turn `omega`, `norm_num`, and `egraph` outputs into ordinary
-  Lean proof terms that still cross K1 + `fln-checker`;
+- workspace consumers (`fln` -> `ArithmeticProvider`, `source_norm_num`,
+  `source_egraph`, and `source_simp_native`) turn `omega`, `norm_num`,
+  `egraph`, and `simp` outputs into ordinary Lean proof terms that still cross
+  K1 + `fln-checker`;
 - `crates/fln-verdict/tests/input_validation.rs` binds `fln-anvil`'s exact
-  13 boundaries, 13 wrapper aliases, 15 extra source paths, 516 production Rust
+  13 boundaries, 13 wrapper aliases, 16 extra source paths, 573 production Rust
   items, 4 manifest dependencies, and 2 workspace consumer files (including
   files with early out-of-line `#[cfg(test)] mod ...;` declarations).
 
@@ -151,9 +157,8 @@ Not established:
 
 - universal complexity dominance of certificate replay over proof search across
   all arbitrary-precision inputs;
-- FL-INV-06 enforcement for future `simp`, `grind`, or portfolio tactic
-  implementations once `crates/fln-anvil/src/lib.rs` moves beyond data
-  definitions.
+- FL-INV-06 enforcement for future `grind` or portfolio tactic implementations
+  once `crates/fln-anvil/src/lib.rs` moves beyond data definitions.
 
 ## Upgrade triggers
 
@@ -164,4 +169,4 @@ Re-run and update this census whenever:
 2. any new workspace crate or `src/` module imports `fln-anvil`;
 3. `OMEGA_CERTIFICATE_VERSION`, `OMEGA_BRANCH_CERTIFICATE_VERSION`,
    `NORM_NUM_CERTIFICATE_VERSION`, or `EGRAPH_CERTIFICATE_VERSION` changes; or
-4. `simp`, `grind`, or portfolio execution lands in `fln-anvil`.
+4. `grind` or portfolio execution lands in `fln-anvil`.

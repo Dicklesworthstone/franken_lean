@@ -91,6 +91,28 @@ fn pure_congruence_closure_with_rerooting_produces_valid_certificate() {
         panic!("expected reverse Proved, got {rev:?}");
     };
     check_roundtrip_and_replay(&rules, &rhs, &lhs, &rev_cert);
+
+    // Cascading binary child merges (`a = a2`, `b = b2`) must clean stale hashcons keys
+    // so `enodes` equals the exact canonical node count (5: a, b, a2, b2, f(e_a, e_b)).
+    let cascade_rules = vec![
+        EGraphRule::ground(nm(&["ha"]), atom("a"), atom("a2"), None),
+        EGraphRule::ground(nm(&["hb"]), atom("b"), atom("b2"), None),
+    ];
+    let c_lhs = app("f", vec![atom("a"), atom("b")]);
+    let c_rhs = app("f", vec![atom("a2"), atom("b2")]);
+    let EGraphProveOutcome::Proved {
+        certificate: c_cert,
+        enodes,
+        ..
+    } = prove_equality(&cascade_rules, &c_lhs, &c_rhs)
+    else {
+        panic!("expected cascading congruence Proved");
+    };
+    assert_eq!(
+        enodes, 5,
+        "cascading merges leaked stale non-canonical hashcons e-nodes: got {enodes}"
+    );
+    check_roundtrip_and_replay(&cascade_rules, &c_lhs, &c_rhs, &c_cert);
 }
 
 #[test]
@@ -307,9 +329,20 @@ fn certificate_checker_and_codec_kill_all_tampering_and_framing_mutants() {
         ))
     );
 
-    // 2. Wrong expected endpoints -> InputMismatch.
+    // 2. Wrong expected endpoints -> InputMismatch (even when `max_terms == certificate.terms.len()`).
+    let exact_term_cap = EGraphLimits {
+        max_terms: certificate.terms.len(),
+        ..EGraphLimits::default()
+    };
     assert_eq!(
-        check_certificate(&rules, &lhs, &app("f", vec![atom("d")]), &certificate),
+        check_certificate_with_cancel(
+            &rules,
+            &lhs,
+            &app("f", vec![atom("d")]),
+            &certificate,
+            exact_term_cap,
+            &mut || false,
+        ),
         Err(EGraphCertificateError::InputMismatch)
     );
 
