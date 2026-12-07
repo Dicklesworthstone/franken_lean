@@ -2741,17 +2741,17 @@ fn packed_initializers_validate_before_intervening_native_calls() {
             let modules = [module(vec![
                 function("Packed.ordered", 1, stmts, IrArg::Var(8)),
                 function("Packed.continue", 1, vec![number(2, 0)], IrArg::Var(2)),
-                // The source telescope has a static type argument; the
-                // generated native contract has two executable arguments.
-                native_array_extern("dbgTrace", 2),
             ])];
-            let compiled = compile(
+            // The diagnostic uses its reviewed native signature and needs
+            // explicit output authority even when its return value is unused.
+            let compiled = compile_with_captured_output(
                 &modules,
                 &name("Packed.ordered"),
                 &[EntryArgument::String("invalid scalar carrier".to_owned())],
                 &bounded_partition(&[]),
                 &BTreeSet::from([name("Packed.ordered"), name("Packed.continue")]),
                 IrExecutionLimits::default(),
+                1024,
             )
             .unwrap();
             let encoded =

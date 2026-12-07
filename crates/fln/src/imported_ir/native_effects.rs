@@ -136,6 +136,20 @@ pub(super) fn classify(
     captured_output: bool,
 ) -> Result<fir::EffectClass, IrExecutionError> {
     match (row.effect, row.id) {
+        // The source definitions are logically pure, but their reviewed
+        // runtime implementations print before returning or calling a thunk.
+        // Preserve even unused/repeated calls and require the same bounded
+        // output capability as native stdout/stderr.
+        ("pure", "extern:panicCore" | "extern:dbgTrace") => {
+            if captured_output {
+                Ok(fir::EffectClass::Io)
+            } else {
+                Err(unsupported(
+                    &Name::from_components(row.name.split('.')),
+                    "effectful native call",
+                ))
+            }
+        }
         ("pure", _) => Ok(fir::EffectClass::Pure),
         (
             "task",

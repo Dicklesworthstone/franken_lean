@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 mod array_proofs;
 mod base_io_tasks;
 mod boxed;
+mod diagnostics;
 mod primitives;
 mod string_proofs;
 mod tasks;
@@ -56,6 +57,12 @@ pub(super) fn erase_type_arguments(
                 type_prefix: 1,
                 proof_suffix: 0,
             })
+        } else if let Some(signature) = diagnostics::signature(row)? {
+            Some(ErasedOperands {
+                runtime: signature.parameters.len(),
+                type_prefix: 1,
+                proof_suffix: 0,
+            })
         } else if let Some(signature) = tasks::signature(row)? {
             Some(ErasedOperands {
                 runtime: signature.parameters.len(),
@@ -79,7 +86,11 @@ pub(super) fn erase_type_arguments(
         if let Some(bridge) = bridge {
             bridges.insert(
                 name.clone(),
-                (bridge, native.reference_base_io_task_telescope),
+                (
+                    bridge,
+                    native.reference_base_io_task_telescope,
+                    native.reference_diagnostic_telescope,
+                ),
             );
         }
     }
@@ -109,14 +120,20 @@ pub(super) fn erase_type_arguments(
                         expr: IrExpr::Fap { function, args },
                         ..
                     } => {
-                        let Some(&(bridge, reference_telescope)) = bridges.get(function) else {
+                        let Some(&(bridge, reference_telescope, diagnostic_telescope)) =
+                            bridges.get(function)
+                        else {
                             continue;
                         };
                         if args.len() == bridge.runtime {
-                            if reference_telescope {
+                            if reference_telescope || diagnostic_telescope {
                                 return Err(unsupported(
                                     name,
-                                    "native BaseIO task call omits explicit erased telescope",
+                                    if diagnostic_telescope {
+                                        "native diagnostic call omits explicit erased telescope"
+                                    } else {
+                                        "native BaseIO task call omits explicit erased telescope"
+                                    },
                                 ));
                             }
                             continue;
@@ -140,8 +157,9 @@ pub(super) fn erase_type_arguments(
                         ..
                     } if bridges
                         .get(function)
-                        .is_some_and(|(bridge, reference_telescope)| {
+                        .is_some_and(|(bridge, reference_telescope, diagnostic_telescope)| {
                             *reference_telescope
+                                || *diagnostic_telescope
                                 || (bridge.type_prefix != 0 && args.first() == Some(&IrArg::Erased))
                                 || (bridge.proof_suffix != 0
                                     && (args.len() > bridge.runtime
@@ -172,6 +190,14 @@ pub(super) fn base_io_task_reference_telescope(
     Ok(base_io_tasks::signature(row)?.is_some_and(|signature| {
         arity == signature.erased_prefix + signature.parameters.len() + signature.erased_proofs + 1
     }))
+}
+
+pub(super) fn diagnostic_reference_telescope(
+    row: &GeneratedExternRow,
+    arity: usize,
+) -> Result<bool, IrExecutionError> {
+    Ok(diagnostics::signature(row)?
+        .is_some_and(|signature| arity == signature.parameters.len() + 1))
 }
 
 /// Nat.divExact retains its divisibility proof in the pin's IR telescope,
@@ -571,6 +597,7 @@ pub(super) fn validate_extern_signature(
     params: &[IrParam],
     result: &IrType,
 ) -> Result<(), IrExecutionError> {
+    diagnostics::validate_extern_signature(row, params, result)?;
     if let Some(primitive) = BoxedNative::from_row(row)?
         && params.len() == primitive.arity()
     {
@@ -625,6 +652,9 @@ pub(super) fn validate_extern_signature(
 }
 
 pub(super) fn inferred_arity(row: &GeneratedExternRow) -> Result<usize, IrExecutionError> {
+    if let Some(signature) = diagnostics::signature(row)? {
+        return Ok(signature.parameters.len());
+    }
     let error = |error: extern_row::ContractError| IrExecutionError::NativeContract {
         declaration: Name::from_components(row.name.split('.')),
         detail: error.to_string(),
@@ -632,6 +662,21 @@ pub(super) fn inferred_arity(row: &GeneratedExternRow) -> Result<usize, IrExecut
     let ownership = Ownership::parse(row.ownership).map_err(error)?;
     let fallback = reviewed_rule_arity(row, &ownership).map_err(error)?;
     executable_arity(&ownership, fallback).map_err(error)
+}
+
+pub(super) fn argument_ownership(
+    row: &GeneratedExternRow,
+    arity: usize,
+) -> Result<Vec<extern_row::ArgumentOwnership>, IrExecutionError> {
+    if let Some(arguments) = diagnostics::argument_ownership(row, arity)? {
+        return Ok(arguments);
+    }
+    Ownership::parse(row.ownership)
+        .and_then(|ownership| ownership.argument_ownership(arity))
+        .map_err(|error| IrExecutionError::NativeContract {
+            declaration: Name::from_components(row.name.split('.')),
+            detail: error.to_string(),
+        })
 }
 
 /// Reference IR keeps the erased RealWorld argument at a BaseIO call site;

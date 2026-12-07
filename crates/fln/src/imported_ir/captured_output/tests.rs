@@ -16,6 +16,7 @@ use fln_vm::extern_table_generated::EXTERN_ROWS;
 use fln_vm::interpreter::{VmRefusal, nat_decimal};
 use std::collections::BTreeSet;
 
+mod diagnostics;
 mod reference;
 
 fn name(text: &str) -> Name {

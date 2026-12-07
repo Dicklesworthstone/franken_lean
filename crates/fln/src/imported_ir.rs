@@ -670,8 +670,10 @@ pub fn compile(
 
 /// Compile with an explicit, per-execution native output capture allowance.
 ///
-/// This admits the exact native `IO.getStdout`/`IO.getStderr` getters and their
-/// first-class boxed actions in addition to the effects allowed by [`compile`].
+/// This admits the exact native `IO.getStdout`/`IO.getStderr` getters, recoverable
+/// `panicCore` and strict `dbgTrace`, including their first-class boxed forms,
+/// in addition to the effects allowed by [`compile`]. Diagnostic calls retain
+/// their output effects even when their return values are unused.
 /// Both streams append to one ordered, bounded sink. Native putStr callbacks
 /// require the capture
 /// and return the compiled Reference IO-result ABI. Stream reads, filesystem,
@@ -1173,6 +1175,7 @@ struct Native {
     boxed: Option<native_signature::BoxedNative>,
     reference_state_telescope: bool,
     reference_base_io_task_telescope: bool,
+    reference_diagnostic_telescope: bool,
     state_runtime_arity: Option<usize>,
     arguments: Vec<flbc::ArgumentOwnership>,
     result: flbc::ResultOwnership,
@@ -1187,6 +1190,7 @@ impl Native {
             boxed: None,
             reference_state_telescope: false,
             reference_base_io_task_telescope: false,
+            reference_diagnostic_telescope: false,
             state_runtime_arity: None,
             arguments: row.argument_ownership(),
             result: row.result_ownership(),
@@ -1240,17 +1244,18 @@ impl Native {
             state_runtime_arity.is_some_and(|runtime| arity == runtime + 3);
         let reference_base_io_task_telescope =
             native_signature::base_io_task_reference_telescope(row, arity)?;
-        let arguments = contract
-            .argument_ownership(native_signature::inferred_arity(row)?)
-            .map_err(error)?
-            .into_iter()
-            .map(|o| match o {
-                extern_row::ArgumentOwnership::Owned => flbc::ArgumentOwnership::Owned,
-                extern_row::ArgumentOwnership::Borrowed => flbc::ArgumentOwnership::Borrowed,
-                extern_row::ArgumentOwnership::Unique => flbc::ArgumentOwnership::Unique,
-                extern_row::ArgumentOwnership::Scalar => flbc::ArgumentOwnership::Scalar,
-            })
-            .collect();
+        let reference_diagnostic_telescope =
+            native_signature::diagnostic_reference_telescope(row, arity)?;
+        let arguments =
+            native_signature::argument_ownership(row, native_signature::inferred_arity(row)?)?
+                .into_iter()
+                .map(|o| match o {
+                    extern_row::ArgumentOwnership::Owned => flbc::ArgumentOwnership::Owned,
+                    extern_row::ArgumentOwnership::Borrowed => flbc::ArgumentOwnership::Borrowed,
+                    extern_row::ArgumentOwnership::Unique => flbc::ArgumentOwnership::Unique,
+                    extern_row::ArgumentOwnership::Scalar => flbc::ArgumentOwnership::Scalar,
+                })
+                .collect();
         let result = match contract.result_ownership().map_err(error)? {
             extern_row::ResultOwnership::Owned => flbc::ResultOwnership::Owned,
             extern_row::ResultOwnership::Borrowed => flbc::ResultOwnership::Borrowed,
@@ -1263,6 +1268,7 @@ impl Native {
             boxed: None,
             reference_state_telescope,
             reference_base_io_task_telescope,
+            reference_diagnostic_telescope,
             state_runtime_arity,
             arguments,
             result,
