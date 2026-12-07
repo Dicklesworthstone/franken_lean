@@ -8266,22 +8266,18 @@ fn generated_source_intrinsic_binding(name: &Name) -> Option<IntrinsicBinding> {
                 "UInt64" => ValueType::UInt64,
                 _ => return None,
             };
+            if let Some((arguments, result)) =
+                source_intrinsics::float::scalar_math_signature(family, operation)
+            {
+                return generated_runtime_intrinsic_binding(name, arguments.to_vec(), result, None);
+            }
             let floating = matches!(scalar, ValueType::Float | ValueType::Float32);
             match operation {
-                "add" | "sub" | "mul" | "div" | "pow" | "atan2" if floating => {
-                    (vec![scalar, scalar], scalar, None)
-                }
-                "neg" | "abs" | "sqrt" | "ceil" | "floor" | "round" | "sin" | "cos" | "tan"
-                | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh"
-                | "atanh" | "exp" | "exp2" | "log" | "log2" | "log10" | "cbrt"
-                    if floating =>
-                {
-                    (vec![scalar], scalar, None)
-                }
+                "add" | "sub" | "mul" | "div" if floating => (vec![scalar, scalar], scalar, None),
+                "neg" if floating => (vec![scalar], scalar, None),
                 "beq" | "decLt" | "decLe" if floating => {
                     (vec![scalar, scalar], ValueType::Bool, None)
                 }
-                "isNaN" | "isFinite" | "isInf" if floating => (vec![scalar], ValueType::Bool, None),
                 "toString" if floating => (vec![scalar], ValueType::String, None),
                 "toBits" if floating => (
                     vec![scalar],

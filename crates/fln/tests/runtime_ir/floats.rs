@@ -96,6 +96,18 @@ fn cases(wide: bool) -> Vec<Case> {
             higher_universe: false,
         },
         Case {
+            label: "scalar-math",
+            ty: format!("{family} -> {family} -> {family}"),
+            body: format!("fun x y => {family}.sqrt ({family}.pow x y)"),
+            application: observe("compiled 2.0 2.0".into()),
+            expected: two,
+            params: vec![scalar.clone(), scalar.clone()],
+            result: scalar.clone(),
+            arguments: Some(vec![argument(two), argument(two)]),
+            reduced: None,
+            higher_universe: false,
+        },
+        Case {
             label: "repeated-nan",
             ty: format!("{family} -> {family} -> {family}"),
             body: "fun x _ => x - x".into(),

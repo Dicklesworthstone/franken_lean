@@ -100,6 +100,9 @@ pub(super) fn signature(row: &str) -> Option<(&'static [ValueType], ValueType)> 
         "extern:UInt64.toFloat32" => Some((&[UInt64], Float32)),
         "extern:Float.toFloat32" => Some((&[Float], Float32)),
         "extern:Float32.toFloat" => Some((&[Float32], Float)),
-        _ => None,
+        _ => {
+            let (family, operation) = row.strip_prefix("extern:")?.split_once('.')?;
+            crate::source_intrinsics::float::scalar_math_signature(family, operation)
+        }
     }
 }

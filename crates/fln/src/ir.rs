@@ -2037,7 +2037,24 @@ impl SourceUses<'_, '_> {
         family == Name::from_components(["Float"]) || family == Name::from_components(["Float32"])
     }
 
+    fn floating_math_arity(name: &Name) -> Option<usize> {
+        use fln_core::name::LeafView;
+        let family = name.parent();
+        if !family.parent().is_anonymous() {
+            return None;
+        }
+        let (LeafView::Str(family), LeafView::Str(method)) = (family.leaf_view(), name.leaf_view())
+        else {
+            return None;
+        };
+        crate::source_intrinsics::float::scalar_math_signature(family, method)
+            .map(|(parameters, _)| parameters.len())
+    }
+
     fn unary_primitive(name: &Name) -> bool {
+        if Self::floating_math_arity(name) == Some(1) {
+            return true;
+        }
         [
             "Nat.pred",
             "Nat.log2",
@@ -2061,6 +2078,9 @@ impl SourceUses<'_, '_> {
     }
 
     fn primitive(name: &Name) -> bool {
+        if Self::floating_math_arity(name) == Some(2) {
+            return true;
+        }
         [
             "Nat.add",
             "Nat.sub",
@@ -4578,6 +4598,15 @@ mod tests {
                 (format!("{family}.mul"), vec![float; 2], float),
                 (format!("{family}.div"), vec![float; 2], float),
                 (format!("{family}.neg"), vec![float], float),
+                (format!("{family}.abs"), vec![float], float),
+                (format!("{family}.sqrt"), vec![float], float),
+                (format!("{family}.exp"), vec![float], float),
+                (format!("{family}.sin"), vec![float], float),
+                (format!("{family}.atan2"), vec![float; 2], float),
+                (format!("{family}.pow"), vec![float; 2], float),
+                (format!("{family}.isFinite"), vec![float], Bool),
+                (format!("{family}.isInf"), vec![float], Bool),
+                (format!("{family}.isNaN"), vec![float], Bool),
                 (format!("{family}.beq"), vec![float; 2], Bool),
                 (format!("{family}.decLe"), vec![float; 2], Bool),
                 (format!("{family}.decLt"), vec![float; 2], Bool),
@@ -4669,7 +4698,9 @@ mod tests {
                 "even Float32 callable results own their heap boxes"
             );
         }
-        for row in ["extern:Float.sin", "extern:Float32.frExp"] {
+        // These cross the scalar-only math boundary with an Int operand or
+        // a compound result.
+        for row in ["extern:Float.scaleB", "extern:Float32.frExp"] {
             assert!(matches!(
                 native_signature(row),
                 Err(CompileError::Unsupported {

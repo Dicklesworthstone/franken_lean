@@ -21,6 +21,29 @@ const FLOAT_OPERATIONS: &[&str] = &[
     "isInf", "toString", "toUInt32", "toUInt64", "scaleB", "decLt", "decLe",
 ];
 
+/// Scalar math operations whose pinned IR prototypes are authenticated by
+/// imported_ir's floating_math review. Source parameter-use analysis and FIR
+/// emission must agree on both arity and the Bool result of classification.
+pub(crate) fn scalar_math_signature(
+    family: &str,
+    operation: &str,
+) -> Option<(&'static [ValueType], ValueType)> {
+    use ValueType::{Bool, Float, Float32};
+    let (unary, binary, result): (&'static [_], &'static [_], _) = match family {
+        "Float" => (&[Float], &[Float, Float], Float),
+        "Float32" => (&[Float32], &[Float32, Float32], Float32),
+        _ => return None,
+    };
+    match operation {
+        "abs" | "sqrt" | "ceil" | "floor" | "round" | "sin" | "cos" | "tan" | "asin" | "acos"
+        | "atan" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" | "exp" | "exp2"
+        | "log" | "log2" | "log10" | "cbrt" => Some((unary, result)),
+        "pow" | "atan2" => Some((binary, result)),
+        "isNaN" | "isFinite" | "isInf" => Some((unary, Bool)),
+        _ => None,
+    }
+}
+
 fn name(label: &str) -> Name {
     Name::from_components(label.split('.'))
 }

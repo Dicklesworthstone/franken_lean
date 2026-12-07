@@ -1027,7 +1027,7 @@ fn floating_program(
 
 // Independent IEEE-754 bit patterns: arithmetic, signed zero, subnormal,
 // infinity, precision boundaries and the pin's public NaN normalization.
-fn floating_cases(wide: bool) -> [(&'static str, u64, u64, u64); 10] {
+fn floating_cases(wide: bool) -> [(&'static str, u64, u64, u64); 11] {
     if wide {
         let left = 0x3ff8_0000_0000_0000;
         let right = 0x4002_0000_0000_0000;
@@ -1036,6 +1036,7 @@ fn floating_cases(wide: bool) -> [(&'static str, u64, u64, u64); 10] {
             ("sub", left, right, 0xbfe8_0000_0000_0000),
             ("mul", left, right, 0x400b_0000_0000_0000),
             ("div", left, right, 0x3fe5_5555_5555_5555),
+            ("pow", 2.0_f64.to_bits(), 3.0_f64.to_bits(), 8.0_f64.to_bits()),
             ("div", 0, 0, 0x7ff8_0000_0000_0000),
             ("identity", 0x8000_0000_0000_0000, 0, 0x8000_0000_0000_0000),
             ("identity", 1, 0, 1),
@@ -1054,6 +1055,7 @@ fn floating_cases(wide: bool) -> [(&'static str, u64, u64, u64); 10] {
             ("sub", 0x3fc0_0000, 0x4010_0000, 0xbf40_0000),
             ("mul", 0x3fc0_0000, 0x4010_0000, 0x4058_0000),
             ("div", 0x3fc0_0000, 0x4010_0000, 0x3f2a_aaab),
+            ("pow", 0x4000_0000, 0x4040_0000, 0x4100_0000),
             ("div", 0, 0, 0x7fc0_0000),
             ("identity", 0x8000_0000, 0, 0x8000_0000),
             ("identity", 1, 0, 1),
@@ -1198,6 +1200,8 @@ fn checked_source_exports_compile_internal_float_arithmetic_without_execution() 
         ),
         ("Nat", "UInt64.toNat (Float.toUInt64 (1.5 + 2.25))", "3"),
         ("Nat", "UInt32.toNat (Float32.toUInt32 (1.5 + 2.25))", "3"),
+        ("Bool", "Float.isNaN (Float.sqrt (-1.0))", "true"),
+        ("Bool", "Float32.isFinite (Float32.pow 2.0 3.0)", "true"),
         (
             "Bool",
             "let x : Float := 1.5; let f := fun (y : Float) => x + y; Float.beq (f 2.25) 3.75",
