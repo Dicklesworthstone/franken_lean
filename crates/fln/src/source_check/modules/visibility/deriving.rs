@@ -78,7 +78,7 @@ pub(super) fn prepare(
     for handler in &request.handlers {
         let publication =
             match elaboration_outcome(fln_elab::source::deriving::handler_publication(
-                handler,
+                handler.name(),
                 private.environment(),
                 limits.kernel,
                 private_scope,

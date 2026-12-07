@@ -12,6 +12,8 @@ on:
       - 'crates/fln/src/lib.rs'
       - 'crates/fln/src/source_check.rs'
       - 'crates/fln/src/source_check/**'
+      - 'crates/fln/src/source_records.rs'
+      - 'crates/fln/src/source_evaluation.rs'
       - 'crates/fln-cli/src/lib.rs'
       - 'crates/fln-cli/src/source_check.rs'
       - 'crates/fln-cli/src/source_check/**'
@@ -112,7 +114,7 @@ jobs:
           cargo test --locked -p fln --lib live_pinned_slice_equality_and_partial_memcmp_match_reference \
             -- --nocapture --test-threads=1 \
             2>&1 | tee target/imported-ir-reference/string-slice-reference.log
-      - name: Verify multiparameter delta deriving and reference replay
+      - name: Verify alias deriving and reference replay
         if: ${{ !cancelled() }}
         shell: bash
         run: |
@@ -121,7 +123,10 @@ jobs:
             --test source_delta_deriving \
             --test source_delta_deriving_visibility \
             --test source_delta_deriving_multiparam \
-            --test source_delta_deriving_reference --no-fail-fast \
+            --test source_delta_deriving_reference \
+            --test source_delta_deriving_applications \
+            --test source_delta_deriving_applications_reference \
+            --test source_deriving_standalone --no-fail-fast \
             -- --nocapture --test-threads=1 \
             2>&1 | tee target/imported-ir-reference/delta-deriving.log
       - name: Check native Thunk linkage against real pinned IR

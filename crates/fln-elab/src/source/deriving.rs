@@ -90,13 +90,37 @@ impl std::fmt::Display for DerivingError {
 
 impl std::error::Error for DerivingError {}
 
+/// A bare builtin handler or a class application whose supplied arguments must
+/// survive delta deriving. The head is retained for publication classification;
+/// the complete syntax is elaborated only in the target's selected world.
+#[derive(Debug, Clone)]
+pub enum DerivingHandler {
+    Named(Name),
+    Applied {
+        head: Name,
+        syntax: Syntax,
+        /// MutualDef.processDeriving opens the stored leading lambdas before
+        /// entering the shared delta handler. Standalone commands do not.
+        suffix: bool,
+    },
+}
+
+impl DerivingHandler {
+    pub fn name(&self) -> &Name {
+        match self {
+            Self::Named(name) => name,
+            Self::Applied { head, .. } => head,
+        }
+    }
+}
+
 /// The family syntax with its suffix consumed by a caller that owns derivation.
 /// The low-level single-declaration elaborators still refuse an unconsumed suffix.
 #[derive(Debug)]
 pub struct DerivingRequest {
     pub syntax: Syntax,
     pub type_name: Name,
-    pub handlers: Vec<Name>,
+    pub handlers: Vec<DerivingHandler>,
     pub is_record: bool,
 }
 
@@ -113,7 +137,7 @@ pub struct DerivingTarget {
 /// authority. Each proposed helper and dictionary still needs ordinary admission.
 #[derive(Debug, Clone)]
 pub struct ExistingDeriving {
-    pub handlers: Vec<Name>,
+    pub handlers: Vec<DerivingHandler>,
     pub targets: Vec<DerivingTarget>,
     pub scope: SourceScope,
 }
@@ -195,6 +219,153 @@ fn command_parts(syntax: &Syntax) -> Result<(&[Syntax], &[Syntax]), NatDefinitio
     Ok((handlers, targets))
 }
 
+/// Class applications share ordinary term syntax. Only their head needs to be
+/// classified before term elaboration; arguments and placeholders stay intact.
+fn handler_head_mut(mut syntax: &mut Syntax) -> Result<&mut Syntax, NatDefinitionElabError> {
+    loop {
+        match syntax {
+            Syntax::Ident { .. } => return Ok(syntax),
+            Syntax::Node { kind, args, .. } => {
+                let (size, index) = if kind == &parser_kind(&["Term", "app"]) {
+                    (2, 0)
+                } else if kind == &parser_kind(&["Term", "explicit"]) {
+                    (2, 1)
+                } else if kind == &parser_kind(&["Term", "explicitUniv"]) {
+                    (4, 0)
+                } else if kind == &parser_kind(&["Term", "paren"]) {
+                    (3, 1)
+                } else {
+                    return Err(NatDefinitionElabError::UnexpectedSyntax {
+                        expected: "a deriving class name or class application",
+                    });
+                };
+                if args.len() != size {
+                    return Err(failure(SourceInferenceError::Scope));
+                }
+                syntax = &mut args[index];
+            }
+            _ => {
+                return Err(NatDefinitionElabError::UnexpectedSyntax {
+                    expected: "a deriving class name or class application",
+                });
+            }
+        }
+    }
+}
+
+fn handler_request(
+    syntax: &Syntax,
+    mut context: Option<&mut Context>,
+    suffix: bool,
+) -> Result<DerivingHandler, NatDefinitionElabError> {
+    let bare = matches!(syntax, Syntax::Ident { .. });
+    let mut syntax = syntax.clone();
+    let head = handler_head_mut(&mut syntax)?;
+    let Syntax::Ident { val, .. } = head else {
+        unreachable!("handler_head_mut returned an identifier")
+    };
+    let written = val.clone();
+    let name = if let Some(context) = context.as_mut() {
+        context.tick()?;
+        // Standalone class syntax is elaborated with section locals at the
+        // pin. Do not freeze a same-named global before the unsupported
+        // section dependency can be diagnosed by the delta entry point.
+        if !bare
+            && context
+                .source_scope
+                .variables
+                .quotation_capture(&written)
+                .is_some()
+        {
+            return Err(unsupported_applied_section());
+        }
+        let resolved = context
+            .resolve_identifier_name(head)?
+            .0
+            .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(written.clone())))?;
+        named("_root_").append_core(&resolved)
+    } else {
+        written
+    };
+    let Syntax::Ident { val, .. } = head else {
+        unreachable!("validated identifier")
+    };
+    *val = name.clone();
+    if bare {
+        Ok(DerivingHandler::Named(name))
+    } else {
+        Ok(DerivingHandler::Applied {
+            head: name,
+            syntax,
+            suffix,
+        })
+    }
+}
+
+fn unsupported_applied_section() -> NatDefinitionElabError {
+    NatDefinitionElabError::UnexpectedSyntax {
+        expected: "standalone applied deriving without section-variable dependencies or local class providers",
+    }
+}
+
+/// This entry point does not capture ambient section parameters. Refuse an
+/// application that would use them instead of silently resolving a same-named
+/// global or choosing a different dictionary after the alias is reopened.
+fn check_standalone_application_scope(
+    context: &mut Context,
+    syntax: &Syntax,
+) -> Result<(), NatDefinitionElabError> {
+    if context.source_scope.variables.is_empty() {
+        return Ok(());
+    }
+    let mut trial = context.clone();
+    let result = (|| {
+        let locals = trial.txn.lctx.decls().to_vec();
+        let registry = trial.instance_registry()?;
+        for local in locals {
+            trial.tick()?;
+            let type_ = trial.instantiate(&local.type_)?;
+            // Instance search still considers instance binders when their
+            // annotation validation was disabled by checkBinderAnnotations.
+            if local.binder_info == BinderInfo::InstImplicit
+                || crate::instances::instance_telescope(&trial.txn.env, &type_)
+                    .is_some_and(|(_, class)| registry.is_class(&class))
+            {
+                return Err(unsupported_applied_section());
+            }
+        }
+        let term = trial.term(syntax, None)?;
+        trial.flush(false)?;
+        trial.resolve_instances(false)?;
+        let value = trial.instantiate(&term.value)?;
+        let type_ = trial.instantiate(&term.type_)?;
+        if value.has_fvar() || type_.has_fvar() {
+            return Err(unsupported_applied_section());
+        }
+        Ok(())
+    })();
+    // The probe is disposable. Its assignments, locals and pending goals must
+    // not leak into the real class-expression elaboration, but its work counts.
+    context.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+    result
+}
+
+fn resolve_deriving_target(
+    context: &mut Context,
+    syntax: &Syntax,
+) -> Result<Name, NatDefinitionElabError> {
+    context.tick()?;
+    let Syntax::Ident { val, .. } = syntax else {
+        return Err(NatDefinitionElabError::UnexpectedSyntax {
+            expected: "a global deriving target name",
+        });
+    };
+    context
+        .resolve_identifier_name(syntax)?
+        .0
+        .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(val.clone())))
+}
+
 /// Resolve all types before selecting the command's public/private world, as
 /// `Lean.Elab.Deriving.Basic.elabDeriving` does. A private member makes the
 /// entire group private. Section variables are not global deriving targets.
@@ -207,18 +378,6 @@ pub fn prepare_existing(
     let (classes, types) = command_parts(syntax)?;
     let mut context = Context::scoped(environment, kernel, scope)?;
     context.txn.lctx = LocalContext::new();
-    let mut resolve = |syntax: &Syntax| {
-        context.tick()?;
-        let Syntax::Ident { val, .. } = syntax else {
-            return Err(NatDefinitionElabError::UnexpectedSyntax {
-                expected: "a global deriving class or inductive name",
-            });
-        };
-        context
-            .resolve_identifier_name(syntax)?
-            .0
-            .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(val.clone())))
-    };
     let mut handlers = Vec::new();
     for (index, class) in classes.iter().enumerate() {
         if index % 2 == 1 {
@@ -234,7 +393,7 @@ pub fn prepare_existing(
         expect_empty_null(&class[0], "unsupported deriving attributes")?;
         // Keep the exact global lookup when the handler enters another world;
         // a same-named section variable or local namespace cannot recapture it.
-        handlers.push(named("_root_").append_core(&resolve(&class[1])?));
+        handlers.push(handler_request(&class[1], Some(&mut context), false)?);
     }
     let structures = crate::records::imported::ImportedStructures::read(environment)
         .map_err(|error| failure(SourceInferenceError::Record(error)))?;
@@ -245,7 +404,7 @@ pub fn prepare_existing(
             expect_atom(target, ",", "deriving target separator")?;
             continue;
         }
-        let name = resolve(target)?;
+        let name = resolve_deriving_target(&mut context, target)?;
         if !matches!(
             environment.find(&name),
             Some(ConstantInfo::Induct(_) | ConstantInfo::Defn(_))
@@ -394,10 +553,7 @@ pub fn prepare(syntax: &Syntax) -> Result<Option<DerivingRequest>, NatDefinition
                     expect_empty_null(&class[0], "unsupported deriving attributes")?;
                     &class[1]
                 };
-                let Syntax::Ident { val, .. } = class else {
-                    return Err(failure(SourceInferenceError::Scope));
-                };
-                handlers.push(val.clone());
+                handlers.push(handler_request(class, None, is_definition)?);
             }
         }
         _ => return Err(failure(SourceInferenceError::Scope)),
@@ -865,6 +1021,69 @@ pub fn elaborate_handler(
         kernel,
         scope,
     )
+}
+
+pub fn elaborate_class_handler(
+    handler: &DerivingHandler,
+    type_name: &Name,
+    is_record: bool,
+    environment: &Environment,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<DerivedInstance, NatDefinitionElabError> {
+    elaborate_class_handler_with_names(
+        handler,
+        type_name,
+        is_record,
+        environment,
+        None,
+        kernel,
+        scope,
+    )
+}
+
+/// Applied class terms use delta deriving; builtin inductive handlers continue
+/// to accept their class names through the existing public API.
+pub fn elaborate_class_handler_with_names(
+    handler: &DerivingHandler,
+    type_name: &Name,
+    is_record: bool,
+    environment: &Environment,
+    names: Option<&Environment>,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<DerivedInstance, NatDefinitionElabError> {
+    match handler {
+        DerivingHandler::Named(handler) => elaborate_handler_with_names(
+            handler,
+            type_name,
+            is_record,
+            environment,
+            names,
+            kernel,
+            scope,
+        ),
+        DerivingHandler::Applied {
+            head,
+            syntax,
+            suffix,
+        } => {
+            let Some(ConstantInfo::Defn(definition)) = environment.find(type_name) else {
+                return Err(failure(SourceInferenceError::Deriving(
+                    DerivingError::UnsupportedHandler(head.clone()),
+                )));
+            };
+            let mut context = Context::scoped(environment, kernel, scope)?;
+            context.generated_name_environment = names.cloned();
+            if !suffix {
+                check_standalone_application_scope(&mut context, syntax)?;
+            }
+            let class = context
+                .resolve_source_name(head)?
+                .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(head.clone())))?;
+            delta::elaborate_application(&mut context, definition, &class, syntax, *suffix)
+        }
+    }
 }
 
 /// Elaborate against one semantic world while reserving generated names from

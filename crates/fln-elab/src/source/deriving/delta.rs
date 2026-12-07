@@ -1,5 +1,5 @@
 //! Delta deriving reuses an instance for a definition's value while retaining
-//! the definition in the new instance's type. Bare handlers follow
+//! the definition in the new instance's type. Class applications follow
 //! `Lean/Elab/Deriving/Basic.lean`'s `mkInst` and `processDefDeriving`: try every
 //! explicit non-output parameter, synthesize the underlying dictionary, then
 //! check dependent instance arguments again at the alias.
@@ -64,8 +64,22 @@ struct ClassApplication {
 fn class_application(
     context: &mut Context,
     class: &Name,
+    syntax: Option<&Syntax>,
 ) -> Result<ClassApplication, NatDefinitionElabError> {
-    let function = context.constant(class)?;
+    let (function, supplied) = if let Some(syntax) = syntax {
+        let term = context.term(syntax, None)?;
+        context.flush(false)?;
+        context.resolve_instances(false)?;
+        // `mkInst` uses whnfCore: preserve named class abbreviations while
+        // reducing syntactic beta/zeta/projection wrappers around applications.
+        let value =
+            context.reduce_source_core(&term.value, UnificationTransparency::Default, true)?;
+        let (head, supplied) = operators::spine(&value);
+        (typed(context, head)?, supplied)
+    } else {
+        (context.constant(class)?, Vec::new())
+    };
+    let mut supplied = supplied.into_iter();
     let mut type_ = function.type_;
     let mut applied = function.value.clone();
     let mut arguments = Vec::new();
@@ -99,6 +113,12 @@ fn class_application(
                     )))
                 })?;
         }
+        if let Some(argument) = supplied.next() {
+            // Keep a metavariable wrapper for every telescope slot, as the
+            // pin does. Its instantiated value determines whether the slot
+            // was fixed by the user or remains an insertion placeholder.
+            context.constrain(&value, &argument)?;
+        }
         let mode = parameter_mode(context, binder_type)?;
         arguments.push(ClassArgument {
             value: value.clone(),
@@ -109,9 +129,10 @@ fn class_application(
         applied = Expr::app(applied, value.clone());
         type_ = context.substitute(body, &value)?;
     }
-    if !matches!(type_.node(), ExprNode::Sort { .. }) {
+    if supplied.next().is_some() || !matches!(type_.node(), ExprNode::Sort { .. }) {
         return Err(unsupported_class(class));
     }
+    context.flush(false)?;
     // In particular, `DecidableEq` is an abbreviation for a telescope ending
     // in `Decidable`. Do not require the written handler itself to be a class.
     let Some((_, head)) = crate::instances::instance_telescope(&context.txn.env, &applied) else {
@@ -237,8 +258,12 @@ fn generalize_inputs(
         .chain(std::iter::once(dictionary))
     {
         context.tick()?;
+        // A supplied argument can be a hole owned by term elaboration rather
+        // than this telescope wrapper. Its instance search needs the same
+        // generalized locals in its saved typing context.
+        let value = context.instantiate(value)?;
         let ExprNode::MVar { id } = value.node() else {
-            return Err(failure(SourceInferenceError::Scope));
+            continue;
         };
         if context.txn.mvars.is_assigned(id) {
             continue;
@@ -597,6 +622,26 @@ pub(super) fn elaborate(
     definition: &DefinitionVal,
     class_name: &Name,
 ) -> Result<DerivedInstance, NatDefinitionElabError> {
+    elaborate_with_syntax(context, definition, class_name, None, false)
+}
+
+pub(super) fn elaborate_application(
+    context: &mut Context,
+    definition: &DefinitionVal,
+    class_name: &Name,
+    syntax: &Syntax,
+    suffix: bool,
+) -> Result<DerivedInstance, NatDefinitionElabError> {
+    elaborate_with_syntax(context, definition, class_name, Some(syntax), suffix)
+}
+
+fn elaborate_with_syntax(
+    context: &mut Context,
+    definition: &DefinitionVal,
+    class_name: &Name,
+    syntax: Option<&Syntax>,
+    suffix: bool,
+) -> Result<DerivedInstance, NatDefinitionElabError> {
     if definition.safety != DefinitionSafety::Safe {
         return Err(unsupported(&definition.base.name));
     }
@@ -631,17 +676,26 @@ pub(super) fn elaborate(
         let id = FVarId(context.fresh_name()?);
         let argument = Expr::fvar(id.clone());
         let next = context.substitute(body, &argument)?;
-        parameters.push(
-            context
-                .txn
-                .lctx
-                .add_param(id, binder_name.clone(), binder_type.clone(), *binder_info)
-                .clone(),
-        );
+        // MutualDef.processDeriving opens the stored leading lambdas before
+        // elaborating a suffix, so its class term can use their names. A
+        // standalone command reaches Basic.processDefDeriving directly, where
+        // these newly reopened names are deliberately made inaccessible.
+        let user_name = if suffix {
+            binder_name.clone()
+        } else {
+            id.0.clone()
+        };
+        let mut parameter = context
+            .txn
+            .lctx
+            .add_param(id, user_name, binder_type.clone(), *binder_info)
+            .clone();
+        parameter.user_name = binder_name.clone();
+        parameters.push(parameter);
         target = Expr::app(target, argument);
         value = next;
     }
-    let class = class_application(context, class_name)?;
+    let class = class_application(context, class_name, syntax)?;
     // Try each underlying spelling before unfolding it further. Eager full
     // WHNF would skip a deliberately registered instance for an intermediate
     // alias; searching the original target could select a competing instance.
@@ -653,6 +707,13 @@ pub(super) fn elaborate(
         for (slot, argument) in class.arguments.iter().enumerate() {
             context.tick()?;
             if argument.style != BinderInfo::Default || argument.mode == ParameterMode::Output {
+                continue;
+            }
+            let argument_value = context.instantiate(&argument.value)?;
+            let (argument_head, _) = operators::spine(&argument_value);
+            if !matches!(argument_head.node(), ExprNode::MVar { .. }) {
+                // A supplied non-hole argument remains fixed even if it is
+                // definitionally equal to the alias's underlying value.
                 continue;
             }
             let mut trial = context.clone();

@@ -1741,7 +1741,10 @@ impl Engine {
     fn finish_deriving_handlers(
         &self,
         mut batch: DeclarationBatchAdmission,
-        group: (&[Name], &[fln_elab::source::deriving::DerivingTarget]),
+        group: (
+            &[fln_elab::source::deriving::DerivingHandler],
+            &[fln_elab::source::deriving::DerivingTarget],
+        ),
         names: Option<&Environment>,
         options: &KVMap,
         limits: EngineAdmissionLimits,
@@ -1785,7 +1788,7 @@ impl Engine {
         for handler in handlers {
             let size_of =
                 match elaboration_outcome(fln_elab::source::deriving::is_size_of_handler(
-                    handler,
+                    handler.name(),
                     batch.engine.environment(),
                     limits.kernel,
                     scope,
@@ -1799,7 +1802,13 @@ impl Engine {
                     batch.engine.environment().find(&target.name),
                     Some(ConstantInfo::Defn(_))
                 );
-                if size_of && !delta {
+                if size_of
+                    && !delta
+                    && matches!(
+                        handler,
+                        fln_elab::source::deriving::DerivingHandler::Named(_)
+                    )
+                {
                     batch = match self.finish_source_inductive_size_of(
                         batch,
                         Some(&target.name),
@@ -1815,7 +1824,7 @@ impl Engine {
                     continue;
                 }
                 let derived = match elaboration_outcome(
-                    fln_elab::source::deriving::elaborate_handler_with_names(
+                    fln_elab::source::deriving::elaborate_class_handler_with_names(
                         handler,
                         &target.name,
                         target.is_record,
