@@ -1704,16 +1704,21 @@ fn anvil_inventory(tree: &CensusTree) -> AnvilInventory {
                         "OmegaCertificate",
                         "OmegaBranchCertificate",
                         "NormNumCertificate",
+                        "EGraphCertificate",
                     ]
                     .iter()
                     .any(|needle| site.header.contains(needle));
-                    let allowed_producer = site.path == "crates/fln-anvil/src/omega.rs"
-                        && matches!(site.name.as_str(), "certificate" | "run");
+                    let allowed_producer = (site.path == "crates/fln-anvil/src/omega.rs"
+                        && matches!(site.name.as_str(), "certificate" | "run"))
+                        || (site.path == "crates/fln-anvil/src/egraph.rs"
+                            && site.name == "extract_certificate");
                     let allowed_shape_helper = (site.path
                         == "crates/fln-anvil/src/omega/branch/certificate.rs"
                         && site.name == "shape")
                         || (site.path == "crates/fln-anvil/src/norm_num/certificate.rs"
-                            && site.name == "verify_root_binding");
+                            && site.name == "verify_root_binding")
+                        || (site.path == "crates/fln-anvil/src/egraph/certificate.rs"
+                            && site.name == "replay_internal");
                     if sensitive
                         && site.marker.is_none()
                         && !allowed_producer
@@ -1864,10 +1869,15 @@ struct ExpectedCall {
     count: usize,
 }
 
-const EXPECTED_ANVIL_RUST_ITEMS: usize = 326;
+const EXPECTED_ANVIL_RUST_ITEMS: usize = 516;
 const EXPECTED_ANVIL_DEPENDENCY_ROWS: usize = 4;
 
-const EXPECTED_ANVIL_EXTRA_RUST_SOURCES: [&str; 10] = [
+const EXPECTED_ANVIL_EXTRA_RUST_SOURCES: [&str; 15] = [
+    "crates/fln-anvil/src/dtree.rs",
+    "crates/fln-anvil/src/egraph.rs",
+    "crates/fln-anvil/src/egraph/certificate.rs",
+    "crates/fln-anvil/src/egraph/proof.rs",
+    "crates/fln-anvil/src/egraph/tests.rs",
     "crates/fln-anvil/src/norm_num.rs",
     "crates/fln-anvil/src/norm_num/certificate.rs",
     "crates/fln-anvil/src/norm_num/tests.rs",
@@ -1883,7 +1893,27 @@ const EXPECTED_ANVIL_EXTRA_RUST_SOURCES: [&str; 10] = [
 const EXPECTED_ANVIL_WORKSPACE_CONSUMERS: [&str; 2] =
     ["crates/fln/Cargo.toml", "crates/fln/src/lib.rs"];
 
-const EXPECTED_ANVIL_BOUNDARIES: [ExpectedBoundary; 9] = [
+const EXPECTED_ANVIL_BOUNDARIES: [ExpectedBoundary; 13] = [
+    ExpectedBoundary {
+        id: "egraph-certificate-check",
+        path: "crates/fln-anvil/src/egraph/certificate.rs",
+        function: "check",
+    },
+    ExpectedBoundary {
+        id: "egraph-certificate-decode",
+        path: "crates/fln-anvil/src/egraph/certificate.rs",
+        function: "decode",
+    },
+    ExpectedBoundary {
+        id: "egraph-certificate-encode",
+        path: "crates/fln-anvil/src/egraph/certificate.rs",
+        function: "encode",
+    },
+    ExpectedBoundary {
+        id: "egraph-certificate-proof-synthesize",
+        path: "crates/fln-anvil/src/egraph/proof.rs",
+        function: "synthesize_proof",
+    },
     ExpectedBoundary {
         id: "norm-num-certificate-check",
         path: "crates/fln-anvil/src/norm_num/certificate.rs",
@@ -1931,7 +1961,27 @@ const EXPECTED_ANVIL_BOUNDARIES: [ExpectedBoundary; 9] = [
     },
 ];
 
-const EXPECTED_ANVIL_ALIASES: [ExpectedBoundary; 9] = [
+const EXPECTED_ANVIL_ALIASES: [ExpectedBoundary; 13] = [
+    ExpectedBoundary {
+        id: "egraph-certificate-check",
+        path: "crates/fln-anvil/src/egraph/certificate.rs",
+        function: "check_certificate",
+    },
+    ExpectedBoundary {
+        id: "egraph-certificate-check",
+        path: "crates/fln-anvil/src/egraph/certificate.rs",
+        function: "check_certificate_with_cancel",
+    },
+    ExpectedBoundary {
+        id: "egraph-certificate-decode",
+        path: "crates/fln-anvil/src/egraph/certificate.rs",
+        function: "decode_certificate",
+    },
+    ExpectedBoundary {
+        id: "egraph-certificate-encode",
+        path: "crates/fln-anvil/src/egraph/certificate.rs",
+        function: "encode_certificate",
+    },
     ExpectedBoundary {
         id: "norm-num-certificate-check",
         path: "crates/fln-anvil/src/norm_num/certificate.rs",
@@ -2590,11 +2640,24 @@ fn fl_inv_06_census_mutants_change_the_referent_and_die() {
     );
     assert_mutant_finding(&norm_num_unmarked, "anvil-unmarked");
 
+    let mut egraph_unmarked = baseline.clone();
+    egraph_unmarked.edit("crates/fln-anvil/src/egraph/certificate.rs", |source| {
+        format!("{source}\npub fn accept_unreviewed_egraph(_: &EGraphCertificate) {{}}\n")
+    });
+    assert_eq!(
+        anvil_inventory(&egraph_unmarked)
+            .unmarked_sensitive_functions
+            .len(),
+        base_anvil.unmarked_sensitive_functions.len() + 1,
+        "unmarked egraph certificate consumer did not enter unmarked_sensitive_functions"
+    );
+    assert_mutant_finding(&egraph_unmarked, "anvil-unmarked");
+
     let mut anvil_count = baseline.clone();
     anvil_count.edit(ANVIL_CENSUS, |document| {
         document.replacen(
-            "Certificate-accepting path cardinality: `9`.",
-            "Certificate-accepting path cardinality: `8`.",
+            "Certificate-accepting path cardinality: `13`.",
+            "Certificate-accepting path cardinality: `12`.",
             1,
         )
     });

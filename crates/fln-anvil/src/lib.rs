@@ -30,11 +30,18 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use fln_core::expr::{Expr, ExprNode, Literal};
+use fln_core::expr::Expr;
 use fln_core::name::Name;
 
+pub mod dtree;
+pub mod egraph;
 pub mod norm_num;
 pub mod omega;
+pub use dtree::{
+    DTREE_AUTOMATON_VERSION, DTree, DTreeCodecError, DTreeInconclusive, DTreeKey, DTreeLimits,
+    DTreeLiteral, DiscriminationTree, flatten,
+};
+pub use egraph::{EClassId, EGraphConfig, EGraphOutcome, ENode, RewriteJustification};
 pub use omega::{LinearConstraint, OmegaOutcome};
 
 // ---------------------------------------------------------------------------
@@ -118,290 +125,9 @@ pub enum SimpOutcome {
 }
 
 // ---------------------------------------------------------------------------
-// §12.2 — discrimination-tree indexes
+// §12.2 — discrimination-tree indexes (implemented in `dtree`)
+// §12.3 — e-graph saturation lane (implemented in `egraph`)
 // ---------------------------------------------------------------------------
-
-/// A key in the discrimination tree, representing a flattened term pattern.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum DTreeKey {
-    /// A constant head (fully qualified name + arity).
-    Const { name: Name, arity: u32 },
-    /// A bound variable (de Bruijn index in the pattern).
-    BVar(u32),
-    /// A wildcard matching any subterm.
-    Star,
-    /// A literal value.
-    Literal(DTreeLiteral),
-}
-
-impl DTreeKey {
-    /// The number of immediate child subterms this key's node carries in a
-    /// flattened preorder sequence: a `Const` head is followed by exactly `arity`
-    /// child subterms; every other key is a leaf.
-    const fn arity(&self) -> u32 {
-        match self {
-            DTreeKey::Const { arity, .. } => *arity,
-            DTreeKey::BVar(_) | DTreeKey::Star | DTreeKey::Literal(_) => 0,
-        }
-    }
-}
-
-/// Literal values in discrimination-tree keys.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum DTreeLiteral {
-    Nat(u64),
-    String(String),
-}
-
-/// A compiled discrimination-tree automaton for fast rule lookup.
-///
-/// Per-library indexes are shipped as CAS artifacts (olean-next attachments)
-/// and loaded at elaboration time. The content hash of the backing `SimpSet`
-/// determines cache identity.
-#[derive(Debug, Clone)]
-pub struct DiscriminationTree {
-    /// Content hash of the `SimpSet` this tree was compiled from.
-    pub source_hash: [u8; 32],
-    /// Number of rules indexed.
-    pub rule_count: u32,
-    /// The serialized automaton state (format is version-tagged).
-    pub automaton: Vec<u8>,
-}
-
-/// Flatten an expression into the preorder discrimination-tree key sequence that
-/// [`DTree`] indexes and queries.
-///
-/// This is the first-order approximation Lean's discrimination trees use: a
-/// constant-headed application `f a₁ … aₙ` becomes
-/// `[Const{f, n}, ⟨a₁⟩, …, ⟨aₙ⟩]`; a bare constant is `Const{name, 0}`; a bound
-/// variable keeps its de Bruijn index; a `Nat`/`String` literal becomes a
-/// `Literal`; and everything a first-order key cannot name precisely —
-/// metavariables, free variables, sorts, binders, projections, a `Nat` literal
-/// too large for `u64`, and a non-constant application head — collapses to
-/// [`DTreeKey::Star`], which matches any subterm. `MData` wrappers are
-/// transparent. Over-approximating with `Star` keeps retrieval sound as a
-/// pre-filter: it never drops a genuine match, it only admits extra candidates
-/// the caller confirms with real unification.
-pub fn flatten(expr: &Expr) -> Vec<DTreeKey> {
-    let mut keys = Vec::new();
-    let mut stack = vec![expr];
-    while let Some(mut current) = stack.pop() {
-        while let ExprNode::MData { expr, .. } = current.node() {
-            current = expr;
-        }
-        match current.node() {
-            ExprNode::App { .. } => {
-                let (head, arguments) = unwind_application(current);
-                if let ExprNode::Const { name, .. } = head.node() {
-                    keys.push(DTreeKey::Const {
-                        name: name.clone(),
-                        arity: u32::try_from(arguments.len()).unwrap_or(u32::MAX),
-                    });
-                    for argument in arguments.into_iter().rev() {
-                        stack.push(argument);
-                    }
-                } else {
-                    keys.push(DTreeKey::Star);
-                }
-            }
-            ExprNode::Const { name, .. } => keys.push(DTreeKey::Const {
-                name: name.clone(),
-                arity: 0,
-            }),
-            ExprNode::BVar { idx } => keys.push(DTreeKey::BVar(*idx)),
-            ExprNode::Lit { literal } => keys.push(match literal {
-                Literal::Nat(value) => match value.to_u64() {
-                    Some(value) => DTreeKey::Literal(DTreeLiteral::Nat(value)),
-                    None => DTreeKey::Star,
-                },
-                Literal::Str(value) => DTreeKey::Literal(DTreeLiteral::String(value.clone())),
-            }),
-            ExprNode::FVar { .. }
-            | ExprNode::MVar { .. }
-            | ExprNode::Sort { .. }
-            | ExprNode::Lam { .. }
-            | ExprNode::ForallE { .. }
-            | ExprNode::LetE { .. }
-            | ExprNode::Proj { .. } => keys.push(DTreeKey::Star),
-            ExprNode::MData { .. } => unreachable!("MData is unwrapped above"),
-        }
-    }
-    keys
-}
-
-/// Unwind an application spine `f a₁ … aₙ` into its head `f` (transparent through
-/// `MData`) and its arguments in application order.
-fn unwind_application(expr: &Expr) -> (&Expr, Vec<&Expr>) {
-    let mut arguments = Vec::new();
-    let mut head = expr;
-    loop {
-        while let ExprNode::MData { expr, .. } = head.node() {
-            head = expr;
-        }
-        match head.node() {
-            ExprNode::App { f, a } => {
-                arguments.push(a);
-                head = f;
-            }
-            _ => break,
-        }
-    }
-    arguments.reverse();
-    (head, arguments)
-}
-
-/// The index one past the complete subterm that begins at `start` in a flattened
-/// preorder key sequence, computed from each key's [`DTreeKey::arity`].
-fn subterm_end(keys: &[DTreeKey], start: usize) -> usize {
-    let mut pending = 1usize;
-    let mut position = start;
-    while pending > 0 {
-        let Some(key) = keys.get(position) else {
-            break;
-        };
-        pending = pending - 1 + key.arity() as usize;
-        position += 1;
-    }
-    position
-}
-
-/// A node in the live discrimination trie: rules that terminate here, and the
-/// keyed edges to deeper positions. `BTreeMap` keeps child order deterministic.
-#[derive(Debug, Clone, Default)]
-struct DTreeNode {
-    children: BTreeMap<DTreeKey, DTreeNode>,
-    rules: Vec<Name>,
-}
-
-/// A live first-order discrimination tree: the in-memory lookup substrate `simp`
-/// and `aesop` query for rewrite candidates. Rule left-hand sides are inserted as
-/// flattened key sequences ([`flatten`]); a query term retrieves every rule whose
-/// pattern could match it, by the standard wildcard-skip retrieval.
-///
-/// This is the queryable form; [`DiscriminationTree`] is its serialized CAS
-/// artifact. Retrieval is a **sound pre-filter**: the returned candidates are a
-/// superset of the true matches — a stored wildcard matches any subterm, so some
-/// candidates still need real unification — ordered deterministically by rule
-/// name. It never drops a genuine match.
-#[derive(Debug, Clone, Default)]
-pub struct DTree {
-    root: DTreeNode,
-    rule_count: u32,
-}
-
-impl DTree {
-    /// An empty discrimination tree.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The number of rules indexed.
-    pub fn rule_count(&self) -> u32 {
-        self.rule_count
-    }
-
-    /// Index `rule` under the discrimination key of `pattern` (a rule's LHS).
-    pub fn insert(&mut self, pattern: &Expr, rule: Name) {
-        let mut node = &mut self.root;
-        for key in flatten(pattern) {
-            node = node.children.entry(key).or_default();
-        }
-        node.rules.push(rule);
-        self.rule_count = self.rule_count.saturating_add(1);
-    }
-
-    /// Every indexed rule whose pattern could match `term`, deterministically
-    /// ordered by rule name and deduplicated. A stored wildcard matches any
-    /// subterm of `term`; a stored concrete key must equal the term's key at that
-    /// position.
-    pub fn candidates(&self, term: &Expr) -> Vec<Name> {
-        let keys = flatten(term);
-        let mut matches = Vec::new();
-        // Explicit worklist rather than recursion: a deeply nested term must not
-        // overflow the stack (the discipline the kernel term-walkers keep).
-        let mut work = vec![(&self.root, 0usize)];
-        while let Some((node, position)) = work.pop() {
-            let Some(key) = keys.get(position) else {
-                matches.extend(node.rules.iter().cloned());
-                continue;
-            };
-            if let Some(child) = node.children.get(key) {
-                work.push((child, position + 1));
-            }
-            // A stored wildcard matches the term's whole subterm at `position`.
-            // Skip that branch when the term's own key is already a wildcard: the
-            // exact edge above already followed it, and taking it twice would
-            // double-count the same match.
-            if *key != DTreeKey::Star
-                && let Some(child) = node.children.get(&DTreeKey::Star)
-            {
-                work.push((child, subterm_end(&keys, position)));
-            }
-        }
-        matches.sort();
-        matches.dedup();
-        matches
-    }
-}
-
-// ---------------------------------------------------------------------------
-// §12.3 — e-graph saturation lane
-// ---------------------------------------------------------------------------
-
-/// An opaque e-class identifier within an e-graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct EClassId(pub u32);
-
-/// An e-node: a term head with children represented as e-class IDs.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ENode {
-    /// The head symbol.
-    pub head: Name,
-    /// Children, each an e-class.
-    pub children: Vec<EClassId>,
-}
-
-/// A recorded rewrite step for proof extraction from the e-graph.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RewriteJustification {
-    /// The rule that fired.
-    pub rule: Name,
-    /// Source e-class.
-    pub from: EClassId,
-    /// Target e-class.
-    pub to: EClassId,
-}
-
-/// Configuration for e-graph saturation.
-#[derive(Debug, Clone)]
-pub struct EGraphConfig {
-    /// Maximum number of saturation iterations.
-    pub max_iterations: u32,
-    /// Maximum number of e-nodes before stopping.
-    pub max_enodes: u32,
-}
-
-impl Default for EGraphConfig {
-    fn default() -> Self {
-        Self {
-            max_iterations: 100,
-            max_enodes: 100_000,
-        }
-    }
-}
-
-/// Outcome of e-graph saturation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EGraphOutcome {
-    /// Found a proof path between two expressions.
-    ProofFound {
-        justifications: Vec<RewriteJustification>,
-    },
-    /// Saturated without finding a connection.
-    Saturated { iterations: u32, enodes: u32 },
-    /// Resource limit reached.
-    Inconclusive { iterations: u32, enodes: u32 },
-}
 
 // ---------------------------------------------------------------------------
 // §12.4 — norm_num / omega
@@ -478,12 +204,6 @@ impl fmt::Display for Transparency {
             Self::Instances => write!(f, "instances"),
             Self::None => write!(f, "none"),
         }
-    }
-}
-
-impl fmt::Display for EClassId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "e{}", self.0)
     }
 }
 
