@@ -29,6 +29,22 @@ use fln_core::mode::Mode;
 use fln_core::name::Name;
 use fln_hash::domain::Digest;
 
+pub mod invalidation;
+pub mod record;
+pub mod store;
+
+pub use invalidation::{DualRebuildDecision, EarlyCutoffReport, LedgerGraph, LedgerGraphEntry};
+pub use record::{
+    DeclDepEdge, DeclRecordInput, DemandNodeInput, DependencyEdgeKind, LEDGER_CODEC_VERSION,
+    LEDGER_WIRE_MAGIC, LedgerError, LedgerInconclusive, LedgerLimits, LedgerPlane, RetentionTier,
+    RewriteIndexKey, compute_decl_hash, decode_ledger_record, encode_ledger_record,
+};
+pub use store::{
+    BuildEnvironmentFacts, CasCandidate, CasStore, DiskCasStore, EpochDeltaCensus, EvictionReport,
+    QuarantineRecord, StoredCasObject, ValidationEvidence, assess_hermeticity,
+    compute_epoch_bridge,
+};
+
 // ---------------------------------------------------------------------------
 // §13.1 — content-addressed declaration records
 // ---------------------------------------------------------------------------
@@ -84,7 +100,7 @@ pub struct Epoch(pub u64);
 // ---------------------------------------------------------------------------
 
 /// A generalized build record in the demand graph.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DemandNode {
     /// Unique hash of this demand node.
     pub hash: Digest,
@@ -139,7 +155,7 @@ pub enum DeterminismClass {
 // ---------------------------------------------------------------------------
 
 /// An invalidation cone: the set of records transitively affected by a change.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidationCone {
     /// The root record whose change triggered this cone.
     pub root: Digest,
@@ -188,7 +204,7 @@ pub enum HermeticityLevel {
 // ---------------------------------------------------------------------------
 
 /// A validated CAS cache entry.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheEntry {
     /// Content hash (the CAS key).
     pub hash: Digest,
@@ -220,7 +236,7 @@ pub enum CacheSyncOutcome {
 // ---------------------------------------------------------------------------
 
 /// A bridge between records across toolchain epoch bumps.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochBridge {
     /// Source epoch.
     pub from: Epoch,
@@ -237,7 +253,7 @@ pub struct EpochBridge {
 // ---------------------------------------------------------------------------
 
 /// "Why did this rebuild?" explanation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildExplain {
     /// The target that was rebuilt.
     pub target: Name,
