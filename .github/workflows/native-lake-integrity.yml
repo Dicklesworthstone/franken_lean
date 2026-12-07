@@ -21,6 +21,8 @@ on:
       - 'crates/fln/src/ir.rs'
       - 'crates/fln/src/ir/**'
       - 'crates/fln/src/source_check/modules/artifacts/ir.rs'
+      - 'crates/fln/src/pretty/notations.rs'
+      - 'crates/fln/src/source_intrinsics/float.rs'
       - 'crates/fln/tests/source_notation.rs'
       - 'crates/fln/tests/source_import_aliases.rs'
       - 'crates/fln/tests/source_ilean.rs'
@@ -165,6 +167,16 @@ jobs:
           printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
       - name: Check formatting
         run: cargo fmt --all --check
+      - name: Check captured identifiers in notation output
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p fln --lib fixed_identifier_patterns_match_the_delaborated_operand_in_priority_order -- --nocapture
+          cargo test --locked -p fln-cli --test source_check_notations captured_notation_prints_before_its_escaping_use_fails -- --exact --nocapture
+      - name: Check floating-point source exports against the pinned Reference
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p fln --lib compiler_checks_float_native_contracts_and_owned_callable_results -- --nocapture
+          cargo test --locked -p fln --test runtime_ir floats:: -- --nocapture --test-threads=1
       - name: Execute unsigned word and hash exports in the pinned Reference
         if: ${{ !cancelled() }}
         run: |

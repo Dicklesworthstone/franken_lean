@@ -482,33 +482,41 @@ fn upstream_notation_printing_regressions_match_the_pin() {
         assert!(native.stderr.is_empty(), "{name}: {native:?}");
         assert_eq!(std::fs::read_to_string(&entry).unwrap(), source);
     }
-    // The fixed-identifier pattern matches the captured variable while its
-    // printed name is x. After shadowing it prints as x✝, so the pattern fails.
-    // After the section ends the escaped capture must fail name resolution.
-    let source = include_str!("../../../vendor/lean4-src/tests/elab_fail/255.lean");
-    let entry = root.join("255.lean");
-    std::fs::write(&entry, source).unwrap();
-    eprintln!("upstream notation comparison: elab_fail/255.lean");
-    let oracle = Command::new(&reference)
-        .arg(&entry)
-        .env("LEAN_PATH", &lib)
-        .output()
-        .unwrap();
-    assert_eq!(oracle.status.code(), Some(1), "{oracle:?}");
-    assert!(
-        String::from_utf8_lossy(&oracle.stdout).contains("Unknown constant"),
-        "{oracle:?}"
+    assert_captured_notation_diagnostics(
+        &lib,
+        &root,
+        include_str!("../../../vendor/lean4-src/tests/elab_fail/255.lean"),
     );
-    let native = Command::new(env!("CARGO_BIN_EXE_lean"))
-        .arg(&entry)
-        .env("LEAN_PATH", &lib)
-        .env("FLN_IMPORT_REUSE_DIR", &records)
-        .output()
-        .unwrap();
-    assert_eq!(native.status.code(), Some(1), "{native:?}");
-    let stdout = String::from_utf8_lossy(&native.stdout);
-    assert!(stdout.starts_with("A : α\nid x✝ : α\n"), "{stdout}");
+}
+
+fn assert_captured_notation_diagnostics(lib: &Path, root: &Path, source: &str) {
+    let (code, stdout, stderr) = ours(lib, root, source);
+    let (oracle_code, oracle) = pinned(lib, &root.join("Notations.lean"))
+        .expect("the pinned Reference binary is required for the capture comparison");
+    let query_output = "A : α\nid x✝ : α\n";
+    assert_eq!(oracle_code, 1, "{oracle}");
+    assert!(oracle.starts_with(query_output), "{oracle}");
+    assert!(oracle.contains("Unknown constant"), "{oracle}");
+    assert_eq!(code, Some(1), "{stdout}\n{stderr}");
+    assert!(stdout.starts_with(query_output), "{stdout}");
     assert!(stdout.contains("Unknown constant"), "{stdout}");
-    assert!(native.stderr.is_empty(), "{native:?}");
-    assert_eq!(std::fs::read_to_string(&entry).unwrap(), source);
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("Notations.lean")).unwrap(),
+        source
+    );
+}
+
+#[test]
+fn captured_notation_prints_before_its_escaping_use_fails() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    // Init.Core supplies id and equality for the small per-change check.
+    // The scheduled comparison above also runs the unchanged file with all of Init.
+    let source = concat!(
+        "prelude\nimport Init.Core\n",
+        include_str!("../../../vendor/lean4-src/tests/elab_fail/255.lean"),
+    );
+    assert_captured_notation_diagnostics(&lib, &workspace(), source);
 }

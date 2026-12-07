@@ -1036,7 +1036,12 @@ fn floating_cases(wide: bool) -> [(&'static str, u64, u64, u64); 11] {
             ("sub", left, right, 0xbfe8_0000_0000_0000),
             ("mul", left, right, 0x400b_0000_0000_0000),
             ("div", left, right, 0x3fe5_5555_5555_5555),
-            ("pow", 2.0_f64.to_bits(), 3.0_f64.to_bits(), 8.0_f64.to_bits()),
+            (
+                "pow",
+                2.0_f64.to_bits(),
+                3.0_f64.to_bits(),
+                8.0_f64.to_bits(),
+            ),
             ("div", 0, 0, 0x7ff8_0000_0000_0000),
             ("identity", 0x8000_0000_0000_0000, 0, 0x8000_0000_0000_0000),
             ("identity", 1, 0, 1),
