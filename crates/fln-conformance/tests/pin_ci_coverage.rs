@@ -53,14 +53,27 @@ impl WorkflowJob {
         for step in &self.steps {
             let mut exported_require = self.env_require_reference || step.env_require_reference;
             for cmd in &step.commands {
-                let is_export = cmd.contains("export FLN_REQUIRE_REFERENCE=1")
-                    || (cmd.contains("FLN_REQUIRE_REFERENCE=1")
-                        && cmd.contains("export ")
-                        && cmd.contains("FLN_REQUIRE_REFERENCE"));
-                if is_export {
+                let unsets_require = cmd.contains("unset FLN_REQUIRE_REFERENCE")
+                    || cmd.contains("export FLN_REQUIRE_REFERENCE=0")
+                    || cmd.contains("export FLN_REQUIRE_REFERENCE=\"\"")
+                    || cmd.contains("export FLN_REQUIRE_REFERENCE=''")
+                    || cmd.trim() == "export FLN_REQUIRE_REFERENCE=";
+                let is_export = !unsets_require
+                    && (cmd.contains("export FLN_REQUIRE_REFERENCE=1")
+                        || (cmd.contains("FLN_REQUIRE_REFERENCE=1")
+                            && cmd.contains("export ")
+                            && cmd.contains("FLN_REQUIRE_REFERENCE")));
+                if unsets_require {
+                    exported_require = false;
+                } else if is_export {
                     exported_require = true;
                 }
-                let active_here = exported_require || cmd.contains("FLN_REQUIRE_REFERENCE=1");
+                let disabled_on_cmd = cmd.contains("env -u FLN_REQUIRE_REFERENCE")
+                    || cmd.contains("FLN_REQUIRE_REFERENCE=0")
+                    || cmd.contains("FLN_REQUIRE_REFERENCE=\"\"")
+                    || cmd.contains("FLN_REQUIRE_REFERENCE=''");
+                let active_here = !disabled_on_cmd
+                    && (exported_require || cmd.contains("FLN_REQUIRE_REFERENCE=1"));
                 if active_here && needles.iter().all(|needle| cmd.contains(needle)) {
                     return true;
                 }
@@ -151,6 +164,8 @@ fn parse_workflow_jobs(workflow: &str) -> BTreeMap<String, WorkflowJob> {
     let mut jobs: BTreeMap<String, WorkflowJob> = BTreeMap::new();
     let mut in_jobs = false;
     let mut current_job: Option<String> = None;
+    let mut steps_key_indent: Option<usize> = None;
+    let mut step_dash_indent: Option<usize> = None;
     let mut i = 0usize;
 
     while i < lines.len() {
@@ -165,6 +180,8 @@ fn parse_workflow_jobs(workflow: &str) -> BTreeMap<String, WorkflowJob> {
         if indent == 0 {
             in_jobs = trimmed == "jobs:";
             current_job = None;
+            steps_key_indent = None;
+            step_dash_indent = None;
             i += 1;
             continue;
         }
@@ -178,6 +195,8 @@ fn parse_workflow_jobs(workflow: &str) -> BTreeMap<String, WorkflowJob> {
             let name = trimmed.trim_end_matches(':').to_string();
             jobs.entry(name.clone()).or_default();
             current_job = Some(name);
+            steps_key_indent = None;
+            step_dash_indent = None;
             i += 1;
             continue;
         }
@@ -186,6 +205,15 @@ fn parse_workflow_jobs(workflow: &str) -> BTreeMap<String, WorkflowJob> {
             i += 1;
             continue;
         };
+
+        // Leave steps: section if a sibling key at or shallower than steps_key_indent appears.
+        if let Some(sk) = steps_key_indent
+            && indent <= sk
+            && !trimmed.starts_with("- ")
+        {
+            steps_key_indent = None;
+            step_dash_indent = None;
+        }
 
         // Job-level env: block at indent 4.
         if indent == 4 && trimmed == "env:" {
@@ -213,8 +241,20 @@ fn parse_workflow_jobs(workflow: &str) -> BTreeMap<String, WorkflowJob> {
             continue;
         }
 
-        // Start of a new step (`      - ...`).
-        if trimmed.starts_with("- ") && indent == 6 {
+        // Job-level steps: section (indent 4).
+        if indent == 4 && trimmed == "steps:" {
+            steps_key_indent = Some(indent);
+            step_dash_indent = None;
+            i += 1;
+            continue;
+        }
+
+        // Start of a new step (`- ...` at steps_key_indent or steps_key_indent + 2).
+        if let Some(sk) = steps_key_indent
+            && trimmed.starts_with("- ")
+            && (indent == sk || indent == sk + 2)
+        {
+            step_dash_indent = Some(indent);
             let mut step = WorkflowStep::default();
             // Handle inline `- run: ...` on the same line if present.
             if let Some(after) = trimmed.strip_prefix("- run:") {
@@ -250,8 +290,10 @@ fn parse_workflow_jobs(workflow: &str) -> BTreeMap<String, WorkflowJob> {
             continue;
         }
 
-        // Step-level env: block at indent 8.
-        if indent == 8 && trimmed == "env:" {
+        let step_prop_indent = step_dash_indent.map(|d| d + 2);
+
+        // Step-level env: block.
+        if step_prop_indent == Some(indent) && trimmed == "env:" {
             let env_indent = indent;
             i += 1;
             while i < lines.len() {
@@ -277,8 +319,8 @@ fn parse_workflow_jobs(workflow: &str) -> BTreeMap<String, WorkflowJob> {
             continue;
         }
 
-        // Step-level run: key at indent 8.
-        if indent == 8
+        // Step-level run: key.
+        if step_prop_indent == Some(indent)
             && let Some(after) = trimmed.strip_prefix("run:")
         {
             let rest = after.trim();
@@ -540,6 +582,44 @@ fn mutant_unpinned_job_is_rejected() {
             .any(|msg| msg.contains("fln-unsafe-abi plugin door")
                 && !err.iter().any(|m| m.contains("bignum_vectors.sh"))),
         "expected pin-gated-differentials targets to fail while contract-drift stays covered, got: {err:?}"
+    );
+}
+
+#[test]
+fn mutant_unset_fln_require_reference_is_rejected() {
+    let root = repo_root();
+    let workflow = fs::read_to_string(root.join(".github/workflows/contract-drift.yml"))
+        .expect("read contract-drift.yml");
+    let target = "          export FLN_REQUIRE_REFERENCE=1";
+    let unsetting =
+        "          export FLN_REQUIRE_REFERENCE=1\n          unset FLN_REQUIRE_REFERENCE";
+    assert!(
+        workflow.contains(target),
+        "expected export FLN_REQUIRE_REFERENCE=1 in contract-drift.yml"
+    );
+    let mutated = workflow.replacen(target, unsetting, 1);
+    let err = verify_pin_bearing_workflow(&mutated)
+        .expect_err("unsetting FLN_REQUIRE_REFERENCE after export must fail the coverage guard");
+    assert!(
+        err.iter().any(|msg| msg.contains("pinned_nat_council")),
+        "expected pinned_nat_council failure after unset FLN_REQUIRE_REFERENCE, got: {err:?}"
+    );
+
+    let plugin_target = "          cargo test --locked -p fln-unsafe-abi --lib \\";
+    let env_u =
+        "          env -u FLN_REQUIRE_REFERENCE cargo test --locked -p fln-unsafe-abi --lib \\";
+    assert!(
+        workflow.contains(plugin_target),
+        "expected plugin-door cargo test line in contract-drift.yml"
+    );
+    let mutated_env_u = workflow.replacen(plugin_target, env_u, 1);
+    let err_env_u = verify_pin_bearing_workflow(&mutated_env_u)
+        .expect_err("env -u FLN_REQUIRE_REFERENCE on plugin-door must fail the coverage guard");
+    assert!(
+        err_env_u
+            .iter()
+            .any(|msg| msg.contains("fln-unsafe-abi plugin door")),
+        "expected plugin-door failure after env -u FLN_REQUIRE_REFERENCE, got: {err_env_u:?}"
     );
 }
 

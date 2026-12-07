@@ -120,6 +120,7 @@ pub const REFUSED_MANIFEST: &[&str] = &[
     "floating_point_and_transcendentals",
     "unknown_constants",
     "mixed_domain_operators",
+    "non_canonical_typeclass_instances",
     "negative_exponent_on_integral_domain",
     "malformed_application_arity",
 ];
@@ -137,6 +138,8 @@ pub enum NormNumRefusal {
     UnsupportedArity { head: Name, arity: usize },
     /// Typeclass operator carried an unsupported or mixed domain type.
     UnsupportedDomain(Name),
+    /// Typeclass operator carried a non-canonical or unrecognized instance.
+    UnsupportedInstance(Name),
     /// Integer or natural exponentiation received a non-natural exponent.
     UnsupportedExponentDomain,
 }
@@ -751,15 +754,19 @@ impl Meter<'_> {
         let al = a.limbs_le().len();
         let bl = b.limbs_le().len();
         self.check_limbs(al.max(bl))?;
-        // Pre-flight upper bound on output limbs before allocating.
+        // Pre-flight exact lower bound on output limbs before allocating:
+        // for nonzero a, b: bit_length(a * b) >= bit_length(a) + bit_length(b) - 1.
         if !a.is_zero() && !b.is_zero() {
-            let est_bits = a.bit_length().saturating_add(b.bit_length());
-            let est_limbs = usize::try_from(est_bits.saturating_sub(1) / 64).unwrap_or(usize::MAX);
-            if est_limbs > self.limits.max_limbs {
+            let min_bits = a
+                .bit_length()
+                .saturating_add(b.bit_length())
+                .saturating_sub(1);
+            let min_limbs = usize::try_from(min_bits.div_ceil(64)).unwrap_or(usize::MAX);
+            if min_limbs > self.limits.max_limbs {
                 return Err(Self::limit(
                     NormNumResource::Limbs,
                     self.limits.max_limbs,
-                    est_limbs,
+                    min_limbs,
                 ));
             }
         }
@@ -828,9 +835,11 @@ impl Meter<'_> {
                 observed: u64::MAX,
             });
         };
-        // Lower bound on result bit length: (base.bit_length() - 1) * exp + 1.
+        // Exact lower bound on result bit length for base >= 2:
+        // base >= 2^(bit_length - 1) => base^exp >= 2^((bit_length - 1) * exp),
+        // which needs (bit_length - 1) * exp + 1 bits.
         let base_floor_bits = base.bit_length().saturating_sub(1).max(1);
-        let lower_bits = base_floor_bits.saturating_mul(exp_u64);
+        let lower_bits = base_floor_bits.saturating_mul(exp_u64).saturating_add(1);
         if lower_bits > max_bits {
             return Err(NormNumInconclusive::ResourceLimit {
                 resource: NormNumResource::Limbs,
@@ -1835,8 +1844,8 @@ fn parse_expr(root: &Expr, meter: &mut Meter<'_>) -> Result<NormNumTerm, ParseEr
                                 push_rel(&mut stack, NormNumRelOp::RatLt, a, b, depth);
                             }
 
-                            // Typeclass-dispatched numerals and operators
-                            ("OfNat.ofNat", [ty, lit, _inst]) => {
+                            // Typeclass-dispatched numerals and operators (require canonical Lean 4 instances)
+                            ("OfNat.ofNat", [ty, lit, inst]) => {
                                 let Some(domain) = recognize_domain(ty) else {
                                     return Err(ParseError::Unsupported(
                                         NormNumRefusal::UnsupportedDomain(head_name.clone()),
@@ -1850,13 +1859,36 @@ fn parse_expr(root: &Expr, meter: &mut Meter<'_>) -> Result<NormNumTerm, ParseEr
                                         NormNumRefusal::UnsupportedDomain(head_name.clone()),
                                     ));
                                 }
+                                if !is_canonical_of_nat_instance(domain, lit, inst) {
+                                    return Err(ParseError::Unsupported(
+                                        NormNumRefusal::UnsupportedInstance(head_name.clone()),
+                                    ));
+                                }
                                 stack.push(ParseFrame::BuildOfNat(domain));
                                 stack.push(ParseFrame::Enter(lit, depth + 1));
                             }
-                            ("Neg.neg", [ty, _inst, a]) => {
+                            ("Neg.neg", [ty, inst, a]) => {
                                 let op = match recognize_domain(ty) {
-                                    Some(NormNumDomain::Int) => NormNumUnaryOp::IntNeg,
-                                    Some(NormNumDomain::Rat) => NormNumUnaryOp::RatNeg,
+                                    Some(NormNumDomain::Int) => {
+                                        if !is_const_named(inst, "Int.instNegInt") {
+                                            return Err(ParseError::Unsupported(
+                                                NormNumRefusal::UnsupportedInstance(
+                                                    head_name.clone(),
+                                                ),
+                                            ));
+                                        }
+                                        NormNumUnaryOp::IntNeg
+                                    }
+                                    Some(NormNumDomain::Rat) => {
+                                        if !is_const_named(inst, "Rat.instNeg") {
+                                            return Err(ParseError::Unsupported(
+                                                NormNumRefusal::UnsupportedInstance(
+                                                    head_name.clone(),
+                                                ),
+                                            ));
+                                        }
+                                        NormNumUnaryOp::RatNeg
+                                    }
                                     _ => {
                                         return Err(ParseError::Unsupported(
                                             NormNumRefusal::UnsupportedDomain(head_name.clone()),
@@ -1866,87 +1898,122 @@ fn parse_expr(root: &Expr, meter: &mut Meter<'_>) -> Result<NormNumTerm, ParseEr
                                 stack.push(ParseFrame::BuildUnary(op));
                                 stack.push(ParseFrame::Enter(a, depth + 1));
                             }
-                            ("Inv.inv", [ty, _inst, a]) => {
+                            ("Inv.inv", [ty, inst, a]) => {
                                 if recognize_domain(ty) != Some(NormNumDomain::Rat) {
                                     return Err(ParseError::Unsupported(
                                         NormNumRefusal::UnsupportedDomain(head_name.clone()),
                                     ));
                                 }
+                                if !is_const_named(inst, "Rat.instInv") {
+                                    return Err(ParseError::Unsupported(
+                                        NormNumRefusal::UnsupportedInstance(head_name.clone()),
+                                    ));
+                                }
                                 stack.push(ParseFrame::BuildUnary(NormNumUnaryOp::RatInv));
                                 stack.push(ParseFrame::Enter(a, depth + 1));
                             }
-                            ("HAdd.hAdd", [t1, t2, t3, _inst, a, b]) => {
+                            ("HAdd.hAdd", [t1, t2, t3, inst, a, b]) => {
                                 let d = same_domain(t1, t2, t3, head_name)?;
-                                let op = match d {
-                                    NormNumDomain::Nat => NormNumBinaryOp::NatAdd,
-                                    NormNumDomain::Int => NormNumBinaryOp::IntAdd,
-                                    NormNumDomain::Rat => NormNumBinaryOp::RatAdd,
+                                let (op, expected_inner) = match d {
+                                    NormNumDomain::Nat => (NormNumBinaryOp::NatAdd, "instAddNat"),
+                                    NormNumDomain::Int => (NormNumBinaryOp::IntAdd, "Int.instAdd"),
+                                    NormNumDomain::Rat => (NormNumBinaryOp::RatAdd, "Rat.instAdd"),
                                     _ => {
                                         return Err(ParseError::Unsupported(
                                             NormNumRefusal::UnsupportedDomain(head_name.clone()),
                                         ));
                                     }
                                 };
+                                if !is_canonical_hbin_instance(inst, "instHAdd", d, expected_inner)
+                                {
+                                    return Err(ParseError::Unsupported(
+                                        NormNumRefusal::UnsupportedInstance(head_name.clone()),
+                                    ));
+                                }
                                 push_binary(&mut stack, op, a, b, depth);
                             }
-                            ("HSub.hSub", [t1, t2, t3, _inst, a, b]) => {
+                            ("HSub.hSub", [t1, t2, t3, inst, a, b]) => {
                                 let d = same_domain(t1, t2, t3, head_name)?;
-                                let op = match d {
-                                    NormNumDomain::Nat => NormNumBinaryOp::NatSub,
-                                    NormNumDomain::Int => NormNumBinaryOp::IntSub,
-                                    NormNumDomain::Rat => NormNumBinaryOp::RatSub,
+                                let (op, expected_inner) = match d {
+                                    NormNumDomain::Nat => (NormNumBinaryOp::NatSub, "instSubNat"),
+                                    NormNumDomain::Int => (NormNumBinaryOp::IntSub, "Int.instSub"),
+                                    NormNumDomain::Rat => (NormNumBinaryOp::RatSub, "Rat.instSub"),
                                     _ => {
                                         return Err(ParseError::Unsupported(
                                             NormNumRefusal::UnsupportedDomain(head_name.clone()),
                                         ));
                                     }
                                 };
+                                if !is_canonical_hbin_instance(inst, "instHSub", d, expected_inner)
+                                {
+                                    return Err(ParseError::Unsupported(
+                                        NormNumRefusal::UnsupportedInstance(head_name.clone()),
+                                    ));
+                                }
                                 push_binary(&mut stack, op, a, b, depth);
                             }
-                            ("HMul.hMul", [t1, t2, t3, _inst, a, b]) => {
+                            ("HMul.hMul", [t1, t2, t3, inst, a, b]) => {
                                 let d = same_domain(t1, t2, t3, head_name)?;
-                                let op = match d {
-                                    NormNumDomain::Nat => NormNumBinaryOp::NatMul,
-                                    NormNumDomain::Int => NormNumBinaryOp::IntMul,
-                                    NormNumDomain::Rat => NormNumBinaryOp::RatMul,
+                                let (op, expected_inner) = match d {
+                                    NormNumDomain::Nat => (NormNumBinaryOp::NatMul, "instMulNat"),
+                                    NormNumDomain::Int => (NormNumBinaryOp::IntMul, "Int.instMul"),
+                                    NormNumDomain::Rat => (NormNumBinaryOp::RatMul, "Rat.instMul"),
                                     _ => {
                                         return Err(ParseError::Unsupported(
                                             NormNumRefusal::UnsupportedDomain(head_name.clone()),
                                         ));
                                     }
                                 };
+                                if !is_canonical_hbin_instance(inst, "instHMul", d, expected_inner)
+                                {
+                                    return Err(ParseError::Unsupported(
+                                        NormNumRefusal::UnsupportedInstance(head_name.clone()),
+                                    ));
+                                }
                                 push_binary(&mut stack, op, a, b, depth);
                             }
-                            ("HDiv.hDiv", [t1, t2, t3, _inst, a, b]) => {
+                            ("HDiv.hDiv", [t1, t2, t3, inst, a, b]) => {
                                 let d = same_domain(t1, t2, t3, head_name)?;
-                                let op = match d {
-                                    NormNumDomain::Nat => NormNumBinaryOp::NatDiv,
+                                let (op, expected_inner) = match d {
+                                    NormNumDomain::Nat => (NormNumBinaryOp::NatDiv, "Nat.instDiv"),
                                     // Verified live on pinned Lean v4.32.0: `Int` `/` is `Int.ediv`.
-                                    NormNumDomain::Int => NormNumBinaryOp::IntEdiv,
-                                    NormNumDomain::Rat => NormNumBinaryOp::RatDiv,
+                                    NormNumDomain::Int => (NormNumBinaryOp::IntEdiv, "Int.instDiv"),
+                                    NormNumDomain::Rat => (NormNumBinaryOp::RatDiv, "Rat.instDiv"),
                                     _ => {
                                         return Err(ParseError::Unsupported(
                                             NormNumRefusal::UnsupportedDomain(head_name.clone()),
                                         ));
                                     }
                                 };
+                                if !is_canonical_hbin_instance(inst, "instHDiv", d, expected_inner)
+                                {
+                                    return Err(ParseError::Unsupported(
+                                        NormNumRefusal::UnsupportedInstance(head_name.clone()),
+                                    ));
+                                }
                                 push_binary(&mut stack, op, a, b, depth);
                             }
-                            ("HMod.hMod", [t1, t2, t3, _inst, a, b]) => {
+                            ("HMod.hMod", [t1, t2, t3, inst, a, b]) => {
                                 let d = same_domain(t1, t2, t3, head_name)?;
-                                let op = match d {
-                                    NormNumDomain::Nat => NormNumBinaryOp::NatMod,
+                                let (op, expected_inner) = match d {
+                                    NormNumDomain::Nat => (NormNumBinaryOp::NatMod, "Nat.instMod"),
                                     // Verified live on pinned Lean v4.32.0: `Int` `%` is `Int.emod`.
-                                    NormNumDomain::Int => NormNumBinaryOp::IntEmod,
+                                    NormNumDomain::Int => (NormNumBinaryOp::IntEmod, "Int.instMod"),
                                     _ => {
                                         return Err(ParseError::Unsupported(
                                             NormNumRefusal::UnsupportedDomain(head_name.clone()),
                                         ));
                                     }
                                 };
+                                if !is_canonical_hbin_instance(inst, "instHMod", d, expected_inner)
+                                {
+                                    return Err(ParseError::Unsupported(
+                                        NormNumRefusal::UnsupportedInstance(head_name.clone()),
+                                    ));
+                                }
                                 push_binary(&mut stack, op, a, b, depth);
                             }
-                            ("HPow.hPow", [base_ty, exp_ty, out_ty, _inst, a, b]) => {
+                            ("HPow.hPow", [base_ty, exp_ty, out_ty, inst, a, b]) => {
                                 let bd = recognize_domain(base_ty);
                                 let ed = recognize_domain(exp_ty);
                                 let od = recognize_domain(out_ty);
@@ -1955,19 +2022,27 @@ fn parse_expr(root: &Expr, meter: &mut Meter<'_>) -> Result<NormNumTerm, ParseEr
                                         NormNumRefusal::UnsupportedDomain(head_name.clone()),
                                     ));
                                 }
-                                let op = match (bd, ed) {
-                                    (Some(NormNumDomain::Nat), Some(NormNumDomain::Nat)) => {
-                                        NormNumBinaryOp::NatPow
-                                    }
-                                    (Some(NormNumDomain::Int), Some(NormNumDomain::Nat)) => {
-                                        NormNumBinaryOp::IntPow
-                                    }
-                                    (Some(NormNumDomain::Rat), Some(NormNumDomain::Nat)) => {
-                                        NormNumBinaryOp::RatPowNat
-                                    }
-                                    (Some(NormNumDomain::Rat), Some(NormNumDomain::Int)) => {
-                                        NormNumBinaryOp::RatPowInt
-                                    }
+                                let (op, b_dom, e_dom) = match (bd, ed) {
+                                    (Some(NormNumDomain::Nat), Some(NormNumDomain::Nat)) => (
+                                        NormNumBinaryOp::NatPow,
+                                        NormNumDomain::Nat,
+                                        NormNumDomain::Nat,
+                                    ),
+                                    (Some(NormNumDomain::Int), Some(NormNumDomain::Nat)) => (
+                                        NormNumBinaryOp::IntPow,
+                                        NormNumDomain::Int,
+                                        NormNumDomain::Nat,
+                                    ),
+                                    (Some(NormNumDomain::Rat), Some(NormNumDomain::Nat)) => (
+                                        NormNumBinaryOp::RatPowNat,
+                                        NormNumDomain::Rat,
+                                        NormNumDomain::Nat,
+                                    ),
+                                    (Some(NormNumDomain::Rat), Some(NormNumDomain::Int)) => (
+                                        NormNumBinaryOp::RatPowInt,
+                                        NormNumDomain::Rat,
+                                        NormNumDomain::Int,
+                                    ),
                                     (
                                         Some(NormNumDomain::Nat | NormNumDomain::Int),
                                         Some(NormNumDomain::Int),
@@ -1982,19 +2057,34 @@ fn parse_expr(root: &Expr, meter: &mut Meter<'_>) -> Result<NormNumTerm, ParseEr
                                         ));
                                     }
                                 };
+                                if !is_canonical_hpow_instance(inst, b_dom, e_dom) {
+                                    return Err(ParseError::Unsupported(
+                                        NormNumRefusal::UnsupportedInstance(head_name.clone()),
+                                    ));
+                                }
                                 push_binary(&mut stack, op, a, b, depth);
                             }
-                            ("BEq.beq", [ty, _inst, a, b]) => {
-                                let op = match recognize_domain(ty) {
-                                    Some(NormNumDomain::Nat) => NormNumBinaryOp::NatBeq,
-                                    Some(NormNumDomain::Int) => NormNumBinaryOp::IntBeq,
-                                    Some(NormNumDomain::Bool) => NormNumBinaryOp::BoolBeq,
+                            ("BEq.beq", [ty, inst, a, b]) => {
+                                let Some(d) = recognize_domain(ty) else {
+                                    return Err(ParseError::Unsupported(
+                                        NormNumRefusal::UnsupportedDomain(head_name.clone()),
+                                    ));
+                                };
+                                let op = match d {
+                                    NormNumDomain::Nat => NormNumBinaryOp::NatBeq,
+                                    NormNumDomain::Int => NormNumBinaryOp::IntBeq,
+                                    NormNumDomain::Bool => NormNumBinaryOp::BoolBeq,
                                     _ => {
                                         return Err(ParseError::Unsupported(
                                             NormNumRefusal::UnsupportedDomain(head_name.clone()),
                                         ));
                                     }
                                 };
+                                if !is_canonical_beq_instance(inst, d) {
+                                    return Err(ParseError::Unsupported(
+                                        NormNumRefusal::UnsupportedInstance(head_name.clone()),
+                                    ));
+                                }
                                 push_binary(&mut stack, op, a, b, depth);
                             }
                             ("Eq", [ty, a, b]) => {
@@ -2025,70 +2115,107 @@ fn parse_expr(root: &Expr, meter: &mut Meter<'_>) -> Result<NormNumTerm, ParseEr
                                 };
                                 push_rel(&mut stack, op, a, b, depth);
                             }
-                            ("LE.le", [ty, _inst, a, b]) => {
-                                let op = match recognize_domain(ty) {
-                                    Some(NormNumDomain::Nat) => NormNumRelOp::NatLe,
-                                    Some(NormNumDomain::Int) => NormNumRelOp::IntLe,
-                                    Some(NormNumDomain::Rat) => NormNumRelOp::RatLe,
+                            ("LE.le", [ty, inst, a, b]) => {
+                                let (op, expected) = match recognize_domain(ty) {
+                                    Some(NormNumDomain::Nat) => (NormNumRelOp::NatLe, "instLENat"),
+                                    Some(NormNumDomain::Int) => {
+                                        (NormNumRelOp::IntLe, "Int.instLEInt")
+                                    }
+                                    Some(NormNumDomain::Rat) => (NormNumRelOp::RatLe, "Rat.instLE"),
                                     _ => {
                                         return Err(ParseError::Unsupported(
                                             NormNumRefusal::UnsupportedDomain(head_name.clone()),
                                         ));
                                     }
                                 };
+                                if !is_const_named(inst, expected) {
+                                    return Err(ParseError::Unsupported(
+                                        NormNumRefusal::UnsupportedInstance(head_name.clone()),
+                                    ));
+                                }
                                 push_rel(&mut stack, op, a, b, depth);
                             }
-                            ("LT.lt", [ty, _inst, a, b]) => {
-                                let op = match recognize_domain(ty) {
-                                    Some(NormNumDomain::Nat) => NormNumRelOp::NatLt,
-                                    Some(NormNumDomain::Int) => NormNumRelOp::IntLt,
-                                    Some(NormNumDomain::Rat) => NormNumRelOp::RatLt,
+                            ("LT.lt", [ty, inst, a, b]) => {
+                                let (op, expected) = match recognize_domain(ty) {
+                                    Some(NormNumDomain::Nat) => (NormNumRelOp::NatLt, "instLTNat"),
+                                    Some(NormNumDomain::Int) => {
+                                        (NormNumRelOp::IntLt, "Int.instLTInt")
+                                    }
+                                    Some(NormNumDomain::Rat) => (NormNumRelOp::RatLt, "Rat.instLT"),
                                     _ => {
                                         return Err(ParseError::Unsupported(
                                             NormNumRefusal::UnsupportedDomain(head_name.clone()),
                                         ));
                                     }
                                 };
+                                if !is_const_named(inst, expected) {
+                                    return Err(ParseError::Unsupported(
+                                        NormNumRefusal::UnsupportedInstance(head_name.clone()),
+                                    ));
+                                }
                                 push_rel(&mut stack, op, a, b, depth);
                             }
-                            ("GE.ge", [ty, _inst, a, b]) => {
-                                // `a ≥ b` is `b ≤ a`.
-                                let op = match recognize_domain(ty) {
-                                    Some(NormNumDomain::Nat) => NormNumRelOp::NatLe,
-                                    Some(NormNumDomain::Int) => NormNumRelOp::IntLe,
-                                    Some(NormNumDomain::Rat) => NormNumRelOp::RatLe,
+                            ("GE.ge", [ty, inst, a, b]) => {
+                                // `a ≥ b` is `b ≤ a` and carries the `LE` instance.
+                                let (op, expected) = match recognize_domain(ty) {
+                                    Some(NormNumDomain::Nat) => (NormNumRelOp::NatLe, "instLENat"),
+                                    Some(NormNumDomain::Int) => {
+                                        (NormNumRelOp::IntLe, "Int.instLEInt")
+                                    }
+                                    Some(NormNumDomain::Rat) => (NormNumRelOp::RatLe, "Rat.instLE"),
                                     _ => {
                                         return Err(ParseError::Unsupported(
                                             NormNumRefusal::UnsupportedDomain(head_name.clone()),
                                         ));
                                     }
                                 };
+                                if !is_const_named(inst, expected) {
+                                    return Err(ParseError::Unsupported(
+                                        NormNumRefusal::UnsupportedInstance(head_name.clone()),
+                                    ));
+                                }
                                 push_rel(&mut stack, op, b, a, depth);
                             }
-                            ("GT.gt", [ty, _inst, a, b]) => {
-                                // `a > b` is `b < a`.
-                                let op = match recognize_domain(ty) {
-                                    Some(NormNumDomain::Nat) => NormNumRelOp::NatLt,
-                                    Some(NormNumDomain::Int) => NormNumRelOp::IntLt,
-                                    Some(NormNumDomain::Rat) => NormNumRelOp::RatLt,
+                            ("GT.gt", [ty, inst, a, b]) => {
+                                // `a > b` is `b < a` and carries the `LT` instance.
+                                let (op, expected) = match recognize_domain(ty) {
+                                    Some(NormNumDomain::Nat) => (NormNumRelOp::NatLt, "instLTNat"),
+                                    Some(NormNumDomain::Int) => {
+                                        (NormNumRelOp::IntLt, "Int.instLTInt")
+                                    }
+                                    Some(NormNumDomain::Rat) => (NormNumRelOp::RatLt, "Rat.instLT"),
                                     _ => {
                                         return Err(ParseError::Unsupported(
                                             NormNumRefusal::UnsupportedDomain(head_name.clone()),
                                         ));
                                     }
                                 };
+                                if !is_const_named(inst, expected) {
+                                    return Err(ParseError::Unsupported(
+                                        NormNumRefusal::UnsupportedInstance(head_name.clone()),
+                                    ));
+                                }
                                 push_rel(&mut stack, op, b, a, depth);
                             }
-                            ("Dvd.dvd", [ty, _inst, a, b]) => {
-                                let op = match recognize_domain(ty) {
-                                    Some(NormNumDomain::Nat) => NormNumRelOp::NatDvd,
-                                    Some(NormNumDomain::Int) => NormNumRelOp::IntDvd,
+                            ("Dvd.dvd", [ty, inst, a, b]) => {
+                                let (op, expected) = match recognize_domain(ty) {
+                                    Some(NormNumDomain::Nat) => {
+                                        (NormNumRelOp::NatDvd, "Nat.instDvd")
+                                    }
+                                    Some(NormNumDomain::Int) => {
+                                        (NormNumRelOp::IntDvd, "Int.instDvd")
+                                    }
                                     _ => {
                                         return Err(ParseError::Unsupported(
                                             NormNumRefusal::UnsupportedDomain(head_name.clone()),
                                         ));
                                     }
                                 };
+                                if !is_const_named(inst, expected) {
+                                    return Err(ParseError::Unsupported(
+                                        NormNumRefusal::UnsupportedInstance(head_name.clone()),
+                                    ));
+                                }
                                 push_rel(&mut stack, op, a, b, depth);
                             }
                             _ => {
@@ -2226,6 +2353,121 @@ fn parse_expr(root: &Expr, meter: &mut Meter<'_>) -> Result<NormNumTerm, ParseEr
     Ok(out.pop().expect("non-empty expression produces one term"))
 }
 
+fn is_const_named(expr: &Expr, expected: &str) -> bool {
+    matches!(
+        unwrap_mdata(expr).node(),
+        ExprNode::Const { name, .. } if name.to_display_string() == expected
+    )
+}
+
+fn is_canonical_of_nat_instance(domain: NormNumDomain, lit: &Expr, inst: &Expr) -> bool {
+    let expected = match domain {
+        NormNumDomain::Nat => "instOfNatNat",
+        NormNumDomain::Int => "instOfNat",
+        NormNumDomain::Rat => "Rat.instOfNat",
+        NormNumDomain::Bool | NormNumDomain::Prop => return false,
+    };
+    let (head, args) = unwind_app(inst);
+    if !is_const_named(head, expected) {
+        return false;
+    }
+    let [inst_lit] = args.as_slice() else {
+        return false;
+    };
+    matches!(
+        (unwrap_mdata(lit).node(), unwrap_mdata(inst_lit).node()),
+        (
+            ExprNode::Lit {
+                literal: Literal::Nat(a)
+            },
+            ExprNode::Lit {
+                literal: Literal::Nat(b)
+            }
+        ) if a == b
+    )
+}
+
+fn is_canonical_hbin_instance(
+    inst: &Expr,
+    h_name: &str,
+    domain: NormNumDomain,
+    inner_name: &str,
+) -> bool {
+    let (head, args) = unwind_app(inst);
+    if !is_const_named(head, h_name) {
+        return false;
+    }
+    let [ty, inner] = args.as_slice() else {
+        return false;
+    };
+    recognize_domain(ty) == Some(domain) && is_const_named(inner, inner_name)
+}
+
+fn is_canonical_hpow_instance(
+    inst: &Expr,
+    base_domain: NormNumDomain,
+    exp_domain: NormNumDomain,
+) -> bool {
+    let (head, args) = unwind_app(inst);
+    if !is_const_named(head, "instHPow") {
+        return false;
+    }
+    let [ty_a, ty_b, inner] = args.as_slice() else {
+        return false;
+    };
+    if recognize_domain(ty_a) != Some(base_domain) || recognize_domain(ty_b) != Some(exp_domain) {
+        return false;
+    }
+    match (base_domain, exp_domain) {
+        (NormNumDomain::Nat, NormNumDomain::Nat) => {
+            let (i_head, i_args) = unwind_app(inner);
+            is_const_named(i_head, "instPowNat")
+                && matches!(
+                    i_args.as_slice(),
+                    [t, p]
+                        if recognize_domain(t) == Some(NormNumDomain::Nat)
+                            && is_const_named(p, "instNatPowNat")
+                )
+        }
+        (NormNumDomain::Int, NormNumDomain::Nat) => {
+            let (i_head, i_args) = unwind_app(inner);
+            is_const_named(i_head, "instPowNat")
+                && matches!(
+                    i_args.as_slice(),
+                    [t, p]
+                        if recognize_domain(t) == Some(NormNumDomain::Int)
+                            && is_const_named(p, "Int.instNatPow")
+                )
+        }
+        (NormNumDomain::Rat, NormNumDomain::Nat) => is_const_named(inner, "Rat.instPowNat"),
+        (NormNumDomain::Rat, NormNumDomain::Int) => is_const_named(inner, "Rat.instPowInt"),
+        _ => false,
+    }
+}
+
+fn is_canonical_beq_instance(inst: &Expr, domain: NormNumDomain) -> bool {
+    let (head, args) = unwind_app(inst);
+    if !is_const_named(head, "instBEqOfDecidableEq") {
+        return false;
+    }
+    let [ty, dec] = args.as_slice() else {
+        return false;
+    };
+    if recognize_domain(ty) != Some(domain) {
+        return false;
+    }
+    match domain {
+        NormNumDomain::Nat => {
+            is_const_named(dec, "instDecidableEqNat") || is_const_named(dec, "Nat.decEq")
+        }
+        NormNumDomain::Int => {
+            is_const_named(dec, "Int.instDecidableEq") || is_const_named(dec, "Int.decEq")
+        }
+        NormNumDomain::Bool => is_const_named(dec, "instDecidableEqBool"),
+        _ => false,
+    }
+}
+
 fn same_domain(t1: &Expr, t2: &Expr, t3: &Expr, head: &Name) -> Result<NormNumDomain, ParseError> {
     let d1 = recognize_domain(t1);
     let d2 = recognize_domain(t2);
@@ -2353,113 +2595,34 @@ fn synthesize_true_prop_proof(original: &Expr, term: &NormNumTerm) -> Option<Exp
     let orig = unwrap_mdata(original);
     let (_, args) = unwind_app(orig);
     match term {
-        NormNumTerm::Rel { op, .. } => match op {
-            NormNumRelOp::NatEq => {
-                let lhs = (*args.get(1)?).clone();
-                Some(eq_refl_u1(Expr::const_(name(&["Nat"]), Vec::new()), lhs))
-            }
-            NormNumRelOp::IntEq => {
-                let lhs = (*args.get(1)?).clone();
-                Some(eq_refl_u1(Expr::const_(name(&["Int"]), Vec::new()), lhs))
-            }
-            NormNumRelOp::BoolEq => {
-                let lhs = (*args.get(1)?).clone();
-                Some(eq_refl_u1(Expr::const_(name(&["Bool"]), Vec::new()), lhs))
-            }
-            NormNumRelOp::NatLe => {
-                let (a, b) = binary_rel_operands(orig)?;
-                let dec = app2(Expr::const_(name(&["Nat", "decLe"]), Vec::new()), a, b);
-                Some(of_decide_eq_true(orig.clone(), dec))
-            }
-            NormNumRelOp::NatLt => {
-                let (a, b) = binary_rel_operands(orig)?;
-                let dec = app2(Expr::const_(name(&["Nat", "decLt"]), Vec::new()), a, b);
-                Some(of_decide_eq_true(orig.clone(), dec))
-            }
-            NormNumRelOp::IntLe => {
-                let (a, b) = binary_rel_operands(orig)?;
-                let dec = app2(Expr::const_(name(&["Int", "decLe"]), Vec::new()), a, b);
-                Some(of_decide_eq_true(orig.clone(), dec))
-            }
-            NormNumRelOp::IntLt => {
-                let (a, b) = binary_rel_operands(orig)?;
-                let dec = app2(Expr::const_(name(&["Int", "decLt"]), Vec::new()), a, b);
-                Some(of_decide_eq_true(orig.clone(), dec))
-            }
-            NormNumRelOp::NatNe => {
-                let a = (*args.get(1)?).clone();
-                let b = (*args.get(2)?).clone();
-                let eq_prop = app3(
-                    Expr::const_(name(&["Eq"]), vec![level_one()]),
-                    Expr::const_(name(&["Nat"]), Vec::new()),
-                    a.clone(),
-                    b.clone(),
-                );
-                let dec_eq = app2(Expr::const_(name(&["Nat", "decEq"]), Vec::new()), a, b);
-                let dec_not = app2(
-                    Expr::const_(name(&["instDecidableNot"]), Vec::new()),
-                    eq_prop,
-                    dec_eq,
-                );
-                Some(of_decide_eq_true(orig.clone(), dec_not))
-            }
-            NormNumRelOp::IntNe => {
-                let a = (*args.get(1)?).clone();
-                let b = (*args.get(2)?).clone();
-                let eq_prop = app3(
-                    Expr::const_(name(&["Eq"]), vec![level_one()]),
-                    Expr::const_(name(&["Int"]), Vec::new()),
-                    a.clone(),
-                    b.clone(),
-                );
-                let dec_eq = app2(Expr::const_(name(&["Int", "decEq"]), Vec::new()), a, b);
-                let dec_not = app2(
-                    Expr::const_(name(&["instDecidableNot"]), Vec::new()),
-                    eq_prop,
-                    dec_eq,
-                );
-                Some(of_decide_eq_true(orig.clone(), dec_not))
-            }
-            NormNumRelOp::BoolNe => {
-                let a = (*args.get(1)?).clone();
-                let b = (*args.get(2)?).clone();
-                let eq_prop = app3(
-                    Expr::const_(name(&["Eq"]), vec![level_one()]),
-                    Expr::const_(name(&["Bool"]), Vec::new()),
-                    a.clone(),
-                    b.clone(),
-                );
-                let dec_eq = app2(
-                    Expr::const_(name(&["instDecidableEqBool"]), Vec::new()),
-                    a,
-                    b,
-                );
-                let dec_not = app2(
-                    Expr::const_(name(&["instDecidableNot"]), Vec::new()),
-                    eq_prop,
-                    dec_eq,
-                );
-                Some(of_decide_eq_true(orig.clone(), dec_not))
-            }
-            NormNumRelOp::NatDvd
-            | NormNumRelOp::IntDvd
-            | NormNumRelOp::RatEq
-            | NormNumRelOp::RatNe
-            | NormNumRelOp::RatLe
-            | NormNumRelOp::RatLt => None,
-        },
-        NormNumTerm::Unary {
-            op: NormNumUnaryOp::PropNot,
-            arg,
+        NormNumTerm::Rel {
+            op: NormNumRelOp::NatEq,
+            ..
         } => {
-            let inner = (*args.first()?).clone();
-            let inner_dec = decidable_instance_for_rel(&inner, arg)?;
-            let dec_not = app2(
-                Expr::const_(name(&["instDecidableNot"]), Vec::new()),
-                inner,
-                inner_dec,
-            );
-            Some(of_decide_eq_true(orig.clone(), dec_not))
+            let lhs = (*args.get(1)?).clone();
+            Some(eq_refl_u1(Expr::const_(name(&["Nat"]), Vec::new()), lhs))
+        }
+        NormNumTerm::Rel {
+            op: NormNumRelOp::IntEq,
+            ..
+        } => {
+            let lhs = (*args.get(1)?).clone();
+            Some(eq_refl_u1(Expr::const_(name(&["Int"]), Vec::new()), lhs))
+        }
+        NormNumTerm::Rel {
+            op: NormNumRelOp::BoolEq,
+            ..
+        } => {
+            let lhs = (*args.get(1)?).clone();
+            Some(eq_refl_u1(Expr::const_(name(&["Bool"]), Vec::new()), lhs))
+        }
+        NormNumTerm::Rel { .. }
+        | NormNumTerm::Unary {
+            op: NormNumUnaryOp::PropNot,
+            ..
+        } => {
+            let dec = decidable_instance_for_prop(orig, term)?;
+            Some(of_decide_eq_true(orig.clone(), dec))
         }
         _ => None,
     }
@@ -2478,62 +2641,129 @@ fn binary_rel_operands(orig: &Expr) -> Option<(Expr, Expr)> {
     }
 }
 
-fn decidable_instance_for_rel(orig: &Expr, term: &NormNumTerm) -> Option<Expr> {
-    let orig = unwrap_mdata(orig);
-    let (_, args) = unwind_app(orig);
-    let NormNumTerm::Rel { op, .. } = term else {
+fn decidable_instance_for_prop(orig: &Expr, term: &NormNumTerm) -> Option<Expr> {
+    let mut cur_orig = unwrap_mdata(orig);
+    let mut cur_term = term;
+    let mut not_inners: Vec<Expr> = Vec::new();
+
+    while let NormNumTerm::Unary {
+        op: NormNumUnaryOp::PropNot,
+        arg,
+    } = cur_term
+    {
+        let (_, args) = unwind_app(cur_orig);
+        let [inner] = args.as_slice() else {
+            return None;
+        };
+        not_inners.push((*inner).clone());
+        cur_orig = unwrap_mdata(inner);
+        cur_term = arg;
+    }
+
+    let (_, args) = unwind_app(cur_orig);
+    let NormNumTerm::Rel { op, .. } = cur_term else {
         return None;
     };
-    match op {
-        NormNumRelOp::NatEq => Some(app2(
+    let mut dec = match op {
+        NormNumRelOp::NatEq => app2(
             Expr::const_(name(&["Nat", "decEq"]), Vec::new()),
             (*args.get(1)?).clone(),
             (*args.get(2)?).clone(),
-        )),
-        NormNumRelOp::IntEq => Some(app2(
+        ),
+        NormNumRelOp::IntEq => app2(
             Expr::const_(name(&["Int", "decEq"]), Vec::new()),
             (*args.get(1)?).clone(),
             (*args.get(2)?).clone(),
-        )),
-        NormNumRelOp::BoolEq => Some(app2(
+        ),
+        NormNumRelOp::BoolEq => app2(
             Expr::const_(name(&["instDecidableEqBool"]), Vec::new()),
             (*args.get(1)?).clone(),
             (*args.get(2)?).clone(),
-        )),
-        NormNumRelOp::NatLe => {
-            let (a, b) = binary_rel_operands(orig)?;
-            Some(app2(
-                Expr::const_(name(&["Nat", "decLe"]), Vec::new()),
+        ),
+        NormNumRelOp::NatNe => {
+            let a = (*args.get(1)?).clone();
+            let b = (*args.get(2)?).clone();
+            let eq_prop = app3(
+                Expr::const_(name(&["Eq"]), vec![level_one()]),
+                Expr::const_(name(&["Nat"]), Vec::new()),
+                a.clone(),
+                b.clone(),
+            );
+            let dec_eq = app2(Expr::const_(name(&["Nat", "decEq"]), Vec::new()), a, b);
+            app2(
+                Expr::const_(name(&["instDecidableNot"]), Vec::new()),
+                eq_prop,
+                dec_eq,
+            )
+        }
+        NormNumRelOp::IntNe => {
+            let a = (*args.get(1)?).clone();
+            let b = (*args.get(2)?).clone();
+            let eq_prop = app3(
+                Expr::const_(name(&["Eq"]), vec![level_one()]),
+                Expr::const_(name(&["Int"]), Vec::new()),
+                a.clone(),
+                b.clone(),
+            );
+            let dec_eq = app2(Expr::const_(name(&["Int", "decEq"]), Vec::new()), a, b);
+            app2(
+                Expr::const_(name(&["instDecidableNot"]), Vec::new()),
+                eq_prop,
+                dec_eq,
+            )
+        }
+        NormNumRelOp::BoolNe => {
+            let a = (*args.get(1)?).clone();
+            let b = (*args.get(2)?).clone();
+            let eq_prop = app3(
+                Expr::const_(name(&["Eq"]), vec![level_one()]),
+                Expr::const_(name(&["Bool"]), Vec::new()),
+                a.clone(),
+                b.clone(),
+            );
+            let dec_eq = app2(
+                Expr::const_(name(&["instDecidableEqBool"]), Vec::new()),
                 a,
                 b,
-            ))
+            );
+            app2(
+                Expr::const_(name(&["instDecidableNot"]), Vec::new()),
+                eq_prop,
+                dec_eq,
+            )
+        }
+        NormNumRelOp::NatLe => {
+            let (a, b) = binary_rel_operands(cur_orig)?;
+            app2(Expr::const_(name(&["Nat", "decLe"]), Vec::new()), a, b)
         }
         NormNumRelOp::NatLt => {
-            let (a, b) = binary_rel_operands(orig)?;
-            Some(app2(
-                Expr::const_(name(&["Nat", "decLt"]), Vec::new()),
-                a,
-                b,
-            ))
+            let (a, b) = binary_rel_operands(cur_orig)?;
+            app2(Expr::const_(name(&["Nat", "decLt"]), Vec::new()), a, b)
         }
         NormNumRelOp::IntLe => {
-            let (a, b) = binary_rel_operands(orig)?;
-            Some(app2(
-                Expr::const_(name(&["Int", "decLe"]), Vec::new()),
-                a,
-                b,
-            ))
+            let (a, b) = binary_rel_operands(cur_orig)?;
+            app2(Expr::const_(name(&["Int", "decLe"]), Vec::new()), a, b)
         }
         NormNumRelOp::IntLt => {
-            let (a, b) = binary_rel_operands(orig)?;
-            Some(app2(
-                Expr::const_(name(&["Int", "decLt"]), Vec::new()),
-                a,
-                b,
-            ))
+            let (a, b) = binary_rel_operands(cur_orig)?;
+            app2(Expr::const_(name(&["Int", "decLt"]), Vec::new()), a, b)
         }
-        _ => None,
+        NormNumRelOp::NatDvd
+        | NormNumRelOp::IntDvd
+        | NormNumRelOp::RatEq
+        | NormNumRelOp::RatNe
+        | NormNumRelOp::RatLe
+        | NormNumRelOp::RatLt => return None,
+    };
+
+    for inner in not_inners.into_iter().rev() {
+        dec = app2(
+            Expr::const_(name(&["instDecidableNot"]), Vec::new()),
+            inner,
+            dec,
+        );
     }
+    Some(dec)
 }
 
 /// Render a [`NormNumTerm`] back into a canonical Lean `Expr` (iterative).
@@ -2622,7 +2852,26 @@ pub fn term_to_expr(root: &NormNumTerm) -> Expr {
                     NormNumBinaryOp::RatPowInt => name(&["Rat", "zpow"]),
                     NormNumBinaryOp::BoolAnd => name(&["Bool", "and"]),
                     NormNumBinaryOp::BoolOr => name(&["Bool", "or"]),
-                    NormNumBinaryOp::BoolBeq => name(&["Bool", "beq"]),
+                    NormNumBinaryOp::BoolBeq => {
+                        let bool_ty = Expr::const_(name(&["Bool"]), Vec::new());
+                        let inst = app2(
+                            Expr::const_(name(&["instBEqOfDecidableEq"]), vec![Level::zero()]),
+                            bool_ty.clone(),
+                            Expr::const_(name(&["instDecidableEqBool"]), Vec::new()),
+                        );
+                        out.push(app(
+                            app(
+                                app2(
+                                    Expr::const_(name(&["BEq", "beq"]), vec![Level::zero()]),
+                                    bool_ty,
+                                    inst,
+                                ),
+                                a,
+                            ),
+                            b,
+                        ));
+                        continue;
+                    }
                 };
                 out.push(app2(Expr::const_(head, Vec::new()), a, b));
             }

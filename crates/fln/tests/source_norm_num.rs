@@ -163,6 +163,39 @@ fn ne_prop(ty: &[&str], lhs: Expr, rhs: Expr) -> Expr {
     app3(Expr::const_(n(&["Ne"]), vec![l1()]), c(ty), lhs, rhs)
 }
 
+fn of_nat_expr(ty: &[&str], v: u64) -> Expr {
+    let inst_head = match ty {
+        ["Nat"] => c(&["instOfNatNat"]),
+        ["Int"] => c(&["instOfNat"]),
+        other => panic!("unsupported domain for of_nat_expr: {other:?}"),
+    };
+    app3(
+        Expr::const_(n(&["OfNat", "ofNat"]), vec![Level::zero()]),
+        c(ty),
+        nat(v),
+        app(inst_head, nat(v)),
+    )
+}
+
+fn bool_beq(a: Expr, b: Expr) -> Expr {
+    let inst = app2(
+        Expr::const_(n(&["instBEqOfDecidableEq"]), vec![Level::zero()]),
+        c(&["Bool"]),
+        c(&["instDecidableEqBool"]),
+    );
+    app(
+        app(
+            app2(
+                Expr::const_(n(&["BEq", "beq"]), vec![Level::zero()]),
+                c(&["Bool"]),
+                inst,
+            ),
+            a,
+        ),
+        b,
+    )
+}
+
 fn load_pinned_closure(lib: &Path, roots: &[&str]) -> Environment {
     let mut visited = BTreeSet::new();
     let mut order = Vec::new();
@@ -303,6 +336,54 @@ fn norm_num_synthesized_proofs_cross_both_k1_and_independent_checker_and_reject_
             app2(c(&["Int", "mul"]), int_neg(12), int_neg(13)),
             int_neg(156),
         ),
+        (
+            "hadd_nat_canonical_typeclass",
+            &["Nat"],
+            app(
+                app(
+                    app(
+                        app(
+                            app(
+                                app(
+                                    Expr::const_(
+                                        n(&["HAdd", "hAdd"]),
+                                        vec![Level::zero(), Level::zero(), Level::zero()],
+                                    ),
+                                    c(&["Nat"]),
+                                ),
+                                c(&["Nat"]),
+                            ),
+                            c(&["Nat"]),
+                        ),
+                        app2(
+                            Expr::const_(n(&["instHAdd"]), vec![Level::zero()]),
+                            c(&["Nat"]),
+                            c(&["instAddNat"]),
+                        ),
+                    ),
+                    of_nat_expr(&["Nat"], 19),
+                ),
+                of_nat_expr(&["Nat"], 23),
+            ),
+            nat(41),
+        ),
+        (
+            "neg_of_nat_int_canonical_typeclass",
+            &["Int"],
+            app3(
+                Expr::const_(n(&["Neg", "neg"]), vec![Level::zero()]),
+                c(&["Int"]),
+                c(&["Int", "instNegInt"]),
+                of_nat_expr(&["Int"], 9),
+            ),
+            int_pos(9),
+        ),
+        (
+            "bool_beq_canonical_typeclass",
+            &["Bool"],
+            bool_beq(c(&["Bool", "true"]), c(&["Bool", "false"])),
+            c(&["Bool", "true"]),
+        ),
     ];
 
     for (idx, (label, ty, expr, forged_rhs)) in value_cases.into_iter().enumerate() {
@@ -390,6 +471,103 @@ fn norm_num_synthesized_proofs_cross_both_k1_and_independent_checker_and_reject_
             "not_nat_eq",
             app(c(&["Not"]), eq_prop(&["Nat"], nat(2), nat(3))),
             app(c(&["Not"]), eq_prop(&["Nat"], nat(2), nat(2))),
+        ),
+        (
+            "ge_nat_canonical_typeclass",
+            app(
+                app(
+                    app2(
+                        Expr::const_(n(&["GE", "ge"]), vec![Level::zero()]),
+                        c(&["Nat"]),
+                        c(&["instLENat"]),
+                    ),
+                    nat(10),
+                ),
+                nat(3),
+            ),
+            app(
+                app(
+                    app2(
+                        Expr::const_(n(&["GE", "ge"]), vec![Level::zero()]),
+                        c(&["Nat"]),
+                        c(&["instLENat"]),
+                    ),
+                    nat(3),
+                ),
+                nat(10),
+            ),
+        ),
+        (
+            "gt_int_canonical_typeclass",
+            app(
+                app(
+                    app2(
+                        Expr::const_(n(&["GT", "gt"]), vec![Level::zero()]),
+                        c(&["Int"]),
+                        c(&["Int", "instLTInt"]),
+                    ),
+                    int_pos(3),
+                ),
+                int_neg(7),
+            ),
+            app(
+                app(
+                    app2(
+                        Expr::const_(n(&["GT", "gt"]), vec![Level::zero()]),
+                        c(&["Int"]),
+                        c(&["Int", "instLTInt"]),
+                    ),
+                    int_neg(7),
+                ),
+                int_pos(3),
+            ),
+        ),
+        (
+            "double_not_nat_eq",
+            app(
+                c(&["Not"]),
+                app(c(&["Not"]), eq_prop(&["Nat"], nat(2), nat(2))),
+            ),
+            app(
+                c(&["Not"]),
+                app(c(&["Not"]), eq_prop(&["Nat"], nat(2), nat(3))),
+            ),
+        ),
+        (
+            "not_nat_ne",
+            app(c(&["Not"]), ne_prop(&["Nat"], nat(7), nat(7))),
+            app(c(&["Not"]), ne_prop(&["Nat"], nat(7), nat(8))),
+        ),
+        (
+            "not_ge_nat_canonical_typeclass",
+            app(
+                c(&["Not"]),
+                app(
+                    app(
+                        app2(
+                            Expr::const_(n(&["GE", "ge"]), vec![Level::zero()]),
+                            c(&["Nat"]),
+                            c(&["instLENat"]),
+                        ),
+                        nat(3),
+                    ),
+                    nat(10),
+                ),
+            ),
+            app(
+                c(&["Not"]),
+                app(
+                    app(
+                        app2(
+                            Expr::const_(n(&["GE", "ge"]), vec![Level::zero()]),
+                            c(&["Nat"]),
+                            c(&["instLENat"]),
+                        ),
+                        nat(10),
+                    ),
+                    nat(3),
+                ),
+            ),
         ),
     ];
 

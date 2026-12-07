@@ -24,7 +24,7 @@ Tracking: open W7 owner `fln-h1k`; census reconciliation and out-of-line
   `8af4c7d388445542384b95cbc68e2be10a14231de8249ad60c0fd5f15f7c0bca`
   (4 dependencies: `fln-bignum`, `fln-core`, `fln-elab`, `fln-env`; zero
   dependencies on `fln-kernel`, `fln-checker`, or `fln-admission`).
-- Production Rust sources (321 items/modules across 8 files; 3 test-only files
+- Production Rust sources (326 items/modules across 8 files; 3 test-only files
   under `#![cfg(test)]`):
   - `crates/fln-anvil/src/lib.rs`:
     `0bc76cde374d83fa0fee1690857a7bf8b256cd29c398373ac8401443e87627dd`
@@ -32,7 +32,7 @@ Tracking: open W7 owner `fln-h1k`; census reconciliation and out-of-line
     `Grind*`/`Portfolio*` data types + `norm_num`/`omega` module roots; zero
     certificate joins).
   - `crates/fln-anvil/src/norm_num.rs`:
-    `29aea4c7165456af5ece2786b77629c2cef76a4961071d00815ba942751bb561`
+    `605c8c05618fb83740df7c4aea34e66159b8eba379b4386cd90f90aed5cd5857`
     (metered arbitrary-precision `Nat`/`Int`/`Rat`/`Bool`/`Prop` normalizer +
     canonical `Expr` recognizer + `Init.Prelude` proof candidate synthesizer;
     producer only).

@@ -17,9 +17,46 @@ fn c_u1(parts: &[&str]) -> Expr {
 
 fn hbin(op: &[&str], ty: &[&str], a: Expr, b: Expr) -> Expr {
     let t = c(ty);
+    let (h_inst, inner) = match (op, ty) {
+        (["HAdd", "hAdd"], ["Nat"]) => ("instHAdd", c(&["instAddNat"])),
+        (["HAdd", "hAdd"], ["Int"]) => ("instHAdd", c(&["Int", "instAdd"])),
+        (["HAdd", "hAdd"], ["Rat"]) => ("instHAdd", c(&["Rat", "instAdd"])),
+        (["HSub", "hSub"], ["Nat"]) => ("instHSub", c(&["instSubNat"])),
+        (["HSub", "hSub"], ["Int"]) => ("instHSub", c(&["Int", "instSub"])),
+        (["HSub", "hSub"], ["Rat"]) => ("instHSub", c(&["Rat", "instSub"])),
+        (["HMul", "hMul"], ["Nat"]) => ("instHMul", c(&["instMulNat"])),
+        (["HMul", "hMul"], ["Int"]) => ("instHMul", c(&["Int", "instMul"])),
+        (["HMul", "hMul"], ["Rat"]) => ("instHMul", c(&["Rat", "instMul"])),
+        (["HDiv", "hDiv"], ["Nat"]) => ("instHDiv", c(&["Nat", "instDiv"])),
+        (["HDiv", "hDiv"], ["Int"]) => ("instHDiv", c(&["Int", "instDiv"])),
+        (["HDiv", "hDiv"], ["Rat"]) => ("instHDiv", c(&["Rat", "instDiv"])),
+        (["HMod", "hMod"], ["Nat"]) => ("instHMod", c(&["Nat", "instMod"])),
+        (["HMod", "hMod"], ["Int"]) => ("instHMod", c(&["Int", "instMod"])),
+        other => panic!("unsupported canonical hbin helper combo: {other:?}"),
+    };
+    let inst = app2(
+        Expr::const_(name(&[h_inst]), vec![Level::zero()]),
+        t.clone(),
+        inner,
+    );
     app(
         app(
-            app(app(app(app(c(op), t.clone()), t.clone()), t), c(&["inst"])),
+            app(
+                app(
+                    app(
+                        app(
+                            Expr::const_(
+                                name(op),
+                                vec![Level::zero(), Level::zero(), Level::zero()],
+                            ),
+                            t.clone(),
+                        ),
+                        t.clone(),
+                    ),
+                    t,
+                ),
+                inst,
+            ),
             a,
         ),
         b,
@@ -27,7 +64,18 @@ fn hbin(op: &[&str], ty: &[&str], a: Expr, b: Expr) -> Expr {
 }
 
 fn of_nat(ty: &[&str], n: u64) -> Expr {
-    app3(c(&["OfNat", "ofNat"]), c(ty), nat_lit(n), c(&["inst"]))
+    let inst_head = match ty {
+        ["Nat"] => c(&["instOfNatNat"]),
+        ["Int"] => c(&["instOfNat"]),
+        ["Rat"] => c(&["Rat", "instOfNat"]),
+        other => panic!("unsupported canonical of_nat domain: {other:?}"),
+    };
+    app3(
+        Expr::const_(name(&["OfNat", "ofNat"]), vec![Level::zero()]),
+        c(ty),
+        nat_lit(n),
+        app(inst_head, nat_lit(n)),
+    )
 }
 
 fn eq_expr(ty: &[&str], a: Expr, b: Expr) -> Expr {
@@ -39,7 +87,24 @@ fn ne_expr(ty: &[&str], a: Expr, b: Expr) -> Expr {
 }
 
 fn rel4(op: &[&str], ty: &[&str], a: Expr, b: Expr) -> Expr {
-    app(app(app2(c(op), c(ty), c(&["inst"])), a), b)
+    let inst = match (op, ty) {
+        (["LE", "le"] | ["GE", "ge"], ["Nat"]) => c(&["instLENat"]),
+        (["LE", "le"] | ["GE", "ge"], ["Int"]) => c(&["Int", "instLEInt"]),
+        (["LE", "le"] | ["GE", "ge"], ["Rat"]) => c(&["Rat", "instLE"]),
+        (["LT", "lt"] | ["GT", "gt"], ["Nat"]) => c(&["instLTNat"]),
+        (["LT", "lt"] | ["GT", "gt"], ["Int"]) => c(&["Int", "instLTInt"]),
+        (["LT", "lt"] | ["GT", "gt"], ["Rat"]) => c(&["Rat", "instLT"]),
+        (["Dvd", "dvd"], ["Nat"]) => c(&["Nat", "instDvd"]),
+        (["Dvd", "dvd"], ["Int"]) => c(&["Int", "instDvd"]),
+        other => panic!("unsupported canonical rel4 helper combo: {other:?}"),
+    };
+    app(
+        app(
+            app2(Expr::const_(name(op), vec![Level::zero()]), c(ty), inst),
+            a,
+        ),
+        b,
+    )
 }
 
 fn expect_normalized(expr: &Expr) -> NormNumReport {
@@ -237,6 +302,28 @@ fn nat_int_rat_and_relation_happy_paths_and_edge_semantics() {
         expect_normalized(&app(c(&["Not"]), eq_expr(&["Nat"], nat_lit(2), nat_lit(3)))).value,
         NormNumValue::Prop(true)
     );
+
+    // Nested Not and Not (Ne ...) must synthesize Init.Prelude proof terms.
+    let double_not = app(
+        c(&["Not"]),
+        app(c(&["Not"]), eq_expr(&["Nat"], nat_lit(2), nat_lit(2))),
+    );
+    let double_not_rep = expect_normalized(&double_not);
+    assert_eq!(double_not_rep.value, NormNumValue::Prop(true));
+    assert!(double_not_rep.proof.is_some());
+
+    let not_ne = app(c(&["Not"]), ne_expr(&["Nat"], nat_lit(7), nat_lit(7)));
+    let not_ne_rep = expect_normalized(&not_ne);
+    assert_eq!(not_ne_rep.value, NormNumValue::Prop(true));
+    assert!(not_ne_rep.proof.is_some());
+
+    let not_ge = app(
+        c(&["Not"]),
+        rel4(&["GE", "ge"], &["Nat"], nat_lit(3), nat_lit(10)),
+    );
+    let not_ge_rep = expect_normalized(&not_ge);
+    assert_eq!(not_ge_rep.value, NormNumValue::Prop(true));
+    assert!(not_ge_rep.proof.is_some());
 }
 
 #[test]
@@ -319,6 +406,93 @@ fn arithmetic_refusal_matrix_declines_every_unsupported_family() {
                 app(c(&["Int", "negSucc"]), nat_lit(0)),
             ),
             NormNumRefusal::UnsupportedExponentDomain,
+        ),
+        (
+            "spoofed_hadd_instance",
+            app(
+                app(
+                    app(
+                        app(
+                            app(app(c(&["HAdd", "hAdd"]), c(&["Nat"])), c(&["Nat"])),
+                            c(&["Nat"]),
+                        ),
+                        c(&["Evil", "instHAddNat"]),
+                    ),
+                    nat_lit(2),
+                ),
+                nat_lit(3),
+            ),
+            NormNumRefusal::UnsupportedInstance(name(&["HAdd", "hAdd"])),
+        ),
+        (
+            "mismatched_of_nat_instance_literal",
+            app3(
+                c(&["OfNat", "ofNat"]),
+                c(&["Nat"]),
+                nat_lit(5),
+                app(c(&["instOfNatNat"]), nat_lit(6)),
+            ),
+            NormNumRefusal::UnsupportedInstance(name(&["OfNat", "ofNat"])),
+        ),
+        (
+            "spoofed_neg_instance",
+            app3(
+                c(&["Neg", "neg"]),
+                c(&["Int"]),
+                c(&["Evil", "instNeg"]),
+                app(c(&["Int", "ofNat"]), nat_lit(3)),
+            ),
+            NormNumRefusal::UnsupportedInstance(name(&["Neg", "neg"])),
+        ),
+        (
+            "spoofed_hpow_instance",
+            app(
+                app(
+                    app(
+                        app(
+                            app(app(c(&["HPow", "hPow"]), c(&["Nat"])), c(&["Nat"])),
+                            c(&["Nat"]),
+                        ),
+                        c(&["Evil", "instHPow"]),
+                    ),
+                    nat_lit(2),
+                ),
+                nat_lit(3),
+            ),
+            NormNumRefusal::UnsupportedInstance(name(&["HPow", "hPow"])),
+        ),
+        (
+            "spoofed_beq_instance",
+            app(
+                app(
+                    app2(c(&["BEq", "beq"]), c(&["Bool"]), c(&["Evil", "instBEq"])),
+                    c(&["Bool", "true"]),
+                ),
+                c(&["Bool", "false"]),
+            ),
+            NormNumRefusal::UnsupportedInstance(name(&["BEq", "beq"])),
+        ),
+        (
+            "spoofed_le_instance",
+            app(
+                app(
+                    app2(c(&["LE", "le"]), c(&["Nat"]), c(&["Evil", "instLE"])),
+                    nat_lit(1),
+                ),
+                nat_lit(2),
+            ),
+            NormNumRefusal::UnsupportedInstance(name(&["LE", "le"])),
+        ),
+        (
+            "spoofed_dvd_instance",
+            app(
+                app(
+                    app2(c(&["Dvd", "dvd"]), c(&["Nat"]), c(&["Evil", "instDvd"])),
+                    nat_lit(2),
+                ),
+                nat_lit(4),
+            ),
+            NormNumRefusal::UnsupportedInstance(name(&["Dvd", "dvd"])),
         ),
     ];
 
@@ -706,4 +880,370 @@ fn deterministic_across_1_8_32_threads() {
     let r32 = run_with_threads(32);
     assert_eq!(r1, r8);
     assert_eq!(r1, r32);
+}
+
+#[test]
+fn term_to_expr_round_trips_every_operator_through_parse_and_evaluate() {
+    let n2 = NormNumTerm::NatLit(BigNat::from_u64(2));
+    let n5 = NormNumTerm::NatLit(BigNat::from_u64(5));
+    let i_neg7 = NormNumTerm::IntLit(BigInt::from_i64(-7));
+    let i_pos3 = NormNumTerm::IntLit(BigInt::from_i64(3));
+    let r_half = NormNumTerm::RatLit(
+        BigRat::from_canonical(BigInt::from_i64(1), BigNat::from_u64(2)).unwrap(),
+    );
+    let r_neg3 = NormNumTerm::RatLit(
+        BigRat::from_canonical(BigInt::from_i64(-3), BigNat::from_u64(2)).unwrap(),
+    );
+    let bt = NormNumTerm::BoolLit(true);
+    let bf = NormNumTerm::BoolLit(false);
+
+    let eq_prop = NormNumTerm::Rel {
+        op: NormNumRelOp::NatEq,
+        lhs: Box::new(n2.clone()),
+        rhs: Box::new(n5.clone()),
+    };
+
+    let all_terms: Vec<NormNumTerm> = vec![
+        // All 10 unary ops
+        NormNumTerm::Unary {
+            op: NormNumUnaryOp::NatSucc,
+            arg: Box::new(n5.clone()),
+        },
+        NormNumTerm::Unary {
+            op: NormNumUnaryOp::IntOfNat,
+            arg: Box::new(n5.clone()),
+        },
+        NormNumTerm::Unary {
+            op: NormNumUnaryOp::IntNegSucc,
+            arg: Box::new(n5.clone()),
+        },
+        NormNumTerm::Unary {
+            op: NormNumUnaryOp::IntNeg,
+            arg: Box::new(i_neg7.clone()),
+        },
+        NormNumTerm::Unary {
+            op: NormNumUnaryOp::IntNatAbs,
+            arg: Box::new(i_neg7.clone()),
+        },
+        NormNumTerm::Unary {
+            op: NormNumUnaryOp::RatOfInt,
+            arg: Box::new(i_neg7.clone()),
+        },
+        NormNumTerm::Unary {
+            op: NormNumUnaryOp::RatNeg,
+            arg: Box::new(r_half.clone()),
+        },
+        NormNumTerm::Unary {
+            op: NormNumUnaryOp::RatInv,
+            arg: Box::new(r_neg3.clone()),
+        },
+        NormNumTerm::Unary {
+            op: NormNumUnaryOp::BoolNot,
+            arg: Box::new(bt.clone()),
+        },
+        NormNumTerm::Unary {
+            op: NormNumUnaryOp::PropNot,
+            arg: Box::new(eq_prop),
+        },
+        // All 34 binary ops
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::NatAdd,
+            lhs: Box::new(n5.clone()),
+            rhs: Box::new(n2.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::NatSub,
+            lhs: Box::new(n5.clone()),
+            rhs: Box::new(n2.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::NatMul,
+            lhs: Box::new(n5.clone()),
+            rhs: Box::new(n2.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::NatDiv,
+            lhs: Box::new(n5.clone()),
+            rhs: Box::new(n2.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::NatMod,
+            lhs: Box::new(n5.clone()),
+            rhs: Box::new(n2.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::NatPow,
+            lhs: Box::new(n5.clone()),
+            rhs: Box::new(n2.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::NatGcd,
+            lhs: Box::new(n5.clone()),
+            rhs: Box::new(n2.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::NatMin,
+            lhs: Box::new(n5.clone()),
+            rhs: Box::new(n2.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::NatMax,
+            lhs: Box::new(n5.clone()),
+            rhs: Box::new(n2.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::NatBeq,
+            lhs: Box::new(n5.clone()),
+            rhs: Box::new(n2.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::NatBle,
+            lhs: Box::new(n5.clone()),
+            rhs: Box::new(n2.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::IntAdd,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::IntSub,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::IntMul,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::IntTdiv,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::IntTmod,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::IntEdiv,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::IntEmod,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::IntFdiv,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::IntFmod,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::IntPow,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(n2.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::IntGcd,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::IntBeq,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::IntBle,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::RatDivInt,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::RatAdd,
+            lhs: Box::new(r_half.clone()),
+            rhs: Box::new(r_neg3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::RatSub,
+            lhs: Box::new(r_half.clone()),
+            rhs: Box::new(r_neg3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::RatMul,
+            lhs: Box::new(r_half.clone()),
+            rhs: Box::new(r_neg3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::RatDiv,
+            lhs: Box::new(r_half.clone()),
+            rhs: Box::new(r_neg3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::RatPowNat,
+            lhs: Box::new(r_half.clone()),
+            rhs: Box::new(n2.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::RatPowInt,
+            lhs: Box::new(r_half.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::BoolAnd,
+            lhs: Box::new(bt.clone()),
+            rhs: Box::new(bf.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::BoolOr,
+            lhs: Box::new(bt.clone()),
+            rhs: Box::new(bf.clone()),
+        },
+        NormNumTerm::Binary {
+            op: NormNumBinaryOp::BoolBeq,
+            lhs: Box::new(bt.clone()),
+            rhs: Box::new(bf.clone()),
+        },
+        // All 16 relation ops
+        NormNumTerm::Rel {
+            op: NormNumRelOp::NatEq,
+            lhs: Box::new(n5.clone()),
+            rhs: Box::new(n2.clone()),
+        },
+        NormNumTerm::Rel {
+            op: NormNumRelOp::NatNe,
+            lhs: Box::new(n5.clone()),
+            rhs: Box::new(n2.clone()),
+        },
+        NormNumTerm::Rel {
+            op: NormNumRelOp::NatLe,
+            lhs: Box::new(n5.clone()),
+            rhs: Box::new(n2.clone()),
+        },
+        NormNumTerm::Rel {
+            op: NormNumRelOp::NatLt,
+            lhs: Box::new(n5.clone()),
+            rhs: Box::new(n2.clone()),
+        },
+        NormNumTerm::Rel {
+            op: NormNumRelOp::NatDvd,
+            lhs: Box::new(n2.clone()),
+            rhs: Box::new(n5.clone()),
+        },
+        NormNumTerm::Rel {
+            op: NormNumRelOp::IntEq,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Rel {
+            op: NormNumRelOp::IntNe,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Rel {
+            op: NormNumRelOp::IntLe,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Rel {
+            op: NormNumRelOp::IntLt,
+            lhs: Box::new(i_neg7.clone()),
+            rhs: Box::new(i_pos3.clone()),
+        },
+        NormNumTerm::Rel {
+            op: NormNumRelOp::IntDvd,
+            lhs: Box::new(i_pos3.clone()),
+            rhs: Box::new(i_neg7.clone()),
+        },
+        NormNumTerm::Rel {
+            op: NormNumRelOp::RatEq,
+            lhs: Box::new(r_half.clone()),
+            rhs: Box::new(r_neg3.clone()),
+        },
+        NormNumTerm::Rel {
+            op: NormNumRelOp::RatNe,
+            lhs: Box::new(r_half.clone()),
+            rhs: Box::new(r_neg3.clone()),
+        },
+        NormNumTerm::Rel {
+            op: NormNumRelOp::RatLe,
+            lhs: Box::new(r_half.clone()),
+            rhs: Box::new(r_neg3.clone()),
+        },
+        NormNumTerm::Rel {
+            op: NormNumRelOp::RatLt,
+            lhs: Box::new(r_half.clone()),
+            rhs: Box::new(r_neg3.clone()),
+        },
+        NormNumTerm::Rel {
+            op: NormNumRelOp::BoolEq,
+            lhs: Box::new(bt.clone()),
+            rhs: Box::new(bf.clone()),
+        },
+        NormNumTerm::Rel {
+            op: NormNumRelOp::BoolNe,
+            lhs: Box::new(bt),
+            rhs: Box::new(bf),
+        },
+    ];
+    assert_eq!(all_terms.len(), 60);
+
+    for term in &all_terms {
+        let NormNumEvalOutcome::Normalized(direct) = evaluate_term(term, NormNumLimits::default())
+        else {
+            panic!("direct evaluate_term failed for {term:?}");
+        };
+        let rendered = term_to_expr(term);
+        let round_tripped = expect_normalized(&rendered);
+        assert_eq!(
+            round_tripped.value, direct.value,
+            "term_to_expr round-trip mismatch for {term:?}"
+        );
+    }
+}
+
+#[test]
+fn preflight_limb_bound_catches_exact_boundary_mul_and_pow() {
+    let tight = NormNumLimits {
+        max_limbs: 1,
+        ..NormNumLimits::default()
+    };
+    // 2^63 fits in 1 limb (64 bits, top bit set).
+    let pow63 = app2(c(&["Nat", "pow"]), nat_lit(2), nat_lit(63));
+    let NormNumEvalOutcome::Normalized(r63) = evaluate(&pow63, tight) else {
+        panic!("2^63 must fit inside max_limbs=1");
+    };
+    assert_eq!(r63.value, NormNumValue::Nat(BigNat::from_u64(1u64 << 63)));
+
+    // 2^64 requires 2 limbs (65 bits): pre-flight nat_pow bound must catch it.
+    let pow64 = app2(c(&["Nat", "pow"]), nat_lit(2), nat_lit(64));
+    assert!(matches!(
+        evaluate(&pow64, tight),
+        NormNumEvalOutcome::Inconclusive(NormNumInconclusive::ResourceLimit {
+            resource: NormNumResource::Limbs,
+            ..
+        })
+    ));
+
+    // (2^63) * (2^63) = 2^126 requires 2 limbs: pre-flight nat_mul bound must catch it.
+    let mul_overflow = app2(c(&["Nat", "mul"]), nat_lit(1u64 << 63), nat_lit(1u64 << 63));
+    assert!(matches!(
+        evaluate(&mul_overflow, tight),
+        NormNumEvalOutcome::Inconclusive(NormNumInconclusive::ResourceLimit {
+            resource: NormNumResource::Limbs,
+            ..
+        })
+    ));
 }
