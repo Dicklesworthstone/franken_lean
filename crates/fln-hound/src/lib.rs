@@ -14,10 +14,24 @@
 
 #![forbid(unsafe_code)]
 
+pub mod index;
+pub mod search;
+
 use std::fmt;
 
 use fln_core::expr::Expr;
 use fln_core::name::Name;
+
+pub use index::{
+    BloodhoundIndex, HoundError, HoundInconclusive, HoundLimits, IndexedDeclaration,
+    ParsedTypePattern, TypeShapeFingerprint,
+};
+pub use search::{
+    CandidateVerification, CounterfactualReport, DetailedSearchReport, MinimizationReport,
+    ObjectiveWeights, ProofObjectiveMetrics, RefinementScore, RerankerIdentity,
+    SynthesizedCandidate, VerifiedProofCandidate, minimize_verified_proofs, propose_proof_repairs,
+    run_counterfactual_analysis, search_with_pipeline, synthesize_candidates,
+};
 
 // ---------------------------------------------------------------------------
 // §16.1 — candidate cards
