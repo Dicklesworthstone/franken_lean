@@ -1126,7 +1126,7 @@ fn dollar_applies_its_function_to_the_rest() {
 #[test]
 fn definition_deriving_admits_checked_instances() {
     check(
-        "def Plain := Nat\ndef Derived := Nat deriving Inhabited\ntheorem derivedDefault : (default : Derived) = 0 := rfl\n",
+        "def Plain := Nat\ndef Derived := Nat deriving Inhabited\ntheorem derivedDefault : (default : Derived) = (0 : Nat) := rfl\n",
     );
 }
 

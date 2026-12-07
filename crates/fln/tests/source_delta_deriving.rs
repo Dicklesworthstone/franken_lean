@@ -43,13 +43,19 @@ fn suffix_and_standalone_instances_preserve_aliases_and_compute() {
     let result = checked(
         &base,
         r#"
+class SizeOf (A : Sort u) where
+  sizeOf : A → Nat
+instance : SizeOf Nat where
+  sizeOf n := n
 def Count := Nat deriving Inhabited, BEq, DecidableEq, SizeOf
 def OtherCount := Count
 deriving instance Inhabited, BEq, DecidableEq, SizeOf for OtherCount
-theorem defaultCount : (default : Count) = 0 := rfl
-theorem defaultOtherCount : (default : OtherCount) = 0 := rfl
-theorem sameCount : ((4 : Count) == 4) = true := rfl
-theorem differentOtherCount : Not ((4 : OtherCount) = 5) := by decide
+theorem defaultCount : (default : Count) = (0 : Nat) := rfl
+theorem defaultOtherCount : (default : OtherCount) = (0 : Nat) := rfl
+theorem sameCount : @BEq.beq Count instBEqCount (4 : Nat) (4 : Nat) = true := rfl
+theorem differentOtherCount : Not (@Eq OtherCount (4 : Nat) (5 : Nat)) := by decide
+theorem sizeOfCount : @SizeOf.sizeOf Count instSizeOfCount (4 : Nat) = 4 := rfl
+theorem sizeOfOtherCount : @SizeOf.sizeOf OtherCount instSizeOfOtherCount (5 : Nat) = 5 := rfl
 "#,
     );
     for alias in ["Count", "OtherCount"] {
@@ -112,7 +118,7 @@ fn lambda_parameters_and_local_instance_parameters_are_closed() {
         r#"
 universe u
 def Identity (A : Type u) [Inhabited A] := A deriving Inhabited
-theorem defaultIdentity : (default : Identity Nat) = 0 := rfl
+theorem defaultIdentity : (default : Identity Nat) = (0 : Nat) := rfl
 
 class FamilyTag (F : Type → Type) where
   value : Nat
@@ -157,7 +163,7 @@ fn namespace_and_proposition_instances_follow_definition_deriving_rules() {
         r#"
 def MyLib.MyNat := Nat deriving Inhabited
 deriving instance BEq for MyLib.MyNat
-theorem qualifiedDefault : (default : MyLib.MyNat) = 0 := rfl
+theorem qualifiedDefault : (default : MyLib.MyNat) = (0 : Nat) := rfl
 
 class Good (A : Type) : Prop where
   witness : True
@@ -214,7 +220,7 @@ def Count := Nat deriving Inhabited, BEq
 def Counter := Count deriving Inhabited
 deriving instance BEq for Counter
 #eval (default : Counter)
-#eval if ((9 : Counter) == 9) then 17 else 23
+#eval (fun (x y : Counter) => if x == y then 17 else 23) (9 : Nat) (9 : Nat)
 "#],
             &KVMap::new(),
             EngineExecutionLimits::new(limits().kernel),

@@ -668,11 +668,13 @@ fn native_diagnostic_capture_failure_cannot_publish_its_continuation_result() {
             },
             IrDecl::Extern {
                 name: name("dbgTrace"),
-                params: (0..2)
-                    .map(|x| IrParam {
-                        x,
+                params: [IrType::Object, IrType::TObject]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(x, ty)| IrParam {
+                        x: x as u64,
                         borrow: false,
-                        ty: IrType::TObject,
+                        ty,
                     })
                     .collect(),
                 result: IrType::TObject,

@@ -432,7 +432,7 @@ impl Context {
             match &mut field.input {
                 Input::Explicit(RecordField::Value(syntax)) => {
                     return Ok(RecordStep::Field {
-                        syntax: *syntax,
+                        syntax,
                         domain: self.instantiate(&field.type_)?,
                         target: RecordTarget::Imported(index),
                     });

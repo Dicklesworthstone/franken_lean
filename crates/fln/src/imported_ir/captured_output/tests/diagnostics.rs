@@ -536,7 +536,9 @@ public section
   @panicCore String ⟨value⟩ message
 @[noinline] def diagnosticTrace (value message : String) : String :=
   dbgTrace message (fun _ => value)
-@[noinline] def diagnosticPanicPartial (value message : String) : String :=
+-- Keeping this declaration template-like disables the pin's eta-expansion of
+-- partial applications with instance arguments, preserving panicCore._boxed.
+@[noinline, specialize] def diagnosticPanicPartial (value message : String) : String :=
   diagnosticApplyString (@panicCore String ⟨value⟩) message
 @[noinline] def diagnosticTracePartial (value message : String) : String :=
   diagnosticApplyTrace (dbgTrace message) value
@@ -544,6 +546,7 @@ public section
     std::fs::write(dir.join("NativeDiagnostics.lean"), source).unwrap();
     let generated = Command::new(&reference)
         .current_dir(&dir)
+        .arg("--threads=1")
         .args(["-o", "NativeDiagnostics.olean", "NativeDiagnostics.lean"])
         .output()
         .unwrap();
@@ -609,6 +612,7 @@ public section
         .unwrap();
         let oracle = Command::new(&reference)
             .current_dir(&dir)
+            .arg("--threads=1")
             .arg("Oracle.lean")
             .output()
             .unwrap();
