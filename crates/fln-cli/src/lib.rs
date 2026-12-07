@@ -11877,10 +11877,7 @@ fn render_capability_notice(command: &str, json: bool) -> MultiplexerOutput {
 #[derive(Debug)]
 enum TrustSurfaceError {
     Read(BoundedReadFailure),
-    Decode {
-        module: String,
-        error: fln::OleanDecodeError,
-    },
+    Decode(fln::OleanCheckError),
     MissingImports {
         module: String,
         missing: Vec<String>,
@@ -11891,10 +11888,10 @@ enum TrustSurfaceError {
 }
 
 impl TrustSurfaceError {
-    const fn class(&self) -> &'static str {
+    fn class(&self) -> &'static str {
         match self {
             Self::Read(error) => error.class(),
-            Self::Decode { error, .. } => error.disposition().0,
+            Self::Decode(error) => check_olean_error_disposition(error).0,
             Self::MissingImports { .. } => "decode",
             Self::DuplicateModule(_) | Self::EmptySet | Self::ConstantNotFound(_) => "input",
         }
@@ -11902,6 +11899,7 @@ impl TrustSurfaceError {
     fn exit_code(&self) -> u8 {
         match self.class() {
             "resource" | "inconclusive" => 3,
+            "internal-fault" => 4,
             _ => 1,
         }
     }
@@ -11911,9 +11909,7 @@ impl fmt::Display for TrustSurfaceError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Read(error) => error.fmt(formatter),
-            Self::Decode { module, error } => {
-                write!(formatter, "module {module}: {error}")
-            }
+            Self::Decode(error) => error.fmt(formatter),
             Self::MissingImports { module, missing } => {
                 let list = missing.join(", ");
                 write!(
@@ -11961,28 +11957,20 @@ struct DecodedTrustModule {
 fn decode_one_trust_module(
     module: &NamedOleanBytes,
 ) -> Result<DecodedTrustModule, TrustSurfaceError> {
-    let name = module.name.to_display_string();
-    let decoded = match (
-        module.server_bytes.as_deref(),
-        module.private_bytes.as_deref(),
-    ) {
-        (Some(server), Some(private)) => fln::decode_olean_module_artifacts(
-            &module.bytes,
-            server,
-            private,
-            fln::OleanDecodeLimits::new(usize::MAX),
+    let decoded = fln::decode_olean_module_input_with(
+        &fln::OleanModuleInput {
+            name: &module.name,
+            artifact: &module.bytes,
+            server_artifact: module.server_bytes.as_deref(),
+            private_artifact: module.private_bytes.as_deref(),
+        },
+        fln::OleanCheckLimits::new(
+            usize::MAX,
+            fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
         ),
-        _ => fln::decode_olean_artifact(&module.bytes, fln::OleanDecodeLimits::new(usize::MAX)),
-    };
-    let decoded = match decoded {
-        Ok(decoded) => decoded,
-        Err(error) => {
-            return Err(TrustSurfaceError::Decode {
-                module: name,
-                error,
-            });
-        }
-    };
+        fln::CheckerReading::Read,
+    )
+    .map_err(TrustSurfaceError::Decode)?;
     Ok(DecodedTrustModule {
         name: module.name.clone(),
         decoded,
@@ -12100,7 +12088,10 @@ fn decode_why_trusts_directories<'a>(
         if !metadata.is_dir() {
             return Err(TrustSurfaceError::Read(BoundedReadFailure::Input {
                 subject: "trust-surface root",
-                detail: format!("{} must be a real directory in a module set", root.display()),
+                detail: format!(
+                    "{} must be a real directory in a module set",
+                    root.display()
+                ),
             }));
         }
         for entry in index_olean_directory(root).map_err(TrustSurfaceError::Read)? {
@@ -18782,10 +18773,10 @@ mod tests {
                     (class, false, code)
                 );
             }
-            let trust = TrustSurfaceError::Decode {
-                module: "Header".into(),
+            let trust = TrustSurfaceError::Decode(fln::OleanCheckError::ModuleDecode {
+                module: fln::Name::from_components(["Header"]),
                 error: raw.clone(),
-            };
+            });
             assert_eq!((trust.class(), trust.exit_code()), (class, code));
             for out in [
                 inspect_failure(OleanInspectFailure::Decode(raw.clone()), true),
@@ -21310,6 +21301,59 @@ mod tests {
     }
 
     #[test]
+    fn trust_queries_require_the_complete_module_artifact_chain() {
+        let root = unique_scratch_root("trust-module-parts");
+        let path = root.join("Exported.olean");
+        let bytes = fln::encode_olean_module(
+            fln::OleanModuleWriteInput {
+                is_module: true,
+                imports: &[],
+                constants: &[],
+                extra_const_names: &[],
+            },
+            fln::OleanWriteHeader {
+                version: fln::OLEAN_ACCEPTED_VERSIONS[0],
+                flags: 1,
+                lean_version: fln::OLEAN_PIN_TAG.trim_start_matches('v'),
+                githash: fln::OLEAN_PIN_COMMIT,
+                base_addr: fln::OLEAN_REGION_ALIGN as u64,
+            },
+            fln::OleanWriteBudget::default(),
+        )
+        .unwrap()
+        .bytes;
+        std::fs::write(&path, &bytes).unwrap();
+        for (server, private, expected) in [
+            (false, false, ".olean.server and .olean.private"),
+            (true, false, ".olean.private"),
+            (false, true, ".olean.server"),
+        ] {
+            let file = root.join(format!("Parts{server}{private}.olean"));
+            std::fs::write(&file, &bytes).unwrap();
+            if server {
+                std::fs::write(file.with_extension("olean.server"), &bytes).unwrap();
+            }
+            if private {
+                std::fs::write(file.with_extension("olean.private"), &bytes).unwrap();
+            }
+            for output in [
+                audit_tcb(&file, 1_000_000, true),
+                why_trusts("Absent", &file, &[], 1_000_000, 10, true),
+            ] {
+                assert_eq!(output.exit_code, 1);
+                assert!(output.stderr.contains(expected), "{}", output.stderr);
+                assert!(output.stdout.is_empty());
+            }
+        }
+        let directory = root.join("closed");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("Exported.olean"), &bytes).unwrap();
+        let output = why_trusts("Absent", &directory, &[], 1_000_000, 10, true);
+        assert_eq!(output.exit_code, 1);
+        assert!(output.stderr.contains(".olean.server and .olean.private"));
+    }
+
+    #[test]
     fn why_trusts_traces_a_target_to_its_axioms() {
         let root = unique_scratch_root("why-trusts");
         let snapshot = checked_snapshot_fixture(&root);
@@ -21576,7 +21620,11 @@ mod tests {
         assert_eq!(short.exit_code, 3, "{}", short.stderr);
         let duplicate = query(&package, &package, tight_limit);
         assert_eq!(duplicate.exit_code, 1, "{}", duplicate.stdout);
-        assert!(duplicate.stderr.contains("module Mid appears more than once"));
+        assert!(
+            duplicate
+                .stderr
+                .contains("module Mid appears more than once")
+        );
 
         // A missing transitive import inside the target's closure is still refused.
         let missing = run([
