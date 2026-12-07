@@ -29,6 +29,7 @@
 // (The import frontier's allocation-failure hook moved to `fln-admission`.)
 #![feature(allocator_api)]
 
+pub mod axioms;
 pub mod capsule;
 pub mod imported_ir;
 pub mod imported_macros;

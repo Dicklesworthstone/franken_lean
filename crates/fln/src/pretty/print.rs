@@ -595,9 +595,15 @@ impl<'a> Printer<'a> {
     /// `#print axioms c` (vendored `Lean/Elab/Print.lean:239-244`): the axioms `c` reaches
     /// through types, values and constructors, sorted by `Name.lt`.
     pub fn print_axioms(&self, name: &Name) -> Printed {
-        let axioms = collect_axioms(self.env, name, 4_000_000).ok_or(Unsupported(
-            "an axiom closure larger than this door's budget",
-        ))?;
+        let closure =
+            crate::axioms::collect(name, |name| self.env.find(name), usize::MAX, 4_000_000);
+        if closure.truncated {
+            return Err(Unsupported(
+                "an axiom closure larger than this door's budget",
+            ));
+        }
+        let mut axioms = closure.axioms;
+        axioms.sort_by(name_cmp);
         let shown = self.display_name(name);
         Ok(if axioms.is_empty() {
             format!("'{shown}' does not depend on any axioms")
@@ -716,79 +722,6 @@ fn generated_equation(name: &Name) -> bool {
         }
         _ => false,
     }
-}
-
-/// `CollectAxioms.collect` (vendored `Lean/Util/CollectAxioms.lean:39-74`): every constant
-/// reached through a type, a value (definitions, theorems, opaques) or an inductive's
-/// constructors, keeping the axioms. `None` when more than `budget` term nodes would be
-/// visited. Sorted by the pin's `Name.lt`.
-fn collect_axioms(env: &Environment, root: &Name, budget: usize) -> Option<Vec<Name>> {
-    let mut seen_constants = std::collections::BTreeSet::new();
-    let mut seen_terms = std::collections::HashSet::new();
-    let mut pending_constants = vec![root.clone()];
-    let mut axioms = Vec::new();
-    let mut visits = 0_usize;
-    while let Some(constant) = pending_constants.pop() {
-        if !seen_constants.insert(constant.clone()) {
-            continue;
-        }
-        let Some(info) = env.find(&constant) else {
-            continue;
-        };
-        let mut terms: Vec<&Expr> = vec![&info.constant_val().type_];
-        match info {
-            ConstantInfo::Axiom(_) => axioms.push(constant.clone()),
-            ConstantInfo::Defn(v) => terms.push(&v.value),
-            ConstantInfo::Thm(v) => terms.push(&v.value),
-            ConstantInfo::Opaque(v) => terms.push(&v.value),
-            ConstantInfo::Quot(_) => terms.clear(),
-            ConstantInfo::Induct(v) => pending_constants.extend(v.ctors.iter().cloned()),
-            ConstantInfo::Ctor(_) | ConstantInfo::Rec(_) => {}
-        }
-        let mut stack: Vec<Expr> = terms.into_iter().cloned().collect();
-        while let Some(term) = stack.pop() {
-            visits += 1;
-            if visits > budget {
-                return None;
-            }
-            if !seen_terms.insert(term.clone()) {
-                continue;
-            }
-            match term.node() {
-                ExprNode::Const { name, .. } => pending_constants.push(name.clone()),
-                ExprNode::App { f, a } => {
-                    stack.push(f.clone());
-                    stack.push(a.clone());
-                }
-                ExprNode::Lam {
-                    binder_type, body, ..
-                }
-                | ExprNode::ForallE {
-                    binder_type, body, ..
-                } => {
-                    stack.push(binder_type.clone());
-                    stack.push(body.clone());
-                }
-                ExprNode::LetE {
-                    type_, value, body, ..
-                } => {
-                    stack.push(type_.clone());
-                    stack.push(value.clone());
-                    stack.push(body.clone());
-                }
-                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
-                    stack.push(expr.clone());
-                }
-                ExprNode::BVar { .. }
-                | ExprNode::FVar { .. }
-                | ExprNode::MVar { .. }
-                | ExprNode::Sort { .. }
-                | ExprNode::Lit { .. } => {}
-            }
-        }
-    }
-    axioms.sort_by(name_cmp);
-    Some(axioms)
 }
 
 /// The pin's `Name.cmp` (vendored `Lean/Data/Name.lean:67-80`): the anonymous name least, a

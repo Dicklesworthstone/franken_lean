@@ -392,7 +392,7 @@ const USAGE: &str = concat!(
     "extensions, and it does not yet track plugins or façade classes.\n",
     "`why-trusts NAME` reports the bounded trust closure of one decoded\n",
     "constant: every axiom reachable by following constant references through\n",
-    "declaration types and definition/theorem/opaque bodies across the closed\n",
+    "declaration types, bodies, and inductive constructors across the closed\n",
     "set. Recursor reduction rules, instance selection, and rewrite provenance\n",
     "are not traversed; this is not the Palimpsest causal graph.\n",
     "`identity` prints the baked build facts: package version, product root,\n",
@@ -12080,7 +12080,7 @@ fn why_trusts_probe_order(
 /// only its owning module and transitive import closure instead of loading
 /// every unrelated `.olean` in the tree.
 fn decode_why_trusts_directory(
-    target_display: &str,
+    target: &fln::Name,
     root: &Path,
     max_bytes: usize,
 ) -> Result<Vec<DecodedTrustModule>, TrustSurfaceError> {
@@ -12104,7 +12104,8 @@ fn decode_why_trusts_directory(
     let mut total_bytes = 0_usize;
     let mut probe_cache: BTreeMap<String, DecodedTrustModule> = BTreeMap::new();
     let mut owner: Option<(String, DecodedTrustModule)> = None;
-    for candidate in why_trusts_probe_order(target_display, &by_name) {
+    let target_display = target.to_display_string();
+    for candidate in why_trusts_probe_order(&target_display, &by_name) {
         let entry = by_name[&candidate];
         let raw = read_olean_module_bytes(entry, &mut total_bytes, max_bytes)
             .map_err(TrustSurfaceError::Read)?;
@@ -12113,7 +12114,7 @@ fn decode_why_trusts_directory(
             .decoded
             .constants
             .iter()
-            .any(|info| info.name().to_display_string() == target_display);
+            .any(|info| info.name() == target);
         if defines_target {
             owner = Some((candidate, decoded));
             break;
@@ -12171,51 +12172,6 @@ fn decode_why_trusts_directory(
         }
     }
     Ok(closure)
-}
-
-/// Constant-reference closure over decoded types and definition/theorem/
-/// opaque bodies. Recursor reduction rules and instance selections are NOT
-/// traversed; the report states that scope explicitly.
-fn collect_const_refs(root: &fln::Expr, refs: &mut Vec<String>) {
-    let mut stack = vec![root];
-    while let Some(expr) = stack.pop() {
-        match expr.node() {
-            fln::ExprNode::Const { name, .. } => refs.push(name.to_display_string()),
-            fln::ExprNode::App { f, a } => {
-                stack.push(a);
-                stack.push(f);
-            }
-            fln::ExprNode::Lam {
-                binder_type, body, ..
-            }
-            | fln::ExprNode::ForallE {
-                binder_type, body, ..
-            } => {
-                stack.push(binder_type);
-                stack.push(body);
-            }
-            fln::ExprNode::LetE {
-                type_, value, body, ..
-            } => {
-                stack.push(body);
-                stack.push(value);
-                stack.push(type_);
-            }
-            fln::ExprNode::MData { expr, .. } | fln::ExprNode::Proj { expr, .. } => {
-                stack.push(expr);
-            }
-            _ => {}
-        }
-    }
-}
-
-const fn trust_value(info: &fln::ConstantInfo) -> Option<&fln::Expr> {
-    match info {
-        fln::ConstantInfo::Defn(value) => Some(&value.value),
-        fln::ConstantInfo::Thm(value) => Some(&value.value),
-        fln::ConstantInfo::Opaque(value) => Some(&value.value),
-        _ => None,
-    }
 }
 
 /// Load the `.olean` bytes behind a trust-surface root: a directory holding a
@@ -12435,80 +12391,46 @@ fn why_trusts(
             }));
         }
         let decoded = if metadata.is_dir() {
-            decode_why_trusts_directory(&wanted_display, path, max_bytes)?
+            decode_why_trusts_directory(&wanted, path, max_bytes)?
         } else {
             let modules = load_trust_modules(path, max_bytes).map_err(TrustSurfaceError::Read)?;
             decode_trust_surface(modules)?
         };
-        let mut index: BTreeMap<String, (String, &fln::ConstantInfo)> = BTreeMap::new();
+        let mut index = BTreeMap::new();
         for module in &decoded {
-            let module_name = module.name.to_display_string();
             for info in &module.decoded.constants {
-                index
-                    .entry(info.name().to_display_string())
-                    .or_insert((module_name.clone(), info));
+                index.entry(info.name()).or_insert((&module.name, info));
             }
         }
-        let Some((target_module, _)) = index.get(&wanted_display) else {
-            return Err(TrustSurfaceError::ConstantNotFound(wanted_display.clone()));
+        let Some(&(target_module, target_info)) = index.get(&wanted) else {
+            return Err(TrustSurfaceError::ConstantNotFound(wanted_display));
         };
-        let target_module = target_module.clone();
-
-        let mut visited: BTreeSet<String> = BTreeSet::new();
-        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-        queue.push_back(wanted_display.clone());
-        let mut axioms: Vec<String> = Vec::new();
-        let mut unresolved_sample: Vec<String> = Vec::new();
-        let mut unresolved_total = 0_usize;
-        let mut truncated = false;
-        while let Some(name) = queue.pop_front() {
-            if visited.contains(&name) {
-                continue;
-            }
-            if visited.len() >= max_nodes {
-                truncated = true;
-                break;
-            }
-            visited.insert(name.clone());
-            let Some((_, info)) = index.get(&name) else {
-                unresolved_total += 1;
-                if unresolved_sample.len() < WHY_TRUSTS_MAX_UNRESOLVED_SAMPLE
-                    && !unresolved_sample.contains(&name)
-                {
-                    unresolved_sample.push(name);
-                }
-                continue;
-            };
-            if matches!(info, fln::ConstantInfo::Axiom(_)) {
-                axioms.push(name);
-                continue;
-            }
-            let mut refs = Vec::new();
-            collect_const_refs(&info.constant_val().type_, &mut refs);
-            if let Some(value) = trust_value(info) {
-                collect_const_refs(value, &mut refs);
-            }
-            for reference in refs {
-                if !visited.contains(&reference) {
-                    queue.push_back(reference);
-                }
-            }
-        }
+        let closure = fln::axioms::collect(
+            &wanted,
+            |name| index.get(name).map(|&(_, info)| info),
+            max_nodes,
+            usize::MAX,
+        );
+        let mut axioms: Vec<_> = closure
+            .axioms
+            .iter()
+            .map(fln::Name::to_display_string)
+            .collect();
         axioms.sort();
-        axioms.dedup();
-        let kind = index
-            .get(&wanted_display)
-            .map(|(_, info)| info.kind_name())
-            .unwrap_or("unknown");
         let report = WhyTrustsReport {
             target: wanted_display,
-            module: target_module,
-            kind,
+            module: target_module.to_display_string(),
+            kind: target_info.kind_name(),
             axioms,
-            visited: visited.len(),
-            unresolved_sample,
-            unresolved_total,
-            truncated,
+            visited: closure.visited,
+            unresolved_total: closure.unresolved.len(),
+            unresolved_sample: closure
+                .unresolved
+                .iter()
+                .take(WHY_TRUSTS_MAX_UNRESOLVED_SAMPLE)
+                .map(fln::Name::to_display_string)
+                .collect(),
+            truncated: closure.truncated,
         };
         Ok(render_why_trusts(&report, json))
     };
@@ -12555,7 +12477,7 @@ fn render_why_trusts(report: &WhyTrustsReport, json: bool) -> MultiplexerOutput 
         concat!("why-trusts: {}\n", "module: {}\n", "kind: {}\n",),
         report.target, report.module, report.kind,
     );
-    let axioms_label = if report.truncated {
+    let axioms_label = if report.truncated || report.unresolved_total > 0 {
         "axioms (partial)"
     } else {
         "axioms"
@@ -12579,7 +12501,7 @@ fn render_why_trusts(report: &WhyTrustsReport, json: bool) -> MultiplexerOutput 
         report.unresolved_total
     ));
     stdout.push_str(
-        "scope: decoded types and definition/theorem/opaque bodies; recursor rules, instance selections, and rewrite provenance are not traversed\n",
+        "scope: decoded types, definition/theorem/opaque bodies, and inductive constructors; recursor rules, instance selections, and rewrite provenance are not traversed\n",
     );
     why_trusts_output(report, stdout)
 }
@@ -12589,15 +12511,22 @@ fn render_why_trusts(report: &WhyTrustsReport, json: bool) -> MultiplexerOutput 
 /// the inconclusive one: "axioms: none" from a partial walk is not an answer
 /// (bead `fln-front-door-residuals-0f6x`).
 fn why_trusts_output(report: &WhyTrustsReport, stdout: String) -> MultiplexerOutput {
-    if !report.truncated {
+    let reason = if report.truncated {
+        format!(
+            "the walk stopped at --max-nodes after {} constants",
+            report.visited
+        )
+    } else if report.unresolved_total > 0 {
+        format!(
+            "{} referenced constants could not be resolved",
+            report.unresolved_total
+        )
+    } else {
         return MultiplexerOutput::success(stdout);
-    }
+    };
     MultiplexerOutput {
         stdout,
-        stderr: format!(
-            "fln why-trusts: inconclusive: the walk stopped at --max-nodes after {} constants; the axiom list is partial\n",
-            report.visited
-        ),
+        stderr: format!("fln why-trusts: inconclusive: {reason}; the axiom list is partial\n"),
         exit_code: 3,
     }
 }
@@ -21462,6 +21391,8 @@ mod tests {
                 }),
             ],
         );
+        let witness = fln::Name::from_components(["Mid", "Witness"]);
+        let constructor = fln::Name::from_components(["Mid", "Witness", "mk"]);
         let mid_bytes = encode_module(
             &[fln::OleanModuleImport {
                 module: fln::Name::from_components(["Base"]),
@@ -21469,15 +21400,60 @@ mod tests {
                 is_exported: false,
                 is_meta: false,
             }],
-            &[fln::ConstantInfo::Thm(fln::TheoremVal {
-                base: fln::ConstantVal {
-                    name: mid_thm,
-                    level_params: Vec::new(),
-                    type_: fln::Expr::const_(base_prop.clone(), Vec::new()),
-                },
-                value: fln::Expr::const_(base_ax, Vec::new()),
-                all: Vec::new(),
-            })],
+            &[
+                fln::ConstantInfo::Thm(fln::TheoremVal {
+                    base: fln::ConstantVal {
+                        name: mid_thm,
+                        level_params: Vec::new(),
+                        type_: fln::Expr::const_(base_prop.clone(), Vec::new()),
+                    },
+                    value: fln::Expr::const_(base_ax, Vec::new()),
+                    all: Vec::new(),
+                }),
+                fln::ConstantInfo::Induct(fln::InductiveVal {
+                    base: fln::ConstantVal {
+                        name: witness.clone(),
+                        level_params: vec![],
+                        type_: fln::Expr::sort(fln::Level::zero()),
+                    },
+                    num_params: 0,
+                    num_indices: 0,
+                    all: vec![witness.clone()],
+                    ctors: vec![constructor.clone()],
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }),
+                fln::ConstantInfo::Ctor(fln::ConstructorVal {
+                    base: fln::ConstantVal {
+                        name: constructor,
+                        level_params: vec![],
+                        type_: fln::Expr::forall_e(
+                            fln::Name::anonymous(),
+                            fln::Expr::const_(base_prop.clone(), vec![]),
+                            fln::Expr::const_(witness.clone(), vec![]),
+                            fln::BinderInfo::Default,
+                        ),
+                    },
+                    induct: witness,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                }),
+                fln::ConstantInfo::Axiom(fln::AxiomVal {
+                    base: fln::ConstantVal {
+                        name: fln::Name::from_components(["Mid", "incomplete"]),
+                        level_params: vec![],
+                        type_: fln::Expr::const_(
+                            fln::Name::from_components(["MissingType"]),
+                            vec![],
+                        ),
+                    },
+                    is_unsafe: false,
+                }),
+            ],
         );
         let broken_bytes = encode_module(
             &[fln::OleanModuleImport {
@@ -21530,6 +21506,25 @@ mod tests {
             "{}",
             robot.stdout
         );
+
+        // The constructor is the only route to Base.P from the inductive;
+        // the axiom's own type is the only route from Base.ax.
+        for (target, expected) in [
+            ("Mid.Witness", r#""axioms":["Base.P"]"#),
+            ("Base.ax", r#""axioms":["Base.P","Base.ax"]"#),
+        ] {
+            let output = why_trusts(target, &dir, tight_limit, 16, true);
+            assert_eq!(output.exit_code, 0, "{}", output.stderr);
+            assert!(output.stdout.contains(expected), "{}", output.stdout);
+        }
+        let incomplete = why_trusts("Mid.incomplete", &dir, tight_limit, 16, true);
+        assert_eq!(incomplete.exit_code, 3, "{}", incomplete.stdout);
+        assert!(
+            incomplete
+                .stdout
+                .contains(r#""unresolvedSample":["MissingType"]"#)
+        );
+        assert!(incomplete.stderr.contains("inconclusive"));
 
         // A missing transitive import inside the target's closure is still refused.
         let missing = run([
