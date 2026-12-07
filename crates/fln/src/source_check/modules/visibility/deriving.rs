@@ -1,7 +1,7 @@
 //! Derived proofs and hidden helpers retain their checked implementations in
 //! the full world. Only independently checked interfaces enter public replay.
 use super::*;
-use crate::source_records::elaboration_outcome;
+use crate::source_records::{elaboration_outcome, tag_noncomputable};
 use fln_elab::source::deriving::{DerivingTarget, ExistingDeriving, HandlerPublication};
 use fln_elab::source::scope::SourceScope;
 use fln_env::constants::AxiomVal;
@@ -92,21 +92,35 @@ pub(super) fn prepare(
     if publications
         .iter()
         .all(|publication| *publication == HandlerPublication::Exposed)
-        && !base
-            .as_ref()
-            .is_some_and(|base| fln_elab::source::is_record(base.syntax()))
+        && !base.as_ref().is_some_and(|base| {
+            fln_elab::source::is_record(base.syntax())
+                || fln_elab::source::is_definition_body(base.syntax())
+        })
         // A standalone deriving command has no base syntax to classify. Keep
-        // it in paired publication when an existing target has a private
-        // constructor, so it cannot bypass the handler's visibility policy.
+        // definition aliases and private-constructor families in paired
+        // publication so neither can bypass its actual body visibility.
         && !request.targets.iter().any(|target| {
-            matches!(private.environment().find(&target.name),
-                Some(ConstantInfo::Induct(family))
-                    if family.ctors.iter().any(SourceScope::is_private_name))
+            match private.environment().find(&target.name) {
+                Some(ConstantInfo::Defn(_)) => true,
+                Some(ConstantInfo::Induct(family)) => {
+                    family.ctors.iter().any(SourceScope::is_private_name)
+                }
+                _ => false,
+            }
         })
     {
         return Ok(Outcome::Complete(None));
     }
     request.scope = public_scope.clone();
+    if base
+        .as_ref()
+        .is_some_and(|base| fln_elab::source::is_definition_body(base.syntax()))
+        && let Some(target) = request.targets.first()
+    {
+        // A suffix runs in its definition's user namespace; a standalone
+        // deriving command retains the namespace of the command itself.
+        request.scope.namespace = target.name.parent();
+    }
     Ok(Outcome::Complete(Some(Plan {
         base,
         request,
@@ -147,7 +161,9 @@ impl PublicWorld<'_> {
             body_scope.expose_definitions = public_scope.expose_definitions;
         }
         if let Some(base) = plan.base {
-            if fln_elab::source::is_record(base.syntax()) {
+            if fln_elab::source::is_record(base.syntax())
+                || fln_elab::source::is_definition_body(base.syntax())
+            {
                 let checked = match staged.private.admit_public_scoped_command_syntax(
                     &staged.public,
                     source,
@@ -162,11 +178,39 @@ impl PublicWorld<'_> {
                     Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                 };
                 if let Some(private) = checked.private_implementation {
-                    if !checked.metadata_complete {
-                        return Err(EngineExecutionError::UnexpectedPublication {
-                            detail: "a paired record base must finish both metadata worlds before deriving",
-                        });
-                    }
+                    let private_engine = if checked.metadata_complete {
+                        private.engine
+                    } else {
+                        // Ordinary hidden aliases retain their checked body
+                        // here; only their public metadata has yet to replay.
+                        // Never replay the same-name public axiom over it.
+                        let metadata = replay::Export::capture(
+                            &self.module,
+                            staged.public.environment(),
+                            checked.public.engine.environment(),
+                            Vec::new(),
+                            self.meter,
+                        )
+                        .map_err(execution_error)?;
+                        match metadata
+                            .replay(
+                                private.engine,
+                                &self.module,
+                                options,
+                                self.meter,
+                                self.cancellation,
+                            )
+                            .map_err(execution_error)?
+                        {
+                            Outcome::Complete(engine) => engine,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        }
+                    };
                     self.meter
                         .work(checked.public.admissions.len())
                         .map_err(execution_error)?;
@@ -178,7 +222,7 @@ impl PublicWorld<'_> {
                             .map(|admitted| admitted.declaration),
                     );
                     staged.public = checked.public.engine;
-                    staged.private = private.engine;
+                    staged.private = private_engine;
                     staged.admissions.extend(private.admissions);
                 } else {
                     match self.stage_derived_data(&mut staged, checked.public, options, limits)? {
@@ -207,8 +251,29 @@ impl PublicWorld<'_> {
                 }
             }
         }
-        for (handler, publication) in plan.request.handlers.iter().zip(plan.publications) {
-            for target in &plan.request.targets {
+        let delta = plan.request.targets.first().is_some_and(|target| {
+            matches!(
+                staged.private.environment().find(&target.name),
+                Some(ConstantInfo::Defn(_))
+            )
+        });
+        // Delta deriving visits each target and then its requested classes.
+        // Inductive handlers instead receive the complete target group.
+        let (outer_len, inner_len) = if delta {
+            (plan.request.targets.len(), plan.request.handlers.len())
+        } else {
+            (plan.request.handlers.len(), plan.request.targets.len())
+        };
+        for outer in 0..outer_len {
+            for inner in 0..inner_len {
+                let (handler_index, target_index) = if delta {
+                    (inner, outer)
+                } else {
+                    (outer, inner)
+                };
+                let handler = &plan.request.handlers[handler_index];
+                let publication = plan.publications[handler_index];
+                let target = &plan.request.targets[target_index];
                 self.meter.work(1).map_err(execution_error)?;
                 if self
                     .cancellation
@@ -217,6 +282,55 @@ impl PublicWorld<'_> {
                     return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
                         "source-module/deriving",
                     )));
+                }
+                if matches!(
+                    staged.private.environment().find(&target.name),
+                    Some(ConstantInfo::Defn(_))
+                ) {
+                    // Delta deriving follows the alias's actual exposure,
+                    // not the inductive handler's helper policy or the current
+                    // section's exposure setting.
+                    let exposed = matches!(
+                        (
+                            staged.public.environment().find(&target.name),
+                            staged.private.environment().find(&target.name),
+                        ),
+                        (Some(ConstantInfo::Defn(public)), Some(ConstantInfo::Defn(private)))
+                            if public == private
+                    );
+                    let mut scope = if exposed {
+                        public_scope.clone()
+                    } else {
+                        body_scope.clone()
+                    };
+                    scope.expose_definitions = exposed;
+                    scope.namespace = plan.request.scope.namespace.clone();
+                    scope.computability = if exposed {
+                        Some(staged.public.public_computability_provider(&staged.private))
+                    } else {
+                        staged.private.computability_provider()
+                    };
+                    let request = ExistingDeriving {
+                        handlers: vec![handler.clone()],
+                        targets: vec![target.clone()],
+                        scope,
+                    };
+                    match self.stage_derived_delta(
+                        &mut staged,
+                        &request,
+                        exposed,
+                        options,
+                        limits,
+                    )? {
+                        Outcome::Complete(()) => {}
+                        Outcome::Inconclusive(reason) => {
+                            return Ok(Outcome::Inconclusive(reason));
+                        }
+                        Outcome::InternalFault(fault) => {
+                            return Ok(Outcome::InternalFault(fault));
+                        }
+                    }
+                    continue;
                 }
                 let Some(ConstantInfo::Induct(family)) =
                     staged.private.environment().find(&target.name)
@@ -403,17 +517,136 @@ impl PublicWorld<'_> {
                 detail: "a proof deriving handler must admit one complete theorem",
             });
         };
-        let Declaration::Thm(theorem) = &admitted.declaration else {
+        if !matches!(&admitted.declaration, Declaration::Thm(_)) {
             return Err(EngineExecutionError::UnexpectedPublication {
                 detail: "a proof deriving handler must retain its checked theorem kind",
             });
+        }
+        self.stage_derived_interface(staged, checked, options, limits)
+    }
+
+    fn stage_derived_delta(
+        &mut self,
+        staged: &mut Staged,
+        request: &ExistingDeriving,
+        exposed: bool,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<()>, EngineExecutionError> {
+        let checked = match if exposed {
+            staged.public.admit_existing_deriving(
+                request,
+                Some(staged.private.environment()),
+                options,
+                limits,
+            )
+        } else {
+            staged
+                .private
+                .admit_existing_deriving(request, None, options, limits)
+        }? {
+            Outcome::Complete(checked) => checked,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        // This is the header of the actual council-admitted proof, not a
-        // caller-supplied axiom. Its independent public check rejects a private
-        // dependency in the interface before either world becomes observable.
-        let name = theorem.base.name.clone();
+        let [admitted] = checked.admissions.as_slice() else {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "delta deriving must admit one complete dictionary",
+            });
+        };
+        if !exposed {
+            return self.stage_derived_interface(staged, checked, options, limits);
+        }
+        if matches!(&admitted.declaration, Declaration::Defn(_)) {
+            return self.stage_derived_data(staged, checked, options, limits);
+        }
+        if !matches!(&admitted.declaration, Declaration::Thm(_)) {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "delta deriving must retain its checked definition or theorem kind",
+            });
+        }
+        // An exposed alias resolves its dictionary in the public world, even
+        // for a Prop-valued class. Keep that independently checked proof in the
+        // private world, while publishing only its theorem interface below.
+        let mut private = match staged
+            .private
+            .admit_declarations(std::slice::from_ref(&admitted.declaration), options, limits)
+            .map_err(EngineExecutionError::from)?
+        {
+            Outcome::Complete(private) => private,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let metadata = replay::Export::capture(
+            &self.module,
+            staged.public.environment(),
+            checked.engine.environment(),
+            Vec::new(),
+            self.meter,
+        )
+        .map_err(execution_error)?;
+        private.engine = match metadata
+            .replay(
+                private.engine,
+                &self.module,
+                options,
+                self.meter,
+                self.cancellation,
+            )
+            .map_err(execution_error)?
+        {
+            Outcome::Complete(engine) => engine,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        private.result_logical_root = private.engine.logical_root(options);
+        self.stage_derived_interface(staged, private, options, limits)
+    }
+
+    fn stage_derived_interface(
+        &mut self,
+        staged: &mut Staged,
+        checked: DeclarationBatchAdmission,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<()>, EngineExecutionError> {
+        let [admitted] = checked.admissions.as_slice() else {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "a derived interface requires one complete checked implementation",
+            });
+        };
+        let base = match &admitted.declaration {
+            Declaration::Thm(theorem) => &theorem.base,
+            Declaration::Defn(definition) if definition.safety == DefinitionSafety::Safe => {
+                &definition.base
+            }
+            _ => {
+                return Err(EngineExecutionError::UnexpectedPublication {
+                    detail: "a derived interface requires a checked theorem or safe definition",
+                });
+            }
+        };
+        let noncomputable = match elaboration_outcome(
+            fln_elab::noncomputable::read(checked.engine.environment()).map_err(|error| {
+                fln_elab::NatDefinitionElabError::Inference(match error {
+                    fln_elab::noncomputable::NoncomputableError::Limit => {
+                        fln_elab::source::SourceInferenceError::ResourceLimit
+                    }
+                    error => fln_elab::source::SourceInferenceError::NoncomputableJournal(error),
+                })
+            }),
+        )? {
+            Outcome::Complete(names) => names.contains(&base.name),
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        // This is the exact header of the council-admitted implementation. Its
+        // independent public check rejects a private dependency before either
+        // world becomes observable; the actual body stays in the full world
+        // for private replay and native compilation.
+        let name = base.name.clone();
         let interface = Declaration::Axiom(AxiomVal {
-            base: theorem.base.clone(),
+            base: base.clone(),
             is_unsafe: false,
         });
         let public = match staged
@@ -425,7 +658,7 @@ impl PublicWorld<'_> {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        let next = match public.engine.register_checked_source_instance(
+        let mut next = match public.engine.register_checked_source_instance(
             &name,
             1000,
             None,
@@ -436,6 +669,16 @@ impl PublicWorld<'_> {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
+        if noncomputable {
+            // Register against the public type independently, but preserve the
+            // actual checked implementation's non-executable classification.
+            next.environment = tag_noncomputable(
+                &next,
+                &interface,
+                &Name::anonymous(),
+                &SourceScope::default(),
+            )?;
+        }
         staged.public = next;
         staged.private = checked.engine;
         staged.admissions.extend(checked.admissions);

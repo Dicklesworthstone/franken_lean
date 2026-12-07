@@ -1122,25 +1122,12 @@ fn dollar_applies_its_function_to_the_rest() {
     );
 }
 
-/// A definition's `deriving` clause is the pin's `optDefDeriving`; the checker derives no instance,
-/// so it refuses the definition after parsing rather than admit it without them.
+/// Definition suffixes derive dictionaries before the complete command is published.
 #[test]
-fn definition_deriving_is_refused_after_parsing() {
-    check("def Plain := Nat\n");
-    let (engine, limits) = engine();
-    let source = "def Derived := Nat\nderiving Inhabited\n";
-    match engine.check_source_files(
-        &[source.as_bytes()],
-        &KVMap::new(),
-        SourceCheckLimits::new(limits),
-    ) {
-        Ok(fln::Outcome::Complete(_)) => panic!("{source}"),
-        Ok(_) => {}
-        Err(error) => assert!(
-            format!("{error:?}").contains("Elaborate"),
-            "{source}\n{error:?}"
-        ),
-    }
+fn definition_deriving_admits_checked_instances() {
+    check(
+        "def Plain := Nat\ndef Derived := Nat deriving Inhabited\ntheorem derivedDefault : (default : Derived) = 0 := rfl\n",
+    );
 }
 
 /// An `inductive` after `private`/`public`/attributes parses with the pin's `declModifiers`; the

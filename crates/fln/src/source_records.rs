@@ -1614,7 +1614,7 @@ impl Engine {
             {
                 let elaborated = match elaboration_outcome(
                     fln_elab::elaborate_definition_with_effects_in_scope_with_budget(
-                        parsed.syntax(),
+                        syntax,
                         self.environment(),
                         limits.kernel,
                         scope,
@@ -1624,20 +1624,27 @@ impl Engine {
                     Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                     Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                 };
-                return self.admit_scoped_elaboration(
-                    parsed.syntax(),
-                    elaborated,
+                let result =
+                    self.admit_scoped_elaboration(syntax, elaborated, options, limits, scope)?;
+                return self.finish_source_deriving(
+                    result,
+                    deriving.as_ref(),
                     options,
                     limits,
                     scope,
                 );
             }
-            return Ok(
-                match self.admit_source_syntax(source, parsed.syntax(), options, limits)? {
-                    Outcome::Complete(admitted) => Outcome::Complete(admitted.into_batch()),
-                    Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
-                    Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
-                },
+            let result = match self.admit_source_syntax(source, syntax, options, limits)? {
+                Outcome::Complete(admitted) => Outcome::Complete(admitted.into_batch()),
+                Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
+                Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
+            };
+            return self.finish_source_deriving(
+                result,
+                deriving.as_ref(),
+                options,
+                limits,
+                scope,
             );
         }
         let record = match elaboration_outcome(fln_elab::source::scope::elaborate_record(
@@ -1679,6 +1686,20 @@ impl Engine {
         let type_name = scope
             .declaration_name(&request.type_name)
             .map_err(|error| frontend(fln_elab::source::SourceInferenceError::NameScope(error)))?;
+        let mut deriving_scope = scope.clone();
+        if matches!(
+            batch.engine.environment().find(&type_name),
+            Some(ConstantInfo::Defn(_))
+        ) {
+            // A suffix elaborates inside the definition's namespace. A later
+            // standalone deriving command instead uses its current namespace.
+            let mut public_name_scope = scope.clone();
+            public_name_scope.public_declarations = true;
+            deriving_scope.namespace = public_name_scope
+                .declaration_name(&request.type_name)
+                .map_err(|error| frontend(fln_elab::source::SourceInferenceError::NameScope(error)))?
+                .parent();
+        }
         self.finish_deriving_handlers(
             batch,
             (
@@ -1691,7 +1712,7 @@ impl Engine {
             None,
             options,
             limits,
-            scope,
+            &deriving_scope,
         )
     }
 
@@ -1731,6 +1752,32 @@ impl Engine {
         scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
         let (handlers, targets) = group;
+        if targets.len() > 1
+            && targets.iter().all(|target| {
+                matches!(
+                    batch.engine.environment().find(&target.name),
+                    Some(ConstantInfo::Defn(_))
+                )
+            })
+        {
+            // Delta deriving traverses definitions first, then handlers;
+            // inductive handlers traverse each complete target group instead.
+            for target in targets {
+                batch = match self.finish_deriving_handlers(
+                    batch,
+                    (handlers, std::slice::from_ref(target)),
+                    names,
+                    options,
+                    limits,
+                    scope,
+                )? {
+                    Outcome::Complete(batch) => batch,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+            }
+            return Ok(Outcome::Complete(batch));
+        }
         let frontend = |reason| {
             EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
                 fln_elab::NatDefinitionElabError::Inference(reason),
@@ -1752,7 +1799,11 @@ impl Engine {
                     Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                 };
             for target in targets {
-                if size_of {
+                let delta = matches!(
+                    batch.engine.environment().find(&target.name),
+                    Some(ConstantInfo::Defn(_))
+                );
+                if size_of && !delta {
                     batch = match self.finish_source_inductive_size_of(
                         batch,
                         Some(&target.name),
@@ -1823,6 +1874,18 @@ impl Engine {
                         )),
                     ))
                 })?;
+                if delta && scope.noncomputable_section {
+                    for admission in &successor.admissions {
+                        if matches!(admission.declaration, Declaration::Defn(_)) {
+                            successor.engine.environment = tag_noncomputable(
+                                &successor.engine,
+                                &admission.declaration,
+                                &Name::anonymous(),
+                                scope,
+                            )?;
+                        }
+                    }
+                }
                 // Include every checked helper and dictionary in the ordinary
                 // admission stream. Module export/replay must see the whole command.
                 batch.admissions.extend(successor.admissions);
@@ -1840,7 +1903,7 @@ pub(crate) enum ScopedCommandSyntax {
     Mutual(Vec<fln_syntax::tree::Syntax>),
     /// An `example`, checked and discarded.
     Example(fln_parse::ParsedSourceCommand),
-    /// Derive instances for an already admitted group of inductive types.
+    /// Derive instances for an already admitted group of inductives or definitions.
     Deriving(fln_syntax::tree::Syntax),
     /// Every other declaration command.
     Definition(fln_parse::ParsedDefinition),

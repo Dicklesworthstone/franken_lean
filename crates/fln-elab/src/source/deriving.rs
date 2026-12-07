@@ -6,6 +6,7 @@ use super::*;
 use fln_env::constants::{ConstantInfo, InductiveVal};
 mod beq;
 mod decidable_eq;
+mod delta;
 mod hashable;
 mod nonempty;
 mod ord;
@@ -238,9 +239,10 @@ pub fn prepare_existing(
             continue;
         }
         let name = resolve(target)?;
-        if !matches!(environment.find(&name), Some(ConstantInfo::Induct(_))) {
-            // Delta deriving of definitions is a different pin protocol; never
-            // unfold an arbitrary declaration and pretend it was an inductive.
+        if !matches!(
+            environment.find(&name),
+            Some(ConstantInfo::Induct(_) | ConstantInfo::Defn(_))
+        ) {
             return Err(unsupported(&name));
         }
         let mut prefix = name.clone();
@@ -252,6 +254,25 @@ pub fn prepare_existing(
             is_record: structures.get(&name).is_some(),
             name,
         });
+    }
+    // The pin selects one deriving protocol for the whole target group.
+    if let Some(first) = targets.first() {
+        let delta = matches!(environment.find(&first.name), Some(ConstantInfo::Defn(_)));
+        if targets.iter().any(|target| {
+            matches!(environment.find(&target.name), Some(ConstantInfo::Defn(_))) != delta
+        }) {
+            return Err(unsupported(&first.name));
+        }
+        // Definition targets choose visibility individually at the pin. This
+        // command-level publication path supports a uniform visibility group;
+        // do not silently make a public alias's dictionary private.
+        if delta && private
+            && targets.iter().any(|target| !SourceScope::is_private_name(&target.name))
+        {
+            return Err(NatDefinitionElabError::UnexpectedSyntax {
+                expected: "delta deriving targets with the same visibility",
+            });
+        }
     }
     let mut scope = scope.clone();
     scope.public_declarations = !private;
@@ -273,7 +294,11 @@ pub fn prepare_existing(
 
 pub fn prepare(syntax: &Syntax) -> Result<Option<DerivingRequest>, NatDefinitionElabError> {
     let is_record = super::is_record(syntax);
-    if !is_record && !super::is_inductive(syntax) {
+    let is_definition = matches!(syntax,
+        Syntax::Node { args, .. }
+            if args.get(1).and_then(Syntax::kind)
+                == Some(&parser_kind(&["Command", "definition"])));
+    if !is_record && !super::is_inductive(syntax) && !is_definition {
         return Ok(None);
     }
     let root = expect_node(
@@ -292,6 +317,16 @@ pub fn prepare(syntax: &Syntax) -> Result<Option<DerivingRequest>, NatDefinition
                 "derived family",
             )?,
         )
+    } else if is_definition {
+        (
+            false,
+            expect_node(
+                &root[1],
+                &parser_kind(&["Command", "definition"]),
+                5,
+                "derived definition",
+            )?,
+        )
     } else {
         super::inductive::command_parts(&root[1])?
     };
@@ -305,12 +340,16 @@ pub fn prepare(syntax: &Syntax) -> Result<Option<DerivingRequest>, NatDefinition
         return Err(NatDefinitionElabError::AnonymousDeclarationName);
     };
     let suffix_index = parts.len() - 1;
-    let suffix = expect_node(
-        &parts[suffix_index],
-        &parser_kind(&["Command", "optDeriving"]),
-        1,
-        "deriving suffix",
-    )?;
+    let suffix = if is_definition {
+        &parts[suffix_index..]
+    } else {
+        expect_node(
+            &parts[suffix_index],
+            &parser_kind(&["Command", "optDeriving"]),
+            1,
+            "deriving suffix",
+        )?
+    };
     let mut handlers = Vec::new();
     // Lean v4.32.0 parses this suffix on class inductives but ignores it:
     // Inductive.inductiveSyntaxToView reads slot 6, absent from that grammar.
@@ -333,14 +372,19 @@ pub fn prepare(syntax: &Syntax) -> Result<Option<DerivingRequest>, NatDefinition
                     expect_atom(class, ",", "deriving separator")?;
                     continue;
                 }
-                let class = expect_node(
-                    class,
-                    &parser_kind(&["Command", "derivingClass"]),
-                    2,
-                    "deriving handler",
-                )?;
-                expect_empty_null(&class[0], "unsupported deriving attributes")?;
-                let Syntax::Ident { val, .. } = &class[1] else {
+                let class = if is_definition && matches!(class, Syntax::Ident { .. }) {
+                    class
+                } else {
+                    let class = expect_node(
+                        class,
+                        &parser_kind(&["Command", "derivingClass"]),
+                        2,
+                        "deriving handler",
+                    )?;
+                    expect_empty_null(&class[0], "unsupported deriving attributes")?;
+                    &class[1]
+                };
+                let Syntax::Ident { val, .. } = class else {
                     return Err(failure(SourceInferenceError::Scope));
                 };
                 handlers.push(val.clone());
@@ -355,10 +399,12 @@ pub fn prepare(syntax: &Syntax) -> Result<Option<DerivingRequest>, NatDefinition
     let Syntax::Node { args: parts, .. } = &mut root[1] else {
         unreachable!("validated family node")
     };
-    parts[suffix_index] = Syntax::node(
-        parser_kind(&["Command", "optDeriving"]),
-        vec![Syntax::node(Name::from_components(["null"]), Vec::new())],
-    );
+    let empty = Syntax::node(Name::from_components(["null"]), Vec::new());
+    parts[suffix_index] = if is_definition {
+        empty
+    } else {
+        Syntax::node(parser_kind(&["Command", "optDeriving"]), vec![empty])
+    };
     Ok(Some(DerivingRequest {
         syntax: stripped,
         type_name: type_name.clone(),
@@ -826,6 +872,12 @@ pub fn elaborate_handler_with_names(
     let mut context = Context::scoped(environment, kernel, scope)?;
     context.generated_name_environment = names.cloned();
     let handler_name = context.resolve_source_name(handler)?;
+    if let Some(ConstantInfo::Defn(definition)) = environment.find(type_name) {
+        let handler = handler_name
+            .as_ref()
+            .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(handler.clone())))?;
+        return delta::elaborate(&mut context, definition, handler);
+    }
     let is_repr = handler_name.as_ref() == Some(&named("Repr"));
     let is_beq = handler_name.as_ref() == Some(&named("BEq"));
     let is_decidable_eq = handler_name.as_ref() == Some(&named("DecidableEq"));

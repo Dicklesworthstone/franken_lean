@@ -4515,6 +4515,16 @@ impl Engine {
                             at: Some(original_offset),
                         })?
                         .is_empty();
+                let has_deriving = parsed.kind() == SourceCommandKind::Definition
+                    && fln_elab::source::deriving::prepare(parsed.syntax())
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })?
+                        .is_some_and(|request| !request.handlers.is_empty());
                 // The pin keeps a definition whose code generation fails: `addAndCompile` logs
                 // "failed to compile definition, …" (or that a root `main` has a type the compiler
                 // does not run) after kernel admission and the file goes on.
@@ -4840,6 +4850,7 @@ impl Engine {
                     || is_instance
                     || has_inline_simp
                     || has_inline_default
+                    || has_deriving
                     || has_macro_inline
                     || has_executable
                     || is_noncomputable
