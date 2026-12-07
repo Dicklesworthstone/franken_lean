@@ -3638,3 +3638,348 @@ fn rigid_type_formers_clash_with_unbound_vars_without_false_rejecting_lets_or_er
         DefEqOutcome::Deferred { .. }
     ));
 }
+
+#[test]
+fn non_prop_multi_constructor_data_values_clash_without_touching_props_or_structures() {
+    let prop = Expr::sort(Level::zero());
+    let type_ = Expr::sort(Level::one());
+    let u_param = Level::param(name("u"));
+    let sort_u = Expr::sort(u_param);
+
+    let bool_id = checker_name("MyBool");
+    let bool_t = checker_name("MyBool.t");
+    let bool_f = checker_name("MyBool.f");
+
+    let list_id = checker_name("MyList");
+    let list_nil = checker_name("MyList.nil");
+    let list_cons = checker_name("MyList.cons");
+
+    let or_id = checker_name("MyOr");
+    let or_inl = checker_name("MyOr.inl");
+    let or_inr = checker_name("MyOr.inr");
+
+    let box_id = checker_name("MyBox");
+    let box_mk = checker_name("MyBox.mk");
+
+    let poly_id = checker_name("MyPoly");
+    let poly_a = checker_name("MyPoly.a");
+    let poly_b = checker_name("MyPoly.b");
+
+    let list_ty = Expr::forall_e(name("a"), type_.clone(), type_.clone(), BinderInfo::Default);
+    let list_cons_ty = Expr::forall_e(
+        name("a"),
+        type_.clone(),
+        Expr::forall_e(
+            name("h"),
+            Expr::bvar(0).expect("bvar 0"),
+            Expr::forall_e(
+                name("t"),
+                Expr::app(constant("MyList"), Expr::bvar(1).expect("bvar 1")),
+                Expr::app(constant("MyList"), Expr::bvar(2).expect("bvar 2")),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Default,
+    );
+
+    let entries = vec![
+        // Multi-constructor non-Prop inductive `MyBool : Type`
+        ConstantEntry::new(
+            bool_id.clone(),
+            ConstantDeclaration::inductive(
+                Vec::new(),
+                decoded(&type_),
+                ConstantSafety::Safe,
+                InductiveDeclaration::new(
+                    0,
+                    0,
+                    vec![bool_id.clone()],
+                    vec![bool_t.clone(), bool_f.clone()],
+                    0,
+                    false,
+                    false,
+                ),
+            ),
+        ),
+        ConstantEntry::new(
+            bool_t,
+            ConstantDeclaration::constructor(
+                Vec::new(),
+                decoded(&constant("MyBool")),
+                ConstantSafety::Safe,
+                ConstructorDeclaration::new(bool_id.clone(), 0, 0, 0),
+            ),
+        ),
+        ConstantEntry::new(
+            bool_f,
+            ConstantDeclaration::constructor(
+                Vec::new(),
+                decoded(&constant("MyBool")),
+                ConstantSafety::Safe,
+                ConstructorDeclaration::new(bool_id, 1, 0, 0),
+            ),
+        ),
+        // Parameterized multi-constructor non-Prop inductive `MyList : Type -> Type`
+        ConstantEntry::new(
+            list_id.clone(),
+            ConstantDeclaration::inductive(
+                Vec::new(),
+                decoded(&list_ty),
+                ConstantSafety::Safe,
+                InductiveDeclaration::new(
+                    1,
+                    0,
+                    vec![list_id.clone()],
+                    vec![list_nil.clone(), list_cons.clone()],
+                    0,
+                    true,
+                    false,
+                ),
+            ),
+        ),
+        ConstantEntry::new(
+            list_nil,
+            ConstantDeclaration::constructor(
+                Vec::new(),
+                decoded(&Expr::forall_e(
+                    name("a"),
+                    type_.clone(),
+                    Expr::app(constant("MyList"), Expr::bvar(0).expect("bvar 0")),
+                    BinderInfo::Default,
+                )),
+                ConstantSafety::Safe,
+                ConstructorDeclaration::new(list_id.clone(), 0, 1, 0),
+            ),
+        ),
+        ConstantEntry::new(
+            list_cons,
+            ConstantDeclaration::constructor(
+                Vec::new(),
+                decoded(&list_cons_ty),
+                ConstantSafety::Safe,
+                ConstructorDeclaration::new(list_id, 1, 1, 2),
+            ),
+        ),
+        // Multi-constructor Prop inductive `MyOr : Prop` (proof irrelevance MUST prevent refutation!)
+        ConstantEntry::new(
+            or_id.clone(),
+            ConstantDeclaration::inductive(
+                Vec::new(),
+                decoded(&prop),
+                ConstantSafety::Safe,
+                InductiveDeclaration::new(
+                    0,
+                    0,
+                    vec![or_id.clone()],
+                    vec![or_inl.clone(), or_inr.clone()],
+                    0,
+                    false,
+                    false,
+                ),
+            ),
+        ),
+        ConstantEntry::new(
+            or_inl,
+            ConstantDeclaration::constructor(
+                Vec::new(),
+                decoded(&constant("MyOr")),
+                ConstantSafety::Safe,
+                ConstructorDeclaration::new(or_id.clone(), 0, 0, 0),
+            ),
+        ),
+        ConstantEntry::new(
+            or_inr,
+            ConstantDeclaration::constructor(
+                Vec::new(),
+                decoded(&constant("MyOr")),
+                ConstantSafety::Safe,
+                ConstructorDeclaration::new(or_id, 1, 0, 0),
+            ),
+        ),
+        // Single-constructor structure `MyBox : Type` (structure eta MUST prevent refutation!)
+        ConstantEntry::new(
+            box_id.clone(),
+            ConstantDeclaration::inductive(
+                Vec::new(),
+                decoded(&type_),
+                ConstantSafety::Safe,
+                InductiveDeclaration::new(
+                    0,
+                    0,
+                    vec![box_id.clone()],
+                    vec![box_mk.clone()],
+                    0,
+                    false,
+                    false,
+                ),
+            ),
+        ),
+        ConstantEntry::new(
+            box_mk,
+            ConstantDeclaration::constructor(
+                Vec::new(),
+                decoded(&Expr::forall_e(
+                    name("v"),
+                    constant("MyBool"),
+                    constant("MyBox"),
+                    BinderInfo::Default,
+                )),
+                ConstantSafety::Safe,
+                ConstructorDeclaration::new(box_id, 0, 0, 1),
+            ),
+        ),
+        // Universe-polymorphic `MyPoly.{u} : Sort u` (could instantiate at Prop -> MUST defer!)
+        ConstantEntry::new(
+            poly_id.clone(),
+            ConstantDeclaration::inductive(
+                vec![checker_name("u")],
+                decoded(&sort_u),
+                ConstantSafety::Safe,
+                InductiveDeclaration::new(
+                    0,
+                    0,
+                    vec![poly_id.clone()],
+                    vec![poly_a.clone(), poly_b.clone()],
+                    0,
+                    false,
+                    false,
+                ),
+            ),
+        ),
+        ConstantEntry::new(
+            poly_a,
+            ConstantDeclaration::constructor(
+                vec![checker_name("u")],
+                decoded(&Expr::const_(name("MyPoly"), vec![Level::param(name("u"))])),
+                ConstantSafety::Safe,
+                ConstructorDeclaration::new(poly_id.clone(), 0, 0, 0),
+            ),
+        ),
+        ConstantEntry::new(
+            poly_b,
+            ConstantDeclaration::constructor(
+                vec![checker_name("u")],
+                decoded(&Expr::const_(name("MyPoly"), vec![Level::param(name("u"))])),
+                ConstantSafety::Safe,
+                ConstructorDeclaration::new(poly_id, 1, 0, 0),
+            ),
+        ),
+    ];
+
+    let environment = match ConstantEnvironment::build(entries, EnvironmentBudget::unlimited()) {
+        EnvironmentOutcome::Complete { environment, .. } => environment,
+        other => panic!("environment did not build: {other:?}"),
+    };
+    let let_t = FreeBinding::new(checker_name("let_t"), decoded(&constant("MyBool.t")));
+    let context = WhnfContext::new(vec![let_t], Vec::new(), environment);
+    let compare =
+        |a: &Expr, b: &Expr| def_eq(&decoded(a), &decoded(b), &context, DefEqBudget::unlimited());
+
+    let rigid_var = Expr::fvar(FVarId(name("x")));
+    let rigid_app = Expr::app(Expr::fvar(FVarId(name("g"))), constant("MyBool.t"));
+    let nil_bool = Expr::app(constant("MyList.nil"), constant("MyBool"));
+    let cons_bool = Expr::app(
+        Expr::app(
+            Expr::app(constant("MyList.cons"), constant("MyBool")),
+            constant("MyBool.t"),
+        ),
+        nil_bool.clone(),
+    );
+
+    // 1. Distinct saturated non-Prop multi-constructors reject in both orientations.
+    for (a, b) in [
+        (constant("MyBool.t"), constant("MyBool.f")),
+        (constant("MyBool.f"), constant("MyBool.t")),
+        (nil_bool.clone(), cons_bool.clone()),
+        (cons_bool.clone(), nil_bool.clone()),
+    ] {
+        assert!(
+            matches!(
+                compare(&a, &b),
+                DefEqOutcome::NotEqual {
+                    mismatch: DefEqMismatch::DataConstructors { .. },
+                    ..
+                }
+            ),
+            "expected DataConstructors for ({a:?}, {b:?})"
+        );
+        // Speculative argument position must STILL defer, and erasing beta must compare Equal.
+        assert!(matches!(
+            compare(
+                &Expr::app(constant("f"), a.clone()),
+                &Expr::app(constant("f"), b.clone())
+            ),
+            DefEqOutcome::Deferred { .. }
+        ));
+        let erase = Expr::lam(
+            name("v"),
+            constant("MyBool"),
+            nat_literal(1),
+            BinderInfo::Default,
+        );
+        assert!(matches!(
+            compare(&Expr::app(erase.clone(), a), &Expr::app(erase, b)),
+            DefEqOutcome::Equal(_)
+        ));
+    }
+
+    // 2. Saturated non-Prop multi-constructor vs rigid unbound variable / rigid type former rejects.
+    for ctor in [constant("MyBool.t"), nil_bool, cons_bool] {
+        for other in [
+            rigid_var.clone(),
+            rigid_app.clone(),
+            prop.clone(),
+            constant("MyBool"),
+        ] {
+            for (a, b) in [(&ctor, &other), (&other, &ctor)] {
+                assert!(
+                    matches!(
+                        compare(a, b),
+                        DefEqOutcome::NotEqual {
+                            mismatch: DefEqMismatch::DataConstructorVar { .. },
+                            ..
+                        }
+                    ),
+                    "expected DataConstructorVar for ({a:?}, {b:?})"
+                );
+            }
+        }
+    }
+
+    // 3. Soundness guards that MUST NOT false-reject:
+    // (a) Prop multi-constructor inductive (`MyOr`): proof irrelevance can equate constructors!
+    assert!(matches!(
+        compare(&constant("MyOr.inl"), &constant("MyOr.inr")),
+        DefEqOutcome::Deferred { .. }
+    ));
+    assert!(matches!(
+        compare(&constant("MyOr.inl"), &rigid_var),
+        DefEqOutcome::Deferred { .. }
+    ));
+    // (b) Single-constructor structure (`MyBox`): structure eta can equate `MyBox.mk v` with `x`!
+    let box_val = Expr::app(constant("MyBox.mk"), constant("MyBool.t"));
+    assert!(matches!(
+        compare(&box_val, &rigid_var),
+        DefEqOutcome::Deferred { .. }
+    ));
+    // (c) Polymorphic `Sort u` inductive (`MyPoly.{0}` is in `Prop`): MUST defer!
+    let poly_a_0 = Expr::const_(name("MyPoly.a"), vec![Level::zero()]);
+    let poly_b_0 = Expr::const_(name("MyPoly.b"), vec![Level::zero()]);
+    assert!(matches!(
+        compare(&poly_a_0, &poly_b_0),
+        DefEqOutcome::Deferred { .. }
+    ));
+    // (d) `let`-bound `Free` equal to `MyBool.t` unfolds and compares Equal.
+    let bound_fvar = Expr::fvar(FVarId(name("let_t")));
+    assert!(matches!(
+        compare(&bound_fvar, &constant("MyBool.t")),
+        DefEqOutcome::Equal(_)
+    ));
+    // (e) Unsaturated constructor (`MyList.cons MyBool`) MUST defer!
+    let unsat_cons = Expr::app(constant("MyList.cons"), constant("MyBool"));
+    assert!(matches!(
+        compare(&unsat_cons, &rigid_var),
+        DefEqOutcome::Deferred { .. }
+    ));
+}

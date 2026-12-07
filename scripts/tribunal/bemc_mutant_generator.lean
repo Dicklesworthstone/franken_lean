@@ -26,6 +26,9 @@ Operator table (anchors the KERNEL_CONTRACT.md rule family each operator aims at
                      KR-30x sort/level rules)
   nat_lit          — a sampled Nat literal changes value (literal typing and
                      defeq, KR-31x literal rules)
+  nat_collide      — plants the measured fln-core packed-word collision pair
+                     (`54795` and `229944`, bead bca1d9dd) into one declaration
+                     so per-declaration caches see both halves (cache-key adversary)
   proj_idx         — increment the field index of a sampled projection
                      (structure projection typing & cache-key adversary, KR-20x)
   str_lit          — mutate a sampled String literal (string literal typing &
@@ -110,7 +113,35 @@ private def pickSiteFixture (e : Expr) := e.isApp || e.isLit
 structure Op where
   name : String
   pick : Expr → Bool
-  rw : Expr → Expr
+  apply : Expr → Nat → Nat → Option Expr
+
+def singleSiteOp (name : String) (pick : Expr → Bool) (rw : Expr → Expr) : Op :=
+  { name, pick, apply := fun e siteIx _ => rewriteSite pick rw e siteIx }
+
+/-- Measured `fln-core` `Expr::lit(Nat)` packed-word collision pair (`bca1d9dd`):
+both literals share the full 64-bit `ExprData` word. Planting both halves in one
+declaration forces per-declaration kernel/checker caches to separate them solely
+by structural verification. -/
+def natCollideLow : Nat := 54795
+def natCollideHigh : Nat := 229944
+
+def isNatLit : Expr → Bool
+  | .lit (.natVal _) => true
+  | _ => false
+
+def applyNatCollide (e : Expr) (siteIx sites : Nat) : Option Expr :=
+  let first := rewriteSite isNatLit
+    (fun lit => match lit with
+      | .lit (.natVal v) =>
+        .lit (.natVal (if v == natCollideLow then natCollideHigh else natCollideLow))
+      | other => other)
+    e siteIx
+  if sites < 2 then
+    first
+  else
+    let secondSite := (siteIx + 1) % sites
+    first.bind fun e1 =>
+      rewriteSite isNatLit (fun _ => .lit (.natVal natCollideHigh)) e1 secondSite
 
 def flipBinderInfo : BinderInfo → BinderInfo
   | .default => .implicit
@@ -119,54 +150,64 @@ def flipBinderInfo : BinderInfo → BinderInfo
   | .instImplicit => .default
 
 def ops : Array Op := #[
-  { name := "swap_args"
-    pick := fun e => match e with | .app (.app _ _) _ => true | _ => false
-    rw := fun e => match e with
+  singleSiteOp "swap_args"
+    (fun e => match e with | .app (.app _ _) _ => true | _ => false)
+    (fun e => match e with
       | .app (.app f a) b => .app (.app f b) a
-      | e => e },
-  { name := "bump_univ"
-    pick := fun e => match e with | .sort _ => true | _ => false
-    rw := fun e => match e with
+      | e => e),
+  singleSiteOp "bump_univ"
+    (fun e => match e with | .sort _ => true | _ => false)
+    (fun e => match e with
       | .sort u => .sort (.succ u)
-      | e => e },
-  { name := "nat_lit"
-    pick := fun e => match e with | .lit (.natVal _) => true | _ => false
-    rw := fun e => match e with
+      | e => e),
+  singleSiteOp "nat_lit"
+    isNatLit
+    (fun e => match e with
       | .lit (.natVal v) => .lit (.natVal (v + 1))
-      | e => e },
-  { name := "proj_idx"
-    pick := fun e => match e with | .proj _ _ _ => true | _ => false
-    rw := fun e => match e with
+      | e => e),
+  { name := "nat_collide"
+    pick := isNatLit
+    apply := applyNatCollide },
+  singleSiteOp "proj_idx"
+    (fun e => match e with | .proj _ _ _ => true | _ => false)
+    (fun e => match e with
       | .proj s idx inner => .proj s (idx + 1) inner
-      | e => e },
-  { name := "str_lit"
-    pick := fun e => match e with | .lit (.strVal _) => true | _ => false
-    rw := fun e => match e with
+      | e => e),
+  singleSiteOp "str_lit"
+    (fun e => match e with | .lit (.strVal _) => true | _ => false)
+    (fun e => match e with
       | .lit (.strVal s) => .lit (.strVal (s ++ "!"))
-      | e => e },
-  { name := "const_level_bump"
-    pick := fun e => match e with | .const _ (_ :: _) => true | _ => false
-    rw := fun e => match e with
+      | e => e),
+  singleSiteOp "const_level_bump"
+    (fun e => match e with | .const _ (_ :: _) => true | _ => false)
+    (fun e => match e with
       | .const n (u :: us) => .const n ((.succ u) :: us)
-      | e => e },
-  { name := "binder_info_flip"
-    pick := fun e => match e with | .lam _ _ _ _ | .forallE _ _ _ _ => true | _ => false
-    rw := fun e => match e with
+      | e => e),
+  singleSiteOp "binder_info_flip"
+    (fun e => match e with | .lam _ _ _ _ | .forallE _ _ _ _ => true | _ => false)
+    (fun e => match e with
       | .lam n t b bi => .lam n t b (flipBinderInfo bi)
       | .forallE n t b bi => .forallE n t b (flipBinderInfo bi)
-      | e => e },
-  { name := "swap_forall_dom"
-    pick := fun e => match e with
+      | e => e),
+  singleSiteOp "swap_forall_dom"
+    (fun e => match e with
       | .forallE _ t₁ (.forallE _ t₂ _ _) _ => !t₂.hasLooseBVars && t₁ != t₂
-      | _ => false
-    rw := fun e => match e with
+      | _ => false)
+    (fun e => match e with
       | .forallE n₁ t₁ (.forallE n₂ t₂ b bi₂) bi₁ =>
         .forallE n₁ t₂ (.forallE n₂ t₁ b bi₂) bi₁
-      | e => e }
+      | e => e)
 ]
 
 private def applyOpByName (name : String) (e : Expr) : Option Expr :=
-  (ops.find? (·.name == name)).bind fun op => rewriteSite op.pick op.rw e 0
+  (ops.find? (·.name == name)).bind fun op =>
+    let sites := countSites op.pick e
+    op.apply e 0 sites
+
+#guard applyOpByName "nat_collide" (mkRawNatLit 0) == some (mkRawNatLit natCollideLow)
+#guard applyOpByName "nat_collide" (mkRawNatLit natCollideLow) == some (mkRawNatLit natCollideHigh)
+#guard applyOpByName "nat_collide" (mkApp2 (mkConst `Nat.add) (mkRawNatLit 1) (mkRawNatLit 2)) ==
+    some (mkApp2 (mkConst `Nat.add) (mkRawNatLit natCollideLow) (mkRawNatLit natCollideHigh))
 
 #guard applyOpByName "proj_idx" (.proj `Prod 0 (.const `p [])) ==
     some (.proj `Prod 1 (.const `p []))
@@ -258,7 +299,7 @@ unsafe def run (target : Name) (seed mutantsPerDecl maxDecls : Nat)
       let some (op, sites) := applicable[opIx]? | continue
       let (siteIx, rng'') := randNat rng 0 (sites - 1)
       rng := rng''
-      let some mutated := rewriteSite op.pick op.rw value siteIx
+      let some mutated := op.apply value siteIx sites
         | throw <| IO.userError s!"missing mutation site {siteIx}/{sites} for {n} ({op.name})"
       -- Use structural equality (`Expr.equal`), not alpha/binder-info-ignoring `==`,
       -- so `binder_info_flip` cache-key adversaries are preserved rather than filtered out.

@@ -801,6 +801,31 @@ pub fn levels_equal(left: &WireLevel, right: &WireLevel) -> Result<bool, Univers
     level_roots_equal(left.nodes(), left.root(), right.nodes(), right.root())
 }
 
+/// Whether a universe level expression is statically nonzero for every
+/// parameter assignment (cannot evaluate to `Sort 0` / `Prop`).
+pub(crate) fn level_is_always_nonzero(levels: &[LevelNode], root: LevelId) -> bool {
+    let mut stack = vec![root];
+    let mut budget = levels.len().saturating_add(1);
+    while let Some(id) = stack.pop() {
+        if budget == 0 {
+            return false;
+        }
+        budget -= 1;
+        match levels.get(id.index()) {
+            Some(LevelNode::Succ(_)) => return true,
+            Some(LevelNode::Max(left, right)) => {
+                stack.push(*left);
+                stack.push(*right);
+            }
+            Some(LevelNode::IMax(_, right)) => {
+                stack.push(*right);
+            }
+            Some(LevelNode::Zero | LevelNode::Parameter(_) | LevelNode::Meta(_)) | None => {}
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

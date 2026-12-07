@@ -4143,29 +4143,6 @@ fn head_constant(term: &WireExpr) -> Option<&WireName> {
 /// Whether `root` is strictly nonzero (`>= 1`) for every universe-parameter
 /// instantiation (`Succ(_)`, `Max` containing a nonzero branch, or `IMax` with
 /// a nonzero second argument).
-fn level_is_always_nonzero(levels: &[LevelNode], root: crate::wire::LevelId) -> bool {
-    let mut stack = vec![root];
-    let mut budget = levels.len().saturating_add(1);
-    while let Some(id) = stack.pop() {
-        if budget == 0 {
-            return false;
-        }
-        budget -= 1;
-        match levels.get(id.index()) {
-            Some(LevelNode::Succ(_)) => return true,
-            Some(LevelNode::Max(left, right)) => {
-                stack.push(*left);
-                stack.push(*right);
-            }
-            Some(LevelNode::IMax(_, right)) => {
-                stack.push(*right);
-            }
-            Some(LevelNode::Zero | LevelNode::Parameter(_) | LevelNode::Meta(_)) | None => {}
-        }
-    }
-    false
-}
-
 /// Whether an inductive declaration's telescope terminates in a statically
 /// nonzero `Sort`, guaranteeing no term of that inductive (or partial
 /// application of its constructors) can ever inhabit `Prop`.
@@ -4181,7 +4158,7 @@ pub(super) fn inductive_result_sort_is_nonzero(
             Some(ExprNode::Forall { body, .. }) => id = *body,
             Some(ExprNode::Metadata { expression, .. }) => id = *expression,
             Some(ExprNode::Sort { level }) => {
-                return level_is_always_nonzero(ty.levels(), *level);
+                return crate::universe::level_is_always_nonzero(ty.levels(), *level);
             }
             _ => return false,
         }

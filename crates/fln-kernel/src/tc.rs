@@ -13438,4 +13438,125 @@ mod tests {
             "direct local-table clear must invalidate generation-bound edges"
         );
     }
+
+    /// Standing per-commit killer for the P-LIVENESS read-gate defect family
+    /// (bead `fln-kernel-reject-side-at-scale-bemc`, comment 2026-10-08).
+    ///
+    /// Disabling `dependencies_are_present` (retain/eviction) is masked by the
+    /// read gate `dependencies_are_live` in `PositiveDefEqCache::contains`.
+    /// This test drives a stale `gen = 1` positive row that remains physically
+    /// resident in BOTH `buckets[(packed, 1)]` and `cross_scope[packed]` after
+    /// `let_id` is rebound to a new non-let generation (`gen = 2`), then queries
+    /// BOTH the same-scope bucket (`locals.len() == 1`) AND the `cross_scope`
+    /// branch (`locals.len() == 2`, where `scoped_key(..., 2)` is absent).
+    /// Disabling EITHER `dependencies_are_live` call inside `contains` turns
+    /// the stale row into a live false accept (`let_local == Prop`) and kills
+    /// this test immediately.
+    #[test]
+    fn cross_scope_positive_defeq_cache_read_gate_rejects_stale_fvar_generations() {
+        let env = Environment::new();
+        let mut tc = TypeChecker::new(&env, &[], Budget::DEFAULT);
+        let zero = Expr::sort(Level::zero());
+        let sort1 = Expr::sort(Level::one());
+
+        // Scope depth 1: `let_id` (pos 0, gen 1) := Prop.
+        let let_id = tc.fresh_fvar(sort1.clone(), Some(zero.clone()));
+        let let_local = Expr::fvar(let_id.clone());
+        assert_eq!(tc.locals.len(), 1);
+        assert!(
+            tc.def_eq_public(&let_local, &zero, 0)
+                .expect("initial let-bound local reduces to Prop"),
+            "positive fact must succeed so it enters positive_def_eq_cache"
+        );
+
+        let packed = PositiveDefEqCache::packed_key(&let_local, &zero);
+        let scope1_key = PositiveDefEqCache::scoped_key(&let_local, &zero, 1);
+        assert!(
+            tc.positive_def_eq_cache.buckets.contains_key(&scope1_key),
+            "premise: cached row must reside in scope-1 bucket"
+        );
+        assert!(
+            tc.positive_def_eq_cache.cross_scope.contains_key(&packed),
+            "premise: cached row must be indexed in cross_scope"
+        );
+
+        // Drop gen-1 let-binding and rebind the SAME FVarId at pos 0 as an
+        // opaque `Type` parameter (gen 2, value = None).
+        tc.drop_local();
+        tc.adopt_local(let_id.clone(), sort1.clone());
+        assert_eq!(tc.locals.len(), 1);
+
+        // Pin the premise: the stale gen-1 row MUST still be physically present
+        // in both maps so eviction never masks a broken read gate.
+        assert!(
+            tc.positive_def_eq_cache
+                .buckets
+                .get(&scope1_key)
+                .is_some_and(|bucket| !bucket.is_empty()),
+            "premise: stale gen-1 row must still inhabit scope-1 bucket during same-scope probe"
+        );
+        assert!(
+            tc.positive_def_eq_cache
+                .cross_scope
+                .get(&packed)
+                .is_some_and(|entries| entries.iter().any(|(_, _, s)| *s == 1)),
+            "premise: cross_scope must still point at scope-1 bucket"
+        );
+
+        // 1. Same-scope read-gate check (`PositiveDefEqCache::contains`, scoped_key arm).
+        assert!(
+            !tc.positive_def_eq_cache
+                .contains(&let_local, &zero, &tc.locals, &tc.local_positions),
+            "P-LIVENESS same-scope read gate failed: stale gen-1 row answered true for gen-2 opaque fvar"
+        );
+        assert!(
+            !tc.def_eq_public(&let_local, &zero, 0)
+                .expect("opaque gen-2 fvar must not equate to Prop"),
+            "same-scope def_eq must reject opaque gen-2 fvar == Prop"
+        );
+
+        // 2. Cross-scope read-gate check (`PositiveDefEqCache::contains`, cross_scope arm):
+        // grow telescope depth to 2 so `scoped_key(..., 2)` misses and forces lookup
+        // through `self.cross_scope` into `alternate_scope = 1`.
+        tc.adopt_local(
+            FVarId(Name::str(Name::anonymous(), "cross_scope_pad")),
+            zero.clone(),
+        );
+        assert_eq!(tc.locals.len(), 2);
+        let scope2_key = PositiveDefEqCache::scoped_key(&let_local, &zero, 2);
+        assert!(
+            !tc.positive_def_eq_cache.buckets.contains_key(&scope2_key),
+            "premise: scope-2 bucket must be absent so contains() MUST consult cross_scope"
+        );
+        assert!(
+            !tc.positive_def_eq_cache
+                .contains(&let_local, &zero, &tc.locals, &tc.local_positions),
+            "P-LIVENESS cross-scope read gate failed: cross_scope returned stale gen-1 row at depth 2"
+        );
+        assert!(
+            !tc.def_eq_public(&let_local, &zero, 0)
+                .expect("cross-scope def_eq must reject opaque gen-2 fvar == Prop"),
+            "cross-scope def_eq must reject opaque gen-2 fvar == Prop at depth 2"
+        );
+
+        // 3. Position-shifted cross-scope check: move `let_id` (gen 3) to pos 1.
+        tc.drop_local();
+        tc.drop_local();
+        tc.adopt_local(
+            FVarId(Name::str(Name::anonymous(), "prefix_shift")),
+            zero.clone(),
+        );
+        tc.adopt_local(let_id, sort1);
+        assert_eq!(tc.locals.len(), 2);
+        assert!(
+            !tc.positive_def_eq_cache
+                .contains(&let_local, &zero, &tc.locals, &tc.local_positions),
+            "P-LIVENESS position-shifted cross-scope read gate failed"
+        );
+        assert!(
+            !tc.def_eq_public(&let_local, &zero, 0)
+                .expect("position-shifted opaque gen-3 fvar must not equate to Prop"),
+            "position-shifted def_eq must reject opaque gen-3 fvar == Prop"
+        );
+    }
 }

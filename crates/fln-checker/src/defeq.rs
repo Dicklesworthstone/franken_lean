@@ -322,6 +322,19 @@ pub enum DefEqMismatch {
         left: DefEqLocation,
         right: DefEqLocation,
     },
+    /// Distinct saturated constructors of statically non-`Prop`,
+    /// multi-constructor inductive families (neither proof irrelevance nor
+    /// structure/function eta can apply).
+    DataConstructors {
+        left: DefEqLocation,
+        right: DefEqLocation,
+    },
+    /// A saturated constructor of a statically non-`Prop`, multi-constructor
+    /// inductive family compared against a rigid non-let variable or type former.
+    DataConstructorVar {
+        left: DefEqLocation,
+        right: DefEqLocation,
+    },
     SortLevels {
         left: DefEqLocation,
         right: DefEqLocation,
@@ -1879,6 +1892,77 @@ fn compare_pair(
                         left: left_reference.location(),
                         right: right_reference.location(),
                     }));
+                }
+                let left_ctor_demand = matches!(
+                    control.spines.get(&left_reference),
+                    Some(spine::Demand::Constructor)
+                );
+                let right_ctor_demand = matches!(
+                    control.spines.get(&right_reference),
+                    Some(spine::Demand::Constructor)
+                );
+                if left_ctor_demand || right_ctor_demand {
+                    let left_ctor = if left_ctor_demand {
+                        saturated_non_prop_multi_ctor(
+                            left_reference,
+                            sources,
+                            context,
+                            control,
+                            cancelled,
+                        )?
+                    } else {
+                        None
+                    };
+                    let right_ctor = if right_ctor_demand {
+                        saturated_non_prop_multi_ctor(
+                            right_reference,
+                            sources,
+                            context,
+                            control,
+                            cancelled,
+                        )?
+                    } else {
+                        None
+                    };
+                    match (&left_ctor, &right_ctor) {
+                        (Some(a), Some(b)) if a != b => {
+                            return Ok(PairAction::NotEqual(DefEqMismatch::DataConstructors {
+                                left: left_reference.location(),
+                                right: right_reference.location(),
+                            }));
+                        }
+                        (Some(_), None)
+                            if right_sat_ind
+                                || has_rigid_var_head(
+                                    right_reference,
+                                    sources,
+                                    context,
+                                    control,
+                                    cancelled,
+                                )? =>
+                        {
+                            return Ok(PairAction::NotEqual(DefEqMismatch::DataConstructorVar {
+                                left: left_reference.location(),
+                                right: right_reference.location(),
+                            }));
+                        }
+                        (None, Some(_))
+                            if left_sat_ind
+                                || has_rigid_var_head(
+                                    left_reference,
+                                    sources,
+                                    context,
+                                    control,
+                                    cancelled,
+                                )? =>
+                        {
+                            return Ok(PairAction::NotEqual(DefEqMismatch::DataConstructorVar {
+                                left: left_reference.location(),
+                                right: right_reference.location(),
+                            }));
+                        }
+                        _ => {}
+                    }
                 }
             }
             Ok(PairAction::Push2 {
@@ -3458,6 +3542,86 @@ fn unit_like_argument_matches(
     Ok(true)
 }
 
+fn inductive_sort_always_nonzero(inductive: &crate::environment::ConstantDeclaration) -> bool {
+    let ty = inductive.type_();
+    let mut id = ty.root();
+    let mut budget = ty.nodes().len().saturating_add(1);
+    while budget > 0 {
+        budget -= 1;
+        match ty.node(id) {
+            Some(ExprNode::Forall { body, .. }) => id = *body,
+            Some(ExprNode::Metadata { expression, .. }) => id = *expression,
+            Some(ExprNode::Sort { level }) => {
+                return crate::universe::level_is_always_nonzero(ty.levels(), *level);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Recover a fully applied constructor of a statically non-`Prop` inductive
+/// family with at least two constructors (e.g. `Nat`, `Bool`, `List`, `Option`).
+///
+/// Such a value cannot be a proof (nonzero result sort), cannot be a function
+/// (saturated constructor has type `I ...`), and cannot undergo structure eta
+/// (at least two constructors, so never a single-constructor structure).
+fn saturated_non_prop_multi_ctor(
+    reference: DefEqTerm,
+    sources: TermSources<'_>,
+    context: &WhnfContext,
+    control: &mut SlowControl,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<Option<WireName>, SlowHalt> {
+    let mut current = reference;
+    let mut applied: u64 = 0;
+    loop {
+        control.comparison(cancelled)?;
+        let term = sources.source(current)?;
+        let node =
+            term.node(current.root)
+                .ok_or(SlowHalt::Fault(DefEqFault::MissingExpression {
+                    location: current.location(),
+                }))?;
+        match node {
+            ExprNode::Apply { function, .. } => {
+                applied = applied.saturating_add(1);
+                current = child(current, *function)?;
+            }
+            ExprNode::Metadata { expression, .. } => {
+                current = child(current, *expression)?;
+            }
+            ExprNode::Constant { name, levels } => {
+                let Some(entry) = context.constants().find(name) else {
+                    return Ok(None);
+                };
+                let Some(ctor) = entry.constructor_metadata() else {
+                    return Ok(None);
+                };
+                if entry.level_parameters().len() != levels.len() {
+                    return Ok(None);
+                }
+                let expected =
+                    u64::from(ctor.num_parameters()).saturating_add(u64::from(ctor.num_fields()));
+                if applied != expected {
+                    return Ok(None);
+                }
+                let Some(ind) = context.constants().find(ctor.inductive()) else {
+                    return Ok(None);
+                };
+                let Some(ind_meta) = ind.inductive_metadata() else {
+                    return Ok(None);
+                };
+                if ind_meta.constructors().len() < 2 || !inductive_sort_always_nonzero(ind) {
+                    return Ok(None);
+                }
+                return Ok(Some(name.clone()));
+            }
+            _ => return Ok(None),
+        }
+    }
+}
+
 fn has_rigid_var_head(
     reference: DefEqTerm,
     sources: TermSources<'_>,
@@ -4754,6 +4918,37 @@ fn run_slow_eta_inductive_phase(
             ExpressionClass::Sort | ExpressionClass::Forall
         ) || right_head.is_some();
 
+        let left_ctor = match need.left_class {
+            ExpressionClass::Apply | ExpressionClass::Constant
+                if left_head.is_none()
+                    && matches!(
+                        control.spines.get(&left_reference),
+                        Some(spine::Demand::Constructor)
+                    ) =>
+            {
+                saturated_non_prop_multi_ctor(left_reference, sources, context, control, cancelled)?
+            }
+            _ => None,
+        };
+        let right_ctor = match need.right_class {
+            ExpressionClass::Apply | ExpressionClass::Constant
+                if right_head.is_none()
+                    && matches!(
+                        control.spines.get(&right_reference),
+                        Some(spine::Demand::Constructor)
+                    ) =>
+            {
+                saturated_non_prop_multi_ctor(
+                    right_reference,
+                    sources,
+                    context,
+                    control,
+                    cancelled,
+                )?
+            }
+            _ => None,
+        };
+
         let mismatch = match (need.left_class, need.right_class) {
             (ExpressionClass::Forall, ExpressionClass::Apply | ExpressionClass::Constant)
                 if right_head.is_some() =>
@@ -4796,6 +4991,12 @@ fn run_slow_eta_inductive_phase(
                     right: right_reference.location(),
                 })
             }
+            _ if matches!((&left_ctor, &right_ctor), (Some(a), Some(b)) if a != b) => {
+                Some(DefEqMismatch::DataConstructors {
+                    left: left_reference.location(),
+                    right: right_reference.location(),
+                })
+            }
             _ if left_rigid_type
                 && has_rigid_var_head(right_reference, sources, context, control, cancelled)? =>
             {
@@ -4808,6 +5009,36 @@ fn run_slow_eta_inductive_phase(
                 && has_rigid_var_head(left_reference, sources, context, control, cancelled)? =>
             {
                 Some(DefEqMismatch::RigidTypeVar {
+                    left: left_reference.location(),
+                    right: right_reference.location(),
+                })
+            }
+            _ if left_ctor.is_some()
+                && (right_rigid_type
+                    || has_rigid_var_head(
+                        right_reference,
+                        sources,
+                        context,
+                        control,
+                        cancelled,
+                    )?) =>
+            {
+                Some(DefEqMismatch::DataConstructorVar {
+                    left: left_reference.location(),
+                    right: right_reference.location(),
+                })
+            }
+            _ if right_ctor.is_some()
+                && (left_rigid_type
+                    || has_rigid_var_head(
+                        left_reference,
+                        sources,
+                        context,
+                        control,
+                        cancelled,
+                    )?) =>
+            {
+                Some(DefEqMismatch::DataConstructorVar {
                     left: left_reference.location(),
                     right: right_reference.location(),
                 })
