@@ -3,8 +3,8 @@
 
 use fln::source_check::modules::{SourceModuleCheck, SourceModuleCheckLimits};
 use fln::{
-    Budget, ConstantInfo, Engine, EngineAdmissionLimits, KVMap, Name, SourceCheckLimits,
-    SourceModuleInput,
+    Budget, ConstantInfo, Engine, EngineAdmissionLimits, EngineExecutionLimits, KVMap, Name,
+    SourceCheckLimits, SourceModuleInput, VmExit,
 };
 use fln_elab::instances::InstanceRegistry;
 use fln_elab::reducibility::{Reducibility, ReducibilityTable};
@@ -139,13 +139,7 @@ fn delta_dictionary_exposure_follows_the_alias_for_suffix_and_standalone_derivin
                     .count(),
                 1
             );
-            let legacy = checked(
-                &base,
-                &[
-                    ("Legacy", "prelude\nimport Api\n"),
-                    ("Api", &api),
-                ],
-            );
+            let legacy = checked(&base, &[("Legacy", "prelude\nimport Api\n"), ("Api", &api)]);
             assert_eq!(
                 legacy.checked.engine.environment().find(&dictionary_name),
                 Some(&ConstantInfo::Defn(dictionary.clone()))
@@ -182,8 +176,7 @@ public def Hidden := Nat deriving Witness
         let public = imported.checked.engine.environment();
         for label in ["instWitnessHidden", "instWitnessExposed"] {
             let label = name(label);
-            let Some(ConstantInfo::Thm(theorem)) =
-                local.checked.engine.environment().find(&label)
+            let Some(ConstantInfo::Thm(theorem)) = local.checked.engine.environment().find(&label)
             else {
                 panic!("a Prop-valued derived dictionary must retain its theorem kind");
             };
@@ -193,9 +186,7 @@ public def Hidden := Nat deriving Witness
             assert_eq!(interface.base, theorem.base);
             assert!(!interface.is_unsafe);
             assert_eq!(
-                ReducibilityTable::effective(public)
-                    .unwrap()
-                    .status(&label),
+                ReducibilityTable::effective(public).unwrap().status(&label),
                 Reducibility::Semireducible
             );
         }
@@ -241,6 +232,41 @@ theorem exposedSelected : Mark.value (A := Exposed) = 7 := by rfl
             public.find(&name("instMarkExposed")),
             Some(ConstantInfo::Defn(_))
         ));
+
+        // Legacy imports intentionally receive the complete checked module.
+        // Compile the actual retained dictionaries, including the private
+        // underlying instance, and replay their serialized executable result.
+        let legacy = checked(&base, &[("Legacy", "prelude\nimport Api\n"), ("Api", api)]);
+        let executed = legacy
+            .checked
+            .engine
+            .execute_source_definitions(
+                &[b"#eval Mark.value (A := Hidden)\n#eval Mark.value (A := Exposed)\n"],
+                &KVMap::new(),
+                EngineExecutionLimits::new(limits().source.admission.kernel),
+            )
+            .unwrap()
+            .into_complete()
+            .expect("imported checked private dictionaries compile and execute");
+        assert_eq!(executed.executions.len(), 2);
+        for (execution, expected) in executed.executions.iter().zip(["99", "7"]) {
+            let VmExit::Returned(value) = &execution.exit else {
+                panic!("the imported derived dictionary must return normally");
+            };
+            assert_eq!(fln::nat_decimal(&value.value).as_deref(), Some(expected));
+            let replay = fln::execute_flbc_artifact(
+                &execution.flbc_artifact,
+                &KVMap::new(),
+                Default::default(),
+            )
+            .unwrap()
+            .into_complete()
+            .expect("compiled imported dictionaries survive canonical bytecode replay");
+            let VmExit::Returned(value) = replay else {
+                panic!("the replayed derived dictionary must return normally");
+            };
+            assert_eq!(fln::nat_decimal(&value.value).as_deref(), Some(expected));
+        }
     });
 }
 

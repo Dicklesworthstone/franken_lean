@@ -33,9 +33,7 @@ fn isolated(case: &str) -> bool {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed; 0 ignored")
-    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed; 0 ignored"));
     assert!(output.stderr.is_empty(), "diagnostic escaped its capture");
     true
 }
@@ -125,10 +123,7 @@ fn diagnostic(stmts: &mut Vec<IrStmt>, mode: u8, x: u64, target: &str, args: [u6
     } else {
         IrExpr::Fap {
             function: target,
-            args: operands
-                .into_iter()
-                .skip(usize::from(mode == 0))
-                .collect(),
+            args: operands.into_iter().skip(usize::from(mode == 0)).collect(),
         }
     };
     stmts.push(bind(x, expr));
@@ -197,7 +192,12 @@ fn direct_boxed_and_partial_diagnostics_preserve_effects_defaults_and_replay() {
         let compiled = prepare(&module, expected.len()).unwrap();
         assert_eq!(compiled.reference_functions().len(), 2);
         for diagnostic in ["extern:panicCore", "extern:dbgTrace"] {
-            assert!(compiled.native_externs().iter().any(|row| row == diagnostic));
+            assert!(
+                compiled
+                    .native_externs()
+                    .iter()
+                    .any(|row| row == diagnostic)
+            );
         }
         let bytes =
             flbc::encode_canonical(compiled.program.program(), flbc::CodecLimits::default())
@@ -300,10 +300,7 @@ fn trace_continuations_keep_native_refusals_and_instruction_limits() {
             );
         } else {
             assert!(
-                matches!(
-                    report.outcome,
-                    Outcome::Complete(VmExit::Refused { .. })
-                ),
+                matches!(report.outcome, Outcome::Complete(VmExit::Refused { .. })),
                 "{report:?}"
             );
         }
@@ -390,18 +387,13 @@ fn diagnostic_telescopes_and_raw_pointer_exception_are_bound_to_reviewed_rows() 
             for index in 0..params.len() {
                 let mut wrong = params.clone();
                 wrong[index].borrow = !wrong[index].borrow;
-                assert!(
-                    native_signature::validate_extern_signature(row, &wrong, &result).is_err()
-                );
+                assert!(native_signature::validate_extern_signature(row, &wrong, &result).is_err());
                 wrong[index] = params[index].clone();
                 wrong[index].ty = IrType::UInt64;
-                assert!(
-                    native_signature::validate_extern_signature(row, &wrong, &result).is_err()
-                );
+                assert!(native_signature::validate_extern_signature(row, &wrong, &result).is_err());
             }
             assert!(
-                native_signature::validate_extern_signature(row, &params, &IrType::Object)
-                    .is_err()
+                native_signature::validate_extern_signature(row, &params, &IrType::Object).is_err()
             );
         }
         for mutation in 0..8 {
@@ -429,23 +421,15 @@ fn diagnostic_telescopes_and_raw_pointer_exception_are_bound_to_reviewed_rows() 
         ..*panic
     };
     assert!(native_signature::argument_ownership(&unknown, 2).is_err());
-    assert!(
-        Native::with_output(
-            native_row(&name("dbgTraceIfShared")).unwrap(),
-            2,
-            true
-        )
-        .is_err()
-    );
+    assert!(Native::with_output(native_row(&name("dbgTraceIfShared")).unwrap(), 2, true).is_err());
 }
 
 #[test]
 fn direct_diagnostic_type_erasure_cannot_hide_data_or_omit_declared_slots() {
     let mut module = pipeline(1);
-    module.decls.extend([
-        prototype("panicCore", true),
-        prototype("dbgTrace", true),
-    ]);
+    module
+        .decls
+        .extend([prototype("panicCore", true), prototype("dbgTrace", true)]);
     assert!(prepare(&module, 100).is_ok());
     for omit in [false, true] {
         let mut malformed = module.clone();
@@ -466,11 +450,11 @@ fn direct_diagnostic_type_erasure_cannot_hide_data_or_omit_declared_slots() {
         }
         assert!(
             matches!(prepare(&malformed, 100), Err(IrExecutionError::Unsupported { form, .. })
-                if form == if omit {
-                    "native diagnostic call omits explicit erased telescope"
-                } else {
-                    "unreviewed native erased operand"
-                })
+            if form == if omit {
+                "native diagnostic call omits explicit erased telescope"
+            } else {
+                "unreviewed native erased operand"
+            })
         );
     }
     let mut raw_closure = pipeline(1);
@@ -582,8 +566,7 @@ public section
         .iter()
         .filter_map(|decl| match decl {
             IrDecl::Function { name, .. }
-                if native_row(name).is_none()
-                    && native_signature::boxed_row(name).is_none() =>
+                if native_row(name).is_none() && native_signature::boxed_row(name).is_none() =>
             {
                 Some(name.clone())
             }

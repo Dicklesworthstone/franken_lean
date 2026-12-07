@@ -266,8 +266,11 @@ pub fn prepare_existing(
         // Definition targets choose visibility individually at the pin. This
         // command-level publication path supports a uniform visibility group;
         // do not silently make a public alias's dictionary private.
-        if delta && private
-            && targets.iter().any(|target| !SourceScope::is_private_name(&target.name))
+        if delta
+            && private
+            && targets
+                .iter()
+                .any(|target| !SourceScope::is_private_name(&target.name))
         {
             return Err(NatDefinitionElabError::UnexpectedSyntax {
                 expected: "delta deriving targets with the same visibility",

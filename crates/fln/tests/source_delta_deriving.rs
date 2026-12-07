@@ -169,7 +169,11 @@ def Reflexive (x y : Nat) : Prop := x = y deriving Decidable
 theorem sameReflexive : Reflexive 2 2 := by decide
 "#,
     );
-    assert!(result.environment().contains(&n("MyLib.instInhabitedMyNat")));
+    assert!(
+        result
+            .environment()
+            .contains(&n("MyLib.instInhabitedMyNat"))
+    );
     assert!(result.environment().contains(&n("instBEqMyNat")));
     assert!(matches!(
         result.environment().find(&n("instGoodGoodAlias")),
@@ -227,14 +231,11 @@ deriving instance BEq for Counter
             fln_vm::interpreter::nat_decimal(&value.value).as_deref(),
             Some(expected)
         );
-        let replay = fln::execute_flbc_artifact(
-            &execution.flbc_artifact,
-            &KVMap::new(),
-            Default::default(),
-        )
-        .unwrap()
-        .into_complete()
-        .unwrap();
+        let replay =
+            fln::execute_flbc_artifact(&execution.flbc_artifact, &KVMap::new(), Default::default())
+                .unwrap()
+                .into_complete()
+                .unwrap();
         let VmExit::Returned(value) = replay else {
             panic!("serialized derived dictionary must execute");
         };

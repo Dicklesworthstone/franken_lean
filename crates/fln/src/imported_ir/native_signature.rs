@@ -155,16 +155,16 @@ pub(super) fn erase_type_arguments(
                     IrStmt::VDecl {
                         expr: IrExpr::Pap { function, args },
                         ..
-                    } if bridges
-                        .get(function)
-                        .is_some_and(|(bridge, reference_telescope, diagnostic_telescope)| {
+                    } if bridges.get(function).is_some_and(
+                        |(bridge, reference_telescope, diagnostic_telescope)| {
                             *reference_telescope
                                 || *diagnostic_telescope
                                 || (bridge.type_prefix != 0 && args.first() == Some(&IrArg::Erased))
                                 || (bridge.proof_suffix != 0
                                     && (args.len() > bridge.runtime
                                         || args.contains(&IrArg::Erased)))
-                        }) =>
+                        },
+                    ) =>
                     {
                         return Err(unsupported(name, "first-class erased native primitive"));
                     }

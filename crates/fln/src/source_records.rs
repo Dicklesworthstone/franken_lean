@@ -1639,13 +1639,7 @@ impl Engine {
                 Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
                 Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
             };
-            return self.finish_source_deriving(
-                result,
-                deriving.as_ref(),
-                options,
-                limits,
-                scope,
-            );
+            return self.finish_source_deriving(result, deriving.as_ref(), options, limits, scope);
         }
         let record = match elaboration_outcome(fln_elab::source::scope::elaborate_record(
             syntax,
@@ -1697,7 +1691,9 @@ impl Engine {
             public_name_scope.public_declarations = true;
             deriving_scope.namespace = public_name_scope
                 .declaration_name(&request.type_name)
-                .map_err(|error| frontend(fln_elab::source::SourceInferenceError::NameScope(error)))?
+                .map_err(|error| {
+                    frontend(fln_elab::source::SourceInferenceError::NameScope(error))
+                })?
                 .parent();
         }
         self.finish_deriving_handlers(
