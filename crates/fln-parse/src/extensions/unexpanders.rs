@@ -7,10 +7,9 @@
 //! syntax) to the notation's own items. A `macro` or `macro_rules` declares none.
 //!
 //! What is recorded here is the notation's head constant, its arity, its precedence and its
-//! items, each item an atom or the place the `k`-th argument goes. An `aᵢ` other than a variable
-//! (a literal, a nested application) makes the pin's pattern match only some delaborated
-//! arguments; this module does not decide which, so such a notation is recorded with no items
-//! and a printer refuses a term it might apply to.
+//! items, each item an atom or the place the `k`-th argument goes. Fixed identifier operands
+//! match by their written name in the delaborated argument syntax. An unsupported pattern
+//! (such as a nested application) is recorded with no items.
 use super::*;
 
 /// One item of a notation as it prints.
@@ -38,6 +37,8 @@ pub struct Notations {
 pub struct Unexpander {
     pub head: Name,
     pub arity: usize,
+    /// Fixed identifiers from the RHS pattern, keyed by explicit argument position.
+    pub fixed_idents: Vec<(usize, Name)>,
     /// The notation's precedence: below it, the printed notation is bracketed.
     pub precedence: u32,
     /// `None` when the pin's unexpander exists but its pattern is not one this module reads.
@@ -150,24 +151,30 @@ fn derive(decl: &SyntaxDecl, case: &NotationRule) -> Option<Unexpander> {
             return None;
         }
     }
-    let unexpander = |items| Unexpander {
+    let unexpander = |items, fixed_idents| Unexpander {
         head: head.clone(),
         arity: arguments.len(),
+        fixed_idents,
         precedence: precedence(&decl.descr),
         items,
     };
-    // Each argument a variable (`removeParentheses` first), in the order the template takes them.
+    // Preserve the argument positions even when fixed identifiers separate variables.
     let mut positions = BTreeMap::new();
+    let mut fixed_idents = Vec::new();
     for (position, argument) in arguments.iter().enumerate() {
         let Syntax::Ident { val, .. } = unparenthesized(argument) else {
-            return Some(unexpander(None));
+            return Some(unexpander(None, fixed_idents));
         };
-        if !variables.contains(&val) {
-            return Some(unexpander(None));
+        if variables.contains(&val) {
+            positions.insert(val.clone(), position);
+        } else {
+            fixed_idents.push((position, val.erase_macro_scopes()));
         }
-        positions.insert(val.clone(), position);
     }
-    Some(unexpander(items(&decl.descr, case, &positions)))
+    Some(unexpander(
+        items(&decl.descr, case, &positions),
+        fixed_idents,
+    ))
 }
 
 fn precedence(descr: &Descr) -> u32 {

@@ -482,11 +482,9 @@ fn upstream_notation_printing_regressions_match_the_pin() {
         assert!(native.stderr.is_empty(), "{name}: {native:?}");
         assert_eq!(std::fs::read_to_string(&entry).unwrap(), source);
     }
-    // Preserve the original false-accept witness with its polymorphic section
-    // variable and escaping uses. The fixed-argument `id x` notation still
-    // reaches the printer's unsupported unexpander boundary at the first
-    // `#check`; query-free captures and their semantic escape refusals are
-    // checked separately above. This boundary must never become acceptance.
+    // The fixed-identifier pattern matches the captured variable while its
+    // printed name is x. After shadowing it prints as x✝, so the pattern fails.
+    // After the section ends the escaped capture must fail name resolution.
     let source = include_str!("../../../vendor/lean4-src/tests/elab_fail/255.lean");
     let entry = root.join("255.lean");
     std::fs::write(&entry, source).unwrap();
@@ -507,12 +505,10 @@ fn upstream_notation_printing_regressions_match_the_pin() {
         .env("FLN_IMPORT_REUSE_DIR", &records)
         .output()
         .unwrap();
-    assert_eq!(native.status.code(), Some(5), "{native:?}");
-    assert!(native.stdout.is_empty(), "{native:?}");
-    assert!(
-        String::from_utf8_lossy(&native.stderr)
-            .contains("an application a notation of this file may print"),
-        "{native:?}"
-    );
+    assert_eq!(native.status.code(), Some(1), "{native:?}");
+    let stdout = String::from_utf8_lossy(&native.stdout);
+    assert!(stdout.starts_with("A : α\nid x✝ : α\n"), "{stdout}");
+    assert!(stdout.contains("Unknown constant"), "{stdout}");
+    assert!(native.stderr.is_empty(), "{native:?}");
     assert_eq!(std::fs::read_to_string(&entry).unwrap(), source);
 }
