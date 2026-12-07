@@ -251,7 +251,7 @@ const USAGE: &str = concat!(
     "  fln ir run (--entry NAME | --entry-key KEY) --partition PATH [--nat N | --string TEXT | --float64-bits HEX16 | --float32-bits HEX8 | --erased] [--user NAME | --user-key KEY] [--initialize-globals | --initialize-modules] [--capture-output BYTES] [--json] [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] IR_PATH...\n",
     "    Or replace IR_PATH... with --module NAME --search-path DIR (repeatable).\n",
     "  fln audit --tcb [--json] [--max-bytes BYTES] PATH\n",
-    "  fln why-trusts [--json] [--max-bytes BYTES] [--max-nodes N] NAME PATH\n",
+    "  fln why-trusts [--json] [--max-bytes BYTES] [--max-nodes N] NAME PATH [ROOT...]\n",
     "  fln identity [--json]\n",
     "  fln serve-lsp\n",
     "  fln doctor [--json]\n",
@@ -393,7 +393,8 @@ const USAGE: &str = concat!(
     "`why-trusts NAME` reports the bounded trust closure of one decoded\n",
     "constant: every axiom reachable by following constant references through\n",
     "declaration types, bodies, and inductive constructors across the closed\n",
-    "set. Recursor reduction rules, instance selection, and rewrite provenance\n",
+    "set. Supply the package, toolchain and dependency directories as separate\n",
+    "roots. Recursor reduction rules, instance selection, and rewrite provenance\n",
     "are not traversed; this is not the Palimpsest causal graph.\n",
     "`identity` prints the baked build facts: package version, product root,\n",
     "modes, and the SUITE.lock reference/corpus/toolchain pins this binary was\n",
@@ -648,6 +649,7 @@ enum MultiplexerCommand {
     WhyTrusts {
         name: String,
         path: PathBuf,
+        roots: Vec<PathBuf>,
         max_bytes: usize,
         max_nodes: usize,
         json: bool,
@@ -1519,9 +1521,9 @@ fn parse_why_trusts(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usag
     else {
         return Ok(MultiplexerCommand::Help);
     };
-    let [name, path] = paths.as_slice() else {
+    let [name, path, roots @ ..] = paths.as_slice() else {
         return Err(UsageError(
-            "why-trusts accepts exactly one constant name and one input path".to_owned(),
+            "why-trusts requires a constant name and an input path".to_owned(),
         ));
     };
     let Some(name) = name.to_str() else {
@@ -1532,6 +1534,7 @@ fn parse_why_trusts(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usag
     Ok(MultiplexerCommand::WhyTrusts {
         name: name.to_owned(),
         path: path.clone(),
+        roots: roots.to_vec(),
         max_bytes,
         max_nodes,
         json,
@@ -12024,7 +12027,7 @@ fn decode_trust_surface(
 /// dotted components overlap `target`'s namespace, then the rest sorted.
 fn why_trusts_probe_order(
     target: &str,
-    by_name: &BTreeMap<String, &OleanModulePaths>,
+    by_name: &BTreeMap<String, OleanModulePaths>,
 ) -> Vec<String> {
     let mut order = Vec::with_capacity(by_name.len());
     let mut queued = BTreeSet::new();
@@ -12079,19 +12082,32 @@ fn why_trusts_probe_order(
 /// Resolve `target` lazily inside an `.olean` directory, then read and decode
 /// only its owning module and transitive import closure instead of loading
 /// every unrelated `.olean` in the tree.
-fn decode_why_trusts_directory(
+fn decode_why_trusts_directories<'a>(
     target: &fln::Name,
-    root: &Path,
+    roots: impl IntoIterator<Item = &'a Path>,
     max_bytes: usize,
 ) -> Result<Vec<DecodedTrustModule>, TrustSurfaceError> {
     const MAX_PROBE_CACHE: usize = 16;
 
-    let entries = index_olean_directory(root).map_err(TrustSurfaceError::Read)?;
-    let mut by_name: BTreeMap<String, &OleanModulePaths> = BTreeMap::new();
-    for entry in &entries {
-        let name = entry.name.to_display_string();
-        if by_name.insert(name.clone(), entry).is_some() {
-            return Err(TrustSurfaceError::DuplicateModule(name));
+    let mut by_name = BTreeMap::new();
+    for root in roots {
+        let metadata = std::fs::symlink_metadata(root).map_err(|error| {
+            TrustSurfaceError::Read(BoundedReadFailure::Input {
+                subject: "trust-surface root",
+                detail: format!("cannot inspect {}: {error}", root.display()),
+            })
+        })?;
+        if !metadata.is_dir() {
+            return Err(TrustSurfaceError::Read(BoundedReadFailure::Input {
+                subject: "trust-surface root",
+                detail: format!("{} must be a real directory in a module set", root.display()),
+            }));
+        }
+        for entry in index_olean_directory(root).map_err(TrustSurfaceError::Read)? {
+            let name = entry.name.to_display_string();
+            if by_name.insert(name.clone(), entry).is_some() {
+                return Err(TrustSurfaceError::DuplicateModule(name));
+            }
         }
     }
 
@@ -12106,7 +12122,7 @@ fn decode_why_trusts_directory(
     let mut owner: Option<(String, DecodedTrustModule)> = None;
     let target_display = target.to_display_string();
     for candidate in why_trusts_probe_order(&target_display, &by_name) {
-        let entry = by_name[&candidate];
+        let entry = &by_name[&candidate];
         let raw = read_olean_module_bytes(entry, &mut total_bytes, max_bytes)
             .map_err(TrustSurfaceError::Read)?;
         let decoded = decode_one_trust_module(&raw)?;
@@ -12163,7 +12179,7 @@ fn decode_why_trusts_directory(
             let next = if let Some(cached) = probe_cache.remove(&imported) {
                 cached
             } else {
-                let entry = by_name[&imported];
+                let entry = &by_name[&imported];
                 let raw = read_olean_module_bytes(entry, &mut total_bytes, max_bytes)
                     .map_err(TrustSurfaceError::Read)?;
                 decode_one_trust_module(&raw)?
@@ -12371,6 +12387,7 @@ struct WhyTrustsReport {
 fn why_trusts(
     target: &str,
     path: &Path,
+    roots: &[PathBuf],
     max_bytes: usize,
     max_nodes: usize,
     json: bool,
@@ -12390,8 +12407,12 @@ fn why_trusts(
                 detail: format!("refusing symlink {} ", path.display()),
             }));
         }
-        let decoded = if metadata.is_dir() {
-            decode_why_trusts_directory(&wanted, path, max_bytes)?
+        let decoded = if metadata.is_dir() || !roots.is_empty() {
+            decode_why_trusts_directories(
+                &wanted,
+                std::iter::once(path).chain(roots.iter().map(PathBuf::as_path)),
+                max_bytes,
+            )?
         } else {
             let modules = load_trust_modules(path, max_bytes).map_err(TrustSurfaceError::Read)?;
             decode_trust_surface(modules)?
@@ -16157,10 +16178,11 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
         Ok(MultiplexerCommand::WhyTrusts {
             name,
             path,
+            roots,
             max_bytes,
             max_nodes,
             json,
-        }) => why_trusts(&name, &path, max_bytes, max_nodes, json),
+        }) => why_trusts(&name, &path, &roots, max_bytes, max_nodes, json),
         Ok(MultiplexerCommand::SourceCheck {
             paths,
             max_bytes,
@@ -21513,11 +21535,11 @@ mod tests {
             ("Mid.Witness", r#""axioms":["Base.P"]"#),
             ("Base.ax", r#""axioms":["Base.P","Base.ax"]"#),
         ] {
-            let output = why_trusts(target, &dir, tight_limit, 16, true);
+            let output = why_trusts(target, &dir, &[], tight_limit, 16, true);
             assert_eq!(output.exit_code, 0, "{}", output.stderr);
             assert!(output.stdout.contains(expected), "{}", output.stdout);
         }
-        let incomplete = why_trusts("Mid.incomplete", &dir, tight_limit, 16, true);
+        let incomplete = why_trusts("Mid.incomplete", &dir, &[], tight_limit, 16, true);
         assert_eq!(incomplete.exit_code, 3, "{}", incomplete.stdout);
         assert!(
             incomplete
@@ -21525,6 +21547,36 @@ mod tests {
                 .contains(r#""unresolvedSample":["MissingType"]"#)
         );
         assert!(incomplete.stderr.contains("inconclusive"));
+
+        let package = unique_scratch_root("why-trusts-package");
+        let toolchain = unique_scratch_root("why-trusts-library");
+        std::fs::write(package.join("Mid.olean"), &mid_bytes).unwrap();
+        std::fs::write(toolchain.join("Base.olean"), &base_bytes).unwrap();
+        let query = |first: &Path, second: &Path, limit: usize| {
+            run([
+                OsString::from("why-trusts"),
+                OsString::from("--json"),
+                OsString::from("--max-bytes"),
+                OsString::from(limit.to_string()),
+                OsString::from("Mid.Witness"),
+                first.as_os_str().to_owned(),
+                second.as_os_str().to_owned(),
+            ])
+        };
+        for (first, second) in [(&package, &toolchain), (&toolchain, &package)] {
+            let output = query(first, second, tight_limit);
+            assert_eq!(output.exit_code, 0, "{}", output.stderr);
+            assert!(
+                output.stdout.contains(r#""axioms":["Base.P"]"#),
+                "{}",
+                output.stdout
+            );
+        }
+        let short = query(&package, &toolchain, tight_limit - 1);
+        assert_eq!(short.exit_code, 3, "{}", short.stderr);
+        let duplicate = query(&package, &package, tight_limit);
+        assert_eq!(duplicate.exit_code, 1, "{}", duplicate.stdout);
+        assert!(duplicate.stderr.contains("module Mid appears more than once"));
 
         // A missing transitive import inside the target's closure is still refused.
         let missing = run([
