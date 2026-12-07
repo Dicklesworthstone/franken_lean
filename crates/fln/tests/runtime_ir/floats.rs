@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use fln::imported_ir::{EntryArgument, VerifiedPartition};
+use fln::imported_ir::{CompiledIr, EntryArgument, VerifiedPartition};
 use fln_olean::ir::IrModule;
 
 const ALIASES: &str = "abbrev IRFloat := Float\nabbrev IRFloat32 := Float32\n";
@@ -57,6 +57,13 @@ fn cases(wide: bool) -> Vec<Case> {
             EntryArgument::Float32Bits(bits as u32)
         }
     };
+    let bits = |x: f64| {
+        if wide {
+            x.to_bits()
+        } else {
+            u64::from((x as f32).to_bits())
+        }
+    };
     let observe = |expression| format!("({expression}).toBits.toNat");
     let mut result = vec![
         Case {
@@ -99,11 +106,11 @@ fn cases(wide: bool) -> Vec<Case> {
             label: "scalar-math",
             ty: format!("{family} -> {family} -> {family}"),
             body: format!("fun x y => {family}.sqrt ({family}.pow x y)"),
-            application: observe("compiled 2.0 2.0".into()),
-            expected: two,
+            application: observe("compiled 4.0 3.0".into()),
+            expected: bits(8.0),
             params: vec![scalar.clone(), scalar.clone()],
             result: scalar.clone(),
-            arguments: Some(vec![argument(two), argument(two)]),
+            arguments: Some(vec![argument(bits(4.0)), argument(bits(3.0))]),
             reduced: None,
             higher_universe: false,
         },
@@ -451,24 +458,33 @@ fn directory(label: &str) -> PathBuf {
     path
 }
 
-fn native_result(
+fn native_replay(
     module: &IrModule,
     entry: &str,
     arguments: &[EntryArgument],
-) -> fln::ClosedFloatValue {
-    let path = std::env::var_os("FLN_BUILTIN_PARTITION")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            fln_core::checked_workspace_root!().join("contracts/builtin_partition.tsv")
+) -> (CompiledIr, VmExit) {
+    static PARTITION: std::sync::OnceLock<VerifiedPartition> = std::sync::OnceLock::new();
+    let partition = PARTITION.get_or_init(|| {
+        let path = std::env::var_os("FLN_BUILTIN_PARTITION")
+            .or_else(|| std::env::var_os("FLN_REFERENCE_PARTITION"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                fln_core::checked_workspace_root!().join("contracts/builtin_partition.tsv")
+            });
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!(
+                "{}: {error}; run scripts/extract/census_materialize.sh",
+                path.display()
+            )
         });
-    let partition =
-        VerifiedPartition::from_pinned_tsv(&std::fs::read_to_string(path).unwrap()).unwrap();
+        VerifiedPartition::from_pinned_tsv(&text).unwrap()
+    });
     let users = module.decls.iter().map(|row| row.name().clone()).collect();
     let compiled = fln::imported_ir::compile(
         std::slice::from_ref(module),
         &name(entry),
         arguments,
-        &partition,
+        partition,
         &users,
         Default::default(),
     )
@@ -478,6 +494,15 @@ fn native_result(
         .outcome
         .into_complete()
         .unwrap();
+    (compiled, exit)
+}
+
+fn native_result(
+    module: &IrModule,
+    entry: &str,
+    arguments: &[EntryArgument],
+) -> fln::ClosedFloatValue {
+    let (compiled, exit) = native_replay(module, entry, arguments);
     compiled.closed_float_value(&exit).unwrap().unwrap()
 }
 
@@ -576,6 +601,96 @@ fn pin_case(lean: &Path, case: &Case, compiled: &IrModule) {
             "mutant",
             &format!("{bits}\n{bits}"),
         );
+    }
+}
+
+#[test]
+fn the_pin_and_native_importer_agree_on_scalar_math_and_classification() {
+    let Some(lean) = reference_required() else {
+        return;
+    };
+    let base = base();
+    for wide in [false, true] {
+        let math = cases(wide)
+            .into_iter()
+            .find(|case| case.label == "scalar-math")
+            .unwrap();
+        let compiled = compile_case(&base, &math);
+        let expected = if wide {
+            fln::ClosedFloatValue::Float(math.expected)
+        } else {
+            fln::ClosedFloatValue::Float32(math.expected as u32)
+        };
+        assert_eq!(
+            native_result(
+                &compiled.module,
+                "compiled",
+                math.arguments.as_ref().unwrap()
+            ),
+            expected
+        );
+        pin_case(&lean, &math, &compiled.module);
+
+        // Signed zero, the smallest positive subnormal, negative infinity and
+        // a quiet NaN with a payload distinguish all three predicates.
+        let (family, scalar, patterns) = if wide {
+            (
+                "Float",
+                IrType::Float,
+                [
+                    0x8000_0000_0000_0000,
+                    1,
+                    0xfff0_0000_0000_0000,
+                    0x7ff8_0000_0000_1234,
+                ],
+            )
+        } else {
+            (
+                "Float32",
+                IrType::Float32,
+                [0x8000_0000, 1, 0xff80_0000, 0x7fc0_1234],
+            )
+        };
+        for (predicate, mask) in [("isFinite", 0b0011), ("isInf", 0b0100), ("isNaN", 0b1000)] {
+            let application = patterns
+                .iter()
+                .enumerate()
+                .map(|(i, bits)| {
+                    format!(
+                        "(if compiled ({family}.ofBits {bits}) then {} else 0)",
+                        1 << i
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" + ");
+            let case = Case {
+                label: predicate,
+                ty: format!("{family} -> Bool"),
+                body: format!("fun x => {family}.{predicate} x"),
+                application,
+                expected: mask,
+                params: vec![scalar.clone()],
+                result: IrType::UInt8,
+                arguments: None,
+                reduced: None,
+                higher_universe: false,
+            };
+            let compiled = compile_case(&base, &case);
+            for (i, bits) in patterns.into_iter().enumerate() {
+                let arg = if wide {
+                    EntryArgument::FloatBits(bits)
+                } else {
+                    EntryArgument::Float32Bits(bits as u32)
+                };
+                let (_, exit) = native_replay(&compiled.module, "compiled", &[arg]);
+                assert_eq!(
+                    fln::closed_vm_value(&exit).unwrap(),
+                    Some(fln::ClosedVmValue::Scalar(((mask >> i) & 1) as usize)),
+                    "{family}.{predicate} on {bits:#x}"
+                );
+            }
+            pin_case(&lean, &case, &compiled.module);
+        }
     }
 }
 
