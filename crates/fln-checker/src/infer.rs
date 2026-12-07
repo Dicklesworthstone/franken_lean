@@ -1262,36 +1262,33 @@ fn map_assembly<T>(
     }
 }
 
-fn materialize_free(
+// Charge the same one-node free variable that opening the telescope inserts.
+// The binder already owns its name, so no standalone expression arena is needed.
+fn check_local_identity(
     name: &WireName,
     budget: TermBudget,
     cancelled: &mut dyn FnMut() -> bool,
-) -> TermOutcome<WireExpr> {
+) -> Result<(), MaterializeHalt> {
     let mut control = MaterializationControl::new(budget, cancelled);
-    if let Err(halt) = control.step(0) {
-        return materialize_halted(halt);
-    }
-    let output_units = 1u64.saturating_add(name_owned_units(name));
-    if let Err(halt) = control.output(output_units, 0) {
-        return materialize_halted(halt);
-    }
-    if let Err(halt) = control.arena_node(1, 0) {
-        return materialize_halted(halt);
-    }
-    let Some(root) = ExprId::from_index(0) else {
-        return TermOutcome::Inconclusive(TermStop::Resource {
-            limit: TermLimit::ArenaNodes,
-            allowed: budget.max_arena_nodes.min(u64::from(u32::MAX)),
-            observed: 1,
-            at: 0,
-            completed_steps: control.steps,
-        });
+    control.step(0)?;
+    control.output(1u64.saturating_add(name_owned_units(name)), 0)?;
+    control.arena_node(1, 0)
+}
+
+/// Bound zero denotes the last binder. Select the reachable suffix before
+/// looking up local names, so closed types do no work proportional to scope depth.
+fn active_telescope_binders<B>(
+    binders: &[B],
+    external_bound_span: u32,
+) -> Result<&[B], InferenceFault> {
+    let loose = InferenceFault::LooseBoundVariables {
+        external_bound_span,
     };
-    TermOutcome::Complete(WireExpr::from_parts(
-        vec![ExprNode::Free { name: name.clone() }],
-        Vec::new(),
-        root,
-    ))
+    let needed = usize::try_from(external_bound_span).ok();
+    let first = needed
+        .and_then(|count| binders.len().checked_sub(count))
+        .ok_or(loose)?;
+    Ok(&binders[first..])
 }
 
 struct ArenaAssembler<'a> {
@@ -1741,7 +1738,6 @@ struct TelescopeBinder {
     display_name: WireName,
     style: BinderStyle,
     local_name: WireName,
-    local_reference: TermReference,
     domain: Arc<WireExpr>,
 }
 
@@ -1770,8 +1766,6 @@ struct LetBinderSource {
 /// typing rather than abstracted over like a lambda.
 struct LetBinder {
     local_name: WireName,
-    local_reference: TermReference,
-    declared_type: Arc<WireExpr>,
     value: Arc<WireExpr>,
 }
 
@@ -1842,7 +1836,6 @@ struct LetPending {
     value: Arc<WireExpr>,
     value_origins: Vec<Option<TermReference>>,
     local_name: WireName,
-    local_reference: TermReference,
 }
 
 struct TelescopeState {
@@ -1900,7 +1893,6 @@ enum Continuation {
         state: Box<TelescopeState>,
         domain: Arc<WireExpr>,
         local_name: WireName,
-        local_reference: TermReference,
     },
     TelescopeBody {
         state: Box<TelescopeState>,
@@ -3772,19 +3764,19 @@ impl<'a> InferenceEngine<'a> {
         reference
     }
 
-    fn materialize_free_reference(&mut self, name: &WireName) -> Result<TermReference, LeafHalt> {
-        let term = map_materialization(
-            materialize_free(name, self.control.budget.materialization, self.cancelled),
+    fn check_local_identity(&mut self, name: &WireName) -> Result<(), LeafHalt> {
+        map_assembly(
+            check_local_identity(name, self.control.budget.materialization, self.cancelled),
             InferencePhase::LocalIdentity,
             self.control.progress,
-        )?;
-        Ok(self.store_generated(Arc::new(term)))
+        )
     }
 
-    fn materialize_telescope_subterm(
+    fn materialize_telescope_subterm<'b, B>(
         &mut self,
         reference: TermReference,
-        binders: &[TelescopeBinder],
+        binders: &'b [B],
+        name_of: impl Fn(&'b B) -> &'b WireName,
         phase: InferencePhase,
     ) -> Result<(WireExpr, Vec<Option<TermReference>>), LeafHalt> {
         let facts = self.facts_of(reference.source)?;
@@ -3794,19 +3786,11 @@ impl<'a> InferenceEngine<'a> {
                 index: reference.root.index(),
             }))?
             .external_bound_span;
-        let needed = usize::try_from(external_bound_span).map_err(|_| {
-            LeafHalt::Fault(InferenceFault::LooseBoundVariables {
-                external_bound_span,
-            })
-        })?;
-        if needed > binders.len() {
-            return Err(LeafHalt::Fault(InferenceFault::LooseBoundVariables {
-                external_bound_span,
-            }));
-        }
+        let active =
+            active_telescope_binders(binders, external_bound_span).map_err(LeafHalt::Fault)?;
 
         let source = inference_arena(self.input, &self.generated, reference.source)?;
-        if needed == 0 {
+        if active.is_empty() {
             let (result, copy_origins) = map_materialization(
                 copy_compact_subterm_with_closed_origins(
                     source,
@@ -3831,30 +3815,14 @@ impl<'a> InferenceEngine<'a> {
             return Ok((result, origins));
         }
 
-        // These locals were materialized from exactly their local_name when
-        // installed. Open the active suffix directly from `source` at
-        // `reference.root` in one traversal, avoiding an intermediate copy and
-        // inspection pass.
-        let first = binders.len() - needed;
-        let mut names = Vec::with_capacity(needed);
-        for binder in &binders[first..] {
+        // Bound zero denotes the most recent local. Borrow only the suffix
+        // reachable from this subterm, in outer-to-inner order.
+        let mut names = Vec::with_capacity(active.len());
+        for binder in active {
             self.control
                 .poll(self.cancelled, phase, reference.root.index())
                 .map_err(LeafHalt::stop)?;
-            let replacement =
-                inference_arena(self.input, &self.generated, binder.local_reference.source)?;
-            let Some(ExprNode::Free { name }) = replacement.node(binder.local_reference.root)
-            else {
-                return Err(LeafHalt::Fault(InferenceFault::Materialization {
-                    phase,
-                    fault: TermFault::MissingExpression {
-                        input: TermInput::Replacement,
-                        index: binder.local_reference.root.index(),
-                    },
-                }));
-            };
-            debug_assert_eq!(name, &binder.local_name);
-            names.push(name);
+            names.push(name_of(binder));
         }
         let (opened, open_origins) = map_materialization(
             open_bound_telescope_subterm_with_closed_origins(
@@ -3886,7 +3854,6 @@ impl<'a> InferenceEngine<'a> {
         state: &mut TelescopeState,
         domain: Arc<WireExpr>,
         local_name: WireName,
-        local_reference: TermReference,
     ) -> Result<(), LeafHalt> {
         let source = state
             .sources
@@ -3915,7 +3882,6 @@ impl<'a> InferenceEngine<'a> {
             display_name: source.display_name.clone(),
             style: source.style,
             local_name,
-            local_reference,
             domain,
         });
         state.next = state.next.saturating_add(1);
@@ -4002,15 +3968,19 @@ impl<'a> InferenceEngine<'a> {
                 };
                 (domain, domain_reference)
             } else {
-                let (domain, domain_origins) =
-                    self.materialize_telescope_subterm(source_domain, &state.binders, phase)?;
+                let (domain, domain_origins) = self.materialize_telescope_subterm(
+                    source_domain,
+                    &state.binders,
+                    |binder| &binder.local_name,
+                    phase,
+                )?;
                 let domain = Arc::new(domain);
                 let domain_reference =
                     self.store_generated_with_origins(Arc::clone(&domain), domain_origins);
                 (domain, domain_reference)
             };
             let local_name = self.acquire_assumption_local(&domain)?;
-            let local_reference = self.materialize_free_reference(&local_name)?;
+            self.check_local_identity(&local_name)?;
 
             if state.kind == TelescopeKind::Forall || self.mode.is_checking() {
                 self.in_flight_assumptions.insert(local_name.clone());
@@ -4020,13 +3990,12 @@ impl<'a> InferenceEngine<'a> {
                         state,
                         domain,
                         local_name,
-                        local_reference,
                     },
                     reference: domain_reference,
                 });
             }
 
-            self.install_telescope_binder(&mut state, domain, local_name, local_reference)?;
+            self.install_telescope_binder(&mut state, domain, local_name)?;
         }
 
         let phase = state.kind.body_phase();
@@ -4060,8 +4029,12 @@ impl<'a> InferenceEngine<'a> {
             }
             state.body
         } else {
-            let (body, body_origins) =
-                self.materialize_telescope_subterm(state.body, &state.binders, phase)?;
+            let (body, body_origins) = self.materialize_telescope_subterm(
+                state.body,
+                &state.binders,
+                |binder| &binder.local_name,
+                phase,
+            )?;
             self.store_generated_with_origins(Arc::new(body), body_origins)
         };
         state.kind.record_body_query(&mut self.control.progress);
@@ -4084,17 +4057,7 @@ impl<'a> InferenceEngine<'a> {
         binders: &[LetBinder],
         phase: InferencePhase,
     ) -> Result<(WireExpr, Vec<Option<TermReference>>), LeafHalt> {
-        let carriers: Vec<TelescopeBinder> = binders
-            .iter()
-            .map(|binder| TelescopeBinder {
-                display_name: binder.local_name.clone(),
-                style: BinderStyle::Default,
-                local_name: binder.local_name.clone(),
-                local_reference: binder.local_reference,
-                domain: Arc::clone(&binder.declared_type),
-            })
-            .collect();
-        self.materialize_telescope_subterm(reference, &carriers, phase)
+        self.materialize_telescope_subterm(reference, binders, |binder| &binder.local_name, phase)
     }
 
     /// KR-109: bind the let local to its DECLARED type.
@@ -4128,8 +4091,6 @@ impl<'a> InferenceEngine<'a> {
         self.proof_conv_context = None;
         state.binders.push(LetBinder {
             local_name: pending.local_name,
-            local_reference: pending.local_reference,
-            declared_type: pending.declared_type,
             value: pending.value,
         });
         state.next = state.next.saturating_add(1);
@@ -4171,7 +4132,7 @@ impl<'a> InferenceEngine<'a> {
             let query =
                 self.store_generated_with_origins(Arc::clone(&declared_type), declared_origins);
             let local_name = self.fresh_local_name()?;
-            let local_reference = self.materialize_free_reference(&local_name)?;
+            self.check_local_identity(&local_name)?;
             if state.pending.is_some() {
                 return Err(LeafHalt::Fault(InferenceFault::EmptyWorklist));
             }
@@ -4180,7 +4141,6 @@ impl<'a> InferenceEngine<'a> {
                 value,
                 value_origins,
                 local_name,
-                local_reference,
             });
             return Ok(TelescopeSchedule::Query {
                 continuation: Continuation::LetDeclaredType { state },
@@ -6275,7 +6235,6 @@ impl<'a> InferenceEngine<'a> {
                 mut state,
                 domain,
                 local_name,
-                local_reference,
             } => {
                 self.in_flight_assumptions.remove(&local_name);
                 match state.kind {
@@ -6297,7 +6256,7 @@ impl<'a> InferenceEngine<'a> {
                         state.domain_sorts.push(sort);
                     }
                 }
-                self.install_telescope_binder(&mut state, domain, local_name, local_reference)?;
+                self.install_telescope_binder(&mut state, domain, local_name)?;
                 let TelescopeSchedule::Query {
                     continuation,
                     reference,
@@ -6424,6 +6383,24 @@ fn infer_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telescope_opening_borrows_only_the_reachable_binders() {
+        let binders: Vec<_> = (0..50_000).collect();
+        for needed in [0, 1, 3, 50_000] {
+            let active = active_telescope_binders(&binders, needed).unwrap();
+            let start = binders.len() - needed as usize;
+            assert!(std::ptr::eq(active, &binders[start..]));
+            assert_eq!(active.first().copied(), (needed > 0).then_some(start));
+            assert_eq!(active.last().copied(), (needed > 0).then_some(49_999));
+        }
+        assert!(matches!(
+            active_telescope_binders(&binders, 50_001),
+            Err(InferenceFault::LooseBoundVariables {
+                external_bound_span: 50_001
+            })
+        ));
+    }
 
     #[test]
     fn private_missing_root_is_an_internal_fault() {
