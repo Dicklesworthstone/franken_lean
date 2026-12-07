@@ -2350,7 +2350,7 @@ pub enum InductiveFault {
         parameter: usize,
         fault: Box<InferenceFault>,
     },
-    /// Reducing a recursive field's telescope faulted.
+    /// Reducing a family or recursive-field telescope faulted.
     TelescopeWhnf {
         fault: Box<WhnfFault>,
     },

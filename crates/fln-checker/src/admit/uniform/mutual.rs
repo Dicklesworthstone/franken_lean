@@ -486,13 +486,6 @@ pub(super) fn check(
         if binders > MAX_NONRECURSIVE_FIELDS {
             return Err(field_limit(binders));
         }
-        if !peel_binders_at(declaration.type_(), declaration.type_().root(), p + q)
-            .is_some_and(|(_, tail)| is_sort_at(declaration.type_(), tail))
-        {
-            return Err(InductiveVerdict::Deferred(
-                InductiveSupportLimit::ResultUniverse,
-            ));
-        }
         // NO sibling is visible here. Otherwise a cyclic signature could use
         // the staging environment to justify itself before constructor checking.
         declared_type_is_a_type(
@@ -503,7 +496,8 @@ pub(super) fn check(
             audit.cancelled,
         )
         .map_err(|v| map_member_preamble(name, v))?;
-        let (parameters, tail) = audit.peel(declaration.type_(), p)?;
+        let family_type = audit.family_telescope(environment, entry, p + q)?;
+        let (parameters, tail) = audit.peel(&family_type, p)?;
         let (indices, sort) = audit.peel(&tail, q)?;
         if let Some(expected) = &result_sort {
             if !audit.equal(&sort, expected)? {
