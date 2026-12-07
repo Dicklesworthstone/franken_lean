@@ -21682,7 +21682,7 @@ mod tests {
                     fln::Expr::forall_e(
                         fln::Name::from_components(["A"]),
                         fln::Expr::sort(fln::Level::zero()),
-                        fln::Expr::bvar(0),
+                        fln::Expr::bvar(0).unwrap(),
                         fln::BinderInfo::Default,
                     ),
                 ),
