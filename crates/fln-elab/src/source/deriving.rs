@@ -23,11 +23,18 @@ pub enum DerivingError {
     CannotDeriveNonempty(Name),
     CannotDeriveOrd(Name),
     CannotDeriveRepr(Name),
+    InstanceDiamond { class: Name, target: Name },
 }
 
 impl std::fmt::Display for DerivingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InstanceDiamond { class, target } => write!(
+                f,
+                "failed to delta derive `{}` for `{}`: instance diamond between the target and underlying dictionaries",
+                class.to_display_string(),
+                target.to_display_string()
+            ),
             Self::UnsupportedHandler(name) => write!(
                 f,
                 "unsupported deriving handler `{}`",

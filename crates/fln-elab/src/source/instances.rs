@@ -1621,6 +1621,18 @@ impl Context {
                     .known_type(&value)?
                     .unwrap_or_else(|| frames[index].target.clone());
                 let actual = self.instantiate(&actual)?;
+                // Default application may also leave ordinary parameters open
+                // when it has no remaining instance prerequisites. The pin
+                // assigns this applied default before synthetic-mvar completion;
+                // `apply_default` owns the transaction and checks all instance
+                // obligations. Ordinary answers retain the closed-result gate.
+                if index == 0
+                    && frames[0].default_application
+                    && (value.has_expr_mvar() || actual.has_expr_mvar())
+                {
+                    self.assign_instance_answer(&frames[0], value)?;
+                    return Ok(SearchResult::Solved);
+                }
                 if value.has_expr_mvar()
                     || actual.has_expr_mvar()
                     || ((value.has_level_mvar() || actual.has_level_mvar())
