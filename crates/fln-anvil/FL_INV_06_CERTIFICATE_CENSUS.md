@@ -43,14 +43,14 @@ Tracking: open W7 owner `fln-h1k`; census reconciliation and out-of-line
     pure-`Init.Prelude` `Expr` proofs; zero certificate joins or admission
     authority).
   - `crates/fln-anvil/src/grind.rs`:
-    `b7413a48a94d5e7a07f21fc5299d833a2a9bba3c9da78467f3401fed59963252`
+    `4a2476e0d57c86d0132e53c965e2dbc6a9d573c59919ca22cdba7034ffd9fcca`
     (unified §12.6 `GrindEngine` composing `simp` preprocessing, deterministic
     `TheoryHookId`-ordered hooks including `NormNumTheoryHook` and
     `OmegaLinearHook`, and `egraph` congruence closure + e-matching; delegates
     certificate checking to audited rows 1 and 13 and emits ordinary untrusted
     `Expr` proofs only).
   - `crates/fln-anvil/src/portfolio.rs`:
-    `c927b8795693a18f942fb9c65a0f50f6a5cb7e9529181420405ff14106fce07c`
+    `fd3b30ac4d9ca67d663c4e9ebdbfcff3dda900bdd76ac091b5eb74c0d3973781`
     (deterministic §12.7 speculative tactic portfolio racing under
     `FirstSuccess` and `ShortestProof` with FL-INV-01 sequential/parallel report
     parity and panic-safe FL-INV-07 degradation; emits untrusted `Expr` proofs
@@ -68,7 +68,7 @@ Tracking: open W7 owner `fln-h1k`; census reconciliation and out-of-line
     synthesizer using `Eq.refl`/`Eq.symm`/`Eq.trans`/`congrArg`/`congr`;
     emits untrusted `Expr` data only).
   - `crates/fln-anvil/src/norm_num.rs`:
-    `605c8c05618fb83740df7c4aea34e66159b8eba379b4386cd90f90aed5cd5857`
+    `dfc4fe7bee490a1656a62465286caaf740a68d2ce5036c2551b7dcd3baa09102`
     (metered arbitrary-precision `Nat`/`Int`/`Rat`/`Bool`/`Prop` normalizer +
     canonical `Expr` recognizer + `Init.Prelude` proof candidate synthesizer;
     producer only).

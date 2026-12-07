@@ -389,10 +389,12 @@ mod tests {
 
     #[test]
     fn first_success_is_deterministic_across_parallel_and_sequential_and_cancels_lower_priority() {
+        use std::sync::Barrier;
+
         let p0 = big_proof(8);
         let p1 = big_proof(1);
-        let cancelled_lane2 = Arc::new(AtomicUsize::new(0));
-        let c2 = Arc::clone(&cancelled_lane2);
+        let lane2_saw_cancel = Arc::new(AtomicUsize::new(0));
+        let c2 = Arc::clone(&lane2_saw_cancel);
 
         let lanes: Vec<BoxedLane> = vec![
             Box::new(move |_| PortfolioLaneOutcome::Proved(p0.clone())),
@@ -451,6 +453,64 @@ mod tests {
             );
             assert!(!par.any_inconclusive);
         }
+
+        // Deterministic cooperative-cancellation handshake: lane 0 and lane 1
+        // rendezvous at a barrier so lane 1 is guaranteed to be running when
+        // lane 0 returns `Proved`, then lane 1 observes `cancel() == true`.
+        let barrier = Arc::new(Barrier::new(2));
+        let b0 = Arc::clone(&barrier);
+        let b1 = Arc::clone(&barrier);
+        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let obs = Arc::clone(&observed_cancel);
+        let p_fast = big_proof(3);
+
+        let cancel_lanes: Vec<BoxedLane> = vec![
+            Box::new(move |_| {
+                b0.wait();
+                PortfolioLaneOutcome::Proved(p_fast.clone())
+            }),
+            Box::new(move |cancel| {
+                b1.wait();
+                for _ in 0..5_000_000 {
+                    if cancel() {
+                        obs.store(true, Ordering::Release);
+                        return PortfolioLaneOutcome::Inconclusive;
+                    }
+                    std::thread::yield_now();
+                }
+                PortfolioLaneOutcome::Failed
+            }),
+        ];
+        let cancel_refs: Vec<_> = cancel_lanes
+            .iter()
+            .map(|f| move |c: &dyn Fn() -> bool| f(c))
+            .collect();
+        let report = race_with_report(
+            &cancel_refs,
+            PortfolioConfig {
+                policy: RacingPolicy::FirstSuccess,
+                parallel: true,
+            },
+            &|| false,
+        );
+        assert!(
+            observed_cancel.load(Ordering::Acquire),
+            "lower-priority lane must observe cooperative cancellation after lane 0 succeeds"
+        );
+        assert_eq!(
+            report.outcome,
+            PortfolioOutcome::Winner {
+                index: 0,
+                proof: big_proof(3),
+            }
+        );
+        assert_eq!(
+            report.lane_statuses,
+            vec![
+                PortfolioLaneStatus::Proved { proof_nodes: 7 },
+                PortfolioLaneStatus::Superseded,
+            ]
+        );
     }
 
     #[test]

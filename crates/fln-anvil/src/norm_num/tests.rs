@@ -1247,3 +1247,41 @@ fn preflight_limb_bound_catches_exact_boundary_mul_and_pow() {
         })
     ));
 }
+
+#[test]
+fn eq_and_ne_reject_non_level_one_universe_spoofing() {
+    let l2 = Level::succ(level_one()).expect("level 2");
+    for bad_levels in [
+        vec![],
+        vec![Level::zero()],
+        vec![l2],
+        vec![level_one(), level_one()],
+    ] {
+        let bad_eq = app3(
+            Expr::const_(name(&["Eq"]), bad_levels.clone()),
+            c(&["Nat"]),
+            nat_lit(2),
+            nat_lit(2),
+        );
+        assert!(
+            matches!(
+                evaluate(&bad_eq, NormNumLimits::default()),
+                NormNumEvalOutcome::Unsupported(NormNumRefusal::UnsupportedDomain(_))
+            ),
+            "Eq with bad universe levels {bad_levels:?} must be refused"
+        );
+        let bad_ne = app3(
+            Expr::const_(name(&["Ne"]), bad_levels.clone()),
+            c(&["Nat"]),
+            nat_lit(2),
+            nat_lit(3),
+        );
+        assert!(
+            matches!(
+                evaluate(&bad_ne, NormNumLimits::default()),
+                NormNumEvalOutcome::Unsupported(NormNumRefusal::UnsupportedDomain(_))
+            ),
+            "Ne with bad universe levels {bad_levels:?} must be refused"
+        );
+    }
+}

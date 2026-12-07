@@ -1674,7 +1674,8 @@ fn parse_expr(root: &Expr, meter: &mut Meter<'_>) -> Result<NormNumTerm, ParseEr
                     ExprNode::App { .. } => {
                         let (head, args) = unwind_app(expr);
                         let ExprNode::Const {
-                            name: head_name, ..
+                            name: head_name,
+                            levels: head_levels,
                         } = head.node()
                         else {
                             return Err(ParseError::Unsupported(NormNumRefusal::NonNumericSyntax));
@@ -2088,6 +2089,11 @@ fn parse_expr(root: &Expr, meter: &mut Meter<'_>) -> Result<NormNumTerm, ParseEr
                                 push_binary(&mut stack, op, a, b, depth);
                             }
                             ("Eq", [ty, a, b]) => {
+                                if head_levels.as_slice() != [level_one()] {
+                                    return Err(ParseError::Unsupported(
+                                        NormNumRefusal::UnsupportedDomain(head_name.clone()),
+                                    ));
+                                }
                                 let op = match recognize_domain(ty) {
                                     Some(NormNumDomain::Nat) => NormNumRelOp::NatEq,
                                     Some(NormNumDomain::Int) => NormNumRelOp::IntEq,
@@ -2102,6 +2108,11 @@ fn parse_expr(root: &Expr, meter: &mut Meter<'_>) -> Result<NormNumTerm, ParseEr
                                 push_rel(&mut stack, op, a, b, depth);
                             }
                             ("Ne", [ty, a, b]) => {
+                                if head_levels.as_slice() != [level_one()] {
+                                    return Err(ParseError::Unsupported(
+                                        NormNumRefusal::UnsupportedDomain(head_name.clone()),
+                                    ));
+                                }
                                 let op = match recognize_domain(ty) {
                                     Some(NormNumDomain::Nat) => NormNumRelOp::NatNe,
                                     Some(NormNumDomain::Int) => NormNumRelOp::IntNe,

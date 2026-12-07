@@ -460,46 +460,62 @@ impl GrindEngine {
                 if config.use_simp_preprocess
                     && let Some(simp) = simp_engine
                 {
-                    let mut lhs_simp_cfg = config.simp.clone();
-                    lhs_simp_cfg.max_steps = lhs_simp_cfg
-                        .max_steps
-                        .min(config.max_steps.saturating_sub(steps_used));
-                    match simp.simplify(lhs, ctx, &lhs_simp_cfg, cancel) {
-                        SimpOutcome::Simplified {
-                            result,
-                            proof,
-                            steps,
-                        } => {
-                            steps_used = steps_used.saturating_add(steps);
-                            cur_lhs = result;
-                            lhs_proof = Some(proof);
-                        }
-                        SimpOutcome::Unchanged => {}
-                        SimpOutcome::Inconclusive { steps_used: s, .. } => {
-                            return GrindOutcome::Inconclusive {
-                                steps_used: steps_used.saturating_add(s),
-                            };
+                    let lhs_sort_ok = ctx.infer_type(lhs).is_none_or(|inferred| inferred == *ty);
+                    if lhs_sort_ok {
+                        let mut lhs_simp_cfg = config.simp.clone();
+                        lhs_simp_cfg.max_steps = lhs_simp_cfg
+                            .max_steps
+                            .min(config.max_steps.saturating_sub(steps_used));
+                        match simp.simplify(lhs, ctx, &lhs_simp_cfg, cancel) {
+                            SimpOutcome::Simplified {
+                                result,
+                                proof,
+                                steps,
+                            } => {
+                                steps_used = steps_used.saturating_add(steps);
+                                if ctx
+                                    .infer_type(&result)
+                                    .is_none_or(|inferred| inferred == *ty)
+                                {
+                                    cur_lhs = result;
+                                    lhs_proof = Some(proof);
+                                }
+                            }
+                            SimpOutcome::Unchanged => {}
+                            SimpOutcome::Inconclusive { steps_used: s, .. } => {
+                                return GrindOutcome::Inconclusive {
+                                    steps_used: steps_used.saturating_add(s),
+                                };
+                            }
                         }
                     }
-                    let mut rhs_simp_cfg = config.simp.clone();
-                    rhs_simp_cfg.max_steps = rhs_simp_cfg
-                        .max_steps
-                        .min(config.max_steps.saturating_sub(steps_used));
-                    match simp.simplify(rhs, ctx, &rhs_simp_cfg, cancel) {
-                        SimpOutcome::Simplified {
-                            result,
-                            proof,
-                            steps,
-                        } => {
-                            steps_used = steps_used.saturating_add(steps);
-                            cur_rhs = result;
-                            rhs_proof = Some(proof);
-                        }
-                        SimpOutcome::Unchanged => {}
-                        SimpOutcome::Inconclusive { steps_used: s, .. } => {
-                            return GrindOutcome::Inconclusive {
-                                steps_used: steps_used.saturating_add(s),
-                            };
+                    let rhs_sort_ok = ctx.infer_type(rhs).is_none_or(|inferred| inferred == *ty);
+                    if rhs_sort_ok {
+                        let mut rhs_simp_cfg = config.simp.clone();
+                        rhs_simp_cfg.max_steps = rhs_simp_cfg
+                            .max_steps
+                            .min(config.max_steps.saturating_sub(steps_used));
+                        match simp.simplify(rhs, ctx, &rhs_simp_cfg, cancel) {
+                            SimpOutcome::Simplified {
+                                result,
+                                proof,
+                                steps,
+                            } => {
+                                steps_used = steps_used.saturating_add(steps);
+                                if ctx
+                                    .infer_type(&result)
+                                    .is_none_or(|inferred| inferred == *ty)
+                                {
+                                    cur_rhs = result;
+                                    rhs_proof = Some(proof);
+                                }
+                            }
+                            SimpOutcome::Unchanged => {}
+                            SimpOutcome::Inconclusive { steps_used: s, .. } => {
+                                return GrindOutcome::Inconclusive {
+                                    steps_used: steps_used.saturating_add(s),
+                                };
+                            }
                         }
                     }
                     if steps_used > config.max_steps {
@@ -739,6 +755,16 @@ impl GrindEngine {
                             cancel,
                         ) {
                             Ok(synth) => {
+                                // Ensure the synthesized e-graph proof matches the goal's sort/level
+                                // before stitching it into `Eq.trans`/`Eq.symm`.
+                                if synth.ty != ty.ty || synth.level != ty.level {
+                                    return fallback_after_simp(
+                                        ty,
+                                        &cur_lhs,
+                                        &cur_rhs,
+                                        lhs_proof.is_some() || rhs_proof.is_some(),
+                                    );
+                                }
                                 let proof = stitch_equality_proof(
                                     ty,
                                     lhs,
@@ -1147,6 +1173,7 @@ fn collect_pattern_vars(
     max_steps: u64,
     cancel: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<Name>, LowerError> {
+    let mut visited_nodes: BTreeSet<usize> = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut order = Vec::new();
     let mut stack = vec![(expr, 0usize)];
@@ -1159,6 +1186,10 @@ fn collect_pattern_vars(
             return Err(LowerError::Inconclusive);
         }
         let cur = unwrap_mdata(raw);
+        let ptr = std::ptr::from_ref(cur.node()) as usize;
+        if !visited_nodes.insert(ptr) {
+            continue;
+        }
         match cur.node() {
             ExprNode::MVar { id } => {
                 if seen.insert(id.0.clone()) {
@@ -1445,5 +1476,64 @@ mod tests {
         ));
         assert_eq!(subterms.len(), 33);
         assert!(steps < 200, "shared DAG traversal blew up: steps={steps}");
+
+        // Shared DAG pattern variable collection is also O(unique DAG nodes).
+        let mut pat_dag = mv("x");
+        for _ in 0..32 {
+            pat_dag = Expr::app(pat_dag.clone(), pat_dag);
+        }
+        let mut pat_steps = 0u64;
+        let vars = collect_pattern_vars(&pat_dag, &mut pat_steps, 10_000, &mut || false)
+            .expect("collect_pattern_vars on shared DAG");
+        assert_eq!(vars, vec![n(&["x"])]);
+        assert!(
+            pat_steps < 200,
+            "shared DAG pattern var scan blew up: pat_steps={pat_steps}"
+        );
+    }
+
+    #[test]
+    fn grind_refuses_mismatched_head_return_sort_instead_of_emitting_ill_typed_proof() {
+        let nat_ty = c(&["Nat"]);
+        let bool_ty = c(&["Bool"]);
+        let t_nat = TypedExpr::new(nat_ty.clone(), Level::one());
+        let t_bool = TypedExpr::new(bool_ty, Level::one());
+        let f = Expr::fvar(FVarId(n(&["f"])));
+        let a = Expr::fvar(FVarId(n(&["a"])));
+        let b = Expr::fvar(FVarId(n(&["b"])));
+        let h = Expr::fvar(FVarId(n(&["h"])));
+
+        // Deliberately misregister `f : Nat → Bool` while goal claims `@Eq Nat (f a) (f b)`.
+        let mut ctx = SimpContext::new();
+        ctx.add_head(f.clone(), vec![t_nat], t_bool);
+        ctx.add_atom(a.clone(), nat_ty.clone(), Level::one());
+        ctx.add_atom(b.clone(), nat_ty.clone(), Level::one());
+
+        let goal = eq_prop_expr(
+            &Level::one(),
+            &nat_ty,
+            &app(f.clone(), a.clone()),
+            &app(f, b.clone()),
+        );
+        let hyps = vec![GrindHypothesis {
+            name: n(&["h"]),
+            lhs: a,
+            rhs: b,
+            proof: h,
+        }];
+        let outcome = GrindEngine::empty().grind(
+            &goal,
+            &ctx,
+            None,
+            &hyps,
+            &[],
+            &GrindConfig::default(),
+            &mut || false,
+        );
+        assert_eq!(
+            outcome,
+            GrindOutcome::Stuck,
+            "sort-mismatched synthesized proof must never be returned as Proved"
+        );
     }
 }
