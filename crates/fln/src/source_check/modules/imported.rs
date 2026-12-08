@@ -2017,6 +2017,15 @@ impl Engine {
                         "missing equation option rows",
                     ));
                 }
+                if rows.windows(2).any(|pair| {
+                    pair[0].0.quick_cmp(&pair[1].0) != std::cmp::Ordering::Less
+                }) {
+                    return Err(SourceOleanImportError::Metadata {
+                        module: report.module.clone(),
+                        declaration: report.module.clone(),
+                        reason: "equation option map is not in Lean name search order",
+                    });
+                }
                 let mut owners = AttributeOwners::new(
                     &checked.modules[index].decoded.constants,
                     rows.len(),

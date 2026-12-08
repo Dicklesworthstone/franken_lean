@@ -420,8 +420,8 @@ pub fn freeze_definition(
     if state.definitions.contains_key(name) {
         return Ok(env.clone());
     }
-    let exposed =
-        scope.private_module.is_none() || scope.public_declarations && scope.expose_definitions;
+    let exposed = is_definition
+        && (scope.private_module.is_none() || scope.public_declarations && scope.expose_definitions);
     let policy = Policy {
         exposed,
         nonrecursive: option(scope, options, "backward.eqns.nonrecursive", true)?,
@@ -435,7 +435,8 @@ pub fn freeze_definition(
     // The pin persists only nondefault options. Avoid adding native-only
     // state to every ordinary library's logical root; the engine may authorize
     // default realization separately for a definition this source owns.
-    if flags == 7 || (!is_definition && flags & !1 == 6) {
+    let defaults = policy.nonrecursive && policy.deep_recursive_split && !policy.use_backward;
+    if defaults && (policy.exposed || !is_definition) {
         return Ok(env.clone());
     }
     append(env, name, 0, flags).map_err(failure_set)

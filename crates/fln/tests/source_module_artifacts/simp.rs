@@ -1162,10 +1162,17 @@ fn checked_equations_replay_across_fresh_module_sessions() {
 fn definition_time_equation_options_survive_compilation_and_physical_import() {
     let initial = Engine::builder().build_empty();
     let module = name("Main");
-    let files = [SourceModuleInput {
-        name: &module,
-        source: b"prelude\ndef plain.{u} {A : Sort u} (x : A) : A := x\ntheorem keep (p : Prop) (h : p) : p := h\nopaque hidden.{u} {A : Sort u} (x : A) : A := x\naxiom unrelated : Prop",
-    }];
+    let imported_module = name("Base");
+    let files = [
+        SourceModuleInput {
+            name: &imported_module,
+            source: b"prelude\ndef plain.{u} {A : Sort u} (x : A) : A := x",
+        },
+        SourceModuleInput {
+            name: &module,
+            source: b"prelude\nimport Base\ntheorem keep (p : Prop) (h : p) : p := h\nopaque hidden.{u} {A : Sort u} (x : A) : A := plain x\naxiom unrelated : Prop",
+        },
+    ];
     for (option, value) in [
         ("backward.eqns.nonrecursive", false),
         ("backward.eqns.deepRecursiveSplit", false),
@@ -1184,7 +1191,19 @@ fn definition_time_equation_options_survive_compilation_and_physical_import() {
             .unwrap()
             .into_complete()
             .unwrap();
-        let rows = metadata(&built.artifacts[0].bytes).equation_options;
+        let mut rows = Vec::new();
+        for artifact in &built.artifacts {
+            let owned = metadata(&artifact.bytes).equation_options;
+            if artifact.name == imported_module {
+                assert_eq!(owned.len(), 1);
+                assert_eq!(owned[0].0, name("plain"));
+            } else {
+                assert_eq!(owned.len(), 2);
+                assert!(owned.iter().all(|(n, _)| *n != name("plain")));
+            }
+            rows.extend(owned);
+        }
+        rows.sort_by(|a, b| a.0.quick_cmp(&b.0));
         assert_eq!(rows.len(), 3);
         for decl in ["plain", "keep", "hidden"] {
             let (_, saved) = rows.iter().find(|(n, _)| *n == name(decl)).unwrap();
