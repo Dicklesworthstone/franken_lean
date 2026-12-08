@@ -449,6 +449,7 @@ pub(super) fn compile(
         float_result,
         reference_functions,
         output_byte_limit: None,
+        stdin: None,
         callable_entry: callable.then_some((flbc::FunctionId::new(callable_entry.get()), expected)),
         initialization: None,
         native_externs: native_order

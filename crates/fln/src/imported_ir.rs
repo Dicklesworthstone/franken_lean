@@ -34,6 +34,8 @@ use fln_vm::interpreter::{CancellationProbe, ExecutionLimits, VmExit};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use native_effects::StreamCapabilities;
+
 mod boxed_library;
 mod captured_output;
 mod constructor_updates;
@@ -277,6 +279,7 @@ pub struct CompiledIr {
     reference_functions: Vec<ReferenceFunction>,
     native_externs: Vec<String>,
     output_byte_limit: Option<usize>,
+    stdin: Option<Box<str>>,
     initialization: Option<globals::InitializationPlan>,
     float_result: Option<crate::FloatWidth>,
     callable_entry: Option<(flbc::FunctionId, usize)>,
@@ -428,17 +431,18 @@ impl CompiledIr {
         limits: ExecutionLimits,
         cancellation: Option<&dyn CancellationProbe>,
     ) -> IrExecution {
-        let (outcome, captured_output) = match self.output_byte_limit {
-            Some(max_bytes) => {
+        let (outcome, captured_output) = match (self.output_byte_limit, self.stdin.as_deref()) {
+            (Some(_), _) | (_, Some(_)) => {
                 let (outcome, output) = captured_output::execute(
                     self.program.program(),
                     limits,
                     cancellation,
-                    max_bytes,
+                    self.output_byte_limit.unwrap_or(0),
+                    self.stdin.as_deref(),
                 );
-                (outcome, Some(output))
+                (outcome, self.output_byte_limit.map(|_| output))
             }
-            None => (
+            (None, None) => (
                 fln_vm::interpreter::execute(self.program.program(), limits, cancellation),
                 None,
             ),
@@ -748,7 +752,7 @@ pub fn compile_callable_with_options(
         &[],
         partition,
         user_declarations,
-        options,
+        (options, None),
         true,
     )?;
     let (function, arity) = compiled
@@ -772,13 +776,29 @@ pub fn compile_with_options(
     user_declarations: &BTreeSet<Name>,
     options: IrExecutionOptions,
 ) -> Result<CompiledIr, IrExecutionError> {
+    compile_with_stdio(modules, entry, arguments, partition, user_declarations, options, None)
+}
+
+/// Compile a selected entry with optional deterministic UTF-8 stdin. Each run
+/// starts at the first byte. Stream.getLine keeps line terminators and returns
+/// an empty string at EOF. With `None`, stdin remains unavailable. Output
+/// authorization is independent and uses `options.capture_output_bytes`.
+pub fn compile_with_stdio(
+    modules: &[IrModule],
+    entry: &Name,
+    arguments: &[EntryArgument],
+    partition: &VerifiedPartition,
+    user_declarations: &BTreeSet<Name>,
+    options: IrExecutionOptions,
+    stdin: Option<&str>,
+) -> Result<CompiledIr, IrExecutionError> {
     compile_with_policy(
         modules,
         entry,
         arguments,
         partition,
         user_declarations,
-        options,
+        (options, stdin),
         false,
     )
 }
@@ -789,15 +809,22 @@ fn compile_with_policy(
     arguments: &[EntryArgument],
     partition: &VerifiedPartition,
     user_declarations: &BTreeSet<Name>,
-    options: IrExecutionOptions,
+    (options, stdin): (IrExecutionOptions, Option<&str>),
     callable: bool,
 ) -> Result<CompiledIr, IrExecutionError> {
+    if stdin.is_some_and(|input| input.len() > fln_vm::interpreter::MAX_REFERENCE_STDIN_BYTES) {
+        return Err(IrExecutionError::Limit("Reference stdin bytes"));
+    }
     let IrExecutionOptions {
         limits,
         capture_output_bytes: output_byte_limit,
         initialize_globals,
         initialize_modules,
     } = options;
+    let streams = StreamCapabilities {
+        stdin: stdin.is_some(),
+        output: output_byte_limit.is_some(),
+    };
     let count = modules
         .iter()
         .try_fold(0usize, |n, m| {
@@ -889,7 +916,7 @@ fn compile_with_policy(
             };
             natives.insert(
                 name,
-                Native::with_output(row, arity, output_byte_limit.is_some())?,
+                Native::with_streams(row, arity, streams)?,
             );
             continue;
         }
@@ -911,7 +938,7 @@ fn compile_with_policy(
             pending.insert(name.parent());
             natives.insert(
                 name,
-                Native::boxed(row, boxed, output_byte_limit.is_some())?,
+                Native::boxed(row, boxed, streams)?,
             );
             continue;
         }
@@ -1068,6 +1095,7 @@ fn compile_with_policy(
         callable,
     )?;
     compiled.output_byte_limit = output_byte_limit;
+    compiled.stdin = stdin.map(Box::from);
     compiled.initialization = initialization;
     Ok(compiled)
 }
@@ -1199,27 +1227,27 @@ impl Native {
     }
 
     fn new(row: &'static GeneratedExternRow, arity: usize) -> Result<Self, IrExecutionError> {
-        Self::with_output(row, arity, false)
+        Self::with_streams(row, arity, StreamCapabilities::default())
     }
 
     fn boxed(
         row: &'static GeneratedExternRow,
         boxed: native_signature::BoxedNative,
-        captured_output: bool,
+        streams: StreamCapabilities,
     ) -> Result<Self, IrExecutionError> {
-        let mut native = Self::with_output(row, native_signature::ir_arity(row)?, captured_output)?;
+        let mut native = Self::with_streams(row, native_signature::ir_arity(row)?, streams)?;
         native.ir_arity = boxed.arity();
         native.boxed = Some(boxed);
         Ok(native)
     }
 
-    fn with_output(
+    fn with_streams(
         row: &'static GeneratedExternRow,
         arity: usize,
-        captured_output: bool,
+        streams: StreamCapabilities,
     ) -> Result<Self, IrExecutionError> {
         let name = Name::from_components(row.name.split('.'));
-        let effect = native_effects::classify(row, captured_output)?;
+        let effect = native_effects::classify(row, streams)?;
         if matches!(
             row.id,
             "extern:isExclusiveUnsafe" | "extern:dbgTraceIfShared" | "extern:ptrAddrUnsafe"

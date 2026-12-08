@@ -131,9 +131,15 @@ pub(super) fn erase_state_arguments(
     Ok(changed)
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct StreamCapabilities {
+    pub(super) stdin: bool,
+    pub(super) output: bool,
+}
+
 pub(super) fn classify(
     row: &GeneratedExternRow,
-    captured_output: bool,
+    streams: StreamCapabilities,
 ) -> Result<fir::EffectClass, IrExecutionError> {
     match (row.effect, row.id) {
         // The source definitions are logically pure, but their reviewed
@@ -141,7 +147,7 @@ pub(super) fn classify(
         // Preserve even unused/repeated calls and require the same bounded
         // output capability as native stdout/stderr.
         ("pure", "extern:panicCore" | "extern:dbgTrace") => {
-            if captured_output {
+            if streams.output {
                 Ok(fir::EffectClass::Io)
             } else {
                 Err(unsupported(
@@ -172,7 +178,8 @@ pub(super) fn classify(
             | "extern:ST.Prim.Ref.swap"
             | "extern:ST.Prim.Ref.take",
         ) => Ok(fir::EffectClass::State),
-        ("io", "extern:IO.getStdout" | "extern:IO.getStderr") if captured_output => {
+        ("io", "extern:IO.getStdin") if streams.stdin => Ok(fir::EffectClass::Io),
+        ("io", "extern:IO.getStdout" | "extern:IO.getStderr") if streams.output => {
             Ok(fir::EffectClass::Io)
         }
         _ => Err(unsupported(
@@ -249,7 +256,7 @@ pub(super) fn validate_world_parameters(
     Ok(())
 }
 
-/// Remove only the pin's literal erased world from direct native output
+/// Remove only the pin's literal erased world from direct native stream
 /// getter calls, after validating the original IR telescope. The rewritten
 /// graph is validated again against Golem's zero-argument native signature.
 /// First-class getters use their reviewed boxed wrapper, which retains the
@@ -263,7 +270,7 @@ pub(super) fn erase_world_arguments(
         .iter()
         .filter(|(_, native)| {
             native.boxed.is_none()
-                && matches!(native.id, "extern:IO.getStdout" | "extern:IO.getStderr")
+                && matches!(native.id, "extern:IO.getStdin" | "extern:IO.getStdout" | "extern:IO.getStderr")
         })
         .map(|(name, _)| name.clone())
         .collect();

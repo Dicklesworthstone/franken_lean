@@ -2218,7 +2218,43 @@ pub fn execute_with_context(
     finish_run(run(
         program,
         limits,
-        context,
+        (context, None),
+        cancellation,
+        None,
+        None,
+        None,
+    ))
+}
+
+/// Maximum size of the UTF-8 transcript supplied to a Reference program.
+pub const MAX_REFERENCE_STDIN_BYTES: usize = MAX_FILE_READ_INPUT_BYTES;
+
+/// Execute compiled Reference stream callbacks against supplied UTF-8 input.
+/// The read cursor belongs to this run. Output callbacks still require a
+/// matching bounded memory capture and never fall back to the host.
+pub fn execute_with_reference_stdin(
+    program: &ValidatedProgram,
+    limits: ExecutionLimits,
+    input: &str,
+    cancellation: Option<&dyn CancellationProbe>,
+) -> Outcome<VmExit> {
+    if input.len() > MAX_REFERENCE_STDIN_BYTES {
+        return Outcome::Inconclusive(
+            Inconclusive::resource(ResourceUsage {
+                reason: ResourceReason::Memory {
+                    limit_bytes: MAX_REFERENCE_STDIN_BYTES as u64,
+                },
+                allowed: MAX_REFERENCE_STDIN_BYTES as u64,
+                observed: input.len() as u64,
+            })
+            .with_progress("Reference stdin byte allowance"),
+        );
+    }
+    let context = CommandExecutionContext::UNLIMITED.with_captured_reference_output();
+    finish_run(run(
+        program,
+        limits,
+        (context, Some(input)),
         cancellation,
         None,
         None,
@@ -2265,7 +2301,7 @@ pub fn execute_function_with_context(
     finish_run(run(
         program,
         limits,
-        context,
+        (context, None),
         cancellation,
         None,
         Some((function, arguments)),
@@ -2288,7 +2324,7 @@ pub fn execute_function_with_macro_lookup(
     finish_run(run(
         program,
         limits,
-        CommandExecutionContext::UNLIMITED,
+        (CommandExecutionContext::UNLIMITED, None),
         cancellation,
         None,
         Some((function, arguments)),
@@ -2313,7 +2349,7 @@ pub fn execute_function_with_macro_methods(
     finish_run(run(
         program,
         limits,
-        CommandExecutionContext::UNLIMITED,
+        (CommandExecutionContext::UNLIMITED, None),
         cancellation,
         None,
         Some((function, arguments)),
@@ -2385,7 +2421,7 @@ pub fn execute_cached_with_context(
     finish_run(run(
         program,
         limits,
-        command_context,
+        (command_context, None),
         cancellation,
         Some(caches),
         None,
@@ -2428,7 +2464,7 @@ fn cache_namespace(
 fn run(
     program: &ValidatedProgram,
     limits: ExecutionLimits,
-    command_context: CommandExecutionContext,
+    (command_context, mut stdin): (CommandExecutionContext, Option<&str>),
     cancellation: Option<&dyn CancellationProbe>,
     mut inline_caches: Option<&mut InlineCaches>,
     invocation: Option<(FunctionId, Vec<Obj>)>,
@@ -3553,6 +3589,7 @@ fn run(
                         result_ownership,
                         reading,
                         command_context,
+                        stdin.is_some(),
                     ) {
                         return Ok(VmExit::Refused {
                             refusal,
@@ -3564,7 +3601,7 @@ fn run(
                         args,
                         argument_ownership,
                     )?;
-                    let value = match execute_stdio_apply(&closure, &args, reading, command_context)
+                    let value = match execute_stdio_apply(&closure, &args, reading, command_context, &mut stdin)
                     {
                         Ok(value) => value,
                         Err(refusal) => {
@@ -3770,9 +3807,10 @@ fn run(
                                         result_ownership,
                                         reading,
                                         command_context,
+                                        stdin.is_some(),
                                     )
                                     .and_then(|()| {
-                                        execute_stdio_apply(&value, &args, reading, command_context)
+                                        execute_stdio_apply(&value, &args, reading, command_context, &mut stdin)
                                     });
                                     let result = match result {
                                         Ok(result) => result,
@@ -4050,8 +4088,9 @@ fn validate_stdio_apply(
     result_ownership: CallableResultOwnership,
     reading: bool,
     context: CommandExecutionContext,
+    has_stdin: bool,
 ) -> Result<(), VmRefusal> {
-    if context.captured_reference_output && reading {
+    if context.captured_reference_output && reading && !has_stdin {
         return Err(VmRefusal::NativeStdoutContract {
             reason: "captured Reference output does not authorize stream reads",
         });
@@ -4133,6 +4172,7 @@ fn execute_stdio_apply(
     args: &[Obj],
     reading: bool,
     context: CommandExecutionContext,
+    stdin: &mut Option<&str>,
 ) -> Result<Obj, VmRefusal> {
     if reading {
         let [world] = args else {
@@ -4140,6 +4180,27 @@ fn execute_stdio_apply(
                 reason: "getLine requires exactly one world argument",
             });
         };
+        if context.captured_reference_output {
+            let input = stdin.as_mut().ok_or(VmRefusal::NativeStdoutContract {
+                reason: "captured Reference input requires a transcript",
+            })?;
+            if !world.is_scalar() || world.unbox() != 0 {
+                return Err(type_mismatch("native stdin getLine", 0, "world scalar 0", world));
+            }
+            // Match the exact callback belonging to the current stdin stream.
+            // A native getLine projected from stdout or stderr cannot consume it.
+            let callback = Obj::stdio_stdin().and_then(|stream| stream.try_ctor_child(3));
+            if !callback.is_some_and(|callback| callback.identity_token() == closure.identity_token()) {
+                return Err(VmRefusal::NativeStdoutContract {
+                    reason: "getLine callback does not belong to captured stdin",
+                });
+            }
+            let end = input.find('\n').map_or(input.len(), |index| index + 1);
+            let (line, rest) = input.split_at(end);
+            *input = rest;
+            // Compiled IO.Result.ok has tag zero and one owned payload.
+            return Ok(Obj::mk_ctor(0, vec![Obj::mk_string(line)], &[]));
+        }
         return closure
             .try_stdio_get_line(world, MAX_FILE_READ_INPUT_BYTES, MAX_FILE_READ_OUTPUT_BYTES)
             .map_err(|error| VmRefusal::NativeFileRead { error })?

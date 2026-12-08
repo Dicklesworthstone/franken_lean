@@ -15,9 +15,13 @@ pub(super) fn execute(
     limits: ExecutionLimits,
     cancellation: Option<&dyn CancellationProbe>,
     max_bytes: usize,
+    stdin: Option<&str>,
 ) -> (Outcome<VmExit>, IrCapturedOutput) {
-    capture(max_bytes, |context| {
-        execute_with_context(program, limits, context, cancellation)
+    capture(max_bytes, |context| match stdin {
+        Some(input) => fln_vm::interpreter::execute_with_reference_stdin(
+            program, limits, input, cancellation,
+        ),
+        None => execute_with_context(program, limits, context, cancellation),
     })
 }
 

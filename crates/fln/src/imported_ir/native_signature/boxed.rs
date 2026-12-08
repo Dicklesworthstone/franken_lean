@@ -43,7 +43,7 @@ impl BoxedNative {
     pub(in crate::imported_ir) fn from_row(
         row: &GeneratedExternRow,
     ) -> Result<Option<Self>, IrExecutionError> {
-        if super::output_getter(row)? {
+        if super::stream_getter(row)? {
             // BaseIO's world survives in the boxed calling convention. The
             // native getter returns FS.Stream directly, without an IO.Result
             // envelope, and cannot execute until that final slot is supplied.

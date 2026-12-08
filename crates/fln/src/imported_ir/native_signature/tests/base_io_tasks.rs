@@ -401,7 +401,7 @@ fn base_io_task_contracts_bind_native_full_and_boxed_telescopes() {
         params.last_mut().unwrap().ty = IrType::TObject;
         assert!(bridge.validate_declaration(&changed).is_err());
         assert_eq!(
-            native_effects::classify(row, false).unwrap(),
+            native_effects::classify(row, Default::default()).unwrap(),
             crate::imported_ir::fir::EffectClass::Io
         );
         for changed in [
@@ -616,7 +616,7 @@ fn base_io_task_erasure_cannot_hide_types_proofs_worlds_or_native_replacements()
         "IO.Process.spawn",
     ] {
         let row = crate::imported_ir::native_row(&name(target)).unwrap();
-        assert!(native_effects::classify(row, false).is_err(), "{target}");
+        assert!(native_effects::classify(row, Default::default()).is_err(), "{target}");
     }
 }
 

@@ -560,6 +560,10 @@ fn installed_capture_runs_pinned_io_preserving_output_raw_return_and_stopped_pre
         stdout.as_bytes()
     );
 
+    let echo = run("localInputEcho", &["--stdin-text", "α\r\nlast", "--erased"], Some(8));
+    assert!(echo.status.success(), "{}", String::from_utf8_lossy(&echo.stderr));
+    assert!(String::from_utf8(echo.stdout).unwrap().contains(r#""data":"α\r\nlast","byteLength":8"#));
+
     let read = run("localOutputRead", &["--erased"], Some(12));
     assert_eq!(read.status.code(), Some(3));
     assert!(read.stdout.is_empty());

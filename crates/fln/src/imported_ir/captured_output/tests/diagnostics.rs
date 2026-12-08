@@ -206,7 +206,7 @@ fn direct_boxed_and_partial_diagnostics_preserve_effects_defaults_and_replay() {
         for _ in 0..2 {
             for program in [compiled.program.program(), &replay] {
                 let (outcome, output) =
-                    execute(program, ExecutionLimits::default(), None, expected.len());
+                    execute(program, ExecutionLimits::default(), None, expected.len(), None);
                 let Outcome::Complete(VmExit::Returned(result)) = outcome else {
                     panic!("mode {mode}: {outcome:?}");
                 };
@@ -357,12 +357,12 @@ fn prototype(target: &str, full: bool) -> IrDecl {
 fn diagnostic_telescopes_and_raw_pointer_exception_are_bound_to_reviewed_rows() {
     for target in ["panicCore", "dbgTrace"] {
         let row = native_row(&name(target)).unwrap();
-        assert!(Native::with_output(row, 2, false).is_err());
+        assert!(Native::with_streams(row, 2, StreamCapabilities::default()).is_err());
         assert_eq!(
-            native_effects::classify(row, true).unwrap(),
+            native_effects::classify(row, OUTPUT).unwrap(),
             fir::EffectClass::Io
         );
-        let native = Native::with_output(row, 2, true).unwrap();
+        let native = Native::with_streams(row, 2, OUTPUT).unwrap();
         assert_eq!(native.result, flbc::ResultOwnership::RawObject);
         assert_eq!(
             native.arguments,
@@ -421,7 +421,7 @@ fn diagnostic_telescopes_and_raw_pointer_exception_are_bound_to_reviewed_rows() 
         ..*panic
     };
     assert!(native_signature::argument_ownership(&unknown, 2).is_err());
-    assert!(Native::with_output(native_row(&name("dbgTraceIfShared")).unwrap(), 2, true).is_err());
+    assert!(Native::with_streams(native_row(&name("dbgTraceIfShared")).unwrap(), 2, OUTPUT).is_err());
 }
 
 #[test]

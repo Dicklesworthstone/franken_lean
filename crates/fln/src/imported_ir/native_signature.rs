@@ -559,10 +559,10 @@ pub(super) fn validated_ir_arity(
     arity: usize,
 ) -> Result<usize, IrExecutionError> {
     let expected = ir_arity(row)?;
-    // Output getters have no runtime operands, but the original IR must
+    // Stream getters have no runtime operands, but the original IR must
     // retain its world until the independently validated erasure pass. Their
     // boxed wrappers also retain that slot until closure saturation.
-    if output_getter(row)? {
+    if stream_getter(row)? {
         if arity == expected {
             return Ok(expected);
         }
@@ -683,15 +683,16 @@ pub(super) fn argument_ownership(
 /// Golem's native stream getter receives no runtime operand. Bind this
 /// difference to the complete reviewed rows, never to input IR.
 pub(super) fn ir_arity(row: &GeneratedExternRow) -> Result<usize, IrExecutionError> {
-    if output_getter(row)? {
+    if stream_getter(row)? {
         Ok(1)
     } else {
         inferred_arity(row)
     }
 }
 
-fn output_getter(row: &GeneratedExternRow) -> Result<bool, IrExecutionError> {
+fn stream_getter(row: &GeneratedExternRow) -> Result<bool, IrExecutionError> {
     let (name, symbol) = match row.id {
+        "extern:IO.getStdin" => ("IO.getStdin", "lean_get_stdin"),
         "extern:IO.getStdout" => ("IO.getStdout", "lean_get_stdout"),
         "extern:IO.getStderr" => ("IO.getStderr", "lean_get_stderr"),
         _ => return Ok(false),
@@ -714,7 +715,7 @@ fn output_getter(row: &GeneratedExternRow) -> Result<bool, IrExecutionError> {
     {
         return Err(IrExecutionError::NativeContract {
             declaration: Name::from_components(row.name.split('.')),
-            detail: "output getter differs from its reviewed erased-world bridge".to_owned(),
+            detail: "stream getter differs from its reviewed erased-world bridge".to_owned(),
         });
     }
     Ok(true)

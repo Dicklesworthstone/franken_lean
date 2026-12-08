@@ -42,3 +42,10 @@ public section
 @[noinline] def localOutputError (text : String) : IO Unit := do
   let stderr ← IO.getStderr
   stderr.putStr text
+
+@[noinline] def localInputEcho : IO Unit := do
+  let input ← IO.getStdin
+  let output ← IO.getStdout
+  output.putStr (← input.getLine)
+  output.putStr (← input.getLine)
+  output.putStr (← input.getLine)

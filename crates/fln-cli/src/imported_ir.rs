@@ -20,6 +20,7 @@ pub(super) struct Arguments {
     search_paths: Vec<PathBuf>,
     max_bytes: usize,
     capture_output: Option<usize>,
+    stdin: Option<String>,
     initialize_globals: bool,
     initialize_modules: bool,
     json: bool,
@@ -110,6 +111,7 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usag
     let mut search_paths = Vec::new();
     let mut max_bytes = OLEAN_INSPECT_DEFAULT_MAX_BYTES;
     let mut capture_output = None;
+    let mut stdin = None;
     let mut initialize_globals = false;
     let mut initialize_modules = false;
     let mut json = false;
@@ -186,6 +188,12 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usag
                 }
                 initialize_modules = true;
             }
+            "--stdin-text" => {
+                if stdin.is_some() {
+                    return Err(UsageError("--stdin-text may be supplied only once".to_owned()));
+                }
+                stdin = Some(text(value()?, &flag)?);
+            }
             "--capture-output" => {
                 if capture_output.is_some() {
                     return Err(UsageError(
@@ -250,6 +258,7 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usag
         search_paths,
         max_bytes,
         capture_output,
+        stdin,
         initialize_globals,
         initialize_modules,
         json,
@@ -537,7 +546,7 @@ fn run_uncaptured(arguments: Arguments) -> MultiplexerOutput {
             loaded.into_modules()
         };
     }
-    let compiled = fln::imported_ir::compile_with_options(
+    let compiled = fln::imported_ir::compile_with_stdio(
         &modules,
         &arguments.entry,
         &arguments.values,
@@ -549,6 +558,7 @@ fn run_uncaptured(arguments: Arguments) -> MultiplexerOutput {
             initialize_globals: arguments.initialize_globals,
             initialize_modules: arguments.initialize_modules,
         },
+        arguments.stdin.as_deref(),
     );
     let compiled = match compiled {
         Ok(compiled) => compiled,
@@ -909,7 +919,23 @@ mod tests {
         assert_eq!(parsed.vm.max_steps, 42);
         assert_eq!(parsed.paths, vec![PathBuf::from("input.ir")]);
         assert_eq!(parsed.capture_output, None);
+        assert_eq!(parsed.stdin, None);
         assert!(!parsed.initialize_globals);
+    }
+
+    #[test]
+    fn stdin_text_is_independent_of_output_and_keeps_empty_input_distinct() {
+        for input in ["", "α\r\nlast", "--json"] {
+            let args = ["--entry", "Reader", "--partition", "p", "--stdin-text", input, "a.ir"];
+            let MultiplexerCommand::IrRun(parsed) = parse(args.map(OsString::from).to_vec()).unwrap()
+            else {
+                panic!("expected an IR run");
+            };
+            assert_eq!(parsed.stdin.as_deref(), Some(input));
+            assert_eq!(parsed.capture_output, None);
+        }
+        let args = ["--stdin-text", "", "--stdin-text", "more"];
+        assert!(parse(args.map(OsString::from).to_vec()).is_err());
     }
 
     #[test]
