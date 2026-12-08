@@ -181,3 +181,121 @@ fn input_and_output_are_independent_and_wrong_streams_never_consume_input() {
         assert!(run.captured_output.unwrap().bytes.is_empty());
     }
 }
+
+fn read_mixed(getter: &str) -> IrModule {
+    let mut stmts = vec![
+        bind(
+            0,
+            IrExpr::Fap {
+                function: name(getter),
+                args: vec![IrArg::Erased],
+            },
+        ),
+        bind(1, IrExpr::Proj { x: 0, i: 1 }),
+        bind(2, IrExpr::Proj { x: 0, i: 3 }),
+    ];
+    let mut payloads = Vec::new();
+    for (index, count) in [Some(0), Some(1), None, Some(u64::MAX), Some(8)]
+        .into_iter()
+        .enumerate()
+    {
+        let x = 3 + index as u64 * 4;
+        let (method, args) = if let Some(count) = count {
+            stmts.push(IrStmt::VDecl {
+                x,
+                ty: IrType::USize,
+                expr: IrExpr::Lit(IrLit::Num(IrNat::Small(count))),
+            });
+            stmts.push(bind(
+                x + 1,
+                IrExpr::Box {
+                    ty: IrType::USize,
+                    x,
+                },
+            ));
+            (1, vec![IrArg::Var(x + 1), IrArg::Erased])
+        } else {
+            (2, vec![IrArg::Erased])
+        };
+        stmts.push(bind(x + 2, IrExpr::Ap { x: method, args }));
+        stmts.push(bind(x + 3, IrExpr::Proj { x: x + 2, i: 0 }));
+        payloads.push(IrArg::Var(x + 3));
+    }
+    stmts.push(bind(
+        23,
+        IrExpr::Ctor {
+            info: fln_olean::ir::IrCtorInfo {
+                name: name("Reader.Result.mk"),
+                cidx: 0,
+                size: 5,
+                usize: 0,
+                ssize: 0,
+            },
+            args: payloads,
+        },
+    ));
+    IrModule {
+        decls: vec![IrDecl::Function {
+            name: name("Reader.main"),
+            params: vec![],
+            result: IrType::TObject,
+            body: IrBody {
+                stmts,
+                terminal: Box::new(IrTerminal::Ret(IrArg::Var(23))),
+            },
+            sorry_dep: None,
+        }],
+        ..IrModule::default()
+    }
+}
+
+#[test]
+fn binary_reads_and_lines_share_one_replayable_byte_cursor() {
+    // Read one byte of a four-byte character. getLine recovers its three
+    // remaining continuation bytes as *one* replacement, per the pin.
+    let input = b"\xf0\x9f\x99\x82\0\r\n\xff\x00Z";
+    let module = read_mixed("IO.getStdin");
+    let compiled = crate::imported_ir::compile_with_stdin_bytes(
+        &[module],
+        &name("Reader.main"),
+        &[],
+        &partition(),
+        &BTreeSet::from([name("Reader.main")]),
+        IrExecutionOptions::default(),
+        Some(input),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let run = compiled.execute(ExecutionLimits::default(), None);
+        let Outcome::Complete(VmExit::Returned(value)) = run.outcome else {
+            panic!("{:?}", run.outcome);
+        };
+        for (slot, expected) in [(0, &b""[..]), (1, &[0xf0]), (3, &[0xff, 0, b'Z']), (4, b"")] {
+            let bytes = value.value.try_ctor_child(slot).unwrap();
+            let (width, _, _, data) = bytes.try_borrow_sarray_view().unwrap();
+            assert_eq!((width, data), (1, expected));
+        }
+        let text = value.value.try_ctor_child(2).unwrap();
+        assert_eq!(
+            text.try_borrow_string_view().unwrap().3,
+            "�\0\r\n\0".as_bytes()
+        );
+        assert!(run.captured_output.is_none());
+    }
+    for getter in ["IO.getStdout", "IO.getStderr"] {
+        let compiled = compile_reader(&read_mixed(getter), Some("secret"), Some(64)).unwrap();
+        let execution = compiled.execute(ExecutionLimits::default(), None);
+        assert!(
+            matches!(
+                execution.outcome,
+                Outcome::Complete(VmExit::Refused {
+                    refusal: VmRefusal::UnsupportedNativeClosure,
+                    ..
+                })
+            ),
+            "{:?}",
+            execution.outcome
+        );
+        assert!(execution.captured_output.unwrap().bytes.is_empty());
+    }
+}

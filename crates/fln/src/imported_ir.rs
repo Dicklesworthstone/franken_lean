@@ -279,7 +279,7 @@ pub struct CompiledIr {
     reference_functions: Vec<ReferenceFunction>,
     native_externs: Vec<String>,
     output_byte_limit: Option<usize>,
-    stdin: Option<Box<str>>,
+    stdin: Option<Box<[u8]>>,
     initialization: Option<globals::InitializationPlan>,
     float_result: Option<crate::FloatWidth>,
     callable_entry: Option<(flbc::FunctionId, usize)>,
@@ -779,10 +779,7 @@ pub fn compile_with_options(
     compile_with_stdio(modules, entry, arguments, partition, user_declarations, options, None)
 }
 
-/// Compile a selected entry with optional deterministic UTF-8 stdin. Each run
-/// starts at the first byte. Stream.getLine keeps line terminators and returns
-/// an empty string at EOF. With `None`, stdin remains unavailable. Output
-/// authorization is independent and uses `options.capture_output_bytes`.
+/// Compile a selected entry with a UTF-8 transcript for its stdin stream.
 pub fn compile_with_stdio(
     modules: &[IrModule],
     entry: &Name,
@@ -791,6 +788,31 @@ pub fn compile_with_stdio(
     user_declarations: &BTreeSet<Name>,
     options: IrExecutionOptions,
     stdin: Option<&str>,
+) -> Result<CompiledIr, IrExecutionError> {
+    compile_with_stdin_bytes(
+        modules,
+        entry,
+        arguments,
+        partition,
+        user_declarations,
+        options,
+        stdin.map(str::as_bytes),
+    )
+}
+
+pub use fln_vm::interpreter::MAX_REFERENCE_STDIN_BYTES;
+
+/// Compile with an optional byte transcript. Stream.read and Stream.getLine
+/// advance one cursor per execution. A present empty transcript grants EOF.
+/// Output authorization is independent and uses `options.capture_output_bytes`.
+pub fn compile_with_stdin_bytes(
+    modules: &[IrModule],
+    entry: &Name,
+    arguments: &[EntryArgument],
+    partition: &VerifiedPartition,
+    user_declarations: &BTreeSet<Name>,
+    options: IrExecutionOptions,
+    stdin: Option<&[u8]>,
 ) -> Result<CompiledIr, IrExecutionError> {
     compile_with_policy(
         modules,
@@ -809,7 +831,7 @@ fn compile_with_policy(
     arguments: &[EntryArgument],
     partition: &VerifiedPartition,
     user_declarations: &BTreeSet<Name>,
-    (options, stdin): (IrExecutionOptions, Option<&str>),
+    (options, stdin): (IrExecutionOptions, Option<&[u8]>),
     callable: bool,
 ) -> Result<CompiledIr, IrExecutionError> {
     if stdin.is_some_and(|input| input.len() > fln_vm::interpreter::MAX_REFERENCE_STDIN_BYTES) {

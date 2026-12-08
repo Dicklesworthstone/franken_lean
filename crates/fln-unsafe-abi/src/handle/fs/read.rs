@@ -2,6 +2,25 @@ use super::{FileReadError, Obj, string_result_transport};
 use crate::stdio::FileReadFailure;
 
 impl Obj {
+    /// Decode a line from an in-memory stdin transcript with the same UTF-8
+    /// recovery as Handle.getLine. The caller advances its cursor on success.
+    pub fn try_decode_stdin_line(bytes: &[u8], limit: usize) -> Result<Obj, FileReadError> {
+        use crate::export::BoundedStringError;
+        crate::export::bounded_string_from_bytes(bytes, limit)
+            .map(Obj)
+            .map_err(|error| match error {
+                BoundedStringError::Limit { limit, observed } => FileReadError::OutputLimit {
+                    limit,
+                    observed,
+                    bytes_consumed: 0,
+                },
+                BoundedStringError::Allocation { requested } => FileReadError::Allocation {
+                    requested,
+                    bytes_consumed: 0,
+                },
+            })
+    }
+
     /// Bounded pinned Handle.getLine, borrowing the native Handle and world0.
     /// Newline/CR/NUL are retained. Invalid UTF-8 uses the pin's replacement
     /// walk; EOF returns an unterminated tail or an empty String and clears

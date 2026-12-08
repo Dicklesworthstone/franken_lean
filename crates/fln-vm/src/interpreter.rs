@@ -2226,18 +2226,19 @@ pub fn execute_with_context(
     ))
 }
 
-/// Maximum size of the UTF-8 transcript supplied to a Reference program.
+/// Maximum size of the input transcript supplied to a Reference program.
 pub const MAX_REFERENCE_STDIN_BYTES: usize = MAX_FILE_READ_INPUT_BYTES;
 
-/// Execute compiled Reference stream callbacks against supplied UTF-8 input.
+/// Execute compiled Reference stream callbacks against supplied bytes.
 /// The read cursor belongs to this run. Output callbacks still require a
 /// matching bounded memory capture and never fall back to the host.
 pub fn execute_with_reference_stdin(
     program: &ValidatedProgram,
     limits: ExecutionLimits,
-    input: &str,
+    input: impl AsRef<[u8]>,
     cancellation: Option<&dyn CancellationProbe>,
 ) -> Outcome<VmExit> {
+    let input = input.as_ref();
     if input.len() > MAX_REFERENCE_STDIN_BYTES {
         return Outcome::Inconclusive(
             Inconclusive::resource(ResourceUsage {
@@ -2464,12 +2465,13 @@ fn cache_namespace(
 fn run(
     program: &ValidatedProgram,
     limits: ExecutionLimits,
-    (command_context, mut stdin): (CommandExecutionContext, Option<&str>),
+    (command_context, stdin): (CommandExecutionContext, Option<&[u8]>),
     cancellation: Option<&dyn CancellationProbe>,
     mut inline_caches: Option<&mut InlineCaches>,
     invocation: Option<(FunctionId, Vec<Obj>)>,
     macro_methods: Option<crate::macro_native::MacroMethods<'_>>,
 ) -> Result<VmExit, Stop> {
+    let mut stdin = stdin.map(CapturedStdin::new);
     let heartbeat_context = HeartbeatContext::snapshot(command_context.heartbeat_limit());
     if limits.max_stack_depth < 1 {
         return Err(stack_exhausted(limits.max_stack_depth, 1, "entry frame"));
@@ -3581,13 +3583,12 @@ fn run(
                 // Native callbacks never enter the Golem function-id cache.
                 // The public source Stream contains Golem wrappers; only a
                 // private, exactly saturated adapter reaches this branch.
-                let reading = closure.is_stdio_get_line_closure();
-                if reading || closure.is_stdio_put_str_closure() {
+                if let Some(method) = StdioMethod::recognize(&closure, stdin.as_ref()) {
                     if let Err(refusal) = validate_stdio_apply(
                         args.len(),
                         argument_ownership,
                         result_ownership,
-                        reading,
+                        method,
                         command_context,
                         stdin.is_some(),
                     ) {
@@ -3601,7 +3602,7 @@ fn run(
                         args,
                         argument_ownership,
                     )?;
-                    let value = match execute_stdio_apply(&closure, &args, reading, command_context, &mut stdin)
+                    let value = match execute_stdio_apply(&closure, &args, method, command_context, stdin.as_mut())
                     {
                         Ok(value) => value,
                         Err(refusal) => {
@@ -3799,18 +3800,17 @@ fn run(
                                 // callback to an existing overapplication
                                 // continuation. Use the identical saturated
                                 // contract and retain the caller's return.
-                                let reading = value.is_stdio_get_line_closure();
-                                if reading || value.is_stdio_put_str_closure() {
+                                if let Some(method) = StdioMethod::recognize(&value, stdin.as_ref()) {
                                     let result = validate_stdio_apply(
                                         args.len(),
                                         &argument_ownership,
                                         result_ownership,
-                                        reading,
+                                        method,
                                         command_context,
                                         stdin.is_some(),
                                     )
                                     .and_then(|()| {
-                                        execute_stdio_apply(&value, &args, reading, command_context, &mut stdin)
+                                        execute_stdio_apply(&value, &args, method, command_context, stdin.as_mut())
                                     });
                                     let result = match result {
                                         Ok(result) => result,
@@ -4082,20 +4082,61 @@ fn run(
     }
 }
 
+struct CapturedStdin<'a> {
+    remaining: &'a [u8],
+    read: Option<Obj>,
+    get_line: Option<Obj>,
+}
+
+impl<'a> CapturedStdin<'a> {
+    fn new(remaining: &'a [u8]) -> Self {
+        let stream = Obj::stdio_stdin();
+        Self {
+            remaining,
+            read: stream.as_ref().and_then(|s| s.try_ctor_child(1)),
+            get_line: stream.as_ref().and_then(|s| s.try_ctor_child(3)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StdioMethod {
+    Read,
+    GetLine,
+    PutStr,
+}
+
+impl StdioMethod {
+    fn recognize(closure: &Obj, stdin: Option<&CapturedStdin<'_>>) -> Option<Self> {
+        if stdin
+            .and_then(|s| s.read.as_ref())
+            .is_some_and(|cb| cb.identity_token() == closure.identity_token())
+        {
+            Some(Self::Read)
+        } else if closure.is_stdio_get_line_closure() {
+            Some(Self::GetLine)
+        } else if closure.is_stdio_put_str_closure() {
+            Some(Self::PutStr)
+        } else {
+            None
+        }
+    }
+}
+
 fn validate_stdio_apply(
     argument_count: usize,
     argument_ownership: &[ArgumentOwnership],
     result_ownership: CallableResultOwnership,
-    reading: bool,
+    method: StdioMethod,
     context: CommandExecutionContext,
     has_stdin: bool,
 ) -> Result<(), VmRefusal> {
-    if context.captured_reference_output && reading && !has_stdin {
+    if context.captured_reference_output && method != StdioMethod::PutStr && !has_stdin {
         return Err(VmRefusal::NativeStdoutContract {
             reason: "captured Reference output does not authorize stream reads",
         });
     }
-    let expected = if reading { 1 } else { 2 };
+    let expected = if method == StdioMethod::GetLine { 1 } else { 2 };
     if argument_count != expected {
         return Err(VmRefusal::NativeStdoutContract {
             reason: "the callback requires its exact saturated world telescope; native currying is unsupported",
@@ -4170,18 +4211,45 @@ fn stdio_apply_failure(refusal: VmRefusal, steps: u64, peak: u64) -> Result<VmEx
 fn execute_stdio_apply(
     closure: &Obj,
     args: &[Obj],
-    reading: bool,
+    method: StdioMethod,
     context: CommandExecutionContext,
-    stdin: &mut Option<&str>,
+    stdin: Option<&mut CapturedStdin<'_>>,
 ) -> Result<Obj, VmRefusal> {
-    if reading {
+    if method == StdioMethod::Read {
+        let [count, world] = args else {
+            return Err(VmRefusal::NativeStdoutContract {
+                reason: "read requires a boxed USize and world",
+            });
+        };
+        if !world.is_scalar() || world.unbox() != 0 {
+            return Err(type_mismatch(
+                "native stdin read",
+                1,
+                "world scalar 0",
+                world,
+            ));
+        }
+        let count = floats::wide_argument(count, "native stdin read", 0)?;
+        let input = stdin.ok_or(VmRefusal::NativeStdoutContract {
+            reason: "captured Reference input requires a transcript",
+        })?;
+        // The request may be USize.max. The supplied bytes bound the actual
+        // allocation, just as EOF bounds the number of bytes returned by read.
+        let (bytes, rest) = input
+            .remaining
+            .split_at((count as usize).min(input.remaining.len()));
+        let result = mk_byte_array(bytes);
+        input.remaining = rest;
+        return Ok(Obj::mk_ctor(0, vec![result], &[]));
+    }
+    if method == StdioMethod::GetLine {
         let [world] = args else {
             return Err(VmRefusal::NativeStdoutContract {
                 reason: "getLine requires exactly one world argument",
             });
         };
         if context.captured_reference_output {
-            let input = stdin.as_mut().ok_or(VmRefusal::NativeStdoutContract {
+            let input = stdin.ok_or(VmRefusal::NativeStdoutContract {
                 reason: "captured Reference input requires a transcript",
             })?;
             if !world.is_scalar() || world.unbox() != 0 {
@@ -4189,17 +4257,18 @@ fn execute_stdio_apply(
             }
             // Match the exact callback belonging to the current stdin stream.
             // A native getLine projected from stdout or stderr cannot consume it.
-            let callback = Obj::stdio_stdin().and_then(|stream| stream.try_ctor_child(3));
-            if !callback.is_some_and(|callback| callback.identity_token() == closure.identity_token()) {
+            if !input.get_line.as_ref().is_some_and(|callback| callback.identity_token() == closure.identity_token()) {
                 return Err(VmRefusal::NativeStdoutContract {
                     reason: "getLine callback does not belong to captured stdin",
                 });
             }
-            let end = input.find('\n').map_or(input.len(), |index| index + 1);
-            let (line, rest) = input.split_at(end);
-            *input = rest;
+            let end = input.remaining.iter().position(|&byte| byte == b'\n').map_or(input.remaining.len(), |index| index + 1);
+            let (line, rest) = input.remaining.split_at(end);
+            let value = Obj::try_decode_stdin_line(line, MAX_FILE_READ_OUTPUT_BYTES)
+                .map_err(|error| VmRefusal::NativeFileRead { error })?;
+            input.remaining = rest;
             // Compiled IO.Result.ok has tag zero and one owned payload.
-            return Ok(Obj::mk_ctor(0, vec![Obj::mk_string(line)], &[]));
+            return Ok(Obj::mk_ctor(0, vec![value], &[]));
         }
         return closure
             .try_stdio_get_line(world, MAX_FILE_READ_INPUT_BYTES, MAX_FILE_READ_OUTPUT_BYTES)
