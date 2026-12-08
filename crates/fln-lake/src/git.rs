@@ -6,16 +6,17 @@
 //! and its detached HEAD has been checked. Failed jobs are retained for diagnosis;
 //! they never become package checkouts.
 
+use super::d2_capsule::{
+    D2Limits, D2ToolKind, RawSpawnError, RawStopReason, spawn_governed_in_job,
+};
 use super::{LakeFetchError, manifest_quote};
 use fln_hash::domain::{Digest, Domain, DomainHasher, hash};
-use fln_unsafe_abi::process::ProcessGroupChild;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const MAX_OUTPUT: u64 = 1024 * 1024;
 const MAX_EXECUTABLE: u64 = 64 * 1024 * 1024;
@@ -130,26 +131,6 @@ fn read_bounded(path: &Path, bound: u64) -> Result<Vec<u8>, LakeFetchError> {
     Ok(bytes)
 }
 
-fn capture_prefix(path: &Path) -> Result<(Vec<u8>, u64), LakeFetchError> {
-    let metadata = fs::symlink_metadata(path).map_err(io_error)?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(invalid(
-            "Git output capture is not a regular nonsymlink file",
-        ));
-    }
-    let file = File::open(path).map_err(io_error)?;
-    let metadata = file.metadata().map_err(io_error)?;
-    if !metadata.is_file() {
-        return Err(invalid("Git output capture is not a regular file"));
-    }
-    let length = metadata.len();
-    let mut bytes = Vec::new();
-    file.take(MAX_OUTPUT)
-        .read_to_end(&mut bytes)
-        .map_err(io_error)?;
-    Ok((bytes, length))
-}
-
 fn executable_digest(path: &Path) -> Result<Digest, LakeFetchError> {
     let file = File::open(path).map_err(io_error)?;
     let metadata = file.metadata().map_err(io_error)?;
@@ -189,6 +170,13 @@ pub(super) fn executable() -> Result<PathBuf, LakeFetchError> {
             continue;
         }
         let candidate = fs::canonicalize(candidate).map_err(io_error)?;
+        let canonical_base = candidate
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if !D2ToolKind::SystemGit.is_allowed_executable_name(canonical_base) {
+            continue;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -205,7 +193,7 @@ pub(super) fn executable() -> Result<PathBuf, LakeFetchError> {
         return Ok(candidate);
     }
     Err(LakeFetchError::CapabilityDenied(
-        "external tool git is unavailable; install Git or materialize the locked package manually (D2)".to_owned(),
+        "external tool git is unavailable; install Git, use atp / HTTPS CAS cache sync, or materialize the locked package manually (D2)".to_owned(),
     ))
 }
 
@@ -289,37 +277,55 @@ impl Runner {
         self.sequence += 1;
         let stdout_path = self.job.join(format!("{index}.stdout"));
         let stderr_path = self.job.join(format!("{index}.stderr"));
-        let stdout = create_capture(&stdout_path)?;
-        let stderr = create_capture(&stderr_path)?;
-        let mut command = Command::new(&self.executable);
-        command
-            .current_dir(cwd)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", self.job.join("home"))
-            .env("XDG_CONFIG_HOME", self.job.join("home"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", self.job.join("config"))
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_ALLOW_PROTOCOL", "file:http:https")
-            .env("GIT_CEILING_DIRECTORIES", &self.job)
-            .env("LC_ALL", "C")
-            .args(["-c", "credential.helper=", "-c", "core.fsmonitor=false"])
-            .arg("-c")
-            .arg(format!("core.hooksPath={}", self.job.join("hooks").display()))
-            .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
-            .args(["-c", "submodule.recurse=false"])
-            .args([
-                "-c",
+        let mut full_args: Vec<OsString> = vec![
+            OsString::from("-c"),
+            OsString::from("credential.helper="),
+            OsString::from("-c"),
+            OsString::from("core.fsmonitor=false"),
+            OsString::from("-c"),
+            OsString::from(format!(
+                "core.hooksPath={}",
+                self.job.join("hooks").display()
+            )),
+            OsString::from("-c"),
+            OsString::from("gc.auto=0"),
+            OsString::from("-c"),
+            OsString::from("maintenance.auto=false"),
+            OsString::from("-c"),
+            OsString::from("submodule.recurse=false"),
+            OsString::from("-c"),
+            OsString::from(
                 "http.userAgent=franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)",
-            ])
-            .args(arguments)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(stderr));
+            ),
+        ];
+        full_args.extend(arguments.iter().cloned());
+
+        let mut env_pairs: Vec<(String, OsString)> = vec![
+            ("PATH".to_owned(), OsString::from("/usr/bin:/bin")),
+            ("HOME".to_owned(), self.job.join("home").into_os_string()),
+            (
+                "XDG_CONFIG_HOME".to_owned(),
+                self.job.join("home").into_os_string(),
+            ),
+            ("GIT_CONFIG_NOSYSTEM".to_owned(), OsString::from("1")),
+            (
+                "GIT_CONFIG_GLOBAL".to_owned(),
+                self.job.join("config").into_os_string(),
+            ),
+            ("GIT_TERMINAL_PROMPT".to_owned(), OsString::from("0")),
+            ("GIT_OPTIONAL_LOCKS".to_owned(), OsString::from("0")),
+            (
+                "GIT_ALLOW_PROTOCOL".to_owned(),
+                OsString::from("file:http:https"),
+            ),
+            (
+                "GIT_CEILING_DIRECTORIES".to_owned(),
+                self.job.clone().into_os_string(),
+            ),
+            ("LC_ALL".to_owned(), OsString::from("C")),
+        ];
         if let Some(index) = input_index {
-            command.env("GIT_INDEX_FILE", index);
+            env_pairs.push(("GIT_INDEX_FILE".to_owned(), index.as_os_str().to_owned()));
         }
         // Preserve explicit proxy routing without recording credential-bearing values.
         for key in [
@@ -333,40 +339,45 @@ impl Runner {
             "no_proxy",
         ] {
             if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
+                env_pairs.push((key.to_owned(), value));
             }
         }
-        let started = Instant::now();
-        let mut child = ProcessGroupChild::spawn(&mut command).map_err(|error| {
-            if error.kind() == io::ErrorKind::Unsupported {
-                LakeFetchError::CapabilityDenied(error.to_string())
-            } else {
-                io_error(error)
-            }
-        })?;
-        let pid = child.id();
-        let mut stopped = None;
-        let status = loop {
-            let size = fs::metadata(&stdout_path).map_err(io_error)?.len()
-                + fs::metadata(&stderr_path).map_err(io_error)?.len();
-            if size > MAX_OUTPUT || started.elapsed() >= self.deadline {
-                stopped = Some(if size > MAX_OUTPUT {
-                    "output-limit"
-                } else {
-                    "deadline"
-                });
-                break child.terminate().map_err(io_error)?;
-            }
-            if let Some(status) = child.try_wait().map_err(io_error)? {
-                break status;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+
+        let limits = D2Limits {
+            timeout: self.deadline,
+            max_stdout_bytes: MAX_OUTPUT,
+            max_stderr_bytes: MAX_OUTPUT,
+            max_combined_output_bytes: MAX_OUTPUT,
+            poll_interval: Duration::from_millis(10),
+            ..D2Limits::default()
         };
-        let (stdout, stdout_bytes) = capture_prefix(&stdout_path)?;
-        let (stderr, stderr_bytes) = capture_prefix(&stderr_path)?;
-        if stdout_bytes.saturating_add(stderr_bytes) > MAX_OUTPUT {
-            stopped = Some("output-limit");
-        }
+        let mut never_cancel = || false;
+        let raw = spawn_governed_in_job(
+            &self.executable,
+            None,
+            cwd,
+            &full_args,
+            &env_pairs,
+            &stdout_path,
+            &stderr_path,
+            limits,
+            &mut never_cancel,
+        )
+        .map_err(|err| match err {
+            RawSpawnError::UnsupportedPlatform(msg) => LakeFetchError::CapabilityDenied(msg),
+            RawSpawnError::Cancelled => resource("Git job cancelled"),
+            RawSpawnError::Io(msg) => LakeFetchError::Io(msg),
+        })?;
+        let pid = raw.pid;
+        let status = raw.status;
+        let stdout = raw.stdout;
+        let stderr = raw.stderr;
+        let stdout_bytes = raw.stdout_total_bytes;
+        let stderr_bytes = raw.stderr_total_bytes;
+        let stopped = raw.stop.map(|reason| match reason {
+            RawStopReason::Timeout => "deadline",
+            RawStopReason::OutputLimit { .. } => "output-limit",
+        });
         let args = arguments
             .iter()
             .map(|argument| manifest_quote(&redacted(&argument.to_string_lossy())))

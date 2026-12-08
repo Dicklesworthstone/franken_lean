@@ -16821,23 +16821,169 @@ pub fn run_leanc(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOu
     }
     // Every other argument belongs to the C compiler, as at the pin, whose
     // `leanc` hands its arguments to its bundled clang: an option the compiler
-    // does not know is the compiler's refusal, in the compiler's words. This
-    // used to answer the CLI census's own probe string itself and forward every
-    // other unknown option (bead `fln-front-door-residuals-0f6x`).
-    let cc = std::env::var("LEAN_CC").unwrap_or_else(|_| "cc".to_owned());
-    match std::process::Command::new(&cc).args(&arguments).output() {
-        Ok(output) => MultiplexerOutput {
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            exit_code: output.status.code().unwrap_or(1) as u8,
-        },
-        Err(_) => MultiplexerOutput::failure(
-            format!(
-                "leanc: host C compiler '{cc}' is unavailable (D2 cc requirement; plan §17.1)\n"
-            ),
-            1,
-        ),
+    // does not know is the compiler's refusal, in the compiler's words. All
+    // spawns go through the single sanctioned Rule-D2 subprocess capsule
+    // (`fln_lake::d2_capsule`, bead `fln-7k0`).
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cc_override = std::env::var_os("LEAN_CC")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let mut request = fln_lake::d2_capsule::D2JobRequest::new(
+        fln_lake::d2_capsule::D2ToolKind::SystemCCompiler,
+        cwd.clone(),
+        arguments.clone(),
+    );
+    request.executable_override = cc_override;
+    if request.executable_override.is_none() {
+        request.invoked_arg0 = Some("cc".to_owned());
     }
+    request.inherit_safe_locale = true;
+    for key in [
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "LIBRARY_PATH",
+        "SOURCE_DATE_EPOCH",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            request.extra_allowlisted_env.push((key.to_owned(), value));
+        }
+    }
+    request.atomic_output = detect_leanc_atomic_output(&arguments, &cwd);
+
+    let mut never_cancel = || false;
+    match fln_lake::d2_capsule::D2SubprocessCapsule::run(&request, &mut never_cancel) {
+        fln_core::outcome::Outcome::Complete(Ok(result)) => {
+            let exit_code = if result.success {
+                0
+            } else {
+                match result.status_code {
+                    Some(code) => u8::try_from(code).ok().filter(|&c| c != 0).unwrap_or(1),
+                    None => 1,
+                }
+            };
+            MultiplexerOutput {
+                stdout: String::from_utf8_lossy(&result.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&result.stderr).into_owned(),
+                exit_code,
+            }
+        }
+        fln_core::outcome::Outcome::Complete(Err(error)) => {
+            MultiplexerOutput::failure(format!("leanc: {error}\n"), 1)
+        }
+        fln_core::outcome::Outcome::Inconclusive(reason) => {
+            MultiplexerOutput::failure(format!("leanc: inconclusive: {reason:?}\n"), 1)
+        }
+        fln_core::outcome::Outcome::InternalFault(fault) => {
+            MultiplexerOutput::failure(format!("leanc: internal fault: {fault:?}\n"), 1)
+        }
+    }
+}
+
+/// Detect a single unambiguous `-o <file>` output path for atomic same-filesystem
+/// staging via [`fln_lake::d2_capsule::D2AtomicOutput`]. Skips staging when
+/// depfile or temp-file generation (`-MD`/`-MMD`/`-M`/`-MM` without explicit
+/// `-MF`, or `-save-temps`) derives sidecar paths from `-o`, when `-o` targets
+/// `-` or `/dev/*`, when multiple `-o` flags or existing non-regular files
+/// (symlinks, devices, directories) are present, or when the destination parent
+/// does not exist (so the compiler itself emits its normal diagnostic).
+fn detect_leanc_atomic_output(
+    arguments: &[OsString],
+    cwd: &Path,
+) -> Option<fln_lake::d2_capsule::D2AtomicOutput> {
+    let has_save_temps = arguments.iter().any(|arg| {
+        arg.to_str()
+            .is_some_and(|s| s == "-save-temps" || s.starts_with("-save-temps="))
+    });
+    if has_save_temps {
+        return None;
+    }
+    let has_implicit_depfile = arguments
+        .iter()
+        .any(|arg| matches!(arg.to_str(), Some("-M" | "-MM" | "-MD" | "-MMD")))
+        && !arguments.iter().any(|arg| {
+            arg.to_str()
+                .is_some_and(|s| s == "-MF" || s.starts_with("-MF"))
+        });
+    if has_implicit_depfile {
+        return None;
+    }
+    let mut found: Option<(usize, &OsString)> = None;
+    let mut i = 0;
+    while i < arguments.len() {
+        let Some(arg) = arguments[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "-I" | "-L"
+                | "-D"
+                | "-U"
+                | "-include"
+                | "-imacros"
+                | "-isystem"
+                | "-idirafter"
+                | "-iprefix"
+                | "-iwithprefix"
+                | "-iquote"
+                | "-MF"
+                | "-MT"
+                | "-MQ"
+                | "-Xlinker"
+                | "-Xpreprocessor"
+                | "-Xassembler"
+                | "-x"
+                | "-arch"
+                | "-target"
+                | "--target"
+                | "-B"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg == "-o" {
+            let dest_idx = i + 1;
+            let dest = arguments.get(dest_idx)?;
+            if found.is_some() {
+                return None;
+            }
+            found = Some((dest_idx, dest));
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("-o") && arg.len() > 2 {
+            // Attached `-o<path>`: leave verbatim.
+            return None;
+        }
+        i += 1;
+    }
+    let (dest_idx, dest_os) = found?;
+    let dest_str = dest_os.to_str()?;
+    if dest_str.is_empty() || dest_str == "-" || dest_str.starts_with("/dev/") {
+        return None;
+    }
+    let dest_path = PathBuf::from(dest_os);
+    let resolved = if dest_path.is_absolute() {
+        dest_path.clone()
+    } else {
+        cwd.join(&dest_path)
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&resolved)
+        && (!meta.is_file() || meta.file_type().is_symlink())
+    {
+        return None;
+    }
+    if !resolved.parent().is_some_and(Path::is_dir) {
+        return None;
+    }
+    Some(fln_lake::d2_capsule::D2AtomicOutput {
+        flag: None,
+        replace_arg_index: Some(dest_idx),
+        final_destination: dest_path,
+    })
 }
 
 fn leanc_cflags(prefix: &Path) -> String {

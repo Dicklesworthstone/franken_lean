@@ -83,6 +83,13 @@ const SELF_CLEANING: &[(&str, &str)] = &[
         "crates/fln-hash/tests/transparency_append_model.rs",
         "remove_dir_all",
     ),
+    // Rule-D2 subprocess capsule private job directories and real-process tests
+    // clean up their own per-job / per-test directories in `Drop` (bead fln-7k0).
+    ("crates/fln-lake/src/d2_capsule.rs", "remove_dir_all"),
+    (
+        "crates/fln-lake/tests/d2_subprocess_capsule.rs",
+        "remove_dir_all",
+    ),
     (
         "tools/structure-guard/tests/agent_anchor_cli.rs",
         "remove_dir_all",

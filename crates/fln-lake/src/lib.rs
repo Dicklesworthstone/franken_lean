@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 use fln_core::name::Name;
 
+pub mod d2_capsule;
 mod git;
 
 // ---------------------------------------------------------------------------
