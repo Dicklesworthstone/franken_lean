@@ -14,11 +14,17 @@ fn rule(parser: &str, registration: &str) -> (Name, NotationRule) {
             .declare(parsed.syntax())
             .unwrap_or_else(|error| panic!("{source}: {error}"));
     }
-    grammar
+    let mut result = grammar
         .rules()
         .next()
         .map(|(key, rule)| (key.clone(), rule.clone()))
-        .expect("the supported source registration retains its program")
+        .expect("the supported source registration retains its program");
+    let source: Arc<[u8]> = Arc::from(registration.as_bytes());
+    result.1.source = Some(Arc::clone(&source));
+    for case in &mut result.1.fallbacks {
+        case.source = Some(Arc::clone(&source));
+    }
+    result
 }
 
 #[test]
@@ -32,7 +38,7 @@ fn scalar_rule_export_keeps_unannotated_and_pseudo_captures_unconditional() {
             "syntax (name := probe) \"probe! \" term : term",
             registration,
         );
-        let normalized = scalar_registration(&key, &original).unwrap();
+        let normalized = scalar_registration(&key, original.cases()).unwrap();
         assert!(normalized.pattern.is_none());
         assert_eq!(normalized.variables, original.variables);
         assert_eq!(normalized.rhs, original.rhs);
@@ -41,26 +47,87 @@ fn scalar_rule_export_keeps_unannotated_and_pseudo_captures_unconditional() {
         "syntax (name := make) \"make! \" ident \" := \" term : command",
         "macro_rules | `(command| make! $n := $x) => `(abbrev $n:ident : Nat := $x)",
     );
-    let normalized = scalar_registration(&key, &original).unwrap();
+    let normalized = scalar_registration(&key, original.cases()).unwrap();
     assert_eq!(normalized.variables[0].0, vec![1]);
     assert_eq!(normalized.variables[1].0, vec![3]);
 }
 
 #[test]
-fn scalar_rule_export_does_not_erase_pattern_guards_or_clause_boundaries() {
+fn scalar_rule_export_retains_concrete_guards_and_one_complete_registration() {
+    let (key, mut original) = rule(
+        "syntax (name := probe) \"probe! \" term : term",
+        "macro_rules | `(probe! $x:num) => `(11) | `(probe! $x:ident) => `(22) | `(probe! $x:term) => `(33)",
+    );
+    let mut older = original.fallbacks[1].clone();
+    older.starts_registration = true;
+    original.fallbacks.push(older);
+    let normalized = scalar_registration(&key, original.cases()).unwrap();
+    assert_eq!(normalized.cases().count(), 3);
+    assert!(normalized.pattern.is_some());
+    assert!(normalized.fallbacks[0].pattern.is_some());
+    assert!(normalized.fallbacks[1].pattern.is_none());
+    assert!(
+        normalized
+            .fallbacks
+            .iter()
+            .all(|case| !case.starts_registration)
+    );
+    let definition = SourceMacroDefinition {
+        module: name("ScalarRules"),
+        declaration: name("ScalarRules.macroOwner"),
+        key,
+        scope: None,
+        uses_scalar_coercions: false,
+        uses_raw_coercions: true,
+        rule: normalized,
+    };
+    let (program, used) = scalar_program(&definition, Limits::default()).unwrap();
+    assert_eq!(
+        program,
+        vec![
+            vec![ScalarGuard {
+                index: 1,
+                kind: name("num")
+            }],
+            vec![ScalarGuard {
+                index: 1,
+                kind: name("ident")
+            }],
+            vec![],
+        ]
+    );
+    assert!(used.work > 0 && used.bytes > 0);
+    assert!(
+        scalar_program(
+            &definition,
+            Limits {
+                max_nodes: used.work - 1,
+                ..Limits::default()
+            }
+        )
+        .is_err()
+    );
+    let mut invalid = definition.clone();
+    Arc::make_mut(&mut invalid.rule).fallbacks[0].starts_registration = true;
+    assert!(validate_shape(&invalid, Limits::default()).is_err());
+    let mut invalid = definition;
+    Arc::make_mut(&mut invalid.rule).fallbacks[1].source = None;
+    assert!(validate_shape(&invalid, Limits::default()).is_err());
+}
+
+#[test]
+fn scalar_rule_export_does_not_erase_unsupported_pattern_structure() {
     for registration in [
-        "macro_rules | `(probe! $x:num) => `(Nat.succ $x)",
-        "macro_rules | `(probe! $x:ident) => `(Nat.succ $x)",
         "macro_rules | `(probe! 3) => `(7)",
         "macro_rules | `(probe! ($x)) => `(Nat.succ $x)",
-        "macro_rules | `(probe! $x) => `(Nat.succ $x) | `(probe! $y) => `(Nat.add $y $y)",
+        "macro_rules | `(probe! $x) => `(7) | `(probe! ($y)) => `(Nat.succ $y)",
     ] {
         let (key, original) = rule(
             "syntax (name := probe) \"probe! \" term : term",
             registration,
         );
         assert!(
-            scalar_registration(&key, &original).is_err(),
+            scalar_registration(&key, original.cases()).is_err(),
             "{registration}"
         );
     }
@@ -68,10 +135,146 @@ fn scalar_rule_export_does_not_erase_pattern_guards_or_clause_boundaries() {
         "syntax (name := branch) \"branch! \" (\"left\" <|> \"right\") term : term",
         "macro_rules | `(branch! left $x) => `(Nat.succ $x)",
     );
-    assert!(scalar_registration(&key, &original).is_err());
-    let (key, original) = rule(
-        "syntax (name := binder) \"binder! \" binderIdent : term",
+    assert!(scalar_registration(&key, original.cases()).is_err());
+    let (key, mut original) = rule(
+        "syntax (name := binder) \"binder! \" term : term",
         "macro_rules | `(binder! $x) => `(7)",
     );
-    assert!(scalar_registration(&key, &original).is_err());
+    let Syntax::Node { args, .. } = original.pattern.as_mut().unwrap() else {
+        panic!("quoted scalar pattern")
+    };
+    let mut identifier = args[1].clone();
+    let mut hole = identifier.clone();
+    let Syntax::Node { kind, .. } = &mut identifier else {
+        panic!("named scalar capture")
+    };
+    *kind = name("ident.antiquot");
+    let Syntax::Node { kind, .. } = &mut hole else {
+        panic!("named scalar capture")
+    };
+    *kind = name("Lean.Parser.Term.hole.antiquot");
+    args[1] = Syntax::node(name("choice"), vec![identifier, hole]);
+    assert!(matches!(
+        scalar_registration(&key, original.cases()),
+        Err(EngineExecutionError::NotImplemented {
+            feature: "an exported macro_rules capture with multiple syntax kinds",
+        })
+    ));
+}
+
+#[test]
+fn guarded_pattern_metadata_is_bounded_without_changing_annotation_semantics() {
+    use fln_syntax::source::SourceInfo;
+    let (key, original) = rule(
+        "syntax (name := probe) \"probe! \" term : term",
+        "macro_rules | `(probe! $x:num) => `(11)",
+    );
+    let mut baseline = Usage { work: 0, bytes: 0 };
+    let guards = scalar_guards(&key, &original, &mut baseline, Limits::default()).unwrap();
+    for padding in [
+        vec![Syntax::atom(SourceInfo::None, "ignored".repeat(256))],
+        vec![Syntax::Missing; 256],
+    ] {
+        let mut changed = original.clone();
+        let Syntax::Node { args, .. } = changed.pattern.as_mut().unwrap() else {
+            panic!("pattern")
+        };
+        let Syntax::Node { args, .. } = &mut args[1] else {
+            panic!("capture")
+        };
+        args[3] = Syntax::node(name("antiquotName"), padding);
+        let mut used = Usage { work: 0, bytes: 0 };
+        assert_eq!(
+            scalar_guards(&key, &changed, &mut used, Limits::default()).unwrap(),
+            guards
+        );
+        let limited = if used.bytes > baseline.bytes {
+            Limits {
+                max_bytes: baseline.bytes,
+                ..Limits::default()
+            }
+        } else {
+            Limits {
+                max_nodes: baseline.work,
+                ..Limits::default()
+            }
+        };
+        assert!(matches!(
+            scalar_guards(&key, &changed, &mut Usage { work: 0, bytes: 0 }, limited),
+            Err(EngineExecutionError::SourceScopeLimit { .. })
+        ));
+    }
+    let mut deep = original;
+    let Syntax::Node { args, .. } = deep.pattern.as_mut().unwrap() else {
+        panic!("pattern")
+    };
+    let Syntax::Node { args, .. } = &mut args[1] else {
+        panic!("capture")
+    };
+    let mut metadata = Syntax::Missing;
+    for _ in 0..Limits::default().max_depth {
+        metadata = Syntax::node(name("ignored"), vec![metadata]);
+    }
+    args[3] = Syntax::node(name("antiquotName"), vec![metadata]);
+    assert!(matches!(
+        scalar_guards(
+            &key,
+            &deep,
+            &mut Usage { work: 0, bytes: 0 },
+            Limits::default()
+        ),
+        Err(EngineExecutionError::SourceScopeLimit { .. })
+    ));
+}
+
+#[test]
+fn checked_scoped_macro_program_replays_and_expands_all_clauses() {
+    use crate::source_check::grammar::{Resolution, SourceGrammar};
+    use crate::{Budget, EngineAdmissionLimits, KVMap};
+    use fln_elab::source::scope::SourceScope;
+    use fln_syntax::source::SourceInfo;
+    const STACK: usize = 128 << 20;
+    std::thread::Builder::new().stack_size(STACK).spawn(|| {
+        let Some(base) = super::coercions::kinds_tests::notation_fixture() else { return; };
+        let mut engine = base.clone();
+        let module = name("ReplayModule");
+        let imports = [name("Init.Notation")];
+        let mut library = SourceGrammar::for_engine_with_header(&engine, Some(&module), true, true, &imports).unwrap();
+        let control = |text: &str| fln_parse::command_scope::parse(text.as_bytes()).unwrap().unwrap();
+        library.observe(&control("namespace Replay"));
+        let scope = SourceScope {
+            source_module: Some(module.clone()), private_module: Some(module),
+            namespace: name("Replay"), public_declarations: true,
+            ..SourceScope::default()
+        };
+        for command in [
+            "syntax (name := replayed) \"replayed! \" term : term",
+            "scoped macro_rules | `(replayed! $_x:num) => `(11) | `(replayed! $_x:term) => `(22)",
+        ] {
+            assert!(library.declare_checked(&engine, command.as_bytes(),
+                |symbol| Resolution::Global(symbol.clone()),
+                |symbol| engine.environment().contains(symbol)).unwrap());
+            engine = library.admit_parser(&engine, &KVMap::new(),
+                EngineAdmissionLimits::new(Budget::for_stack_bytes(STACK)), &scope)
+                .unwrap().into_complete().unwrap().unwrap().engine;
+        }
+        library.observe(&control("end Replay"));
+        let recorded = library.record(engine.environment()).unwrap();
+        let mut loaded = SourceGrammar::for_environment_with_header(&recorded,
+            Some(&name("Consumer")), true, true, &imports).unwrap();
+        let key = name("Replay.replayed");
+        assert!(!loaded.file.active_template_rules().contains_key(&key));
+        loaded.observe(&control("open scoped Replay"));
+        let active = loaded.file.active_template_rules();
+        let replayed = active.get(&key).expect("scope activates the imported checked registration");
+        let numeral = Syntax::node(name("num"), vec![Syntax::atom(SourceInfo::None, "7")]);
+        let identifier = Syntax::Ident { info: SourceInfo::None, raw_val: Default::default(),
+            val: name("Nat.zero"), preresolved: Vec::new() };
+        for (argument, expected) in [(numeral, "11"), (identifier, "22")] {
+            let input = Syntax::node(key.clone(), vec![Syntax::atom(SourceInfo::None, "replayed!"), argument]);
+            let result = replayed.expand_root(&input, &name("Consumer"), 1, SourceInfo::None).unwrap().unwrap();
+            assert!(matches!(&result, Syntax::Node { kind, args, .. } if *kind == name("num")
+                && matches!(args.as_slice(), [Syntax::Atom { val, .. }] if val == expected)), "{result:?}");
+        }
+    }).unwrap().join().unwrap();
 }

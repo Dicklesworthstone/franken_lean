@@ -4,6 +4,7 @@ use crate::imported_macros::{self, MacroContext, MacroLimits, MacroResult, Macro
 use fln_core::outcome::Outcome;
 use fln_parse::extensions::NotationRule;
 use fln_syntax::source::{BytePos, ByteSpan, SourceInfo, SourceText};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 fn span(start: usize, end: usize) -> ByteSpan {
@@ -42,6 +43,40 @@ fn definition(rhs: Syntax) -> SourceMacroDefinition {
             starts_registration: true,
             fallbacks: Vec::new(),
         }),
+    }
+}
+
+fn guarded_definition() -> SourceMacroDefinition {
+    use fln_parse::extensions::{FileGrammar, with_grammar};
+    let mut grammar = FileGrammar::new(false, &[], Some(name("SourceMacros")))
+        .unwrap()
+        .own_syntax_only();
+    let registration = "macro_rules | `(choose! $x:num : $y:ident) => `(11) | `(choose! $x:ident : $y:num) => `(22) | `(choose! $x : $y) => `($y)";
+    for text in [
+        "syntax (name := choose) \"choose! \" term \" : \" term : term",
+        registration,
+    ] {
+        let command = with_grammar(&grammar.grammar(), || {
+            fln_parse::parse_source_command(text.as_bytes())
+        })
+        .unwrap();
+        grammar.declare(command.syntax()).unwrap();
+    }
+    let (key, rule) = grammar.rules().next().unwrap();
+    let mut rule = rule.clone();
+    let source: Arc<[u8]> = Arc::from(registration.as_bytes());
+    rule.source = Some(Arc::clone(&source));
+    for case in &mut rule.fallbacks {
+        case.source = Some(Arc::clone(&source));
+    }
+    SourceMacroDefinition {
+        module: name("SourceMacros"),
+        declaration: name("SourceMacros.chooseMacro"),
+        key: key.clone(),
+        scope: None,
+        uses_scalar_coercions: false,
+        uses_raw_coercions: true,
+        rule: Arc::new(rule),
     }
 }
 
@@ -237,6 +272,129 @@ fn quoted_source_macro_ir_uses_kind_only_and_returns_missing_for_an_absent_captu
             "{report:?}"
         );
     }
+}
+
+#[test]
+fn guarded_source_macro_ir_selects_clauses_and_matched_throw_exits_the_registration() {
+    let definition = guarded_definition();
+    let compiled = prepared(&definition);
+    let (original, source, context, state) = invocation();
+    let Syntax::Node { args, .. } = &original else {
+        panic!("input node")
+    };
+    let identifier = args[1].clone();
+    let numeral = Syntax::node(name("num"), vec![Syntax::atom(SourceInfo::None, "7")]);
+    let invoke = |left: Syntax, right: Syntax| {
+        Syntax::node(
+            definition.key.clone(),
+            vec![
+                Syntax::atom(SourceInfo::None, "a keyword the pin ignores"),
+                left,
+                Syntax::atom(SourceInfo::None, "also ignored"),
+                right,
+            ],
+        )
+    };
+    for (input, expected) in [
+        (invoke(numeral.clone(), identifier.clone()), Some("11")),
+        (invoke(identifier.clone(), numeral.clone()), Some("22")),
+        (
+            invoke(Syntax::atom(SourceInfo::None, "num"), identifier.clone()),
+            Some("11"),
+        ),
+        (invoke(numeral.clone(), numeral.clone()), Some("7")),
+        (Syntax::node(definition.key.clone(), Vec::new()), None),
+    ] {
+        let report = compiled.execute(
+            &input,
+            &source,
+            &context,
+            &state,
+            MacroLimits::default(),
+            None,
+        );
+        let Outcome::Complete(Ok(MacroResult::Expanded {
+            syntax,
+            state: actual,
+        })) = report.outcome
+        else {
+            panic!("{input:?}: {report:?}")
+        };
+        assert_eq!(actual, state);
+        match expected {
+            None => assert_eq!(syntax, Syntax::Missing),
+            Some(expected) => assert!(
+                matches!(syntax,
+                Syntax::Node { ref kind, ref args, .. } if *kind == name("num")
+                    && matches!(args.as_slice(), [Syntax::Atom { val, .. }] if val == expected)),
+                "{expected}: {syntax:?}"
+            ),
+        }
+    }
+    let mut extra = invoke(numeral.clone(), identifier.clone());
+    if let Syntax::Node { args, .. } = &mut extra {
+        args.push(Syntax::Missing);
+    }
+    let report = compiled.execute(
+        &extra,
+        &source,
+        &context,
+        &state,
+        MacroLimits::default(),
+        None,
+    );
+    assert!(
+        matches!(&report.outcome, Outcome::Complete(Ok(MacroResult::Expanded { syntax: Syntax::Node { kind, args, .. }, .. }))
+        if *kind == name("num") && matches!(args.as_slice(), [Syntax::Atom { val, .. }] if val == "11")),
+        "{report:?}"
+    );
+
+    let mut throwing = definition.clone();
+    let rule = Arc::make_mut(&mut throwing.rule);
+    rule.throws_unsupported = true;
+    rule.rhs = Syntax::Missing;
+    let compiled = prepared(&throwing);
+    let report = compiled.execute(
+        &invoke(numeral.clone(), identifier.clone()),
+        &source,
+        &context,
+        &state,
+        MacroLimits::default(),
+        None,
+    );
+    assert!(
+        matches!(&report.outcome,
+        Outcome::Complete(Ok(MacroResult::Unsupported { state: actual })) if actual == &state),
+        "{report:?}"
+    );
+    let report = compiled.execute(
+        &invoke(identifier, numeral),
+        &source,
+        &context,
+        &state,
+        MacroLimits::default(),
+        None,
+    );
+    assert!(
+        matches!(&report.outcome,
+        Outcome::Complete(Ok(MacroResult::Expanded { state: actual, .. })) if actual == &state),
+        "{report:?}"
+    );
+    let report = compiled.execute(
+        &Syntax::node(name("wrongRoot"), Vec::new()),
+        &source,
+        &context,
+        &state,
+        MacroLimits::default(),
+        None,
+    );
+    assert!(
+        matches!(
+            &report.outcome,
+            Outcome::Complete(Ok(MacroResult::Unsupported { .. }))
+        ),
+        "{report:?}"
+    );
 }
 
 #[test]

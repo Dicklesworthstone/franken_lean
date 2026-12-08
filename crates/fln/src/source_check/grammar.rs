@@ -68,7 +68,8 @@ mod ir;
 mod journal;
 mod macros;
 pub(crate) use macros::{
-    Limits as MacroDeclarationLimits, SourceMacroDefinition, generate as generate_source_macro,
+    Limits as MacroDeclarationLimits, ScalarGuard as SourceMacroGuard, SourceMacroDefinition,
+    generate as generate_source_macro, scalar_program as source_macro_program,
     validate_admitted as validate_source_macro,
     validate_coercion_model as validate_source_macro_coercions_model,
     validate_model as validate_source_macro_model,
@@ -459,24 +460,35 @@ impl SourceGrammar {
                     return Err(Self::module_phase_refusal());
                 };
                 let scopes = module.rule_scopes.get(kind);
-                if rule.cases().count() != definitions.len()
-                    || scopes.is_some_and(|scopes| scopes.len() != definitions.len())
+                let cases: Vec<_> = rule.cases().collect();
+                if cases.iter().filter(|case| case.starts_registration).count() != definitions.len()
+                    || scopes.is_some_and(|scopes| scopes.len() != cases.len())
                 {
                     return Err(Self::module_phase_refusal());
                 }
                 // FileGrammar stores newest registrations first; the checked
                 // journal stores declaration order. Compare the complete chain,
                 // including each activation namespace, before erasing it.
-                for (index, (case, definition)) in
-                    rule.cases().zip(definitions.iter().rev()).enumerate()
-                {
-                    let normalized = macros::scalar_registration(kind, case)?;
+                let mut index = 0usize;
+                for definition in definitions.iter().rev() {
+                    let normalized =
+                        macros::scalar_registration(kind, cases[index..].iter().copied())?;
+                    let end = index + normalized.cases().count();
                     let scope = scopes.and_then(|scopes| scopes[index].as_ref());
                     if normalized.as_ref() != definition.rule.as_ref()
                         || scope != definition.scope.as_ref()
+                        || scopes.is_some_and(|scopes| {
+                            scopes[index..end]
+                                .iter()
+                                .any(|other| other.as_ref() != scope)
+                        })
                     {
                         return Err(Self::module_phase_refusal());
                     }
+                    index = end;
+                }
+                if index != cases.len() {
+                    return Err(Self::module_phase_refusal());
                 }
             }
             module.rules.clear();
@@ -1144,11 +1156,20 @@ impl SourceGrammar {
             }
         }
         if self.module_system && public_macro {
-            let [(key, 0)] = fresh_macro_cases.as_slice() else {
+            let Some((key, 0)) = fresh_macro_cases.first() else {
                 return Err(EngineExecutionError::NotImplemented {
-                    feature: "an exported macro requires one scalar clause for one syntax kind per registration",
+                    feature: "an exported macro requires a fresh scalar registration for one syntax kind",
                 });
             };
+            if fresh_macro_cases
+                .iter()
+                .enumerate()
+                .any(|(expected, (kind, index))| kind != key || *index != expected)
+            {
+                return Err(EngineExecutionError::NotImplemented {
+                    feature: "an exported macro requires clauses for one syntax kind per registration",
+                });
+            }
             let exported = self
                 .file
                 .export_native_for_replay()
@@ -1166,7 +1187,10 @@ impl SourceGrammar {
                 .ok_or(EngineExecutionError::NotImplemented {
                     feature: "an exported macro body outside the scalar quotation compiler",
                 })?;
-            let rule = macros::scalar_registration(key, rule)?;
+            let rule = macros::scalar_registration(key, rule.cases())?;
+            if rule.cases().count() != fresh_macro_cases.len() {
+                return Err(Self::module_phase_refusal());
+            }
             let rule_scope = exported
                 .rule_scopes
                 .get(key)

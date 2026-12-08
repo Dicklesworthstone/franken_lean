@@ -237,6 +237,63 @@ fn decode_case(row: &Syntax) -> Result<NotationRule, EngineExecutionError> {
     })
 }
 
+fn encode_macro_program(rule: &NotationRule) -> Result<Syntax, EngineExecutionError> {
+    if !rule.starts_registration
+        || rule
+            .fallbacks
+            .iter()
+            .any(|case| case.starts_registration || !case.fallbacks.is_empty())
+    {
+        return Err(malformed());
+    }
+    let mut bytes = 0usize;
+    let mut cases = Vec::new();
+    for case in rule.cases() {
+        if cases.len() >= MacroDeclarationLimits::default().max_depth {
+            return Err(limit(
+                "source macro journal clauses",
+                MacroDeclarationLimits::default().max_depth,
+            ));
+        }
+        let (encoded, used) = encode_case(case, case.source.as_deref().ok_or_else(malformed)?)?;
+        bytes = bytes
+            .checked_add(used)
+            .filter(|bytes| *bytes <= MAX_ROW_BYTES)
+            .ok_or_else(|| limit("source macro journal program bytes", MAX_ROW_BYTES))?;
+        cases.push(encoded);
+    }
+    if cases.len() == 1 {
+        Ok(cases.pop().expect("a registration has a head"))
+    } else {
+        Ok(node("macroProgram", cases))
+    }
+}
+
+fn decode_macro_program(row: &Syntax) -> Result<NotationRule, EngineExecutionError> {
+    // Preserve the previous single-clause encoding and its exact meaning.
+    let rows = if row.kind() == Some(&Name::str(name(), "rule")) {
+        std::slice::from_ref(row)
+    } else {
+        children(row, "macroProgram")?
+    };
+    if rows.is_empty() || rows.len() > MacroDeclarationLimits::default().max_depth {
+        return Err(malformed());
+    }
+    let mut cases = rows.iter().map(decode_case);
+    let mut head = cases.next().ok_or_else(malformed)??;
+    if !head.starts_registration {
+        return Err(malformed());
+    }
+    for case in cases {
+        let case = case?;
+        if case.starts_registration {
+            return Err(malformed());
+        }
+        head.fallbacks.push(case);
+    }
+    Ok(head)
+}
+
 fn decode_macro(header: &Syntax) -> Result<super::SourceMacroDefinition, EngineExecutionError> {
     let (module, declaration, key, scope, coercions, raw, rule) =
         match children(header, "moduleMacro")? {
@@ -257,7 +314,7 @@ fn decode_macro(header: &Syntax) -> Result<super::SourceMacroDefinition, EngineE
         scope: as_optional_name(scope)?,
         uses_scalar_coercions: as_bool(coercions)?,
         uses_raw_coercions: raw.map(as_bool).transpose()?.unwrap_or(false),
-        rule: Arc::new(decode_case(rule)?),
+        rule: Arc::new(decode_macro_program(rule)?),
     })
 }
 
@@ -285,8 +342,7 @@ pub(super) fn publish_macros(
     }
     let mut payloads = Vec::new();
     for definition in definitions {
-        let source = definition.rule.source.as_deref().ok_or_else(malformed)?;
-        let (rule, _) = encode_case(&definition.rule, source)?;
+        let rule = encode_macro_program(&definition.rule)?;
         let header = node(
             "moduleMacro",
             vec![
@@ -642,11 +698,12 @@ pub(super) fn load_with_meta(
                 .max_bytes
                 .checked_sub(usage.bytes)
                 .ok_or_else(|| limit("source macro import bytes", 0))?;
+            let clause_count = definition.rule.cases().count();
             module.rules.insert(definition.key.clone(), definition.rule);
             if definition.scope.is_some() {
                 module
                     .rule_scopes
-                    .insert(definition.key, vec![definition.scope]);
+                    .insert(definition.key, vec![definition.scope; clause_count]);
             }
             file.import_native(&module)
                 .map_err(SourceGrammar::parser_data_error)?;
@@ -1065,6 +1122,66 @@ mod tests {
             decoded.expand_root(&input, &Name::anonymous(), 1, SourceInfo::None),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn checked_macro_programs_preserve_clause_sources_and_registration_boundaries() {
+        let head = NotationRule {
+            variables: Vec::new(),
+            rhs: Syntax::Ident {
+                info: SourceInfo::None,
+                raw_val: ByteSpan::new(BytePos(6), BytePos(8)).unwrap().into(),
+                val: Name::from_components(["β"]),
+                preresolved: Vec::new(),
+            },
+            throws_unsupported: false,
+            prechecked: false,
+            pattern: Some(Syntax::node(
+                Name::from_components(["ownedKind"]),
+                Vec::new(),
+            )),
+            source: Some(Arc::from("first β".as_bytes())),
+            starts_registration: true,
+            fallbacks: Vec::new(),
+        };
+        let tail = NotationRule {
+            rhs: Syntax::Missing,
+            throws_unsupported: true,
+            pattern: None,
+            source: Some(Arc::from("second clause source".as_bytes())),
+            starts_registration: false,
+            ..head.clone()
+        };
+        let complete = NotationRule {
+            fallbacks: vec![tail.clone()],
+            ..head.clone()
+        };
+        let encoded = encode_macro_program(&complete).unwrap();
+        assert_eq!(decode_macro_program(&encoded).unwrap(), complete);
+        let legacy = encode_macro_program(&head).unwrap();
+        assert_eq!(legacy.kind(), Some(&Name::str(name(), "rule")));
+        assert_eq!(decode_macro_program(&legacy).unwrap(), head);
+        let legacy_header = node(
+            "moduleMacro",
+            vec![
+                ident(&Name::from_components(["Provider"])),
+                ident(&Name::from_components(["Provider", "macro"])),
+                ident(&Name::from_components(["ownedKind"])),
+                optional_name(None),
+                atom(false),
+                legacy.clone(),
+            ],
+        );
+        let restored = decode_macro(&legacy_header).unwrap();
+        assert!(!restored.uses_raw_coercions);
+        assert_eq!(*restored.rule, head);
+        assert!(decode_macro_program(&node("macroProgram", vec![legacy.clone(), legacy])).is_err());
+        let invalid = NotationRule {
+            fallbacks: vec![head.clone()],
+            ..head
+        };
+        assert!(encode_macro_program(&invalid).is_err());
+        assert!(encode_macro_program(&tail).is_err());
     }
 
     #[test]

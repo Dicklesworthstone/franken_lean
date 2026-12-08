@@ -51,6 +51,23 @@ syntax (name := ruleScoped) "ruleScoped! " term : term
 scoped macro_rules | `(ruleScoped! $x) => `(Nat.succ $x)
 syntax (name := makeRule) "makeRule! " ident " := " term : command
 macro_rules | `(command| makeRule! $n := $x) => `(command| abbrev $n:ident : Nat := $x)
+syntax (name := guarded) "guardedNative! " term : term
+macro_rules
+  | `(guardedNative! $_x:num) => `(11)
+  | `(guardedNative! $_x:term) => `(22)
+syntax (name := skip) "skipNative! " term : term
+macro_rules | `(skipNative! $_x) => `(40)
+macro_rules
+  | `(skipNative! $_x:num) => Lean.Macro.throwUnsupported
+  | `(skipNative! $_x:term) => `(33)
+syntax (name := scopedGuarded) "scopedGuarded! " term : term
+scoped macro_rules
+  | `(scopedGuarded! $_x:num) => `(11)
+  | `(scopedGuarded! $_x:term) => `(22)
+syntax (name := guardedCommand) "guardedCommand! " term:max " => " ident : command
+macro_rules
+  | `(command| guardedCommand! $_x:ident => $n) => `(command| abbrev $n:ident : Nat := 11)
+  | `(command| guardedCommand! $_x => $n) => `(command| abbrev $n:ident : Nat := 22)
 end Exported
 "#;
 const CONSUMER: &str = r#"module
@@ -61,15 +78,31 @@ makeNative! generated := twiceNative! (6 : Nat)
 theorem doubled : Eq generated 12 := Eq.refl generated
 makeRule! generatedRule := orderedNative! (9 : Nat)
 theorem registrationOrder : Eq generatedRule 12 := Eq.refl generatedRule
+theorem guardedLiteral : Eq (guardedNative! 7) 11 := Eq.refl 11
+theorem guardedFallback : Eq (guardedNative! Nat.zero) 22 := Eq.refl 22
+theorem matchedUnsupported : Eq (skipNative! 7) 40 := Eq.refl 40
+theorem mismatchedContinues : Eq (skipNative! Nat.zero) 33 := Eq.refl 33
+guardedCommand! Nat.zero => guardedIdent
+guardedCommand! 7 => guardedNumeral
+theorem commandGuard : Eq guardedIdent 11 := Eq.refl 11
+theorem commandFallback : Eq guardedNumeral 22 := Eq.refl 22
 open scoped Exported
 theorem scopedWorks : Eq (scopedNative! (8 : Nat)) 9 := Eq.refl 9
 theorem scopedRuleWorks : Eq (ruleScoped! (8 : Nat)) 9 := Eq.refl 9
+theorem scopedGuard : Eq (scopedGuarded! 7) 11 := Eq.refl 11
+theorem scopedFallback : Eq (scopedGuarded! Nat.zero) 22 := Eq.refl 22
 "#;
 const UNOPENED_RULE: &str = r#"module
 prelude
 public import Exported
 public section
 theorem unopenedRule : Eq (ruleScoped! (8 : Nat)) 9 := Eq.refl 9
+"#;
+const UNOPENED_GUARDED: &str = r#"module
+prelude
+public import Exported
+public section
+theorem unopenedGuarded : Eq (scopedGuarded! 7) 11 := Eq.refl 11
 "#;
 
 fn name(value: &str) -> Name {
@@ -272,6 +305,26 @@ fn assert_metadata(artifact: &SourceModuleArtifact, code: &IrModule) {
         declaration: owner("makeRule"),
         scope: None,
     });
+    expected.push(MacroEntry {
+        key: name("Exported.guarded"),
+        declaration: owner("guarded"),
+        scope: None,
+    });
+    expected.extend((1..=2).map(|index| MacroEntry {
+        key: name("Exported.skip"),
+        declaration: owner_index("skip", index),
+        scope: None,
+    }));
+    expected.push(MacroEntry {
+        key: name("Exported.scopedGuarded"),
+        declaration: owner("scopedGuarded"),
+        scope: Some(name("Exported")),
+    });
+    expected.push(MacroEntry {
+        key: name("Exported.guardedCommand"),
+        declaration: owner("guardedCommand"),
+        scope: None,
+    });
     let companions = artifact.companions.as_ref().unwrap();
     for bytes in [&artifact.bytes, &companions.server, &companions.private] {
         let blocks = OleanView::parse(bytes)
@@ -339,6 +392,11 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
         owner_index("ordered", 3),
         owner("ruleScoped"),
         owner("makeRule"),
+        owner("guarded"),
+        owner_index("skip", 1),
+        owner_index("skip", 2),
+        owner("scopedGuarded"),
+        owner("guardedCommand"),
     ]
     .into_iter()
     .collect();
@@ -365,8 +423,16 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
     for theorem in [
         "doubled",
         "registrationOrder",
+        "guardedLiteral",
+        "guardedFallback",
+        "matchedUnsupported",
+        "mismatchedContinues",
+        "commandGuard",
+        "commandFallback",
         "scopedWorks",
         "scopedRuleWorks",
+        "scopedGuard",
+        "scopedFallback",
     ] {
         assert!(matches!(
             checked.checked.engine.environment().find(&name(theorem)),
@@ -374,7 +440,7 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
         ));
     }
     let evaluation = format!(
-        "{CONSUMER}\n#eval generated\n#eval (scopedNative! (20 : Nat))\n#eval generatedRule\n#eval (ruleScoped! (30 : Nat))\n"
+        "{CONSUMER}\n#eval generated\n#eval (scopedNative! (20 : Nat))\n#eval generatedRule\n#eval (ruleScoped! (30 : Nat))\n#eval (guardedNative! 7)\n#eval (guardedNative! Nat.zero)\n#eval (skipNative! 7)\n#eval (skipNative! Nat.zero)\n#eval guardedIdent\n#eval guardedNumeral\n"
     );
     let executed = imported.execute_source_modules_with_deferred_imported_macros(
         &[SourceModuleInput {
@@ -408,6 +474,12 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
             Some(crate::ClosedVmValue::Scalar(21)),
             Some(crate::ClosedVmValue::Scalar(12)),
             Some(crate::ClosedVmValue::Scalar(31)),
+            Some(crate::ClosedVmValue::Scalar(11)),
+            Some(crate::ClosedVmValue::Scalar(22)),
+            Some(crate::ClosedVmValue::Scalar(40)),
+            Some(crate::ClosedVmValue::Scalar(33)),
+            Some(crate::ClosedVmValue::Scalar(11)),
+            Some(crate::ClosedVmValue::Scalar(22)),
         ]
     );
     for source in [
@@ -415,8 +487,13 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
         format!(
             "{CONSUMER}\ntheorem wrongOrder : Eq (orderedNative! (9 : Nat)) 10 := Eq.refl 10\n"
         ),
+        format!("{CONSUMER}\ntheorem wrongGuard : Eq (guardedNative! Nat.zero) 11 := Eq.refl 11\n"),
+        format!(
+            "{CONSUMER}\ntheorem wrongClauseContinuation : Eq (skipNative! 7) 33 := Eq.refl 33\n"
+        ),
         CONSUMER.replace("open scoped Exported", ""),
         UNOPENED_RULE.to_owned(),
+        UNOPENED_GUARDED.to_owned(),
     ] {
         let refused = imported.check_source_modules_with_deferred_imported_macros(
             &[SourceModuleInput {
@@ -611,12 +688,26 @@ fn live_reference_executes_native_exported_macro_artifacts() {
             run(&reference, &directory, "UnopenedConsumer.lean", false);
             std::fs::write(directory.join("UnopenedRule.lean"), UNOPENED_RULE).unwrap();
             run(&reference, &directory, "UnopenedRule.lean", false);
+            std::fs::write(directory.join("UnopenedGuarded.lean"), UNOPENED_GUARDED).unwrap();
+            run(&reference, &directory, "UnopenedGuarded.lean", false);
             std::fs::write(
                 directory.join("WrongOrder.lean"),
                 format!("{CONSUMER}\ntheorem wrongOrder : Eq (orderedNative! (9 : Nat)) 10 := Eq.refl 10\n"),
             )
             .unwrap();
             run(&reference, &directory, "WrongOrder.lean", false);
+            std::fs::write(
+                directory.join("WrongGuard.lean"),
+                format!("{CONSUMER}\ntheorem wrongGuard : Eq (guardedNative! Nat.zero) 11 := Eq.refl 11\n"),
+            )
+            .unwrap();
+            run(&reference, &directory, "WrongGuard.lean", false);
+            std::fs::write(
+                directory.join("WrongClauseContinuation.lean"),
+                format!("{CONSUMER}\ntheorem wrongClauseContinuation : Eq (skipNative! 7) 33 := Eq.refl 33\n"),
+            )
+            .unwrap();
+            run(&reference, &directory, "WrongClauseContinuation.lean", false);
         })
         .unwrap()
         .join()

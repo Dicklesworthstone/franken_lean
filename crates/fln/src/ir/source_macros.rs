@@ -13,7 +13,9 @@
 //! makes the emitted companion executable by the pinned Reference interpreter.
 
 use crate::EngineExecutionError;
-use crate::source_check::grammar::SourceMacroDefinition;
+use crate::source_check::grammar::{
+    MacroDeclarationLimits, SourceMacroDefinition, SourceMacroGuard, source_macro_program,
+};
 use fln_core::name::{LeafView, Name};
 use fln_olean::ir::{
     IrAlt, IrArg, IrBody, IrCtorInfo, IrDecl, IrExpr, IrIndex, IrLit, IrModule, IrNat, IrParam,
@@ -21,9 +23,10 @@ use fln_olean::ir::{
 };
 use fln_olean::ir_types::validate_ir_types;
 use fln_olean::ir_validate::IrValidationLimits;
+use fln_parse::extensions::NotationRule;
 use fln_rt::syntax_abi_generated as layout;
 use fln_syntax::tree::{Preresolved, RawIdentifier, Syntax};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 const MAX_DEPTH: usize = 64;
 const INPUT: IrIndex = 1;
@@ -77,48 +80,21 @@ pub(crate) fn compile(
 ) -> Result<CompiledMacroIr> {
     let mut meter = Meter::new(limits);
     meter.work()?;
-    let rule = &definition.rule;
-    if definition.module.is_anonymous()
-        || definition.declaration.is_anonymous()
-        || definition.key.is_anonymous()
-        || definition.scope.as_ref().is_some_and(Name::is_anonymous)
-    {
-        return Err(unsupported("an unnamed source macro IR owner"));
-    }
-    if definition.key == name("null") {
-        return Err(unsupported(
-            "a source macro IR owner for the special null syntax kind",
-        ));
-    }
-    if rule.pattern.is_some() || !rule.fallbacks.is_empty() || !rule.starts_registration {
-        return Err(unsupported(
-            "source macro IR outside one unconditional quoted registration",
-        ));
-    }
-    if rule.throws_unsupported && rule.rhs != Syntax::Missing {
-        return Err(unsupported(
-            "a throwing source macro IR registration with a quotation result",
-        ));
-    }
-    let source = rule.source.as_deref().ok_or_else(|| {
-        unsupported("source macro IR without its definition-source quotation backing")
-    })?;
-    meter.bytes(source.len())?;
-    let source = std::str::from_utf8(source)
-        .map_err(|_| unsupported("source macro IR quotation source that is not UTF-8"))?;
-    let mut captures = BTreeMap::new();
-    let mut paths = BTreeSet::new();
-    for (path, variable) in &rule.variables {
-        meter.work()?;
-        if path.len() != 1 || variable.is_anonymous() {
-            return Err(unsupported(
-                "source macro IR requires direct scalar syntax captures",
-            ));
-        }
-        if captures.insert(variable, path[0]).is_some() || !paths.insert(path[0]) {
-            return Err(unsupported("duplicate source macro IR captures"));
-        }
-    }
+    let (guards, usage) = source_macro_program(
+        definition,
+        MacroDeclarationLimits {
+            max_nodes: meter.limits.max_nodes.saturating_sub(meter.nodes),
+            max_depth: meter.limits.max_depth,
+            max_bytes: meter.limits.max_bytes,
+        },
+    )?;
+    meter.charge(usage.work)?;
+    meter.bytes(usage.bytes)?;
+    let cases: Vec<_> = definition
+        .rule
+        .cases()
+        .zip(guards.iter().map(Vec::as_slice))
+        .collect();
 
     let mut builder = Builder::new(&mut meter);
     let key = builder.name(&definition.key)?;
@@ -127,44 +103,12 @@ pub(crate) fn compile(
     // node of the right kind, matching the pin's generated macro function.
     let matched = builder.native("Lean.Syntax.isOfKind", &[INPUT, key])?;
     let prefix = std::mem::take(&mut builder.statements);
-    let prefix_owned = builder.owned.clone();
-
-    let success = if rule.throws_unsupported {
-        let result = builder.native("Lean.Macro.throwUnsupported._redArg", &[STATE])?;
-        builder.finish(result)?
-    } else {
-        let reference = builder.project(CONTEXT, 5, IrType::TObject)?;
-        let canonical = builder.number(0, IrType::UInt8)?;
-        let info = builder.native("Lean.SourceInfo.fromRef", &[reference, canonical])?;
-        let quotation = builder.project(
-            CONTEXT,
-            layout::MACRO_CONTEXT_QUOTATION_FIELD as u64,
-            IrType::TObject,
-        )?;
-        let scope = builder.project(
-            CONTEXT,
-            layout::MACRO_CONTEXT_SCOPE_FIELD as u64,
-            IrType::TObject,
-        )?;
-        let mut values = BTreeMap::new();
-        for (variable, index) in captures {
-            let index = u64::try_from(index)
-                .map_err(|_| unsupported("an unrepresentable source macro capture index"))?;
-            let index = builder.number(index, IrType::TObject)?;
-            let value = builder.native("Lean.Syntax.getArg", &[INPUT, index])?;
-            values.insert(variable, value);
-        }
-        let value = builder.syntax(&rule.rhs, source, &values, info, quotation, scope, 0)?;
-        let result =
-            builder.constructor(layout::RESULT_OK, "EStateM.Result.ok", &[value, STATE])?;
-        builder.finish(result)?
-    };
+    let prefix_state = builder.branch_state();
+    let success = builder.program(&cases, 1)?;
 
     // The alternative sees only the common prefix, never a successful branch's
     // temporary values or literal caches. Indices remain unique across both.
-    builder.owned = prefix_owned;
-    builder.names.clear();
-    builder.strings.clear();
+    builder.restore(&prefix_state);
     let unsupported_result = builder.native("Lean.Macro.throwUnsupported._redArg", &[STATE])?;
     let failure = builder.finish(unsupported_result)?;
     let externs = std::mem::take(&mut builder.externs);
@@ -193,24 +137,7 @@ pub(crate) fn compile(
             result: IrType::Object,
             body: IrBody {
                 stmts: prefix,
-                terminal: Box::new(IrTerminal::Case {
-                    type_name: name("Bool"),
-                    x: matched,
-                    x_type: IrType::UInt8,
-                    alts: vec![
-                        IrAlt::Ctor {
-                            info: IrCtorInfo {
-                                name: name("Bool.false"),
-                                cidx: 0,
-                                size: 0,
-                                usize: 0,
-                                ssize: 0,
-                            },
-                            body: failure,
-                        },
-                        IrAlt::Default { body: success },
-                    ],
-                }),
+                terminal: Box::new(boolean_case(matched, failure, success)),
             },
             sorry_dep: None,
         }],
@@ -219,7 +146,7 @@ pub(crate) fn compile(
     let remaining = meter.limits.max_nodes.saturating_sub(meter.nodes);
     // Structural indexing charges each supplied helper signature as well as
     // the emitted function. The work allowance below still bounds the whole
-    // structural and representation check; body nesting remains exactly two.
+    // structural and representation check, including clause join points.
     let validation_declarations = module
         .decls
         .len()
@@ -231,7 +158,7 @@ pub(crate) fn compile(
         IrValidationLimits {
             max_declarations: validation_declarations,
             max_work: u64::try_from(remaining).unwrap_or(u64::MAX),
-            max_depth: 2,
+            max_depth: meter.limits.max_depth,
             one_based_variables: true,
         },
     )
@@ -313,6 +240,34 @@ struct Builder<'a> {
     externs: BTreeMap<Name, usize>,
 }
 
+#[derive(Clone)]
+struct BranchState {
+    owned: Vec<IrIndex>,
+    names: BTreeMap<Name, IrIndex>,
+    strings: BTreeMap<String, IrIndex>,
+}
+
+fn boolean_case(condition: IrIndex, failure: IrBody, success: IrBody) -> IrTerminal {
+    IrTerminal::Case {
+        type_name: name("Bool"),
+        x: condition,
+        x_type: IrType::UInt8,
+        alts: vec![
+            IrAlt::Ctor {
+                info: IrCtorInfo {
+                    name: name("Bool.false"),
+                    cidx: 0,
+                    size: 0,
+                    usize: 0,
+                    ssize: 0,
+                },
+                body: failure,
+            },
+            IrAlt::Default { body: success },
+        ],
+    }
+}
+
 impl<'a> Builder<'a> {
     fn new(meter: &'a mut Meter) -> Self {
         Self {
@@ -324,6 +279,130 @@ impl<'a> Builder<'a> {
             strings: BTreeMap::new(),
             externs: BTreeMap::new(),
         }
+    }
+
+    fn branch_state(&self) -> BranchState {
+        BranchState {
+            owned: self.owned.clone(),
+            names: self.names.clone(),
+            strings: self.strings.clone(),
+        }
+    }
+
+    fn restore(&mut self, state: &BranchState) {
+        self.owned.clone_from(&state.owned);
+        self.names.clone_from(&state.names);
+        self.strings.clone_from(&state.strings);
+    }
+
+    fn fresh(&mut self) -> Result<IrIndex> {
+        let value = self.next;
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| limit("source macro IR indices", self.meter.limits.max_nodes))?;
+        Ok(value)
+    }
+
+    /// A failed guard jumps to one shared continuation. Duplicating the whole
+    /// remaining program for each argument would make several guarded clauses
+    /// grow exponentially and could retain values from the wrong branch.
+    fn program(
+        &mut self,
+        cases: &[(&NotationRule, &[SourceMacroGuard])],
+        depth: usize,
+    ) -> Result<IrBody> {
+        self.meter.depth(depth)?;
+        self.meter.work()?;
+        let Some(((rule, guards), remaining)) = cases.split_first() else {
+            let result = self.native("Lean.Macro.throwUnsupported._redArg", &[STATE])?;
+            return self.finish(result);
+        };
+        if guards.is_empty() {
+            return self.clause(rule);
+        }
+        let common = self.branch_state();
+        let continuation = self.program(remaining, depth + 1)?;
+        self.restore(&common);
+        let join = self.fresh()?;
+        self.emit(IrStmt::JDecl {
+            j: join,
+            params: Vec::new(),
+            value: continuation,
+        })?;
+        let mut conditions = Vec::new();
+        for guard in *guards {
+            let index = u64::try_from(guard.index)
+                .map_err(|_| unsupported("an unrepresentable source macro guard index"))?;
+            let index = self.number(index, IrType::TObject)?;
+            let argument = self.native("Lean.Syntax.getArg", &[INPUT, index])?;
+            let kind = self.name(&guard.kind)?;
+            conditions.push(self.native("Lean.Syntax.isOfKind", &[argument, kind])?);
+        }
+        let prefix = std::mem::take(&mut self.statements);
+        let guarded = self.branch_state();
+        let mut success = self.clause(rule)?;
+        self.restore(&guarded);
+        // A continuation owns precisely the shared prefix. Release this
+        // clause's guard temporaries before transferring control to it.
+        while self.owned.len() > common.owned.len() {
+            let value = self.owned.pop().expect("a checked guard temporary");
+            self.emit(IrStmt::Dec {
+                x: value,
+                n: 1,
+                checked: true,
+                persistent: false,
+            })?;
+        }
+        let failure = IrBody {
+            stmts: std::mem::take(&mut self.statements),
+            terminal: Box::new(IrTerminal::Jmp {
+                j: join,
+                args: Vec::new(),
+            }),
+        };
+        for condition in conditions.into_iter().rev() {
+            self.meter.charge(failure.stmts.len().saturating_add(1))?;
+            success = IrBody {
+                stmts: Vec::new(),
+                terminal: Box::new(boolean_case(condition, failure.clone(), success)),
+            };
+        }
+        success.stmts = prefix;
+        Ok(success)
+    }
+
+    fn clause(&mut self, rule: &NotationRule) -> Result<IrBody> {
+        if rule.throws_unsupported {
+            let result = self.native("Lean.Macro.throwUnsupported._redArg", &[STATE])?;
+            return self.finish(result);
+        }
+        let source = std::str::from_utf8(rule.source.as_deref().expect("validated clause source"))
+            .map_err(|_| unsupported("source macro IR quotation source that is not UTF-8"))?;
+        let reference = self.project(CONTEXT, 5, IrType::TObject)?;
+        let canonical = self.number(0, IrType::UInt8)?;
+        let info = self.native("Lean.SourceInfo.fromRef", &[reference, canonical])?;
+        let quotation = self.project(
+            CONTEXT,
+            layout::MACRO_CONTEXT_QUOTATION_FIELD as u64,
+            IrType::TObject,
+        )?;
+        let scope = self.project(
+            CONTEXT,
+            layout::MACRO_CONTEXT_SCOPE_FIELD as u64,
+            IrType::TObject,
+        )?;
+        let mut values = BTreeMap::new();
+        for (path, variable) in &rule.variables {
+            let index = u64::try_from(path[0])
+                .map_err(|_| unsupported("an unrepresentable source macro capture index"))?;
+            let index = self.number(index, IrType::TObject)?;
+            let value = self.native("Lean.Syntax.getArg", &[INPUT, index])?;
+            values.insert(variable, value);
+        }
+        let value = self.syntax(&rule.rhs, source, &values, info, quotation, scope, 0)?;
+        let result = self.constructor(layout::RESULT_OK, "EStateM.Result.ok", &[value, STATE])?;
+        self.finish(result)
     }
 
     fn emit(&mut self, statement: IrStmt) -> Result<()> {
@@ -348,11 +427,7 @@ impl<'a> Builder<'a> {
     }
 
     fn bind(&mut self, ty: IrType, expr: IrExpr) -> Result<IrIndex> {
-        let value = self.next;
-        self.next = self
-            .next
-            .checked_add(1)
-            .ok_or_else(|| limit("source macro IR indices", self.meter.limits.max_nodes))?;
+        let value = self.fresh()?;
         if matches!(ty, IrType::Object | IrType::TObject) {
             self.owned
                 .try_reserve(1)

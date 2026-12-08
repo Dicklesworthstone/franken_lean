@@ -110,10 +110,14 @@ fn raw_macro_result_selection_honors_scoped_and_section_instances() {
                 false,
             ),
         ] {
-            let parsed = fln_parse::parse_source_command(source.as_bytes()).unwrap();
+            let Some(fln_parse::command_scope::ScopeCommand::Variable(binders)) =
+                fln_parse::command_scope::parse(source.as_bytes()).unwrap()
+            else {
+                panic!("the source command must retain its section variable telescope");
+            };
             let mut scope = SourceScope::default();
             scope.variables = fln_elab::source::scope::variables::declare(
-                parsed.syntax(),
+                &binders,
                 engine.environment(),
                 budget(),
                 &scope,

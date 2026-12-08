@@ -94,33 +94,105 @@ fn name(text: &str) -> Name {
     Name::from_components(text.split('.'))
 }
 
-/// A single registration can use the scalar quotation producer only when its
-/// pattern adds no test beyond the outer syntax kind. The pin ignores keyword
-/// atoms, but checks nested nodes, literals and explicitly concrete capture
-/// kinds even when the source parser normally guarantees those shapes.
-pub(super) fn scalar_registration(
+/// One direct argument kind test from the pin's quotation matcher. Keyword
+/// atoms and unannotated/pseudo captures add no test, even on malformed input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScalarGuard {
+    pub index: usize,
+    pub kind: Name,
+}
+
+/// Retain exactly one registration from a newest-first source clause chain.
+/// Each later registration has a different checked owner and must not become
+/// an implicit fallback inside this owner's logical implementation.
+pub(super) fn scalar_registration<'a>(
     key: &Name,
-    rule: &NotationRule,
+    mut cases: impl Iterator<Item = &'a NotationRule>,
 ) -> Result<Arc<NotationRule>, EngineExecutionError> {
-    if !rule.starts_registration || rule.fallbacks.iter().any(|case| !case.starts_registration) {
+    let head = cases
+        .next()
+        .ok_or_else(|| unsupported("an empty exported macro registration"))?;
+    if !head.starts_registration {
         return Err(unsupported(
-            "an exported macro_rules registration with multiple clauses",
+            "an exported macro_rules program without a registration boundary",
         ));
     }
+    let limits = Limits::default();
+    let mut usage = Usage { work: 0, bytes: 0 };
+    let mut normalize = |rule: &NotationRule| {
+        let guards = scalar_guards(key, rule, &mut usage, limits)?;
+        Ok::<_, EngineExecutionError>(NotationRule {
+            variables: rule.variables.clone(),
+            rhs: rule.rhs.clone(),
+            throws_unsupported: rule.throws_unsupported,
+            prechecked: rule.prechecked,
+            pattern: if guards.is_empty() {
+                None
+            } else {
+                rule.pattern.clone()
+            },
+            source: rule.source.clone(),
+            starts_registration: rule.starts_registration,
+            fallbacks: Vec::new(),
+        })
+    };
+    let mut normalized = normalize(head)?;
+    for case in cases.take_while(|case| !case.starts_registration) {
+        if normalized.fallbacks.len().saturating_add(2) >= limits.max_depth {
+            return Err(limit("source macro registration clauses", limits.max_depth));
+        }
+        normalized.fallbacks.push(normalize(case)?);
+    }
+    Ok(Arc::new(normalized))
+}
+
+fn scalar_guards(
+    key: &Name,
+    rule: &NotationRule,
+    usage: &mut Usage,
+    limits: Limits,
+) -> Result<Vec<ScalarGuard>, EngineExecutionError> {
+    usage.work = usage
+        .work
+        .checked_add(1)
+        .filter(|work| *work <= limits.max_nodes)
+        .ok_or_else(|| limit("source macro pattern work", limits.max_nodes))?;
+    let mut guards = Vec::new();
     if let Some(pattern) = &rule.pattern {
+        // Annotation contents and capture spelling metadata do not affect
+        // matching, but equality, cloning and journals still visit them. Bound
+        // that complete input before comparing any capture alternatives.
+        measure_pattern_metadata(pattern, usage, limits)?;
         let Syntax::Node { kind, args, .. } = pattern else {
             return Err(unsupported(
                 "an exported macro_rules pattern without a node kind",
             ));
         };
-        if kind != key || *kind == name("null") || args.len() > Limits::default().max_nodes {
+        if kind != key || *kind == name("null") {
             return Err(unsupported(
                 "an exported macro_rules pattern without an owned node kind",
             ));
         }
+        if args.len() >= limits.max_depth.min(64) {
+            return Err(limit(
+                "source macro pattern arguments",
+                limits.max_depth.min(64),
+            ));
+        }
+        measure_name(kind, usage, limits)?;
         let mut variables = Vec::new();
         for (index, operand) in args.iter().enumerate() {
-            if matches!(operand, Syntax::Atom { .. }) {
+            usage.work = usage
+                .work
+                .checked_add(1)
+                .filter(|work| *work <= limits.max_nodes)
+                .ok_or_else(|| limit("source macro pattern work", limits.max_nodes))?;
+            if let Syntax::Atom { val, .. } = operand {
+                usage.bytes = usage
+                    .bytes
+                    .checked_add(val.len())
+                    .filter(|bytes| *bytes <= limits.max_bytes)
+                    .ok_or_else(|| limit("source macro pattern bytes", limits.max_bytes))?;
                 continue;
             }
             let alternatives: &[Syntax] = match operand {
@@ -130,7 +202,7 @@ pub(super) fn scalar_registration(
             let canonical = alternatives.first().ok_or_else(|| {
                 unsupported("an exported macro_rules pattern with an empty capture choice")
             })?;
-            if alternatives.len() > Limits::default().max_nodes
+            if alternatives.len() > limits.max_depth.min(64)
                 || !alternatives.iter().all(|alternative| {
                     matches!(alternative, Syntax::Node { kind, .. }
                         if kind.leaf_view() == LeafView::Str("antiquot"))
@@ -157,18 +229,43 @@ pub(super) fn scalar_registration(
                     "an exported macro_rules pattern with escaped captures",
                 ));
             }
-            if !empty(annotation)
-                && (!matches!(annotation, Syntax::Node { kind, .. }
-                    if *kind == name("antiquotName"))
-                    || !alternatives.iter().all(|alternative| {
-                        alternative.kind().is_some_and(|kind| {
-                            kind.parent().leaf_view() == LeafView::Str("pseudo")
-                        })
-                    }))
-            {
-                return Err(unsupported(
-                    "an exported macro_rules pattern with a concrete capture kind guard",
-                ));
+            for alternative in alternatives {
+                let Syntax::Node {
+                    kind, args: other, ..
+                } = alternative
+                else {
+                    unreachable!("capture nodes were checked above");
+                };
+                measure_name(kind, usage, limits)?;
+                if other != args {
+                    return Err(unsupported(
+                        "an exported macro_rules capture with inconsistent alternatives",
+                    ));
+                }
+            }
+            if !empty(annotation) {
+                if !matches!(annotation, Syntax::Node { kind, .. } if *kind == name("antiquotName"))
+                {
+                    return Err(unsupported(
+                        "an exported macro_rules capture with an invalid annotation",
+                    ));
+                }
+                let unconditional = alternatives.iter().all(|alternative| {
+                    alternative
+                        .kind()
+                        .is_some_and(|kind| kind.parent().leaf_view() == LeafView::Str("pseudo"))
+                });
+                if !unconditional {
+                    if alternatives.len() != 1 {
+                        return Err(unsupported(
+                            "an exported macro_rules guard with multiple syntax kinds",
+                        ));
+                    }
+                    guards.push(ScalarGuard {
+                        index,
+                        kind: canonical.kind().expect("checked capture node").parent(),
+                    });
+                }
             }
             let variable = match binding {
                 Syntax::Ident { val, .. } if *val != name("_") => {
@@ -205,12 +302,72 @@ pub(super) fn scalar_registration(
             ));
         }
     }
-    let mut normalized = rule.clone();
-    normalized.pattern = None;
-    // `cases()` retains older registrations on its first entry. The caller
-    // must bind every entry, in order, before discarding this separate chain.
-    normalized.fallbacks.clear();
-    Ok(Arc::new(normalized))
+    Ok(guards)
+}
+
+fn measure_pattern_metadata(
+    pattern: &Syntax,
+    usage: &mut Usage,
+    limits: Limits,
+) -> Result<(), EngineExecutionError> {
+    let charge = |usage: &mut Usage, work: usize, bytes: usize| {
+        usage.work = usage
+            .work
+            .checked_add(work)
+            .filter(|work| *work <= limits.max_nodes)
+            .ok_or_else(|| limit("source macro pattern metadata work", limits.max_nodes))?;
+        usage.bytes = usage
+            .bytes
+            .checked_add(bytes)
+            .filter(|bytes| *bytes <= limits.max_bytes)
+            .ok_or_else(|| limit("source macro pattern metadata bytes", limits.max_bytes))?;
+        Ok::<_, EngineExecutionError>(())
+    };
+    let mut pending = vec![(pattern, 0usize)];
+    while let Some((syntax, depth)) = pending.pop() {
+        charge(usage, 1, 0)?;
+        if depth >= limits.max_depth.min(64) {
+            return Err(limit(
+                "source macro pattern metadata depth",
+                limits.max_depth.min(64),
+            ));
+        }
+        match syntax {
+            Syntax::Missing => {}
+            Syntax::Atom { val, .. } => charge(usage, 0, val.len())?,
+            Syntax::Node { kind, args, .. } => {
+                measure_name(kind, usage, limits)?;
+                charge(usage, args.len(), 0)?;
+                pending.extend(args.iter().map(|child| (child, depth + 1)));
+            }
+            Syntax::Ident {
+                raw_val,
+                val,
+                preresolved,
+                ..
+            } => {
+                measure_name(val, usage, limits)?;
+                charge(
+                    usage,
+                    preresolved.len(),
+                    raw_val.owned_backing().map_or(0, str::len),
+                )?;
+                for target in preresolved {
+                    match target {
+                        Preresolved::Namespace { ns } => measure_name(ns, usage, limits)?,
+                        Preresolved::Decl { name, fields } => {
+                            measure_name(name, usage, limits)?;
+                            charge(usage, fields.len(), 0)?;
+                            for field in fields {
+                                charge(usage, 0, field.len())?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -305,22 +462,32 @@ fn measure_name(
     Ok(())
 }
 
-/// The supported producer has no pattern program or splice interpreter hidden
-/// behind its declaration. More complicated templates retain their existing
-/// local source path and do not acquire a physical export by passing this test.
+/// Validate the entire registration, including unreachable later clauses. A
+/// supported early clause cannot grant export authority to an unchecked tail.
 pub(crate) fn validate_shape(
     definition: &SourceMacroDefinition,
     limits: Limits,
 ) -> Result<Usage, EngineExecutionError> {
+    scalar_program(definition, limits).map(|(_, usage)| usage)
+}
+
+/// Both logical and IR compilation consume these exact guards. All clauses,
+/// names, source buffers and quotation trees share one construction budget.
+pub(crate) fn scalar_program(
+    definition: &SourceMacroDefinition,
+    limits: Limits,
+) -> Result<(Vec<Vec<ScalarGuard>>, Usage), EngineExecutionError> {
     if definition.module.is_anonymous()
         || definition.declaration.is_anonymous()
         || definition.key.is_anonymous()
         || definition.key == name("null")
         || definition.scope.as_ref().is_some_and(Name::is_anonymous)
-        || definition.rule.pattern.is_some()
         || !definition.rule.starts_registration
-        || !definition.rule.fallbacks.is_empty()
-        || definition.rule.source.is_none()
+        || definition
+            .rule
+            .fallbacks
+            .iter()
+            .any(|case| case.starts_registration || !case.fallbacks.is_empty())
     {
         return Err(unsupported(
             "an exported macro without a complete scalar quotation program",
@@ -333,128 +500,147 @@ pub(crate) fn validate_shape(
     {
         measure_name(value, &mut usage, limits)?;
     }
-    let mut seen = BTreeSet::new();
-    let mut paths = BTreeSet::new();
-    for (path, variable) in &definition.rule.variables {
-        measure_name(variable, &mut usage, limits)?;
-        usage.work = usage
-            .work
-            .checked_add(1)
-            .filter(|work| *work <= limits.max_nodes)
-            .ok_or_else(|| limit("source macro template work", limits.max_nodes))?;
-        if path.len() != 1
-            || variable.is_anonymous()
-            || !seen.insert(variable)
-            || !paths.insert(path)
-        {
+    let mut program = Vec::new();
+    let mut control_depth = 2usize;
+    for rule in definition.rule.cases() {
+        if rule.source.is_none() || (rule.throws_unsupported && rule.rhs != Syntax::Missing) {
             return Err(unsupported(
-                "an exported macro with non-scalar or repeated capture names",
+                "an exported macro clause without its complete quoted result",
             ));
         }
-    }
-    let source = definition
-        .rule
-        .source
-        .as_deref()
-        .expect("source checked above");
-    let source = SourceText::from_utf8(source)
-        .map_err(|_| unsupported("an exported macro with invalid quotation source"))?;
-    usage.bytes = usage
-        .bytes
-        .checked_add(source.len_bytes())
-        .filter(|bytes| *bytes <= limits.max_bytes)
-        .ok_or_else(|| limit("source macro template bytes", limits.max_bytes))?;
-    let mut work = usage.work;
-    let mut bytes = usage.bytes;
-    let mut pending = vec![(&definition.rule.rhs, 0usize)];
-    while let Some((syntax, depth)) = pending.pop() {
-        work = work
-            .checked_add(1)
-            .filter(|work| *work <= limits.max_nodes)
-            .ok_or_else(|| limit("source macro template work", limits.max_nodes))?;
-        if depth >= limits.max_depth.min(64) {
-            return Err(limit(
-                "source macro template depth",
-                limits.max_depth.min(64),
-            ));
-        }
-        match syntax {
-            Syntax::Missing if definition.rule.throws_unsupported => {}
-            Syntax::Missing => return Err(unsupported("missing syntax in an exported quotation")),
-            Syntax::Node { kind, args, .. } => {
-                if kind.to_display_string().contains("antiquot") {
-                    return Err(unsupported(
-                        "repetition or escaped antiquotation in an exported macro",
-                    ));
-                }
-                bytes = bytes.saturating_add(kind.to_canonical_bytes().len());
-                work = work.saturating_add(args.len());
-                if args.len() >= limits.max_depth.min(64) {
-                    return Err(limit(
-                        "source macro quotation node arguments",
-                        limits.max_depth.min(64),
-                    ));
-                }
-                pending.extend(args.iter().map(|child| (child, depth + 1)));
+        let guards = scalar_guards(&definition.key, rule, &mut usage, limits)?;
+        control_depth = control_depth
+            .checked_add(guards.len().saturating_add(1))
+            .filter(|depth| *depth <= limits.max_depth.min(64))
+            .ok_or_else(|| {
+                limit(
+                    "source macro registration control depth",
+                    limits.max_depth.min(64),
+                )
+            })?;
+        program.push(guards);
+        let mut seen = BTreeSet::new();
+        let mut paths = BTreeSet::new();
+        for (path, variable) in &rule.variables {
+            measure_name(variable, &mut usage, limits)?;
+            usage.work = usage
+                .work
+                .checked_add(1)
+                .filter(|work| *work <= limits.max_nodes)
+                .ok_or_else(|| limit("source macro template work", limits.max_nodes))?;
+            if path.len() != 1
+                || variable.is_anonymous()
+                || !seen.insert(variable)
+                || !paths.insert(path)
+            {
+                return Err(unsupported(
+                    "an exported macro with non-scalar or repeated capture names",
+                ));
             }
-            Syntax::Atom { val, .. } => bytes = bytes.saturating_add(val.len()),
-            Syntax::Ident {
-                raw_val,
-                val,
-                preresolved,
-                ..
-            } => {
-                if seen.contains(val) {
-                    continue;
+        }
+        let source = rule.source.as_deref().expect("source checked above");
+        let source = SourceText::from_utf8(source)
+            .map_err(|_| unsupported("an exported macro with invalid quotation source"))?;
+        usage.bytes = usage
+            .bytes
+            .checked_add(source.len_bytes())
+            .filter(|bytes| *bytes <= limits.max_bytes)
+            .ok_or_else(|| limit("source macro template bytes", limits.max_bytes))?;
+        let mut work = usage.work;
+        let mut bytes = usage.bytes;
+        let mut pending = vec![(&rule.rhs, 0usize)];
+        while let Some((syntax, depth)) = pending.pop() {
+            work = work
+                .checked_add(1)
+                .filter(|work| *work <= limits.max_nodes)
+                .ok_or_else(|| limit("source macro template work", limits.max_nodes))?;
+            if depth >= limits.max_depth.min(64) {
+                return Err(limit(
+                    "source macro template depth",
+                    limits.max_depth.min(64),
+                ));
+            }
+            match syntax {
+                Syntax::Missing if rule.throws_unsupported => {}
+                Syntax::Missing => {
+                    return Err(unsupported("missing syntax in an exported quotation"));
                 }
-                if raw_val.text(&source).is_none() {
-                    return Err(unsupported(
-                        "an exported quotation identifier with an invalid substring",
-                    ));
+                Syntax::Node { kind, args, .. } => {
+                    if kind.to_display_string().contains("antiquot") {
+                        return Err(unsupported(
+                            "repetition or escaped antiquotation in an exported macro",
+                        ));
+                    }
+                    bytes = bytes.saturating_add(kind.to_canonical_bytes().len());
+                    work = work.saturating_add(args.len());
+                    if args.len() >= limits.max_depth.min(64) {
+                        return Err(limit(
+                            "source macro quotation node arguments",
+                            limits.max_depth.min(64),
+                        ));
+                    }
+                    pending.extend(args.iter().map(|child| (child, depth + 1)));
                 }
-                bytes = bytes
-                    .saturating_add(raw_val.backing(&source).len())
-                    .saturating_add(val.to_canonical_bytes().len());
-                if preresolved.len() >= limits.max_depth.min(64) {
-                    return Err(limit(
-                        "source macro quotation pre-resolution",
-                        limits.max_depth.min(64),
-                    ));
-                }
-                for target in preresolved {
-                    work = work.saturating_add(1);
-                    match target {
-                        Preresolved::Namespace { ns } => {
-                            bytes = bytes.saturating_add(ns.to_canonical_bytes().len());
-                        }
-                        Preresolved::Decl { name, fields } => {
-                            bytes = bytes.saturating_add(name.to_canonical_bytes().len());
-                            if fields.len() >= limits.max_depth.min(64) {
-                                return Err(limit(
-                                    "source macro quotation fields",
-                                    limits.max_depth.min(64),
-                                ));
+                Syntax::Atom { val, .. } => bytes = bytes.saturating_add(val.len()),
+                Syntax::Ident {
+                    raw_val,
+                    val,
+                    preresolved,
+                    ..
+                } => {
+                    if seen.contains(val) {
+                        continue;
+                    }
+                    if raw_val.text(&source).is_none() {
+                        return Err(unsupported(
+                            "an exported quotation identifier with an invalid substring",
+                        ));
+                    }
+                    bytes = bytes
+                        .saturating_add(raw_val.backing(&source).len())
+                        .saturating_add(val.to_canonical_bytes().len());
+                    if preresolved.len() >= limits.max_depth.min(64) {
+                        return Err(limit(
+                            "source macro quotation pre-resolution",
+                            limits.max_depth.min(64),
+                        ));
+                    }
+                    for target in preresolved {
+                        work = work.saturating_add(1);
+                        match target {
+                            Preresolved::Namespace { ns } => {
+                                bytes = bytes.saturating_add(ns.to_canonical_bytes().len());
                             }
-                            for field in fields {
-                                bytes = bytes.saturating_add(field.len());
+                            Preresolved::Decl { name, fields } => {
+                                bytes = bytes.saturating_add(name.to_canonical_bytes().len());
+                                if fields.len() >= limits.max_depth.min(64) {
+                                    return Err(limit(
+                                        "source macro quotation fields",
+                                        limits.max_depth.min(64),
+                                    ));
+                                }
+                                for field in fields {
+                                    bytes = bytes.saturating_add(field.len());
+                                }
+                                work = work.saturating_add(fields.len());
                             }
-                            work = work.saturating_add(fields.len());
                         }
                     }
                 }
             }
-        }
-        if work > limits.max_nodes {
-            return Err(limit("source macro template work", limits.max_nodes));
+            if work > limits.max_nodes {
+                return Err(limit("source macro template work", limits.max_nodes));
+            }
+            if bytes > limits.max_bytes {
+                return Err(limit("source macro template bytes", limits.max_bytes));
+            }
         }
         if bytes > limits.max_bytes {
             return Err(limit("source macro template bytes", limits.max_bytes));
         }
+        usage = Usage { work, bytes };
     }
-    if bytes > limits.max_bytes {
-        return Err(limit("source macro template bytes", limits.max_bytes));
-    }
-    Ok(Usage { work, bytes })
+    Ok((program, usage))
 }
 
 /// AuxDef.elabAuxDef starts a fresh DeclNameGenerator at index one. Generated
@@ -567,11 +753,8 @@ fn logical_definition(
     environment: &Environment,
     limits: Limits,
 ) -> Result<(DefinitionVal, Usage), EngineExecutionError> {
-    let usage = validate_shape(definition, limits)?;
+    let (program, usage) = scalar_program(definition, limits)?;
     crate::imported_parsers::check_local_grammar_prerequisites(environment)?;
-    let source =
-        SourceText::from_utf8(definition.rule.source.as_deref().expect("validated source"))
-            .map_err(|_| unsupported("an exported macro with invalid quotation source"))?;
     let mut builder = Builder {
         environment,
         limits,
@@ -611,38 +794,89 @@ fn logical_definition(
             state.clone(),
         ],
     )?;
-    let body = if definition.rule.throws_unsupported {
-        failure
+    let boolean = builder.constant("Bool", &[])?;
+    let result_motive = Expr::lam(
+        Name::anonymous(),
+        boolean.clone(),
+        result_type,
+        BinderInfo::Default,
+    );
+    let bool_motive = Expr::lam(
+        Name::anonymous(),
+        boolean.clone(),
+        boolean,
+        BinderInfo::Default,
+    );
+    let mut body = failure.clone();
+    let cases: Vec<_> = definition.rule.cases().collect();
+    for (rule, guards) in cases.into_iter().zip(program).rev() {
+        let source = SourceText::from_utf8(rule.source.as_deref().expect("validated source"))
+            .map_err(|_| unsupported("an exported macro with invalid quotation source"))?;
+        // Throwing after a match exits this entire registration. Only a guard
+        // mismatch can enter `body`, the next clause in this same registration.
+        let success = if rule.throws_unsupported {
+            failure.clone()
+        } else {
+            let output = builder.syntax(
+                &rule.rhs,
+                &rule.variables,
+                &source,
+                &input,
+                &info,
+                &quotation,
+                &scope,
+                0,
+            )?;
+            builder.app(
+                "EStateM.Result.ok",
+                &[Level::zero()],
+                [
+                    exception_type.clone(),
+                    state_type.clone(),
+                    syntax_type.clone(),
+                    output,
+                    state.clone(),
+                ],
+            )?
+        };
+        let mut condition = None;
+        for guard in guards {
+            let index = builder.natural(guard.index)?;
+            let argument = builder.app("Lean.Syntax.getArg", &[], [input.clone(), index])?;
+            let kind = builder.quoted_name(&guard.kind)?;
+            let matched = builder.app("Lean.Syntax.isOfKind", &[], [argument, kind])?;
+            condition = Some(match condition {
+                None => matched,
+                Some(previous) => {
+                    let no = builder.constant("Bool.false", &[])?;
+                    builder.app(
+                        "Bool.rec",
+                        &[Level::one()],
+                        [bool_motive.clone(), no, matched, previous],
+                    )?
+                }
+            });
+        }
+        body = match condition {
+            None => success,
+            Some(condition) => builder.app(
+                "Bool.rec",
+                &[Level::one()],
+                [result_motive.clone(), body, success, condition],
+            )?,
+        };
+    }
+    // Retain the existing exact producer for an unconditional throwing body.
+    // Other bodies share the pin's kind-only outer guard; arity is never tested.
+    let body = if body == failure {
+        body
     } else {
-        let output = builder.syntax(
-            &definition.rule.rhs,
-            &definition.rule.variables,
-            &source,
-            &input,
-            &info,
-            &quotation,
-            &scope,
-            0,
-        )?;
-        let success = builder.app(
-            "EStateM.Result.ok",
-            &[Level::zero()],
-            [
-                exception_type,
-                state_type.clone(),
-                syntax_type.clone(),
-                output,
-                state,
-            ],
-        )?;
         let key = builder.quoted_name(&definition.key)?;
         let guard = builder.app("Lean.Syntax.isOfKind", &[], [input, key])?;
-        let boolean = builder.constant("Bool", &[])?;
-        let motive = Expr::lam(Name::anonymous(), boolean, result_type, BinderInfo::Default);
         builder.app(
             "Bool.rec",
             &[Level::one()],
-            [motive, failure, success, guard],
+            [result_motive, failure, body, guard],
         )?
     };
     let value = Expr::lam(
