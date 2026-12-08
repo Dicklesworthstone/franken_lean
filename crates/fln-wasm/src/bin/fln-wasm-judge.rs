@@ -1,7 +1,8 @@
 //! Standalone WASM/WASI and native offline sealed-capsule Judge CLI (`fln-wasm-judge`).
 //!
-//! Reads a sealed `.flnpack` capsule (default / `--flnpack`) or standalone `.olean`
-//! artifact (`--olean`) from `stdin` up to the configured byte budget, runs the
+//! Reads a sealed `.flnpack` capsule (default / `--flnpack`), a standalone `.olean`
+//! (`--olean`), or its concatenated public, server and private parts (`--olean-parts`)
+//! from `stdin` up to the configured total byte budget, runs the
 //! independent `fln-checker` seat via `fln-wasm`, prints the deterministic
 //! `fln.wasm-judge-verdict/1` JSON report to `stdout`, and exits with the strict
 //! FL-INV-07 exit code (`0` accepted, `1` rejected, `2` malformed/usage,
@@ -16,14 +17,15 @@ use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 use fln_wasm::{
-    PIN_COMMIT, PIN_TAG, PINNED_EPOCH, SCHEMA_WASM_JUDGE_VERDICT, Verdict, VerificationBudget,
-    verify_flnpack_capsule, verify_olean_parts,
+    CapsuleError, PIN_COMMIT, PIN_TAG, PINNED_EPOCH, SCHEMA_WASM_JUDGE_VERDICT, Verdict,
+    VerificationBudget, verify_flnpack_capsule, verify_olean_parts,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputMode {
     Flnpack,
     Olean,
+    OleanParts { public: u64, server: u64 },
 }
 
 enum Action {
@@ -46,17 +48,28 @@ where
         match arg.as_str() {
             "-h" | "--help" => return Ok(Action::Help),
             "-V" | "--version" => return Ok(Action::Version),
-            "--flnpack" => {
-                if matches!(mode, Some(InputMode::Olean)) {
-                    return Err("--flnpack and --olean are mutually exclusive".to_owned());
+            "--flnpack" | "--olean" | "--olean-parts" => {
+                let selected = match arg.as_str() {
+                    "--flnpack" => InputMode::Flnpack,
+                    "--olean" => InputMode::Olean,
+                    _ => {
+                        let mut length = |part| {
+                            iter.next()
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .ok_or_else(|| {
+                                    format!("--olean-parts requires an unsigned {part} byte count")
+                                })
+                        };
+                        InputMode::OleanParts {
+                            public: length("public")?,
+                            server: length("server")?,
+                        }
+                    }
+                };
+                if mode.is_some_and(|old| old != selected) {
+                    return Err("select one verifier input mode".to_owned());
                 }
-                mode = Some(InputMode::Flnpack);
-            }
-            "--olean" => {
-                if matches!(mode, Some(InputMode::Flnpack)) {
-                    return Err("--flnpack and --olean are mutually exclusive".to_owned());
-                }
-                mode = Some(InputMode::Olean);
+                mode = Some(selected);
             }
             "--max-declarations" => {
                 let raw = iter
@@ -124,7 +137,7 @@ fn main() -> ExitCode {
         Action::Help => {
             let _ = writeln!(
                 io::stdout(),
-                "Usage: fln-wasm-judge [--flnpack | --olean] [--max-declarations N] [--max-payload-bytes N] [--max-steps N] < input"
+                "Usage: fln-wasm-judge [--flnpack | --olean | --olean-parts PUBLIC_BYTES SERVER_BYTES] [--max-declarations N] [--max-payload-bytes N] [--max-steps N] < input"
             );
             ExitCode::SUCCESS
         }
@@ -156,6 +169,19 @@ fn main() -> ExitCode {
                 match mode {
                     InputMode::Flnpack => verify_flnpack_capsule(&bytes, budget),
                     InputMode::Olean => verify_olean_parts(&[&bytes], budget),
+                    InputMode::OleanParts { public, server } => {
+                        let parts = || {
+                            let (p, rest) =
+                                bytes.split_at_checked(usize::try_from(public).ok()?)?;
+                            let (s, private) =
+                                rest.split_at_checked(usize::try_from(server).ok()?)?;
+                            (!private.is_empty()).then_some([p, s, private])
+                        };
+                        match parts() {
+                            Some(parts) => verify_olean_parts(&parts, budget),
+                            None => Verdict::Malformed(CapsuleError::Truncated),
+                        }
+                    }
                 }
             };
             emit_verdict(&verdict)

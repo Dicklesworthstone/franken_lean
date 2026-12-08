@@ -91,9 +91,33 @@ async function verify(moduleBytes, file, options) {
     return reportText;
 }
 
+// File selection order is a property of the file picker, not the region chain.
+function selectInput(files) {
+    if (files.length === 1) {
+        const file = files[0];
+        const name = file.name.toLowerCase();
+        if (!name.endsWith(".olean.server") && !name.endsWith(".olean.private"))
+            return { file, options: [name.endsWith(".olean") ? "--olean" : "--flnpack"] };
+    }
+    if (files.length === 3) {
+        const exported = files.find(f => f.name.endsWith(".olean"));
+        const server = exported && files.find(f => f.name === exported.name + ".server");
+        const privatePart = exported && files.find(f => f.name === exported.name + ".private");
+        if (exported && server && privatePart) {
+            return {
+                file: new Blob([exported, server, privatePart]),
+                options: ["--olean-parts", String(exported.size), String(server.size)],
+            };
+        }
+    }
+    throw new Error("Select one capsule or module, or the matching .olean, .olean.server and .olean.private files.");
+}
+
 self.onmessage = async ({ data }) => {
     try {
-        self.postMessage({ report: await verify(data.core, data.file, [data.mode, "--max-payload-bytes", String(64 * 1024 * 1024)]) });
+        const { file, options } = selectInput(data.files);
+        options.push("--max-payload-bytes", String(64 * 1024 * 1024));
+        self.postMessage({ report: await verify(data.core, file, options) });
     } catch (error) {
         self.postMessage({ error: String(error.message || error) });
     }

@@ -32,10 +32,10 @@ async function checkedAsset(id, expected) {
     if (hex !== expected) throw new Error("Package integrity check failed for " + id + ".");
     return data;
 }
-async function start(file) {
+async function start(files) {
     finish("Checking package and input…");
-    if (!file) return;
-    if (file.size > 64 * 1024 * 1024) {
+    if (!files.length) return;
+    if (files.reduce((sum, file) => sum + file.size, 0) > 64 * 1024 * 1024) {
         finish("Inconclusive. Input exceeds the 64 MiB browser budget.");
         return;
     }
@@ -70,13 +70,12 @@ async function start(file) {
                 finish("Inconclusive. Verifier returned an unreadable report.");
             }
         };
-        const mode = file.name.toLowerCase().endsWith(".olean") ? "--olean" : "--flnpack";
-        statusLine.textContent = "Verifying " + file.name + "…";
-        state.worker.postMessage({ core, file, mode }, [core.buffer]);
+        statusLine.textContent = "Verifying " + files.map(file => file.name).join(", ") + "…";
+        state.worker.postMessage({ core, files }, [core.buffer]);
     } catch (error) {
         if (active === state) finish("Inconclusive. " + error.message);
     }
 }
 fileInput.onchange = () => finish(fileInput.files.length ? "Ready to verify." : "Select an artifact.");
-run.onclick = () => start(fileInput.files[0]);
+run.onclick = () => start(Array.from(fileInput.files));
 stop.onclick = () => finish("Inconclusive. Verification cancelled.");

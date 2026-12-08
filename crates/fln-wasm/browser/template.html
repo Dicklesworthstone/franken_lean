@@ -15,9 +15,10 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 </head>
 <body><main>
 <h1>Offline Judge</h1>
-<p>Run the FrankenLean independent checker on a local sealed capsule or a standalone public module. The complete verifier runs in this browser.</p>
-<label for="artifact">Artifact (.flnpack or .olean, up to 64 MiB)</label>
-<input id="artifact" type="file" accept=".flnpack,.olean">
+<p>Run the FrankenLean independent checker on a local sealed capsule or a standalone module. The complete verifier runs in this browser.</p>
+<label for="artifact">Capsule or module files (up to 64 MiB total)</label>
+<input id="artifact" type="file" multiple accept=".flnpack,.olean,.server,.private" aria-describedby="companions">
+<p id="companions">For a split module, select its .olean, .olean.server and .olean.private files together.</p>
 <div><button type="button" id="run" disabled>Verify</button>
 <button type="button" id="stop" disabled>Cancel</button></div>
 <p role="status" id="status">Select an artifact.</p>

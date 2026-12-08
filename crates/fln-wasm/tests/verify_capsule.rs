@@ -1538,6 +1538,33 @@ fn both_companions_bind_the_declarations_the_judge_actually_checks() {
 }
 
 #[test]
+fn private_partial_definition_has_a_safe_exported_axiom_header() {
+    let theorem = identity_theorem("Local.p", "A", BinderInfo::Default);
+    let header = erased_theorem(&theorem, false);
+    let ConstantInfo::Thm(info) = theorem else {
+        unreachable!()
+    };
+    let definition = ConstantInfo::Defn(DefinitionVal {
+        base: info.base,
+        value: info.value,
+        all: info.all,
+        safety: DefinitionSafety::Partial,
+        hints: ReducibilityHints::Opaque,
+    });
+    let single = encode_module(std::slice::from_ref(&definition), &[], 2);
+    let public = encode_module_kind(std::slice::from_ref(&header), &[], 2, true);
+    let server = encode_module_kind(&[header], &[], 4, true);
+    let private = encode_module_kind(&[definition], &[], 6, true);
+    let budget = VerificationBudget::default();
+    let ordinary = verify_olean_parts(&[&single], budget);
+    assert!(!matches!(ordinary, Verdict::Malformed(_)));
+    assert_eq!(
+        verify_olean_parts(&[&public, &server, &private], budget),
+        ordinary
+    );
+}
+
+#[test]
 fn module_parts_require_checked_private_bodies_and_public_imports() {
     let theorem = generic_theorem("Module.keep", false);
     let public = encode_module_kind(std::slice::from_ref(&theorem), &[], 2, true);
@@ -1703,7 +1730,7 @@ enum JudgeRunner {
 
 fn run_command_with_stdin(
     runner: JudgeRunner,
-    args: &[&str],
+    args: &[impl AsRef<std::ffi::OsStr>],
     input: &[u8],
 ) -> std::process::Output {
     use std::io::Write as _;
@@ -1734,7 +1761,7 @@ fn run_command_with_stdin(
 
 struct JudgeVector {
     label: &'static str,
-    args: Vec<&'static str>,
+    args: Vec<String>,
     input: Vec<u8>,
     expected_exit: i32,
     expected_json: String,
@@ -1798,10 +1825,49 @@ fn build_judge_vectors() -> Vec<JudgeVector> {
     let olean_v = verify_olean_parts(&[&base], default_budget);
     assert_eq!(olean_v.exit_code(), 0);
 
+    let statement = identity_theorem("Split.id", "A", BinderInfo::Default);
+    let header = erased_theorem(&statement, false);
+    let public = encode_module_kind(std::slice::from_ref(&header), &[], 2, true);
+    let server = encode_module_kind(&[header], &[], 4, true);
+    let private = encode_module_kind(&[statement], &[], 6, true);
+    let split_args = vec![
+        "--olean-parts".into(),
+        public.len().to_string(),
+        server.len().to_string(),
+    ];
+    let split_input = [public.as_slice(), &server, &private].concat();
+    let split_budget = (split_input.len() - 1).to_string();
+    let mut budget_args = split_args.clone();
+    budget_args.extend(["--max-payload-bytes".into(), split_budget.clone()]);
     vec![
         JudgeVector {
+            label: "accepted-split-olean",
+            args: split_args.clone(),
+            input: split_input.clone(),
+            expected_exit: 0,
+            expected_json: Verdict::Accepted { declarations: 1 }.to_json(),
+        },
+        JudgeVector {
+            label: "incomplete-split-olean",
+            args: split_args,
+            input: [public, server].concat(),
+            expected_exit: 2,
+            expected_json: Verdict::Malformed(CapsuleError::Truncated).to_json(),
+        },
+        JudgeVector {
+            label: "split-olean-total-byte-budget",
+            args: budget_args,
+            input: split_input,
+            expected_exit: 3,
+            expected_json: Verdict::Inconclusive {
+                verified_so_far: 0,
+                reason: format!("input exceeds byte budget {split_budget}"),
+            }
+            .to_json(),
+        },
+        JudgeVector {
             label: "accepted-multi-module-capsule",
-            args: vec!["--flnpack"],
+            args: vec!["--flnpack".into()],
             input: accepted_capsule.clone(),
             expected_exit: 0,
             expected_json: accepted_v.to_json(),
@@ -1829,21 +1895,21 @@ fn build_judge_vectors() -> Vec<JudgeVector> {
         },
         JudgeVector {
             label: "inconclusive-max-declarations-zero",
-            args: vec!["--max-declarations", "0"],
+            args: vec!["--max-declarations".into(), "0".into()],
             input: accepted_capsule.clone(),
             expected_exit: 3,
             expected_json: tight_v.to_json(),
         },
         JudgeVector {
             label: "inconclusive-max-payload-bytes-16",
-            args: vec!["--max-payload-bytes", "16"],
+            args: vec!["--max-payload-bytes".into(), "16".into()],
             input: accepted_capsule,
             expected_exit: 3,
             expected_json: tiny_bytes_v.to_json(),
         },
         JudgeVector {
             label: "accepted-standalone-olean",
-            args: vec!["--olean"],
+            args: vec!["--olean".into()],
             input: base,
             expected_exit: 0,
             expected_json: olean_v.to_json(),
@@ -1945,13 +2011,13 @@ process.exitCode = code;
     for vector in build_judge_vectors() {
         let native_out = run_command_with_stdin(JudgeRunner::Native, &vector.args, &vector.input);
         let mut node_args = vec!["--no-warnings", "-e", js_runner, wasm_path_str];
-        node_args.extend(vector.args.iter().copied());
+        node_args.extend(vector.args.iter().map(String::as_str));
         let wasm_out = run_command_with_stdin(JudgeRunner::Node, &node_args, &vector.input);
 
         // The browser worker must return the same bytes under its restricted WASI host.
         let browser_host = concat!(env!("CARGO_MANIFEST_DIR"), "/browser/worker-parity.cjs");
         let mut worker_args = vec![browser_host, wasm_path_str];
-        worker_args.extend(vector.args.iter().copied());
+        worker_args.extend(vector.args.iter().map(String::as_str));
         let worker = run_command_with_stdin(JudgeRunner::Node, &worker_args, &vector.input);
         assert_eq!(
             worker.status.code(),
