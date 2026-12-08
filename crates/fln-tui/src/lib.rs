@@ -15,17 +15,30 @@
 
 #![forbid(unsafe_code)]
 
+pub mod render;
+pub mod session;
+
 use std::fmt;
 
 use fln_core::expr::Expr;
 use fln_core::name::Name;
+
+pub use render::{
+    FrameDiff, FrameDiffer, FramePatch, RenderMode, RenderedFrame, char_display_width,
+    contains_ansi_escape, render_build_progress, render_goals_panel, render_goals_robot_ndjson,
+    render_tribunal_panel, sanitize_terminal_text, str_display_width, truncate_display_width,
+};
+pub use session::{
+    DiagnosticSeverity, DisplayGrade, InfoViewSessionState, SnapshotBinding, TuiDiagnostic,
+    TuiError, TuiInconclusive, TuiLimits, WidgetGrade, WidgetProjection,
+};
 
 // ---------------------------------------------------------------------------
 // §16.4 — goal panel model
 // ---------------------------------------------------------------------------
 
 /// A single hypothesis in the local context display.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HypothesisView {
     /// Hypothesis name.
     pub name: Name,
@@ -38,7 +51,7 @@ pub struct HypothesisView {
 }
 
 /// A single goal for display in the InfoView panel.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalView {
     /// Goal index (0-based).
     pub index: u32,
@@ -53,7 +66,7 @@ pub struct GoalView {
 }
 
 /// The full goals panel state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalsPanel {
     /// Current declaration or tactic cursor position.
     pub cursor_name: Option<Name>,
@@ -163,7 +176,7 @@ pub struct TribunalPanel {
 // ---------------------------------------------------------------------------
 
 /// Terminal dimensions.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalSize {
     /// Columns (width).
     pub cols: u16,
@@ -172,7 +185,7 @@ pub struct TerminalSize {
 }
 
 /// Maximum line budget for a panel before it degrades.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PanelBudget {
     /// Maximum lines for the goals panel.
     pub goals_lines: u16,
