@@ -1187,8 +1187,7 @@ impl Context {
         if let LeafView::Num(index) = path.leaf_view()
             && path.parent().is_anonymous()
         {
-            let field = self.indexed_field(receiver.clone(), index)?;
-            return self.resolve_field(receiver, &field, has_arguments, None, None);
+            return self.indexed_field(receiver, index, has_arguments);
         }
         let parts = scope::components(path).map_err(|_| failure(SourceInferenceError::Scope))?;
         let spans = super::deprecated::field_spans(at, path);
@@ -1522,39 +1521,53 @@ impl Context {
         self.finish_named_application(state)
     }
 
-    /// Apply admitted generated projections to the actual receiver. In
-    /// particular, an instance-implicit class receiver must not be replaced by
-    /// a dictionary selected from the surrounding context.
-    /// `e.i` (`fieldIdx`): the name of the `i`-th field, from one, of the structure
-    /// `e`'s type (`LValResolution.projIdx`, `Lean/Elab/App.lean`).
+    /// Numeric projection uses a registered getter for a structure and a kernel
+    /// projection for any other single-constructor family (Lean.Elab.App.resolveLValAux).
     fn indexed_field(
         &mut self,
         receiver: Typed,
         index: u64,
-    ) -> Result<Name, NatDefinitionElabError> {
+        has_arguments: bool,
+    ) -> Result<FieldResolution, NatDefinitionElabError> {
         let receiver = self.insert_implicits(receiver, ImplicitInsertion::FieldReceiver)?;
         let target = self.whnf(&receiver.type_)?;
-        let mut head = &target;
-        while let ExprNode::App { f, .. } = head.node() {
-            self.tick()?;
-            head = f;
-        }
-        let ExprNode::Const { name, .. } = head.node() else {
+        let Some(name) = self.receiver_const_head(&target)? else {
             return Err(error(RecordTermError::ProjectionNotStructure));
         };
-        let mut remaining = RecordBudget::default().max_nodes;
-        let fields = direct_fields(&self.txn.env, name, &mut remaining)
-            .map_err(|_| error(RecordTermError::ProjectionNotStructure))?;
-        let position = usize::try_from(index)
-            .ok()
-            .and_then(|index| index.checked_sub(1))
-            .and_then(|index| fields.get(index));
-        position.map(|(label, _)| label.clone()).ok_or_else(|| {
-            error(RecordTermError::ProjectionIndex {
-                index,
-                fields: fields.len(),
-            })
-        })
+        let Some(ConstantInfo::Induct(family)) = self.txn.env.find(&name) else {
+            return Err(error(RecordTermError::ProjectionNotStructure));
+        };
+        let [constructor] = family.ctors.as_slice() else {
+            return Err(error(RecordTermError::ProjectionNotStructure));
+        };
+        let Some(ConstantInfo::Ctor(ctor)) = self.txn.env.find(constructor) else {
+            return Err(error(RecordTermError::ProjectionNotStructure));
+        };
+        let position = index
+            .checked_sub(1)
+            .filter(|position| *position < u64::from(ctor.num_fields))
+            .ok_or_else(|| {
+                error(RecordTermError::ProjectionIndex {
+                    index,
+                    fields: ctor.num_fields as usize,
+                })
+            })?;
+        let structures = ImportedStructures::read(&self.txn.env)
+            .map_err(|problem| failure(SourceInferenceError::Record(problem)))?;
+        if let Some(structure) = structures.get(&name) {
+            let field = structure
+                .fields
+                .get(position as usize)
+                .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+            return self.resolve_field(receiver, &field.name, has_arguments, None, None);
+        }
+        let type_ = self
+            .projection_type(&name, position, &receiver.value, &target)?
+            .ok_or_else(|| error(RecordTermError::ProjectionNotStructure))?;
+        Ok(FieldResolution::Value(Typed {
+            value: Expr::proj(name, position, receiver.value),
+            type_,
+        }))
     }
 
     pub(super) fn record_field(
