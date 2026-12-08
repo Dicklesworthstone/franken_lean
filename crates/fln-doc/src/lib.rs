@@ -13,17 +13,29 @@
 
 #![forbid(unsafe_code)]
 
+pub mod model;
+pub mod render;
+
 use std::fmt;
 use std::path::PathBuf;
 
 use fln_core::name::Name;
+
+pub use model::{
+    FolioBuildCache, FolioError, FolioInconclusive, FolioLimits, FolioSite, PageFreshnessReport,
+    hex_32, reconcile_page_freshness, slug_for_page,
+};
+pub use render::{
+    highlight_lean_html, render_graph_svg, render_page_html, render_page_pdf, render_site,
+    render_tex_unicode,
+};
 
 // ---------------------------------------------------------------------------
 // §16.2 — document structure
 // ---------------------------------------------------------------------------
 
 /// A documentation page for a single declaration or module.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocPage {
     /// Fully qualified name of the documented declaration or module.
     pub name: Name,
@@ -51,7 +63,7 @@ pub enum DocPageKind {
 }
 
 /// A section within a documentation page.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocSection {
     /// Section heading.
     pub heading: String,
@@ -60,7 +72,7 @@ pub struct DocSection {
 }
 
 /// A content block in a documentation section.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocBlock {
     /// Rendered markdown prose (from docstrings).
     Prose(String),
@@ -136,7 +148,7 @@ pub enum OutputFormat {
 }
 
 /// Outcome of a documentation render pass.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderOutcome {
     /// Number of pages rendered.
     pub pages_rendered: u64,
