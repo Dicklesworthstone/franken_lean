@@ -264,6 +264,15 @@ pub(super) fn pprod_declarations() -> Vec<Declaration> {
     .expect("fixed PProd family and projections")
 }
 
+/// Primitive projections in the imported Nat and List recursors require only
+/// the inductive family. The source seed installs its named getters separately.
+fn pprod() -> Declaration {
+    pprod_declarations()
+        .into_iter()
+        .next()
+        .expect("record construction emits its family first")
+}
+
 fn nat_cases_on() -> Declaration {
     let mut terms = Terms::new();
     let universe = level("u");
@@ -509,10 +518,7 @@ fn nat_add_functional() -> Declaration {
 pub(super) fn nat_add_support_seed_declarations() -> [Declaration; 8] {
     [
         punit(),
-        pprod_declarations()
-            .into_iter()
-            .next()
-            .expect("record construction emits its family first"),
+        pprod(),
         nat_cases_on(),
         nat_below(),
         nat_brec_on_go(),
