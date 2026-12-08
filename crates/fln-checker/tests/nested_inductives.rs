@@ -382,9 +382,17 @@ fn f1(mutation: &str) -> (ConstantEnvironment, Vec<ConstantEntry>) {
             "T.node",
             &[],
             pi(&[&alpha, &beta, &child], t_ab.clone()),
-            "T",
+            if mutation == "wrong_owner" {
+                "Box"
+            } else {
+                "T"
+            },
             1,
-            2,
+            if mutation == "wrong_parameter_count" {
+                1
+            } else {
+                2
+            },
             1,
         ),
         recursor(
@@ -922,6 +930,19 @@ fn an_auxiliary_family_in_an_equivalent_universe_joins_the_block() {
     let (env, rows) = f3();
     let verdict = verdict(&env, &rows);
     assert!(admitted(&verdict), "{verdict:?}");
+}
+
+#[test]
+fn nested_translation_preserves_the_declared_constructor_owner_and_parameter_count() {
+    for mutation in ["wrong_owner", "wrong_parameter_count"] {
+        let (base, rows) = f1(mutation);
+        let outcome = verdict(&base, &rows);
+        assert!(
+            matches!(&outcome, InductiveVerdict::Rejected(InductiveRejection::ConstructorShape { name })
+                if name == &wn("T.node")),
+            "{mutation}: {outcome:?}"
+        );
+    }
 }
 
 #[test]
