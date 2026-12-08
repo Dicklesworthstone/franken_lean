@@ -28,6 +28,8 @@ pub use format::{
     UNBOX_EXTENSION,
 };
 mod deprecations;
+mod equations;
+pub use equations::EQUATION_OPTIONS_EXTENSION;
 pub use deprecations::DeprecationEntry;
 mod externs;
 pub use externs::{ExternAttribute, ExternEntry};
@@ -358,6 +360,8 @@ pub struct SourceExtensions {
     pub coercions: Vec<CoeEntry>,
     /// `@[deprecated]` registrations (the pin's `deprecatedAttr`), in journal order.
     pub deprecations: Vec<DeprecationEntry>,
+    /// Sparse, per-declaration options for lazy equation theorem generation.
+    pub equation_options: Vec<(Name, fln_core::options::EquationOptions)>,
     /// Nonempty foreign extensions whose semantics this decoder does not serve.
     pub uninterpreted: Vec<Name>,
 }
@@ -876,6 +880,7 @@ fn decode_batch(
         decl_meta_extension_name(),
         tagged_return_extension_name(),
         original_const_kind_extension_name(),
+        name(EQUATION_OPTIONS_EXTENSION),
     ];
     let mut seen = BTreeSet::new();
     let mut bytes_left = limits.max_bytes;
@@ -900,6 +905,7 @@ fn decode_batch(
     let mut structures = BTreeSet::new();
     let mut previous_projection: Option<Name> = None;
     let mut inline = BTreeSet::new();
+    let mut equation_declarations = BTreeSet::new();
     let mut deprecated = BTreeSet::new();
     let mut meta = BTreeSet::new();
     let mut decl_meta = BTreeSet::new();
@@ -1151,7 +1157,14 @@ fn decode_batch(
                     previous_original_const_kind = Some(row.declaration.clone());
                     out.original_const_kinds.push(row);
                 }
-                _ => unreachable!("thirty-nine selected extension families"),
+                39 => {
+                    let row = reader.equation_options(&obj)?;
+                    if !equation_declarations.insert(row.0.clone()) {
+                        return Err(shape("duplicate equation option declaration"));
+                    }
+                    out.equation_options.push(row);
+                }
+                _ => unreachable!("forty selected extension families"),
             }
         }
         if grind_deferred {

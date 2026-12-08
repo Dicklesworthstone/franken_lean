@@ -21,6 +21,7 @@ mod coercions;
 mod compiler;
 mod defaults;
 mod deprecations;
+mod equations;
 mod executable;
 mod grammar;
 mod grind;
@@ -137,6 +138,8 @@ pub struct SourceMetadata {
     pub externs: Vec<ExternAttribute>,
     /// Module-owned deprecation parameters, sorted by the pin's Name.quickLt.
     pub deprecations: Vec<DeprecationEntry>,
+    /// Sparse, per-declaration options for lazy equation theorem generation.
+    pub equation_options: Vec<(Name, fln_core::options::EquationOptions)>,
     /// Module-owned structure interfaces, including physical parent subobjects.
     /// The writer preserves field/parent order and sorts only the pin's indexes.
     pub structures: Vec<StructureEntry>,
@@ -272,6 +275,9 @@ impl Encoder {
         }
         if !metadata.aliases.is_empty() {
             blocks.push(self.alias_block(&metadata.aliases)?);
+        }
+        if !metadata.equation_options.is_empty() {
+            blocks.push(self.equation_options_block(&metadata.equation_options)?);
         }
         if !metadata.deprecations.is_empty() {
             blocks.push(self.deprecation_block(&metadata.deprecations)?);
