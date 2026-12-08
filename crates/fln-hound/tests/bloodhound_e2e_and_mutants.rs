@@ -640,3 +640,116 @@ fn bounded_synthesis_proof_repair_counterfactuals_minimization_and_thread_determ
         }
     }
 }
+
+#[test]
+fn fresh_eyes_regressions_mdata_wrapped_foralls_higher_order_synthesis_and_saturating_weights() {
+    use fln_core::options::{DataValue, KVMap};
+
+    let mut idx = BloodhoundIndex::new();
+    let mut md = KVMap::new();
+    md.insert(n(&["trace"]), DataValue::OfBool(true));
+
+    // 1. MData-wrapped outer ForallE statement is transparently unwrapped by BOTH
+    //    TypeShapeFingerprint and bounded synthesis!
+    //    `ho_lemma : MData((PropA -> PropB) -> MData(PropC))`
+    let ho_stmt = Expr::mdata(
+        md.clone(),
+        arrow(
+            arrow(c(&["PropA"]), c(&["PropB"])),
+            Expr::mdata(md.clone(), c(&["PropC"])),
+        ),
+    );
+    idx.upsert(
+        IndexedDeclaration {
+            name: n(&["HO", "applyImp"]),
+            statement: ho_stmt,
+            docstring: None,
+            required_imports: vec![n(&["HO", "Core"])],
+            required_instances: vec![n(&["Inst", "Outer"])],
+            is_simp: false,
+            is_instance: false,
+            prior_use_count: 1,
+            fragility_score: 0,
+            uses_private_api: false,
+            logical_root: [0x11; 32],
+        },
+        HoundLimits::default(),
+    )
+    .unwrap();
+
+    // Higher-order argument lemma (binder_count == 1 > 0!) carrying its own import & instance:
+    // `arg_imp : PropA -> PropB`
+    idx.upsert(
+        IndexedDeclaration {
+            name: n(&["HO", "impAB"]),
+            statement: arrow(c(&["PropA"]), c(&["PropB"])),
+            docstring: None,
+            required_imports: vec![n(&["HO", "ArgMod"])],
+            required_instances: vec![n(&["Inst", "InnerArg"])],
+            is_simp: false,
+            is_instance: false,
+            prior_use_count: 1,
+            fragility_score: 0,
+            uses_private_api: false,
+            logical_root: [0x11; 32],
+        },
+        HoundLimits::default(),
+    )
+    .unwrap();
+
+    let fp = idx.fingerprint(&n(&["HO", "applyImp"])).unwrap();
+    assert_eq!(fp.binder_count, 1);
+    assert_eq!(fp.conclusion_head, Some(n(&["PropC"])));
+
+    // Synthesize `HO.applyImp HO.impAB : PropC` combining BOTH imports AND required_instances!
+    let synth = synthesize_candidates(
+        &idx,
+        &c(&["PropC"]),
+        &[],
+        HoundLimits::default(),
+        &mut || false,
+        None::<fn(&Expr, &Expr) -> CandidateVerification>,
+    )
+    .unwrap();
+    assert_eq!(synth.len(), 1);
+    assert_eq!(
+        synth[0].term,
+        Expr::app(c(&["HO", "applyImp"]), c(&["HO", "impAB"]))
+    );
+    assert!(synth[0].card.required_imports.contains(&n(&["HO", "Core"])));
+    assert!(
+        synth[0]
+            .card
+            .required_imports
+            .contains(&n(&["HO", "ArgMod"]))
+    );
+    assert!(
+        synth[0]
+            .card
+            .required_instances
+            .contains(&n(&["Inst", "Outer"]))
+    );
+    assert!(
+        synth[0]
+            .card
+            .required_instances
+            .contains(&n(&["Inst", "InnerArg"]))
+    );
+
+    // 2. Extreme u64::MAX metrics & weights saturate cleanly instead of panicking on overflow.
+    let extreme = ProofObjectiveMetrics {
+        dependency_count: u64::MAX,
+        term_size: u64::MAX,
+        kernel_cost: u64::MAX,
+        fragility: u64::MAX,
+        private_api_uses: u64::MAX,
+    };
+    let max_w = ObjectiveWeights {
+        dependency_weight: u64::MAX,
+        term_size_weight: u64::MAX,
+        kernel_cost_weight: u64::MAX,
+        fragility_weight: u64::MAX,
+        private_api_weight: u64::MAX,
+    };
+    assert_eq!(extreme.weighted_cost(max_w), u128::MAX);
+}

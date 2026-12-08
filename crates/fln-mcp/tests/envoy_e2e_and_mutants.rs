@@ -789,3 +789,131 @@ fn multi_agent_orchestration_enforces_disjointness_kernel_gate_rollback_conflict
         }
     }
 }
+
+#[test]
+fn fresh_eyes_regressions_default_store_id_fork_pinning_expanded_weight_and_duplicate_determinism()
+{
+    // 1. SnapshotStore::default() assigns non-zero IDs (>= 1), rejects dangling parent_snapshot_id,
+    //    and pins snapshot_id/parent_snapshot_id even if a fork closure mutates them.
+    let mut store = SnapshotStore::default();
+    let root_id = store
+        .insert_root(SnapshotEnvelope::from_snapshot(
+            ProofStateSnapshot {
+                snapshot_id: 0,
+                goals: Vec::new(),
+                env_root: [0x11; 32],
+                journal_position: 0,
+            },
+            432,
+        ))
+        .unwrap();
+    assert_eq!(root_id, 1);
+
+    let mut dangling = SnapshotEnvelope::from_snapshot(
+        ProofStateSnapshot {
+            snapshot_id: 0,
+            goals: Vec::new(),
+            env_root: [0x11; 32],
+            journal_position: 0,
+        },
+        432,
+    );
+    dangling.parent_snapshot_id = Some(999);
+    assert!(matches!(
+        store.insert_root(dangling),
+        Err(McpError::PreconditionFailed(_))
+    ));
+
+    let child_id = store
+        .fork(root_id, |env| {
+            // Hostile/buggy closure attempts to corrupt store lineage!
+            env.snapshot.snapshot_id = 777;
+            env.parent_snapshot_id = Some(777);
+        })
+        .unwrap();
+    let stored_child = store.get(child_id).unwrap();
+    assert_eq!(stored_child.envelope.snapshot.snapshot_id, child_id);
+    assert_eq!(stored_child.envelope.parent_snapshot_id, Some(root_id));
+    assert_eq!(store.lineage(child_id).unwrap(), vec![root_id, child_id]);
+
+    // 2. Expanded-weight enforcement and blank idempotency_key rejection on dispatch_tool.
+    let secret = MacaroonSecret::from_bytes([0x44; 32]);
+    let tok = CapabilityToken::mint(&secret, "t1", CapabilityScope::default())
+        .attenuate(Caveat::RestrictExpandedWeight(500));
+    let resolved = tok.verify_and_resolve(&secret, 432).unwrap();
+    let mut disp = EnvoyDispatcher::new(secret, 432, "sound");
+    assert!(disp.check_expanded_weight(&resolved, 500).is_ok());
+    assert_eq!(
+        disp.check_expanded_weight(&resolved, 501).unwrap_err(),
+        McpError::Inconclusive(McpInconclusive::BudgetExceeded)
+    );
+    assert!(matches!(
+        disp.dispatch_tool::<(), _>(
+            &tok,
+            &ToolRequest {
+                tool: McpTool::GoalState,
+                idempotency_key: Some("   ".to_owned()),
+                budget: ToolBudget::default(),
+                snapshot_id: Some(root_id),
+            },
+            [0x11; 32],
+            ConsensusPolicy::Standard,
+            |_| unreachable!()
+        ),
+        Err(McpError::PreconditionFailed(_))
+    ));
+
+    // 3. Duplicate proposals for the same declaration produce identical order-independent
+    //    rollback outcomes regardless of arrival order (FL-INV-01).
+    let base_env = BTreeMap::new();
+    let p_good = PatchProposal {
+        agent_id: "agent-1".to_owned(),
+        target_declaration: n(&["Lib", "dup"]),
+        new_statement_hash: [1; 32],
+        new_value_hash: Some([2; 32]),
+        reads_declarations: BTreeSet::new(),
+        writes_extensions: BTreeSet::new(),
+        reads_extensions: BTreeSet::new(),
+    };
+    let p_bad = PatchProposal {
+        agent_id: "agent-1".to_owned(),
+        target_declaration: n(&["Lib", "dup"]),
+        new_statement_hash: [9; 32],
+        new_value_hash: Some([9; 32]),
+        reads_declarations: BTreeSet::new(),
+        writes_extensions: BTreeSet::new(),
+        reads_extensions: BTreeSet::new(),
+    };
+
+    let run_dup = |props: Vec<PatchProposal>| {
+        let mut s = SnapshotStore::new();
+        let bid = s
+            .insert_root(SnapshotEnvelope::from_snapshot(
+                ProofStateSnapshot {
+                    snapshot_id: 1,
+                    goals: Vec::new(),
+                    env_root: [0x22; 32],
+                    journal_position: 0,
+                },
+                432,
+            ))
+            .unwrap();
+        let mut regions = BTreeMap::new();
+        regions.insert("agent-1".to_owned(), BTreeSet::from([n(&["Lib", "dup"])]));
+        let mut coord =
+            MissionCoordinator::start_mission(&mut s, "m-dup", bid, base_env.clone(), regions)
+                .unwrap();
+        coord
+            .execute_and_merge(&mut s, &props, |_, _| {
+                unreachable!("duplicate target must be rejected before kernel_check")
+            })
+            .unwrap()
+    };
+
+    let r1 = run_dup(vec![p_good.clone(), p_bad.clone()]);
+    let r2 = run_dup(vec![p_bad, p_good]);
+    assert_eq!(r1, r2);
+    assert!(matches!(r1.receipt.merge, MergeOutcome::RolledBack { .. }));
+    assert_eq!(r1.receipt.agents[0].declarations_modified, 0);
+    assert!(!r1.receipt.agents[0].all_accepted);
+}

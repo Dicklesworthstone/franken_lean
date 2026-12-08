@@ -172,12 +172,15 @@ impl MissionCoordinator {
         }
         self.finalized = true;
 
-        // Canonical order guarantees FL-INV-01 schedule independence.
+        // Canonical total order guarantees FL-INV-01 schedule independence even
+        // when duplicate proposals arrive in arbitrary thread order.
         let mut ordered: Vec<&PatchProposal> = proposals.iter().collect();
         ordered.sort_by(|a, b| {
             a.agent_id
                 .cmp(&b.agent_id)
                 .then_with(|| a.target_declaration.cmp(&b.target_declaration))
+                .then_with(|| a.new_statement_hash.cmp(&b.new_statement_hash))
+                .then_with(|| a.new_value_hash.cmp(&b.new_value_hash))
         });
 
         let mut mod_counts: BTreeMap<String, u64> = BTreeMap::new();
@@ -191,7 +194,17 @@ impl MissionCoordinator {
         let mut accepted_receipts: BTreeMap<Name, [u8; 32]> = BTreeMap::new();
         let mut rollback_reason: Option<String> = None;
 
-        // Phase 1: scope check + kernel check every proposal.
+        // Pre-scan duplicate targets BEFORE invoking `kernel_check` so duplicate
+        // proposals for the same declaration never depend on arrival or check order.
+        let mut seen_targets: BTreeSet<Name> = BTreeSet::new();
+        let mut duplicate_targets: BTreeSet<Name> = BTreeSet::new();
+        for prop in &ordered {
+            if !seen_targets.insert(prop.target_declaration.clone()) {
+                duplicate_targets.insert(prop.target_declaration.clone());
+            }
+        }
+
+        // Phase 1: scope check + duplicate check + kernel check every proposal.
         for prop in &ordered {
             let Some(assign) = self.assignments.get(&prop.agent_id) else {
                 rollback_reason.get_or_insert_with(|| {
@@ -212,7 +225,7 @@ impl MissionCoordinator {
                 });
                 continue;
             }
-            if accepted_receipts.contains_key(&prop.target_declaration) {
+            if duplicate_targets.contains(&prop.target_declaration) {
                 if let Some(flag) = agent_all_accepted.get_mut(&prop.agent_id) {
                     *flag = false;
                 }

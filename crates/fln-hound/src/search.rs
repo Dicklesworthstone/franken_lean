@@ -576,10 +576,17 @@ where
         }
     }
 
-    // Build lookup of available atomic proof terms by their exact type (for depth >= 1 argument filling).
-    let mut atoms_by_type: Vec<(Expr, Expr, Vec<Name>)> = Vec::new();
+    // Build lookup of available proof terms by their exact statement type
+    // (including both local hypotheses and ALL indexed declarations — 0-arg AND
+    // higher-order arrow lemmas — preserving both imports AND required instances).
+    let mut atoms_by_type: Vec<(Expr, Expr, Vec<Name>, Vec<Name>)> = Vec::new();
     for (h_name, h_ty) in local_context {
-        atoms_by_type.push((h_ty.clone(), Expr::fvar(FVarId(h_name.clone())), Vec::new()));
+        atoms_by_type.push((
+            h_ty.clone(),
+            Expr::fvar(FVarId(h_name.clone())),
+            Vec::new(),
+            Vec::new(),
+        ));
     }
     for entry in index.entries.values() {
         if cancel() {
@@ -602,13 +609,12 @@ where
                 &mut verifier,
             );
         }
-        if entry.fingerprint.binder_count == 0 {
-            atoms_by_type.push((
-                entry.decl.statement.clone(),
-                Expr::const_(entry.decl.name.clone(), Vec::new()),
-                entry.decl.required_imports.clone(),
-            ));
-        }
+        atoms_by_type.push((
+            entry.decl.statement.clone(),
+            Expr::const_(entry.decl.name.clone(), Vec::new()),
+            entry.decl.required_imports.clone(),
+            entry.decl.required_instances.clone(),
+        ));
     }
 
     // Depth 1..=max_synthesis_depth: match non-dependent implication chains
@@ -635,12 +641,15 @@ where
                 &entry.decl.statement,
                 target,
                 limits.max_synthesis_depth,
-            ) else {
+                limits.max_expr_nodes,
+            )?
+            else {
                 continue;
             };
 
             let mut chosen_args = Vec::with_capacity(domains.len());
             let mut extra_imports = entry.decl.required_imports.clone();
+            let mut extra_instances = entry.decl.required_instances.clone();
             let mut all_matched = true;
             for dom in &domains {
                 if cancel() {
@@ -650,13 +659,18 @@ where
                 if steps > limits.max_steps {
                     return Err(HoundInconclusive::StepLimit.into());
                 }
-                if let Some((_, arg_term, arg_imports)) =
-                    atoms_by_type.iter().find(|(ty, _, _)| ty == dom)
+                if let Some((_, arg_term, arg_imports, arg_instances)) =
+                    atoms_by_type.iter().find(|(ty, _, _, _)| ty == dom)
                 {
                     chosen_args.push(arg_term.clone());
                     for imp in arg_imports {
                         if !extra_imports.contains(imp) {
                             extra_imports.push(imp.clone());
+                        }
+                    }
+                    for inst in arg_instances {
+                        if !extra_instances.contains(inst) {
+                            extra_instances.push(inst.clone());
                         }
                     }
                 } else {
@@ -679,7 +693,7 @@ where
                     ],
                     20.0 - (domains.len() as f64),
                     extra_imports,
-                    entry.decl.required_instances.clone(),
+                    extra_instances,
                     domains.len(),
                     &mut verifier,
                 );
@@ -701,9 +715,22 @@ fn peel_non_dep_foralls_to_target(
     mut expr: &Expr,
     target: &Expr,
     max_depth: usize,
-) -> Option<Vec<Expr>> {
+    max_expr_nodes: usize,
+) -> Result<Option<Vec<Expr>>, HoundError> {
     let mut domains = Vec::new();
+    let mut steps = 0usize;
     while domains.len() < max_depth {
+        loop {
+            steps = steps.saturating_add(1);
+            if steps > max_expr_nodes {
+                return Err(HoundInconclusive::ExprNodeLimit.into());
+            }
+            if let ExprNode::MData { expr: inner, .. } = expr.node() {
+                expr = inner;
+            } else {
+                break;
+            }
+        }
         let ExprNode::ForallE {
             binder_type, body, ..
         } = expr.node()
@@ -716,11 +743,20 @@ fn peel_non_dep_foralls_to_target(
         }
         domains.push(binder_type.clone());
         expr = body;
-        if expr == target {
-            return Some(domains);
+        // Strip outer MData before comparing with `target`.
+        let mut unmdata = expr;
+        while let ExprNode::MData { expr: inner, .. } = unmdata.node() {
+            steps = steps.saturating_add(1);
+            if steps > max_expr_nodes {
+                return Err(HoundInconclusive::ExprNodeLimit.into());
+            }
+            unmdata = inner;
+        }
+        if unmdata == target {
+            return Ok(Some(domains));
         }
     }
-    None
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -883,11 +919,11 @@ impl ProofObjectiveMetrics {
     }
 
     pub fn weighted_cost(&self, w: ObjectiveWeights) -> u128 {
-        u128::from(self.dependency_count) * u128::from(w.dependency_weight)
-            + u128::from(self.term_size) * u128::from(w.term_size_weight)
-            + u128::from(self.kernel_cost) * u128::from(w.kernel_cost_weight)
-            + u128::from(self.fragility) * u128::from(w.fragility_weight)
-            + u128::from(self.private_api_uses) * u128::from(w.private_api_weight)
+        (u128::from(self.dependency_count) * u128::from(w.dependency_weight))
+            .saturating_add(u128::from(self.term_size) * u128::from(w.term_size_weight))
+            .saturating_add(u128::from(self.kernel_cost) * u128::from(w.kernel_cost_weight))
+            .saturating_add(u128::from(self.fragility) * u128::from(w.fragility_weight))
+            .saturating_add(u128::from(self.private_api_uses) * u128::from(w.private_api_weight))
     }
 }
 

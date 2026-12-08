@@ -167,10 +167,16 @@ pub struct StoredSnapshot {
 /// creates a child pointing to `parent_snapshot_id` sharing untouched `Expr`
 /// `Arc` subtrees), and `rollback_to` prunes speculative descendants cleanly
 /// without disturbing ancestors or unrelated branches.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SnapshotStore {
     next_id: u64,
     entries: BTreeMap<u64, StoredSnapshot>,
+}
+
+impl Default for SnapshotStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SnapshotStore {
@@ -195,10 +201,15 @@ impl SnapshotStore {
 
     /// Insert a root snapshot envelope, assigning a fresh monotonic `snapshot_id`
     /// if `envelope.snapshot.snapshot_id == 0` (or preserving an explicit non-zero
-    /// ID if unused).
+    /// ID if unused). Rejects dangling or self-referential `parent_snapshot_id`.
     pub fn insert_root(&mut self, mut envelope: SnapshotEnvelope) -> Result<u64, McpError> {
         let id = if envelope.snapshot.snapshot_id == 0 {
             let assigned = self.next_id;
+            if self.entries.contains_key(&assigned) {
+                return Err(McpError::PreconditionFailed(
+                    "snapshot id space exhausted".to_owned(),
+                ));
+            }
             self.next_id = self.next_id.saturating_add(1);
             envelope.snapshot.snapshot_id = assigned;
             assigned
@@ -212,6 +223,13 @@ impl SnapshotStore {
             self.next_id = self.next_id.max(requested.saturating_add(1));
             requested
         };
+        if let Some(pid) = envelope.parent_snapshot_id
+            && (pid == id || !self.entries.contains_key(&pid))
+        {
+            return Err(McpError::PreconditionFailed(format!(
+                "invalid parent_snapshot_id {pid} for snapshot {id}"
+            )));
+        }
         let content_hash = envelope.content_hash();
         self.entries.insert(
             id,
@@ -225,7 +243,8 @@ impl SnapshotStore {
 
     /// O(1) structural fork of `parent_id`: allocates a child snapshot sharing
     /// the parent's `Expr` DAG subtrees and advancing `journal_position` if
-    /// mutated by `mutate`.
+    /// mutated by `mutate`. Store identity fields (`snapshot_id`, `parent_snapshot_id`)
+    /// are pinned after `mutate` so closures cannot corrupt store lineage.
     pub fn fork<F>(&mut self, parent_id: u64, mutate: F) -> Result<u64, McpError>
     where
         F: FnOnce(&mut SnapshotEnvelope),
@@ -238,12 +257,20 @@ impl SnapshotStore {
             .clone();
 
         let child_id = self.next_id;
+        if self.entries.contains_key(&child_id) {
+            return Err(McpError::PreconditionFailed(
+                "snapshot id space exhausted".to_owned(),
+            ));
+        }
         self.next_id = self.next_id.saturating_add(1);
 
         let mut child = (*parent).clone();
         child.parent_snapshot_id = Some(parent_id);
         child.snapshot.snapshot_id = child_id;
         mutate(&mut child);
+        // Re-pin lineage invariants after user mutation closure.
+        child.parent_snapshot_id = Some(parent_id);
+        child.snapshot.snapshot_id = child_id;
         let content_hash = child.content_hash();
 
         self.entries.insert(

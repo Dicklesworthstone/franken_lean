@@ -141,6 +141,10 @@ impl ResolvedCapability {
             && requested.memory_bytes <= self.scope.max_budget.memory_bytes
             && requested.heartbeats <= self.scope.max_budget.heartbeats
     }
+
+    pub fn permits_expanded_weight(&self, expanded_weight: u64) -> bool {
+        expanded_weight <= self.scope.max_expanded_weight
+    }
 }
 
 /// Macaroon-style attenuable capability token (§16.3).
@@ -375,6 +379,18 @@ impl EnvoyDispatcher {
         self.epoch
     }
 
+    /// Enforce an attested capability token's `max_expanded_weight` ceiling.
+    pub fn check_expanded_weight(
+        &self,
+        resolved: &ResolvedCapability,
+        expanded_weight: u64,
+    ) -> Result<(), McpError> {
+        if !resolved.permits_expanded_weight(expanded_weight) {
+            return Err(McpInconclusive::BudgetExceeded.into());
+        }
+        Ok(())
+    }
+
     /// Authorize and dispatch a read/proving MCP tool call with strict
     /// macaroon verification, budget enforcement, idempotency checking, and
     /// anti-laundering `DataGrade` stamping (`Verified` iff `receipt_digest.is_some()`).
@@ -411,15 +427,21 @@ impl EnvoyDispatcher {
         let effective_consensus = requested_consensus.max(resolved.scope.min_consensus);
 
         let req_fp = fingerprint_tool_request(request, &env_root, effective_consensus);
-        if let Some(ref key) = request.idempotency_key
-            && let Some(prev) = self
+        if let Some(ref key) = request.idempotency_key {
+            if key.trim().is_empty() {
+                return Err(McpError::PreconditionFailed(
+                    "tool idempotency_key must not be empty or whitespace".to_owned(),
+                ));
+            }
+            if let Some(prev) = self
                 .idempotency_cache
                 .get(&(resolved.token_id.clone(), key.clone()))
-            && !ct_eq_32(&prev.request_fingerprint, &req_fp)
-        {
-            return Err(McpError::PreconditionFailed(format!(
-                "idempotency key `{key}` reused with mismatched request parameters"
-            )));
+                && !ct_eq_32(&prev.request_fingerprint, &req_fp)
+            {
+                return Err(McpError::PreconditionFailed(format!(
+                    "idempotency key `{key}` reused with mismatched request parameters"
+                )));
+            }
         }
 
         let output = handler(&resolved)?;

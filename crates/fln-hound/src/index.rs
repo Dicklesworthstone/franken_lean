@@ -114,26 +114,33 @@ impl TypeShapeFingerprint {
         let mut hypothesis_heads = BTreeSet::new();
         let mut steps = 0usize;
 
-        // Peel outer `ForallE` binders iteratively.
-        while let ExprNode::ForallE {
-            binder_type,
-            body,
-            binder_info,
-            ..
-        } = cur.node()
-        {
+        // Peel outer `MData` wrappers and `ForallE` binders iteratively.
+        loop {
             steps = steps.saturating_add(1);
             if steps > max_expr_nodes {
                 return Err(HoundInconclusive::ExprNodeLimit.into());
             }
-            binder_count += 1;
-            if *binder_info == BinderInfo::InstImplicit {
-                inst_binder_count += 1;
+            match cur.node() {
+                ExprNode::MData { expr: inner, .. } => {
+                    cur = inner;
+                }
+                ExprNode::ForallE {
+                    binder_type,
+                    body,
+                    binder_info,
+                    ..
+                } => {
+                    binder_count += 1;
+                    if *binder_info == BinderInfo::InstImplicit {
+                        inst_binder_count += 1;
+                    }
+                    if let Some((head, _)) = app_head_const(binder_type, max_expr_nodes)? {
+                        hypothesis_heads.insert(head);
+                    }
+                    cur = body;
+                }
+                _ => break,
             }
-            if let Some((head, _)) = app_head_const(binder_type, max_expr_nodes)? {
-                hypothesis_heads.insert(head);
-            }
-            cur = body;
         }
 
         let (conclusion_head, conclusion_arity) = match app_head_const(cur, max_expr_nodes)? {
