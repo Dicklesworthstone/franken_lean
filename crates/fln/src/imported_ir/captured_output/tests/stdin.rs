@@ -299,3 +299,109 @@ fn binary_reads_and_lines_share_one_replayable_byte_cursor() {
         assert!(execution.captured_output.unwrap().bytes.is_empty());
     }
 }
+
+#[test]
+fn binary_stream_copy_is_exact_and_budgeted() {
+    let getter = |x, target| {
+        bind(
+            x,
+            IrExpr::Fap {
+                function: name(target),
+                args: vec![IrArg::Erased],
+            },
+        )
+    };
+    let project = |x, receiver, slot| {
+        bind(
+            x,
+            IrExpr::Proj {
+                x: receiver,
+                i: slot,
+            },
+        )
+    };
+    let apply = |x, method, args| bind(x, IrExpr::Ap { x: method, args });
+    let body = IrBody {
+        stmts: vec![
+            getter(0, "IO.getStdin"),
+            getter(1, "IO.getStdout"),
+            getter(2, "IO.getStderr"),
+            project(3, 0, 1),
+            project(4, 1, 2),
+            project(5, 2, 2),
+            project(6, 2, 0),
+            IrStmt::VDecl {
+                x: 7,
+                ty: IrType::USize,
+                expr: IrExpr::Lit(IrLit::Num(IrNat::Small(3))),
+            },
+            bind(
+                8,
+                IrExpr::Box {
+                    ty: IrType::USize,
+                    x: 7,
+                },
+            ),
+            apply(9, 3, vec![IrArg::Var(8), IrArg::Erased]),
+            project(10, 9, 0),
+            apply(11, 4, vec![IrArg::Var(10), IrArg::Erased]),
+            apply(12, 6, vec![IrArg::Erased]),
+            apply(13, 3, vec![IrArg::Var(8), IrArg::Erased]),
+            project(14, 13, 0),
+            apply(15, 5, vec![IrArg::Var(14), IrArg::Erased]),
+            project(16, 15, 0),
+        ],
+        terminal: Box::new(IrTerminal::Ret(IrArg::Var(16))),
+    };
+    let entry = name("Reader.main");
+    let module = IrModule {
+        decls: vec![IrDecl::Function {
+            name: entry.clone(),
+            params: vec![],
+            result: IrType::TObject,
+            body,
+            sorry_dep: None,
+        }],
+        ..IrModule::default()
+    };
+    let input = b"\xff\0a\x80\nb";
+    let compile = |budget| {
+        crate::imported_ir::compile_with_stdin_bytes(
+            std::slice::from_ref(&module),
+            &entry,
+            &[],
+            &partition(),
+            &BTreeSet::from([entry.clone()]),
+            IrExecutionOptions {
+                capture_output_bytes: budget,
+                ..IrExecutionOptions::default()
+            },
+            Some(input),
+        )
+    };
+    assert!(compile(None).is_err());
+    for (limit, expected_bytes, complete) in [
+        (0, &input[..0], false),
+        (5, &input[..3], false),
+        (6, &input[..], true),
+    ] {
+        let program = compile(Some(limit)).unwrap();
+        for _ in 0..2 {
+            let run = program.execute(ExecutionLimits::default(), None);
+            if complete {
+                assert!(
+                    matches!(run.outcome, Outcome::Complete(VmExit::Returned(ref result)) if result.value.is_scalar() && result.value.unbox() == 0),
+                    "{:?}",
+                    run.outcome
+                );
+            } else {
+                assert!(
+                    matches!(run.outcome, Outcome::Inconclusive(_)),
+                    "{:?}",
+                    run.outcome
+                );
+            }
+            assert_eq!(run.captured_output.unwrap().bytes, expected_bytes);
+        }
+    }
+}

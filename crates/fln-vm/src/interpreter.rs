@@ -2472,6 +2472,9 @@ fn run(
     macro_methods: Option<crate::macro_native::MacroMethods<'_>>,
 ) -> Result<VmExit, Stop> {
     let mut stdin = stdin.map(CapturedStdin::new);
+    let outputs = command_context.captured_reference_output.then(|| {
+        [Obj::stdio_stdout(), Obj::stdio_stderr()].map(|stream| CapturedOutputStream::new(stream?))
+    });
     let heartbeat_context = HeartbeatContext::snapshot(command_context.heartbeat_limit());
     if limits.max_stack_depth < 1 {
         return Err(stack_exhausted(limits.max_stack_depth, 1, "entry frame"));
@@ -3583,7 +3586,7 @@ fn run(
                 // Native callbacks never enter the Golem function-id cache.
                 // The public source Stream contains Golem wrappers; only a
                 // private, exactly saturated adapter reaches this branch.
-                if let Some(method) = StdioMethod::recognize(&closure, stdin.as_ref()) {
+                if let Some(method) = StdioMethod::recognize(&closure, stdin.as_ref(), outputs.as_ref()) {
                     if let Err(refusal) = validate_stdio_apply(
                         args.len(),
                         argument_ownership,
@@ -3800,7 +3803,7 @@ fn run(
                                 // callback to an existing overapplication
                                 // continuation. Use the identical saturated
                                 // contract and retain the caller's return.
-                                if let Some(method) = StdioMethod::recognize(&value, stdin.as_ref()) {
+                                if let Some(method) = StdioMethod::recognize(&value, stdin.as_ref(), outputs.as_ref()) {
                                     let result = validate_stdio_apply(
                                         args.len(),
                                         &argument_ownership,
@@ -4099,15 +4102,38 @@ impl<'a> CapturedStdin<'a> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StdioMethod {
+struct CapturedOutputStream {
+    write: Obj,
+    flush: Obj,
+    put_str: Obj,
+}
+
+impl CapturedOutputStream {
+    fn new(stream: Obj) -> Option<Self> {
+        Some(Self {
+            write: stream.try_ctor_child(2)?,
+            flush: stream.try_ctor_child(0)?,
+            put_str: stream.try_ctor_child(4)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StdioMethod<'a> {
     Read,
     GetLine,
     PutStr,
+    // The putStr callback identifies the sink installed for this exact stream.
+    Write(&'a Obj),
+    Flush(&'a Obj),
 }
 
-impl StdioMethod {
-    fn recognize(closure: &Obj, stdin: Option<&CapturedStdin<'_>>) -> Option<Self> {
+impl<'a> StdioMethod<'a> {
+    fn recognize(
+        closure: &Obj,
+        stdin: Option<&CapturedStdin<'_>>,
+        outputs: Option<&'a [Option<CapturedOutputStream>; 2]>,
+    ) -> Option<Self> {
         if stdin
             .and_then(|s| s.read.as_ref())
             .is_some_and(|cb| cb.identity_token() == closure.identity_token())
@@ -4118,7 +4144,16 @@ impl StdioMethod {
         } else if closure.is_stdio_put_str_closure() {
             Some(Self::PutStr)
         } else {
-            None
+            let token = closure.identity_token();
+            outputs?.iter().flatten().find_map(|stream| {
+                if stream.write.identity_token() == token {
+                    Some(Self::Write(&stream.put_str))
+                } else if stream.flush.identity_token() == token {
+                    Some(Self::Flush(&stream.put_str))
+                } else {
+                    None
+                }
+            })
         }
     }
 }
@@ -4127,16 +4162,22 @@ fn validate_stdio_apply(
     argument_count: usize,
     argument_ownership: &[ArgumentOwnership],
     result_ownership: CallableResultOwnership,
-    method: StdioMethod,
+    method: StdioMethod<'_>,
     context: CommandExecutionContext,
     has_stdin: bool,
 ) -> Result<(), VmRefusal> {
-    if context.captured_reference_output && method != StdioMethod::PutStr && !has_stdin {
+    if context.captured_reference_output
+        && matches!(method, StdioMethod::Read | StdioMethod::GetLine)
+        && !has_stdin
+    {
         return Err(VmRefusal::NativeStdoutContract {
             reason: "captured Reference output does not authorize stream reads",
         });
     }
-    let expected = if method == StdioMethod::GetLine { 1 } else { 2 };
+    let expected = match method {
+        StdioMethod::GetLine | StdioMethod::Flush(_) => 1,
+        StdioMethod::PutStr | StdioMethod::Write(_) | StdioMethod::Read => 2,
+    };
     if argument_count != expected {
         return Err(VmRefusal::NativeStdoutContract {
             reason: "the callback requires its exact saturated world telescope; native currying is unsupported",
@@ -4211,11 +4252,38 @@ fn stdio_apply_failure(refusal: VmRefusal, steps: u64, peak: u64) -> Result<VmEx
 fn execute_stdio_apply(
     closure: &Obj,
     args: &[Obj],
-    method: StdioMethod,
+    method: StdioMethod<'_>,
     context: CommandExecutionContext,
     stdin: Option<&mut CapturedStdin<'_>>,
 ) -> Result<Obj, VmRefusal> {
-    if method == StdioMethod::Read {
+    if let StdioMethod::Write(sink) | StdioMethod::Flush(sink) = method {
+        let (bytes, world) = match (method, args) {
+            (StdioMethod::Write(_), [buffer, world]) => {
+                let Some((1, _, _, bytes)) = buffer.try_borrow_sarray_view() else {
+                    return Err(VmRefusal::InvalidByteArrayObject);
+                };
+                (bytes, world)
+            }
+            (StdioMethod::Flush(_), [world]) => (&[][..], world),
+            _ => {
+                return Err(VmRefusal::NativeStdoutContract {
+                    reason: "invalid captured stream write or flush arguments",
+                });
+            }
+        };
+        if !world.is_scalar() || world.unbox() != 0 {
+            return Err(type_mismatch(
+                "native stream output",
+                args.len() - 1,
+                "world scalar 0",
+                world,
+            ));
+        }
+        fln_rt::obj::StdoutCapture::write_stream_bytes(sink, bytes)
+            .map_err(|error| VmRefusal::NativeStdoutCapture { error })?;
+        return Ok(Obj::mk_ctor(0, vec![Obj::mk_nat(0)], &[]));
+    }
+    if matches!(method, StdioMethod::Read) {
         let [count, world] = args else {
             return Err(VmRefusal::NativeStdoutContract {
                 reason: "read requires a boxed USize and world",
@@ -4242,7 +4310,7 @@ fn execute_stdio_apply(
         input.remaining = rest;
         return Ok(Obj::mk_ctor(0, vec![result], &[]));
     }
-    if method == StdioMethod::GetLine {
+    if matches!(method, StdioMethod::GetLine) {
         let [world] = args else {
             return Err(VmRefusal::NativeStdoutContract {
                 reason: "getLine requires exactly one world argument",
