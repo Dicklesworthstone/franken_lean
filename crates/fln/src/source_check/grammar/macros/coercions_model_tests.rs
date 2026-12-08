@@ -136,7 +136,7 @@ fn source_macro_coercion_model_matches_complete_reference_and_refuses_runtime_re
                 seen: BTreeSet::new(),
                 active: BTreeSet::new(),
             };
-            for module in ["Init.Coe", "Init.Meta.Defs"] {
+            for module in ["Init.Coe", "Init.Notation", "Init.Meta.Defs"] {
                 reference.load(&library, &name(module));
             }
             let (environment, initializers) = reference.finish();
@@ -168,6 +168,87 @@ fn source_macro_coercion_model_matches_complete_reference_and_refuses_runtime_re
                 validate(&changed, &initializers, usize::MAX),
                 Err(EngineExecutionError::NotImplemented { .. })
             ));
+            assert_eq!(validate(&environment, &initializers, work).unwrap(), work);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn source_macro_raw_coercion_model_needs_only_notation_and_binds_runtime_selection() {
+    let Some(library) = std::env::var_os("FLN_REFERENCE_LIB").map(PathBuf::from) else {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "exact pinned library required"
+        );
+        return;
+    };
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            let mut reference = Reference {
+                environment: Environment::new(),
+                native: BTreeMap::new(),
+                implementations: BTreeMap::new(),
+                noncomputable: BTreeSet::new(),
+                initializers: BTreeSet::new(),
+                seen: BTreeSet::new(),
+                active: BTreeSet::new(),
+            };
+            reference.load(&library, &name("Init.Notation"));
+            let (environment, initializers) = reference.finish();
+            assert!(environment.contains(&name("Lean.instCoeOutTSyntaxSyntax")));
+            assert!(!environment.contains(&name("Lean.TSyntax.instCoeIdentTerm")));
+            let validate = super::super::validate_raw_coercions;
+            let work = validate(&environment, &initializers, usize::MAX).unwrap();
+            assert!(work > 0);
+            assert_eq!(validate(&environment, &initializers, work).unwrap(), work);
+            assert!(matches!(
+                validate(&environment, &initializers, work - 1),
+                Err(EngineExecutionError::SourceScopeLimit { .. })
+            ));
+            assert!(matches!(
+                super::super::validate_coercions(&environment, &initializers, usize::MAX),
+                Err(EngineExecutionError::NotImplemented { .. })
+            ));
+
+            for helper in [
+                "Lean.instCoeOutTSyntaxSyntax",
+                "Lean.TSyntax.raw",
+                "instCoeTOfCoeDep",
+            ] {
+                let mut initialized = initializers.clone();
+                initialized.insert(name(helper));
+                assert!(
+                    matches!(
+                        validate(&environment, &initialized, usize::MAX),
+                        Err(EngineExecutionError::NotImplemented { .. })
+                    ),
+                    "{helper}"
+                );
+                let changed = externs::register(
+                    &environment,
+                    &name(helper),
+                    vec![externs::ExternEntry::Standard {
+                        backend: name("all"),
+                        symbol: "changed_raw_syntax_conversion".into(),
+                    }],
+                )
+                .unwrap();
+                assert!(
+                    matches!(
+                        validate(&changed, &initializers, usize::MAX),
+                        Err(EngineExecutionError::NotImplemented { .. })
+                    ),
+                    "{helper}"
+                );
+            }
+            // Name-to-list conversion is an erased elaboration prerequisite,
+            // not an executable dependency of the raw-syntax operation.
+            let mut unrelated = initializers.clone();
+            unrelated.insert(name("Lean.instCoeSyntaxNodeKindSyntaxNodeKinds"));
+            assert_eq!(validate(&environment, &unrelated, work).unwrap(), work);
             assert_eq!(validate(&environment, &initializers, work).unwrap(), work);
         })
         .unwrap()

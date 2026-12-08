@@ -154,7 +154,7 @@ fn expected(actual: &Name, target: &Name) -> Expr {
     Expr::lam(name("value"), domain, body, BinderInfo::Default)
 }
 
-fn pinned_expression(value: &Expr) -> Result<(), EngineExecutionError> {
+pub(super) fn pinned_expression(value: &Expr) -> Result<(), EngineExecutionError> {
     const MAX_NODES: usize = 4096;
     let known = |name: &Name| super::model::contains(name) || super::model::contains_coercion(name);
     let mut pending = vec![value];
@@ -273,6 +273,198 @@ pub(in crate::source_check::grammar) fn validate(
     Ok(Outcome::Complete(()))
 }
 
+/// Both quotation construction and direct `macro`'s result projection coerce a
+/// single Name to SyntaxNodeKinds. This is an elaboration prerequisite even
+/// though TSyntax's index is erased from the generated executable program.
+/// Match-pattern captures already supply a list and do not select this coercion.
+fn kind_query(literal: Option<Syntax>) -> Syntax {
+    use super::selection::identifier;
+    let generic = literal.is_none();
+    let body = Syntax::node(
+        name("Lean.Parser.Term.show"),
+        vec![
+            atom("show"),
+            identifier("Lean.SyntaxNodeKinds"),
+            Syntax::node(
+                name("Lean.Parser.Term.fromTerm"),
+                vec![atom("from"), literal.unwrap_or_else(local)],
+            ),
+        ],
+    );
+    let value = if generic {
+        Syntax::node(
+            name("Lean.Parser.Term.fun"),
+            vec![
+                atom("fun"),
+                Syntax::node(
+                    name("Lean.Parser.Term.basicFun"),
+                    vec![
+                        null(vec![local()]),
+                        null(vec![Syntax::node(
+                            name("Lean.Parser.Term.typeSpec"),
+                            vec![atom(":"), identifier("Lean.Name")],
+                        )]),
+                        atom("=>"),
+                        body,
+                    ],
+                ),
+            ],
+        )
+    } else {
+        body
+    };
+    Syntax::node(
+        name("Lean.Parser.Command.check"),
+        vec![atom("#check"), value],
+    )
+}
+
+/// Construct structural Names in both algebras, never through display text.
+/// A user category may contain an escaped dot or a numeric Name component.
+/// Ordinary string literals need only preserve their decoded value here: this
+/// canonical query is already parsed and cannot invoke user syntax or macros.
+pub(super) fn kind_literal(value: &Name) -> (Syntax, Expr) {
+    use super::selection::{application, identifier};
+    let mut components = Vec::new();
+    let mut current = value.clone();
+    while !current.is_anonymous() {
+        components.push(current.clone());
+        current = current.parent();
+    }
+    let mut syntax = identifier("Lean.Name.anonymous");
+    let mut expression = constant("Lean.Name.anonymous");
+    for component in components.into_iter().rev() {
+        let (constructor, argument, argument_value) = match component.leaf_view() {
+            LeafView::Str(text) => {
+                let spelling = format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+                (
+                    "Lean.Name.str",
+                    Syntax::node(name("str"), vec![atom(&spelling)]),
+                    Expr::lit(Literal::Str(text.to_owned())),
+                )
+            }
+            LeafView::Num(number) => (
+                "Lean.Name.num",
+                Syntax::node(name("num"), vec![atom(&number.to_string())]),
+                Expr::lit(Literal::Nat(NatLit::from_u64(number))),
+            ),
+            LeafView::Anonymous => unreachable!("only nonanonymous Name components are retained"),
+        };
+        syntax = application(identifier(constructor), vec![syntax, argument]);
+        expression = call(constructor, Vec::new(), [expression, argument_value]);
+    }
+    (syntax, expression)
+}
+
+pub(super) fn check_conversion(
+    environment: &Environment,
+    scope: &SourceScope,
+    budget: Budget,
+    query: Syntax,
+    expected: Expr,
+    changed: &'static str,
+) -> Result<Outcome<()>, EngineExecutionError> {
+    let (candidate, captured) = match crate::source_records::elaboration_outcome(
+        fln_elab::elaborate_check_in_scope_with_budget(
+            &query,
+            Name::num(Name::anonymous(), u64::MAX - 2),
+            environment,
+            budget,
+            scope,
+        ),
+    )? {
+        Outcome::Complete(candidate) => candidate,
+        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+    };
+    let Declaration::Defn(candidate) = candidate else {
+        return Err(unsupported(
+            "a macro coercion without a checked query candidate",
+        ));
+    };
+    if !captured.is_empty() || !candidate.base.level_params.is_empty() {
+        return Err(unsupported(
+            "an exported macro with a section-dependent coercion",
+        ));
+    }
+    // Coercion elaboration expands the selected dictionaries. The remaining
+    // closed term must use the pinned logical algebra and equal the operation
+    // that the dedicated compiler actually emits.
+    pinned_expression(&candidate.value)?;
+    match fln_kernel::check_def_eq(environment, &[], &candidate.value, &expected, budget) {
+        Outcome::Complete(Verdict::Accepted { .. }) => Ok(Outcome::Complete(())),
+        Outcome::Complete(_) => Err(unsupported(changed)),
+        Outcome::Inconclusive(reason) => Ok(Outcome::Inconclusive(reason)),
+        Outcome::InternalFault(fault) => Ok(Outcome::InternalFault(fault)),
+    }
+}
+
+/// Check only categories reached by Name-to-list conversion in the source
+/// expansion. A generic query detects Coe/TC/T overrides; each exact literal
+/// also detects a value-specific CoeDep instance invisible to that query.
+/// Throw-only standalone macro_rules has no such conversion and needs no gate.
+pub(in crate::source_check::grammar) fn validate_kinds(
+    environment: &Environment,
+    scope: &SourceScope,
+    budget: Budget,
+    literals: &[Name],
+) -> Result<Outcome<()>, EngineExecutionError> {
+    const MAX_KINDS: usize = 64;
+    if literals.is_empty() {
+        return Ok(Outcome::Complete(()));
+    }
+    if literals.len() > MAX_KINDS {
+        return Err(limit("source macro syntax-kind coercions", MAX_KINDS));
+    }
+    let mut usage = Usage { work: 0, bytes: 0 };
+    let mut kinds = BTreeSet::new();
+    for literal in literals {
+        if literal.is_anonymous() {
+            return Err(unsupported("an anonymous source macro quotation category"));
+        }
+        super::measure_name(literal, &mut usage, Limits::default())?;
+        kinds.insert(literal);
+    }
+    let singleton = |value| list(constant("Lean.SyntaxNodeKind"), [value]);
+    let generic = Expr::lam(
+        name("value"),
+        constant("Lean.Name"),
+        singleton(Expr::bvar(0).expect("fixed syntax-kind coercion binder")),
+        BinderInfo::Default,
+    );
+    const CHANGED: &str = "an exported macro with changed syntax-kind coercion semantics";
+    match check_conversion(
+        environment,
+        scope,
+        budget,
+        kind_query(None),
+        generic,
+        CHANGED,
+    )? {
+        Outcome::Complete(()) => {}
+        other => return Ok(other),
+    }
+    for literal in kinds {
+        let (syntax, expression) = kind_literal(literal);
+        match check_conversion(
+            environment,
+            scope,
+            budget,
+            kind_query(Some(syntax)),
+            singleton(expression),
+            CHANGED,
+        )? {
+            Outcome::Complete(()) => {}
+            other => return Ok(other),
+        }
+    }
+    Ok(Outcome::Complete(()))
+}
+
 #[cfg(test)]
 #[path = "coercions_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "kinds_tests.rs"]
+pub(super) mod kinds_tests;

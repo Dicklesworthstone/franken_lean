@@ -10,8 +10,8 @@ use crate::source_check::modules::execution::SourceProgramLimits;
 use crate::source_check::modules::imported::{SourceOleanImport, SourceOleanImportLimits};
 use crate::source_check::modules::imported_macros::SourceModuleDeferredMacroInputs;
 use crate::source_check::modules::{
-    SourceModuleArtifact, SourceModuleCacheLimits, SourceModuleCheckLimits, SourceModuleIrLimits,
-    SourceModuleSession,
+    SourceModuleArtifact, SourceModuleBuildError, SourceModuleCacheLimits, SourceModuleCheckError,
+    SourceModuleCheckLimits, SourceModuleIrLimits, SourceModuleSession,
 };
 use crate::{
     Budget, Engine, EngineAdmissionLimits, EngineExecutionLimits, EvaluationPresentation, KVMap,
@@ -27,15 +27,30 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const STACK: usize = 128 * 1024 * 1024;
-const PROVIDER: &str = r#"module
+const PRELUDE_ONLY_QUOTATION: &str = r#"module
 prelude
 public import Init.Prelude
 public meta import Init.Prelude
+public section
+macro (name := missingKindCoercion) "missingKindCoercion!" : term => `(7)
+"#;
+const PROVIDER: &str = r#"module
+prelude
+public import Init.Notation
+public meta import Init.Notation
 public section
 namespace Exported
 macro (name := twice) "twiceNative! " x:term : term => `(Nat.add $x $x)
 macro (name := makeValue) "makeNative! " n:ident " := " x:term : command => `(abbrev $n:ident : Nat := $x)
 scoped macro (name := scopedSucc) "scopedNative! " x:term : term => `(Nat.succ $x)
+syntax (name := ordered) "orderedNative! " term : term
+macro_rules | `(orderedNative! $x) => `(Nat.add $x 1)
+macro_rules | `(orderedNative! $x) => `(Nat.add $x 3)
+macro_rules | `(orderedNative! $_x) => Lean.Macro.throwUnsupported
+syntax (name := ruleScoped) "ruleScoped! " term : term
+scoped macro_rules | `(ruleScoped! $x) => `(Nat.succ $x)
+syntax (name := makeRule) "makeRule! " ident " := " term : command
+macro_rules | `(command| makeRule! $n := $x) => `(command| abbrev $n:ident : Nat := $x)
 end Exported
 "#;
 const CONSUMER: &str = r#"module
@@ -44,8 +59,17 @@ public import Exported
 public section
 makeNative! generated := twiceNative! (6 : Nat)
 theorem doubled : Eq generated 12 := Eq.refl generated
+makeRule! generatedRule := orderedNative! (9 : Nat)
+theorem registrationOrder : Eq generatedRule 12 := Eq.refl generatedRule
 open scoped Exported
 theorem scopedWorks : Eq (scopedNative! (8 : Nat)) 9 := Eq.refl 9
+theorem scopedRuleWorks : Eq (ruleScoped! (8 : Nat)) 9 := Eq.refl 9
+"#;
+const UNOPENED_RULE: &str = r#"module
+prelude
+public import Exported
+public section
+theorem unopenedRule : Eq (ruleScoped! (8 : Nat)) 9 := Eq.refl 9
 "#;
 
 fn name(value: &str) -> Name {
@@ -53,9 +77,25 @@ fn name(value: &str) -> Name {
 }
 
 fn owner(kind: &str) -> Name {
+    owner_index(kind, 1)
+}
+
+fn owner_index(kind: &str, index: usize) -> Name {
     name(&format!(
-        "Exported._aux_Exported___macroRules_Exported_{kind}_1"
+        "Exported._aux_Exported___macroRules_Exported_{kind}_{index}"
     ))
+}
+
+fn notation_fixture() -> Option<PathBuf> {
+    let library = std::env::var_os("FLN_REFERENCE_LIB").map(PathBuf::from);
+    if library.is_none() {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "exact pinned Notation fixture required for quotation elaboration"
+        );
+        eprintln!("SKIP: set FLN_REFERENCE_LIB for physical quotation execution");
+    }
+    library
 }
 
 fn limits() -> SourceModuleCheckLimits {
@@ -66,6 +106,25 @@ fn limits() -> SourceModuleCheckLimits {
 
 fn load(artifacts: &[&SourceModuleArtifact], root: &Name) -> SourceOleanImport {
     let prelude = name("Init.Prelude");
+    let notation_parts = if root == &prelude {
+        Vec::new()
+    } else {
+        let library = notation_fixture().expect("quotation fixture was selected");
+        ["Init.Coe", "Init.Notation"]
+            .into_iter()
+            .map(|module| {
+                let base = library.join(module.replace('.', "/"));
+                (
+                    name(module),
+                    [
+                        std::fs::read(base.with_extension("olean")).unwrap(),
+                        std::fs::read(base.with_extension("olean.server")).unwrap(),
+                        std::fs::read(base.with_extension("olean.private")).unwrap(),
+                    ],
+                )
+            })
+            .collect::<Vec<_>>()
+    };
     let mut inputs = vec![OleanModuleInput {
         name: &prelude,
         artifact: include_bytes!(concat!(
@@ -81,6 +140,16 @@ fn load(artifacts: &[&SourceModuleArtifact], root: &Name) -> SourceOleanImport {
             "/../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
         ))),
     }];
+    inputs.extend(
+        notation_parts
+            .iter()
+            .map(|(module, parts)| OleanModuleInput {
+                name: module,
+                artifact: &parts[0],
+                server_artifact: Some(&parts[1]),
+                private_artifact: Some(&parts[2]),
+            }),
+    );
     inputs.extend(artifacts.iter().map(|artifact| {
         let companions = artifact.companions.as_ref().unwrap();
         OleanModuleInput {
@@ -107,7 +176,7 @@ fn load(artifacts: &[&SourceModuleArtifact], root: &Name) -> SourceOleanImport {
 }
 
 fn build() -> (SourceModuleArtifact, Vec<u8>, IrModule) {
-    let base = load(&[], &name("Init.Prelude"));
+    let base = load(&[], &name("Init.Notation"));
     let mut session = SourceModuleSession::from_lean_imports(
         base,
         KVMap::new(),
@@ -180,7 +249,7 @@ fn macro_inputs(code: &IrModule) -> SourceModuleDeferredMacroInputs {
 }
 
 fn assert_metadata(artifact: &SourceModuleArtifact, code: &IrModule) {
-    let expected: Vec<_> = ["twice", "makeValue", "scopedSucc"]
+    let mut expected: Vec<_> = ["twice", "makeValue", "scopedSucc"]
         .into_iter()
         .map(|kind| MacroEntry {
             key: name(&format!("Exported.{kind}")),
@@ -188,6 +257,21 @@ fn assert_metadata(artifact: &SourceModuleArtifact, code: &IrModule) {
             scope: None,
         })
         .collect();
+    expected.extend((1..=3).map(|index| MacroEntry {
+        key: name("Exported.ordered"),
+        declaration: owner_index("ordered", index),
+        scope: None,
+    }));
+    expected.push(MacroEntry {
+        key: name("Exported.ruleScoped"),
+        declaration: owner("ruleScoped"),
+        scope: Some(name("Exported")),
+    });
+    expected.push(MacroEntry {
+        key: name("Exported.makeRule"),
+        declaration: owner("makeRule"),
+        scope: None,
+    });
     let companions = artifact.companions.as_ref().unwrap();
     for bytes in [&artifact.bytes, &companions.server, &companions.private] {
         let blocks = OleanView::parse(bytes)
@@ -247,9 +331,17 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
         checked.completed_vm_usage.steps > 0,
         "physical imports must execute compiled macros"
     );
-    let expected: BTreeSet<_> = [owner("twice"), owner("makeValue"), owner("scopedSucc")]
-        .into_iter()
-        .collect();
+    let expected: BTreeSet<_> = [
+        owner("twice"),
+        owner("makeValue"),
+        owner("scopedSucc"),
+        owner_index("ordered", 2),
+        owner_index("ordered", 3),
+        owner("ruleScoped"),
+        owner("makeRule"),
+    ]
+    .into_iter()
+    .collect();
     assert_eq!(
         checked
             .attempts
@@ -269,14 +361,21 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
         .outcome
         .into_complete()
         .unwrap()
-        .expect("fresh imported macros prove both theorems");
-    for theorem in ["doubled", "scopedWorks"] {
+        .expect("fresh imported macros prove every consumer theorem");
+    for theorem in [
+        "doubled",
+        "registrationOrder",
+        "scopedWorks",
+        "scopedRuleWorks",
+    ] {
         assert!(matches!(
             checked.checked.engine.environment().find(&name(theorem)),
             Some(ConstantInfo::Thm(_))
         ));
     }
-    let evaluation = format!("{CONSUMER}\n#eval generated\n#eval (scopedNative! (20 : Nat))\n");
+    let evaluation = format!(
+        "{CONSUMER}\n#eval generated\n#eval (scopedNative! (20 : Nat))\n#eval generatedRule\n#eval (ruleScoped! (30 : Nat))\n"
+    );
     let executed = imported.execute_source_modules_with_deferred_imported_macros(
         &[SourceModuleInput {
             name: &consumer,
@@ -306,38 +405,36 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
         values,
         [
             Some(crate::ClosedVmValue::Scalar(12)),
-            Some(crate::ClosedVmValue::Scalar(21))
+            Some(crate::ClosedVmValue::Scalar(21)),
+            Some(crate::ClosedVmValue::Scalar(12)),
+            Some(crate::ClosedVmValue::Scalar(31)),
         ]
     );
-    let bad =
-        format!("{CONSUMER}\ntheorem falseResult : Eq (twiceNative! (6 : Nat)) 13 := Eq.refl 13\n");
-    let refused = imported.check_source_modules_with_deferred_imported_macros(
-        &[SourceModuleInput {
-            name: &consumer,
-            source: bad.as_bytes(),
-        }],
-        &consumer,
-        &KVMap::new(),
-        limits(),
-        macro_inputs(code),
-        None,
-    );
-    assert!(refused.states.is_none());
-    assert!(refused.outcome.into_complete().unwrap().is_err());
-    let unopened = CONSUMER.replace("open scoped Exported", "");
-    let refused = imported.check_source_modules_with_deferred_imported_macros(
-        &[SourceModuleInput {
-            name: &consumer,
-            source: unopened.as_bytes(),
-        }],
-        &consumer,
-        &KVMap::new(),
-        limits(),
-        macro_inputs(code),
-        None,
-    );
-    assert!(refused.states.is_none());
-    assert!(refused.outcome.into_complete().unwrap().is_err());
+    for source in [
+        format!("{CONSUMER}\ntheorem falseResult : Eq (twiceNative! (6 : Nat)) 13 := Eq.refl 13\n"),
+        format!(
+            "{CONSUMER}\ntheorem wrongOrder : Eq (orderedNative! (9 : Nat)) 10 := Eq.refl 10\n"
+        ),
+        CONSUMER.replace("open scoped Exported", ""),
+        UNOPENED_RULE.to_owned(),
+    ] {
+        let refused = imported.check_source_modules_with_deferred_imported_macros(
+            &[SourceModuleInput {
+                name: &consumer,
+                source: source.as_bytes(),
+            }],
+            &consumer,
+            &KVMap::new(),
+            limits(),
+            macro_inputs(code),
+            None,
+        );
+        assert!(refused.states.is_none(), "{source}\n{refused:?}");
+        assert!(
+            refused.outcome.into_complete().unwrap().is_err(),
+            "{source}"
+        );
+    }
     let mut exhausted = macro_inputs(code);
     exhausted.limits.dispatch.execution.vm.max_steps = 0;
     let stopped = imported.check_source_modules_with_deferred_imported_macros(
@@ -360,7 +457,50 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
 }
 
 #[test]
+fn source_macro_artifacts_refuse_quotation_without_the_source_kind_coercion() {
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let base = load(&[], &name("Init.Prelude"));
+            let engine = base.engine.clone();
+            let before = engine.logical_root(&KVMap::new());
+            let mut session = SourceModuleSession::from_lean_imports(
+                base,
+                KVMap::new(),
+                limits(),
+                SourceModuleCacheLimits::default(),
+            );
+            let module = name("PreludeOnlyQuotation");
+            let refused = session.compile(
+                &[SourceModuleInput {
+                    name: &module,
+                    source: PRELUDE_ONLY_QUOTATION.as_bytes(),
+                }],
+                &module,
+                OleanWriteBudget::default(),
+            );
+            assert!(
+                matches!(
+                    refused,
+                    Err(SourceModuleBuildError::Check(SourceModuleCheckError::Source { .. }))
+                        | Err(SourceModuleBuildError::Check(SourceModuleCheckError::Replay { .. }))
+                ),
+                "a quotation must elaborate its source kind conversion before publication: {refused:?}"
+            );
+            assert_eq!(session.retained_modules(), 0);
+            assert_eq!(session.retained_source_bytes(), 0);
+            assert_eq!(engine.logical_root(&KVMap::new()), before);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn source_macros_publish_checked_code_and_execute_after_physical_reimport() {
+    if notation_fixture().is_none() {
+        return;
+    }
     std::thread::Builder::new()
         .stack_size(STACK)
         .spawn(|| {
@@ -416,6 +556,9 @@ fn live_reference_executes_native_exported_macro_artifacts() {
     let Some(reference) = reference() else {
         return;
     };
+    if notation_fixture().is_none() {
+        return;
+    }
     std::thread::Builder::new()
         .stack_size(STACK)
         .spawn(move || {
@@ -443,6 +586,15 @@ fn live_reference_executes_native_exported_macro_artifacts() {
             .unwrap();
             std::fs::write(directory.join("Exported.ir"), ir).unwrap();
             std::fs::write(directory.join("NativeProvider.lean"), PROVIDER).unwrap();
+            // Check the original source as well as the emitted artifacts. A
+            // writer can otherwise emit working code for source Lean rejects.
+            run(&reference, &directory, "NativeProvider.lean", true);
+            std::fs::write(
+                directory.join("PreludeOnlyQuotation.lean"),
+                PRELUDE_ONLY_QUOTATION,
+            )
+            .unwrap();
+            run(&reference, &directory, "PreludeOnlyQuotation.lean", false);
             std::fs::write(directory.join("Consumer.lean"), CONSUMER).unwrap();
             run(&reference, &directory, "Consumer.lean", true);
             std::fs::write(
@@ -457,6 +609,14 @@ fn live_reference_executes_native_exported_macro_artifacts() {
             )
             .unwrap();
             run(&reference, &directory, "UnopenedConsumer.lean", false);
+            std::fs::write(directory.join("UnopenedRule.lean"), UNOPENED_RULE).unwrap();
+            run(&reference, &directory, "UnopenedRule.lean", false);
+            std::fs::write(
+                directory.join("WrongOrder.lean"),
+                format!("{CONSUMER}\ntheorem wrongOrder : Eq (orderedNative! (9 : Nat)) 10 := Eq.refl 10\n"),
+            )
+            .unwrap();
+            run(&reference, &directory, "WrongOrder.lean", false);
         })
         .unwrap()
         .join()

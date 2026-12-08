@@ -31,6 +31,7 @@ fn definition(rhs: Syntax) -> SourceMacroDefinition {
         key: name("SourceMacros.twice"),
         scope: None,
         uses_scalar_coercions: false,
+        uses_raw_coercions: false,
         rule: Arc::new(NotationRule {
             variables: vec![(vec![1], capture())],
             rhs,

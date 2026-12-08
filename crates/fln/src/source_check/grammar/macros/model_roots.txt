@@ -11,6 +11,10 @@ Lean.Macro.Context.quotContext
 Lean.Macro.Context.currMacroScope
 Lean.Macro.throwUnsupported
 ?Lean.Macro.throwUnsupported._redArg
+# Direct macro sugar constructs typed quotations and projects their raw Syntax.
+# These Prelude helpers are required even without an implicit CoeOut conversion.
+Lean.TSyntax.mk
+Lean.TSyntax.raw
 Lean.Syntax
 Lean.Syntax.node
 Lean.Syntax.atom

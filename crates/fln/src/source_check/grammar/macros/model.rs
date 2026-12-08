@@ -4,9 +4,10 @@
 //! independently decoded Init.Prelude fixtures. Regenerate and check with:
 //! `cargo run -p fln-olean --example source_macro_contracts -- --write`
 //! `cargo run -p fln-olean --example source_macro_contracts -- --check`.
-//! The conditional coercion model uses the exact Init.Coe + Init.Meta.Defs
-//! import closure; the extractor's `--write-coercions` / `--check-coercions`
-//! modes obtain those independent bytes from `FLN_REFERENCE_LIB`.
+//! The conditional scalar model uses the exact Init.Meta.Defs import closure;
+//! the raw-syntax model uses only Init.Notation. The extractor's
+//! `--write-coercions` / `--check-coercions` and `--write-raw-coercions` /
+//! `--check-raw-coercions` modes read independent bytes from `FLN_REFERENCE_LIB`.
 //! No comparison row installs or admits a declaration. A caller must supply
 //! the checked complete runtime import view: public source signatures do not
 //! expose every helper implementation and cannot prove this contract.
@@ -75,6 +76,11 @@ fn coercion_inventory() -> &'static [Expected] {
     INVENTORY.get_or_init(|| parse_inventory(include_str!("coercions_model.tsv")))
 }
 
+fn raw_coercion_inventory() -> &'static [Expected] {
+    static INVENTORY: OnceLock<Vec<Expected>> = OnceLock::new();
+    INVENTORY.get_or_init(|| parse_inventory(include_str!("raw_coercions_model.tsv")))
+}
+
 pub(super) fn contains(name: &Name) -> bool {
     inventory()
         .iter()
@@ -84,7 +90,23 @@ pub(super) fn contains(name: &Name) -> bool {
 pub(super) fn contains_coercion(name: &Name) -> bool {
     coercion_inventory()
         .iter()
+        .chain(raw_coercion_inventory())
         .any(|entry| entry.digest != "-" && &entry.name == name)
+}
+
+/// A value-dependent search bridge is trusted by its complete admitted
+/// declaration, never merely by a familiar global name.
+pub(super) fn is_pinned_coercion(environment: &Environment, name: &Name) -> bool {
+    coercion_inventory()
+        .iter()
+        .chain(raw_coercion_inventory())
+        .any(|expected| {
+            &expected.name == name
+                && expected.digest != "-"
+                && environment
+                    .entry(name)
+                    .is_some_and(|entry| entry.digest().to_hex() == expected.digest)
+        })
 }
 
 struct Meter {
@@ -128,6 +150,22 @@ pub(crate) fn validate_coercions(
         runtime_initializers,
         max_work,
         coercion_inventory(),
+    )
+}
+
+/// A standalone quoted rule selects the raw-syntax conversion supplied by
+/// Init.Notation. Its complete runtime contract does not require Meta.Defs'
+/// separate conversions between different typed syntax categories.
+pub(crate) fn validate_raw_coercions(
+    environment: &Environment,
+    runtime_initializers: &BTreeSet<Name>,
+    max_work: usize,
+) -> Result<usize, EngineExecutionError> {
+    validate_inventory(
+        environment,
+        runtime_initializers,
+        max_work,
+        raw_coercion_inventory(),
     )
 }
 

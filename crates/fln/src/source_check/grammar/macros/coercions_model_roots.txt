@@ -1,5 +1,8 @@
 # Scalar syntax conversions actually normalized by the source macro compiler.
-# Observe from the exact Init.Coe + Init.Meta.Defs import closure.
+# Observe from the exact Init.Coe + Init.Notation + Init.Meta.Defs import closure.
+Lean.instCoeOutTSyntaxSyntax
+instCoeTOfCoeDep
+instCoeT
 Lean.TSyntax.instCoeIdentTerm
 Lean.TSyntax.instCoeStrLitTerm
 Lean.TSyntax.instCoeNumLitTerm

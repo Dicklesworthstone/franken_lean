@@ -24,10 +24,14 @@ mod contracts;
 mod model;
 pub(crate) use model::validate as validate_model;
 pub(crate) use model::validate_coercions as validate_coercion_model;
+pub(crate) use model::validate_raw_coercions as validate_raw_coercion_model;
 mod selection;
 pub(super) use selection::validate as validate_selection;
 mod coercions;
 pub(super) use coercions::validate as validate_coercions;
+pub(super) use coercions::validate_kinds;
+mod raw_coercions;
+pub(super) use raw_coercions::validate as validate_raw;
 
 pub(super) fn validate_contracts(
     base: &Environment,
@@ -49,6 +53,8 @@ pub(crate) struct SourceMacroDefinition {
     /// The source compiler proved selected TSyntax conversions before erasing
     /// them. Their separate pinned execution model remains a publish gate.
     pub uses_scalar_coercions: bool,
+    /// A standalone macro_rules result selected the pinned raw conversion.
+    pub uses_raw_coercions: bool,
     pub rule: Arc<NotationRule>,
 }
 
@@ -88,6 +94,128 @@ fn name(text: &str) -> Name {
     Name::from_components(text.split('.'))
 }
 
+/// A single registration can use the scalar quotation producer only when its
+/// pattern adds no test beyond the outer syntax kind. The pin ignores keyword
+/// atoms, but checks nested nodes, literals and explicitly concrete capture
+/// kinds even when the source parser normally guarantees those shapes.
+pub(super) fn scalar_registration(
+    key: &Name,
+    rule: &NotationRule,
+) -> Result<Arc<NotationRule>, EngineExecutionError> {
+    if !rule.starts_registration || rule.fallbacks.iter().any(|case| !case.starts_registration) {
+        return Err(unsupported(
+            "an exported macro_rules registration with multiple clauses",
+        ));
+    }
+    if let Some(pattern) = &rule.pattern {
+        let Syntax::Node { kind, args, .. } = pattern else {
+            return Err(unsupported(
+                "an exported macro_rules pattern without a node kind",
+            ));
+        };
+        if kind != key || *kind == name("null") || args.len() > Limits::default().max_nodes {
+            return Err(unsupported(
+                "an exported macro_rules pattern without an owned node kind",
+            ));
+        }
+        let mut variables = Vec::new();
+        for (index, operand) in args.iter().enumerate() {
+            if matches!(operand, Syntax::Atom { .. }) {
+                continue;
+            }
+            let alternatives: &[Syntax] = match operand {
+                Syntax::Node { kind, args, .. } if *kind == name("choice") => args,
+                _ => std::slice::from_ref(operand),
+            };
+            let canonical = alternatives.first().ok_or_else(|| {
+                unsupported("an exported macro_rules pattern with an empty capture choice")
+            })?;
+            if alternatives.len() > Limits::default().max_nodes
+                || !alternatives.iter().all(|alternative| {
+                    matches!(alternative, Syntax::Node { kind, .. }
+                        if kind.leaf_view() == LeafView::Str("antiquot"))
+                })
+            {
+                return Err(unsupported(
+                    "an exported macro_rules pattern with nested or literal operands",
+                ));
+            }
+            let Syntax::Node { args, .. } = canonical else {
+                unreachable!("all capture alternatives were checked as nodes");
+            };
+            let [Syntax::Atom { val, .. }, escapes, binding, annotation] = args.as_slice() else {
+                return Err(unsupported(
+                    "an exported macro_rules pattern with a malformed capture",
+                ));
+            };
+            let empty = |syntax: &Syntax| {
+                matches!(syntax, Syntax::Node { kind, args, .. }
+                    if *kind == name("null") && args.is_empty())
+            };
+            if val != "$" || !empty(escapes) {
+                return Err(unsupported(
+                    "an exported macro_rules pattern with escaped captures",
+                ));
+            }
+            if !empty(annotation)
+                && (!matches!(annotation, Syntax::Node { kind, .. }
+                    if *kind == name("antiquotName"))
+                    || !alternatives.iter().all(|alternative| {
+                        alternative.kind().is_some_and(|kind| {
+                            kind.parent().leaf_view() == LeafView::Str("pseudo")
+                        })
+                    }))
+            {
+                return Err(unsupported(
+                    "an exported macro_rules pattern with a concrete capture kind guard",
+                ));
+            }
+            let variable = match binding {
+                Syntax::Ident { val, .. } if *val != name("_") => {
+                    // The pin binds TSyntax of every alternative's kind. The
+                    // scalar body compiler currently retains one category, so
+                    // a named choice cannot borrow that category's conversions.
+                    if alternatives.len() != 1 {
+                        return Err(unsupported(
+                            "an exported macro_rules capture with multiple syntax kinds",
+                        ));
+                    }
+                    fln_syntax::hygiene::add_macro_scope(
+                        &name("Lean.Elab.Command.elabMacro"),
+                        val,
+                        1,
+                    )
+                    .map_err(|_| {
+                        unsupported("an exported macro_rules capture with invalid hygiene")
+                    })?
+                }
+                Syntax::Ident { .. } => continue,
+                Syntax::Atom { val, .. } if val == "_" => continue,
+                _ => {
+                    return Err(unsupported(
+                        "an exported macro_rules pattern with an expression capture",
+                    ));
+                }
+            };
+            variables.push((vec![index], variable));
+        }
+        if variables != rule.variables {
+            return Err(unsupported(
+                "an exported macro_rules pattern with non-scalar or repeated capture paths",
+            ));
+        }
+    }
+    let mut normalized = rule.clone();
+    normalized.pattern = None;
+    // `cases()` retains older registrations on its first entry. The caller
+    // must bind every entry, in order, before discarding this separate chain.
+    normalized.fallbacks.clear();
+    Ok(Arc::new(normalized))
+}
+
+#[cfg(test)]
+mod registration_tests;
+
 /// Both logical construction and its dedicated IR lowering depend on these
 /// imported operations. Generated compiler names retain their logical owner
 /// here as well, so an absent `_redArg` header cannot hide a source override.
@@ -104,6 +232,8 @@ pub(crate) fn dependencies() -> BTreeSet<Name> {
         "Lean.Macro.Context.currMacroScope",
         "Lean.Macro.throwUnsupported",
         "Lean.Macro.throwUnsupported._redArg",
+        "Lean.TSyntax.mk",
+        "Lean.TSyntax.raw",
         "Lean.Syntax",
         "Lean.Syntax.node",
         "Lean.Syntax.atom",

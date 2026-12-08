@@ -253,6 +253,7 @@ fn source_macro_model_refuses_well_typed_counterfeit_helper_bodies() {
         for (label, result) in [
             ("Lean.Syntax.isOfKind", "Bool.false"),
             ("Lean.Syntax.getArg", "Lean.Syntax.missing"),
+            ("Lean.TSyntax.raw", "Lean.Syntax.missing"),
             ("Lean.SourceInfo.fromRef", "Lean.SourceInfo.none"),
             ("Lean.addMacroScope", "Lean.Name.anonymous"),
             ("Lean.Macro.Context.currMacroScope", "Nat.zero"),
@@ -315,6 +316,35 @@ fn source_macro_model_refuses_imported_helper_metadata_changes() {
         refused(&altered);
         let altered = noncomputable::register(environment, &helper).unwrap();
         refused(&altered);
+    });
+}
+
+#[test]
+fn source_macro_default_model_binds_direct_macro_raw_projection() {
+    with_fixture(|environment| {
+        // Direct `macro` uses Functor.map (@TSyntax.raw ...), independently of
+        // the CoeOut dictionary used by standalone macro_rules. The Prelude
+        // model must protect that projection before any raw-coercion model is
+        // requested, and without importing Notation's dictionary provider.
+        let helper = name("Lean.TSyntax.raw");
+        assert!(environment.contains(&helper));
+        assert!(!environment.contains(&name("Lean.instCoeOutTSyntaxSyntax")));
+        let work = validate(environment, &BTreeSet::new(), usize::MAX).unwrap();
+        let replaced = externs::register(
+            environment,
+            &helper,
+            vec![externs::ExternEntry::Standard {
+                backend: name("all"),
+                symbol: "changed_direct_macro_raw_projection".into(),
+            }],
+        )
+        .unwrap();
+        refused(&replaced);
+        assert!(matches!(
+            validate(environment, &BTreeSet::from([helper]), usize::MAX),
+            Err(EngineExecutionError::NotImplemented { .. })
+        ));
+        assert_eq!(validate(environment, &BTreeSet::new(), work).unwrap(), work);
     });
 }
 

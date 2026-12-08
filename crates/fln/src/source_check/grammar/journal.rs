@@ -238,16 +238,25 @@ fn decode_case(row: &Syntax) -> Result<NotationRule, EngineExecutionError> {
 }
 
 fn decode_macro(header: &Syntax) -> Result<super::SourceMacroDefinition, EngineExecutionError> {
-    let [module, declaration, key, scope, coercions, rule] = children(header, "moduleMacro")?
-    else {
-        return Err(malformed());
-    };
+    let (module, declaration, key, scope, coercions, raw, rule) =
+        match children(header, "moduleMacro")? {
+            [module, declaration, key, scope, coercions, raw, rule] => {
+                (module, declaration, key, scope, coercions, Some(raw), rule)
+            }
+            // Earlier scalar direct-macro journals did not have implicit raw
+            // results. Retain that exact meaning when replaying their six fields.
+            [module, declaration, key, scope, coercions, rule] => {
+                (module, declaration, key, scope, coercions, None, rule)
+            }
+            _ => return Err(malformed()),
+        };
     Ok(super::SourceMacroDefinition {
         module: as_name(module)?,
         declaration: as_name(declaration)?,
         key: as_name(key)?,
         scope: as_optional_name(scope)?,
         uses_scalar_coercions: as_bool(coercions)?,
+        uses_raw_coercions: raw.map(as_bool).transpose()?.unwrap_or(false),
         rule: Arc::new(decode_case(rule)?),
     })
 }
@@ -286,6 +295,7 @@ pub(super) fn publish_macros(
                 ident(&definition.key),
                 optional_name(definition.scope.as_ref()),
                 atom(definition.uses_scalar_coercions),
+                atom(definition.uses_raw_coercions),
                 rule,
             ],
         );

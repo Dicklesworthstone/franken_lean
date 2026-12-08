@@ -606,7 +606,6 @@ pub(in crate::source_check) fn supports_artifact_journal<'a>(
     let mut categories = Categories::default();
     let mut parser_owners = BTreeMap::new();
     let mut names = BTreeSet::new();
-    let mut macro_keys = BTreeSet::new();
     for (index, payload) in entries.into_iter().enumerate() {
         if index >= MAX_ROWS {
             return Err(limit("native grammar journal entries", MAX_ROWS));
@@ -649,7 +648,6 @@ pub(in crate::source_check) fn supports_artifact_journal<'a>(
                 if parser_owners.get(&definition.key) != Some(&definition.module)
                     || owner.as_ref() != Some(&definition.module)
                     || !names.insert(definition.declaration)
-                    || !macro_keys.insert(definition.key)
                 {
                     return Ok(false);
                 }
@@ -719,7 +717,6 @@ pub(in crate::source_check) fn artifact_export(
     let mut categories = Categories::default();
     let mut journal_owner: Option<Name> = None;
     let mut parser_owners = BTreeMap::new();
-    let mut macro_keys = BTreeSet::new();
     for (index, entry) in state.entries().enumerate() {
         let imported = index < base_len;
         if index == base_len {
@@ -825,7 +822,6 @@ pub(in crate::source_check) fn artifact_export(
                 if !module_phase
                     || journal_owner.as_ref() != Some(&definition.module)
                     || parser_owners.get(&definition.key) != Some(&definition.module)
-                    || !macro_keys.insert(definition.key.clone())
                     || (!imported && (!complete || &definition.module != module))
                 {
                     return Err(unsupported(

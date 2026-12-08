@@ -53,11 +53,13 @@ struct Compiler<'a> {
     bound: BTreeMap<Name, Value>,
     builtin: &'a dyn Fn(&Name) -> Option<MacroBuiltin>,
     coercions: BTreeSet<(Name, Name)>,
+    kind_literals: BTreeSet<Name>,
+    raw_results: BTreeSet<Name>,
     visited: usize,
 }
 
 mod coercions;
-pub(super) use coercions::scalar_macro_coercions;
+pub(super) use coercions::scalar_macro_coercion_requirements;
 
 fn item_category(item: &StxItem) -> Option<Name> {
     match item {
@@ -308,6 +310,8 @@ impl<'a> Compiler<'a> {
             bound: BTreeMap::new(),
             builtin,
             coercions: BTreeSet::new(),
+            kind_literals: BTreeSet::new(),
+            raw_results: BTreeSet::new(),
             visited: 0,
         }
     }
@@ -359,6 +363,12 @@ impl<'a> Compiler<'a> {
         {
             self.coercions.insert((actual.clone(), expected.clone()));
         }
+        if expected.is_none()
+            && !value.throws_unsupported
+            && let Some(category) = &value.category
+        {
+            self.raw_results.insert(category.clone());
+        }
         Ok(if value.throws_unsupported {
             Body {
                 template: Syntax::Missing,
@@ -370,6 +380,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn quote(&mut self, category: Name, contents: &Syntax) -> Result<Value, &'static str> {
+        self.kind_literals.insert(category.clone());
         let bound = &self.bound;
         let coercions = &mut self.coercions;
         let contents = coerce_declaration_names(contents, &mut 0, |name, _| {

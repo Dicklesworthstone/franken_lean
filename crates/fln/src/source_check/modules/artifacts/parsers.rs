@@ -109,6 +109,9 @@ pub(super) fn capture(
         data.own_macros
             .iter()
             .any(|definition| definition.uses_scalar_coercions),
+        data.own_macros
+            .iter()
+            .any(|definition| definition.uses_raw_coercions),
         meter,
     )?;
     let mut declarations = if data.own.declarations.is_empty() && data.own_categories.is_empty() {
@@ -313,6 +316,7 @@ fn reject_executable_overrides(
     producers: &BTreeSet<Name>,
     has_macros: bool,
     has_scalar_coercions: bool,
+    has_raw_coercions: bool,
     meter: &mut Meter,
 ) -> Result<(), SourceModuleCheckError> {
     if producers.is_empty() {
@@ -355,6 +359,15 @@ fn reject_executable_overrides(
     }
     if has_scalar_coercions {
         let work = crate::source_check::grammar::validate_source_macro_coercions_model(
+            environment,
+            runtime_initializers,
+            meter.limits.max_work.saturating_sub(meter.work),
+        )
+        .map_err(|cause| error(module, cause))?;
+        meter.work(work)?;
+    }
+    if has_raw_coercions {
+        let work = crate::source_check::grammar::validate_source_macro_raw_coercions_model(
             environment,
             runtime_initializers,
             meter.limits.max_work.saturating_sub(meter.work),

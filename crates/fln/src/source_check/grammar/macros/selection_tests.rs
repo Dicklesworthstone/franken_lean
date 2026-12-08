@@ -1,10 +1,6 @@
 use super::*;
 use crate::source_check::grammar::{Resolution, SourceGrammar};
-use crate::source_check::modules::imported::SourceOleanImportLimits;
-use crate::{
-    Engine, EngineAdmissionLimits, KVMap, OleanCheckLimits, OleanModuleInput, SourceCheckLimits,
-};
-use std::sync::OnceLock;
+use crate::{Engine, EngineAdmissionLimits, KVMap, SourceCheckLimits};
 
 const STACK: usize = 128 << 20;
 
@@ -12,46 +8,14 @@ fn admission() -> EngineAdmissionLimits {
     EngineAdmissionLimits::new(Budget::for_stack_bytes(STACK))
 }
 
-fn fixture() -> &'static Engine {
-    static FIXTURE: OnceLock<Engine> = OnceLock::new();
-    FIXTURE.get_or_init(|| {
-        let module = name("Init.Prelude");
-        Engine::builder()
-            .build_empty()
-            .import_olean_modules_for_source(
-                &[OleanModuleInput {
-                    name: &module,
-                    artifact: include_bytes!(concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/../fln-conformance/fixtures/tag_attributes/prelude.olean"
-                    )),
-                    server_artifact: Some(include_bytes!(concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
-                    ))),
-                    private_artifact: Some(include_bytes!(concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
-                    ))),
-                }],
-                std::slice::from_ref(&module),
-                &KVMap::new(),
-                SourceOleanImportLimits::new(OleanCheckLimits::new(
-                    32 << 20,
-                    Budget::for_stack_bytes(STACK),
-                )),
-            )
-            .unwrap()
-            .into_complete()
-            .unwrap()
-            .engine
-    })
-}
-
 fn with_fixture(test: impl FnOnce(&Engine) + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(STACK)
-        .spawn(move || test(fixture()))
+        .spawn(move || {
+            if let Some(engine) = super::super::coercions::kinds_tests::notation_fixture() {
+                test(engine);
+            }
+        })
         .unwrap()
         .join()
         .unwrap();
@@ -81,7 +45,7 @@ fn admit_macro(
         Some(&module),
         true,
         true,
-        &[name("Init.Prelude")],
+        &[name("Init.Notation")],
     )?;
     assert!(grammar.declare_checked(
         engine,

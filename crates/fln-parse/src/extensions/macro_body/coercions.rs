@@ -6,17 +6,54 @@
 
 use super::*;
 
-pub(in crate::extensions) fn scalar_macro_coercions(
+pub(in crate::extensions) fn scalar_macro_coercion_requirements(
     command: &Syntax,
     builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
-) -> Result<Vec<(Name, Name)>, &'static str> {
+) -> Result<ScalarMacroCoercions, &'static str> {
+    let mut compiler = Compiler::new(builtin);
+    if kind_is(command, &["Lean", "Parser", "Command", "macro_rules"]) {
+        let Some([_, _, _, _, _, alternatives]) = node_args(command) else {
+            return Err("a macro_rules command's shape");
+        };
+        let alternatives = node_args(alternatives)
+            .and_then(<[Syntax]>::first)
+            .and_then(null_args)
+            .ok_or("macro_rules alternatives")?;
+        for alternative in alternatives {
+            let Some([_, patterns, _, rhs]) = node_args(alternative) else {
+                return Err("a macro_rules alternative");
+            };
+            let pattern = null_args(patterns)
+                .and_then(|groups| match groups {
+                    [group] => null_args(group),
+                    _ => None,
+                })
+                .and_then(|patterns| match patterns {
+                    [pattern] => Some(pattern),
+                    _ => None,
+                })
+                .and_then(quotation_contents)
+                .map(|(_, pattern)| pattern)
+                .ok_or("a scalar macro_rules quotation pattern")?;
+            let Syntax::Node { args: children, .. } = pattern else {
+                return Err("a scalar macro_rules node pattern");
+            };
+            let variables = quotation::variables(children)?;
+            compiler.bound.clear();
+            for (path, variable) in variables {
+                let family = capture_kinds::pattern_kind(children, &path, &mut compiler.visited)?;
+                compiler.capture(&variable, family, pattern_category(children, &path))?;
+            }
+            compiler.finish(rhs, None)?;
+        }
+        return Ok(requirements(compiler));
+    }
     if !kind_is(command, &["Lean", "Parser", "Command", "macro"]) {
-        return Ok(Vec::new());
+        return Ok(requirements(compiler));
     }
     let Some([_, _, _, _, _, _, _, arguments, tail]) = node_args(command) else {
         return Err("a macro command's shape");
     };
-    let mut compiler = Compiler::new(builtin);
     for argument in null_args(arguments).ok_or("macro arguments")? {
         let Some([binder, item]) = node_args(argument) else {
             return Err("a macro argument");
@@ -33,9 +70,108 @@ pub(in crate::extensions) fn scalar_macro_coercions(
         return Err("a macro's tail");
     };
     let category = ident_name(category).ok_or("a macro category")?;
+    // elabMacro wraps every direct RHS in Functor.map (@TSyntax.raw `cat).
+    compiler.kind_literals.insert(category.clone());
     let rhs = node_args(rhs)
         .and_then(|rhs| rhs.first())
         .ok_or("a macro's right-hand side")?;
     compiler.finish(rhs, Some(&category))?;
-    Ok(compiler.coercions.into_iter().collect())
+    Ok(requirements(compiler))
+}
+
+fn requirements(compiler: Compiler<'_>) -> ScalarMacroCoercions {
+    ScalarMacroCoercions {
+        conversions: compiler.coercions.into_iter().collect(),
+        kind_literals: compiler.kind_literals.into_iter().collect(),
+        raw_results: compiler.raw_results.into_iter().collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn requirements(sources: &[&str]) -> ScalarMacroCoercions {
+        let mut grammar = FileGrammar::new(false, &[], Some(Name::from_components(["Coercions"])))
+            .unwrap()
+            .own_syntax_only();
+        for source in &sources[..sources.len() - 1] {
+            let parsed = with_grammar(&grammar.grammar(), || {
+                crate::parse_source_command(source.as_bytes())
+            })
+            .unwrap();
+            grammar.declare(parsed.syntax()).unwrap();
+        }
+        let parsed = with_grammar(&grammar.grammar(), || {
+            crate::parse_source_command(sources.last().unwrap().as_bytes())
+        })
+        .unwrap();
+        scalar_macro_coercion_requirements(parsed.syntax(), &|name| {
+            if *name == Name::from_components(["pure"]) {
+                Some(MacroBuiltin::Pure)
+            } else if *name == Name::from_components(["Lean", "Macro", "throwUnsupported"]) {
+                Some(MacroBuiltin::ThrowUnsupported)
+            } else {
+                None
+            }
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn macro_kind_coercions_follow_generated_quotation_sites() {
+        for source in [
+            "macro \"value!\" : term => `(7)",
+            "macro \"value!\" : term => Lean.Macro.throwUnsupported",
+            "macro \"value! \" x:term : term => pure x",
+        ] {
+            assert_eq!(
+                requirements(&[source]).kind_literals,
+                vec![Name::from_components(["term"])],
+                "{source}",
+            );
+        }
+        let syntax = "syntax (name := make) \"make! \" ident \" := \" term : command";
+        let result = requirements(&[
+            syntax,
+            "macro_rules | `(command| make! $n := $x) => `(abbrev $n:ident : Nat := $x)",
+        ]);
+        assert_eq!(
+            result.kind_literals,
+            vec![Name::from_components(["command"])]
+        );
+        assert!(result.conversions.is_empty());
+        assert_eq!(result.raw_results, vec![Name::from_components(["command"])]);
+        let result = requirements(&[
+            syntax,
+            "macro_rules | `(command| make! $n := $x) => Lean.Macro.throwUnsupported",
+        ]);
+        assert!(result.kind_literals.is_empty());
+        assert!(result.conversions.is_empty());
+        assert!(result.raw_results.is_empty());
+    }
+
+    #[test]
+    fn macro_rule_coercions_retain_rhs_alias_types_and_quote_categories() {
+        let result = requirements(&[
+            "syntax (name := capture) \"capture! \" ident : term",
+            "macro_rules | `(capture! $x) => do let y := x; `(Nat.succ $y)",
+        ]);
+        assert_eq!(
+            result.conversions,
+            vec![(
+                Name::from_components(["ident"]),
+                Name::from_components(["term"]),
+            )],
+        );
+        assert_eq!(result.kind_literals, vec![Name::from_components(["term"])]);
+        assert_eq!(result.raw_results, vec![Name::from_components(["term"])]);
+        let result = requirements(&[
+            "syntax (name := capture) \"capture! \" ident : term",
+            "macro_rules | `(capture! $x) => pure x",
+        ]);
+        assert!(result.kind_literals.is_empty());
+        assert!(result.conversions.is_empty());
+        assert_eq!(result.raw_results, vec![Name::from_components(["ident"])]);
+    }
 }

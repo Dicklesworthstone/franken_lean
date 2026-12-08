@@ -84,14 +84,33 @@ mod generated;
 pub(crate) use generated::{quoted_builtin_operand, with_parse_errors};
 mod local_rules;
 mod macro_body;
-/// Scalar coercions erased while normalizing a direct macro command. Callers
+/// Scalar coercions erased while normalizing a macro command. Callers
 /// exporting that program must bind these pairs to the actual source scope's
 /// selected coercion behavior, just as they bind its monadic operations.
 pub fn scalar_macro_coercions(
     command: &Syntax,
     builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
 ) -> Result<Vec<(Name, Name)>, &'static str> {
-    macro_body::scalar_macro_coercions(command, builtin)
+    Ok(scalar_macro_coercion_requirements(command, builtin)?.conversions)
+}
+
+/// Source-scope coercions used by the pin's scalar quotation expansion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScalarMacroCoercions {
+    pub conversions: Vec<(Name, Name)>,
+    /// Literal categories coerced from Name to SyntaxNodeKinds by generated
+    /// TSyntax.mk or TSyntax.raw applications. This includes zero-capture quotes.
+    pub kind_literals: Vec<Name>,
+    /// Final macro_rules values coerced from TSyntax to raw Syntax. Direct
+    /// macro declarations instead generate an explicit TSyntax.raw application.
+    pub raw_results: Vec<Name>,
+}
+
+pub fn scalar_macro_coercion_requirements(
+    command: &Syntax,
+    builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
+) -> Result<ScalarMacroCoercions, &'static str> {
+    macro_body::scalar_macro_coercion_requirements(command, builtin)
 }
 mod macro_rules;
 mod modules;
