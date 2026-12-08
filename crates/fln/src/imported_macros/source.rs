@@ -600,7 +600,7 @@ impl<'a> FileSession<'a> {
             | ScopeCommand::OpenRenaming { .. } => "open",
             ScopeCommand::Universe(_) => "universe",
             ScopeCommand::Include(_) => "include",
-            ScopeCommand::Omit(_) => "omit",
+            ScopeCommand::Omit(_) | ScopeCommand::OmitBinders(_) => "omit",
             ScopeCommand::Simp(_) | ScopeCommand::Instance(_) | ScopeCommand::Reducibility(_) => {
                 "attribute"
             }

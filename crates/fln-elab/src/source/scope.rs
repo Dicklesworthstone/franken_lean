@@ -196,6 +196,7 @@ pub enum ScopeError {
     InvalidName,
     Ambiguous(Name, Vec<Name>),
     UnknownVariable(Name),
+    UnmatchedOmitSelector(usize),
     OmittedVariable(Name),
     VariableSelectionLimit,
     RedundantVariableBinderUpdate,
@@ -223,6 +224,10 @@ impl std::fmt::Display for ScopeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidName => write!(f, "invalid scoped declaration name"),
+            Self::UnmatchedOmitSelector(index) => write!(
+                f,
+                "omit selector {index} did not match any variables in the current scope"
+            ),
             Self::UnknownVariable(name) => write!(
                 f,
                 "section variable `{}` has not been declared in the current scope",

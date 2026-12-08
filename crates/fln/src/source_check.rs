@@ -414,6 +414,21 @@ pub(crate) fn apply_control_command(
                 Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
             });
         }
+        ScopeCommand::OmitBinders(syntax) => {
+            let variables =
+                source_records::elaboration_outcome(fln_elab::source::scope::variables::omit(
+                    &syntax,
+                    engine.environment(),
+                    limits.kernel,
+                    scope,
+                ))
+                .map_err(|error| command_error(file, command, fln_parse::BytePos(offset), error))?;
+            scope.variables = match variables {
+                Outcome::Complete(variables) => variables,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+        }
         ScopeCommand::Variable(syntax) => {
             let variables =
                 source_records::elaboration_outcome(fln_elab::source::scope::variables::declare(
@@ -882,6 +897,7 @@ pub(crate) fn apply_module_control_command(
     if !matches!(
         control,
         ScopeCommand::Variable(_)
+            | ScopeCommand::OmitBinders(_)
             | ScopeCommand::InitQuot
             | ScopeCommand::Instance(_)
             | ScopeCommand::Reducibility(_)

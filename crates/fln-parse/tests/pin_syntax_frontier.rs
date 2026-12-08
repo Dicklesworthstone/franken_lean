@@ -168,7 +168,9 @@ fn scope_name(command: &ScopeCommand) -> &'static str {
         ScopeCommand::Export { .. } => "export",
         ScopeCommand::Universe(_) => "universe",
         ScopeCommand::Variable(_) => "variable",
-        ScopeCommand::Include(_) | ScopeCommand::Omit(_) => "include-omit",
+        ScopeCommand::Include(_) | ScopeCommand::Omit(_) | ScopeCommand::OmitBinders(_) => {
+            "include-omit"
+        }
         ScopeCommand::SetOption { .. } | ScopeCommand::SetOptionIn { .. } => "set_option",
         ScopeCommand::GuardMsgs { .. } => "guard_msgs",
         ScopeCommand::GrindPattern(_) => "grind_pattern",

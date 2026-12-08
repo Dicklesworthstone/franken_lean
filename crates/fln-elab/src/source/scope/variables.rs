@@ -421,6 +421,103 @@ pub fn declare(
     elaborate_command(syntax, env, kernel, scope, None)
 }
 
+/// Elaborate bracketed selectors in the current section, as in
+/// `BuiltinCommand.elabOmit`. A named binder selects by name alone. An
+/// anonymous binder matches the type of any section variable, including an
+/// ordinary explicit parameter. Each comparison gets its own metavariable state.
+pub fn omit(
+    syntax: &Syntax,
+    env: &Environment,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<SectionVariables, NatDefinitionElabError> {
+    enum Selector {
+        Name(Name),
+        Type(Expr),
+    }
+    let parts = expect_node(syntax, &parser_kind(&["Command", "omit"]), 2, "omit")?;
+    expect_atom(&parts[0], "omit", "omit keyword")?;
+    let entries = expect_null_args(&parts[1], "omit selectors")?;
+    if entries.len() > MAX_SECTION_VARIABLES {
+        return Err(error(ScopeError::VariableSelectionLimit));
+    }
+    // Re-elaborate the telescope under the opens and environment at the omit
+    // command. The stored capture identities link these locals to their
+    // original section binders.
+    let mut replay = scope.clone();
+    replay.variables = SectionVariables::default();
+    for (command, _) in &scope.variables.commands {
+        replay.variables =
+            elaborate_command(command, env, kernel, &replay, Some(&scope.variables))?;
+    }
+    let mut context = Context::scoped(env, kernel, &replay)?;
+    context.declare_levels(&Syntax::node(Name::from_components(["null"]), vec![]))?;
+    context.infer_level_params = true;
+    let mut selectors = Vec::with_capacity(entries.len());
+    for entry in entries {
+        context.tick()?;
+        let selector = if let Syntax::Ident { val, .. } = entry {
+            Selector::Name(val.clone())
+        } else {
+            let binder = variable_binder(entry)?;
+            if binder.style != BinderInfo::InstImplicit {
+                return Err(failure(SourceInferenceError::Scope));
+            }
+            if let [Syntax::Ident { val, .. }] = binder.names {
+                Selector::Name(val.clone())
+            } else {
+                let ty = binder
+                    .type_
+                    .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                let term = context.term(ty, None)?;
+                context.resolve_instances(true)?;
+                context.flush(true)?;
+                Selector::Type(context.instantiate(&term.value)?)
+            }
+        };
+        selectors.push(selector);
+    }
+
+    let mut used = vec![false; selectors.len()];
+    let mut result = scope.variables.clone();
+    for local in replay.variables.declared() {
+        for (i, selector) in selectors.iter().enumerate() {
+            context.tick()?;
+            let matched = match selector {
+                Selector::Name(name) => *name == local.user_name,
+                Selector::Type(ty) => {
+                    let mut trial = context.clone();
+                    let comparison = trial.coercion_eq(ty, &local.type_);
+                    context.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+                    match comparison {
+                        Ok(equal) => equal,
+                        Err(err) if operators::probe_says_no(&err) => false,
+                        Err(err) => return Err(err),
+                    }
+                }
+            };
+            if matched {
+                if !replay
+                    .variables
+                    .captures
+                    .iter()
+                    .any(|(_, id)| id == &local.id)
+                {
+                    return Err(error(ScopeError::UnknownVariable(local.user_name.clone())));
+                }
+                result.included.remove(&local.id);
+                result.omitted.insert(local.id.clone());
+                used[i] = true;
+                break;
+            }
+        }
+    }
+    if let Some(index) = used.iter().position(|matched| !matched) {
+        return Err(error(ScopeError::UnmatchedOmitSelector(index + 1)));
+    }
+    Ok(result)
+}
+
 /// [`declare`]'s elaboration. A capture template marks replay: the telescope
 /// need not be kernel-checked again, but each local must agree with the one
 /// [`declare`] checked. Reuse its quotation identities while drawing fresh

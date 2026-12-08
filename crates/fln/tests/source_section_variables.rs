@@ -670,6 +670,64 @@ end"#,
 }
 
 #[test]
+fn omit_instance_types_match_all_local_binders_and_restore_after_in() {
+    let e = checked(
+        &engine(),
+        r#"abbrev MyInhabited (A : Type) := Inhabited A
+section
+variable {A : Type} [instA1 : Inhabited A] [instA2 : Inhabited A] (x : A)
+variable (p : Prop) (h : p)
+include h
+omit h [MyInhabited A] in
+theorem minimal : x = x := by rfl
+theorem restored : x = x := by rfl
+omit [instA1 : IgnoredAnnotation] [instA2 : Nat]
+theorem named : x = x := by rfl
+end
+section
+variable (m n : Nat)
+include m n
+omit [Nat]
+theorem neither : True := True.intro
+end"#,
+    );
+    let names = |theorem| {
+        binders(&e, theorem)
+            .into_iter()
+            .map(|(n, _)| n.to_display_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names("minimal"), ["A", "x"]);
+    assert_eq!(names("restored"), ["A", "instA1", "instA2", "x", "p", "h"]);
+    assert_eq!(names("named"), ["A", "x", "p", "h"]);
+    assert!(names("neither").is_empty());
+}
+
+#[test]
+fn omit_instance_types_require_each_selector_to_match() {
+    let base = engine();
+    for (command, message) in [
+        ("omit [Bool]", "omit selector 1 did not match"),
+        ("omit [Nat] v", "omit selector 2 did not match"),
+        ("omit [missing : Nat]", "omit selector 1 did not match"),
+    ] {
+        let source = format!("variable (v : Nat)\n{command}");
+        let error = base
+            .check_source_files(&[source.as_bytes()], &KVMap::new(), limits())
+            .unwrap_err();
+        assert!(error.to_string().contains(message), "{source}: {error}");
+    }
+    assert!(
+        base.check_source_files(
+            &[b"variable (v : Nat)\nomit [UnknownType]"],
+            &KVMap::new(),
+            limits()
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn selections_reject_missing_variables_and_omitted_header_dependencies() {
     let base = engine();
     let before = base.logical_root(&KVMap::new());

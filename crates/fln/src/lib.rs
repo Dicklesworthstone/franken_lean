@@ -3754,6 +3754,7 @@ impl Engine {
                         | ScopeCommand::Variable(_)
                         | ScopeCommand::Include(_)
                         | ScopeCommand::Omit(_)
+                        | ScopeCommand::OmitBinders(_)
                         | ScopeCommand::Simp(_)
                         | ScopeCommand::Symm(_)
                         | ScopeCommand::GrindPattern(_)

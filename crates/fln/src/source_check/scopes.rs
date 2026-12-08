@@ -886,8 +886,8 @@ impl Scopes {
             ScopeCommand::OpenScoped(_) => {
                 return Err("scoped opening requires an environment transition".into());
             }
-            ScopeCommand::Variable(_) => {
-                return Err("variable commands require checked telescope elaboration".into());
+            ScopeCommand::Variable(_) | ScopeCommand::OmitBinders(_) => {
+                return Err("section binder commands require checked telescope elaboration".into());
             }
             ScopeCommand::Include(names) => self
                 .current
