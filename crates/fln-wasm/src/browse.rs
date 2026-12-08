@@ -549,7 +549,10 @@ pub struct CapsuleInspectionReport {
 /// `.flnpack` capsule for bounded browsing and dependency-slice inspection.
 ///
 /// Shares the exact decoding and verification path of
-/// [`crate::verify_flnpack_capsule`] so the verdict is guaranteed identical.
+/// [`crate::verify_flnpack_capsule`]. Browser indexing is also bounded by
+/// `budget.max_steps`; if indexing exhausts the step budget after checking,
+/// the report fails closed as `Verdict::Inconclusive` with no partial browser
+/// or binding (FL-INV-07).
 pub fn inspect_flnpack_capsule(
     bytes: &[u8],
     budget: VerificationBudget,
@@ -595,7 +598,7 @@ pub fn inspect_flnpack_capsule(
             };
             CapsuleInspectionReport {
                 verdict: final_verdict,
-                binding: Some(binding),
+                binding: None,
                 browser: None,
             }
         }
@@ -681,6 +684,7 @@ fn build_browser(
     // Index declarations in topological import order so defining modules
     // always precede downstream modules that carry compatible theorem or
     // erased-axiom repeats (even when the importer sorts earlier by name).
+    let mut elided_theorems: BTreeSet<Name> = BTreeSet::new();
     for module_idx in topological_module_indices(&decoded.modules) {
         let module = &decoded.modules[module_idx];
         for entry in &module.constants {
@@ -688,13 +692,20 @@ fn build_browser(
             let decl_name = wire_name_to_core(entry.name());
             let declaration = entry.declaration();
             let kind = DeclarationKind::from_checker(declaration.kind());
+            let is_elided = declaration.has_elided_theorem_body();
             if let Some(existing) = declarations.get(&decl_name) {
-                // Keep the original defining module; only upgrade if an
-                // earlier entry in a cyclic/malformed graph was an erased
-                // axiom stub and this entry carries a concrete non-axiom body.
-                if existing.kind != DeclarationKind::Axiom || kind == DeclarationKind::Axiom {
+                let upgrades_erased_axiom =
+                    existing.kind == DeclarationKind::Axiom && kind != DeclarationKind::Axiom;
+                let upgrades_elided_body =
+                    elided_theorems.contains(&decl_name) && declaration.body_value().is_some();
+                if !upgrades_erased_axiom && !upgrades_elided_body {
                     continue;
                 }
+            }
+            if is_elided {
+                elided_theorems.insert(decl_name.clone());
+            } else {
+                elided_theorems.remove(&decl_name);
             }
             let direct_dependencies =
                 collect_direct_dependencies(&decl_name, declaration, &mut remaining_work)?;
@@ -758,6 +769,13 @@ fn collect_direct_dependencies(
         for name in ind.mutual() {
             charge_work(remaining_work, 1)?;
             deps.insert(wire_name_to_core(name));
+        }
+        // An inductive type's soundness depends on its constructors' field
+        // types (and any axioms they mention), even when the type header
+        // itself does not syntactically reference the constructors.
+        for ctor in ind.constructors() {
+            charge_work(remaining_work, 1)?;
+            deps.insert(wire_name_to_core(ctor));
         }
     }
 

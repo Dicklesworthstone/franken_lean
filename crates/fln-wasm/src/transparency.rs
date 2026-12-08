@@ -194,6 +194,8 @@ pub enum TransparencyError {
     },
     /// Prior and current checkpoints came from different log origins.
     LogOriginMismatch { prior: String, current: String },
+    /// Checkpoint carried an empty or whitespace-only log origin identifier.
+    EmptyLogOrigin,
     /// Receipt claim did not match the locally verified capsule binding.
     CapsuleBindingMismatch { field: &'static str },
     /// Receipt claim pin/epoch did not match the Judge's pinned toolchain.
@@ -236,6 +238,7 @@ impl fmt::Display for TransparencyError {
             Self::LogOriginMismatch { prior, current } => {
                 write!(f, "log origin mismatch: prior={prior}, current={current}")
             }
+            Self::EmptyLogOrigin => write!(f, "checkpoint log_id must not be empty"),
             Self::CapsuleBindingMismatch { field } => {
                 write!(f, "receipt claim does not match capsule {field}")
             }
@@ -649,6 +652,9 @@ pub fn verify_receipt_attestation(
         });
     }
 
+    if attestation.checkpoint.log_id.trim().is_empty() {
+        return Err(TransparencyError::EmptyLogOrigin);
+    }
     if attestation.checkpoint.tree_size != attestation.inclusion.tree_size {
         return Err(TransparencyError::CheckpointSizeMismatch {
             checkpoint_size: attestation.checkpoint.tree_size,

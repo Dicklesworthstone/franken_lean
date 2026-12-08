@@ -738,7 +738,7 @@ fn rfc6962_inclusion_and_consistency_exhaustive_sizes_and_mutant_kills() {
         Err(TransparencyError::PinMismatch)
     );
 
-    let mut bad_origin_att = att;
+    let mut bad_origin_att = att.clone();
     bad_origin_att.prior_consistency = Some((
         LogCheckpoint {
             log_id: "different-log".to_owned(),
@@ -755,6 +755,14 @@ fn rfc6962_inclusion_and_consistency_exhaustive_sizes_and_mutant_kills() {
         verify_receipt_attestation(&bad_origin_att, &claim_a),
         Err(TransparencyError::LogOriginMismatch { .. })
     ));
+
+    // Blank/whitespace checkpoint log_id must be rejected.
+    let mut blank_origin_att = att;
+    blank_origin_att.checkpoint.log_id = "   ".to_owned();
+    assert_eq!(
+        verify_receipt_attestation(&blank_origin_att, &claim_a),
+        Err(TransparencyError::EmptyLogOrigin)
+    );
 }
 
 #[test]
@@ -865,6 +873,44 @@ fn oq12_package_manifest_two_seat_consensus_and_cache_guard_mutant_kills() {
         bad_pin.verify_bundle(&files),
         Err(PackageError::PinMismatch)
     );
+
+    // Mutant 9: CoreWasm lacking the WebAssembly v1 binary header fails InvalidAssetContent.
+    let fake_wasm = b"not-a-wasm-module";
+    let bad_wasm_manifest = PackageManifestV1::pinned(
+        1,
+        vec![
+            PackageAssetSpec::from_bytes("judge.wasm", PackageAssetRole::CoreWasm, fake_wasm),
+            PackageAssetSpec::from_bytes("worker.js", PackageAssetRole::WorkerScript, worker_bytes),
+            PackageAssetSpec::from_bytes("index.html", PackageAssetRole::UiShell, ui_bytes),
+        ],
+    );
+    let mut bad_wasm_files: BTreeMap<String, &[u8]> = BTreeMap::new();
+    bad_wasm_files.insert("judge.wasm".to_owned(), fake_wasm.as_slice());
+    bad_wasm_files.insert("worker.js".to_owned(), worker_bytes.as_slice());
+    bad_wasm_files.insert("index.html".to_owned(), ui_bytes.as_slice());
+    assert!(matches!(
+        bad_wasm_manifest.verify_bundle(&bad_wasm_files),
+        Err(PackageError::InvalidAssetContent { path, .. }) if path == "judge.wasm"
+    ));
+
+    // Mutant 10: empty required WorkerScript fails InvalidAssetContent.
+    let empty_worker = b"";
+    let empty_worker_manifest = PackageManifestV1::pinned(
+        1,
+        vec![
+            PackageAssetSpec::from_bytes("judge.wasm", PackageAssetRole::CoreWasm, wasm_bytes),
+            PackageAssetSpec::from_bytes("worker.js", PackageAssetRole::WorkerScript, empty_worker),
+            PackageAssetSpec::from_bytes("index.html", PackageAssetRole::UiShell, ui_bytes),
+        ],
+    );
+    let mut empty_worker_files: BTreeMap<String, &[u8]> = BTreeMap::new();
+    empty_worker_files.insert("judge.wasm".to_owned(), wasm_bytes.as_slice());
+    empty_worker_files.insert("worker.js".to_owned(), empty_worker.as_slice());
+    empty_worker_files.insert("index.html".to_owned(), ui_bytes.as_slice());
+    assert!(matches!(
+        empty_worker_manifest.verify_bundle(&empty_worker_files),
+        Err(PackageError::InvalidAssetContent { path, .. }) if path == "worker.js"
+    ));
 
     // Two-seat consensus mutant kills.
     let acc5 = Verdict::Accepted { declarations: 5 };
@@ -1012,6 +1058,14 @@ fn oq12_package_manifest_two_seat_consensus_and_cache_guard_mutant_kills() {
         guard.activate_verified_bundle(&drifted_v2),
         Err(CacheGenerationError::SameGenerationDigestDrift { generation: 2, .. })
     ));
+
+    // Generation 0 is reserved and refused.
+    let mut gen0_bundle = verified_v2;
+    gen0_bundle.generation = 0;
+    assert_eq!(
+        guard.activate_verified_bundle(&gen0_bundle),
+        Err(CacheGenerationError::InvalidGeneration)
+    );
 }
 
 #[test]
@@ -1127,4 +1181,146 @@ fn fln_wasm_judge_cli_browse_and_deps_wire_real_capsule_and_enforce_fl_inv_07() 
     assert_eq!(bad_combo.status.code(), Some(2));
     let bad_olean = run_cli(&["--olean", "--browse"], &[]);
     assert_eq!(bad_olean.status.code(), Some(2));
+    let dup_kind = run_cli(&["--browse", "--kind", "axiom", "--kind", "theorem"], &[]);
+    assert_eq!(dup_kind.status.code(), Some(2));
+
+    // --browse --kind axiom returns strictly the axiom declarations.
+    let axioms_out = run_cli(&["--browse", "--kind", "axiom"], &capsule);
+    assert_eq!(axioms_out.status.code(), Some(0));
+    let axioms_stdout = String::from_utf8(axioms_out.stdout).expect("utf8");
+    assert!(axioms_stdout.contains("\"total_matching\":1"));
+    assert!(axioms_stdout.contains("\"Base.P\""));
+}
+
+#[test]
+fn inductive_dependency_closure_traces_constructor_field_axioms() {
+    use BinderInfo::{Default, Implicit};
+
+    // axiom SecretAxiom : Type
+    // inductive Wrapper : Type | mk : SecretAxiom -> Wrapper
+    // def usesWrapper : Type := Wrapper
+    // Soundness check: `usesWrapper` mentions `Wrapper` (never `Wrapper.mk` or
+    // `SecretAxiom` syntactically), yet `dependency_closure("usesWrapper")`
+    // MUST reach `Wrapper -> Wrapper.mk -> SecretAxiom` and expose `SecretAxiom`
+    // in `axioms_in_slice`.
+    let secret = ConstantInfo::Axiom(AxiomVal {
+        base: ConstantVal {
+            name: n("Trust.SecretAxiom"),
+            level_params: vec![],
+            type_: Expr::sort(Level::one()),
+        },
+        is_unsafe: false,
+    });
+    let wrapper_name = n("Trust.Wrapper");
+    let mk_name = n("Trust.Wrapper.mk");
+    let secret_ty = || Expr::const_(n("Trust.SecretAxiom"), vec![]);
+    let wrapper_ty = || Expr::const_(wrapper_name.clone(), vec![]);
+    let motive = pi(
+        &[("t", Default, wrapper_ty())],
+        Expr::sort(Level::param(n("u"))),
+    );
+    let minor = pi(
+        &[("x", Default, secret_ty())],
+        Expr::app(b(1), Expr::app(Expr::const_(mk_name.clone(), vec![]), b(0))),
+    );
+    let constants = vec![
+        secret,
+        ConstantInfo::Induct(InductiveVal {
+            base: ConstantVal {
+                name: wrapper_name.clone(),
+                level_params: vec![],
+                type_: Expr::sort(Level::one()),
+            },
+            num_params: 0,
+            num_indices: 0,
+            all: vec![wrapper_name.clone()],
+            ctors: vec![mk_name.clone()],
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }),
+        ConstantInfo::Ctor(ConstructorVal {
+            base: ConstantVal {
+                name: mk_name.clone(),
+                level_params: vec![],
+                type_: pi(&[("x", Default, secret_ty())], wrapper_ty()),
+            },
+            induct: wrapper_name.clone(),
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }),
+        ConstantInfo::Rec(RecursorVal {
+            base: ConstantVal {
+                name: n("Trust.Wrapper.rec"),
+                level_params: vec![n("u")],
+                type_: pi(
+                    &[
+                        ("motive", Implicit, motive.clone()),
+                        ("mk", Default, minor.clone()),
+                        ("t", Default, wrapper_ty()),
+                    ],
+                    Expr::app(b(2), b(0)),
+                ),
+            },
+            all: vec![wrapper_name.clone()],
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![RecursorRule {
+                ctor: mk_name.clone(),
+                nfields: 1,
+                rhs: lam(
+                    &[
+                        ("motive", Default, motive),
+                        ("mk", Default, minor),
+                        ("x", Default, secret_ty()),
+                    ],
+                    Expr::app(b(1), b(0)),
+                ),
+            }],
+            k: false,
+            is_unsafe: false,
+        }),
+        ConstantInfo::Defn(DefinitionVal {
+            base: ConstantVal {
+                name: n("Trust.usesWrapper"),
+                level_params: vec![],
+                type_: Expr::sort(Level::one()),
+            },
+            value: wrapper_ty(),
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: vec![n("Trust.usesWrapper")],
+        }),
+    ];
+
+    let bytes = encode_module(&constants, &[], 2);
+    let mod_name = n("Trust");
+    let inputs = [OleanModuleInput {
+        name: &mod_name,
+        artifact: &bytes,
+        server_artifact: None,
+        private_artifact: None,
+    }];
+    let limits = CapsuleLimits::new(16 * 1024 * 1024, Budget::for_stack_bytes(2 * 1024 * 1024));
+    let capsule = match seal_olean_capsule(&inputs, &KVMap::new(), PINNED_EPOCH, limits)
+        .expect("seal trust capsule")
+    {
+        Outcome::Complete(sealed) => sealed.bytes,
+        other => panic!("expected Complete capsule, got {other:?}"),
+    };
+
+    let report = inspect_flnpack_capsule(&capsule, VerificationBudget::default());
+    assert_eq!(report.verdict, Verdict::Accepted { declarations: 5 });
+    let browser = report.browser.expect("browser");
+    let slice = browser
+        .dependency_closure(&n("Trust.usesWrapper"), 32, 8)
+        .expect("closure");
+    assert_eq!(slice.axioms_in_slice, vec![n("Trust.SecretAxiom")]);
+    assert!(slice.edges.contains(&(wrapper_name, mk_name.clone())));
+    assert!(slice.edges.contains(&(mk_name, n("Trust.SecretAxiom"))));
 }

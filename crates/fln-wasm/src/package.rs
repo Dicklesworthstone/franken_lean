@@ -122,6 +122,9 @@ pub struct PackageManifestV1 {
     pub assets: Vec<PackageAssetSpec>,
 }
 
+/// WebAssembly binary v1 magic + version header required for [`PackageAssetRole::CoreWasm`].
+pub const WASM_BINARY_HEADER: &[u8; 8] = b"\0asm\x01\x00\x00\x00";
+
 /// Fail-closed verification error for an offline Judge bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackageError {
@@ -133,6 +136,10 @@ pub enum PackageError {
     MissingRequiredRole(PackageAssetRole),
     MissingAsset(String),
     UnmanifestedAsset(String),
+    InvalidAssetContent {
+        path: String,
+        reason: &'static str,
+    },
     SizeMismatch {
         path: String,
         expected: u64,
@@ -158,6 +165,9 @@ impl fmt::Display for PackageError {
             }
             Self::MissingAsset(p) => write!(f, "missing manifested asset: {p}"),
             Self::UnmanifestedAsset(p) => write!(f, "unexpected unmanifested asset: {p}"),
+            Self::InvalidAssetContent { path, reason } => {
+                write!(f, "invalid content for asset {path}: {reason}")
+            }
             Self::SizeMismatch {
                 path,
                 expected,
@@ -293,6 +303,7 @@ impl PackageManifestV1 {
                     observed: observed_digest,
                 });
             }
+            validate_asset_content(spec.role, &spec.path, bytes)?;
             total_bytes = total_bytes.saturating_add(observed_len);
             update_len_prefixed(&mut closure_hasher, spec.role.as_str().as_bytes());
             update_len_prefixed(&mut closure_hasher, spec.path.as_bytes());
@@ -307,6 +318,33 @@ impl PackageManifestV1 {
             total_bytes,
         })
     }
+}
+
+fn validate_asset_content(
+    role: PackageAssetRole,
+    path: &str,
+    bytes: &[u8],
+) -> Result<(), PackageError> {
+    match role {
+        PackageAssetRole::CoreWasm => {
+            if !bytes.starts_with(WASM_BINARY_HEADER) {
+                return Err(PackageError::InvalidAssetContent {
+                    path: path.to_owned(),
+                    reason: "core-wasm asset must begin with WebAssembly v1 header (\\0asm\\x01\\x00\\x00\\x00)",
+                });
+            }
+        }
+        PackageAssetRole::WorkerScript | PackageAssetRole::UiShell => {
+            if bytes.is_empty() {
+                return Err(PackageError::InvalidAssetContent {
+                    path: path.to_owned(),
+                    reason: "required browser shell/worker asset must not be empty",
+                });
+            }
+        }
+        PackageAssetRole::FixtureBundle | PackageAssetRole::ServiceWorker => {}
+    }
+    Ok(())
 }
 
 fn is_safe_relative_asset_path(path: &str) -> bool {
@@ -621,6 +659,8 @@ pub struct CacheReplacementPlan {
 /// Errors from [`OfflineCacheGenerationGuard::activate_verified_bundle`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheGenerationError {
+    /// Generation 0 is reserved and cannot be activated.
+    InvalidGeneration,
     /// Refused rollback to a generation older than the active generation.
     RollbackRefused {
         active_generation: u64,
@@ -752,6 +792,9 @@ impl OfflineCacheGenerationGuard {
         &mut self,
         bundle: &VerifiedPackageBundle,
     ) -> Result<CacheReplacementPlan, CacheGenerationError> {
+        if bundle.generation == 0 {
+            return Err(CacheGenerationError::InvalidGeneration);
+        }
         if bundle.generation < self.active_generation {
             return Err(CacheGenerationError::RollbackRefused {
                 active_generation: self.active_generation,

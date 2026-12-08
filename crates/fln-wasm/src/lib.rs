@@ -38,7 +38,8 @@ pub use package::{
     CacheAuditDecision, CacheGenerationError, CacheReplacementPlan, ConsensusVerdict, EngineSeat,
     OfflineCacheGenerationGuard, PACKAGE_MANIFEST_VERSION, PackageAssetRole, PackageAssetSpec,
     PackageError, PackageManifestV1, SCHEMA_WASM_JUDGE_CONSENSUS, SCHEMA_WASM_JUDGE_PACKAGE,
-    UntrustedUiHint, VerifiedPackageBundle, package_asset_digest, reconcile_two_seat_verdicts,
+    UntrustedUiHint, VerifiedPackageBundle, WASM_BINARY_HEADER, package_asset_digest,
+    reconcile_two_seat_verdicts,
 };
 pub use transparency::{
     ConsistencyProof, InclusionProof, LogCheckpoint, MAX_MERKLE_PROOF_DEPTH, ReceiptAttestation,

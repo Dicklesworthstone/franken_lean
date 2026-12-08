@@ -18,9 +18,9 @@ use std::process::ExitCode;
 
 use fln_core::name::Name;
 use fln_wasm::{
-    BrowseError, BrowseQuery, DEFAULT_MAX_DEP_SLICE_DEPTH, DEFAULT_MAX_DEP_SLICE_NODES, PIN_COMMIT,
-    PIN_TAG, PINNED_EPOCH, SCHEMA_WASM_JUDGE_VERDICT, Verdict, VerificationBudget,
-    inspect_flnpack_capsule, verify_flnpack_capsule, verify_olean_parts,
+    BrowseError, BrowseQuery, DEFAULT_MAX_DEP_SLICE_DEPTH, DEFAULT_MAX_DEP_SLICE_NODES,
+    DeclarationKind, PIN_COMMIT, PIN_TAG, PINNED_EPOCH, SCHEMA_WASM_JUDGE_VERDICT, Verdict,
+    VerificationBudget, inspect_flnpack_capsule, verify_flnpack_capsule, verify_olean_parts,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,7 +53,41 @@ fn parse_lean_name(raw: &str, flag: &str) -> Result<Name, String> {
     if raw.is_empty() || raw.split('.').any(str::is_empty) {
         return Err(format!("invalid {flag} declaration/module name `{raw}`"));
     }
-    Ok(Name::from_components(raw.split('.')))
+    let mut name = Name::anonymous();
+    for part in raw.split('.') {
+        let is_canonical_num =
+            part == "0" || (!part.starts_with('0') && part.bytes().all(|b| b.is_ascii_digit()));
+        if is_canonical_num && let Ok(num) = part.parse::<u64>() {
+            name = Name::num(name, num);
+        } else {
+            name = Name::str(name, part);
+        }
+    }
+    Ok(name)
+}
+
+fn parse_declaration_kind(raw: &str) -> Result<DeclarationKind, String> {
+    match raw {
+        "axiom" => Ok(DeclarationKind::Axiom),
+        "theorem" => Ok(DeclarationKind::Theorem),
+        "opaque" => Ok(DeclarationKind::Opaque),
+        "definition" => Ok(DeclarationKind::Definition),
+        "inductive" => Ok(DeclarationKind::Inductive),
+        "constructor" => Ok(DeclarationKind::Constructor),
+        "recursor" => Ok(DeclarationKind::Recursor),
+        "quotient" => Ok(DeclarationKind::Quotient),
+        other => Err(format!(
+            "invalid --kind value `{other}` (expected axiom|theorem|opaque|definition|inductive|constructor|recursor|quotient)"
+        )),
+    }
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("{flag} may only be specified once"));
+    }
+    *slot = Some(value);
+    Ok(())
 }
 
 fn parse_args<I>(args: I) -> Result<Action, String>
@@ -68,6 +102,7 @@ where
     let mut page_size: Option<usize> = None;
     let mut module_filter: Option<Name> = None;
     let mut name_prefix: Option<String> = None;
+    let mut kind_filter: Option<DeclarationKind> = None;
     let mut max_nodes: Option<usize> = None;
     let mut max_depth: Option<usize> = None;
 
@@ -104,49 +139,59 @@ where
                 let raw = iter
                     .next()
                     .ok_or_else(|| "--offset requires a usize value".to_owned())?;
-                offset = Some(
-                    raw.parse::<usize>()
-                        .map_err(|_| format!("invalid --offset value `{raw}`"))?,
-                );
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --offset value `{raw}`"))?;
+                set_once(&mut offset, parsed, "--offset")?;
             }
             "--page-size" => {
                 let raw = iter
                     .next()
                     .ok_or_else(|| "--page-size requires a usize value".to_owned())?;
-                page_size = Some(
-                    raw.parse::<usize>()
-                        .map_err(|_| format!("invalid --page-size value `{raw}`"))?,
-                );
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --page-size value `{raw}`"))?;
+                set_once(&mut page_size, parsed, "--page-size")?;
             }
             "--module" => {
                 let raw = iter
                     .next()
                     .ok_or_else(|| "--module requires a module name".to_owned())?;
-                module_filter = Some(parse_lean_name(&raw, "--module")?);
+                set_once(
+                    &mut module_filter,
+                    parse_lean_name(&raw, "--module")?,
+                    "--module",
+                )?;
             }
             "--prefix" => {
                 let raw = iter
                     .next()
                     .ok_or_else(|| "--prefix requires a string value".to_owned())?;
-                name_prefix = Some(raw);
+                set_once(&mut name_prefix, raw, "--prefix")?;
+            }
+            "--kind" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--kind requires a declaration kind".to_owned())?;
+                set_once(&mut kind_filter, parse_declaration_kind(&raw)?, "--kind")?;
             }
             "--max-nodes" => {
                 let raw = iter
                     .next()
                     .ok_or_else(|| "--max-nodes requires a usize value".to_owned())?;
-                max_nodes = Some(
-                    raw.parse::<usize>()
-                        .map_err(|_| format!("invalid --max-nodes value `{raw}`"))?,
-                );
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-nodes value `{raw}`"))?;
+                set_once(&mut max_nodes, parsed, "--max-nodes")?;
             }
             "--max-depth" => {
                 let raw = iter
                     .next()
                     .ok_or_else(|| "--max-depth requires a usize value".to_owned())?;
-                max_depth = Some(
-                    raw.parse::<usize>()
-                        .map_err(|_| format!("invalid --max-depth value `{raw}`"))?,
-                );
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-depth value `{raw}`"))?;
+                set_once(&mut max_depth, parsed, "--max-depth")?;
             }
             "--max-declarations" => {
                 let raw = iter
@@ -181,10 +226,13 @@ where
     if want_browse && deps_root.is_some() {
         return Err("--browse and --deps are mutually exclusive".to_owned());
     }
-    let has_browse_opts =
-        offset.is_some() || page_size.is_some() || module_filter.is_some() || name_prefix.is_some();
+    let has_browse_opts = offset.is_some()
+        || page_size.is_some()
+        || module_filter.is_some()
+        || name_prefix.is_some()
+        || kind_filter.is_some();
     if has_browse_opts && !want_browse {
-        return Err("--offset/--page-size/--module/--prefix require --browse".to_owned());
+        return Err("--offset/--page-size/--module/--prefix/--kind require --browse".to_owned());
     }
     let has_deps_opts = max_nodes.is_some() || max_depth.is_some();
     if has_deps_opts && deps_root.is_none() {
@@ -201,7 +249,7 @@ where
             page_size: page_size.unwrap_or(50),
             module_filter,
             name_prefix,
-            kind_filter: None,
+            kind_filter,
         })
     } else if let Some(root) = deps_root {
         if resolved_mode == InputMode::Olean {
@@ -257,7 +305,7 @@ fn main() -> ExitCode {
         Action::Help => {
             let _ = writeln!(
                 io::stdout(),
-                "Usage: fln-wasm-judge [--flnpack | --olean] [--browse [--offset N] [--page-size N] [--module M] [--prefix P] | --deps DECL [--max-nodes N] [--max-depth N]] [--max-declarations N] [--max-payload-bytes N] [--max-steps N] < input"
+                "Usage: fln-wasm-judge [--flnpack | --olean] [--browse [--offset N] [--page-size N] [--module M] [--prefix P] [--kind K] | --deps DECL [--max-nodes N] [--max-depth N]] [--max-declarations N] [--max-payload-bytes N] [--max-steps N] < input"
             );
             ExitCode::SUCCESS
         }
