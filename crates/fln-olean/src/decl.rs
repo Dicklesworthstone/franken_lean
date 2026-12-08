@@ -105,6 +105,18 @@ pub enum DeclError {
         exported_kind: &'static str,
         private_kind: &'static str,
     },
+    /// A visible declaration disagrees with the private declaration it represents.
+    CompanionDeclarationMismatch {
+        name: Name,
+    },
+    /// A declaration has multiple bindings within a single visibility level.
+    DuplicateChainDeclaration {
+        name: Name,
+    },
+    /// A companion changed the module flag or the ordered imports.
+    CompanionImportsMismatch {
+        part: OleanChainPart,
+    },
     /// The three parts together exceed the caller's byte ceiling.
     ChainTooLarge {
         bytes: usize,
@@ -147,6 +159,21 @@ impl std::fmt::Display for DeclError {
                 f,
                 "companion {} does not carry the exported part's identity stamp, so these \
                  regions are not one module's chain",
+                part.label()
+            ),
+            DeclError::CompanionDeclarationMismatch { name } => write!(
+                f,
+                "the visible declaration {} disagrees with its private counterpart",
+                name.to_display_string()
+            ),
+            DeclError::DuplicateChainDeclaration { name } => write!(
+                f,
+                "duplicate declaration {} within a module part",
+                name.to_display_string()
+            ),
+            DeclError::CompanionImportsMismatch { part } => write!(
+                f,
+                "{} changes the exported module flag or imports",
                 part.label()
             ),
             DeclError::ChainTooLarge { bytes, limit } => write!(
@@ -1636,14 +1663,9 @@ pub fn chain_extra_const_names(
 /// space, walked, and `ModuleData`-decoded. The private array is then decoded
 /// and proven a superset.
 ///
-/// ONE DELIBERATE DIVERGENCE. The product door validates the SERVER part's
-/// declarations unless both arrays reuse the exact exported-region objects.
-/// This door always skips that pass: across all 2,431 chained modules of the
-/// pin, the server part's `constNames` is never different from the exported
-/// part's, and the arrays it points at live in the exported region. The server
-/// region is still walked and `ModuleData`-decoded here, so its object graph
-/// and root contract are checked. For a server carrying different declaration
-/// arrays, the product door's additional declaration validation still applies.
+/// Server declarations sharing the exported region's original arrays reuse its
+/// validation. Separately stored server declarations are checked against the
+/// same authoritative private array as the public declarations.
 pub fn decode_chain_constants_from_parts(
     exported: &[u8],
     server: &[u8],
@@ -1673,7 +1695,8 @@ pub fn decode_chain_constants_from_parts(
     let exported_view = OleanView::parse(exported)?;
     exported_view.shared_audit()?;
     exported_view.walk(budget)?;
-    if !exported_view.module_data(budget)?.is_module {
+    let module = exported_view.module_data(budget)?;
+    if !module.is_module {
         return Err(DeclError::NotAModuleChain);
     }
 
@@ -1688,7 +1711,10 @@ pub fn decode_chain_constants_from_parts(
             part: OleanChainPart::Server,
         });
     }
-    for view in [&server_view, &private_view] {
+    for (view, part) in [
+        (&server_view, OleanChainPart::Server),
+        (&private_view, OleanChainPart::Private),
+    ] {
         // The full-surface audit covers every object, including those no root
         // reaches, against the earlier parts' address ranges; the walk below
         // covers what is reachable and what it means.
@@ -1698,10 +1724,18 @@ pub fn decode_chain_constants_from_parts(
         // sound, but it is generic over the object graph and knows nothing of
         // the `ModuleData` contract. The root constructor shape, the imports
         // array and the extension block table are only checked here.
-        view.module_data(budget)?;
+        let companion = view.module_data(budget)?;
+        if module.is_module != companion.is_module || module.imports != companion.imports {
+            return Err(DeclError::CompanionImportsMismatch { part });
+        }
     }
 
-    decode_chain_constants_with_origin(&exported_view, &private_view, budget)
+    let chain = decode_chain_constants_with_origin(&exported_view, &private_view, budget)?;
+    if !server_view.reuses_module_constant_arrays(&exported_view)? {
+        let server = DeclDecoder::new(&server_view, budget).decode_module_constants()?;
+        verify_private_superset(&server, &chain.constants)?;
+    }
+    Ok(chain)
 }
 
 /// Which companion of a module-system chain a fault is attributed to.
@@ -1802,42 +1836,53 @@ pub fn decode_chain_constants_with_origin(
     })
 }
 
-/// Prove that `private` names every declaration `exported` names.
-///
-/// Split out from [`decode_chain_constants`] so a caller that has already
-/// decoded both arrays — as the module-system decode path does, to validate the
-/// exported part — can bind the containment law without decoding anything a
-/// second time. See [`decode_chain_constants`] for why the law matters.
+/// Check the visible declarations against the private declarations used for admission.
 pub fn verify_private_superset(exported: &[ConstantInfo], private: &[ConstantInfo]) -> DResult<()> {
-    let present: HashMap<&Name, &ConstantInfo> =
-        private.iter().map(|info| (info.name(), info)).collect();
+    let mut present = HashMap::with_capacity(private.len());
+    for info in private {
+        if present.insert(info.name(), info).is_some() {
+            return Err(DeclError::DuplicateChainDeclaration {
+                name: info.name().clone(),
+            });
+        }
+    }
+    let mut seen = HashSet::with_capacity(exported.len());
     for info in exported {
+        if !seen.insert(info.name()) {
+            return Err(DeclError::DuplicateChainDeclaration {
+                name: info.name().clone(),
+            });
+        }
         let Some(counterpart) = present.get(info.name()).copied() else {
             return Err(DeclError::PrivatePartIncomplete {
                 missing: info.name().clone(),
             });
         };
-        // Presence is not enough. The two parts routinely disagree about a
-        // shared declaration's KIND, and at the pin the disagreement runs one
-        // way: across 158,583 declarations named by both arrays, 84,590 are an
-        // `axiom` in the exported part and a real declaration in the private
-        // one — 60,640 theorems, 22,177 definitions, 1,773 opaques — and NOT
-        // ONE runs the other way. The exported part is the body-stripped view;
-        // the private part is where the bodies live.
-        //
-        // Taking the private array is therefore the strengthening direction,
-        // and this refuses the reverse. A private part that offered an axiom
-        // where the exported part had a body would hand the kernel a postulate
-        // in place of a definition, and the kernel would AGREE with it rather
-        // than check it — the difference between verification and agreement
-        // that `franken_lean-timy` turns on. Nothing else in this crate looks
-        // at kinds, so nothing else would notice.
-        if matches!(counterpart, ConstantInfo::Axiom(_)) && !matches!(info, ConstantInfo::Axiom(_))
-        {
-            return Err(DeclError::PrivatePartWeakensDeclaration {
+        // AddDecl.addDeclCore can erase a body from the exported view. Its
+        // replacement axiom copies the full ConstantVal and the safety flag.
+        // A partial definition is erased to a safe axiom at the pin.
+        let agrees = match (info, counterpart) {
+            (ConstantInfo::Axiom(ax), ConstantInfo::Thm(thm)) => {
+                !ax.is_unsafe && ax.base == thm.base
+            }
+            (ConstantInfo::Axiom(ax), ConstantInfo::Defn(def)) => {
+                ax.is_unsafe == (def.safety == DefinitionSafety::Unsafe) && ax.base == def.base
+            }
+            (ConstantInfo::Axiom(ax), ConstantInfo::Opaque(op)) => {
+                ax.is_unsafe == op.is_unsafe && ax.base == op.base
+            }
+            (_, ConstantInfo::Axiom(_)) if !matches!(info, ConstantInfo::Axiom(_)) => {
+                return Err(DeclError::PrivatePartWeakensDeclaration {
+                    name: info.name().clone(),
+                    exported_kind: info.kind_name(),
+                    private_kind: counterpart.kind_name(),
+                });
+            }
+            _ => info == counterpart,
+        };
+        if !agrees {
+            return Err(DeclError::CompanionDeclarationMismatch {
                 name: info.name().clone(),
-                exported_kind: info.kind_name(),
-                private_kind: counterpart.kind_name(),
             });
         }
     }
@@ -2239,6 +2284,101 @@ mod tests {
         let private = vec![demo_axiom("Demo.thing")];
         verify_private_superset(&exported, &private)
             .expect("an axiom on both sides is unchanged, not weakened");
+    }
+
+    #[test]
+    fn private_declaration_agreement_checks_the_full_visible_contract() {
+        let exported = demo_axiom("Demo.f");
+        let ConstantInfo::Axiom(ax) = &exported else {
+            unreachable!()
+        };
+        let mut def = DefinitionVal {
+            base: ax.base.clone(),
+            value: Expr::sort(Level::zero()),
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Partial,
+            all: vec![ax.base.name.clone()],
+        };
+        let agrees = |public: &ConstantInfo, private: &ConstantInfo| {
+            verify_private_superset(std::slice::from_ref(public), std::slice::from_ref(private))
+                .is_ok()
+        };
+        assert!(agrees(&exported, &ConstantInfo::Defn(def.clone())));
+        def.safety = DefinitionSafety::Unsafe;
+        assert!(!agrees(&exported, &ConstantInfo::Defn(def.clone())));
+        let unsafe_export = ConstantInfo::Axiom(AxiomVal {
+            is_unsafe: true,
+            ..ax.clone()
+        });
+        assert!(agrees(&unsafe_export, &ConstantInfo::Defn(def.clone())));
+        def.safety = DefinitionSafety::Safe;
+        let original = ConstantInfo::Defn(def.clone());
+        def.value = Expr::sort(Level::one());
+        assert!(!agrees(&original, &ConstantInfo::Defn(def.clone())));
+        assert!(agrees(&exported, &ConstantInfo::Defn(def.clone())));
+        def.base.type_ = Expr::sort(Level::one());
+        assert!(!agrees(&exported, &ConstantInfo::Defn(def.clone())));
+        def.base.type_ = ax.base.type_.clone();
+        def.base.level_params.push(Name::from_components(["u"]));
+        assert!(!agrees(&exported, &ConstantInfo::Defn(def)));
+        assert!(!agrees(
+            &exported,
+            &ConstantInfo::Quot(QuotVal {
+                base: ax.base.clone(),
+                kind: QuotKind::Lift,
+            })
+        ));
+        let duplicate = [exported.clone(), exported.clone()];
+        assert!(matches!(
+            verify_private_superset(&duplicate, &duplicate[..1]),
+            Err(DeclError::DuplicateChainDeclaration { .. })
+        ));
+        assert!(matches!(
+            verify_private_superset(&duplicate[..1], &duplicate),
+            Err(DeclError::DuplicateChainDeclaration { .. })
+        ));
+    }
+
+    #[test]
+    fn separately_encoded_server_declarations_are_checked_before_returning_a_chain() {
+        let part = |region, row: ConstantInfo| {
+            encode_module(
+                ModuleWriteInput {
+                    is_module: true,
+                    imports: &[],
+                    constants: &[row],
+                    extra_const_names: &[],
+                },
+                OleanWriteHeader {
+                    version: 2,
+                    flags: 1,
+                    lean_version: "4.32.0",
+                    githash: "0123456789abcdef0123456789abcdef01234567",
+                    base_addr: region,
+                },
+                WriteBudget::default(),
+            )
+            .unwrap()
+            .bytes
+        };
+        let name = "Demo.statement";
+        let theorem = demo_theorem(name);
+        let public = part(0x20000, demo_axiom(name));
+        let private = part(0x60000, theorem.clone());
+        let server = part(0x40000, theorem.clone());
+        assert!(
+            decode_chain_constants_from_parts(&public, &server, &private, ChainLimits::default())
+                .is_ok()
+        );
+        let ConstantInfo::Thm(mut different) = theorem else {
+            unreachable!()
+        };
+        different.value = Expr::sort(Level::one());
+        let server = part(0x40000, ConstantInfo::Thm(different));
+        assert!(matches!(
+            decode_chain_constants_from_parts(&public, &server, &private, ChainLimits::default()),
+            Err(DeclError::CompanionDeclarationMismatch { .. })
+        ));
     }
 
     /// The law is inert on the pin, and the reason is the direction of the

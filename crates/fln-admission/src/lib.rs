@@ -1020,25 +1020,6 @@ fn decode_olean_module_artifacts_with(
         }
     })?;
     require_companion_imports(&module, server_module, server_part)?;
-    // The pinned server part points its declaration arrays back into the
-    // exported region. Reuse that completed decode only when both arrays name
-    // the same immutable objects under an unambiguous dependency map. Equal
-    // names, counts or stored addresses alone are not a reuse proof.
-    if !server_view
-        .reuses_module_constant_arrays(&public_view)
-        .map_err(|error| OleanDecodeError::CompanionRegion {
-            part: server_part,
-            error,
-        })?
-    {
-        DeclDecoder::new(&server_view, limits.declarations)
-            .decode_module_constants()
-            .map_err(|error| OleanDecodeError::CompanionDeclaration {
-                part: server_part,
-                error,
-            })?;
-    }
-
     let private_part = OleanCompanionPart::Private;
     let private_view =
         OleanView::parse_with_dependencies(private_artifact, &[artifact, server_artifact])
@@ -1090,6 +1071,32 @@ fn decode_olean_module_artifacts_with(
             error,
         }
     })?;
+
+    drop(exported_constants);
+    // The pinned server part points its declaration arrays back into the
+    // exported region. Reuse that completed decode only when both arrays name
+    // the same immutable objects under an unambiguous dependency map. Equal
+    // names, counts or stored addresses alone are not a reuse proof.
+    if !server_view
+        .reuses_module_constant_arrays(&public_view)
+        .map_err(|error| OleanDecodeError::CompanionRegion {
+            part: server_part,
+            error,
+        })?
+    {
+        let server_constants = DeclDecoder::new(&server_view, limits.declarations)
+            .decode_module_constants()
+            .map_err(|error| OleanDecodeError::CompanionDeclaration {
+                part: server_part,
+                error,
+            })?;
+        verify_private_superset(&server_constants, &constants).map_err(|error| {
+            OleanDecodeError::CompanionDeclaration {
+                part: server_part,
+                error,
+            }
+        })?;
+    }
 
     Ok(DecodedOlean {
         header: public_view.header.clone(),
