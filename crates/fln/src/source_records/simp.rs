@@ -22,13 +22,13 @@ impl Engine {
         options: &KVMap,
         kernel: Budget,
     ) -> Result<Outcome<Self>, EngineExecutionError> {
-        let Declaration::Defn(definition) = declaration else {
+        let Some(name) = declared_name(declaration) else {
             return Ok(Outcome::Complete(self.clone()));
         };
         Ok(
             elaboration_outcome(source_simp::equations::freeze_definition(
                 self.environment(),
-                &definition.base.name,
+                name,
                 scope,
                 options,
                 kernel,

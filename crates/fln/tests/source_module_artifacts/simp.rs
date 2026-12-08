@@ -1159,12 +1159,12 @@ fn checked_equations_replay_across_fresh_module_sessions() {
 }
 
 #[test]
-fn nondefault_equation_policy_cannot_disappear_from_an_artifact() {
+fn definition_time_equation_options_survive_compilation_and_physical_import() {
     let initial = Engine::builder().build_empty();
     let module = name("Main");
     let files = [SourceModuleInput {
         name: &module,
-        source: b"prelude\ndef plain.{u} {A : Sort u} (x : A) : A := x",
+        source: b"prelude\ndef plain.{u} {A : Sort u} (x : A) : A := x\ntheorem keep (p : Prop) (h : p) : p := h\nopaque hidden.{u} {A : Sort u} (x : A) : A := x\naxiom unrelated : Prop",
     }];
     for (option, value) in [
         ("backward.eqns.nonrecursive", false),
@@ -1173,7 +1173,7 @@ fn nondefault_equation_policy_cannot_disappear_from_an_artifact() {
     ] {
         let mut options = KVMap::new();
         options.insert(name(option), fln::DataValue::OfBool(value));
-        let error = initial
+        let built = initial
             .compile_source_modules(
                 &files,
                 &module,
@@ -1181,13 +1181,27 @@ fn nondefault_equation_policy_cannot_disappear_from_an_artifact() {
                 limits(),
                 OleanWriteBudget::default(),
             )
-            .expect_err("the pinned persistent equation options must not be omitted");
-        assert!(
-            matches!(error,
-            SourceModuleBuildError::Check(SourceModuleCheckError::Extension { extension, .. })
-                if extension == simp::equations::journal_name()),
-            "{option}"
-        );
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let rows = metadata(&built.artifacts[0].bytes).equation_options;
+        assert_eq!(rows.len(), 3);
+        for decl in ["plain", "keep", "hidden"] {
+            let (_, saved) = rows.iter().find(|(n, _)| *n == name(decl)).unwrap();
+            assert_eq!(
+                saved.entries().into_iter().find(|(key, _)| *key == option),
+                Some((option, value))
+            );
+        }
+        let receipt = imported(&built);
+        let (mut restored, _) = simp::equations::export_options(
+            initial.environment(),
+            receipt.engine.environment(),
+            1 << 20,
+        )
+        .unwrap();
+        restored.sort_by(|a, b| a.0.quick_cmp(&b.0));
+        assert_eq!(restored, rows);
         assert!(initial.environment().is_empty());
     }
 }

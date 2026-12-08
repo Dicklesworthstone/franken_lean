@@ -228,6 +228,8 @@ pub struct SourceMetadataReport {
     /// `@[deprecated]` entries on this module's own declarations (the pin's `deprecatedAttr`),
     /// which name resolution reports from.
     pub deprecations: usize,
+    /// Number of definition-time equation option maps supplied by this module.
+    pub equation_options: usize,
     /// Unsupported scope, phase or proof forms; also named in `uninterpreted`.
     pub deferred_simps: usize,
     /// Validated named method-specification entries, retaining dormant scopes.
@@ -1232,6 +1234,7 @@ fn prepare_source_metadata_view<'artifact>(
             Name::from_components(metadata::COE_DECL_EXTENSION.split('.')),
             metadata::tagged_return_extension_name(),
             metadata::meta_extension_name(),
+            Name::from_components(metadata::EQUATION_OPTIONS_EXTENSION.split('.')),
         ])
         .collect();
     let mut blocks: Vec<_> = selected
@@ -1333,6 +1336,7 @@ fn prepare_source_metadata_view<'artifact>(
             app_unexpanders: 0,
             coercions: 0,
             deprecations: 0,
+            equation_options: 0,
             uninterpreted: Vec::new(),
         };
         let mut seen = BTreeSet::new();
@@ -1425,6 +1429,7 @@ fn prepare_source_metadata_view<'artifact>(
                     33 => report.coe_decls = entries.len(),
                     34 => report.tagged_returns = entries.len(),
                     35 => report.meta = entries.len(),
+                    36 => report.equation_options = entries.len(),
                     _ => {
                         return Err(SourceOleanImportError::Internal(
                             "unknown selected metadata kind",
@@ -1663,6 +1668,7 @@ impl Engine {
         )?;
         let mut coercions = decoded.coercions.into_iter();
         let mut deprecations = decoded.deprecations.into_iter();
+        let mut equation_options = decoded.equation_options.into_iter();
         let mut reducibility_scopes = reducibility::Scopes::new(
             &checked,
             &decoded.reducibility_extra,
@@ -1997,6 +2003,39 @@ impl Engine {
                             module: report.module.clone(),
                             declaration: row.declaration,
                             reason: "a coercion registration cannot be recorded",
+                        },
+                    })?;
+            }
+            if report.equation_options != 0 {
+                let rows: Vec<_> = equation_options
+                    .by_ref()
+                    .take(report.equation_options)
+                    .collect();
+                if rows.len() != report.equation_options {
+                    return Err(SourceOleanImportError::Internal(
+                        "missing equation option rows",
+                    ));
+                }
+                let mut owners = AttributeOwners::new(
+                    &checked.modules[index].decoded.constants,
+                    rows.len(),
+                    limits.check.max_declarations,
+                    limits.metadata.max_entries,
+                )?;
+                for (declaration, _) in &rows {
+                    cancelled!("source-olean/equation-option-owner");
+                    owners.validate(activation.environment(), &report.module, declaration)?;
+                }
+                activation = activation
+                    .register_equation_options(&rows)
+                    .map_err(|error| match error {
+                        fln_elab::source::scope::simp::SimpSetError::Limit => {
+                            SourceOleanImportError::Limit("saved equation options")
+                        }
+                        _ => SourceOleanImportError::Metadata {
+                            module: report.module.clone(),
+                            declaration: report.module.clone(),
+                            reason: "invalid saved equation options",
                         },
                     })?;
             }
@@ -2711,6 +2750,7 @@ impl Engine {
             || app_unexpanders.next().is_some()
             || coercions.next().is_some()
             || deprecations.next().is_some()
+            || equation_options.next().is_some()
             || reducibility.next().is_some()
             || reducibility_extra.next().is_some()
             || externs.next().is_some()
@@ -3073,6 +3113,10 @@ trait Registrar: Sized {
         self,
         rows: &[(Name, fln_elab::delaborator_tags::CoeFnInfo)],
     ) -> std::result::Result<Self, fln_elab::delaborator_tags::DelaboratorTagError>;
+    fn register_equation_options(
+        self,
+        rows: &[(Name, fln_core::options::EquationOptions)],
+    ) -> std::result::Result<Self, fln_elab::source::scope::simp::SimpSetError>;
     fn register_deprecations(
         self,
         entries: &[fln_elab::deprecations::Deprecation],
@@ -3228,6 +3272,12 @@ impl Registrar for instances::imported::ImportActivation {
         rows: &[(Name, fln_elab::delaborator_tags::CoeFnInfo)],
     ) -> std::result::Result<Self, fln_elab::delaborator_tags::DelaboratorTagError> {
         self.register_coercions(rows)
+    }
+    fn register_equation_options(
+        self,
+        rows: &[(Name, fln_core::options::EquationOptions)],
+    ) -> std::result::Result<Self, fln_elab::source::scope::simp::SimpSetError> {
+        self.register_equation_options(rows)
     }
     fn register_deprecations(
         self,
@@ -5367,6 +5417,12 @@ pub(super) mod tests {
             rows: &[(Name, fln_elab::delaborator_tags::CoeFnInfo)],
         ) -> std::result::Result<Self, fln_elab::delaborator_tags::DelaboratorTagError> {
             fln_elab::delaborator_tags::coercions::register(&self.0, rows).map(Sequential)
+        }
+        fn register_equation_options(
+            self,
+            rows: &[(Name, fln_core::options::EquationOptions)],
+        ) -> std::result::Result<Self, fln_elab::source::scope::simp::SimpSetError> {
+            fln_elab::source::scope::simp::equations::register_options(&self.0, rows).map(Sequential)
         }
         fn register_deprecations(
             self,
