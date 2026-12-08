@@ -16,8 +16,8 @@ use fln_hash::transparency::{
     CheckpointConsistencyVerdictV1, CheckpointVerifyError, KeyedBlake3WitnessRing,
     OfflineAuditError, SignedCheckpointV1, SplitViewDetectorV1, SplitViewEvidenceV1,
     TransparencyAuthorityV1, TransparencyLogV1, TransparencyStorageLimits, WitnessAlgorithmV1,
-    WitnessKeyRecordV1, WitnessRegistryV1, WitnessSignatureV1, WitnessVerifyError,
-    check_checkpoint_pair,
+    WitnessKeyRecordV1, WitnessRegistryError, WitnessRegistryV1, WitnessSignatureV1,
+    WitnessVerifyError, check_checkpoint_pair,
 };
 
 fn d(v: u8) -> Digest {
@@ -278,6 +278,20 @@ fn witness_rotation_revocation_threshold_and_algorithm_matrix() {
         })
     );
 
+    // Empty public material is refused on register_key and rotate_key.
+    assert_eq!(
+        registry.register_key(WitnessKeyRecordV1 {
+            witness_id: "witness-empty-pub".to_owned(),
+            key_id: d(0xf1),
+            algorithm: WitnessAlgorithmV1::KeyedBlake3MacV1,
+            public_material: Vec::new(),
+            valid_from_tree_size: 0,
+            revoked_at_tree_size: None,
+            superseded_by: None,
+        }),
+        Err(WitnessRegistryError::InvalidPublicMaterial)
+    );
+
     // Retroactive revocation at tree_size = 0 invalidates even historical cp3_old!
     registry
         .revoke_key("witness-alpha", w1_v1.key_id, 0)
@@ -374,4 +388,21 @@ fn offline_audit_bundle_end_to_end_and_tamper_refusal() {
         fresh_det.observe(&forked_cp3, None).map_err(|e| *e),
         Err(SplitViewEvidenceV1::SameSizeFork { tree_size: 3, .. })
     ));
+
+    // Failure-atomicity of verify_offline on SplitViewDetectorV1: a detector
+    // anchored at an incompatible size (e.g. size 2 with different root) must
+    // remain completely unchanged when verify_offline fails on split view!
+    let mut anchored_det = SplitViewDetectorV1::new();
+    let anchor2 =
+        SignedCheckpointV1::build("fln.audit.tlog", 2, Digest([0xab; 32]), Vec::new()).unwrap();
+    anchored_det.observe(&anchor2, None).unwrap();
+    assert!(matches!(
+        bundle.verify_offline(&registry, &ring, 2, Some(&mut anchored_det)),
+        Err(OfflineAuditError::SplitView(_))
+    ));
+    assert_eq!(
+        anchored_det.observed_sizes("fln.audit.tlog"),
+        vec![2],
+        "failed verify_offline must not mutate caller SplitViewDetectorV1"
+    );
 }

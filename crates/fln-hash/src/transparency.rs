@@ -53,6 +53,9 @@ pub const MAX_WITNESS_BLOB_BYTES: usize = 256;
 pub const MAX_CHECKPOINT_WITNESSES: usize = 64;
 
 const WAL_FRAME_MAGIC: [u8; 4] = *b"FLNT";
+/// Exact canonical byte length of one `TransparencyEntryV1` payload in a WAL frame:
+/// `log_index (8) + receipt_root (8+32) + epoch (16) + mode (1) + declaration_root (8+32) = 105`.
+const WAL_ENTRY_PAYLOAD_LEN: usize = 8 + (8 + 32) + 16 + 1 + (8 + 32);
 static CHECKPOINT_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Explicit non-authority marker carried by checkpoints and audit verdicts.
@@ -872,6 +875,7 @@ pub struct WitnessRegistryV1 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WitnessRegistryError {
     InvalidWitnessId,
+    InvalidPublicMaterial,
     DuplicateKey,
     KeyNotFound,
     InvalidRotationWindow,
@@ -926,6 +930,11 @@ impl WitnessRegistryV1 {
         if !is_valid_tlog_id(&record.witness_id) {
             return Err(WitnessRegistryError::InvalidWitnessId);
         }
+        if record.public_material.is_empty()
+            || record.public_material.len() > MAX_WITNESS_BLOB_BYTES
+        {
+            return Err(WitnessRegistryError::InvalidPublicMaterial);
+        }
         let key = (record.witness_id.clone(), record.key_id);
         if self.keys.contains_key(&key) {
             return Err(WitnessRegistryError::DuplicateKey);
@@ -947,6 +956,17 @@ impl WitnessRegistryV1 {
     ) -> Result<(), WitnessRegistryError> {
         if new_record.witness_id != witness_id {
             return Err(WitnessRegistryError::InvalidWitnessId);
+        }
+        if new_record.public_material.is_empty()
+            || new_record.public_material.len() > MAX_WITNESS_BLOB_BYTES
+        {
+            return Err(WitnessRegistryError::InvalidPublicMaterial);
+        }
+        if new_record
+            .revoked_at_tree_size
+            .is_some_and(|r| r <= effective_tree_size)
+        {
+            return Err(WitnessRegistryError::KeyAlreadyRevoked);
         }
         let old_key = (witness_id.to_owned(), old_key_id);
         let new_key = (new_record.witness_id.clone(), new_record.key_id);
@@ -1723,21 +1743,25 @@ impl TransparencyAuditBundleV1 {
         };
 
         if let Some(det) = detector {
+            // Stage detector updates on a clone so any split-view failure leaves
+            // the caller's detector completely unchanged (failure-atomic).
+            let mut staged = det.clone();
             if let Some((prev, cproof)) = &self.consistency {
-                let known = det.observed_sizes(&self.checkpoint.log_id);
+                let known = staged.observed_sizes(&self.checkpoint.log_id);
                 if known.is_empty() || known.contains(&prev.tree_size) {
-                    // Observe `prev` first so an empty detector records it and a
-                    // detector holding a conflicting anchor at `prev.tree_size`
-                    // immediately surfaces SameSizeFork.
-                    det.observe(prev, None)
+                    staged
+                        .observe(prev, None)
                         .map_err(OfflineAuditError::SplitView)?;
                 }
-                det.observe(&self.checkpoint, Some(cproof))
+                staged
+                    .observe(&self.checkpoint, Some(cproof))
                     .map_err(OfflineAuditError::SplitView)?;
             } else {
-                det.observe(&self.checkpoint, None)
+                staged
+                    .observe(&self.checkpoint, None)
                     .map_err(OfflineAuditError::SplitView)?;
             }
+            *det = staged;
         }
 
         Ok(OfflineAuditVerdictV1 {
@@ -1813,6 +1837,7 @@ impl TransparencyLogStoreV1 {
         let checkpoint_path = dir.join("checkpoint.bin");
 
         let mut truncated_tail_bytes = 0u64;
+        let mut wal_valid_len = 0u64;
         let mut prefix_roots: Vec<Digest> = Vec::new();
         prefix_roots.push(empty_tree_root());
 
@@ -1854,17 +1879,19 @@ impl TransparencyLogStoreV1 {
                         .try_into()
                         .expect("4-byte len"),
                 ) as usize;
-                let Some(frame_len) = 8usize
-                    .checked_add(payload_len)
-                    .and_then(|v| v.checked_add(32))
-                else {
+                // Every canonical TransparencyEntryV1 payload has fixed length
+                // `WAL_ENTRY_PAYLOAD_LEN`. Rejecting any other length prevents a
+                // 1-bit header flip from masquerading as a torn tail and truncating
+                // valid subsequent frames!
+                if payload_len != WAL_ENTRY_PAYLOAD_LEN {
                     return Outcome::Complete(Err(LogStoreError::CorruptFrame {
                         offset: offset as u64,
-                        reason: "WAL frame length overflow",
+                        reason: "invalid WAL entry payload length",
                     }));
-                };
+                }
+                let frame_len = 8 + WAL_ENTRY_PAYLOAD_LEN + 32;
                 if offset + frame_len > bytes.len() {
-                    // Torn tail frame at EOF (simulated power loss mid-write).
+                    // Genuine torn tail frame at EOF (strictly < 1 full frame).
                     truncated_tail_bytes = (bytes.len() - offset) as u64;
                     break;
                 }
@@ -1874,9 +1901,6 @@ impl TransparencyLogStoreV1 {
                     .try_into()
                     .expect("32-byte mac");
                 if !ct_eq_digest(expected_mac, Digest(stored_mac)) {
-                    // If this is strictly the final bytes (no further magic frame),
-                    // wait: a corrupted MAC in a complete-length frame is ALWAYS
-                    // corruption, never silently truncated!
                     return Outcome::Complete(Err(LogStoreError::CorruptFrame {
                         offset: offset as u64,
                         reason: "WAL frame integrity digest mismatch",
@@ -1919,17 +1943,7 @@ impl TransparencyLogStoreV1 {
                 }
                 offset += frame_len;
             }
-
-            if truncated_tail_bytes > 0 {
-                let valid_len = (bytes.len() as u64) - truncated_tail_bytes;
-                let file = match OpenOptions::new().write(true).open(&wal_path) {
-                    Ok(f) => f,
-                    Err(err) => return Outcome::Complete(Err(LogStoreError::Io(err.to_string()))),
-                };
-                if let Err(err) = file.set_len(valid_len).and_then(|()| file.sync_all()) {
-                    return Outcome::Complete(Err(LogStoreError::Io(err.to_string())));
-                }
-            }
+            wal_valid_len = (bytes.len() as u64) - truncated_tail_bytes;
         }
 
         let mut checkpoint_verified = false;
@@ -1963,6 +1977,23 @@ impl TransparencyLogStoreV1 {
                 return Outcome::Complete(Err(LogStoreError::Log(err)));
             }
             checkpoint_verified = true;
+        }
+
+        // Only truncate a torn WAL tail AFTER checkpoint verification and final
+        // cancellation check succeed, keeping failed recoveries non-destructive.
+        if truncated_tail_bytes > 0 {
+            if cancel() {
+                return Outcome::Inconclusive(Inconclusive::cancelled(
+                    "transparency log recovery before WAL tail truncation",
+                ));
+            }
+            let file = match OpenOptions::new().write(true).open(&wal_path) {
+                Ok(f) => f,
+                Err(err) => return Outcome::Complete(Err(LogStoreError::Io(err.to_string()))),
+            };
+            if let Err(err) = file.set_len(wal_valid_len).and_then(|()| file.sync_all()) {
+                return Outcome::Complete(Err(LogStoreError::Io(err.to_string())));
+            }
         }
 
         let report = LogRecoveryReportV1 {

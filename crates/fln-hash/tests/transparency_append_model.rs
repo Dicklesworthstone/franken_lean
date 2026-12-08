@@ -333,11 +333,11 @@ fn durable_store_recovers_clean_restart_torn_tail_and_refuses_midlog_corruption(
         assert_eq!(store.log().tree_size(), 5);
     }
 
-    // 2. Simulate crash mid-append: append a torn partial frame ("FLNT" + len=99 + 5 bytes).
+    // 2. Simulate crash mid-append: append a torn partial frame ("FLNT" + len=105 + 5 bytes).
     {
         let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
         f.write_all(b"FLNT").unwrap();
-        f.write_all(&99u32.to_le_bytes()).unwrap();
+        f.write_all(&105u32.to_le_bytes()).unwrap();
         f.write_all(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee]).unwrap();
         f.sync_all().unwrap();
     }
@@ -400,9 +400,39 @@ fn durable_store_recovers_clean_restart_torn_tail_and_refuses_midlog_corruption(
     }
     fs::write(&wal_path, &wal_before_garbage).unwrap();
 
-    // 3. Corrupted checkpoint root MUST fail closed (never silently accepted).
+    // 2c. A 1-bit flip in frame #0's payload_len header MUST fail closed as
+    //     CorruptFrame and MUST NOT masquerade as a torn tail and wipe the WAL!
+    {
+        let mut flipped_len = wal_before_garbage.clone();
+        let orig_size = flipped_len.len();
+        flipped_len[7] ^= 0x01; // mutates frame #0 payload_len from 105 -> 16_777_321
+        fs::write(&wal_path, &flipped_len).unwrap();
+        let res = TransparencyLogStoreV1::open_and_recover(
+            &log_dir,
+            "fln.durable.tlog",
+            TransparencyStorageLimits::default(),
+            &mut || false,
+        );
+        assert!(matches!(
+            res,
+            Outcome::Complete(Err(LogStoreError::CorruptFrame { offset: 0, .. }))
+        ));
+        assert_eq!(
+            fs::metadata(&wal_path).unwrap().len() as usize,
+            orig_size,
+            "corrupt payload_len must not truncate WAL on disk"
+        );
+    }
+    fs::write(&wal_path, &wal_before_garbage).unwrap();
+
+    // 3. Corrupted checkpoint root MUST fail closed AND must not destructively
+    //    truncate a torn WAL tail when recovery fails!
     let saved_cp = fs::read(&cp_path).unwrap();
     {
+        let mut wal_with_torn = wal_before_garbage.clone();
+        wal_with_torn.extend_from_slice(b"FL");
+        fs::write(&wal_path, &wal_with_torn).unwrap();
+
         let bad_cp =
             SignedCheckpointV1::build("fln.durable.tlog", 5, Digest([0xff; 32]), Vec::new())
                 .unwrap();
@@ -417,7 +447,13 @@ fn durable_store_recovers_clean_restart_torn_tail_and_refuses_midlog_corruption(
             res,
             Outcome::Complete(Err(LogStoreError::CheckpointRootMismatch))
         ));
+        assert_eq!(
+            fs::read(&wal_path).unwrap().len(),
+            wal_with_torn.len(),
+            "failed recovery must not destructively truncate WAL"
+        );
     }
+    fs::write(&wal_path, &wal_before_garbage).unwrap();
     fs::write(&cp_path, &saved_cp).unwrap();
 
     // 4. Mid-log WAL byte corruption MUST fail closed with CorruptFrame.
