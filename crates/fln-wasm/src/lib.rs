@@ -7,8 +7,9 @@
 //! `fln-checker`'s own `.olean` reader and verification seat.
 //!
 //! Resource exhaustion and checker deferrals always yield `Verdict::Inconclusive`
-//! (FL-INV-07) and are never promoted to acceptance or rejection. Browser shell
-//! packaging and full OQ-12 transparency-log verification remain tracked under
+//! (FL-INV-07) and are never promoted to acceptance or rejection.
+//! The offline browser package in `crates/fln-wasm/browser` runs this independent
+//! seat. Two-seat and transparency-log verification remain tracked under
 //! `fln-wasm-judge-browser-kvj` and `franken_lean-wasm-judge-packaging-contract-xte`.
 
 #![forbid(unsafe_code)]

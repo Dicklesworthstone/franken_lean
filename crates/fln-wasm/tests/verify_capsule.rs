@@ -1905,6 +1905,24 @@ process.exitCode = code;
         node_args.extend(vector.args.iter().copied());
         let wasm_out = run_command_with_stdin(JudgeRunner::Node, &node_args, &vector.input);
 
+        // The browser worker must return the same bytes under its restricted WASI host.
+        let browser_host = concat!(env!("CARGO_MANIFEST_DIR"), "/browser/worker-parity.cjs");
+        let mut worker_args = vec![browser_host, wasm_path_str];
+        worker_args.extend(vector.args.iter().copied());
+        let worker = run_command_with_stdin(JudgeRunner::Node, &worker_args, &vector.input);
+        assert_eq!(
+            worker.status.code(),
+            Some(vector.expected_exit),
+            "{}: worker failed: {}",
+            vector.label,
+            String::from_utf8_lossy(&worker.stderr)
+        );
+        assert_eq!(
+            worker.stdout, native_out.stdout,
+            "{}: worker JSON",
+            vector.label
+        );
+
         assert_eq!(
             wasm_out.status.code(),
             Some(vector.expected_exit),
