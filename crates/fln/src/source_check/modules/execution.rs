@@ -632,10 +632,10 @@ impl imported::SourceOleanImport {
             let mut public = public_imports.map(|engine| {
                 visibility::PublicWorld::new(module.name, engine, &mut meter, cancellation)
             });
-            let retain_evaluation_candidates = artifacts.is_none();
+            let capture_artifacts = artifacts.is_some();
             let mut physical_parsers = None;
             let execute = |session: Option<&mut FileSession<'_>>| {
-                if !retain_evaluation_candidates {
+                if capture_artifacts {
                     physical_parsers = session.as_deref().map(|session| session.parsers().clone());
                 }
                 // Binding and complete-journal validation precede even the
@@ -698,7 +698,11 @@ impl imported::SourceOleanImport {
                             observing.then_some(
                                 &mut report as &mut dyn FnMut(crate::SourceCommandObservation<'_>),
                             ),
-                            retain_evaluation_candidates,
+                            // Query candidates retain their checked engine and
+                            // FLBC in execution evidence only. Exporting their
+                            // metadata without their anonymous declarations
+                            // would poison a downstream module's journals.
+                            false,
                         )
                         .map_err(source_command_error)
                 }
