@@ -12088,9 +12088,20 @@ fn why_trusts_probe_order(
 fn decode_why_trusts_directories<'a>(
     target: &fln::Name,
     roots: impl IntoIterator<Item = &'a Path>,
+    artifact: Option<&Path>,
     max_bytes: usize,
 ) -> Result<Vec<DecodedTrustModule>, TrustSurfaceError> {
     const MAX_PROBE_CACHE: usize = 16;
+    let canonical = |path: &Path| {
+        path.canonicalize().map_err(|error| {
+            TrustSurfaceError::Read(BoundedReadFailure::Input {
+                subject: "trust-surface root",
+                detail: format!("cannot resolve {}: {error}", path.display()),
+            })
+        })
+    };
+    let artifact = artifact.map(canonical).transpose()?;
+    let mut indexed_artifact = None;
 
     let mut by_name = BTreeMap::new();
     for root in roots {
@@ -12109,8 +12120,23 @@ fn decode_why_trusts_directories<'a>(
                 ),
             }));
         }
-        for entry in index_olean_directory(root).map_err(TrustSurfaceError::Read)? {
+        // Resolve roots once so an explicitly selected artifact inside a root
+        // receives its full module name, even with relative command-line paths.
+        let root = canonical(root)?;
+        for entry in index_olean_directory(&root).map_err(TrustSurfaceError::Read)? {
             let name = entry.name.to_display_string();
+            if artifact.as_ref() == Some(&entry.public)
+                && let Some(previous) = indexed_artifact.replace(name.clone())
+                && previous != name
+            {
+                return Err(TrustSurfaceError::Read(BoundedReadFailure::Input {
+                    subject: "trust-surface root",
+                    detail: format!(
+                        "{} has conflicting module names {previous} and {name}",
+                        entry.public.display()
+                    ),
+                }));
+            }
             if by_name.insert(name.clone(), entry).is_some() {
                 return Err(TrustSurfaceError::DuplicateModule(name));
             }
@@ -12127,17 +12153,34 @@ fn decode_why_trusts_directories<'a>(
     let mut probe_cache: BTreeMap<String, DecodedTrustModule> = BTreeMap::new();
     let mut owner: Option<(String, DecodedTrustModule)> = None;
     let target_display = target.to_display_string();
-    for candidate in why_trusts_probe_order(&target_display, &by_name) {
+    // An explicit artifact anchors the import closure. Never substitute an
+    // unrelated root's module just because it defines the queried constant.
+    let candidates = match (artifact.as_deref(), indexed_artifact) {
+        (_, Some(indexed)) => vec![indexed],
+        (Some(path), None) => {
+            let raw = read_trust_artifact(path, &mut total_bytes, max_bytes)
+                .map_err(TrustSurfaceError::Read)?;
+            let name = raw.name.to_display_string();
+            if by_name.contains_key(&name) {
+                return Err(TrustSurfaceError::DuplicateModule(name));
+            }
+            owner = Some((name, decode_one_trust_module(&raw)?));
+            Vec::new()
+        }
+        (None, None) => why_trusts_probe_order(&target_display, &by_name),
+    };
+    for candidate in candidates {
         let entry = &by_name[&candidate];
         let raw = read_olean_module_bytes(entry, &mut total_bytes, max_bytes)
             .map_err(TrustSurfaceError::Read)?;
         let decoded = decode_one_trust_module(&raw)?;
-        let defines_target = decoded
-            .decoded
-            .constants
-            .iter()
-            .any(|info| info.name() == target);
-        if defines_target {
+        if artifact.is_some()
+            || decoded
+                .decoded
+                .constants
+                .iter()
+                .any(|info| info.name() == target)
+        {
             owner = Some((candidate, decoded));
             break;
         }
@@ -12224,14 +12267,20 @@ fn load_trust_modules(
             ),
         });
     }
-    let mut total = 0_usize;
-    let bytes = read_bounded_cumulative(path, &mut total, max_bytes, ".olean artifact")?;
+    let mut total = 0;
+    Ok(vec![read_trust_artifact(path, &mut total, max_bytes)?])
+}
+
+fn read_trust_artifact(
+    path: &Path,
+    total: &mut usize,
+    max_bytes: usize,
+) -> Result<NamedOleanBytes, BoundedReadFailure> {
+    let bytes = read_bounded_cumulative(path, total, max_bytes, ".olean artifact")?;
     let server_path = path.with_extension("olean.server");
-    let server_bytes =
-        read_optional_olean_companion_cumulative(&server_path, &mut total, max_bytes)?;
+    let server_bytes = read_optional_olean_companion_cumulative(&server_path, total, max_bytes)?;
     let private_path = path.with_extension("olean.private");
-    let private_bytes =
-        read_optional_olean_companion_cumulative(&private_path, &mut total, max_bytes)?;
+    let private_bytes = read_optional_olean_companion_cumulative(&private_path, total, max_bytes)?;
     let stem = path
         .file_stem()
         .and_then(std::ffi::OsStr::to_str)
@@ -12240,12 +12289,12 @@ fn load_trust_modules(
             detail: format!("module name from {} is not UTF-8", path.display()),
         })?;
     let name = fln::Name::from_components(stem.split('.'));
-    Ok(vec![NamedOleanBytes {
+    Ok(NamedOleanBytes {
         name,
         bytes,
         server_bytes,
         private_bytes,
-    }])
+    })
 }
 
 fn run_trust_surface_failure(error: &TrustSurfaceError, json: bool) -> MultiplexerOutput {
@@ -12413,10 +12462,15 @@ fn why_trusts(
                 detail: format!("refusing symlink {} ", path.display()),
             }));
         }
-        let decoded = if metadata.is_dir() || !roots.is_empty() {
+        let decoded = if metadata.is_dir() || metadata.is_file() && !roots.is_empty() {
             decode_why_trusts_directories(
                 &wanted,
-                std::iter::once(path).chain(roots.iter().map(PathBuf::as_path)),
+                metadata
+                    .is_dir()
+                    .then_some(path)
+                    .into_iter()
+                    .chain(roots.iter().map(PathBuf::as_path)),
+                metadata.is_file().then_some(path),
                 max_bytes,
             )?
         } else {
@@ -18153,7 +18207,7 @@ mod tests {
         CHECK_OLEAN_SCHEMA, FLBC_RUN_SCHEMA, ILEAN_INSPECT_SCHEMA, IR_INSPECT_SCHEMA,
         NamedOleanBytes, OLEAN_DIFF_SCHEMA, OLEAN_INSPECT_SCHEMA, OLEAN_REBUILD_SCHEMA,
         RECEIPT_SET_SCHEMA, SOURCE_RUN_KERNEL_STACK_BYTES, SOURCE_RUN_SCHEMA, SourcePresentation,
-        SourcePublication, SourceSidecarPublication, admission_error_disposition,
+        SourcePublication, SourceSidecarPublication, admission_error_disposition, audit_tcb,
         check_olean_bytes, check_olean_module_bytes, derive_lean_installation_paths,
         diff_olean_bytes, execute_flbc_bytes, execute_source_bytes,
         execute_source_bytes_with_publisher, execution_error_disposition, inspect_ilean_bytes,
@@ -18161,11 +18215,11 @@ mod tests {
         olean_write_error_disposition, parse_source_run, read_bounded_from,
         render_lean_source_commands, render_lean_source_module_commands, run, run_lean,
         run_lean_with_input, source_failure, source_import_relative_path,
-        verify_olean_rebuild_bytes,
+        verify_olean_rebuild_bytes, why_trusts,
     };
     use std::ffi::OsString;
     use std::io::Cursor;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     const PINNED_OLEAN: &[u8] =
         include_bytes!("../../../tribunal/fixtures/c3/Init.BinderNameHint.olean");
@@ -21641,6 +21695,67 @@ mod tests {
                 "{}",
                 output.stdout
             );
+        }
+        // A file anchors the closure even when a dependency root contains a
+        // different module which also defines the target. Only reachable
+        // module parts consume the shared byte budget.
+        let artifact = package.join("Mid.olean");
+        std::fs::write(toolchain.join("Unrelated.olean"), &mid_bytes).unwrap();
+        let explicit = query(&artifact, &toolchain, tight_limit);
+        assert_eq!(explicit.exit_code, 0, "{}", explicit.stderr);
+        assert_eq!(
+            explicit.stdout,
+            query(&package, &toolchain, tight_limit).stdout
+        );
+        assert_eq!(query(&artifact, &toolchain, tight_limit - 1).exit_code, 3);
+        let indexed = why_trusts(
+            "Base.P",
+            &artifact,
+            &[package.clone(), toolchain.clone()],
+            tight_limit,
+            16,
+            true,
+        );
+        assert_eq!(indexed.exit_code, 0, "{}", indexed.stderr);
+        assert!(indexed.stdout.contains(r#""module":"Base""#));
+        let isolated = unique_scratch_root("why-trusts-isolated").join("Isolated.olean");
+        std::fs::write(&isolated, empty_olean_fixture(&[])).unwrap();
+        let absent = query(&isolated, &toolchain, tight_limit);
+        assert_eq!(absent.exit_code, 1);
+        assert!(absent.stderr.contains("is not present in the supplied set"));
+        let conflicting = unique_scratch_root("why-trusts-conflicting-module");
+        std::fs::write(conflicting.join("Mid.olean"), &mid_bytes).unwrap();
+        let collision = query(&artifact, &conflicting, tight_limit);
+        assert_eq!(collision.exit_code, 1);
+        assert!(
+            collision
+                .stderr
+                .contains("module Mid appears more than once")
+        );
+        #[cfg(unix)]
+        {
+            let link = isolated.with_file_name("Linked.olean");
+            std::os::unix::fs::symlink(&artifact, &link).unwrap();
+            let linked = query(&link, &toolchain, tight_limit);
+            assert_eq!(linked.exit_code, 1);
+            assert!(linked.stderr.contains("refusing symlink"));
+            std::os::unix::fs::symlink(&artifact, isolated.with_extension("olean.server")).unwrap();
+            let linked = query(&isolated, &toolchain, tight_limit);
+            assert_eq!(linked.exit_code, 1);
+            assert!(linked.stderr.contains("refusing symlink"));
+        }
+        let parent = unique_scratch_root("why-trusts-overlapping-roots");
+        let nested = parent.join("Nested");
+        std::fs::create_dir(&nested).unwrap();
+        let file = nested.join("Mid.olean");
+        std::fs::write(&file, &mid_bytes).unwrap();
+        for roots in [
+            [parent.clone(), nested.clone()],
+            [nested.clone(), parent.clone()],
+        ] {
+            let ambiguous = why_trusts("Mid.Witness", &file, &roots, tight_limit, 16, true);
+            assert_eq!(ambiguous.exit_code, 1);
+            assert!(ambiguous.stderr.contains("conflicting module names"));
         }
         let short = query(&package, &toolchain, tight_limit - 1);
         assert_eq!(short.exit_code, 3, "{}", short.stderr);
