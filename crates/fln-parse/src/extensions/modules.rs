@@ -25,6 +25,22 @@ impl NativeSyntaxModule {
 }
 
 impl FileGrammar {
+    /// The current source module, independent of the modules that declared its parsers.
+    pub fn module_name(&self) -> Option<&Name> {
+        self.module.as_ref()
+    }
+
+    /// Exportable native declarations visible in this file, including earlier source
+    /// modules. Physical registrations and the grammar census have separate provenance.
+    pub fn native_parser_declarations(&self) -> impl Iterator<Item = &SyntaxDecl> {
+        self.declared
+            .iter()
+            .filter(|declaration| !self.local_declared.contains(&declaration.decl))
+            .chain(&self.native_imported)
+            .chain(self.native_scoped.values().flatten())
+            .map(Arc::as_ref)
+    }
+
     /// Capture only this file's global/scoped additions. Scope activation is
     /// lexical state and is deliberately not an exported registration.
     pub fn export_native(&self) -> Result<NativeSyntaxModule, &'static str> {

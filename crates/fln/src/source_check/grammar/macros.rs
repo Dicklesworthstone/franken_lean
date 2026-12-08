@@ -14,7 +14,7 @@ use fln_env::constants::{
 };
 use fln_hash::canon::Canonical;
 use fln_kernel::Declaration;
-use fln_parse::extensions::NotationRule;
+use fln_parse::extensions::{Descr, NotationRule, SyntaxDecl};
 use fln_syntax::source::SourceText;
 use fln_syntax::tree::{Preresolved, Syntax};
 use std::collections::BTreeSet;
@@ -47,6 +47,8 @@ pub(super) fn validate_contracts(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SourceMacroDefinition {
     pub module: Name,
+    /// The module that registered the target syntax, which may precede this producer.
+    pub key_module: Name,
     pub declaration: Name,
     pub key: Name,
     pub scope: Option<Name>,
@@ -56,6 +58,21 @@ pub(crate) struct SourceMacroDefinition {
     /// A standalone macro_rules result selected the pinned raw conversion.
     pub uses_raw_coercions: bool,
     pub rule: Arc<NotationRule>,
+}
+
+/// The source declaration itself must register the node used for dispatch.
+/// An abbreviation or a nested kind collected by ParserInfo has no such owner.
+pub(super) fn registration_key(declaration: &SyntaxDecl) -> bool {
+    declaration
+        .category
+        .as_ref()
+        .is_some_and(|category| !category.is_anonymous())
+        && match (&declaration.descr, declaration.leading) {
+            (Descr::Node { kind, .. }, true) | (Descr::TrailingNode { kind, .. }, false) => {
+                kind == &declaration.decl
+            }
+            _ => false,
+        }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -594,6 +611,7 @@ pub(crate) fn scalar_program(
     limits: Limits,
 ) -> Result<(Vec<Vec<ScalarGuard>>, Usage), EngineExecutionError> {
     if definition.module.is_anonymous()
+        || definition.key_module.is_anonymous()
         || definition.declaration.is_anonymous()
         || definition.key.is_anonymous()
         || definition.key == name("null")
@@ -613,6 +631,7 @@ pub(crate) fn scalar_program(
     for value in [&definition.module, &definition.declaration, &definition.key]
         .into_iter()
         .chain(definition.scope.iter())
+        .chain((definition.key_module != definition.module).then_some(&definition.key_module))
     {
         measure_name(value, &mut usage, limits)?;
     }

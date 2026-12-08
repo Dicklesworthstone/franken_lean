@@ -801,3 +801,75 @@ fn category_seeding_preserves_receipt_requirement_row_order_and_parser_conflicts
         "native/artifact shared-head conflicts are checked after source replay"
     );
 }
+
+#[test]
+fn rule_only_suffix_requires_a_registered_parser_from_the_claimed_predecessor() {
+    let key = parser("Syntax", "Syntax.probe", Descr::Symbol("probe!".into()));
+    let definition = candidate(base().environment(), &key, &BTreeSet::new());
+    let with_header = admit(base(), &[header(&definition)]);
+    let predecessor = record(with_header.environment(), &key, true);
+    let macro_rule = super::super::super::SourceMacroDefinition {
+        module: n("Extension"),
+        key_module: n("Syntax"),
+        declaration: n("Extension.expand"),
+        key: key.decl.clone(),
+        scope: None,
+        uses_scalar_coercions: false,
+        uses_raw_coercions: false,
+        rule: Arc::new(NotationRule {
+            variables: Vec::new(),
+            rhs: Syntax::Missing,
+            throws_unsupported: true,
+            prechecked: false,
+            pattern: None,
+            source: Some(Arc::from(&b""[..])),
+            starts_registration: true,
+            fallbacks: Vec::new(),
+        }),
+    };
+    let record_rule = |world: &Environment, rule| {
+        let marked = super::super::publish_module(
+            world,
+            &NativeSyntaxModule::default(),
+            &BTreeMap::new(),
+            true,
+            true,
+        )
+        .unwrap();
+        super::super::publish_macros(&marked, &[rule]).unwrap()
+    };
+    // A standalone record can carry a dependency for later binding, but
+    // even a kernel-checked parser header supplies no registration by itself.
+    let suffix = record_rule(with_header.environment(), macro_rule.clone());
+    assert!(supported(&suffix).unwrap());
+    let missing =
+        "a source macro artifact without its earlier registered parser and fresh owned producer";
+    let rejected = |base: &Environment, private: &Environment| {
+        assert!(matches!(
+            export(&n("Extension"), base, private, None),
+            Err(EngineExecutionError::NotImplemented { feature }) if feature == missing
+        ));
+    };
+    rejected(with_header.environment(), &suffix);
+    // The parser does exist, but its actual registration belongs to Syntax.
+    let mut wrong_owner = macro_rule.clone();
+    wrong_owner.key_module = n("OtherSyntax");
+    rejected(&predecessor, &record_rule(&predecessor, wrong_owner));
+    // An alias has the same ParserDescr header and a checked native row, but
+    // no registered node of its own to which this rule could attach.
+    let mut abbreviation = key.clone();
+    abbreviation.category = None;
+    abbreviation.descr = Descr::NodeWithAntiquot(
+        "probe".into(),
+        key.decl.clone(),
+        Box::new(Descr::Symbol("probe!".into())),
+    );
+    let alias_world = record(with_header.environment(), &abbreviation, true);
+    rejected(&alias_world, &record_rule(&alias_world, macro_rule.clone()));
+
+    let same_module = super::super::super::SourceMacroDefinition {
+        key_module: macro_rule.module.clone(),
+        ..macro_rule
+    };
+    assert!(!supported(&record_rule(with_header.environment(), same_module)).unwrap());
+}

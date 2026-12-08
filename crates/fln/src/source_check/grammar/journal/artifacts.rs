@@ -424,6 +424,27 @@ fn signature<'a>(
     Ok(base)
 }
 
+/// Imported syntax can be opaque in the public source world. The receipt
+/// binds its parser identity and module; compare the visible checked interface
+/// and any exposed body against the implementation used when parsing the rule.
+pub(in crate::source_check::grammar) fn bind_public_macro_key(
+    key: &SyntaxDecl,
+    private: &Environment,
+    public: &Environment,
+) -> Result<(), EngineExecutionError> {
+    let actual = signature(private, key)?;
+    if !super::super::macros::registration_key(key)
+        || signature(public, key)? != actual
+        || matches!(public.find(&key.decl), Some(ConstantInfo::Defn(visible))
+            if !matches!(private.find(&key.decl), Some(ConstantInfo::Defn(checked)) if checked == visible))
+    {
+        return Err(unsupported(
+            "a source macro registration key unavailable through public imports",
+        ));
+    }
+    Ok(())
+}
+
 fn root_is_valid(declaration: &SyntaxDecl) -> bool {
     if declaration.module.is_anonymous()
         || declaration.decl.is_anonymous()
@@ -604,7 +625,8 @@ pub(in crate::source_check) fn supports_artifact_journal<'a>(
     let mut owner = None;
     let mut own = NativeSyntaxModule::default();
     let mut categories = Categories::default();
-    let mut parser_owners = BTreeMap::new();
+    let mut registered_keys = BTreeSet::new();
+    let mut imported_keys = BTreeSet::new();
     let mut names = BTreeSet::new();
     for (index, payload) in entries.into_iter().enumerate() {
         if index >= MAX_ROWS {
@@ -641,16 +663,29 @@ pub(in crate::source_check) fn supports_artifact_journal<'a>(
                 if !names.insert(declaration.decl.clone()) {
                     return Ok(false);
                 }
-                parser_owners.insert(declaration.decl.clone(), declaration.module.clone());
+                if super::super::macros::registration_key(&declaration) {
+                    registered_keys.insert(declaration.decl.clone());
+                }
                 own.declarations.push(Arc::new(declaration));
             }
             Row::Macro(definition) if complete => {
-                if parser_owners.get(&definition.key) != Some(&definition.module)
-                    || owner.as_ref() != Some(&definition.module)
+                if owner
+                    .as_ref()
+                    .is_some_and(|owner| owner != &definition.module)
                     || !names.insert(definition.declaration)
                 {
                     return Ok(false);
                 }
+                if definition.key_module == definition.module {
+                    if !registered_keys.contains(&definition.key) {
+                        return Ok(false);
+                    }
+                } else {
+                    // A suffix contains no predecessor declarations. Actual capture
+                    // must bind this key to that exact earlier module and public view.
+                    imported_keys.insert(definition.key);
+                }
+                owner = Some(definition.module);
             }
             _ => return Ok(false),
         }
@@ -659,7 +694,7 @@ pub(in crate::source_check) fn supports_artifact_journal<'a>(
     // The independent scanner enforces the same description/category subset
     // and duplicate-name bounds used by actual module parser admission.
     super::super::export::parser_dependencies(&own)?;
-    Ok(seen && complete)
+    Ok(seen && complete && names.is_disjoint(&imported_keys))
 }
 
 /// Collect a module's exact checked parser records and its imported data closure.
@@ -809,7 +844,9 @@ pub(in crate::source_check) fn artifact_export(
                 if !result.all_meta_names.insert(declaration.decl.clone()) {
                     return Err(unsupported("duplicate source parser artifact declarations"));
                 }
-                parser_owners.insert(declaration.decl.clone(), declaration.module.clone());
+                if super::super::macros::registration_key(&declaration) {
+                    parser_owners.insert(declaration.decl.clone(), declaration.module.clone());
+                }
                 if imported {
                     result
                         .imported_descriptions
@@ -820,13 +857,28 @@ pub(in crate::source_check) fn artifact_export(
             }
             Row::Macro(definition) => {
                 if !module_phase
-                    || journal_owner.as_ref() != Some(&definition.module)
-                    || parser_owners.get(&definition.key) != Some(&definition.module)
-                    || (!imported && (!complete || &definition.module != module))
+                    || journal_owner
+                        .as_ref()
+                        .is_some_and(|owner| owner != &definition.module)
+                    || parser_owners.get(&definition.key) != Some(&definition.key_module)
+                    || (!imported
+                        && (!complete
+                            || &definition.module != module
+                            || base.contains(&definition.declaration)))
                 {
                     return Err(unsupported(
-                        "a source macro artifact without its earlier owned parser journal",
+                        "a source macro artifact without its earlier registered parser and fresh owned producer",
                     ));
+                }
+                journal_owner = Some(definition.module.clone());
+                if !imported && definition.key_module != definition.module {
+                    let key = result
+                        .imported_descriptions
+                        .get(&definition.key)
+                        .ok_or_else(malformed)?;
+                    if let Some(public) = public {
+                        bind_public_macro_key(key, private, public)?;
+                    }
                 }
                 if imported {
                     let usage = super::super::macros::validate_imported(

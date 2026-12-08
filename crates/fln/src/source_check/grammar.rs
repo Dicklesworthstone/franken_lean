@@ -700,7 +700,7 @@ impl SourceGrammar {
         let exported = self.module_descriptions(exported)?;
         if self.module_system {
             export::validate_module_parsers(environment, None, &exported)?;
-            self.validate_macros(environment, None, &exported)?;
+            self.validate_macros(environment, None)?;
             let published = journal::publish_module(
                 environment,
                 &exported,
@@ -736,7 +736,7 @@ impl SourceGrammar {
             return Err(Self::module_phase_refusal());
         }
         export::validate_module_parsers(private, Some(public), &exported)?;
-        self.validate_macros(private, Some(public), &exported)?;
+        self.validate_macros(private, Some(public))?;
         let published = journal::publish_module(
             public,
             &exported,
@@ -748,28 +748,42 @@ impl SourceGrammar {
     }
 
     /// The source journal may carry an executable template only alongside its
-    /// own checked parser and exact independently admitted producer. A single
+    /// checked parser and exact independently admitted producer. A single
     /// budget covers this file's complete batch of generated implementations.
     fn validate_macros(
         &self,
         private: &Environment,
         public: Option<&Environment>,
-        exported: &fln_parse::extensions::NativeSyntaxModule,
     ) -> Result<(), EngineExecutionError> {
-        let owners = exported
-            .declarations
-            .iter()
-            .map(|declaration| (&declaration.decl, &declaration.module))
+        if self.own_macros.is_empty() {
+            return Ok(());
+        }
+        let owners = self
+            .file
+            .native_parser_declarations()
+            .filter(|parser| macros::registration_key(parser))
+            .map(|parser| (&parser.decl, parser))
             .collect::<BTreeMap<_, _>>();
         let mut names = BTreeSet::new();
         let mut limits = MacroDeclarationLimits::default();
         for definition in &self.own_macros {
-            if owners.get(&definition.key).copied() != Some(&definition.module)
+            let Some(parser) = owners.get(&definition.key) else {
+                return Err(EngineExecutionError::UnexpectedPublication {
+                    detail: "an exported macro lost its registered parser",
+                });
+            };
+            if self.file.module_name() != Some(&definition.module)
+                || parser.module != definition.key_module
                 || !names.insert(&definition.declaration)
             {
                 return Err(EngineExecutionError::UnexpectedPublication {
-                    detail: "an exported macro lost its owned parser or unique producer",
+                    detail: "an exported macro lost its registered parser or unique producer",
                 });
+            }
+            if definition.key_module != definition.module
+                && let Some(public) = public
+            {
+                journal::artifacts::bind_public_macro_key(parser, private, public)?;
             }
             let usage = validate_source_macro(definition, private, public, limits)?;
             limits.max_nodes = limits.max_nodes.checked_sub(usage.work).ok_or(
@@ -1174,13 +1188,15 @@ impl SourceGrammar {
                 .file
                 .export_native_for_replay()
                 .map_err(Self::parser_data_error)?;
-            let parser = exported
-                .declarations
-                .iter()
-                .find(|parser| &parser.decl == key)
+            let parser = self.file.native_parser_declarations()
+                .find(|parser| &parser.decl == key && macros::registration_key(parser))
                 .ok_or(EngineExecutionError::NotImplemented {
-                    feature: "an exported macro_rules registration requires an earlier owned parser",
+                    feature: "an exported macro_rules registration requires a registered native parser",
                 })?;
+            let module = self
+                .file
+                .module_name()
+                .ok_or_else(Self::module_phase_refusal)?;
             let rule = exported
                 .rules
                 .get(key)
@@ -1200,7 +1216,8 @@ impl SourceGrammar {
             // The owner is chosen against the exact admitted predecessor in
             // admit_parser; this placeholder grants no publication authority.
             let mut proposed = SourceMacroDefinition {
-                module: parser.module.clone(),
+                module: module.clone(),
+                key_module: parser.module.clone(),
                 declaration: parser.decl.clone(),
                 key: key.clone(),
                 scope: rule_scope,

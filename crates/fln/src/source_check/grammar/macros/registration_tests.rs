@@ -74,6 +74,7 @@ fn scalar_rule_export_retains_concrete_guards_and_one_complete_registration() {
     );
     let definition = SourceMacroDefinition {
         module: name("ScalarRules"),
+        key_module: name("ScalarRules"),
         declaration: name("ScalarRules.macroOwner"),
         key,
         scope: None,

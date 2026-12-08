@@ -295,20 +295,57 @@ fn decode_macro_program(row: &Syntax) -> Result<NotationRule, EngineExecutionErr
 }
 
 fn decode_macro(header: &Syntax) -> Result<super::SourceMacroDefinition, EngineExecutionError> {
-    let (module, declaration, key, scope, coercions, raw, rule) =
-        match children(header, "moduleMacro")? {
-            [module, declaration, key, scope, coercions, raw, rule] => {
-                (module, declaration, key, scope, coercions, Some(raw), rule)
+    let fields = children(header, "moduleMacro")?;
+    let (module, declaration, key, scope, coercions, raw, rule, key_module) = match fields {
+        [
+            module,
+            declaration,
+            key,
+            scope,
+            coercions,
+            raw,
+            rule,
+            key_module,
+        ] => (
+            module,
+            declaration,
+            key,
+            scope,
+            coercions,
+            Some(raw),
+            rule,
+            Some(key_module),
+        ),
+        [module, declaration, key, scope, coercions, raw, rule] => (
+            module,
+            declaration,
+            key,
+            scope,
+            coercions,
+            Some(raw),
+            rule,
+            None,
+        ),
+        // Earlier direct registrations targeted syntax owned by the same module.
+        [module, declaration, key, scope, coercions, rule] => {
+            (module, declaration, key, scope, coercions, None, rule, None)
+        }
+        _ => return Err(malformed()),
+    };
+    let module = as_name(module)?;
+    let key_module = match key_module {
+        Some(value) => {
+            let owner = as_name(value)?;
+            if owner.is_anonymous() || owner == module {
+                return Err(malformed());
             }
-            // Earlier scalar direct-macro journals did not have implicit raw
-            // results. Retain that exact meaning when replaying their six fields.
-            [module, declaration, key, scope, coercions, rule] => {
-                (module, declaration, key, scope, coercions, None, rule)
-            }
-            _ => return Err(malformed()),
-        };
+            owner
+        }
+        None => module.clone(),
+    };
     Ok(super::SourceMacroDefinition {
-        module: as_name(module)?,
+        module,
+        key_module,
         declaration: as_name(declaration)?,
         key: as_name(key)?,
         scope: as_optional_name(scope)?,
@@ -343,18 +380,19 @@ pub(super) fn publish_macros(
     let mut payloads = Vec::new();
     for definition in definitions {
         let rule = encode_macro_program(&definition.rule)?;
-        let header = node(
-            "moduleMacro",
-            vec![
-                ident(&definition.module),
-                ident(&definition.declaration),
-                ident(&definition.key),
-                optional_name(definition.scope.as_ref()),
-                atom(definition.uses_scalar_coercions),
-                atom(definition.uses_raw_coercions),
-                rule,
-            ],
-        );
+        let mut fields = vec![
+            ident(&definition.module),
+            ident(&definition.declaration),
+            ident(&definition.key),
+            optional_name(definition.scope.as_ref()),
+            atom(definition.uses_scalar_coercions),
+            atom(definition.uses_raw_coercions),
+            rule,
+        ];
+        if definition.key_module != definition.module {
+            fields.push(ident(&definition.key_module));
+        }
+        let header = node("moduleMacro", fields);
         let payload = encode(header, &[], &[])?;
         bytes = bytes
             .checked_add(payload.len())
@@ -628,6 +666,8 @@ pub(super) fn load_with_meta(
     }
     let mut total = 0usize;
     let mut parser_owners = BTreeMap::new();
+    let mut segment_owner = None;
+    let mut module_marker = false;
     let mut macro_limits = super::MacroDeclarationLimits::default();
     for entry in state.entries() {
         let payload = entry.payload.as_ref();
@@ -659,6 +699,8 @@ pub(super) fn load_with_meta(
                 [local_meta, complete] => (as_bool(local_meta)?, Some(as_bool(complete)?)),
                 _ => return Err(malformed()),
             };
+            module_marker = local_meta;
+            segment_owner = None;
             if complete.is_some() && !local_meta {
                 return Err(malformed());
             }
@@ -684,11 +726,16 @@ pub(super) fn load_with_meta(
                 return Err(malformed());
             }
             let definition = decode_macro(&trees.header)?;
-            if parser_owners.get(&definition.key) != Some(&definition.module)
+            if parser_owners.get(&definition.key) != Some(&definition.key_module)
+                || segment_owner
+                    .as_ref()
+                    .is_some_and(|owner| owner != &definition.module)
+                || (definition.module != definition.key_module && !module_marker)
                 || !meta_parsers.insert(definition.declaration.clone())
             {
                 return Err(malformed());
             }
+            segment_owner = Some(definition.module.clone());
             let usage = super::macros::validate_imported(&definition, environment, macro_limits)?;
             macro_limits.max_nodes = macro_limits
                 .max_nodes
@@ -830,11 +877,15 @@ pub(super) fn load_with_meta(
                 {
                     return Err(malformed());
                 }
-                if parser_owners
-                    .insert(declaration.decl.clone(), declaration.module.clone())
-                    .is_some()
+                if segment_owner
+                    .as_ref()
+                    .is_some_and(|owner| owner != &declaration.module)
                 {
                     return Err(malformed());
+                }
+                segment_owner = Some(declaration.module.clone());
+                if super::macros::registration_key(declaration) {
+                    parser_owners.insert(declaration.decl.clone(), declaration.module.clone());
                 }
             }
         }
@@ -1173,6 +1224,7 @@ mod tests {
             ],
         );
         let restored = decode_macro(&legacy_header).unwrap();
+        assert_eq!(restored.key_module, restored.module);
         assert!(!restored.uses_raw_coercions);
         assert_eq!(*restored.rule, head);
         assert!(decode_macro_program(&node("macroProgram", vec![legacy.clone(), legacy])).is_err());

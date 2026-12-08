@@ -28,6 +28,7 @@ fn variable() -> Syntax {
 fn definition(rhs: Syntax) -> SourceMacroDefinition {
     SourceMacroDefinition {
         module: name("SourceMacros"),
+        key_module: name("SourceMacros"),
         declaration: name("SourceMacros.twiceMacro"),
         key: name("SourceMacros.twice"),
         scope: None,
@@ -74,6 +75,7 @@ fn patterned_definition(parser: &str, registration: &str) -> SourceMacroDefiniti
     }
     SourceMacroDefinition {
         module: name("SourceMacros"),
+        key_module: name("SourceMacros"),
         declaration: name("SourceMacros.chooseMacro"),
         key: key.clone(),
         scope: None,

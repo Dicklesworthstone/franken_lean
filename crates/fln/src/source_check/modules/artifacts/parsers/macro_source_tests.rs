@@ -303,12 +303,16 @@ fn partition() -> VerifiedPartition {
 }
 
 fn macro_inputs(code: &IrModule) -> SourceModuleDeferredMacroInputs {
+    macro_module_inputs(std::slice::from_ref(code))
+}
+
+fn macro_module_inputs(code: &[IrModule]) -> SourceModuleDeferredMacroInputs {
     SourceModuleDeferredMacroInputs {
         compilation: MacroCompilationInputs::new(
-            vec![code.clone()],
+            code.to_vec(),
             partition(),
-            code.decls
-                .iter()
+            code.iter()
+                .flat_map(|module| &module.decls)
                 .map(|declaration| declaration.name().clone())
                 .collect(),
         ),
@@ -677,6 +681,165 @@ fn source_macros_publish_checked_code_and_execute_after_physical_reimport() {
 }
 
 #[test]
+fn cross_module_macro_rules_replay_and_execute_after_physical_reimport() {
+    if notation_fixture().is_none() {
+        return;
+    }
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let shared = name("Shared");
+            let rules = name("Rules");
+            let consumer = name("Consumer");
+            let inputs = [
+                SourceModuleInput {
+                    name: &shared,
+                    source: br#"module
+prelude
+public import Init.Notation
+public meta import Init.Notation
+public section
+namespace Shared
+syntax (name := choice) "sharedChoice! " term : term
+macro_rules | `(sharedChoice! $_x) => `(10)
+end Shared
+"#,
+                },
+                SourceModuleInput {
+                    name: &rules,
+                    source: br#"module
+prelude
+public import Shared
+public section
+macro_rules | `(sharedChoice! $_x:num) => `(20)
+"#,
+                },
+                SourceModuleInput {
+                    name: &consumer,
+                    source: br#"module
+prelude
+public import Rules
+public section
+theorem overrideWorks : Eq (sharedChoice! 7) 20 := Eq.refl 20
+theorem inheritedFallback : Eq (sharedChoice! Nat.zero) 10 := Eq.refl 10
+"#,
+                },
+            ];
+            let mut session = SourceModuleSession::from_lean_imports(
+                load(&[], &name("Init.Notation")),
+                KVMap::new(),
+                limits(),
+                SourceModuleCacheLimits::default(),
+            );
+            let built = session
+                .compile(&inputs, &consumer, OleanWriteBudget::default())
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            let [mut parser_artifact, mut rules_artifact, _] =
+                built.artifacts.try_into().unwrap_or_else(|_: Vec<_>| {
+                    panic!("expected every source module in dependency order")
+                });
+            assert_eq!(parser_artifact.name, shared);
+            assert_eq!(rules_artifact.name, rules);
+            let key = name("Shared.choice");
+            let producer = name("_aux_Rules___macroRules_Shared_choice_1");
+            let companions = rules_artifact.companions.as_ref().unwrap();
+            for bytes in [
+                &rules_artifact.bytes,
+                &companions.server,
+                &companions.private,
+            ] {
+                let blocks = OleanView::parse(bytes)
+                    .unwrap()
+                    .extension_payloads(OleanWalkBudget::default(), 32 << 20)
+                    .unwrap();
+                assert!(
+                    source_extensions::parsers::decode(&blocks, Default::default())
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(
+                    source_extensions::macros::decode(&blocks, Default::default()).unwrap(),
+                    vec![MacroEntry {
+                        key: key.clone(),
+                        declaration: producer.clone(),
+                        scope: None
+                    }]
+                );
+            }
+
+            let oracle = reference().map(|lean| (lean, reference_directory()));
+            let code: Vec<_> = [&mut parser_artifact, &mut rules_artifact]
+                .into_iter()
+                .map(|artifact| {
+                    let compiled = artifact
+                        .compile_ir(SourceModuleIrLimits::new(EngineExecutionLimits::new(
+                            Budget::for_stack_bytes(STACK),
+                        )))
+                        .unwrap()
+                        .into_complete()
+                        .unwrap();
+                    if let Some((_, directory)) = &oracle {
+                        write_artifact(directory, artifact, &compiled.bytes);
+                    }
+                    crate::decode_ir_artifact(&compiled.bytes, 32 << 20).unwrap()
+                })
+                .collect();
+            if let Some((lean, directory)) = oracle {
+                std::fs::write(directory.join("Consumer.lean"), inputs[2].source).unwrap();
+                run(&lean, &directory, "Consumer.lean", true);
+            }
+            let mut imported = load(&[&parser_artifact, &rules_artifact], &rules);
+            imported
+                .enable_imported_syntax(
+                    std::slice::from_ref(&shared),
+                    ParserRegistryLimits::default(),
+                )
+                .unwrap();
+            let checked = imported.check_source_modules_with_deferred_imported_macros(
+                &inputs[2..],
+                &consumer,
+                &KVMap::new(),
+                limits(),
+                macro_module_inputs(&code),
+                None,
+            );
+            assert!(checked.states.is_some(), "{checked:?}");
+            assert!(checked.completed_vm_usage.steps > 0);
+            assert!(
+                checked
+                    .attempts
+                    .iter()
+                    .all(|attempt| attempt.vm_usage.is_some())
+            );
+            assert_eq!(
+                checked
+                    .attempts
+                    .iter()
+                    .map(|attempt| attempt.declaration.clone())
+                    .collect::<BTreeSet<_>>(),
+                [
+                    producer,
+                    name("Shared._aux_Shared___macroRules_Shared_choice_1")
+                ]
+                .into_iter()
+                .collect()
+            );
+            let complete = checked.outcome.into_complete().unwrap().unwrap();
+            for theorem in ["overrideWorks", "inheritedFallback"] {
+                assert!(matches!(
+                    complete.checked.engine.environment().find(&name(theorem)),
+                    Some(ConstantInfo::Thm(_))
+                ));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn source_macro_artifacts_refuse_pin_rejected_pattern_programs_atomically() {
     if notation_fixture().is_none() {
         return;
@@ -718,6 +881,35 @@ fn reference() -> Option<PathBuf> {
     Some(path)
 }
 
+fn reference_directory() -> PathBuf {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::var_os("FLN_IR_REFERENCE_ARTIFACTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!(
+            "source-macro-export-{}-{unique}",
+            std::process::id()
+        ));
+    std::fs::create_dir_all(&directory).unwrap();
+    directory
+}
+
+fn write_artifact(directory: &Path, artifact: &SourceModuleArtifact, ir: &[u8]) {
+    let path = directory.join(artifact.name.to_display_string().replace('.', "/"));
+    let companions = artifact.companions.as_ref().unwrap();
+    for (extension, bytes) in [
+        ("olean", artifact.bytes.as_slice()),
+        ("olean.server", companions.server.as_slice()),
+        ("olean.private", companions.private.as_slice()),
+        ("ir", ir),
+    ] {
+        std::fs::write(path.with_extension(extension), bytes).unwrap();
+    }
+}
+
 fn run(reference: &Path, directory: &Path, file: &str, succeeds: bool) {
     let result = Command::new(reference)
         .current_dir(directory)
@@ -749,27 +941,8 @@ fn live_reference_executes_native_exported_macro_artifacts() {
         .spawn(move || {
             let (artifact, ir, code) = build();
             assert_metadata(&artifact, &code);
-            let unique = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let directory = std::env::var_os("FLN_IR_REFERENCE_ARTIFACTS")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir)
-                .join(format!(
-                    "source-macro-export-{}-{unique}",
-                    std::process::id()
-                ));
-            std::fs::create_dir_all(&directory).unwrap();
-            std::fs::write(directory.join("Exported.olean"), &artifact.bytes).unwrap();
-            let companions = artifact.companions.as_ref().unwrap();
-            std::fs::write(directory.join("Exported.olean.server"), &companions.server).unwrap();
-            std::fs::write(
-                directory.join("Exported.olean.private"),
-                &companions.private,
-            )
-            .unwrap();
-            std::fs::write(directory.join("Exported.ir"), ir).unwrap();
+            let directory = reference_directory();
+            write_artifact(&directory, &artifact, &ir);
             std::fs::write(directory.join("NativeProvider.lean"), PROVIDER).unwrap();
             // Check the original source as well as the emitted artifacts. A
             // writer can otherwise emit working code for source Lean rejects.
