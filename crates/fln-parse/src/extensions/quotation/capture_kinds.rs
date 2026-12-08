@@ -61,8 +61,8 @@ fn splice_kind(syntax: &Syntax) -> Result<CaptureKind, &'static str> {
     }
 }
 
-/// Check a compiled template. Sole bracketed captures compile to suffix nodes,
-/// so both forms are checked here, including when a native journal is replayed.
+/// Check a compiled template. Bracketed captures retain a compact scope marker,
+/// distinct from raw suffix forwarding, including on native journal replay.
 fn validate(
     rhs: &Syntax,
     variables: &[(Vec<usize>, Name)],

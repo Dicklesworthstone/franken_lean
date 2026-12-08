@@ -350,6 +350,219 @@ fn nested_fixed_sequences_keep_exact_arity_and_identifier_guards() {
 }
 
 #[test]
+fn whole_repetition_forwarding_reads_get_args_and_preserves_caller_syntax() {
+    use fln_syntax::source::{BytePos, ByteSpan, SourceInfo};
+
+    let captured_info = SourceInfo::Synthetic {
+        pos: BytePos(3),
+        end_pos: BytePos(8),
+        canonical: true,
+    };
+    let reference = SourceInfo::Synthetic {
+        pos: BytePos(20),
+        end_pos: BytePos(40),
+        canonical: false,
+    };
+    let caller = Syntax::Ident {
+        info: captured_info,
+        raw_val: ByteSpan::new(BytePos(3), BytePos(8)).unwrap().into(),
+        val: fln_syntax::hygiene::add_macro_scope(&name("Caller"), &name("saved"), 37).unwrap(),
+        preresolved: Vec::new(),
+    };
+    let raw = vec![
+        caller.clone(),
+        Syntax::atom(captured_info, ";"),
+        Syntax::Missing,
+        Syntax::atom(captured_info, ","),
+    ];
+    // Pin: whole many and sepBy captures bind getArgs unconditionally, even
+    // with a concrete element annotation or an unusual syntax carrier.
+    for (slot, suffix) in [("term,*", ",*"), ("term:max*", "*")] {
+        let mut file = grammar();
+        declare(
+            &mut file,
+            &format!(r#"syntax (name := wholeSequence) "wholeSequence!" "[" {slot} "]" : term"#),
+        )
+        .unwrap();
+        declare(
+            &mut file,
+            &format!(
+                r#"syntax (name := forwardedSequence) "forwardedSequence!" "[" {slot} "]" : term"#
+            ),
+        )
+        .unwrap();
+        declare(
+            &mut file,
+            &format!(
+                "macro_rules | `(wholeSequence![$xs:num{suffix}]) => `(forwardedSequence![$xs:num{suffix}])"
+            ),
+        )
+        .unwrap();
+        let rule = file
+            .rules()
+            .find_map(|(kind, rule)| (kind == &name("wholeSequence")).then_some(rule))
+            .unwrap();
+        let carriers = [
+            (Syntax::node(name("null"), raw.clone()), raw.clone()),
+            (Syntax::node(name("unrelated"), raw.clone()), raw.clone()),
+            (Syntax::node(name("null"), vec![]), vec![]),
+            (Syntax::Missing, vec![]),
+            (Syntax::atom(captured_info, "null"), vec![]),
+            (caller.clone(), vec![]),
+        ];
+        let inputs = carriers
+            .into_iter()
+            .map(|(carrier, expected)| {
+                (
+                    Syntax::node(
+                        name("wholeSequence"),
+                        vec![Syntax::Missing, Syntax::Missing, carrier, Syntax::Missing],
+                    ),
+                    expected,
+                )
+            })
+            .chain([
+                (Syntax::node(name("wholeSequence"), vec![]), vec![]),
+                (Syntax::atom(captured_info, "wholeSequence"), vec![]),
+            ]);
+        for (input, expected) in inputs {
+            let actual = rule
+                .expand_root(&input, &name("Probe"), 91, reference)
+                .unwrap()
+                .unwrap();
+            let Syntax::Node { kind, args, .. } = &actual else {
+                panic!("forwarding lost its quotation root")
+            };
+            assert_eq!(kind, &name("forwardedSequence"));
+            assert_eq!(
+                args[2],
+                Syntax::Node {
+                    info: reference,
+                    kind: name("null"),
+                    args: expected,
+                },
+                "{slot}: {input:?}"
+            );
+        }
+        assert_eq!(
+            rule.expand_root(
+                &Syntax::node(name("differentRoot"), vec![]),
+                &name("Probe"),
+                91,
+                reference,
+            ),
+            Ok(None)
+        );
+    }
+}
+
+#[test]
+fn a_single_mapped_repetition_rebuilds_separators_instead_of_forwarding_them() {
+    use fln_syntax::source::{BytePos, SourceInfo};
+
+    let mut file = grammar();
+    for source in [
+        r#"syntax (name := mapSequence) "mapSequence!" "[" term,* "]" : term"#,
+        r#"syntax (name := mappedSequence) "mappedSequence!" "[" term,* "]" : term"#,
+        "macro_rules | `(mapSequence![$xs,*]) => `(mappedSequence![$[$xs],*])",
+    ] {
+        declare(&mut file, source).unwrap();
+    }
+    let mut replay = grammar();
+    replay
+        .import_native(&file.export_native().unwrap())
+        .unwrap();
+    let reference = SourceInfo::Synthetic {
+        pos: BytePos(20),
+        end_pos: BytePos(40),
+        canonical: false,
+    };
+    let captured = Syntax::atom(SourceInfo::None, "captured");
+    let old_separator = Syntax::atom(SourceInfo::None, ";");
+    for file in [&file, &replay] {
+        let rule = file
+            .rules()
+            .find_map(|(kind, rule)| (kind == &name("mapSequence")).then_some(rule))
+            .unwrap();
+        for (raw, expected) in [
+            (vec![], vec![]),
+            (
+                vec![captured.clone(), old_separator.clone()],
+                vec![captured.clone()],
+            ),
+            (
+                vec![captured.clone(), old_separator.clone(), Syntax::Missing],
+                vec![
+                    captured.clone(),
+                    Syntax::atom(reference, ","),
+                    Syntax::Missing,
+                ],
+            ),
+        ] {
+            for carrier in ["null", "differentCarrier"] {
+                let input = Syntax::node(
+                    name("mapSequence"),
+                    vec![
+                        Syntax::Missing,
+                        Syntax::Missing,
+                        Syntax::node(name(carrier), raw.clone()),
+                        Syntax::Missing,
+                    ],
+                );
+                let expanded = rule
+                    .expand_root(&input, &name("Probe"), 1, reference)
+                    .unwrap()
+                    .unwrap();
+                let Syntax::Node { args, .. } = &expanded else {
+                    panic!("mapped quotation lost its root")
+                };
+                assert_eq!(
+                    args[2],
+                    Syntax::Node {
+                        info: reference,
+                        kind: name("null"),
+                        args: expected.clone(),
+                    },
+                    "{input:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn source_parsed_mapped_bodies_expand_and_replay_with_caller_hygiene() {
+    let mut producer = grammar();
+    for source in [
+        r#"syntax (name := mappedBody) "mappedBody!" "[" term,* "]" : term"#,
+        r#"syntax (name := mappedResult) "mappedResult!" "[" term,* "]" : term"#,
+        "macro_rules | `(mappedBody![$xs,*]) => `(mappedResult![$[Nat.succ $xs],*])",
+    ] {
+        declare(&mut producer, source).unwrap();
+    }
+    let mut consumer = grammar();
+    consumer
+        .import_native(&producer.export_native().unwrap())
+        .unwrap();
+    for file in [&mut producer, &mut consumer] {
+        let result = expanded(file, "def answer := mappedBody![first, second]");
+        let names = identifiers(&result);
+        assert!(names.contains(&name("first")) && names.contains(&name("second")));
+        assert_eq!(
+            names
+                .iter()
+                .filter(|value| value.erase_macro_scopes() == name("Nat.succ"))
+                .count(),
+            2
+        );
+        assert!(
+            !names.contains(&name("Nat.succ")),
+            "quoted names receive fresh hygiene"
+        );
+    }
+}
+
+#[test]
 fn empty_quoted_sequences_follow_matches_null_for_the_null_atom() {
     use fln_syntax::source::SourceInfo;
 

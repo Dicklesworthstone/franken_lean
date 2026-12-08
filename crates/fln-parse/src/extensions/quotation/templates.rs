@@ -113,6 +113,18 @@ fn replace_antiquotations(contents: &Syntax) -> Result<Syntax, &'static str> {
                     built.push(sequence.template()?);
                     continue;
                 }
+                if let Some(iteration) = repetition::iteration(syntax)? {
+                    let Syntax::Node { info, kind, .. } = syntax else {
+                        unreachable!("iteration requires a syntax node")
+                    };
+                    // Store one canonical template shape regardless of
+                    // whether the source parser retained dollar/bracket
+                    // tokens or already supplied the compact native form.
+                    steps.push(Step::Build(*info, kind, 2, false));
+                    steps.push(Step::Visit(iteration.suffix_syntax));
+                    steps.push(Step::Visit(iteration.body));
+                    continue;
+                }
                 match (antiquotation_name(syntax), syntax) {
                     (Some(name), _) => built.push(synthetic_ident(macro_variable(&name))),
                     (None, Syntax::Node { info, kind, args }) => {
@@ -308,14 +320,8 @@ pub(in crate::extensions) fn instantiate_rhs(
                         && let Some(separator) = iteration.separator()
                     {
                         charge(&mut visited)?;
-                        let info = match iteration.suffix_node {
-                            Syntax::Node { args, .. } => args
-                                .get(1)
-                                .and_then(|syntax| match syntax {
-                                    Syntax::Atom { info, .. } => Some(*info),
-                                    _ => None,
-                                })
-                                .unwrap_or(SourceInfo::None),
+                        let info = match iteration.suffix_syntax {
+                            Syntax::Atom { info, .. } => *info,
                             _ => SourceInfo::None,
                         };
                         elements.push(Syntax::atom(info, separator));
@@ -342,7 +348,7 @@ pub(in crate::extensions) fn instantiate_rhs(
                 if !sequence.accepts(value, &mut visited)? {
                     return Err("a repetition capture with incompatible sequence framing");
                 }
-                built.push(copy_capture(value, &mut visited)?);
+                built.push(sequence.copy_value(value, &mut visited)?);
             }
             // Labels retain raw-name semantics. Both labels and ordinary
             // captures insert the exact source tree, without another scope.

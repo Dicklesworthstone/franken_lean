@@ -149,7 +149,8 @@ fn coerce_declaration_names<'syntax>(
             }
             LeafView::Str("antiquot_suffix_splice") => continue,
             LeafView::Str("antiquot_scope") => {
-                if let Some(body) = args.first() {
+                if let Some(iteration) = quotation::repetition::iteration(syntax)? {
+                    let body = iteration.body;
                     let whole = null_args(body).is_some_and(
                         |items| matches!(items, [capture] if antiquotation_name(capture).is_some()),
                     );
