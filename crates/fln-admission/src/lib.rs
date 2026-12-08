@@ -38,6 +38,7 @@ use import_closure::ImportClosure;
 
 pub mod olean_imports;
 pub mod provisional;
+pub mod receipt_bridge;
 pub mod reuse;
 
 pub use provisional::{

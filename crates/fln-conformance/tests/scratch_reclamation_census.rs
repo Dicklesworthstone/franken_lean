@@ -90,6 +90,12 @@ const SELF_CLEANING: &[(&str, &str)] = &[
         "crates/fln-lake/tests/d2_subprocess_capsule.rs",
         "remove_dir_all",
     ),
+    // Council consensus-receipt and transparency-log integration suite removes
+    // its per-test scratch directories in `Drop` (bead franken_lean-gii).
+    (
+        "crates/fln-admission/tests/consensus_receipt_council.rs",
+        "remove_dir_all",
+    ),
     (
         "tools/structure-guard/tests/agent_anchor_cli.rs",
         "remove_dir_all",
