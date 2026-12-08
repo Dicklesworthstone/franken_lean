@@ -459,6 +459,7 @@ impl SourceOleanImport {
             limits,
             selected,
             &meta,
+            Some(&self.macro_journals),
         )
     }
 

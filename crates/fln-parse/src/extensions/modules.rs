@@ -30,15 +30,33 @@ impl FileGrammar {
         self.module.as_ref()
     }
 
-    /// Exportable native declarations visible in this file, including earlier source
-    /// modules. Physical registrations and the grammar census have separate provenance.
-    pub fn native_parser_declarations(&self) -> impl Iterator<Item = &SyntaxDecl> {
+    /// Parser declarations available for checked source macro registration.
+    /// Physical keys enter only through an independently checked source projection.
+    pub fn macro_key_declarations(&self) -> impl Iterator<Item = &SyntaxDecl> {
         self.declared
             .iter()
             .filter(|declaration| !self.local_declared.contains(&declaration.decl))
             .chain(&self.native_imported)
             .chain(self.native_scoped.values().flatten())
+            .chain(self.artifact_macro_keys.values())
             .map(Arc::as_ref)
+    }
+
+    /// Supply a checked physical parser as the target of later source rules.
+    /// This step adds neither parser rows nor tokens. The caller installs the
+    /// full ordered parser projection after replaying earlier source modules.
+    pub fn seed_artifact_macro_key(&mut self, parser: Arc<SyntaxDecl>) -> Result<(), &'static str> {
+        if parser.category.is_none()
+            || !matches!(&parser.descr, Descr::Node { kind, .. } | Descr::TrailingNode { kind, .. } if kind == &parser.decl)
+            || self.native_rule_counts.contains_key(&parser.decl)
+            || self.runtime_macro_kinds.contains(&parser.decl)
+            || self.constants.contains(&parser.decl)
+        {
+            return Err("an imported macro key is unavailable for native registration");
+        }
+        self.native_rule_counts.insert(parser.decl.clone(), 0);
+        self.artifact_macro_keys.insert(parser.decl.clone(), parser);
+        Ok(())
     }
 
     /// Capture only this file's global/scoped additions. Scope activation is
@@ -119,7 +137,10 @@ impl FileGrammar {
             }
         }
         for decl in &module.declarations {
-            if self.constants.contains(&decl.decl) || !names.insert(decl.decl.clone()) {
+            if self.constants.contains(&decl.decl)
+                || self.artifact_macro_keys.contains_key(&decl.decl)
+                || !names.insert(decl.decl.clone())
+            {
                 return Err("an imported syntax declaration is already declared");
             }
             if decl.category.as_ref().is_some_and(|category| {
@@ -163,6 +184,7 @@ impl FileGrammar {
             let descr = declarations
                 .iter()
                 .chain(&self.native_imported)
+                .chain(self.artifact_macro_keys.values())
                 .chain(&self.declared)
                 .chain(self.scoped.values().flatten())
                 .chain(self.native_scoped.values().flatten())

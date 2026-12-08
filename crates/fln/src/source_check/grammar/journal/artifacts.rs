@@ -568,6 +568,35 @@ pub(in crate::source_check::grammar) fn bind_physical_alias<'a>(
     Ok(actual)
 }
 
+/// A physical parser key keeps the checked implementation in its receipt;
+/// its public logical view can independently expose the matching safe axiom.
+pub(in crate::source_check::grammar) fn bind_physical_rule_key<'a>(
+    environment: &'a Environment,
+    name: &Name,
+    key: &crate::imported_parsers::SourceParserKey,
+) -> Result<&'a ConstantVal, EngineExecutionError> {
+    let parser = key.declaration();
+    let owner = key.owner();
+    if &parser.decl != name
+        || !super::super::macros::registration_key(parser)
+        || !root_is_valid(parser)
+        || owner.safety != DefinitionSafety::Safe
+    {
+        return Err(unsupported(
+            "a physical macro rule key without its checked parser registration",
+        ));
+    }
+    let actual = signature(environment, parser)?;
+    if actual != &owner.base
+        || matches!(environment.find(name), Some(ConstantInfo::Defn(value)) if value != owner)
+    {
+        return Err(unsupported(
+            "a physical macro rule key differs from its checked implementation",
+        ));
+    }
+    Ok(actual)
+}
+
 fn physical_aliases(
     physical: Option<&crate::imported_parsers::SourceParserProjection>,
     base: &Environment,
@@ -845,6 +874,11 @@ pub(in crate::source_check) fn artifact_export(
                     return Err(unsupported("duplicate source parser artifact declarations"));
                 }
                 if super::super::macros::registration_key(&declaration) {
+                    if physical_imports.is_some_and(|physical| {
+                        physical.rule_keys().contains_key(&declaration.decl)
+                    }) {
+                        return Err(malformed());
+                    }
                     parser_owners.insert(declaration.decl.clone(), declaration.module.clone());
                 }
                 if imported {
@@ -856,11 +890,25 @@ pub(in crate::source_check) fn artifact_export(
                 }
             }
             Row::Macro(definition) => {
+                let physical_key =
+                    physical_imports.and_then(|physical| physical.rule_keys().get(&definition.key));
+                let key_owner = if let Some(key) = physical_key {
+                    meter.charge(1)?;
+                    if definition.module == definition.key_module
+                        || bind_physical_rule_key(base, &definition.key, key)?
+                            != bind_physical_rule_key(private, &definition.key, key)?
+                    {
+                        return Err(malformed());
+                    }
+                    Some(&key.declaration().module)
+                } else {
+                    parser_owners.get(&definition.key)
+                };
                 if !module_phase
                     || journal_owner
                         .as_ref()
                         .is_some_and(|owner| owner != &definition.module)
-                    || parser_owners.get(&definition.key) != Some(&definition.key_module)
+                    || key_owner != Some(&definition.key_module)
                     || (!imported
                         && (!complete
                             || &definition.module != module
@@ -872,9 +920,9 @@ pub(in crate::source_check) fn artifact_export(
                 }
                 journal_owner = Some(definition.module.clone());
                 if !imported && definition.key_module != definition.module {
-                    let key = result
-                        .imported_descriptions
-                        .get(&definition.key)
+                    let key = physical_key
+                        .map(|key| key.declaration().as_ref())
+                        .or_else(|| result.imported_descriptions.get(&definition.key))
                         .ok_or_else(malformed)?;
                     if let Some(public) = public {
                         bind_public_macro_key(key, private, public)?;

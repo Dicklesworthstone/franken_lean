@@ -24,7 +24,7 @@ mod descriptions;
 mod source;
 
 pub(crate) use aliases::{
-    SourceParserAlias, SourceParserProjection, check_parser_code_dependencies,
+    SourceParserAlias, SourceParserKey, SourceParserProjection, check_parser_code_dependencies,
 };
 pub(crate) use source::{
     check_local_grammar_prerequisites, check_parser_description_prerequisites,
@@ -214,6 +214,7 @@ struct PreparedModule {
     /// owner. Rebinding any one of them invalidates the prepared product.
     bindings: BTreeMap<Name, ConstantInfo>,
     aliases: BTreeMap<Name, aliases::PreparedAlias>,
+    rule_keys: BTreeMap<Name, SourceParserKey>,
 }
 
 /// Immutable checked descriptions; no source scope activation is retained here.
@@ -221,10 +222,12 @@ struct PreparedModule {
 pub struct RegisteredParsers {
     modules: Arc<BTreeMap<Name, PreparedModule>>,
     limits: ParserRegistryLimits,
+    macro_keys: Option<Arc<BTreeMap<Name, BTreeSet<Name>>>>,
 }
 
 struct SourceAliases<'a> {
     selected: &'a BTreeSet<Name>,
+    macro_journals: Option<&'a [(Name, Vec<OpaqueExtensionBlock>)]>,
     meta: &'a crate::source_check::modules::ImportedMetaAnnotations,
     runtime_initializers: &'a BTreeSet<Name>,
 }
@@ -250,6 +253,7 @@ impl RegisteredParsers {
         limits: ParserRegistryLimits,
         selected_alias_modules: &BTreeSet<Name>,
         meta: &crate::source_check::modules::ImportedMetaAnnotations,
+        macro_journals: Option<&[(Name, Vec<OpaqueExtensionBlock>)]>,
     ) -> Result<Self, ParserRegistrationError> {
         Self::prepare_impl(
             ordered_modules,
@@ -257,6 +261,7 @@ impl RegisteredParsers {
             limits,
             Some(SourceAliases {
                 selected: selected_alias_modules,
+                macro_journals,
                 meta,
                 runtime_initializers: &checked.runtime_initializers,
             }),
@@ -426,6 +431,7 @@ impl RegisteredParsers {
                         syntax: ImportedSyntaxModule::default(),
                         bindings: BTreeMap::new(),
                         aliases: BTreeMap::new(),
+                        rule_keys: BTreeMap::new(),
                     },
                 );
                 continue;
@@ -457,6 +463,7 @@ impl RegisteredParsers {
             let mut syntax = ImportedSyntaxModule::default();
             let mut bindings = BTreeMap::new();
             let mut registrations = BTreeSet::new();
+            let mut rule_keys = BTreeMap::new();
             for row in rows.entries {
                 let scope = row.scope;
                 let entry = match row.kind {
@@ -501,7 +508,7 @@ impl RegisteredParsers {
                         declaration,
                         priority,
                     } => {
-                        registrations.insert(declaration.clone());
+                        let first_registration = registrations.insert(declaration.clone());
                         let owner = checked_owner(module, &declaration, index, &owners, admitted)?;
                         let (leading, body) = description_body(module, &declaration, owner)?;
                         reader
@@ -528,7 +535,7 @@ impl RegisteredParsers {
                             &mut nodes,
                             limits.max_depth,
                         )?;
-                        ImportedSyntaxEntry::Parser(Arc::new(SyntaxDecl {
+                        let parser = Arc::new(SyntaxDecl {
                             module: module.clone(),
                             decl: declaration,
                             category: Some(category),
@@ -536,7 +543,27 @@ impl RegisteredParsers {
                             priority,
                             scope,
                             descr,
-                        }))
+                        });
+                        // Only the selected module's own meta-annotated parserExt
+                        // registration can certify a target. Repeated registrations
+                        // make the kind ambiguous for this source lowering.
+                        if !first_registration {
+                            rule_keys.remove(&parser.decl);
+                        } else if source_aliases.is_some_and(|source| {
+                            source.macro_journals.is_some()
+                                && source.meta.names.contains(&parser.decl)
+                        }) && crate::source_check::grammar::registration_key(&parser)
+                            && let ConstantInfo::Defn(owner) = owner
+                        {
+                            rule_keys.insert(
+                                parser.decl.clone(),
+                                SourceParserKey {
+                                    declaration: Arc::clone(&parser),
+                                    owner: owner.clone(),
+                                },
+                            );
+                        }
+                        ImportedSyntaxEntry::Parser(parser)
                     }
                 };
                 syntax
@@ -581,6 +608,7 @@ impl RegisteredParsers {
                     syntax,
                     bindings,
                     aliases,
+                    rule_keys,
                 },
             );
         }
@@ -595,9 +623,25 @@ impl RegisteredParsers {
                 .map_or(&empty_initializers, |source| source.runtime_initializers),
             &mut remaining,
         )?;
+        // Alias-only and grammar-only clients have no rule key to certify.
+        // Preserve their metadata budget for the extensions they selected.
+        let macro_keys = source
+            .filter(|_| modules.values().any(|module| !module.rule_keys.is_empty()))
+            .and_then(|source| source.macro_journals)
+            .map(|journals| {
+                checked_macro_keys(
+                    ordered_modules,
+                    journals,
+                    attribute_decoder.remaining_limits(),
+                    &mut remaining,
+                )
+            })
+            .transpose()?
+            .map(Arc::new);
         Ok(Self {
             modules: Arc::new(modules),
             limits,
+            macro_keys,
         })
     }
 
@@ -734,10 +778,9 @@ impl RegisteredParsers {
             .map_or_else(|| engine.environment(), |runtime| &runtime.environment);
         let syntax =
             self.project_imports_in(ordered_imports, engine, environment, Some(&mut remaining))?;
-        if ordered_imports
-            .iter()
-            .all(|module| self.modules[module].aliases.is_empty())
-        {
+        if ordered_imports.iter().all(|module| {
+            self.modules[module].aliases.is_empty() && self.modules[module].rule_keys.is_empty()
+        }) {
             return Ok(SourceParserProjection::from_syntax(syntax));
         }
         let meta = crate::source_check::modules::imported_meta_annotations(
@@ -757,7 +800,38 @@ impl RegisteredParsers {
         })?;
         debit_meta(&mut remaining, &meta)?;
         let mut aliases = BTreeMap::new();
+        let mut rule_keys = BTreeMap::new();
         for module in ordered_imports {
+            for (name, key) in &self.modules[module].rule_keys {
+                charge(&mut remaining)?;
+                match engine.environment().find(name) {
+                    None => continue,
+                    Some(ConstantInfo::Defn(actual)) if actual == key.owner() => {}
+                    Some(ConstantInfo::Axiom(actual))
+                        if !actual.is_unsafe && actual.base == key.owner().base => {}
+                    _ => {
+                        return Err(owner_error(
+                            module,
+                            name,
+                            "source parser rule key differs from its checked owner",
+                        ));
+                    }
+                }
+                if !meta.names.contains(name) {
+                    return Err(owner_error(
+                        module,
+                        name,
+                        "source parser rule key lost its checked meta annotation",
+                    ));
+                }
+                if rule_keys.insert(name.clone(), key.clone()).is_some() {
+                    return Err(owner_error(
+                        module,
+                        name,
+                        "duplicate projected source parser rule key",
+                    ));
+                }
+            }
             for (name, prepared) in &self.modules[module].aliases {
                 charge(&mut remaining)?;
                 match engine.environment().find(name) {
@@ -814,7 +888,21 @@ impl RegisteredParsers {
             runtime_initializers,
             &mut remaining,
         )?;
-        Ok(SourceParserProjection::new(syntax, aliases))
+        // The executable registry can contain scoped alternatives that are not
+        // currently active. Even one matching registration anywhere in this
+        // file's checked closure prevents seeding an empty native rule history.
+        if let Some(macro_keys) = &self.macro_keys
+            && !rule_keys.is_empty()
+        {
+            for module in ordered_imports {
+                charge(&mut remaining)?;
+                for kind in &macro_keys[module] {
+                    charge(&mut remaining)?;
+                    rule_keys.remove(kind);
+                }
+            }
+        }
+        Ok(SourceParserProjection::new(syntax, aliases, rule_keys))
     }
 
     /// Build the canonical per-closure syntax registry (extracted builtin baseline plus
@@ -828,6 +916,49 @@ impl RegisteredParsers {
         let imported = self.project_imports(ordered_imports, engine)?;
         Ok(ClosureSyntaxRegistry::from_imported(&imported))
     }
+}
+
+/// Read the importer's complete retained macroExt blocks, including records
+/// belonging to scoped namespaces and modules not selected for parser grammar.
+/// A missing module record is distinct from a captured empty journal.
+fn checked_macro_keys(
+    modules: &[ParserRegistrationModule<'_>],
+    journals: &[(Name, Vec<OpaqueExtensionBlock>)],
+    metadata: DecodeLimits,
+    remaining: &mut data::DataLimits,
+) -> Result<BTreeMap<Name, BTreeSet<Name>>, ParserRegistrationError> {
+    if modules.len() != journals.len() {
+        return Err(owner_error(
+            &Name::anonymous(),
+            &Name::anonymous(),
+            "macro and parser receipts have different module counts",
+        ));
+    }
+    let mut decoder = fln_olean::source_extensions::macros::Decoder::new(metadata);
+    let mut keys = BTreeMap::new();
+    for (input, (module, blocks)) in modules.iter().zip(journals) {
+        charge(remaining)?;
+        if &input.checked.name != module {
+            return Err(owner_error(
+                module,
+                &Name::anonymous(),
+                "macro receipt does not belong to the checked parser module",
+            ));
+        }
+        let entries = decoder
+            .decode(blocks)
+            .map_err(|error| ParserRegistrationError::Decode {
+                module: module.clone(),
+                error,
+            })?;
+        let mut kinds = BTreeSet::new();
+        for entry in entries {
+            charge(remaining)?;
+            kinds.insert(entry.key);
+        }
+        keys.insert(module.clone(), kinds);
+    }
+    Ok(keys)
 }
 
 fn debit_meta(

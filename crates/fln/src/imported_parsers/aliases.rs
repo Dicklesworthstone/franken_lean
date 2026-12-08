@@ -17,6 +17,7 @@ use fln_parse::extensions::Descr;
 pub(crate) struct SourceParserProjection {
     syntax: ImportedSyntaxModule,
     aliases: Arc<BTreeMap<Name, SourceParserAlias>>,
+    rule_keys: Arc<BTreeMap<Name, SourceParserKey>>,
 }
 
 impl SourceParserProjection {
@@ -36,14 +37,40 @@ impl SourceParserProjection {
         &self.aliases
     }
 
+    pub(crate) fn rule_keys(&self) -> &BTreeMap<Name, SourceParserKey> {
+        &self.rule_keys
+    }
+
     pub(super) fn new(
         syntax: ImportedSyntaxModule,
         aliases: BTreeMap<Name, SourceParserAlias>,
+        rule_keys: BTreeMap<Name, SourceParserKey>,
     ) -> Self {
         Self {
             syntax,
             aliases: Arc::new(aliases),
+            rule_keys: Arc::new(rule_keys),
         }
+    }
+}
+
+/// A category parser registered by its checked meta definition. Unlike an
+/// alias, its description is already installed through the physical journal.
+/// The projection publishes it as a macro_rules target only after checking
+/// every imported module's complete macro registration journal for this key.
+#[derive(Debug, Clone)]
+pub(crate) struct SourceParserKey {
+    pub(super) declaration: Arc<SyntaxDecl>,
+    pub(super) owner: DefinitionVal,
+}
+
+impl SourceParserKey {
+    pub(crate) fn declaration(&self) -> &Arc<SyntaxDecl> {
+        &self.declaration
+    }
+
+    pub(crate) fn owner(&self) -> &DefinitionVal {
+        &self.owner
     }
 }
 

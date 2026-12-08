@@ -643,7 +643,7 @@ pub(super) fn load(
     file: &mut FileGrammar,
     module_system: bool,
 ) -> Result<BTreeSet<Name>, EngineExecutionError> {
-    load_with_meta(environment, file, module_system, BTreeSet::new())
+    load_with_meta(environment, file, module_system, BTreeSet::new(), None)
 }
 
 /// The initial names are canonical category owners from the caller's verified
@@ -654,6 +654,7 @@ pub(super) fn load_with_meta(
     file: &mut FileGrammar,
     module_system: bool,
     mut meta_parsers: BTreeSet<Name>,
+    physical: Option<&crate::imported_parsers::SourceParserProjection>,
 ) -> Result<BTreeSet<Name>, EngineExecutionError> {
     let Some(state) = environment.extension(&name()) else {
         return Ok(meta_parsers);
@@ -726,7 +727,18 @@ pub(super) fn load_with_meta(
                 return Err(malformed());
             }
             let definition = decode_macro(&trees.header)?;
-            if parser_owners.get(&definition.key) != Some(&definition.key_module)
+            let physical_key =
+                physical.and_then(|projection| projection.rule_keys().get(&definition.key));
+            let key_owner = if let Some(key) = physical_key {
+                artifacts::bind_physical_rule_key(environment, &definition.key, key)?;
+                if definition.key_module == definition.module {
+                    return Err(malformed());
+                }
+                Some(&key.declaration().module)
+            } else {
+                parser_owners.get(&definition.key)
+            };
+            if key_owner != Some(&definition.key_module)
                 || segment_owner
                     .as_ref()
                     .is_some_and(|owner| owner != &definition.module)
@@ -885,6 +897,11 @@ pub(super) fn load_with_meta(
                 }
                 segment_owner = Some(declaration.module.clone());
                 if super::macros::registration_key(declaration) {
+                    if physical.is_some_and(|projection| {
+                        projection.rule_keys().contains_key(&declaration.decl)
+                    }) {
+                        return Err(malformed());
+                    }
                     parser_owners.insert(declaration.decl.clone(), declaration.module.clone());
                 }
             }

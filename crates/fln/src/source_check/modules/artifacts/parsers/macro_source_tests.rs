@@ -26,6 +26,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod physical_keys;
+
 const STACK: usize = 128 * 1024 * 1024;
 const PRELUDE_ONLY_QUOTATION: &str = r#"module
 prelude
@@ -725,21 +727,22 @@ theorem inheritedFallback : Eq (sharedChoice! Nat.zero) 10 := Eq.refl 10
 "#,
                 },
             ];
-            let mut session = SourceModuleSession::from_lean_imports(
-                load(&[], &name("Init.Notation")),
-                KVMap::new(),
-                limits(),
-                SourceModuleCacheLimits::default(),
-            );
-            let built = session
-                .compile(&inputs, &consumer, OleanWriteBudget::default())
-                .unwrap()
-                .into_complete()
-                .unwrap();
-            let [mut parser_artifact, mut rules_artifact, _] =
+            let [mut parser_artifact, mut rules_artifact, _] = {
+                let mut session = SourceModuleSession::from_lean_imports(
+                    load(&[], &name("Init.Notation")),
+                    KVMap::new(),
+                    limits(),
+                    SourceModuleCacheLimits::default(),
+                );
+                let built = session
+                    .compile(&inputs, &consumer, OleanWriteBudget::default())
+                    .unwrap()
+                    .into_complete()
+                    .unwrap();
                 built.artifacts.try_into().unwrap_or_else(|_: Vec<_>| {
                     panic!("expected every source module in dependency order")
-                });
+                })
+            };
             assert_eq!(parser_artifact.name, shared);
             assert_eq!(rules_artifact.name, rules);
             let key = name("Shared.choice");

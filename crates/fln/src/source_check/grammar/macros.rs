@@ -62,7 +62,7 @@ pub(crate) struct SourceMacroDefinition {
 
 /// The source declaration itself must register the node used for dispatch.
 /// An abbreviation or a nested kind collected by ParserInfo has no such owner.
-pub(super) fn registration_key(declaration: &SyntaxDecl) -> bool {
+pub(crate) fn registration_key(declaration: &SyntaxDecl) -> bool {
     declaration
         .category
         .as_ref()

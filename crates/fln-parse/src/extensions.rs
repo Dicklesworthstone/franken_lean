@@ -1629,6 +1629,10 @@ pub struct FileGrammar {
     /// prepend to it; exports retain only the file's own prefix, so diamond
     /// imports do not replay a dependency's macros as new registrations.
     native_rule_counts: BTreeMap<Name, usize>,
+    /// Earlier physical parser keys with a checked source projection and no
+    /// compiled macro registrations in the imported closure. Their parser
+    /// rows are installed separately in the ordinary artifact journal order.
+    artifact_macro_keys: BTreeMap<Name, Arc<SyntaxDecl>>,
     scoped: BTreeMap<Name, Vec<Arc<SyntaxDecl>>>,
     scoped_tokens: BTreeMap<Name, BTreeSet<String>>,
     /// The file's own `scoped` declarations, by namespace, indices into `declared`.
@@ -1690,6 +1694,7 @@ impl Clone for FileGrammar {
             native_categories: self.native_categories.clone(),
             artifact: self.artifact.clone(),
             native_rule_counts: self.native_rule_counts.clone(),
+            artifact_macro_keys: self.artifact_macro_keys.clone(),
             scoped: self.scoped.clone(),
             scoped_tokens: self.scoped_tokens.clone(),
             scoped_declared: self.scoped_declared.clone(),
@@ -1796,6 +1801,7 @@ impl FileGrammar {
             native_categories: BTreeSet::new(),
             artifact: artifacts::ArtifactGrammar::default(),
             native_rule_counts: BTreeMap::new(),
+            artifact_macro_keys: BTreeMap::new(),
             scoped,
             scoped_tokens,
             scoped_declared: BTreeMap::new(),

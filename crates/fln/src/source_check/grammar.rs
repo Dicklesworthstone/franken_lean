@@ -67,6 +67,7 @@ mod export;
 mod ir;
 mod journal;
 mod macros;
+pub(crate) use macros::registration_key;
 pub(crate) use macros::{
     Limits as MacroDeclarationLimits, ScalarGuard as SourceMacroGuard, SourceMacroDefinition,
     generate as generate_source_macro, scalar_program as source_macro_program,
@@ -266,6 +267,7 @@ impl SourceGrammar {
                 &mut grammar.file,
                 module_system,
                 std::mem::take(&mut grammar.meta_parsers),
+                parsers,
             )?
         } else {
             journal::load(environment, &mut grammar.file, module_system)?
@@ -650,9 +652,14 @@ impl SourceGrammar {
         projection: &crate::imported_parsers::SourceParserProjection,
     ) -> Result<(), EngineExecutionError> {
         let limit = declarations::Limits::default().max_nodes;
-        if projection.aliases().len() > limit {
+        if projection
+            .aliases()
+            .len()
+            .saturating_add(projection.rule_keys().len())
+            > limit
+        {
             return Err(EngineExecutionError::SourceScopeLimit {
-                resource: "imported source parser aliases",
+                resource: "imported source parser dependencies",
                 limit,
             });
         }
@@ -665,6 +672,12 @@ impl SourceGrammar {
         let previous_meta = self.meta_parsers.clone();
         let installed = (|| {
             self.import_artifact_categories(projection.syntax())?;
+            for (name, key) in projection.rule_keys() {
+                journal::artifacts::bind_physical_rule_key(environment, name, key)?;
+                self.file
+                    .seed_artifact_macro_key(Arc::clone(key.declaration()))
+                    .map_err(Self::parser_data_error)?;
+            }
             if !aliases.declarations.is_empty() {
                 self.import_native(&aliases, true)?;
             }
@@ -760,7 +773,7 @@ impl SourceGrammar {
         }
         let owners = self
             .file
-            .native_parser_declarations()
+            .macro_key_declarations()
             .filter(|parser| macros::registration_key(parser))
             .map(|parser| (&parser.decl, parser))
             .collect::<BTreeMap<_, _>>();
@@ -1188,7 +1201,7 @@ impl SourceGrammar {
                 .file
                 .export_native_for_replay()
                 .map_err(Self::parser_data_error)?;
-            let parser = self.file.native_parser_declarations()
+            let parser = self.file.macro_key_declarations()
                 .find(|parser| &parser.decl == key && macros::registration_key(parser))
                 .ok_or(EngineExecutionError::NotImplemented {
                     feature: "an exported macro_rules registration requires a registered native parser",

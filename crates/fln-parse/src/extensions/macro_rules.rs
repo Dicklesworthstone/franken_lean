@@ -31,7 +31,7 @@ pub(super) fn declare(
             let mut namespace = file.top().namespace.clone();
             loop {
                 let candidate = namespace.append_core(&name);
-                let registered = atoms::is_kind(&candidate) || file.runtime_macro_kinds.contains(&candidate) || file.imported.iter().chain(&file.native_imported)
+                let registered = atoms::is_kind(&candidate) || file.artifact_macro_keys.contains_key(&candidate) || file.runtime_macro_kinds.contains(&candidate) || file.imported.iter().chain(&file.native_imported)
                 .chain(&file.declared).chain(file.scoped.values().flatten())
                 .chain(file.native_scoped.values().flatten())
                 .any(|decl| matches!(&decl.descr, Descr::Node { kind, .. } if *kind == candidate));
