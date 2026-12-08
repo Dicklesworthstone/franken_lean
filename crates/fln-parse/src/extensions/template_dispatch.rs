@@ -43,9 +43,7 @@ impl NotationRule {
         reference: SourceInfo,
     ) -> Result<Option<Syntax>, TemplateExpansionError> {
         let operands = match self.pattern.as_ref() {
-            Some(pattern @ Syntax::Node { kind, .. })
-                if quotation::direct_scalar_pattern(pattern) =>
-            {
+            Some(pattern @ Syntax::Node { kind, .. }) if quotation::ordinary_pattern(pattern) => {
                 if !quotation::syntax_is_of_kind(input, kind) {
                     return Ok(None);
                 }

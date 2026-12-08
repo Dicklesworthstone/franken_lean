@@ -174,6 +174,182 @@ fn a_direct_quoted_capture_returns_missing_without_an_operand() {
 }
 
 #[test]
+fn nested_quoted_patterns_use_kind_guards_and_get_arg_at_every_depth() {
+    use fln_syntax::source::SourceInfo;
+
+    let mut file = grammar();
+    for source in [
+        r#"syntax (name := innerCapture) "innerCapture! " term : term"#,
+        r#"syntax (name := nestedCapture) "nestedCapture! " term : term"#,
+        "macro_rules | `(nestedCapture! innerCapture! $x) => return x | `(nestedCapture! $x) => `(99)",
+    ] {
+        declare(&mut file, source).unwrap();
+    }
+    let rule = file
+        .rules()
+        .find_map(|(kind, rule)| (kind == &name("nestedCapture")).then_some(rule))
+        .unwrap();
+    let atom = |text: &str| Syntax::atom(SourceInfo::None, text);
+    let supplied = atom("original captured syntax");
+    for inner in [
+        Syntax::node(name("innerCapture"), vec![]),
+        Syntax::node(name("innerCapture"), vec![Syntax::Missing]),
+        atom("innerCapture"),
+    ] {
+        assert_eq!(
+            rule.expand_root(
+                &Syntax::node(name("nestedCapture"), vec![Syntax::Missing, inner]),
+                &name("Probe"),
+                1,
+                SourceInfo::None,
+            ),
+            Ok(Some(Syntax::Missing)),
+            "nested getArg returns Missing even when the matching kind belongs to an atom"
+        );
+    }
+    assert_eq!(
+        rule.expand_root(
+            &Syntax::node(
+                name("nestedCapture"),
+                vec![
+                    Syntax::Missing,
+                    Syntax::node(
+                        name("innerCapture"),
+                        vec![Syntax::Missing, supplied.clone(), atom("ignored inner")],
+                    ),
+                    atom("ignored outer"),
+                ],
+            ),
+            &name("Probe"),
+            1,
+            SourceInfo::None,
+        ),
+        Ok(Some(supplied))
+    );
+    for inner in [
+        Syntax::Missing,
+        Syntax::node(name("differentInner"), vec![]),
+    ] {
+        assert_eq!(
+            rule.expand_root(
+                &Syntax::node(name("nestedCapture"), vec![Syntax::Missing, inner]),
+                &name("Probe"),
+                1,
+                SourceInfo::None,
+            ),
+            Ok(Some(Syntax::node(name("num"), vec![atom("99")])))
+        );
+    }
+}
+
+#[test]
+fn quoted_literal_guards_compare_only_the_first_atom_of_a_real_node() {
+    use fln_syntax::source::SourceInfo;
+
+    let mut file = grammar();
+    for source in [
+        r#"syntax (name := literalGuard) "literalGuard! " term : term"#,
+        r#"macro_rules | `(literalGuard! 7) => `(11) | `(literalGuard! "seven") => `(22) | `(literalGuard! $x) => `(33)"#,
+    ] {
+        declare(&mut file, source).unwrap();
+    }
+    let rule = file
+        .rules()
+        .find_map(|(kind, rule)| (kind == &name("literalGuard")).then_some(rule))
+        .unwrap();
+    let atom = |text: &str| Syntax::atom(SourceInfo::None, text);
+    for (operand, expected) in [
+        (
+            Syntax::node(name("num"), vec![atom("7"), Syntax::Missing]),
+            "11",
+        ),
+        (
+            Syntax::node(name("str"), vec![atom("\"seven\""), Syntax::Missing]),
+            "22",
+        ),
+        (Syntax::node(name("num"), vec![atom("07")]), "33"),
+        (Syntax::node(name("num"), vec![]), "33"),
+        (Syntax::node(name("num"), vec![Syntax::Missing]), "33"),
+        (atom("num"), "33"),
+        (Syntax::Missing, "33"),
+    ] {
+        assert_eq!(
+            rule.expand_root(
+                &Syntax::node(name("literalGuard"), vec![Syntax::Missing, operand]),
+                &name("Probe"),
+                1,
+                SourceInfo::None,
+            ),
+            Ok(Some(Syntax::node(name("num"), vec![atom(expected)])))
+        );
+    }
+}
+
+#[test]
+fn nested_fixed_sequences_keep_exact_arity_and_identifier_guards() {
+    use fln_syntax::source::{BytePos, ByteSpan, SourceInfo};
+
+    let mut file = grammar();
+    for source in [
+        r#"syntax (name := fixedSequence) "fixedSequence! " "[" term,* "]" : term"#,
+        "macro_rules | `(fixedSequence! [marker, $x]) => return x | `(fixedSequence! [$xs,*]) => `(99)",
+    ] {
+        declare(&mut file, source).unwrap();
+    }
+    let rule = file
+        .rules()
+        .find_map(|(kind, rule)| (kind == &name("fixedSequence")).then_some(rule))
+        .unwrap();
+    let atom = |text: &str| Syntax::atom(SourceInfo::None, text);
+    let marker = Syntax::Ident {
+        info: SourceInfo::None,
+        raw_val: ByteSpan::new(BytePos(0), BytePos(0)).unwrap().into(),
+        val: fln_syntax::hygiene::add_macro_scope(&name("Probe"), &name("marker"), 9).unwrap(),
+        preresolved: Vec::new(),
+    };
+    let supplied = atom("captured syntax");
+    for (items, expected) in [
+        (vec![marker.clone(), atom(","), supplied.clone()], supplied),
+        (
+            vec![marker.clone()],
+            Syntax::node(name("num"), vec![atom("99")]),
+        ),
+        (
+            vec![
+                marker.clone(),
+                atom(","),
+                Syntax::Missing,
+                atom(","),
+                marker,
+            ],
+            Syntax::node(name("num"), vec![atom("99")]),
+        ),
+        (
+            vec![atom("marker"), atom(","), Syntax::Missing],
+            Syntax::node(name("num"), vec![atom("99")]),
+        ),
+    ] {
+        assert_eq!(
+            rule.expand_root(
+                &Syntax::node(
+                    name("fixedSequence"),
+                    vec![
+                        Syntax::Missing,
+                        Syntax::Missing,
+                        Syntax::node(name("null"), items),
+                        Syntax::Missing
+                    ],
+                ),
+                &name("Probe"),
+                1,
+                SourceInfo::None,
+            ),
+            Ok(Some(expected))
+        );
+    }
+}
+
+#[test]
 fn grammar_snapshot_keeps_rules_and_hygiene_independent_of_cached_views() {
     let mut file = grammar();
     declare(&mut file, "syntax \"snapshot! \" term : term").unwrap();

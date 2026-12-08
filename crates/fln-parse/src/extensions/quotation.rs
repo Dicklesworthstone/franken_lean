@@ -177,20 +177,14 @@ pub(super) fn matches(rule: &NotationRule, args: &[Syntax]) -> Result<bool, &'st
     matches_with_budget(rule, args, &mut 0)
 }
 
-/// An ordinary quoted node with only keyword atoms and scalar captures uses
-/// `isOfKind` at its root and `getArg` for its children. The pin does not check
-/// its arity or keyword payloads. Null sequences and literal/identifier roots
-/// have different matching rules and stay on the structural path below.
-pub(super) fn direct_scalar_pattern(pattern: &Syntax) -> bool {
-    let Syntax::Node { kind, args, .. } = pattern else {
+/// Ordinary quoted nodes use `isOfKind` and `getArg` at every depth. The pin
+/// does not check their arity or keyword payloads. Atomic registration roots
+/// wrap their whole operand, while null sequences require their exact arity.
+pub(super) fn ordinary_pattern(pattern: &Syntax) -> bool {
+    let Syntax::Node { kind, .. } = pattern else {
         return false;
     };
-    *kind != Name::from_components(["null"])
-        && !atoms::is_kind(kind)
-        && args.len() <= MAX_TEMPLATE_NODES
-        && args.iter().all(|child| {
-            matches!(child, Syntax::Atom { .. }) || antiquotation_name(child).is_some()
-        })
+    *kind != Name::from_components(["null"]) && !atoms::is_kind(kind)
 }
 
 /// `Syntax.getKind` assigns atoms their complete spelling as a simple name;
@@ -218,29 +212,20 @@ pub(super) fn matches_with_budget(
     let Some(patterns) = node_args(pattern) else {
         return Err("a quoted macro pattern without a syntax node");
     };
-    if direct_scalar_pattern(pattern) {
-        let missing = Syntax::Missing;
-        for (index, child) in patterns.iter().enumerate() {
-            charge_match(visited)?;
-            if matches!(child, Syntax::Atom { .. }) {
-                continue;
-            }
-            let value = args.get(index).unwrap_or(&missing);
-            if !capture_kind_matches(child, value, visited)? {
-                return Ok(false);
-            }
-        }
-        return Ok(true);
-    }
-    if patterns.len() != args.len() {
+    if !ordinary_pattern(pattern) && patterns.len() != args.len() {
         return Ok(false);
+    }
+    let missing = Syntax::Missing;
+    if patterns.len() > MAX_TEMPLATE_NODES.saturating_sub(*visited) {
+        return Err("quoted macro matching past the node budget");
     }
     let mut pending: Vec<_> = patterns
         .iter()
-        .zip(args)
-        .map(|(p, a)| (p, a, false))
+        .enumerate()
+        .rev()
+        .map(|(index, pattern)| (pattern, args.get(index).unwrap_or(&missing)))
         .collect();
-    while let Some((pattern, value, literal)) = pending.pop() {
+    while let Some((pattern, value)) = pending.pop() {
         charge_match(visited)?;
         if let Some(sequence) = repetition::whole(pattern)? {
             if !sequence.accepts(value, visited)? {
@@ -257,14 +242,9 @@ pub(super) fn matches_with_budget(
             {
                 return Ok(false);
             }
-            pending.extend(tail.prefix.iter().zip(items).map(|(p, a)| (p, a, false)));
             let suffix_start = items.len() - tail.fixed_suffix.len();
-            pending.extend(
-                tail.fixed_suffix
-                    .iter()
-                    .zip(&items[suffix_start..])
-                    .map(|(p, a)| (p, a, false)),
-            );
+            pending.extend(tail.fixed_suffix.iter().zip(&items[suffix_start..]).rev());
+            pending.extend(tail.prefix.iter().zip(items).rev());
             continue;
         }
         if antiquotation_name(pattern).is_some() {
@@ -276,22 +256,50 @@ pub(super) fn matches_with_budget(
             }
             continue;
         }
-        match (pattern, value) {
-            (Syntax::Missing, Syntax::Missing) => {}
-            (Syntax::Atom { val: a, .. }, Syntax::Atom { val: b, .. }) if !literal || a == b => {}
-            (Syntax::Ident { val: a, .. }, Syntax::Ident { val: b, .. })
-                if a.erase_macro_scopes() == b.erase_macro_scopes() => {}
-            (
-                Syntax::Node {
-                    kind: a, args: pa, ..
-                },
-                Syntax::Node {
-                    kind: b, args: va, ..
-                },
-            ) if a == b && pa.len() == va.len() => {
-                let literal = ["num", "str", "char", "name", "scientific"]
-                    .iter()
-                    .any(|name| *a == Name::from_components([*name]));
+        match pattern {
+            // Quotation.getHeadInfo makes keyword atoms unconditional; they
+            // do not even require the corresponding value to be an atom.
+            Syntax::Atom { .. } => {}
+            Syntax::Missing => {
+                if !syntax_is_of_kind(value, &Name::from_components(["missing"])) {
+                    return Ok(false);
+                }
+            }
+            Syntax::Ident { val: expected, .. } => {
+                if !matches!(value, Syntax::Ident { val, .. }
+                    if expected.erase_macro_scopes() == val.erase_macro_scopes())
+                {
+                    return Ok(false);
+                }
+            }
+            Syntax::Node { kind, args: pa, .. } => {
+                if *kind == Name::from_components(["patternIgnore"]) {
+                    continue;
+                }
+                if atoms::is_kind(kind) && *kind != Name::from_components(["ident"]) {
+                    let Some(Syntax::Atom { val: expected, .. }) = pa.first() else {
+                        return Err("a quoted literal without its atom");
+                    };
+                    // Syntax.matchesLit reads only argument zero, and still
+                    // requires a real node rather than an atom of this kind.
+                    if !matches!(value, Syntax::Node { kind: actual, args, .. }
+                        if kind == actual && matches!(args.first(), Some(Syntax::Atom { val, .. }) if val == expected))
+                    {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                let va = node_args(value).unwrap_or(&[]);
+                if *kind == Name::from_components(["null"]) {
+                    if !null_args(value).is_some_and(|args| args.len() == pa.len()) {
+                        return Ok(false);
+                    }
+                } else if !syntax_is_of_kind(value, kind) {
+                    return Ok(false);
+                }
+                if pa.len() > MAX_TEMPLATE_NODES.saturating_sub(*visited) {
+                    return Err("quoted macro matching past the node budget");
+                }
                 if escaped_antiquotation(pattern)? {
                     // Match the literal antiquotation after consuming one
                     // escape, as Quotation.getHeadInfo does. Its expression
@@ -299,7 +307,7 @@ pub(super) fn matches_with_budget(
                     // this stage. Captures nested in that expression still are.
                     let pattern_escapes =
                         null_args(&pa[1]).ok_or("a malformed escaped antiquotation")?;
-                    let Some(value_escapes) = null_args(&va[1]) else {
+                    let Some(value_escapes) = va.get(1).and_then(null_args) else {
                         return Ok(false);
                     };
                     if pattern_escapes.len() - 1 != value_escapes.len() {
@@ -309,20 +317,24 @@ pub(super) fn matches_with_budget(
                         pattern_escapes[..pattern_escapes.len() - 1]
                             .iter()
                             .zip(value_escapes)
-                            .map(|(p, a)| (p, a, false)),
+                            .rev(),
                     );
                     pending.extend(
                         pa.iter()
-                            .zip(va)
                             .enumerate()
+                            .rev()
                             .filter(|(index, _)| *index != 1)
-                            .map(|(_, (p, a))| (p, a, literal)),
+                            .map(|(index, p)| (p, va.get(index).unwrap_or(&missing))),
                     );
                 } else {
-                    pending.extend(pa.iter().zip(va).map(|(p, a)| (p, a, literal)));
+                    pending.extend(
+                        pa.iter()
+                            .enumerate()
+                            .rev()
+                            .map(|(index, p)| (p, va.get(index).unwrap_or(&missing))),
+                    );
                 }
             }
-            _ => return Ok(false),
         }
     }
     Ok(true)

@@ -273,74 +273,63 @@ pub(super) fn resolve<'a>(
         return Err("a capture path past the depth budget");
     }
     templates::charge(visited)?;
-    let (first, rest) = path.split_first().ok_or("an empty capture path")?;
-    let mut value = match args.get(*first) {
-        Some(value) => value,
-        None if rest.is_empty() => {
-            if let Some(pattern) = pattern {
-                for _ in node_args(pattern).unwrap_or(&[]) {
+    if path.is_empty() {
+        return Err("an empty capture path");
+    }
+    let mut pattern = pattern;
+    let mut value = None;
+    let mut value_args = args;
+    for (depth, index) in path.iter().enumerate() {
+        templates::charge(visited)?;
+        if depth != 0 {
+            value_args = value.and_then(node_args).unwrap_or(&[]);
+        }
+        let mut actual = *index;
+        let parent_pattern = pattern;
+        if let Some(p) = pattern {
+            let pattern_args = node_args(p).ok_or("a capture outside its pattern")?;
+            if depth != 0 {
+                // Scanning the same pattern for several suffix captures is
+                // real work too. Keep all scans in the expansion's budget.
+                for _ in pattern_args {
                     templates::charge(visited)?;
                 }
-                if super::direct_scalar_pattern(pattern)
-                    && node_args(pattern)
-                        .and_then(|children| children.get(*first))
-                        .and_then(antiquotation_name)
-                        .is_some()
-                {
-                    return Ok(std::borrow::Cow::Owned(Syntax::Missing));
-                }
-            }
-            return Err("a capture without its operand");
-        }
-        None => return Err("a capture without its operand"),
-    };
-    let mut pattern = match pattern {
-        Some(p) => Some(
-            node_args(p)
-                .and_then(|p| p.get(*first))
-                .ok_or("a capture outside its pattern")?,
-        ),
-        None => None,
-    };
-    for index in rest {
-        templates::charge(visited)?;
-        let value_args = node_args(value).ok_or("a capture through a syntax leaf")?;
-        let mut actual = *index;
-        if let Some(p) = pattern {
-            // Scanning the same pattern for several suffix captures is real
-            // work too. Charge it before allocating a projected capture.
-            for _ in node_args(p).unwrap_or(&[]) {
-                templates::charge(visited)?;
-            }
-            if let Some(slice) = slice(p)? {
-                let range = slice
-                    .range(value_args.len())
-                    .ok_or("a capture without fixed ends")?;
-                if *index == slice.prefix.len() {
-                    return Err("a capture path into a repetition marker");
-                }
-                if *index > slice.prefix.len() {
-                    let offset = *index - slice.prefix.len() - 1;
-                    if offset >= slice.fixed_suffix.len() {
-                        return Err("a capture beyond its pattern suffix");
+                if let Some(slice) = slice(p)? {
+                    let range = slice
+                        .range(value_args.len())
+                        .ok_or("a capture without fixed ends")?;
+                    if *index == slice.prefix.len() {
+                        return Err("a capture path into a repetition marker");
                     }
-                    actual = range.end + offset;
+                    if *index > slice.prefix.len() {
+                        let offset = *index - slice.prefix.len() - 1;
+                        if offset >= slice.fixed_suffix.len() {
+                            return Err("a capture beyond its pattern suffix");
+                        }
+                        actual = range.end + offset;
+                    }
                 }
             }
-        }
-        value = value_args
-            .get(actual)
-            .ok_or("a capture without its matched child")?;
-        pattern = match pattern {
-            Some(p) => Some(
-                node_args(p)
-                    .and_then(|p| p.get(*index))
+            pattern = Some(
+                pattern_args
+                    .get(*index)
                     .ok_or("a capture outside its pattern")?,
-            ),
-            None => None,
-        };
+            );
+        }
+        value = value_args.get(actual);
+        // Only ordinary quoted nodes use getArg's Missing default. Null
+        // sequences, atomic wrappers and non-quotation rules stay structural.
+        if value.is_none() && !parent_pattern.is_some_and(super::ordinary_pattern) {
+            return Err("a capture without its matched child");
+        }
     }
-    project_metered(pattern, value, visited)
+    match value {
+        Some(value) => project_metered(pattern, value, visited),
+        None if pattern.and_then(antiquotation_name).is_some() => {
+            Ok(std::borrow::Cow::Owned(Syntax::Missing))
+        }
+        None => Err("a missing child outside a scalar capture"),
+    }
 }
 
 /// Match first, then extract the exact middle, including original source
