@@ -102,6 +102,7 @@ impl Context {
     pub(super) fn imported_record_layout(
         &mut self,
         frame: &RecordFrame<'_>,
+        structures: ImportedStructures,
     ) -> Result<Option<ImportedLayout>, NatDefinitionElabError> {
         self.tick()?;
         let mut head = &frame.constructor.value;
@@ -116,11 +117,6 @@ impl Context {
             return Err(malformed());
         };
         let root = ctor.induct.clone();
-        let structures = ImportedStructures::read(&self.txn.env)
-            .map_err(|problem| failure(SourceInferenceError::Record(problem)))?;
-        if structures.get(&root).is_none() {
-            return Ok(None);
-        }
         // Preserve the physical path for older native records. A newly frozen
         // inherited helper opts into flat dependency ordering; native declared
         // defaults in that record are adapted by their checked prefix length.
@@ -198,13 +194,18 @@ impl Context {
         }
         // With `..`, a later field may fix an earlier one before defaults run.
         // The flat constructor allocates the full field telescope up front.
-        let flat_ellipsis = frame.ellipsis
-            && self
-                .txn
-                .env
-                .contains(&Name::str(name.clone(), "_flat_ctor"));
-        if native
-            && !flat_ellipsis
+        let has_flat_constructor = self
+            .txn
+            .env
+            .contains(&Name::str(name.clone(), "_flat_ctor"));
+        // A registered flat structure can use its checked physical constructor
+        // directly when there are no overrides to instantiate. The bounded seed
+        // has genuine structure metadata, but no generated flat helper.
+        let physical = !has_flat_constructor
+            && order.len() == 1
+            && leaves.iter().all(|field| field.path.len() == 1);
+        let flat_ellipsis = frame.ellipsis && has_flat_constructor;
+        if (physical || native && !flat_ellipsis)
             && flat_defaults.is_empty()
             && !leaves.iter().any(|field| {
                 self.txn.env.contains(&field_helper_name(

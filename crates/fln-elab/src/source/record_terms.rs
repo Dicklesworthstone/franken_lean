@@ -34,7 +34,7 @@ impl std::fmt::Display for RecordTermError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ExpectedRecordType => f.write_str(
-                "record construction requires a known nonrecursive single-constructor type",
+                "record construction requires a known structure type",
             ),
             Self::UnknownField(name) => {
                 write!(f, "unknown record field {}", name.to_display_string())
@@ -1696,19 +1696,19 @@ impl Context {
         }
         let structures = ImportedStructures::read(&self.txn.env)
             .map_err(|problem| failure(SourceInferenceError::Record(problem)))?;
-        let projection_name = if let Some(structure) = structures.get(name) {
-            let mut projection = None;
-            for entry in &structure.fields {
-                self.tick()?;
-                if &entry.name == field {
-                    projection = Some(entry.projection.clone());
-                    break;
-                }
+        let structure = structures
+            .get(name)
+            .ok_or_else(|| error(RecordTermError::UnknownField(field.clone())))?;
+        let mut projection = None;
+        for entry in &structure.fields {
+            self.tick()?;
+            if &entry.name == field {
+                projection = Some(entry.projection.clone());
+                break;
             }
-            projection.ok_or_else(|| error(RecordTermError::UnknownField(field.clone())))?
-        } else {
-            name.append_core(field)
-        };
+        }
+        let projection_name =
+            projection.ok_or_else(|| error(RecordTermError::UnknownField(field.clone())))?;
         if check_access {
             self.require_private_member_access(&projection_name)?;
         }
@@ -2054,8 +2054,8 @@ impl Context {
             && parts.sources.is_empty()
             && parts.annotation.is_none()
             && !parts.ellipsis;
-        let frame = self.start_record_frame(parts, expected, sources)?;
-        if let Some(layout) = self.imported_record_layout(&frame)? {
+        let (frame, structures) = self.start_record_frame(parts, expected, sources)?;
+        if let Some(layout) = self.imported_record_layout(&frame, structures)? {
             return Ok(RecordBuild {
                 frames: Vec::new(),
                 imported: Some(self.start_imported_record(frame, layout)?),
@@ -2103,7 +2103,7 @@ impl Context {
         parts: RecordParts<'a>,
         expected: Option<Expr>,
         sources: Vec<Typed>,
-    ) -> Result<RecordFrame<'a>, NatDefinitionElabError> {
+    ) -> Result<(RecordFrame<'a>, ImportedStructures), NatDefinitionElabError> {
         self.flush(false)?;
         let expected = self.record_expected_type(expected, &sources)?;
         let target = self.whnf(&expected)?;
@@ -2118,6 +2118,11 @@ impl Context {
         let ExprNode::Const { name, levels } = head.node() else {
             return Err(error(RecordTermError::ExpectedRecordType));
         };
+        let structures = ImportedStructures::read(&self.txn.env)
+            .map_err(|e| failure(SourceInferenceError::Record(e)))?;
+        if structures.get(name).is_none() {
+            return Err(error(RecordTermError::ExpectedRecordType));
+        }
         let Some(ConstantInfo::Induct(family)) = self.txn.env.find(name).cloned() else {
             return Err(error(RecordTermError::ExpectedRecordType));
         };
@@ -2169,16 +2174,6 @@ impl Context {
         }
         let inherited = RecordParents::read(&self.txn.env)
             .map_err(|e| failure(SourceInferenceError::Record(e)))?;
-        let structures = if parts
-            .fields
-            .iter()
-            .any(|(path, _)| !path.parent().is_anonymous())
-        {
-            ImportedStructures::read(&self.txn.env)
-                .map_err(|e| failure(SourceInferenceError::Record(e)))?
-        } else {
-            ImportedStructures::default()
-        };
         let mut parents = HashMap::new();
         let mut remaining = RecordBudget::default().max_nodes;
         let physical = direct_fields(&self.txn.env, name, &mut remaining)
@@ -2265,7 +2260,8 @@ impl Context {
             let ExprNode::Const { name, levels } = head.node() else {
                 return Err(error(RecordTermError::ExpectedRecordType));
             };
-            if !matches!(self.txn.env.find(name), Some(ConstantInfo::Induct(family))
+            if structures.get(name).is_none()
+                || !matches!(self.txn.env.find(name), Some(ConstantInfo::Induct(family))
                 if !family.is_unsafe && !family.is_rec && family.num_indices == 0
                 && family.ctors.len() == 1 && params == family.num_params
                 && levels.len() == family.base.level_params.len())
@@ -2291,21 +2287,24 @@ impl Context {
                 type_: source.type_,
             });
         }
-        Ok(RecordFrame {
-            parents,
-            return_codomain: None,
-            fields,
-            constructor,
-            remaining: ctor.num_fields,
-            expected,
-            sources: bound_sources,
-            source_bindings,
-            saved_lctx,
-            defaults,
-            levels,
-            ellipsis: parts.ellipsis,
-            auto_parameters: Vec::new(),
-        })
+        Ok((
+            RecordFrame {
+                parents,
+                return_codomain: None,
+                fields,
+                constructor,
+                remaining: ctor.num_fields,
+                expected,
+                sources: bound_sources,
+                source_bindings,
+                saved_lctx,
+                defaults,
+                levels,
+                ellipsis: parts.ellipsis,
+                auto_parameters: Vec::new(),
+            },
+            structures,
+        ))
     }
 
     /// An unresolved expected type does not hide the update source's structure.
@@ -2501,7 +2500,7 @@ impl Context {
             if state.frames.len() >= RecordBudget::default().max_binders {
                 return Err(failure(SourceInferenceError::ResourceLimit));
             }
-            let mut child = self.start_record_frame(
+            let (mut child, _) = self.start_record_frame(
                 RecordParts {
                     fields,
                     annotation: None,

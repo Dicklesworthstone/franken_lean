@@ -299,8 +299,10 @@ OrOp.mk	unprotected
 OrOp.or	unprotected
 OrOp.rec	unprotected
 PProd	unprotected
+PProd.fst	unprotected
 PProd.mk	unprotected
 PProd.rec	unprotected
+PProd.snd	unprotected
 PUnit	unprotected
 PUnit.rec	unprotected
 PUnit.unit	unprotected

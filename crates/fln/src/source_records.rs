@@ -153,6 +153,47 @@ pub(crate) fn elaboration_outcome<T>(
     }
 }
 
+impl Engine {
+    /// Register the seed's explicitly declared structures, including its generated
+    /// numeric and coercion dictionaries. The normal structure journal checks
+    /// each projection body against the admitted constructor and its field index.
+    pub(super) fn register_seed_structures(
+        &mut self,
+        owners: impl IntoIterator<Item = Name>,
+    ) -> Result<(), EngineAdmissionError> {
+        use fln_elab::records::imported::{StructureEntry, StructureField};
+        let invalid = |_| EngineAdmissionError::UnexpectedPublication {
+            detail: "source seed structure registration failed",
+        };
+        let mut entries = Vec::new();
+        for name in owners {
+            let mut remaining = fln_elab::records::RecordBudget::default().max_nodes;
+            let fields = fln_elab::records::inheritance::direct_fields(
+                &self.environment,
+                &name,
+                &mut remaining,
+            )
+            .map_err(invalid)?
+            .into_iter()
+            .map(|(field, _)| StructureField {
+                projection: name.append_core(&field),
+                name: field,
+                binder_info: fln_core::expr::BinderInfo::Default,
+                subobject: None,
+            })
+            .collect();
+            entries.push(StructureEntry {
+                name,
+                fields,
+                parents: Vec::new(),
+            });
+        }
+        self.environment =
+            fln_elab::records::imported::register(&self.environment, &entries).map_err(invalid)?;
+        Ok(())
+    }
+}
+
 impl EngineBuilder {
     /// Construct a bounded coercion-seed engine using the specified admission limits.
     pub fn build_with_coercion_seed(
@@ -175,6 +216,7 @@ impl EngineBuilder {
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
+        engine.register_seed_structures(seed.classes.iter().cloned())?;
         for name in seed.classes {
             engine.environment = fln_elab::instances::register_class(&engine.environment, &name)
                 .map_err(|_| EngineAdmissionError::UnexpectedPublication {

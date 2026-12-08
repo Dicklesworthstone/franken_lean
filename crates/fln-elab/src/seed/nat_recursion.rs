@@ -239,7 +239,7 @@ fn punit() -> Declaration {
     })
 }
 
-fn pprod() -> Declaration {
+pub(super) fn pprod_declarations() -> Vec<Declaration> {
     let mut terms = Terms::new();
     let alpha = terms.local("α", Expr::sort(level("u")), BinderInfo::Default);
     let beta = terms.local("β", Expr::sort(level("v")), BinderInfo::Default);
@@ -261,10 +261,7 @@ fn pprod() -> Declaration {
         },
         RecordBudget::default(),
     )
-    .expect("fixed PProd family")
-    .into_iter()
-    .next()
-    .expect("record construction emits its family first")
+    .expect("fixed PProd family and projections")
 }
 
 fn nat_cases_on() -> Declaration {
@@ -512,7 +509,10 @@ fn nat_add_functional() -> Declaration {
 pub(super) fn nat_add_support_seed_declarations() -> [Declaration; 8] {
     [
         punit(),
-        pprod(),
+        pprod_declarations()
+            .into_iter()
+            .next()
+            .expect("record construction emits its family first"),
         nat_cases_on(),
         nat_below(),
         nat_brec_on_go(),

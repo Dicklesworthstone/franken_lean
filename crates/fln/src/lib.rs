@@ -1479,6 +1479,12 @@ impl EngineBuilder {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
+        engine.register_seed_structures(
+            ["And", "Iff", "Inhabited", "PProd"]
+                .map(|name| Name::from_components([name]))
+                .into_iter()
+                .chain(numeric.classes.iter().cloned()),
+        )?;
         for name in numeric.classes {
             engine.environment = fln_elab::instances::register_class(&engine.environment, &name)
                 .map_err(|_| EngineAdmissionError::UnexpectedPublication {
