@@ -1190,9 +1190,7 @@ impl ActiveGrammar {
                 }
                 (Some(category), true, descr @ Descr::Node { prec, body, .. })
                     if *category == term
-                        && (ends_with_atom(body, 0, &source_categories)
-                            || (*prec >= LEAD_PREC
-                                && (ends_with_term(body, 0) || symbol_then_argument(body)))) =>
+                        && leading_description_supported(*prec, body, &source_categories) =>
                 {
                     // A named syntax abbreviation keeps `lead` as the default precedence even
                     // when its resolved description ends in an atom (`elabSyntax`). Its node
@@ -1423,6 +1421,21 @@ fn symbol_then_argument(body: &Descr) -> bool {
                 if simple(category).as_deref() == Some("term") && *prec >= 1023))
 }
 
+/// Description routing is shared with artifact admission and shared-head
+/// compatibility. Every optional endpoint needs both its present and absent
+/// readings accounted for before the declaration reaches this route.
+fn leading_description_supported(
+    precedence: u32,
+    body: &Descr,
+    source_categories: &BTreeSet<Name>,
+) -> bool {
+    ends_with_atom(body, 0, source_categories)
+        || (precedence >= LEAD_PREC
+            && (ends_with_term(body, 0)
+                || symbol_then_argument(body)
+                || ends_with_optional_term(body, 0, source_categories)))
+}
+
 /// Whether every input `descr` reads has an atom-bounded endpoint. An argument-
 /// precedence term has the same boundary: `Run::term_end` reads one complete
 /// atom or bracketed term, not the remaining enclosing expression. A registered
@@ -1486,6 +1499,37 @@ fn ends_with_term(descr: &Descr, depth: usize) -> bool {
             Some("orelse") => ends_with_term(left, depth + 1) && ends_with_term(right, depth + 1),
             _ => false,
         },
+        _ => false,
+    }
+}
+
+/// A mandatory atom-bounded prefix can end immediately or read an optional
+/// term-ending tail, as in `"body!" ("with " term)?`. The present case owns the
+/// remaining expression just like `ends_with_term`, so this route requires
+/// `lead` precedence. Do not make `optional` an endpoint-preserving wrapper:
+/// `term ("done")?` has an open endpoint when the final token is absent.
+fn ends_with_optional_term(
+    descr: &Descr,
+    depth: usize,
+    source_categories: &BTreeSet<Name>,
+) -> bool {
+    if depth > MAX_DESCR_DEPTH {
+        return false;
+    }
+    match descr {
+        Descr::Node { body, .. } | Descr::NodeWithAntiquot(_, _, body) => {
+            ends_with_optional_term(body, depth + 1, source_categories)
+        }
+        Descr::Unary(name, body) if input_wrapper(name) => {
+            ends_with_optional_term(body, depth + 1, source_categories)
+        }
+        Descr::Binary(name, left, right) if simple(name).as_deref() == Some("andthen") => {
+            (ends_with_atom(left, depth + 1, source_categories)
+                && matches!(right.as_ref(), Descr::Unary(alias, body)
+                    if simple(alias).as_deref() == Some("optional")
+                        && ends_with_term(body, depth + 2)))
+                || ends_with_optional_term(right, depth + 1, source_categories)
+        }
         _ => false,
     }
 }

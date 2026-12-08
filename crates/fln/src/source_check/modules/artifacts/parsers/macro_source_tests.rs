@@ -34,6 +34,17 @@ public meta import Init.Prelude
 public section
 macro (name := missingKindCoercion) "missingKindCoercion!" : term => `(7)
 "#;
+const PIN_REFUSED_LITERAL_GUARD: &str = r#"module
+prelude
+public import Init.Notation
+public meta import Init.Notation
+public section
+syntax (name := quotedProbe) "quotedProbe! " term : term
+macro_rules
+  | `(quotedProbe! 3) => `(11)
+  | `(quotedProbe! $_x:num) => `(22)
+  | `(quotedProbe! $_x) => `(33)
+"#;
 const PROVIDER: &str = r#"module
 prelude
 public import Init.Notation
@@ -68,6 +79,26 @@ syntax (name := guardedCommand) "guardedCommand! " term:max " => " ident : comma
 macro_rules
   | `(command| guardedCommand! $_x:ident => $n) => `(command| abbrev $n:ident : Nat := 11)
   | `(command| guardedCommand! $_x => $n) => `(command| abbrev $n:ident : Nat := 22)
+syntax (name := nested) "nestedNative! " term : term
+macro_rules
+  | `(nestedNative! ((3))) => `(11)
+  | `(nestedNative! (($x))) => `(Nat.succ $x)
+  | `(nestedNative! (Nat.zero)) => `(22)
+  | `(nestedNative! ($x)) => `(Nat.succ $x)
+  | `(nestedNative! $_x) => `(33)
+syntax (name := nestedGuard) "nestedGuardNative! " term : term
+macro_rules
+  | `(nestedGuardNative! (($_x:num))) => `(77)
+  | `(nestedGuardNative! $_x) => `(88)
+syntax (name := literal) "literalNative! " term : term
+macro_rules
+  | `(literalNative! "β") => `(44)
+  | `(literalNative! 'λ') => `(55)
+  | `(literalNative! $_x) => `(66)
+syntax (name := nullShape) "nullNative!" ("with " term)? : term
+macro_rules
+  | `(nullNative! with $x) => `(Nat.succ $x)
+  | `(nullNative!) => `(99)
 end Exported
 "#;
 const CONSUMER: &str = r#"module
@@ -86,6 +117,18 @@ guardedCommand! Nat.zero => guardedIdent
 guardedCommand! 7 => guardedNumeral
 theorem commandGuard : Eq guardedIdent 11 := Eq.refl 11
 theorem commandFallback : Eq guardedNumeral 22 := Eq.refl 22
+theorem nestedLiteral : Eq (nestedNative! ((3))) 11 := Eq.refl 11
+theorem nestedGuard : Eq (nestedGuardNative! ((4))) 77 := Eq.refl 77
+theorem nestedGuardFallback : Eq (nestedGuardNative! ((Nat.zero))) 88 := Eq.refl 88
+theorem nestedCapture : Eq (nestedNative! ((Nat.zero))) 1 := Eq.refl 1
+theorem nestedIdentifier : Eq (nestedNative! (Nat.zero)) 22 := Eq.refl 22
+theorem nestedScalar : Eq (nestedNative! (7)) 8 := Eq.refl 8
+theorem nestedFallback : Eq (nestedNative! Nat.zero) 33 := Eq.refl 33
+theorem stringPattern : Eq (literalNative! "β") 44 := Eq.refl 44
+theorem charPattern : Eq (literalNative! 'λ') 55 := Eq.refl 55
+theorem literalFallback : Eq (literalNative! "other") 66 := Eq.refl 66
+theorem nullShapePattern : Eq (nullNative! with 8) 9 := Eq.refl 9
+theorem nullEmptyPattern : Eq (nullNative!) 99 := Eq.refl 99
 open scoped Exported
 theorem scopedWorks : Eq (scopedNative! (8 : Nat)) 9 := Eq.refl 9
 theorem scopedRuleWorks : Eq (ruleScoped! (8 : Nat)) 9 := Eq.refl 9
@@ -325,6 +368,15 @@ fn assert_metadata(artifact: &SourceModuleArtifact, code: &IrModule) {
         declaration: owner("guardedCommand"),
         scope: None,
     });
+    expected.extend(
+        ["nested", "nestedGuard", "literal", "nullShape"]
+            .into_iter()
+            .map(|kind| MacroEntry {
+                key: name(&format!("Exported.{kind}")),
+                declaration: owner(kind),
+                scope: None,
+            }),
+    );
     let companions = artifact.companions.as_ref().unwrap();
     for bytes in [&artifact.bytes, &companions.server, &companions.private] {
         let blocks = OleanView::parse(bytes)
@@ -397,6 +449,10 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
         owner_index("skip", 2),
         owner("scopedGuarded"),
         owner("guardedCommand"),
+        owner("nested"),
+        owner("nestedGuard"),
+        owner("literal"),
+        owner("nullShape"),
     ]
     .into_iter()
     .collect();
@@ -429,6 +485,18 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
         "mismatchedContinues",
         "commandGuard",
         "commandFallback",
+        "nestedLiteral",
+        "nestedGuard",
+        "nestedGuardFallback",
+        "nestedCapture",
+        "nestedIdentifier",
+        "nestedScalar",
+        "nestedFallback",
+        "stringPattern",
+        "charPattern",
+        "literalFallback",
+        "nullShapePattern",
+        "nullEmptyPattern",
         "scopedWorks",
         "scopedRuleWorks",
         "scopedGuard",
@@ -440,7 +508,7 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
         ));
     }
     let evaluation = format!(
-        "{CONSUMER}\n#eval generated\n#eval (scopedNative! (20 : Nat))\n#eval generatedRule\n#eval (ruleScoped! (30 : Nat))\n#eval (guardedNative! 7)\n#eval (guardedNative! Nat.zero)\n#eval (skipNative! 7)\n#eval (skipNative! Nat.zero)\n#eval guardedIdent\n#eval guardedNumeral\n"
+        "{CONSUMER}\n#eval generated\n#eval (scopedNative! (20 : Nat))\n#eval generatedRule\n#eval (ruleScoped! (30 : Nat))\n#eval (guardedNative! 7)\n#eval (guardedNative! Nat.zero)\n#eval (skipNative! 7)\n#eval (skipNative! Nat.zero)\n#eval guardedIdent\n#eval guardedNumeral\n#eval (nestedNative! ((3)))\n#eval (nestedGuardNative! ((4)))\n#eval (nestedNative! ((Nat.zero)))\n#eval (nestedNative! (Nat.zero))\n#eval (nestedNative! (7))\n#eval (literalNative! \"β\")\n#eval (literalNative! 'λ')\n#eval (literalNative! \"other\")\n#eval (nullNative! with 8)\n"
     );
     let executed = imported.execute_source_modules_with_deferred_imported_macros(
         &[SourceModuleInput {
@@ -480,6 +548,15 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
             Some(crate::ClosedVmValue::Scalar(33)),
             Some(crate::ClosedVmValue::Scalar(11)),
             Some(crate::ClosedVmValue::Scalar(22)),
+            Some(crate::ClosedVmValue::Scalar(11)),
+            Some(crate::ClosedVmValue::Scalar(77)),
+            Some(crate::ClosedVmValue::Scalar(1)),
+            Some(crate::ClosedVmValue::Scalar(22)),
+            Some(crate::ClosedVmValue::Scalar(8)),
+            Some(crate::ClosedVmValue::Scalar(44)),
+            Some(crate::ClosedVmValue::Scalar(55)),
+            Some(crate::ClosedVmValue::Scalar(66)),
+            Some(crate::ClosedVmValue::Scalar(9)),
         ]
     );
     for source in [
@@ -490,6 +567,15 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
         format!("{CONSUMER}\ntheorem wrongGuard : Eq (guardedNative! Nat.zero) 11 := Eq.refl 11\n"),
         format!(
             "{CONSUMER}\ntheorem wrongClauseContinuation : Eq (skipNative! 7) 33 := Eq.refl 33\n"
+        ),
+        format!(
+            "{CONSUMER}\ntheorem wrongNestedLiteral : Eq (nestedNative! ((4))) 11 := Eq.refl 11\n"
+        ),
+        format!(
+            "{CONSUMER}\ntheorem wrongNestedIdentifier : Eq (nestedNative! (Nat.zero)) 1 := Eq.refl 1\n"
+        ),
+        format!(
+            "{CONSUMER}\ntheorem wrongStringLiteral : Eq (literalNative! \"other\") 44 := Eq.refl 44\n"
         ),
         CONSUMER.replace("open scoped Exported", ""),
         UNOPENED_RULE.to_owned(),
@@ -590,6 +676,28 @@ fn source_macros_publish_checked_code_and_execute_after_physical_reimport() {
         .unwrap();
 }
 
+#[test]
+fn source_macro_artifacts_refuse_pin_rejected_pattern_programs_atomically() {
+    if notation_fixture().is_none() {
+        return;
+    }
+    std::thread::Builder::new().stack_size(STACK).spawn(|| {
+        let base = load(&[], &name("Init.Notation"));
+        let engine = base.engine.clone();
+        let before = engine.logical_root(&KVMap::new());
+        let mut session = SourceModuleSession::from_lean_imports(base, KVMap::new(), limits(), SourceModuleCacheLimits::default());
+        let module = name("RefusedPattern");
+        let refused = session.compile(&[SourceModuleInput { name: &module, source: PIN_REFUSED_LITERAL_GUARD.as_bytes() }],
+            &module, OleanWriteBudget::default());
+        let Err(SourceModuleBuildError::Check(error)) = refused else { panic!("{refused:?}") };
+        assert_eq!(error.disposition(), ("capability", false, 5));
+        assert!(error.to_string().contains("an exported macro combining literal and typed capture clauses before a later fallback"), "{error:?}");
+        assert_eq!(session.retained_modules(), 0);
+        assert_eq!(session.retained_source_bytes(), 0);
+        assert_eq!(engine.logical_root(&KVMap::new()), before);
+    }).unwrap().join().unwrap();
+}
+
 fn reference() -> Option<PathBuf> {
     let Some(path) = std::env::var_os("FLN_REFERENCE_LEAN").map(PathBuf::from) else {
         assert!(
@@ -672,6 +780,8 @@ fn live_reference_executes_native_exported_macro_artifacts() {
             )
             .unwrap();
             run(&reference, &directory, "PreludeOnlyQuotation.lean", false);
+            std::fs::write(directory.join("RefusedPattern.lean"), PIN_REFUSED_LITERAL_GUARD).unwrap();
+            run(&reference, &directory, "RefusedPattern.lean", false);
             std::fs::write(directory.join("Consumer.lean"), CONSUMER).unwrap();
             run(&reference, &directory, "Consumer.lean", true);
             std::fs::write(
@@ -708,6 +818,14 @@ fn live_reference_executes_native_exported_macro_artifacts() {
             )
             .unwrap();
             run(&reference, &directory, "WrongClauseContinuation.lean", false);
+            for (file, declaration) in [
+                ("WrongNestedLiteral.lean", "theorem wrongNestedLiteral : Eq (nestedNative! ((4))) 11 := Eq.refl 11"),
+                ("WrongNestedIdentifier.lean", "theorem wrongNestedIdentifier : Eq (nestedNative! (Nat.zero)) 1 := Eq.refl 1"),
+                ("WrongStringLiteral.lean", "theorem wrongStringLiteral : Eq (literalNative! \"other\") 44 := Eq.refl 44"),
+            ] {
+                std::fs::write(directory.join(file), format!("{CONSUMER}\n{declaration}\n")).unwrap();
+                run(&reference, &directory, file, false);
+            }
         })
         .unwrap()
         .join()

@@ -47,15 +47,18 @@ fn definition(rhs: Syntax) -> SourceMacroDefinition {
 }
 
 fn guarded_definition() -> SourceMacroDefinition {
+    patterned_definition(
+        "syntax (name := choose) \"choose! \" term \" : \" term : term",
+        "macro_rules | `(choose! $x:num : $y:ident) => `(11) | `(choose! $x:ident : $y:num) => `(22) | `(choose! $x : $y) => `($y)",
+    )
+}
+
+fn patterned_definition(parser: &str, registration: &str) -> SourceMacroDefinition {
     use fln_parse::extensions::{FileGrammar, with_grammar};
     let mut grammar = FileGrammar::new(false, &[], Some(name("SourceMacros")))
         .unwrap()
         .own_syntax_only();
-    let registration = "macro_rules | `(choose! $x:num : $y:ident) => `(11) | `(choose! $x:ident : $y:num) => `(22) | `(choose! $x : $y) => `($y)";
-    for text in [
-        "syntax (name := choose) \"choose! \" term \" : \" term : term",
-        registration,
-    ] {
+    for text in [parser, registration] {
         let command = with_grammar(&grammar.grammar(), || {
             fln_parse::parse_source_command(text.as_bytes())
         })
@@ -445,6 +448,207 @@ fn quoted_source_macro_ir_preserves_owned_identifier_backing_and_throwing_result
 }
 
 #[test]
+fn nested_source_macro_ir_matches_literals_identifiers_and_preserves_deep_captures() {
+    let definition = patterned_definition(
+        "syntax (name := nested) \"nested! \" term : term",
+        "macro_rules | `(nested! ((3))) => `(11) | `(nested! ($x:num)) => `($x) | `(nested! (Nat.zero)) => `(22) | `(nested! $_x) => `(33)",
+    );
+    let compiled = prepared(&definition);
+    let (_, _, context, state) = invocation();
+    // A real parenthesis includes hygienicLParen and hygieneInfo nodes. Use
+    // the parser's actual frame, then mutate payloads below; replacing its
+    // whole left frame with an atom would test a different syntax shape.
+    let source = SourceText::from_utf8(b"#check (0)").unwrap();
+    let parsed = fln_parse::parse_source_command(b"#check (0)").unwrap();
+    let mut pending = vec![parsed.syntax()];
+    let frame = loop {
+        let syntax = pending
+            .pop()
+            .expect("the parsed command contains a parenthesis");
+        if let Syntax::Node { kind, args, .. } = syntax {
+            if *kind == name("Lean.Parser.Term.paren") {
+                break syntax.clone();
+            }
+            pending.extend(args.iter());
+        }
+    };
+    let numeral =
+        |value: &str| Syntax::node(name("num"), vec![Syntax::atom(SourceInfo::None, value)]);
+    let paren = |value| {
+        let mut result = frame.clone();
+        let Syntax::Node { args, .. } = &mut result else {
+            unreachable!()
+        };
+        args[1] = value;
+        result
+    };
+    let mut identifier = variable();
+    let Syntax::Ident {
+        val, preresolved, ..
+    } = &mut identifier
+    else {
+        unreachable!()
+    };
+    *val = fln_syntax::hygiene::add_macro_scope(&name("Caller"), &name("Nat.zero"), 19).unwrap();
+    preresolved.push(Preresolved::Decl {
+        name: name("Other.zero"),
+        fields: Vec::new(),
+    });
+    let literal_with_extra = Syntax::node(
+        name("num"),
+        vec![Syntax::atom(SourceInfo::None, "3"), Syntax::Missing],
+    );
+    let mut malformed_paren = paren(numeral("7"));
+    let Syntax::Node { args, .. } = &mut malformed_paren else {
+        unreachable!()
+    };
+    let Syntax::Node { args: left, .. } = &mut args[0] else {
+        unreachable!()
+    };
+    left[0] = Syntax::atom(SourceInfo::None, "ignored keyword");
+    left.push(Syntax::Missing);
+    args.push(Syntax::Missing);
+    for (argument, expected) in [
+        (paren(paren(numeral("3"))), "11"),
+        (paren(paren(literal_with_extra)), "11"),
+        (paren(paren(numeral("03"))), "33"),
+        (paren(numeral("3")), "3"),
+        (paren(numeral("03")), "03"),
+        (paren(identifier), "22"),
+        (paren(paren(Syntax::atom(SourceInfo::None, "num"))), "33"),
+        (malformed_paren, "7"),
+        (Syntax::Missing, "33"),
+    ] {
+        let input = Syntax::node(definition.key.clone(), vec![Syntax::Missing, argument]);
+        let report = compiled.execute(
+            &input,
+            &source,
+            &context,
+            &state,
+            MacroLimits::default(),
+            None,
+        );
+        let Outcome::Complete(Ok(MacroResult::Expanded {
+            syntax,
+            state: actual,
+        })) = &report.outcome
+        else {
+            panic!("{report:?}")
+        };
+        assert_eq!(actual, &state);
+        assert!(
+            matches!(syntax, Syntax::Node { kind, args, .. } if *kind == name("num")
+            && matches!(args.first(), Some(Syntax::Atom { val, .. }) if val == expected)),
+            "{expected}: {report:?}"
+        );
+    }
+
+    let definition = patterned_definition(
+        "syntax (name := nested) \"nested! \" term : term",
+        "macro_rules | `(nested! (($x))) => `($x)",
+    );
+    let compiled = prepared(&definition);
+    let mut short = paren(Syntax::Missing);
+    let Syntax::Node { args, .. } = &mut short else {
+        unreachable!()
+    };
+    args.truncate(1);
+    let input = Syntax::node(definition.key.clone(), vec![Syntax::Missing, paren(short)]);
+    let report = compiled.execute(
+        &input,
+        &source,
+        &context,
+        &state,
+        MacroLimits::default(),
+        None,
+    );
+    assert!(
+        matches!(&report.outcome,
+        Outcome::Complete(Ok(MacroResult::Expanded { syntax: Syntax::Missing, state: actual })) if actual == &state),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn nested_source_macro_ir_checks_null_arity_and_literal_spelling_before_fallback() {
+    let definition = patterned_definition(
+        "syntax (name := branch) \"branch!\" (\"with \" term)? : term",
+        "macro_rules | `(branch! with \"β\") => `(11) | `(branch! with $x) => `($x) | `(branch!) => `(22)",
+    );
+    let compiled = prepared(&definition);
+    let (_, source, context, state) = invocation();
+    let literal =
+        |value: &str| Syntax::node(name("str"), vec![Syntax::atom(SourceInfo::None, value)]);
+    for (payload, expected) in [
+        (
+            Syntax::node(
+                name("null"),
+                vec![Syntax::atom(SourceInfo::None, "with"), literal("\"β\"")],
+            ),
+            Some("11"),
+        ),
+        // Keywords under the same null shape are ignored by the pin as well.
+        (
+            Syntax::node(
+                name("null"),
+                vec![
+                    Syntax::atom(SourceInfo::None, "ignored keyword"),
+                    literal("\"β\""),
+                ],
+            ),
+            Some("11"),
+        ),
+        (
+            Syntax::node(
+                name("null"),
+                vec![Syntax::atom(SourceInfo::None, "with"), literal("\"other\"")],
+            ),
+            Some("\"other\""),
+        ),
+        (Syntax::node(name("null"), Vec::new()), Some("22")),
+        (Syntax::atom(SourceInfo::None, "null"), Some("22")),
+        (Syntax::node(name("null"), vec![Syntax::Missing]), None),
+        (
+            Syntax::node(
+                name("null"),
+                vec![Syntax::Missing, Syntax::Missing, Syntax::Missing],
+            ),
+            None,
+        ),
+    ] {
+        let input = Syntax::node(definition.key.clone(), vec![Syntax::Missing, payload]);
+        let report = compiled.execute(
+            &input,
+            &source,
+            &context,
+            &state,
+            MacroLimits::default(),
+            None,
+        );
+        match (&report.outcome, expected) {
+            (
+                Outcome::Complete(Ok(MacroResult::Expanded {
+                    syntax,
+                    state: actual,
+                })),
+                Some(expected),
+            ) => {
+                assert_eq!(actual, &state);
+                assert!(
+                    matches!(syntax, Syntax::Node { args, .. }
+                    if matches!(args.first(), Some(Syntax::Atom { val, .. }) if val == expected)),
+                    "{report:?}"
+                );
+            }
+            (Outcome::Complete(Ok(MacroResult::Unsupported { state: actual })), None) => {
+                assert_eq!(actual, &state)
+            }
+            _ => panic!("{expected:?}: {report:?}"),
+        }
+    }
+}
+
+#[test]
 fn quoted_source_macro_ir_refuses_unproved_forms_and_bounds_compilation() {
     let base = definition(variable());
     for mutation in 0..7 {
@@ -519,6 +723,34 @@ fn quoted_source_macro_ir_refuses_unproved_forms_and_bounds_compilation() {
         Err(EngineExecutionError::SourceScopeLimit { .. }),
     ));
     prepared(&base);
+}
+
+#[test]
+fn source_macro_ir_refuses_the_pins_literal_then_typed_capture_inference_boundary() {
+    let parser = "syntax (name := probe) \"probe! \" term : term";
+    for registration in [
+        "macro_rules | `(probe! 3) => `(11) | `(probe! $_x:num) => `(22) | `(probe! $_x) => `(33)",
+        "macro_rules | `(probe! ((3))) => `(11) | `(probe! (($_x:num))) => `(22) | `(probe! $_x) => `(33)",
+        "macro_rules | `(probe! 3) => `(11) | `(probe! $_x:ident) => `(22) | `(probe! $_x) => `(33)",
+    ] {
+        let definition = patterned_definition(parser, registration);
+        assert!(
+            matches!(
+                compile(&definition, Limits::default()),
+                Err(EngineExecutionError::NotImplemented {
+                    feature: "an exported macro combining literal and typed capture clauses before a later fallback"
+                })
+            ),
+            "{registration}"
+        );
+    }
+    for registration in [
+        "macro_rules | `(probe! 3) => `(11) | `(probe! $_x:num) => `(22)",
+        "macro_rules | `(probe! $_x:num) => `(22) | `(probe! 3) => `(11) | `(probe! $_x) => `(33)",
+        "macro_rules | `(probe! ((3))) => `(11) | `(probe! ($_x:num)) => `(22) | `(probe! $_x) => `(33)",
+    ] {
+        prepared(&patterned_definition(parser, registration));
+    }
 }
 
 #[test]

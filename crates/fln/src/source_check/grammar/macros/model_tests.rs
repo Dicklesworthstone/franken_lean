@@ -252,6 +252,9 @@ fn source_macro_model_refuses_well_typed_counterfeit_helper_bodies() {
         validate(environment, &BTreeSet::new(), usize::MAX).unwrap();
         for (label, result) in [
             ("Lean.Syntax.isOfKind", "Bool.false"),
+            ("Lean.Syntax.matchesNull", "Bool.false"),
+            ("Lean.Syntax.matchesIdent", "Bool.false"),
+            ("Lean.Syntax.matchesLit", "Bool.false"),
             ("Lean.Syntax.getArg", "Lean.Syntax.missing"),
             ("Lean.TSyntax.raw", "Lean.Syntax.missing"),
             ("Lean.SourceInfo.fromRef", "Lean.SourceInfo.none"),

@@ -350,6 +350,43 @@ fn nested_fixed_sequences_keep_exact_arity_and_identifier_guards() {
 }
 
 #[test]
+fn empty_quoted_sequences_follow_matches_null_for_the_null_atom() {
+    use fln_syntax::source::SourceInfo;
+
+    let mut file = grammar();
+    declare(
+        &mut file,
+        r#"syntax (name := emptySequence) "emptySequence!" "[" term,* "]" : term"#,
+    )
+    .unwrap();
+    declare(&mut file, "macro_rules | `(emptySequence![]) => `(11)").unwrap();
+    let rule = file
+        .rules()
+        .find_map(|(kind, rule)| (kind == &name("emptySequence")).then_some(rule))
+        .unwrap();
+    let atom = |text: &str| Syntax::atom(SourceInfo::None, text);
+    for (sequence, matches) in [
+        (Syntax::node(name("null"), vec![]), true),
+        (atom("null"), true),
+        (Syntax::Missing, false),
+        (Syntax::node(name("null"), vec![Syntax::Missing]), false),
+    ] {
+        assert_eq!(
+            rule.expand_root(
+                &Syntax::node(
+                    name("emptySequence"),
+                    vec![Syntax::Missing, Syntax::Missing, sequence, Syntax::Missing],
+                ),
+                &name("Probe"),
+                1,
+                SourceInfo::None,
+            ),
+            Ok(matches.then(|| Syntax::node(name("num"), vec![atom("11")]))),
+        );
+    }
+}
+
+#[test]
 fn grammar_snapshot_keeps_rules_and_hygiene_independent_of_cached_views() {
     let mut file = grammar();
     declare(&mut file, "syntax \"snapshot! \" term : term").unwrap();

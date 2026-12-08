@@ -332,12 +332,30 @@ impl<'a> Builder<'a> {
         })?;
         let mut conditions = Vec::new();
         for guard in *guards {
-            let index = u64::try_from(guard.index)
-                .map_err(|_| unsupported("an unrepresentable source macro guard index"))?;
-            let index = self.number(index, IrType::TObject)?;
-            let argument = self.native("Lean.Syntax.getArg", &[INPUT, index])?;
-            let kind = self.name(&guard.kind)?;
-            conditions.push(self.native("Lean.Syntax.isOfKind", &[argument, kind])?);
+            let argument = self.capture(guard.path())?;
+            let matched = match guard {
+                SourceMacroGuard::Kind { kind, .. }
+                | SourceMacroGuard::CaptureKind { kind, .. } => {
+                    let kind = self.name(kind)?;
+                    self.native("Lean.Syntax.isOfKind", &[argument, kind])?
+                }
+                SourceMacroGuard::Null { arity, .. } => {
+                    let arity = u64::try_from(*arity)
+                        .map_err(|_| unsupported("an unrepresentable source macro null arity"))?;
+                    let arity = self.number(arity, IrType::TObject)?;
+                    self.native("Lean.Syntax.matchesNull", &[argument, arity])?
+                }
+                SourceMacroGuard::Ident { value, .. } => {
+                    let value = self.name(value)?;
+                    self.native("Lean.Syntax.matchesIdent", &[argument, value])?
+                }
+                SourceMacroGuard::Literal { kind, value, .. } => {
+                    let kind = self.name(kind)?;
+                    let value = self.string(value)?;
+                    self.native("Lean.Syntax.matchesLit", &[argument, kind, value])?
+                }
+            };
+            conditions.push(matched);
         }
         let prefix = std::mem::take(&mut self.statements);
         let guarded = self.branch_state();
@@ -394,15 +412,23 @@ impl<'a> Builder<'a> {
         )?;
         let mut values = BTreeMap::new();
         for (path, variable) in &rule.variables {
-            let index = u64::try_from(path[0])
-                .map_err(|_| unsupported("an unrepresentable source macro capture index"))?;
-            let index = self.number(index, IrType::TObject)?;
-            let value = self.native("Lean.Syntax.getArg", &[INPUT, index])?;
+            let value = self.capture(path)?;
             values.insert(variable, value);
         }
         let value = self.syntax(&rule.rhs, source, &values, info, quotation, scope, 0)?;
         let result = self.constructor(layout::RESULT_OK, "EStateM.Result.ok", &[value, STATE])?;
         self.finish(result)
+    }
+
+    fn capture(&mut self, path: &[usize]) -> Result<IrIndex> {
+        let mut value = INPUT;
+        for index in path {
+            let index = u64::try_from(*index)
+                .map_err(|_| unsupported("an unrepresentable source macro capture index"))?;
+            let index = self.number(index, IrType::TObject)?;
+            value = self.native("Lean.Syntax.getArg", &[value, index])?;
+        }
+        Ok(value)
     }
 
     fn emit(&mut self, statement: IrStmt) -> Result<()> {

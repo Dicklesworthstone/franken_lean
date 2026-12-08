@@ -291,7 +291,9 @@ pub(super) fn matches_with_budget(
                 }
                 let va = node_args(value).unwrap_or(&[]);
                 if *kind == Name::from_components(["null"]) {
-                    if !null_args(value).is_some_and(|args| args.len() == pa.len()) {
+                    // matchesNull uses isOfKind and getNumArgs. In the zero
+                    // arity case even the atom "null" has the required shape.
+                    if !syntax_is_of_kind(value, kind) || va.len() != pa.len() {
                         return Ok(false);
                     }
                 } else if !syntax_is_of_kind(value, kind) {

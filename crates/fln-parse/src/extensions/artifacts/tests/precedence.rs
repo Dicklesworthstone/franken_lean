@@ -393,6 +393,176 @@ fn imported_open_ended_operand_minima_leave_lower_precedence_suffixes_outside() 
     assert!(contains(body, "term_^_"));
 }
 
+fn optional_term_body(minimum: u32) -> Descr {
+    sequence(
+        symbol("optionalBody!"),
+        Descr::Unary(
+            name("optional"),
+            Box::new(sequence(symbol("with "), Descr::Cat(name("term"), minimum))),
+        ),
+    )
+}
+
+fn optional_term_parser(declaration: &str, precedence: u32, body: Descr) -> ImportedSyntaxEntry {
+    parser(
+        declaration,
+        "term",
+        None,
+        Descr::Node {
+            kind: name(declaration),
+            prec: precedence,
+            body: Box::new(body),
+        },
+    )
+}
+
+#[test]
+fn imported_optional_term_tails_preserve_shapes_and_expression_boundaries() {
+    for minimum in [0, 66] {
+        let mut file = at_precedence(0);
+        file.import_artifact(&ImportedSyntaxModule {
+            entries: vec![
+                token("optionalBody!", None),
+                optional_term_parser(
+                    "Library.optionalBody",
+                    LEAD_PREC,
+                    optional_term_body(minimum),
+                ),
+            ],
+        })
+        .unwrap();
+
+        let absent = operand(&file, "optionalBody!");
+        kind(&absent, "Library.optionalBody");
+        assert!(node(&node(&absent, "Library.optionalBody")[1], "null").is_empty());
+
+        let present = operand(&file, "optionalBody! with f x * y + z");
+        let optional = node(&node(&present, "Library.optionalBody")[1], "null");
+        assert_eq!(optional.len(), 2);
+        assert!(matches!(&optional[0], Syntax::Atom { val, .. } if val == "with"));
+        kind(
+            &optional[1],
+            if minimum == 0 { "term_+_" } else { "term_*_" },
+        );
+        kind(
+            &present,
+            if minimum == 0 {
+                "Library.optionalBody"
+            } else {
+                "term_+_"
+            },
+        );
+
+        // Exercise the scalar dispatcher separately from generated command
+        // parsing: artifact admission must not leave this production inert.
+        for expression in ["optionalBody!", "optionalBody! with 8"] {
+            let source = format!("def result := {expression}");
+            let scalar = with_grammar(&file.grammar(), || {
+                crate::extensions::with_parse_errors(|| {
+                    crate::parse_definition_with_grammar(
+                        source.as_bytes(),
+                        DefinitionGrammar::Scalar,
+                    )
+                })
+            })
+            .unwrap();
+            assert!(contains(scalar.syntax(), "Library.optionalBody"));
+        }
+
+        kind(&operand(&file, "optionalBody! + 1"), "term_+_");
+        kind(&operand(&file, "(optionalBody! with 8) + 1"), "term_+_");
+        kind(&operand(&file, "f (optionalBody!)"), "Lean.Parser.Term.app");
+        for expression in [
+            "optionalBody! with",
+            "f optionalBody!",
+            "optionalBody! with 8 +",
+        ] {
+            let source = format!("def result := bounded! [{expression}]");
+            assert!(parse(&file, &source).is_err(), "{source}");
+        }
+    }
+}
+
+#[test]
+fn native_exported_optional_term_tails_execute_after_import() {
+    let mut library = grammar();
+    let declaration = parse(
+        &library,
+        r#"syntax (name := Library.optionalBody) "optionalBody!" ("with " term)? : term"#,
+    )
+    .unwrap();
+    library.declare(&declaration).unwrap();
+    let mut consumer = at_precedence(0);
+    consumer
+        .import_native(&library.export_native().unwrap())
+        .unwrap();
+
+    let absent = operand(&consumer, "optionalBody!");
+    assert!(node(&node(&absent, "Library.optionalBody")[1], "null").is_empty());
+    let present = operand(&consumer, "optionalBody! with 8 + 1");
+    let optional = node(&node(&present, "Library.optionalBody")[1], "null");
+    assert_eq!(optional.len(), 2);
+    kind(&optional[1], "term_+_");
+}
+
+#[test]
+fn identical_optional_term_tails_share_description_dispatch() {
+    let mut file = at_precedence(0);
+    file.import_artifact(&ImportedSyntaxModule {
+        entries: vec![
+            token("optionalBody!", None),
+            optional_term_parser("Library.optionalFirst", LEAD_PREC, optional_term_body(0)),
+            optional_term_parser("Library.optionalSecond", LEAD_PREC, optional_term_body(0)),
+        ],
+    })
+    .unwrap();
+    for expression in ["optionalBody!", "optionalBody! with 8"] {
+        let parsed = operand(&file, expression);
+        kind(&parsed, "choice");
+        let alternatives = node(&parsed, "choice");
+        assert_eq!(alternatives.len(), 2);
+        kind(&alternatives[0], "Library.optionalSecond");
+        kind(&alternatives[1], "Library.optionalFirst");
+    }
+}
+
+#[test]
+fn unsupported_optional_term_endpoints_refuse_without_partial_import() {
+    let optional = |body| Descr::Unary(name("optional"), Box::new(body));
+    for (precedence, body) in [
+        (LEAD_PREC - 1, optional_term_body(0)),
+        (LEAD_PREC, optional(optional_term_body(0))),
+        // An absent final token exposes the preceding open term. It must not
+        // turn this lower-precedence production into an atom-bounded one.
+        (
+            LEAD_PREC - 1,
+            sequence(
+                sequence(symbol("optionalBody!"), Descr::Cat(name("term"), 0)),
+                optional(symbol("done!")),
+            ),
+        ),
+    ] {
+        let mut file = grammar();
+        let before = file.grammar();
+        let generation = file.generation;
+        assert!(
+            file.import_artifact(&ImportedSyntaxModule {
+                entries: vec![
+                    token("optionalBody!", None),
+                    token("done!", None),
+                    optional_term_parser("Library.optionalBody", precedence, body),
+                ],
+            })
+            .is_err()
+        );
+        assert_eq!(file.generation, generation);
+        assert!(Rc::ptr_eq(&before, &file.grammar()));
+        assert!(!file.grammar().table().contains("optionalBody!"));
+        assert!(file.artifact.imported.is_empty());
+        assert_eq!(file.artifact.work, 0);
+    }
+}
+
 #[test]
 fn imported_simple_prefixes_honor_both_leading_and_operand_precedence() {
     let mut file = at_precedence(65);

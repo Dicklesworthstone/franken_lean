@@ -165,11 +165,10 @@ fn parser_dispatch<'a>(
             operand: *minimum,
         });
     }
-    (ends_with_atom(body, 0, categories) || (*prec >= LEAD_PREC && ends_with_term(body, 0)))
-        .then_some(ParserDispatch::Description {
-            precedence: *prec,
-            body,
-        })
+    leading_description_supported(*prec, body, categories).then_some(ParserDispatch::Description {
+        precedence: *prec,
+        body,
+    })
 }
 
 /// Account for structural equality and prefix inspection before comparing
@@ -763,7 +762,7 @@ fn registration(
 /// `lead` or above, unless they have the exact simple-prefix shape whose operand
 /// is handled by the Pratt stack.
 fn leading_term_supported(precedence: u32, body: &Descr, categories: &BTreeSet<Name>) -> bool {
-    if ends_with_atom(body, 0, categories) || (precedence >= LEAD_PREC && ends_with_term(body, 0)) {
+    if leading_description_supported(precedence, body, categories) {
         return true;
     }
     matches!(body, Descr::Binary(alias, left, right)

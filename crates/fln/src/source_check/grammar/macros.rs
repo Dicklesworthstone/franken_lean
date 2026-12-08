@@ -94,12 +94,44 @@ fn name(text: &str) -> Name {
     Name::from_components(text.split('.'))
 }
 
-/// One direct argument kind test from the pin's quotation matcher. Keyword
-/// atoms and unannotated/pseudo captures add no test, even on malformed input.
+/// One check from the pin's quotation matcher, addressed through `getArg`.
+/// Ordinary nodes test only their kind; null sequences also test their arity,
+/// and literals and identifiers use the pin's dedicated matching operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ScalarGuard {
-    pub index: usize,
-    pub kind: Name,
+pub(crate) enum ScalarGuard {
+    Kind {
+        path: Vec<usize>,
+        kind: Name,
+    },
+    CaptureKind {
+        path: Vec<usize>,
+        kind: Name,
+    },
+    Null {
+        path: Vec<usize>,
+        arity: usize,
+    },
+    Ident {
+        path: Vec<usize>,
+        value: Name,
+    },
+    Literal {
+        path: Vec<usize>,
+        kind: Name,
+        value: String,
+    },
+}
+
+impl ScalarGuard {
+    pub(crate) fn path(&self) -> &[usize] {
+        match self {
+            Self::Kind { path, .. }
+            | Self::CaptureKind { path, .. }
+            | Self::Null { path, .. }
+            | Self::Ident { path, .. }
+            | Self::Literal { path, .. } => path,
+        }
+    }
 }
 
 /// Retain exactly one registration from a newest-first source clause chain.
@@ -181,12 +213,21 @@ fn scalar_guards(
         }
         measure_name(kind, usage, limits)?;
         let mut variables = Vec::new();
-        for (index, operand) in args.iter().enumerate() {
+        let mut pending: Vec<_> = args
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(index, operand)| (operand, vec![index]))
+            .collect();
+        while let Some((operand, path)) = pending.pop() {
             usage.work = usage
                 .work
-                .checked_add(1)
+                .checked_add(path.len().saturating_add(1))
                 .filter(|work| *work <= limits.max_nodes)
                 .ok_or_else(|| limit("source macro pattern work", limits.max_nodes))?;
+            if path.len() >= limits.max_depth.min(64) {
+                return Err(limit("source macro pattern path", limits.max_depth.min(64)));
+            }
             if let Syntax::Atom { val, .. } = operand {
                 usage.bytes = usage
                     .bytes
@@ -195,8 +236,80 @@ fn scalar_guards(
                     .ok_or_else(|| limit("source macro pattern bytes", limits.max_bytes))?;
                 continue;
             }
+            if let Syntax::Ident { val, .. } = operand {
+                guards.push(ScalarGuard::Ident {
+                    path,
+                    value: val.clone(),
+                });
+                continue;
+            }
             let alternatives: &[Syntax] = match operand {
-                Syntax::Node { kind, args, .. } if *kind == name("choice") => args,
+                Syntax::Node { kind, args, .. }
+                    if *kind == name("choice")
+                        && args.iter().all(|alternative| {
+                            alternative
+                                .kind()
+                                .is_some_and(|kind| kind.leaf_view() == LeafView::Str("antiquot"))
+                        }) =>
+                {
+                    args
+                }
+                Syntax::Node { kind, args, .. }
+                    if kind.leaf_view() != LeafView::Str("antiquot") =>
+                {
+                    if kind.to_display_string().contains("antiquot") {
+                        return Err(unsupported(
+                            "an exported macro_rules pattern with repetition or escaped antiquotation",
+                        ));
+                    }
+                    if *kind == name("patternIgnore") {
+                        continue;
+                    }
+                    if *kind == name("ident") {
+                        return Err(unsupported(
+                            "an exported macro_rules pattern with a noncanonical identifier node",
+                        ));
+                    }
+                    if args.len() >= limits.max_depth.min(64) {
+                        return Err(limit(
+                            "source macro pattern arguments",
+                            limits.max_depth.min(64),
+                        ));
+                    }
+                    if ["num", "str", "char", "name", "scientific"]
+                        .into_iter()
+                        .any(|literal| *kind == name(literal))
+                    {
+                        let [Syntax::Atom { val, .. }] = args.as_slice() else {
+                            return Err(unsupported(
+                                "an exported macro_rules pattern with a malformed literal",
+                            ));
+                        };
+                        guards.push(ScalarGuard::Literal {
+                            path,
+                            kind: kind.clone(),
+                            value: val.clone(),
+                        });
+                        continue;
+                    }
+                    guards.push(if *kind == name("null") {
+                        ScalarGuard::Null {
+                            path: path.clone(),
+                            arity: args.len(),
+                        }
+                    } else {
+                        ScalarGuard::Kind {
+                            path: path.clone(),
+                            kind: kind.clone(),
+                        }
+                    });
+                    for (index, child) in args.iter().enumerate().rev() {
+                        let mut child_path = path.clone();
+                        child_path.push(index);
+                        pending.push((child, child_path));
+                    }
+                    continue;
+                }
                 _ => std::slice::from_ref(operand),
             };
             let canonical = alternatives.first().ok_or_else(|| {
@@ -209,7 +322,7 @@ fn scalar_guards(
                 })
             {
                 return Err(unsupported(
-                    "an exported macro_rules pattern with nested or literal operands",
+                    "an exported macro_rules pattern with malformed capture alternatives",
                 ));
             }
             let Syntax::Node { args, .. } = canonical else {
@@ -261,8 +374,8 @@ fn scalar_guards(
                             "an exported macro_rules guard with multiple syntax kinds",
                         ));
                     }
-                    guards.push(ScalarGuard {
-                        index,
+                    guards.push(ScalarGuard::CaptureKind {
+                        path: path.clone(),
                         kind: canonical.kind().expect("checked capture node").parent(),
                     });
                 }
@@ -294,11 +407,11 @@ fn scalar_guards(
                     ));
                 }
             };
-            variables.push((vec![index], variable));
+            variables.push((path, variable));
         }
         if variables != rule.variables {
             return Err(unsupported(
-                "an exported macro_rules pattern with non-scalar or repeated capture paths",
+                "an exported macro_rules pattern with inconsistent scalar capture paths",
             ));
         }
     }
@@ -397,6 +510,9 @@ pub(crate) fn dependencies() -> BTreeSet<Name> {
         "Lean.Syntax.ident",
         "Lean.Syntax.getArg",
         "Lean.Syntax.isOfKind",
+        "Lean.Syntax.matchesNull",
+        "Lean.Syntax.matchesIdent",
+        "Lean.Syntax.matchesLit",
         "Lean.Syntax.Preresolved",
         "Lean.Syntax.Preresolved.namespace",
         "Lean.Syntax.Preresolved.decl",
@@ -525,16 +641,27 @@ pub(crate) fn scalar_program(
             measure_name(variable, &mut usage, limits)?;
             usage.work = usage
                 .work
-                .checked_add(1)
+                .checked_add(path.len().saturating_add(1))
                 .filter(|work| *work <= limits.max_nodes)
                 .ok_or_else(|| limit("source macro template work", limits.max_nodes))?;
-            if path.len() != 1
+            if path.is_empty()
                 || variable.is_anonymous()
                 || !seen.insert(variable)
                 || !paths.insert(path)
             {
                 return Err(unsupported(
                     "an exported macro with non-scalar or repeated capture names",
+                ));
+            }
+            if path.len() >= limits.max_depth.min(64) {
+                return Err(limit("source macro capture path", limits.max_depth.min(64)));
+            }
+            // A pattern-free rule is the direct macro command's scalar
+            // argument list. Nested paths need the corresponding validated
+            // pattern, so metadata alone cannot invent a deeper capture.
+            if rule.pattern.is_none() && path.len() != 1 {
+                return Err(unsupported(
+                    "an exported macro with a nested capture but no checked pattern",
                 ));
             }
         }
@@ -639,6 +766,35 @@ pub(crate) fn scalar_program(
             return Err(limit("source macro template bytes", limits.max_bytes));
         }
         usage = Usage { work, bytes };
+    }
+    // The pinned quotation compiler can leave its result monad unresolved
+    // when a literal branch precedes an annotated capture at the same path
+    // and another clause follows. Two-clause and reverse-order programs do
+    // elaborate. Until that source-inference interaction is reproduced, keep
+    // this bounded family outside export rather than accept pin-rejected
+    // source merely because its normalized matcher is well typed.
+    let mut literal_paths = BTreeSet::new();
+    for (index, guards) in program.iter().enumerate() {
+        for guard in guards {
+            usage.work = usage
+                .work
+                .checked_add(guard.path().len().saturating_add(1))
+                .filter(|work| *work <= limits.max_nodes)
+                .ok_or_else(|| limit("source macro pattern work", limits.max_nodes))?;
+            if index + 1 < program.len()
+                && let ScalarGuard::CaptureKind { path, .. } = guard
+                && literal_paths.contains(&path.as_slice())
+            {
+                return Err(unsupported(
+                    "an exported macro combining literal and typed capture clauses before a later fallback",
+                ));
+            }
+        }
+        for guard in guards {
+            if let ScalarGuard::Literal { path, .. } = guard {
+                literal_paths.insert(path.as_slice());
+            }
+        }
     }
     Ok((program, usage))
 }
@@ -841,10 +997,26 @@ fn logical_definition(
         };
         let mut condition = None;
         for guard in guards {
-            let index = builder.natural(guard.index)?;
-            let argument = builder.app("Lean.Syntax.getArg", &[], [input.clone(), index])?;
-            let kind = builder.quoted_name(&guard.kind)?;
-            let matched = builder.app("Lean.Syntax.isOfKind", &[], [argument, kind])?;
+            let argument = builder.capture(&input, guard.path())?;
+            let matched = match guard {
+                ScalarGuard::Kind { kind, .. } | ScalarGuard::CaptureKind { kind, .. } => {
+                    let kind = builder.quoted_name(&kind)?;
+                    builder.app("Lean.Syntax.isOfKind", &[], [argument, kind])?
+                }
+                ScalarGuard::Null { arity, .. } => {
+                    let arity = builder.natural(arity)?;
+                    builder.app("Lean.Syntax.matchesNull", &[], [argument, arity])?
+                }
+                ScalarGuard::Ident { value, .. } => {
+                    let value = builder.quoted_name(&value)?;
+                    builder.app("Lean.Syntax.matchesIdent", &[], [argument, value])?
+                }
+                ScalarGuard::Literal { kind, value, .. } => {
+                    let kind = builder.quoted_name(&kind)?;
+                    let value = builder.string(&value)?;
+                    builder.app("Lean.Syntax.matchesLit", &[], [argument, kind, value])?
+                }
+            };
             condition = Some(match condition {
                 None => matched,
                 Some(previous) => {
@@ -964,6 +1136,15 @@ impl Builder<'_> {
         Ok(Expr::lit(Literal::Nat(NatLit::from_u64(value))))
     }
 
+    fn capture(&mut self, input: &Expr, path: &[usize]) -> Result<Expr, EngineExecutionError> {
+        let mut result = input.clone();
+        for index in path {
+            let index = self.natural(*index)?;
+            result = self.app("Lean.Syntax.getArg", &[], [result, index])?;
+        }
+        Ok(result)
+    }
+
     fn string(&mut self, text: &str) -> Result<Expr, EngineExecutionError> {
         self.work(1)?;
         self.bytes(text.len())?;
@@ -1062,8 +1243,7 @@ impl Builder<'_> {
                 ..
             } => {
                 if let Some((path, _)) = variables.iter().find(|(_, variable)| variable == val) {
-                    let index = self.natural(path[0])?;
-                    return self.app("Lean.Syntax.getArg", &[], [input.clone(), index]);
+                    return self.capture(input, path);
                 }
                 let backing = self.string(raw_val.backing(source))?;
                 let span = raw_val.span();

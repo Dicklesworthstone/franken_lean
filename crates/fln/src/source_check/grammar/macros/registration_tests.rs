@@ -85,12 +85,12 @@ fn scalar_rule_export_retains_concrete_guards_and_one_complete_registration() {
     assert_eq!(
         program,
         vec![
-            vec![ScalarGuard {
-                index: 1,
+            vec![ScalarGuard::CaptureKind {
+                path: vec![1],
                 kind: name("num")
             }],
-            vec![ScalarGuard {
-                index: 1,
+            vec![ScalarGuard::CaptureKind {
+                path: vec![1],
                 kind: name("ident")
             }],
             vec![],
@@ -116,11 +116,89 @@ fn scalar_rule_export_retains_concrete_guards_and_one_complete_registration() {
 }
 
 #[test]
+fn scalar_rule_export_retains_nested_literal_identifier_and_null_patterns() {
+    for (registration, expected) in [
+        (
+            "macro_rules | `(probe! 3) => `(7)",
+            vec![ScalarGuard::Literal {
+                path: vec![1],
+                kind: name("num"),
+                value: "3".into(),
+            }],
+        ),
+        (
+            "macro_rules | `(probe! Nat.zero) => `(7)",
+            vec![ScalarGuard::Ident {
+                path: vec![1],
+                value: name("Nat.zero"),
+            }],
+        ),
+        (
+            "macro_rules | `(probe! ($x)) => `(Nat.succ $x)",
+            vec![
+                ScalarGuard::Kind {
+                    path: vec![1],
+                    kind: name("Lean.Parser.Term.paren"),
+                },
+                ScalarGuard::Kind {
+                    path: vec![1, 0],
+                    kind: name("Lean.Parser.Term.hygienicLParen"),
+                },
+                ScalarGuard::Kind {
+                    path: vec![1, 0, 1],
+                    kind: name("hygieneInfo"),
+                },
+                ScalarGuard::Ident {
+                    path: vec![1, 0, 1, 0],
+                    value: Name::anonymous(),
+                },
+            ],
+        ),
+    ] {
+        let (key, original) = rule(
+            "syntax (name := probe) \"probe! \" term : term",
+            registration,
+        );
+        let normalized = scalar_registration(&key, original.cases()).unwrap();
+        assert_eq!(normalized.pattern, original.pattern, "{registration}");
+        assert_eq!(normalized.variables, original.variables, "{registration}");
+        let program = scalar_guards(
+            &key,
+            &normalized,
+            &mut Usage { work: 0, bytes: 0 },
+            Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(program, expected, "{registration}");
+    }
+    let (key, original) = rule(
+        "syntax (name := branch) \"branch! \" (\"left\" <|> \"right\") term : term",
+        "macro_rules | `(branch! left $x) => `(Nat.succ $x)",
+    );
+    let normalized = scalar_registration(&key, original.cases()).unwrap();
+    assert!(matches!(
+        scalar_guards(&key, &normalized, &mut Usage { work: 0, bytes: 0 }, Limits::default())
+            .unwrap().as_slice(),
+        [ScalarGuard::Kind { path, kind }] if path == &[1] && *kind == name("token.left")
+    ));
+    let (key, original) = rule(
+        "syntax (name := optionalProbe) \"optional!\" (\"with \" term)? : term",
+        "macro_rules | `(optional! with $x) => `(Nat.succ $x)",
+    );
+    let normalized = scalar_registration(&key, original.cases()).unwrap();
+    assert_eq!(normalized.variables[0].0, vec![1, 1]);
+    assert!(matches!(
+        scalar_guards(&key, &normalized, &mut Usage { work: 0, bytes: 0 }, Limits::default())
+            .unwrap().as_slice(),
+        [ScalarGuard::Null { path, arity: 2 }] if path == &[1]
+    ));
+}
+
+#[test]
 fn scalar_rule_export_does_not_erase_unsupported_pattern_structure() {
     for registration in [
-        "macro_rules | `(probe! 3) => `(7)",
-        "macro_rules | `(probe! ($x)) => `(Nat.succ $x)",
-        "macro_rules | `(probe! $x) => `(7) | `(probe! ($y)) => `(Nat.succ $y)",
+        "macro_rules | `(probe! [$xs,*]) => `([$xs,*])",
+        "macro_rules | `(probe! $x) => `(7) | `(probe! [$ys,*]) => `([$ys,*])",
     ] {
         let (key, original) = rule(
             "syntax (name := probe) \"probe! \" term : term",
@@ -131,11 +209,6 @@ fn scalar_rule_export_does_not_erase_unsupported_pattern_structure() {
             "{registration}"
         );
     }
-    let (key, original) = rule(
-        "syntax (name := branch) \"branch! \" (\"left\" <|> \"right\") term : term",
-        "macro_rules | `(branch! left $x) => `(Nat.succ $x)",
-    );
-    assert!(scalar_registration(&key, original.cases()).is_err());
     let (key, mut original) = rule(
         "syntax (name := binder) \"binder! \" term : term",
         "macro_rules | `(binder! $x) => `(7)",

@@ -21,6 +21,9 @@ Lean.Syntax.atom
 Lean.Syntax.ident
 Lean.Syntax.getArg
 Lean.Syntax.isOfKind
+Lean.Syntax.matchesNull
+Lean.Syntax.matchesIdent
+Lean.Syntax.matchesLit
 Lean.Syntax.Preresolved
 Lean.Syntax.Preresolved.namespace
 Lean.Syntax.Preresolved.decl
