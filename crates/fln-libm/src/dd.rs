@@ -228,6 +228,25 @@ pub(crate) fn exp_core(x: Dd) -> (Dd, i32) {
     (m, k)
 }
 
+/// Evaluate `2^x` for a double-double `x` with single final `scalbn` rounding
+/// (~105-bit precision before final rounding; exact on integer `x`).
+pub(crate) fn exp2_to_f64(x: Dd) -> f64 {
+    if x.hi >= 1024.0 {
+        return f64::INFINITY;
+    }
+    if x.hi <= -1075.0 {
+        return 0.0;
+    }
+    if x.lo == 0.0 && crate::trunc(x.hi) == x.hi {
+        return crate::scalbn(1.0, x.hi as i32);
+    }
+    let exponent = crate::round(x.hi);
+    let fraction = x.sub(Dd::from_f64(exponent));
+    let arg = LN2.mul(fraction);
+    let m = Dd::ONE.add(expm1_small(arg));
+    crate::scalbn(m.to_f64(), exponent as i32)
+}
+
 /// Evaluate `exp(x)` as a binary64 with single final `scalbn` rounding.
 pub(crate) fn exp_to_f64(x: Dd) -> f64 {
     if x.hi > 710.0 {

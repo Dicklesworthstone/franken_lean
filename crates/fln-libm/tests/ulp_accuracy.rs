@@ -1115,6 +1115,35 @@ fn golden_correctly_rounded_complete_census_f64_and_f32() {
             0xc085_2800_0000_0000,
             0x0000_0000_0000_0002,
         ),
+        // Power-of-two bases with fractional exponents (would drift ~350 ULP without exact two_prod):
+        (
+            "pow",
+            m::pow,
+            0x0000_0000_0000_0001,
+            0xbfee_7ef9_db22_d0e5,
+            0x7fe6_f9a0_f37f_f894,
+        ),
+        (
+            "pow",
+            m::pow,
+            0x4090_0000_0000_0000,
+            0x4059_1555_5555_5555,
+            0x7ea4_28a2_f98d_71d1,
+        ),
+        (
+            "pow",
+            m::pow,
+            0x4000_0000_0000_0000,
+            0xc090_ca00_0000_0000,
+            0x0000_0000_0000_0001,
+        ),
+        (
+            "pow",
+            m::pow,
+            0x3fe0_0000_0000_0000,
+            0x4090_ca00_0000_0000,
+            0x0000_0000_0000_0001,
+        ),
         (
             "atan2",
             m::atan2,

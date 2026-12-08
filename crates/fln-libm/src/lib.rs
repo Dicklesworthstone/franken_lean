@@ -311,7 +311,7 @@ pub fn tan(x: f64) -> f64 {
     if invalid(x) || x.is_infinite() {
         return canonical_nan();
     }
-    if x == 0.0 {
+    if x == 0.0 || abs(x) < f64::from_bits(0x3c80_0000_0000_0000) {
         return x;
     }
     let (r, tail, q) = reduce_quadrant(x);
@@ -713,7 +713,12 @@ pub fn cbrt(x: f64) -> f64 {
     for _ in 0..8 {
         y = (2.0 * y + scaled / (y * y)) / 3.0;
     }
-    copysign(scalbn(y, q), x)
+    // One double-double Newton refinement brings cbrt within ~0.501 ULP.
+    let y_dd = Dd::from_f64(y);
+    let y2 = y_dd.mul(y_dd);
+    let rem = Dd::from_f64(scaled).sub(y2.mul(y_dd));
+    let refined = y_dd.add(rem.div(y2.mul_f64(3.0))).to_f64();
+    copysign(scalbn(refined, q), x)
 }
 
 fn is_integral(x: f64) -> bool {
@@ -797,27 +802,30 @@ pub fn pow(x: f64, y: f64) -> f64 {
         return sqrt(ax);
     }
 
-    // Exact power-of-two bases avoid any transcendental approximation.
-    let (m, e) = frexp(ax);
-    if m == 0.5 {
-        let base_exp = (e - 1) as f64;
-        let scaled = base_exp * y;
-        return copysign(exp2(scaled), sign);
-    }
-
-    // Small integer exponents use scaled double-double binary exponentiation.
-    if is_integral(y) && abs(y) <= 64.0 {
-        let mag = dd::pow_scaled_small_u64(m, e, abs(y) as u64, y < 0.0);
-        return copysign(mag, sign);
-    }
-
-    // Huge exponents where |y * ln(ax)| cannot be finite bypass Veltkamp split.
-    if abs(y) > 1.0e290 {
+    // Huge exponents where |y * ln(ax)| cannot be finite bypass Veltkamp split
+    // (smallest possible |ln(ax)| for ax != 1 is ~1.11e-16, so |y| > 1e20 guarantees
+    // |y * ln(ax)| > 11_000 >> 746).
+    if abs(y) > 1.0e20 {
         let mag = if (ax > 1.0) == (y > 0.0) {
             f64::INFINITY
         } else {
             0.0
         };
+        return copysign(mag, sign);
+    }
+
+    // Exact power-of-two bases compute `base_exp * y` in exact double-double
+    // so fractional exponents with large `|base_exp * y|` never lose low bits.
+    let (m, e) = frexp(ax);
+    if m == 0.5 {
+        let base_exp = (e - 1) as f64;
+        let scaled = Dd::two_prod(base_exp, y);
+        return copysign(dd::exp2_to_f64(scaled), sign);
+    }
+
+    // Small integer exponents use scaled double-double binary exponentiation.
+    if is_integral(y) && abs(y) <= 64.0 {
+        let mag = dd::pow_scaled_small_u64(m, e, abs(y) as u64, y < 0.0);
         return copysign(mag, sign);
     }
 
