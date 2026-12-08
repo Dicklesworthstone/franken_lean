@@ -300,7 +300,7 @@ pub fn render_goals_panel(
                 .unwrap_or_default();
             raw_lines.push((
                 Some("\x1b[1m"),
-                format!("Goal #{}{tag_str}", goal.index + 1),
+                format!("Goal #{}{tag_str}", goal.index.saturating_add(1)),
             ));
 
             // Preserve EXACT hypothesis declaration order!
@@ -340,7 +340,8 @@ pub fn render_goals_panel(
                 ),
             ));
         }
-        let hidden_goals = (panel.goals.len() - shown_goals) + panel.remaining as usize;
+        let hidden_goals =
+            (panel.goals.len() - shown_goals).saturating_add(panel.remaining as usize);
         if hidden_goals > 0 {
             raw_lines.push((Some("\x1b[2m"), format!("... +{hidden_goals} more goal(s)")));
         }

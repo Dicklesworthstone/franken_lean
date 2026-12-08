@@ -692,10 +692,44 @@ pub fn render_tex_unicode(tex: &str) -> String {
 fn render_prose_with_inline_math(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(open) = rest.find('$') {
-        out.push_str(&html_escape(&rest[..open]));
-        let after_open = &rest[open + 1..];
-        if let Some(close) = after_open.find('$') {
+    while let Some(pos) = rest.find(['$', '\\']) {
+        out.push_str(&html_escape(&rest[..pos]));
+        if rest[pos..].starts_with("\\$") {
+            out.push('$');
+            rest = &rest[pos + 2..];
+            continue;
+        }
+        if rest[pos..].starts_with('\\') {
+            out.push('\\');
+            rest = &rest[pos + 1..];
+            continue;
+        }
+        // Display math `$$...$$` inside prose.
+        if let Some(after_dd) = rest[pos..].strip_prefix("$$") {
+            if let Some(close) = after_dd.find("$$")
+                && close > 0
+            {
+                let tex = &after_dd[..close];
+                let rendered = render_tex_unicode(tex);
+                let _ = write!(
+                    out,
+                    "<div class=\"fln-math-display\" data-tex=\"{}\" role=\"math\" aria-label=\"{}\">{}</div>",
+                    html_escape(tex),
+                    html_escape(tex),
+                    html_escape(&rendered)
+                );
+                rest = &after_dd[close + 2..];
+                continue;
+            }
+            out.push_str("$$");
+            rest = after_dd;
+            continue;
+        }
+        // Inline math `$...$` (non-empty).
+        let after_open = &rest[pos + 1..];
+        if let Some(close) = after_open.find('$')
+            && close > 0
+        {
             let tex = &after_open[..close];
             let rendered = render_tex_unicode(tex);
             let _ = write!(
@@ -752,27 +786,34 @@ fn json_escape(input: &str) -> String {
 }
 
 fn wrap_ascii_lines(input: &str, width: usize) -> Vec<String> {
-    let clean: String = input
-        .chars()
-        .map(|c| {
-            if c.is_ascii() && !c.is_ascii_control() {
-                c
-            } else if c == '\t' {
-                ' '
-            } else {
-                '?'
-            }
-        })
-        .collect();
-    if clean.is_empty() {
-        return vec![String::new()];
-    }
     let mut out = Vec::new();
-    let mut start = 0usize;
-    while start < clean.len() {
-        let end = (start + width).min(clean.len());
-        out.push(clean[start..end].to_owned());
-        start = end;
+    for raw_line in input.split('\n') {
+        let trimmed = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let clean: String = trimmed
+            .chars()
+            .map(|c| {
+                if c.is_ascii() && !c.is_ascii_control() {
+                    c
+                } else if c == '\t' {
+                    ' '
+                } else {
+                    '?'
+                }
+            })
+            .collect();
+        if clean.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut start = 0usize;
+        while start < clean.len() {
+            let end = (start + width).min(clean.len());
+            out.push(clean[start..end].to_owned());
+            start = end;
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
     }
     out
 }

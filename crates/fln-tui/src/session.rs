@@ -64,6 +64,10 @@ pub enum TuiError {
         expected: u64,
         actual: u64,
     },
+    SessionMismatch {
+        expected: String,
+        actual: String,
+    },
     SessionDisconnected,
     Inconclusive(TuiInconclusive),
 }
@@ -95,6 +99,12 @@ impl fmt::Display for TuiError {
                 write!(
                     f,
                     "toolchain epoch mismatch: expected {expected}, got {actual}"
+                )
+            }
+            Self::SessionMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "lantern session mismatch: expected `{expected}`, got `{actual}`"
                 )
             }
             Self::SessionDisconnected => write!(f, "lantern RPC session disconnected"),
@@ -284,7 +294,14 @@ impl InfoViewSessionState {
     }
 
     /// Reconnect to a (possibly restarted) Lantern daemon session at `new_epoch`.
+    /// Releases any previously active snapshot and clears stale session state.
     pub fn reconnect(&mut self, new_session_id: impl Into<String>, new_epoch: u64) {
+        if let Some(binding) = self.active_binding.take() {
+            self.released_snapshots.push(binding.snapshot_id);
+        }
+        self.active_panel = None;
+        self.active_diagnostics.clear();
+        self.active_widgets.clear();
         self.connected = true;
         self.expected_epoch = new_epoch;
         self.current_session_id = Some(new_session_id.into());
@@ -331,6 +348,14 @@ impl InfoViewSessionState {
             return Err(TuiError::EpochMismatch {
                 expected: self.expected_epoch,
                 actual: binding.epoch,
+            });
+        }
+        if let Some(ref expected_sid) = self.current_session_id
+            && &binding.session_id != expected_sid
+        {
+            return Err(TuiError::SessionMismatch {
+                expected: expected_sid.clone(),
+                actual: binding.session_id,
             });
         }
         if binding.publication_generation < self.current_generation {

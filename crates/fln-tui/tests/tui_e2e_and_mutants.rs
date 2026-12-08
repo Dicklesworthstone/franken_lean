@@ -191,8 +191,21 @@ fn session_guards_anti_promotion_reconnect_and_snapshot_release() {
         TuiError::SessionDisconnected
     );
 
-    // 6. Reconnect after daemon restart allows fresh generation 1 cleanly + explicit shutdown release.
+    // 6. Reconnect after daemon restart allows fresh generation 1 cleanly, rejects zombie
+    //    replies from the old session_id, and releases active snapshot on direct reconnect/exit!
     sess.reconnect("lantern-sess-2", 433);
+    let mut zombie = sample_binding(1, 1, 199, Some([0xEE; 32]));
+    zombie.session_id = "lantern-sess-1".to_owned();
+    zombie.epoch = 433;
+    assert_eq!(
+        sess.apply_update(zombie, sample_panel(false), Vec::new(), Vec::new())
+            .unwrap_err(),
+        TuiError::SessionMismatch {
+            expected: "lantern-sess-2".to_owned(),
+            actual: "lantern-sess-1".to_owned(),
+        }
+    );
+
     let mut b_new = sample_binding(1, 1, 200, Some([0xEE; 32]));
     b_new.session_id = "lantern-sess-2".to_owned();
     b_new.epoch = 433;
@@ -201,8 +214,18 @@ fn session_guards_anti_promotion_reconnect_and_snapshot_release() {
             .unwrap(),
         DisplayGrade::Verified
     );
-    assert_eq!(sess.release_active_snapshot(), Some(200));
+    // Direct reconnect without prior mark_disconnected releases snapshot 200 automatically!
+    sess.reconnect("lantern-sess-3", 433);
+    assert!(sess.active_panel().is_none());
     assert_eq!(sess.released_snapshots(), &[100, 101, 102, 200]);
+
+    let mut b_3 = sample_binding(1, 1, 300, Some([0xFF; 32]));
+    b_3.session_id = "lantern-sess-3".to_owned();
+    b_3.epoch = 433;
+    sess.apply_update(b_3, sample_panel(false), Vec::new(), Vec::new())
+        .unwrap();
+    assert_eq!(sess.release_active_snapshot(), Some(300));
+    assert_eq!(sess.released_snapshots(), &[100, 101, 102, 200, 300]);
 }
 
 #[test]

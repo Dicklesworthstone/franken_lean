@@ -230,6 +230,28 @@ fn receipt_binding_staleness_downgrade_xss_tex_unicode_and_pdf_generation() {
     let highlighted = fln_doc::highlight_lean_html("def s := \"\\α\" -- ok");
     assert!(highlighted.contains("\\α"));
     assert!(highlighted.contains("<span class=\"st\">"));
+
+    // 9. Escaped `\$` and `$$...$$` display math in prose + multi-line prose in PDF!
+    let prose_page = DocPage {
+        name: n(&["Math", "Prose"]),
+        kind: DocPageKind::Declaration,
+        logical_root: root_v1,
+        stale: false,
+        sections: vec![DocSection {
+            heading: "Escapes".to_owned(),
+            blocks: vec![DocBlock::Prose(
+                "Costs \\$5 and \\$10.\nDisplay: $$\\forall x \\in \\mathbb{R}, x = x$$".to_owned(),
+            )],
+        }],
+    };
+    let prose_html = render_page_html(&prose_page, None, &cfg, FolioLimits::default()).unwrap();
+    assert!(prose_html.contains("Costs $5 and $10."));
+    assert!(prose_html.contains("<div class=\"fln-math-display\""));
+    assert!(prose_html.contains("∀ x ∈ ℝ, x = x"));
+    let prose_pdf = render_page_pdf(&prose_page, &cfg, FolioLimits::default()).unwrap();
+    let prose_pdf_str = String::from_utf8_lossy(&prose_pdf);
+    assert!(prose_pdf_str.contains("(Costs \\\\$5 and \\\\$10.) Tj"));
+    assert!(!prose_pdf_str.contains("?Display:"));
 }
 
 #[test]
