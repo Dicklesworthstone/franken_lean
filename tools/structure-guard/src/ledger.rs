@@ -1122,12 +1122,22 @@ pub fn process_spawn_sites(text: &str) -> Vec<ProcessSpawnSite> {
             continue;
         }
         let tok = &lexemes[idx];
-        if tok.text == "process" && is_double_colon(&lexemes, idx + 1) {
+        if tok.text == "process" && lexemes.get(idx + 1).is_some_and(|l| l.text == "as") {
+            sites.push(ProcessSpawnSite {
+                line: tok.line,
+                shape: "process-alias",
+            });
+        } else if tok.text == "process" && is_double_colon(&lexemes, idx + 1) {
             if let Some(next) = lexemes.get(idx + 3) {
                 if next.text == "Command" {
                     sites.push(ProcessSpawnSite {
                         line: next.line,
                         shape: "process::Command",
+                    });
+                } else if next.text == "ProcessGroupChild" {
+                    sites.push(ProcessSpawnSite {
+                        line: next.line,
+                        shape: "process::ProcessGroupChild",
                     });
                 } else if next.text == "*" {
                     sites.push(ProcessSpawnSite {
@@ -1145,6 +1155,18 @@ pub fn process_spawn_sites(text: &str) -> Vec<ProcessSpawnSite> {
                             sites.push(ProcessSpawnSite {
                                 line: inner.line,
                                 shape: "process::{Command}",
+                            });
+                        } else if inner.text == "ProcessGroupChild" {
+                            sites.push(ProcessSpawnSite {
+                                line: inner.line,
+                                shape: "process::{ProcessGroupChild}",
+                            });
+                        } else if inner.text == "self"
+                            && lexemes.get(scan + 1).is_some_and(|l| l.text == "as")
+                        {
+                            sites.push(ProcessSpawnSite {
+                                line: inner.line,
+                                shape: "process::{self-alias}",
                             });
                         } else if inner.text == "*" {
                             sites.push(ProcessSpawnSite {

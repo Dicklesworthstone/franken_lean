@@ -126,8 +126,8 @@ pub struct ExternalWitnessSampleDecision {
 /// Deterministic, entropy-free foreign external-witness sampling policy (plan §8.3c).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExternalWitnessSamplePolicyV1 {
-    pub standard_numerator: u16,
-    pub standard_denominator: u16,
+    standard_numerator: u16,
+    standard_denominator: u16,
 }
 
 impl Default for ExternalWitnessSamplePolicyV1 {
@@ -150,6 +150,14 @@ impl ExternalWitnessSamplePolicyV1 {
             standard_numerator,
             standard_denominator,
         })
+    }
+
+    pub const fn standard_numerator(self) -> u16 {
+        self.standard_numerator
+    }
+
+    pub const fn standard_denominator(self) -> u16 {
+        self.standard_denominator
     }
 
     /// Deterministically decide whether `witness` must check `content` under
@@ -236,7 +244,7 @@ impl ExternalWitnessReport {
         SeatEvidenceV1 {
             seat: ReceiptSeatKindV1::ExternalWitness,
             engine_id: self.witness.engine_id().to_owned(),
-            engine_version: self.engine_version.max(1),
+            engine_version: self.engine_version,
             engine_build_root: self.engine_build_root,
             fuel: self.fuel,
             outcome: self.outcome,
@@ -967,6 +975,20 @@ pub fn publish_and_log_receipt(
     if log_store.is_some() && receipt.consensus_policy == ConsensusPolicyV1::CompatibilityBenchmark
     {
         return Outcome::Complete(Err(AdmissionPublicationError::NonAttestablePolicyForLog));
+    }
+    if receipt.consensus_status == ConsensusStatusV1::AgreedAccepted
+        && let Some(store) = log_store.as_deref()
+        && store.log().tree_size() >= store.log().limits().max_total_entries
+    {
+        return Outcome::Inconclusive(fln_core::outcome::Inconclusive::resource(
+            fln_core::outcome::ResourceUsage {
+                reason: fln_core::diag::ResourceReason::StructuralBudget {
+                    unit: fln_core::diag::StructuralUnit::ProducedNodes,
+                },
+                allowed: store.log().limits().max_total_entries,
+                observed: store.log().tree_size().saturating_add(1),
+            },
+        ));
     }
 
     if receipt.consensus_status.is_halted() {

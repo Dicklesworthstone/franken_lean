@@ -2522,6 +2522,22 @@ fn d2_spawn_confinement_refuses_planted_production_command_new_and_aliases() {
             "pub fn sneak() { let _ = ProcessGroupChild::spawn; }\n",
         ),
         (
+            "d2-spawn-module-alias",
+            "use std::process as p;\n\
+             use p::Command as Cmd;\n\
+             pub fn sneak() { let _ = Cmd::new(\"sh\"); }\n",
+        ),
+        (
+            "d2-spawn-pgc-alias",
+            "use fln_unsafe_abi::process::ProcessGroupChild as Pgc;\n\
+             pub fn sneak() { let _ = Pgc::spawn; }\n",
+        ),
+        (
+            "d2-spawn-self-alias",
+            "use std::process::{self as p};\n\
+             pub fn sneak() { let _ = p::id(); }\n",
+        ),
+        (
             "d2-spawn-compound-cfg",
             "#[cfg(not(feature = \"never\"))]\n\
              mod sneaky {\n\
