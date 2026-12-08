@@ -75,6 +75,105 @@ fn identifiers(syntax: &Syntax) -> Vec<Name> {
 }
 
 #[test]
+fn direct_quoted_guards_follow_get_kind_and_missing_root_arguments() {
+    use fln_syntax::source::SourceInfo;
+
+    let mut file = grammar();
+    declare(
+        &mut file,
+        r#"syntax (name := guardedRoot) "guardedRoot! " term : term"#,
+    )
+    .unwrap();
+    declare(
+        &mut file,
+        "macro_rules | `(guardedRoot! $x:num) => `(11) | `(guardedRoot! $x:term) => `(22)",
+    )
+    .unwrap();
+    let rule = file
+        .rules()
+        .find_map(|(kind, rule)| (kind == &name("guardedRoot")).then_some(rule))
+        .unwrap();
+    let atom = |text: &str| Syntax::atom(SourceInfo::None, text);
+    // Pin: getArg supplies Missing for absent children, keyword atoms impose
+    // no test, extra arguments are ignored, and atom "num" has kind `num`.
+    for (args, expected) in [
+        (vec![], "22"),
+        (vec![Syntax::Missing], "22"),
+        (vec![Syntax::Missing, atom("num"), Syntax::Missing], "11"),
+        (
+            vec![atom("wrong keyword"), Syntax::node(name("num"), vec![])],
+            "11",
+        ),
+        (
+            vec![atom("wrong keyword"), Syntax::node(name("ident"), vec![])],
+            "22",
+        ),
+    ] {
+        assert_eq!(
+            rule.expand_root(
+                &Syntax::node(name("guardedRoot"), args),
+                &name("Probe"),
+                1,
+                SourceInfo::None,
+            ),
+            Ok(Some(Syntax::node(name("num"), vec![atom(expected)])))
+        );
+    }
+    assert_eq!(
+        rule.expand_root(&atom("guardedRoot"), &name("Probe"), 1, SourceInfo::None),
+        Ok(Some(Syntax::node(name("num"), vec![atom("22")])))
+    );
+    assert_eq!(
+        rule.expand_root(
+            &Syntax::node(name("differentRoot"), vec![atom("keyword"), atom("num")]),
+            &name("Probe"),
+            1,
+            SourceInfo::None,
+        ),
+        Ok(None)
+    );
+}
+
+#[test]
+fn a_direct_quoted_capture_returns_missing_without_an_operand() {
+    use fln_syntax::source::SourceInfo;
+
+    let mut file = grammar();
+    declare(
+        &mut file,
+        r#"syntax (name := missingCapture) "missingCapture! " term : term"#,
+    )
+    .unwrap();
+    declare(&mut file, "macro_rules | `(missingCapture! $x) => return x").unwrap();
+    let rule = file
+        .rules()
+        .find_map(|(kind, rule)| (kind == &name("missingCapture")).then_some(rule))
+        .unwrap();
+    for input in [
+        Syntax::node(name("missingCapture"), vec![]),
+        Syntax::atom(SourceInfo::None, "missingCapture"),
+    ] {
+        assert_eq!(
+            rule.expand_root(&input, &name("Probe"), 1, SourceInfo::None),
+            Ok(Some(Syntax::Missing))
+        );
+    }
+    let supplied = Syntax::atom(SourceInfo::None, "caller capture");
+    assert_eq!(
+        rule.expand_root(
+            &Syntax::node(
+                name("missingCapture"),
+                vec![Syntax::Missing, supplied.clone(), Syntax::Missing],
+            ),
+            &name("Probe"),
+            1,
+            SourceInfo::None,
+        ),
+        Ok(Some(supplied))
+    );
+}
+
+#[test]
 fn grammar_snapshot_keeps_rules_and_hygiene_independent_of_cached_views() {
     let mut file = grammar();
     declare(&mut file, "syntax \"snapshot! \" term : term").unwrap();

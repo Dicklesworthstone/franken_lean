@@ -274,7 +274,26 @@ pub(super) fn resolve<'a>(
     }
     templates::charge(visited)?;
     let (first, rest) = path.split_first().ok_or("an empty capture path")?;
-    let mut value = args.get(*first).ok_or("a capture without its operand")?;
+    let mut value = match args.get(*first) {
+        Some(value) => value,
+        None if rest.is_empty() => {
+            if let Some(pattern) = pattern {
+                for _ in node_args(pattern).unwrap_or(&[]) {
+                    templates::charge(visited)?;
+                }
+                if super::direct_scalar_pattern(pattern)
+                    && node_args(pattern)
+                        .and_then(|children| children.get(*first))
+                        .and_then(antiquotation_name)
+                        .is_some()
+                {
+                    return Ok(std::borrow::Cow::Owned(Syntax::Missing));
+                }
+            }
+            return Err("a capture without its operand");
+        }
+        None => return Err("a capture without its operand"),
+    };
     let mut pattern = match pattern {
         Some(p) => Some(
             node_args(p)
@@ -463,7 +482,7 @@ impl Sequence<'_> {
                 };
             for value in values {
                 templates::charge(visited)?;
-                if !super::capture_kind_matches(self.capture, value)? {
+                if !super::capture_kind_matches(self.capture, value, visited)? {
                     return Ok(false);
                 }
             }

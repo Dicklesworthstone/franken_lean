@@ -177,6 +177,33 @@ pub(super) fn matches(rule: &NotationRule, args: &[Syntax]) -> Result<bool, &'st
     matches_with_budget(rule, args, &mut 0)
 }
 
+/// An ordinary quoted node with only keyword atoms and scalar captures uses
+/// `isOfKind` at its root and `getArg` for its children. The pin does not check
+/// its arity or keyword payloads. Null sequences and literal/identifier roots
+/// have different matching rules and stay on the structural path below.
+pub(super) fn direct_scalar_pattern(pattern: &Syntax) -> bool {
+    let Syntax::Node { kind, args, .. } = pattern else {
+        return false;
+    };
+    *kind != Name::from_components(["null"])
+        && !atoms::is_kind(kind)
+        && args.len() <= MAX_TEMPLATE_NODES
+        && args.iter().all(|child| {
+            matches!(child, Syntax::Atom { .. }) || antiquotation_name(child).is_some()
+        })
+}
+
+/// `Syntax.getKind` assigns atoms their complete spelling as a simple name;
+/// it does not assign them a shared `atom` kind.
+pub(super) fn syntax_is_of_kind(syntax: &Syntax, expected: &Name) -> bool {
+    match syntax {
+        Syntax::Node { kind, .. } => kind == expected,
+        Syntax::Ident { .. } => *expected == Name::from_components(["ident"]),
+        Syntax::Atom { val, .. } => *expected == Name::from_components([val.as_str()]),
+        Syntax::Missing => *expected == Name::from_components(["missing"]),
+    }
+}
+
 /// A mixed-dispatch registration may contain many source clauses. Keep their
 /// work in one budget even when earlier clauses fail before walking a node.
 pub(super) fn matches_with_budget(
@@ -191,6 +218,20 @@ pub(super) fn matches_with_budget(
     let Some(patterns) = node_args(pattern) else {
         return Err("a quoted macro pattern without a syntax node");
     };
+    if direct_scalar_pattern(pattern) {
+        let missing = Syntax::Missing;
+        for (index, child) in patterns.iter().enumerate() {
+            charge_match(visited)?;
+            if matches!(child, Syntax::Atom { .. }) {
+                continue;
+            }
+            let value = args.get(index).unwrap_or(&missing);
+            if !capture_kind_matches(child, value, visited)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
     if patterns.len() != args.len() {
         return Ok(false);
     }
@@ -230,7 +271,7 @@ pub(super) fn matches_with_budget(
             // The pin's getHeadInfo checks explicit concrete kinds, even for
             // anonymous captures. A category's pseudo kind (for example term)
             // is not an actual node kind and remains an unconditional capture.
-            if !capture_kind_matches(pattern, value)? {
+            if !capture_kind_matches(pattern, value, visited)? {
                 return Ok(false);
             }
             continue;
@@ -295,10 +336,14 @@ fn charge_match(visited: &mut usize) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn capture_kind_matches(pattern: &Syntax, value: &Syntax) -> Result<bool, &'static str> {
-    let pattern =
+fn capture_kind_matches(
+    pattern: &Syntax,
+    value: &Syntax,
+    visited: &mut usize,
+) -> Result<bool, &'static str> {
+    let canonical =
         canonical_antiquotation(pattern).ok_or("a quoted capture without an antiquotation node")?;
-    let Syntax::Node { kind, args, .. } = pattern else {
+    let Syntax::Node { args, .. } = canonical else {
         return Err("a quoted capture without an antiquotation node");
     };
     let [_, _, _, annotation] = args.as_slice() else {
@@ -310,14 +355,90 @@ fn capture_kind_matches(pattern: &Syntax, value: &Syntax) -> Result<bool, &'stat
     if !kind_is(annotation, &["antiquotName"]) {
         return Err("a quoted capture with a malformed kind annotation");
     }
-    let expected = kind.parent();
-    if components(&expected).last().map(String::as_str) == Some("pseudo") {
-        return Ok(true);
+    let alternatives = if kind_is(pattern, &["choice"]) {
+        node_args(pattern).ok_or("a quoted capture without antiquotation alternatives")?
+    } else {
+        std::slice::from_ref(pattern)
+    };
+    let mut all_pseudo = true;
+    let mut matched = false;
+    for alternative in alternatives {
+        charge_match(visited)?;
+        let Syntax::Node { kind, .. } = alternative else {
+            return Err("a quoted capture without an antiquotation node");
+        };
+        let mut expected = kind.parent();
+        let pseudo = expected.leaf_view() == LeafView::Str("pseudo");
+        all_pseudo &= pseudo;
+        if pseudo {
+            expected = expected.parent();
+        }
+        matched |= syntax_is_of_kind(value, &expected);
     }
-    Ok(match value {
-        Syntax::Node { kind, .. } => *kind == expected,
-        Syntax::Ident { .. } => expected == Name::from_components(["ident"]),
-        Syntax::Atom { .. } => expected == Name::from_components(["atom"]),
-        Syntax::Missing => expected == Name::from_components(["missing"]),
-    })
+    Ok(all_pseudo || matched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capture(kind: &[&str]) -> Syntax {
+        Syntax::node(
+            Name::str(Name::from_components(kind.iter().copied()), "antiquot"),
+            vec![
+                Syntax::atom(SourceInfo::None, "$"),
+                null_node(Vec::new()),
+                Syntax::atom(SourceInfo::None, "_"),
+                Syntax::node(
+                    Name::from_components(["antiquotName"]),
+                    vec![
+                        Syntax::atom(SourceInfo::None, ":"),
+                        Syntax::atom(SourceInfo::None, "capture"),
+                    ],
+                ),
+            ],
+        )
+    }
+
+    #[test]
+    fn anonymous_concrete_choices_test_every_kind_within_the_shared_budget() {
+        let choice = Syntax::node(
+            Name::from_components(["choice"]),
+            vec![capture(&["num"]), capture(&["str"])],
+        );
+        for value in [
+            Syntax::node(Name::from_components(["num"]), Vec::new()),
+            Syntax::node(Name::from_components(["str"]), Vec::new()),
+            Syntax::atom(SourceInfo::None, "str"),
+        ] {
+            assert!(capture_kind_matches(&choice, &value, &mut 0).unwrap());
+        }
+        assert!(!capture_kind_matches(&choice, &Syntax::Missing, &mut 0).unwrap());
+        let mut visited = MAX_TEMPLATE_NODES - 1;
+        assert_eq!(
+            capture_kind_matches(
+                &choice,
+                &Syntax::atom(SourceInfo::None, "num"),
+                &mut visited
+            ),
+            Err("quoted macro matching past the node budget")
+        );
+    }
+
+    #[test]
+    fn only_all_pseudo_kind_choices_are_unconditional() {
+        let mixed = Syntax::node(
+            Name::from_components(["choice"]),
+            vec![capture(&["term", "pseudo"]), capture(&["num"])],
+        );
+        assert!(!capture_kind_matches(&mixed, &Syntax::Missing, &mut 0).unwrap());
+        assert!(
+            capture_kind_matches(&mixed, &Syntax::atom(SourceInfo::None, "term"), &mut 0).unwrap()
+        );
+        let pseudo = Syntax::node(
+            Name::from_components(["choice"]),
+            vec![capture(&["term", "pseudo"]), capture(&["tactic", "pseudo"])],
+        );
+        assert!(capture_kind_matches(&pseudo, &Syntax::Missing, &mut 0).unwrap());
+    }
 }

@@ -42,9 +42,19 @@ impl NotationRule {
         macro_scope: u64,
         reference: SourceInfo,
     ) -> Result<Option<Syntax>, TemplateExpansionError> {
-        let operands = match input {
-            Syntax::Node { kind, args, .. } if !atoms::is_kind(kind) => args.as_slice(),
-            _ => std::slice::from_ref(input),
+        let operands = match self.pattern.as_ref() {
+            Some(pattern @ Syntax::Node { kind, .. })
+                if quotation::direct_scalar_pattern(pattern) =>
+            {
+                if !quotation::syntax_is_of_kind(input, kind) {
+                    return Ok(None);
+                }
+                node_args(input).unwrap_or(&[])
+            }
+            _ => match input {
+                Syntax::Node { kind, args, .. } if !atoms::is_kind(kind) => args.as_slice(),
+                _ => std::slice::from_ref(input),
+            },
         };
         let Some(rule) = self.matching_case(operands, || Ok(()))? else {
             return Ok(None);
