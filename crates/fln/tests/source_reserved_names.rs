@@ -1,7 +1,7 @@
 //! Reserved declaration names, as the pin refuses them: `checkNotAlreadyDeclared`
 //! (Lean/Elab/DeclModifiers.lean:29-55) over the ported `registerReservedNamePredicate`
-//! predicates, and `ensureEqnReservedNamesAvailable` (Lean/Meta/Eqns.lean:89-92). Every program
-//! here was run through the pinned `lean` v4.32.0 first (2026-10-11); a refusal quotes its message.
+//! predicates, and `ensureEqnReservedNamesAvailable` (Lean/Meta/Eqns.lean:89-92). The original fixtures
+//! were run through the pinned `lean` v4.32.0 first (2026-10-11); a refusal quotes its message.
 #![forbid(unsafe_code)]
 use fln::{Budget, Engine, EngineAdmissionLimits, KVMap, SourceCheckLimits};
 
@@ -167,6 +167,36 @@ fn a_reserved_name_is_refused_with_the_pins_message() {
     ] {
         let error = check(source).expect_err(source);
         assert!(error.contains(message), "{source}\n{error}");
+    }
+}
+
+#[test]
+fn inductive_and_enum_auxiliary_names_follow_the_reference_predicates() {
+    // isCtorIdxCore? checks only the inductive grandparent, even for a Prop for which
+    // mkCtorIdx emits no function. The enum predicate does not inspect its parent.
+    for (prefix, name) in [
+        ("inductive T where | a | b\n", "T.ctorIdx.hinj"),
+        ("inductive P : Prop where | intro\n", "P.ctorIdx.hinj"),
+        ("", "enumToBitVec"),
+        ("", "Fresh.enumToBitVec"),
+        ("", "Fresh.eq_iff_enumToBitVec_eq"),
+        ("", "Fresh.enumToBitVec_le"),
+    ] {
+        let source = format!("{prefix}def {name} : Nat := 1\n");
+        let error = check(&source).expect_err(&source);
+        assert!(
+            error.contains(&format!("`{name}` is a reserved name")),
+            "{error}"
+        );
+    }
+    // A spelling alone cannot identify a constructor index or an enum matcher.
+    for source in [
+        "def T : Nat := 1\ndef T.ctorIdx.hinj : Nat := 1\n",
+        "inductive T where | a | b\ndef T.toCtorIdx.hinj : Nat := 1\n",
+        "def Fresh.eq_cond_enumToBitVec : Nat := 1\n",
+        "def hinj : Nat := 1\n",
+    ] {
+        check(source).unwrap_or_else(|error| panic!("{source}\n{error}"));
     }
 }
 
