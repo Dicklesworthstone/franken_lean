@@ -82,6 +82,12 @@
 //! * `FLN-STRUCT-042` the independent checker's reading-path guard is missing, cannot
 //!   run under plain `cargo test`, or no longer measures the checker's read path
 //!   (bead `franken_lean-z8j.1.14`).
+//! * `FLN-STRUCT-043` production OS subprocess spawning (`std::process::Command`,
+//!   `Command::new`, `std::process::*`, or `ProcessGroupChild::spawn`) appears outside
+//!   the single sanctioned Rule-D2 subprocess capsule (`crates/fln-lake/src/d2_capsule.rs`),
+//!   its process-group primitive (`crates/fln-unsafe-abi/src/process.rs`), the Tribunal /
+//!   benchmark harnesses (`fln-conformance`, `fln-bench`), and reviewed user-command
+//!   carve-outs (`crates/fln-cli/src/lake_build/environment.rs`) (Rule D2, bead `fln-7k0`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
@@ -1389,6 +1395,103 @@ const CHECKER_READING_GUARD_SKIPS: [&str; 7] = [
     "option_env",
     "exit",
 ];
+
+/// Crates whose production `src/**` is excluded from `FLN-STRUCT-043` because they
+/// are the Tribunal oracle sandbox or benchmark runner, not FrankenLean toolchain
+/// runtime crates (Rule D2: "outside the Tribunal sandbox").
+const D2_SPAWN_EXEMPT_CRATES: [&str; 2] = ["fln-conformance", "fln-bench"];
+
+/// The ONLY production files outside Tribunal/benchmark crates permitted to reference
+/// `std::process::Command` / `Command::new` / `ProcessGroupChild::spawn` (Rule D2,
+/// bead `fln-7k0`):
+/// 1. `crates/fln-lake/src/d2_capsule.rs` — the single sanctioned Rule-D2 capsule
+///    (`cc` and `git`), with strict allowlist, env clearing, process-group kill,
+///    TOCTOU hashing, provenance, and atomic output staging.
+/// 2. `crates/fln-unsafe-abi/src/process.rs` — the `ProcessGroupChild` wrapper itself.
+/// 3. `crates/fln-cli/src/lake_build/environment.rs` — user-explicit `lake env <cmd>`
+///    shell execution (not an external toolchain dependency).
+const D2_SUBPROCESS_SPAWN_ALLOWLIST: [&str; 3] = [
+    "crates/fln-lake/src/d2_capsule.rs",
+    "crates/fln-unsafe-abi/src/process.rs",
+    "crates/fln-cli/src/lake_build/environment.rs",
+];
+
+/// Whether `source` itself OR any ancestor module directory under `crate_src` is
+/// declared by its parent module as exact `#[cfg(test)] mod <name>;` (or
+/// `#[cfg(test)] #[path = "<dir>/<name>.rs"] mod <name>;` where the literal
+/// path matches the actual child file verbatim).
+fn is_test_only_module_path(source: &Path, crate_src: &Path) -> bool {
+    let mut cur = source;
+    while cur != crate_src {
+        if is_test_only_module_file(cur) {
+            return true;
+        }
+        if let (Some(stem), Some(dir)) = (cur.file_stem().and_then(OsStr::to_str), cur.parent())
+            && !matches!(stem, "mod" | "lib" | "main")
+            && let Some(dir_name) = dir.file_name().and_then(OsStr::to_str)
+        {
+            let expected_path = format!("{dir_name}/{stem}.rs");
+            let sibling_parent = dir.with_extension("rs");
+            if fs::read_to_string(&sibling_parent).is_ok_and(|text| {
+                ledger::declares_test_only_module_with_path(&text, stem, Some(&expected_path))
+            }) {
+                return true;
+            }
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    false
+}
+
+/// FLN-STRUCT-043 — enforce Rule D2 subprocess spawn confinement across all
+/// non-Tribunal, non-tool production crates in the workspace (bead `fln-7k0`).
+fn audit_d2_subprocess_spawn_confinement(
+    root: &Path,
+    on_disk: &BTreeMap<&str, &DiscoveredCrate>,
+    findings: &mut Vec<Finding>,
+) -> Result<(), String> {
+    for (crate_name, c) in on_disk {
+        if c.rel.starts_with("tools/") || D2_SPAWN_EXEMPT_CRATES.contains(crate_name) {
+            continue;
+        }
+        let src = c.dir.join("src");
+        let mut sources = Vec::new();
+        collect_rs_files(&src, &mut sources)?;
+        for source in sources {
+            let source_rel = source
+                .strip_prefix(root)
+                .unwrap_or(&source)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if D2_SUBPROCESS_SPAWN_ALLOWLIST.contains(&source_rel.as_str()) {
+                continue;
+            }
+            if is_test_only_module_path(&source, &src) {
+                continue;
+            }
+            let Some(text) = read_governed(&source, &source_rel, findings) else {
+                continue;
+            };
+            for site in ledger::process_spawn_sites(&text) {
+                findings.push(Finding {
+                    code: "FLN-STRUCT-043",
+                    path: format!("{source_rel}:{}", site.line),
+                    detail: format!(
+                        "Rule D2 subprocess spawn confinement violation (`{}`): production \
+                         external-tool spawns must route exclusively through \
+                         `crates/fln-lake/src/d2_capsule.rs` (allowlist: {})",
+                        site.shape,
+                        D2_SUBPROCESS_SPAWN_ALLOWLIST.join(", ")
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
 
 /// FLN-STRUCT-042 — the independent checker's reading-path guard is missing,
 /// cannot run, or no longer measures the read path (bead `franken_lean-z8j.1.14`).
@@ -2862,6 +2965,7 @@ pub fn run(root: &Path) -> Result<RunOutcome, String> {
 
     audit_python_import_shadowing(root, &mut findings);
     audit_checker_reading_guard(root, &mut findings);
+    audit_d2_subprocess_spawn_confinement(root, &on_disk, &mut findings)?;
 
     // ---- line-count covenants ----------------------------------------------------------
     let mut covenants: Vec<CovenantFact> = Vec::new();

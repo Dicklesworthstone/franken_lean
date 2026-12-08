@@ -404,24 +404,65 @@ pub fn release_authority_source(text: &str) -> &str {
 /// `#[cfg(test)] mod tests { ... }` tail. Any other spelling (an extra attribute, a
 /// visibility, a `#[path]`) is not recognised, so the file stays in scope.
 pub fn declares_test_only_module(parent: &str, module: &str) -> bool {
-    let spelling = [
-        ("#", 0),
-        ("[", 0),
-        ("cfg", 1),
-        ("(", 1),
-        ("test", 2),
-        (")", 2),
-        ("]", 1),
-        ("mod", 0),
-        (module, 0),
-        (";", 0),
-    ];
-    rust_lexemes(parent).windows(spelling.len()).any(|window| {
-        window
-            .iter()
-            .zip(spelling)
-            .all(|(lexeme, (text, depth))| lexeme.text == text && lexeme.delimiter_depth == depth)
-    })
+    declares_test_only_module_with_path(parent, module, None)
+}
+
+/// Whether `parent` declares `#[cfg(test)] mod <module>;` or, when `expected_path`
+/// is provided, `#[cfg(test)] #[path = "<expected_path>"] mod <module>;`.
+///
+/// The `#[path = "..."]` string literal must match `expected_path` verbatim so an
+/// unrelated `#[path]` declaration cannot exempt a different file.
+pub fn declares_test_only_module_with_path(
+    parent: &str,
+    module: &str,
+    expected_path: Option<&str>,
+) -> bool {
+    let lexemes = rust_lexemes(parent);
+    for start in 0..lexemes.len() {
+        let Some(head) = lexemes.get(start..start + 7) else {
+            break;
+        };
+        if head[0].delimiter_depth != 0
+            || head[0].text != "#"
+            || head[1].text != "["
+            || head[2].text != "cfg"
+            || head[3].text != "("
+            || head[4].text != "test"
+            || head[5].text != ")"
+            || head[6].text != "]"
+        {
+            continue;
+        }
+        let mut cursor = start + 7;
+        // Optionally accept an exact `#[path = "<expected_path>"]` attribute.
+        if let Some(expected) = expected_path
+            && let Some(attr) = lexemes.get(cursor..cursor + 5)
+            && attr[0].delimiter_depth == 0
+            && attr[0].text == "#"
+            && attr[1].text == "["
+            && attr[2].text == "path"
+            && attr[3].text == "="
+            && attr[4].text == "]"
+        {
+            let literal = parent
+                .get(attr[3].offset + 1..attr[4].offset)
+                .map(str::trim);
+            if literal == Some(format!("\"{expected}\"").as_str()) {
+                cursor += 5;
+            } else {
+                continue;
+            }
+        }
+        if let Some(tail) = lexemes.get(cursor..cursor + 3)
+            && tail[0].delimiter_depth == 0
+            && tail[0].text == "mod"
+            && tail[1].text == module
+            && tail[2].text == ";"
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn attributes(text: &str) -> Vec<Attribute> {
@@ -977,6 +1018,166 @@ fn call_arity(lexemes: &[Lexeme], name_idx: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// One production subprocess-spawn reference detected by [`process_spawn_sites`]
+/// (Rule D2, bead `fln-7k0`, `FLN-STRUCT-043`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessSpawnSite {
+    pub line: usize,
+    pub shape: &'static str,
+}
+
+fn is_double_colon(lexemes: &[Lexeme], idx: usize) -> bool {
+    lexemes.get(idx).is_some_and(|l| l.text == ":")
+        && lexemes.get(idx + 1).is_some_and(|l| l.text == ":")
+}
+
+/// If `lexemes[start..]` begins an exact top-level `#[cfg(test)] mod <ident> { ... }`
+/// inline test module, return the index immediately after its matching `}`.
+///
+/// Fail-closed: compound `#[cfg(all(...))]`, `#[cfg(any(...))]`, `#[cfg(not(...))]`,
+/// non-module items, and unclosed braces return `None` so they remain in scope.
+fn skip_exact_cfg_test_inline_module(lexemes: &[Lexeme], start: usize) -> Option<usize> {
+    let head = lexemes.get(start..start + 7)?;
+    if head[0].delimiter_depth != 0
+        || head[0].text != "#"
+        || head[1].text != "["
+        || head[2].text != "cfg"
+        || head[3].text != "("
+        || head[4].text != "test"
+        || head[5].text != ")"
+        || head[6].text != "]"
+    {
+        return None;
+    }
+    let mut cursor = start + 7;
+    // Allow additional outer attributes between `#[cfg(test)]` and `mod <name> { ... }`.
+    while lexemes
+        .get(cursor)
+        .is_some_and(|l| l.delimiter_depth == 0 && l.text == "#")
+        && lexemes.get(cursor + 1).is_some_and(|l| l.text == "[")
+    {
+        cursor += 2;
+        while let Some(tok) = lexemes.get(cursor) {
+            cursor += 1;
+            if tok.delimiter_depth == 1 && tok.text == "]" {
+                break;
+            }
+        }
+    }
+    // Optional visibility (`pub`, `pub(crate)`, `pub(super)`, ...).
+    if lexemes.get(cursor).is_some_and(|l| l.text == "pub") {
+        cursor += 1;
+        if lexemes.get(cursor).is_some_and(|l| l.text == "(") {
+            cursor += 1;
+            while let Some(tok) = lexemes.get(cursor) {
+                cursor += 1;
+                if tok.delimiter_depth == 1 && tok.text == ")" {
+                    break;
+                }
+            }
+        }
+    }
+    if lexemes.get(cursor)?.text != "mod" {
+        return None;
+    }
+    let name = lexemes.get(cursor + 1)?;
+    if !name
+        .text
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        return None;
+    }
+    let open = lexemes.get(cursor + 2)?;
+    if open.delimiter_depth != 0 || open.text != "{" {
+        return None;
+    }
+    let mut scan = cursor + 3;
+    while let Some(tok) = lexemes.get(scan) {
+        if tok.delimiter_depth == 1 && tok.text == "}" {
+            return Some(scan + 1);
+        }
+        scan += 1;
+    }
+    None
+}
+
+/// Every production OS-subprocess spawn reference (`std::process::Command`,
+/// `std::process::{..., Command, ...}`, `std::process::*`, `Command::new`, or
+/// `ProcessGroupChild::spawn`) outside exact top-level `#[cfg(test)] mod <ident> { ... }`
+/// inline test modules.
+///
+/// Comments and string literals are ignored because scanning operates on
+/// [`rust_lexemes`].
+pub fn process_spawn_sites(text: &str) -> Vec<ProcessSpawnSite> {
+    let lexemes = rust_lexemes(text);
+    let mut sites = Vec::new();
+    let mut idx = 0;
+    while idx < lexemes.len() {
+        if let Some(after_mod) = skip_exact_cfg_test_inline_module(&lexemes, idx) {
+            idx = after_mod;
+            continue;
+        }
+        let tok = &lexemes[idx];
+        if tok.text == "process" && is_double_colon(&lexemes, idx + 1) {
+            if let Some(next) = lexemes.get(idx + 3) {
+                if next.text == "Command" {
+                    sites.push(ProcessSpawnSite {
+                        line: next.line,
+                        shape: "process::Command",
+                    });
+                } else if next.text == "*" {
+                    sites.push(ProcessSpawnSite {
+                        line: next.line,
+                        shape: "process::*",
+                    });
+                } else if next.text == "{" {
+                    let close_depth = next.delimiter_depth + 1;
+                    let mut scan = idx + 4;
+                    while let Some(inner) = lexemes.get(scan) {
+                        if inner.delimiter_depth == close_depth && inner.text == "}" {
+                            break;
+                        }
+                        if inner.text == "Command" {
+                            sites.push(ProcessSpawnSite {
+                                line: inner.line,
+                                shape: "process::{Command}",
+                            });
+                        } else if inner.text == "*" {
+                            sites.push(ProcessSpawnSite {
+                                line: inner.line,
+                                shape: "process::{*}",
+                            });
+                        }
+                        scan += 1;
+                    }
+                }
+            }
+        } else if tok.text == "Command"
+            && is_double_colon(&lexemes, idx + 1)
+            && lexemes.get(idx + 3).is_some_and(|l| l.text == "new")
+        {
+            sites.push(ProcessSpawnSite {
+                line: tok.line,
+                shape: "Command::new",
+            });
+        } else if tok.text == "ProcessGroupChild"
+            && is_double_colon(&lexemes, idx + 1)
+            && lexemes.get(idx + 3).is_some_and(|l| l.text == "spawn")
+        {
+            sites.push(ProcessSpawnSite {
+                line: tok.line,
+                shape: "ProcessGroupChild::spawn",
+            });
+        }
+        idx += 1;
+    }
+    sites.sort_by_key(|s| (s.line, s.shape));
+    sites.dedup();
+    sites
 }
 
 pub fn macro_invocations(text: &str) -> Vec<NamedMacroSite> {

@@ -134,6 +134,10 @@ impl D2ToolKind {
     }
 
     /// Strict allowlist of extra environment variable names callers may pass.
+    ///
+    /// Note: `PATH`, `HOME`, `TMPDIR`, `TEMP`, and `TMP` are owned exclusively
+    /// by the capsule's private `0o700` job sandbox and cannot be overridden by
+    /// callers.
     pub fn is_allowed_env_key(self, key: &str) -> bool {
         match self {
             D2ToolKind::SystemCCompiler => matches!(
@@ -141,9 +145,6 @@ impl D2ToolKind {
                 "CPATH"
                     | "C_INCLUDE_PATH"
                     | "LIBRARY_PATH"
-                    | "TMPDIR"
-                    | "TEMP"
-                    | "TMP"
                     | "LANG"
                     | "LC_ALL"
                     | "LC_CTYPE"
@@ -559,7 +560,11 @@ impl D2SubprocessCapsule {
                         requested: raw,
                     });
                 }
-                let located = if explicit.components().count() > 1 {
+                let has_path_sep = explicit.is_absolute()
+                    || raw.contains('/')
+                    || raw.contains('\\')
+                    || explicit.components().count() > 1;
+                let located = if has_path_sep {
                     if !explicit.is_file() {
                         return Err(D2CapsuleError::CapabilityDenied {
                             tool,
@@ -686,6 +691,13 @@ impl D2SubprocessCapsule {
                     "environment value for '{key}' contains NUL byte"
                 ))));
             }
+            if matches!(key.as_str(), "LANG" | "LC_ALL" | "LC_CTYPE" | "LC_MESSAGES")
+                && !value.to_str().is_some_and(is_safe_locale_value)
+            {
+                return Outcome::Complete(Err(D2CapsuleError::InvalidArgument(format!(
+                    "locale environment variable '{key}' contains unsafe characters"
+                ))));
+            }
         }
 
         // 3. Resolve & content-hash executable, and validate working directory.
@@ -798,10 +810,13 @@ impl D2SubprocessCapsule {
         }
 
         // 7. Assemble minimal allowlisted environment.
-        let mut env_pairs: Vec<(String, OsString)> = Vec::new();
-        env_pairs.push(("PATH".to_owned(), OsString::from("/usr/bin:/bin")));
-        env_pairs.push(("HOME".to_owned(), home_dir.as_os_str().to_owned()));
-        env_pairs.push(("TMPDIR".to_owned(), tmp_dir.as_os_str().to_owned()));
+        let mut env_pairs: Vec<(String, OsString)> = vec![
+            ("PATH".to_owned(), OsString::from("/usr/bin:/bin")),
+            ("HOME".to_owned(), home_dir.as_os_str().to_owned()),
+            ("TMPDIR".to_owned(), tmp_dir.as_os_str().to_owned()),
+            ("TEMP".to_owned(), tmp_dir.as_os_str().to_owned()),
+            ("TMP".to_owned(), tmp_dir.as_os_str().to_owned()),
+        ];
         if request.inherit_safe_locale {
             let mut inherited_any = false;
             for key in ["LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES"] {
@@ -1189,16 +1204,27 @@ pub(crate) fn spawn_governed_in_job(
     })?;
     let pid = child.id();
 
+    let poll_interval = limits.poll_interval.max(Duration::from_millis(1));
     let mut stop: Option<RawStopReason> = None;
     let status = loop {
         if cancel() {
             let _ = child.terminate();
             return Err(RawSpawnError::Cancelled);
         }
-        let out_meta =
-            fs::symlink_metadata(stdout_path).map_err(|e| RawSpawnError::Io(e.to_string()))?;
-        let err_meta =
-            fs::symlink_metadata(stderr_path).map_err(|e| RawSpawnError::Io(e.to_string()))?;
+        let out_meta = match fs::symlink_metadata(stdout_path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                let _ = child.terminate();
+                return Err(RawSpawnError::Io(err.to_string()));
+            }
+        };
+        let err_meta = match fs::symlink_metadata(stderr_path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                let _ = child.terminate();
+                return Err(RawSpawnError::Io(err.to_string()));
+            }
+        };
         if out_meta.file_type().is_symlink()
             || !out_meta.is_file()
             || err_meta.file_type().is_symlink()
@@ -1252,18 +1278,26 @@ pub(crate) fn spawn_governed_in_job(
         {
             break status;
         }
-        if started.elapsed() >= limits.timeout {
+        let elapsed = started.elapsed();
+        if elapsed >= limits.timeout {
             stop = Some(RawStopReason::Timeout);
             break child
                 .terminate()
                 .map_err(|e| RawSpawnError::Io(e.to_string()))?;
         }
-        std::thread::sleep(limits.poll_interval);
+        let remaining = limits.timeout.saturating_sub(elapsed);
+        std::thread::sleep(poll_interval.min(remaining));
     };
 
-    let (stdout, stdout_total_bytes) = read_capture_prefix(stdout_path, limits.max_stdout_bytes)
+    let stdout_cap = limits
+        .max_stdout_bytes
+        .min(limits.max_combined_output_bytes);
+    let stderr_cap = limits
+        .max_stderr_bytes
+        .min(limits.max_combined_output_bytes);
+    let (stdout, stdout_total_bytes) = read_capture_prefix(stdout_path, stdout_cap)
         .map_err(|e| RawSpawnError::Io(e.to_string()))?;
-    let (stderr, stderr_total_bytes) = read_capture_prefix(stderr_path, limits.max_stderr_bytes)
+    let (stderr, stderr_total_bytes) = read_capture_prefix(stderr_path, stderr_cap)
         .map_err(|e| RawSpawnError::Io(e.to_string()))?;
 
     if stop.is_none() {

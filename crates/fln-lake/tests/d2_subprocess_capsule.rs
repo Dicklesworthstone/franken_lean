@@ -504,12 +504,16 @@ int main(void) {
 "#;
     let fake_cc = compile_c_helper(scratch.path(), "envprobe", helper_c);
 
-    // 1. Disallowed extra environment keys must be refused BEFORE spawn.
+    // 1. Disallowed extra environment keys (including sandbox-owned TMPDIR/TEMP/TMP)
+    // must be refused BEFORE spawn.
     for forbidden in [
         "LD_PRELOAD",
         "AWS_SECRET_ACCESS_KEY",
         "GITHUB_TOKEN",
         "SSH_AUTH_SOCK",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
     ] {
         let mut req = D2JobRequest::new(D2ToolKind::SystemCCompiler, scratch.path(), vec![]);
         req.executable_override = Some(fake_cc.clone());
@@ -524,6 +528,39 @@ int main(void) {
                     if key == forbidden
             ),
             "expected DisallowedEnvironmentKey for {forbidden}, got {out:?}"
+        );
+    }
+
+    // 1b. Locale overrides passed via extra_allowlisted_env must still obey
+    // `is_safe_locale_value` (no path traversal or shell metacharacters).
+    for bad_locale in ["../../etc/passwd", "en_US.UTF-8;rm -rf /", "C UTF8"] {
+        let mut req = D2JobRequest::new(D2ToolKind::SystemCCompiler, scratch.path(), vec![]);
+        req.executable_override = Some(fake_cc.clone());
+        req.extra_allowlisted_env
+            .push(("LC_ALL".to_owned(), OsString::from(bad_locale)));
+        let mut never_cancel = || false;
+        let out = D2SubprocessCapsule::run(&req, &mut never_cancel);
+        assert!(
+            matches!(
+                out,
+                Outcome::Complete(Err(D2CapsuleError::InvalidArgument(_)))
+            ),
+            "unsafe locale '{bad_locale}' must be refused before spawn, got {out:?}"
+        );
+    }
+
+    // 1c. Trailing-slash executable override (`cc/`) must NOT fall back to PATH.
+    {
+        let mut req = D2JobRequest::new(D2ToolKind::SystemCCompiler, scratch.path(), vec![]);
+        req.executable_override = Some(PathBuf::from("cc/"));
+        let mut never_cancel = || false;
+        let out = D2SubprocessCapsule::run(&req, &mut never_cancel);
+        assert!(
+            matches!(
+                out,
+                Outcome::Complete(Err(D2CapsuleError::CapabilityDenied { .. }))
+            ),
+            "trailing-slash path 'cc/' must not fall back to PATH lookup, got {out:?}"
         );
     }
 

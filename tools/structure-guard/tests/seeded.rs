@@ -2464,3 +2464,140 @@ fn the_data_grade_is_the_only_field_that_separates_an_unaudited_tree() {
         "unaudited terminal record lost the data-grade join: {unaudited_robot}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// FLN-STRUCT-043 — Rule D2 subprocess spawn confinement (bead `fln-7k0`)
+// ---------------------------------------------------------------------------
+
+fn d2_spawn_findings(ws: &TempWs) -> Vec<String> {
+    ws.run()
+        .findings
+        .iter()
+        .filter(|finding| finding.code == "FLN-STRUCT-043")
+        .map(|finding| format!("{}: {}", finding.path, finding.detail))
+        .collect()
+}
+
+#[test]
+fn d2_spawn_confinement_baseline_and_cfg_test_modules_are_clean() {
+    let ws = TempWs::new("d2-spawn-clean");
+    base(&ws);
+    ws.write(
+        "crates/fln-core/src/lib.rs",
+        "#![forbid(unsafe_code)]\n\
+         //! Comments mentioning Command::new(\"sh\") and std::process::Command stay clean.\n\
+         pub const DOC: &str = \"std::process::Command::new\";\n\
+         pub fn core() -> u32 { 1 }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             use std::process::Command;\n\
+             #[test]\n\
+             fn test_only_spawn_is_permitted() {\n\
+                 let _ = Command::new(\"true\");\n\
+             }\n\
+         }\n",
+    );
+    assert_eq!(d2_spawn_findings(&ws), Vec::<String>::new());
+}
+
+#[test]
+fn d2_spawn_confinement_refuses_planted_production_command_new_and_aliases() {
+    let cases = [
+        (
+            "d2-spawn-direct",
+            "pub fn sneak() { let _ = std::process::Command::new(\"sh\"); }\n",
+        ),
+        (
+            "d2-spawn-aliased-use",
+            "use std::process::{Command as Cmd, Stdio};\n\
+             pub fn sneak() { let _ = (Cmd::new(\"curl\"), Stdio::null()); }\n",
+        ),
+        (
+            "d2-spawn-glob-use",
+            "use std::process::*;\n\
+             pub fn sneak() { let _ = Command::new(\"cadical\"); }\n",
+        ),
+        (
+            "d2-spawn-pgc-bypass",
+            "pub fn sneak() { let _ = ProcessGroupChild::spawn; }\n",
+        ),
+        (
+            "d2-spawn-compound-cfg",
+            "#[cfg(not(feature = \"never\"))]\n\
+             mod sneaky {\n\
+                 pub fn run() { let _ = std::process::Command::new(\"tar\"); }\n\
+             }\n",
+        ),
+    ];
+    for (tag, body) in cases {
+        let ws = TempWs::new(tag);
+        base(&ws);
+        ws.write(
+            "crates/fln-core/src/lib.rs",
+            &format!("#![forbid(unsafe_code)]\n{body}"),
+        );
+        let findings = d2_spawn_findings(&ws);
+        assert!(
+            !findings.is_empty(),
+            "case `{tag}` must trigger FLN-STRUCT-043, got zero findings"
+        );
+    }
+}
+
+#[test]
+fn d2_spawn_confinement_permits_test_only_submodule_file_and_sanctioned_capsule() {
+    let ws = TempWs::new("d2-spawn-test-file-and-capsule");
+    base(&ws);
+    ws.write(
+        "crates/fln-core/src/lib.rs",
+        "#![forbid(unsafe_code)]\n\
+         pub fn core() -> u32 { 1 }\n\
+         #[cfg(test)]\n\
+         mod helper_tests;\n\
+         mod sub;\n",
+    );
+    ws.write(
+        "crates/fln-core/src/helper_tests.rs",
+        "use std::process::Command;\n\
+         #[test]\n\
+         fn helper() { let _ = Command::new(\"true\"); }\n",
+    );
+    ws.write(
+        "crates/fln-core/src/sub.rs",
+        "#[cfg(test)]\n\
+         #[path = \"sub/tests.rs\"]\n\
+         mod tests;\n",
+    );
+    ws.write(
+        "crates/fln-core/src/sub/tests.rs",
+        "use std::process::Command;\n\
+         #[test]\n\
+         fn sub_helper() { let _ = Command::new(\"true\"); }\n",
+    );
+    assert_eq!(d2_spawn_findings(&ws), Vec::<String>::new());
+
+    // Negative control: a mismatched #[path = "..."] must NOT exempt another file.
+    let ws_bad = TempWs::new("d2-spawn-mismatched-path-attr");
+    base(&ws_bad);
+    ws_bad.write(
+        "crates/fln-core/src/lib.rs",
+        "#![forbid(unsafe_code)]\n\
+         pub fn core() -> u32 { 1 }\n\
+         mod sub;\n",
+    );
+    ws_bad.write(
+        "crates/fln-core/src/sub.rs",
+        "#[cfg(test)]\n\
+         #[path = \"other/tests.rs\"]\n\
+         mod tests;\n",
+    );
+    ws_bad.write(
+        "crates/fln-core/src/sub/tests.rs",
+        "use std::process::Command;\n\
+         pub fn sneak() { let _ = Command::new(\"sh\"); }\n",
+    );
+    assert!(
+        !d2_spawn_findings(&ws_bad).is_empty(),
+        "mismatched #[path] must not exempt a production file"
+    );
+}
