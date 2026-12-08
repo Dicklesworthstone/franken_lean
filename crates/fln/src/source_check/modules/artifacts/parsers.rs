@@ -757,4 +757,8 @@ mod category_source_tests;
 #[cfg(test)]
 mod macro_source_tests;
 #[cfg(test)]
+fn macro_fixture_partition() -> crate::imported_ir::VerifiedPartition {
+    crate::imported_ir::VerifiedPartition::user_fixture()
+}
+#[cfg(test)]
 mod tests;

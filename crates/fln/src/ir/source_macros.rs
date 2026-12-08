@@ -15,6 +15,7 @@
 use crate::EngineExecutionError;
 use crate::source_check::grammar::{
     MacroDeclarationLimits, SourceMacroDefinition, SourceMacroGuard, source_macro_program,
+    source_macro_whole_sequence,
 };
 use fln_core::name::{LeafView, Name};
 use fln_olean::ir::{
@@ -736,6 +737,24 @@ impl<'a> Builder<'a> {
                 self.constructor(layout::SYNTAX_ATOM, "Lean.Syntax.atom", &[info, text])
             }
             Syntax::Node { kind, args, .. } => {
+                if let Some(sequence) = source_macro_whole_sequence(tree)? {
+                    let variable = sequence.variable.ok_or_else(|| {
+                        unsupported("an exported quotation splice without a bound sequence")
+                    })?;
+                    let captured = captures.get(variable).copied().ok_or_else(|| {
+                        unsupported("an exported quotation splice without its capture")
+                    })?;
+                    // Whole suffix patterns bind getArgs unconditionally.
+                    // The logical TSyntaxArray / TSepArray wrappers erase
+                    // under the separately checked pinned helper contracts.
+                    let children = self.native("Lean.Syntax.getArgs", &[captured])?;
+                    let kind = self.name(kind)?;
+                    return self.constructor(
+                        layout::SYNTAX_NODE,
+                        "Lean.Syntax.node",
+                        &[info, kind, children],
+                    );
+                }
                 if matches!(kind.leaf_view(), LeafView::Str(leaf) if leaf.contains("antiquot")) {
                     return Err(unsupported(
                         "source macro IR repetition, splice or escaped antiquotation",

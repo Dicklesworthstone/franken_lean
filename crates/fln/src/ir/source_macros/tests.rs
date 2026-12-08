@@ -651,6 +651,134 @@ fn nested_source_macro_ir_checks_null_arity_and_literal_spelling_before_fallback
 }
 
 #[test]
+fn whole_sequence_macro_ir_forwards_get_args_without_null_or_element_guards() {
+    for (parser, registration) in [
+        (
+            "syntax (name := repeated) \"repeated![\" num* \"]\" : term",
+            "macro_rules | `(repeated![$xs:num*]) => `(repeated![$xs:num*])",
+        ),
+        (
+            "syntax (name := repeated) \"repeated![\" num,* \"]\" : term",
+            "macro_rules | `(repeated![$xs:num,*]) => `(repeated![$xs:num,*])",
+        ),
+    ] {
+        let definition = patterned_definition(parser, registration);
+        let compiled = prepared(&definition);
+        let (original, source, context, state) = invocation();
+        let Syntax::Node { args, .. } = &original else {
+            unreachable!()
+        };
+        let caller = args[1].clone();
+        let numeral = Syntax::node(name("num"), vec![Syntax::atom(SourceInfo::None, "7")]);
+        let odd_separator = Syntax::atom(
+            SourceInfo::Synthetic {
+                pos: BytePos(1),
+                end_pos: BytePos(2),
+                canonical: true,
+            },
+            "not-a-comma",
+        );
+        let payloads = [
+            Syntax::node(name("null"), Vec::new()),
+            Syntax::node(name("null"), vec![numeral.clone()]),
+            Syntax::node(
+                name("null"),
+                vec![caller.clone(), odd_separator.clone(), numeral.clone()],
+            ),
+            Syntax::node(
+                name("Other.carrier"),
+                vec![caller.clone(), odd_separator, numeral],
+            ),
+            Syntax::Missing,
+            Syntax::atom(SourceInfo::None, "null"),
+            caller,
+        ];
+        for payload in payloads {
+            let input = Syntax::node(
+                definition.key.clone(),
+                vec![
+                    Syntax::atom(SourceInfo::None, "repeated!["),
+                    payload.clone(),
+                    Syntax::atom(SourceInfo::None, "]"),
+                ],
+            );
+            let report = compiled.execute(
+                &input,
+                &source,
+                &context,
+                &state,
+                MacroLimits::default(),
+                None,
+            );
+            let Outcome::Complete(Ok(MacroResult::Expanded {
+                syntax,
+                state: actual,
+            })) = &report.outcome
+            else {
+                panic!("{payload:?}: {report:?}")
+            };
+            assert_eq!(actual, &state);
+            let Syntax::Node { args, .. } = syntax else {
+                panic!("a quoted outer node")
+            };
+            let Syntax::Node {
+                info,
+                kind,
+                args: forwarded,
+            } = &args[1]
+            else {
+                panic!("a new null node")
+            };
+            assert_eq!(kind, &name("null"));
+            assert_eq!(info, &SourceInfo::None);
+            let expected: &[Syntax] = match &payload {
+                Syntax::Node { args, .. } => args,
+                _ => &[],
+            };
+            assert_eq!(forwarded, expected, "{payload:?}");
+            assert!(
+                report
+                    .native_functions
+                    .iter()
+                    .any(|row| row == "mirror:Lean.Syntax.getArgs")
+            );
+        }
+
+        let short = Syntax::node(definition.key.clone(), Vec::new());
+        let report = compiled.execute(
+            &short,
+            &source,
+            &context,
+            &state,
+            MacroLimits::default(),
+            None,
+        );
+        let Outcome::Complete(Ok(MacroResult::Expanded {
+            syntax,
+            state: actual,
+        })) = report.outcome
+        else {
+            panic!("{report:?}")
+        };
+        assert_eq!(actual, state);
+        let Syntax::Node { args, .. } = &syntax else {
+            panic!("a quoted outer node")
+        };
+        assert!(
+            matches!(&args[1], Syntax::Node { kind, args, .. } if *kind == name("null") && args.is_empty())
+        );
+
+        let mut exhausted = MacroLimits::default();
+        exhausted.vm.max_steps = 0;
+        let report = compiled.execute(&short, &source, &context, &state, exhausted, None);
+        assert!(
+            matches!(report.outcome, Outcome::Inconclusive(_)),
+            "{report:?}"
+        );
+    }
+}
+
+#[test]
 fn quoted_source_macro_ir_refuses_unproved_forms_and_bounds_compilation() {
     let base = definition(variable());
     for mutation in 0..7 {

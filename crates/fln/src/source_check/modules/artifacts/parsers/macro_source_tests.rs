@@ -8,10 +8,10 @@ use crate::imported_macros::{MacroContext, MacroState};
 use crate::imported_parsers::ParserRegistryLimits;
 use crate::source_check::modules::execution::SourceProgramLimits;
 use crate::source_check::modules::imported::{SourceOleanImport, SourceOleanImportLimits};
-use crate::source_check::modules::imported_macros::SourceModuleDeferredMacroInputs;
 use crate::source_check::modules::{
     SourceModuleArtifact, SourceModuleBuildError, SourceModuleCacheLimits, SourceModuleCheckError,
-    SourceModuleCheckLimits, SourceModuleIrLimits, SourceModuleSession,
+    SourceModuleCheckLimits, SourceModuleDeferredMacroInputs, SourceModuleIrLimits,
+    SourceModuleSession,
 };
 use crate::{
     Budget, Engine, EngineAdmissionLimits, EngineExecutionLimits, EvaluationPresentation, KVMap,
@@ -26,6 +26,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "macro_source_tests/physical_keys.rs"]
 mod physical_keys;
 
 const STACK: usize = 128 * 1024 * 1024;
@@ -46,6 +47,14 @@ macro_rules
   | `(quotedProbe! 3) => `(11)
   | `(quotedProbe! $_x:num) => `(22)
   | `(quotedProbe! $_x) => `(33)
+"#;
+const UNSUPPORTED_DIRECT_SEQUENCE: &str = r#"module
+prelude
+public import Init.Notation
+public meta import Init.Notation
+public section
+syntax (name := sequenceTarget) "sequenceTarget![" term,* "]" : term
+macro (name := directSequence) "directSequence![" xs:term,* "]" : term => `(sequenceTarget![$xs,*])
 "#;
 const PROVIDER: &str = r#"module
 prelude
@@ -101,6 +110,28 @@ syntax (name := nullShape) "nullNative!" ("with " term)? : term
 macro_rules
   | `(nullNative! with $x) => `(Nat.succ $x)
   | `(nullNative!) => `(99)
+syntax (name := manyRead) "manyRead![" term:max* "]" : term
+macro_rules
+  | `(manyRead![$x $y]) => `(Nat.add $x $y)
+  | `(manyRead![]) => `(0)
+  | `(manyRead![$_xs*]) => `(7)
+syntax (name := manyForward) "manyForward![" term:max* "]" : term
+macro_rules | `(manyForward![$xs*]) => `(manyRead![$xs*])
+syntax (name := sepRead) "sepRead![" term,* "]" : term
+macro_rules
+  | `(sepRead![$x, $y]) => `(Nat.add $x $y)
+  | `(sepRead![]) => `(0)
+  | `(sepRead![$_xs,*]) => `(7)
+syntax (name := sepForward) "sepForward![" term,* "]" : term
+macro_rules | `(sepForward![$xs,*]) => `(sepRead![$xs,*])
+syntax (name := nestedForward) "nestedForward! " term:max : term
+macro_rules
+  | `(nestedForward! (sepForward![$xs,*])) => `(sepRead![$xs,*])
+  | `(nestedForward! $_other) => `(99)
+syntax (name := hygieneForward) "hygieneForward![" term,* "]" : term
+macro_rules | `(hygieneForward![$xs,*]) => `(let x := 99; sepRead![$xs,*])
+syntax (name := scopedForward) "scopedForward![" term,* "]" : term
+scoped macro_rules | `(scopedForward![$xs,*]) => `(sepRead![$xs,*])
 end Exported
 "#;
 const CONSUMER: &str = r#"module
@@ -131,11 +162,27 @@ theorem charPattern : Eq (literalNative! 'λ') 55 := Eq.refl 55
 theorem literalFallback : Eq (literalNative! "other") 66 := Eq.refl 66
 theorem nullShapePattern : Eq (nullNative! with 8) 9 := Eq.refl 9
 theorem nullEmptyPattern : Eq (nullNative!) 99 := Eq.refl 99
+theorem manyEmpty : Eq (manyForward![]) 0 := Eq.refl 0
+theorem manyTwo : Eq (manyForward![4 2]) 6 := Eq.refl 6
+theorem manyOne : Eq (manyForward![4]) 7 := Eq.refl 7
+theorem sepEmpty : Eq (sepForward![]) 0 := Eq.refl 0
+theorem sepTwo : Eq (sepForward![4, 2]) 6 := Eq.refl 6
+theorem sepOne : Eq (sepForward![4]) 7 := Eq.refl 7
+theorem nestedRepeated : Eq (nestedForward! (sepForward![4, 2])) 6 := Eq.refl 6
+theorem nestedRepeatedFallback : Eq (nestedForward! (8)) 99 := Eq.refl 99
+theorem repeatedCallerScope (x : Nat) : Eq (hygieneForward![x, 2]) (Nat.add x 2) := Eq.refl (Nat.add x 2)
 open scoped Exported
 theorem scopedWorks : Eq (scopedNative! (8 : Nat)) 9 := Eq.refl 9
 theorem scopedRuleWorks : Eq (ruleScoped! (8 : Nat)) 9 := Eq.refl 9
 theorem scopedGuard : Eq (scopedGuarded! 7) 11 := Eq.refl 11
 theorem scopedFallback : Eq (scopedGuarded! Nat.zero) 22 := Eq.refl 22
+theorem scopedRepeated : Eq (scopedForward![4, 2]) 6 := Eq.refl 6
+"#;
+const UNOPENED_REPEATED: &str = r#"module
+prelude
+public import Exported
+public section
+theorem unopenedRepeated : Eq (scopedForward![4, 2]) 6 := Eq.refl 6
 "#;
 const UNOPENED_RULE: &str = r#"module
 prelude
@@ -299,7 +346,7 @@ fn partition() -> VerifiedPartition {
             );
             // Ordinary unit runs still exercise real checked import receipts;
             // the required-reference lane additionally authenticates the census.
-            VerifiedPartition::user_fixture()
+            super::macro_fixture_partition()
         }
     }
 }
@@ -375,14 +422,30 @@ fn assert_metadata(artifact: &SourceModuleArtifact, code: &IrModule) {
         scope: None,
     });
     expected.extend(
-        ["nested", "nestedGuard", "literal", "nullShape"]
-            .into_iter()
-            .map(|kind| MacroEntry {
-                key: name(&format!("Exported.{kind}")),
-                declaration: owner(kind),
-                scope: None,
-            }),
+        [
+            "nested",
+            "nestedGuard",
+            "literal",
+            "nullShape",
+            "manyRead",
+            "manyForward",
+            "sepRead",
+            "sepForward",
+            "nestedForward",
+            "hygieneForward",
+        ]
+        .into_iter()
+        .map(|kind| MacroEntry {
+            key: name(&format!("Exported.{kind}")),
+            declaration: owner(kind),
+            scope: None,
+        }),
     );
+    expected.push(MacroEntry {
+        key: name("Exported.scopedForward"),
+        declaration: owner("scopedForward"),
+        scope: Some(name("Exported")),
+    });
     let companions = artifact.companions.as_ref().unwrap();
     for bytes in [&artifact.bytes, &companions.server, &companions.private] {
         let blocks = OleanView::parse(bytes)
@@ -459,6 +522,13 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
         owner("nestedGuard"),
         owner("literal"),
         owner("nullShape"),
+        owner("manyRead"),
+        owner("manyForward"),
+        owner("sepRead"),
+        owner("sepForward"),
+        owner("nestedForward"),
+        owner("hygieneForward"),
+        owner("scopedForward"),
     ]
     .into_iter()
     .collect();
@@ -503,10 +573,20 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
         "literalFallback",
         "nullShapePattern",
         "nullEmptyPattern",
+        "manyEmpty",
+        "manyTwo",
+        "manyOne",
+        "sepEmpty",
+        "sepTwo",
+        "sepOne",
+        "nestedRepeated",
+        "nestedRepeatedFallback",
+        "repeatedCallerScope",
         "scopedWorks",
         "scopedRuleWorks",
         "scopedGuard",
         "scopedFallback",
+        "scopedRepeated",
     ] {
         assert!(matches!(
             checked.checked.engine.environment().find(&name(theorem)),
@@ -514,7 +594,7 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
         ));
     }
     let evaluation = format!(
-        "{CONSUMER}\n#eval generated\n#eval (scopedNative! (20 : Nat))\n#eval generatedRule\n#eval (ruleScoped! (30 : Nat))\n#eval (guardedNative! 7)\n#eval (guardedNative! Nat.zero)\n#eval (skipNative! 7)\n#eval (skipNative! Nat.zero)\n#eval guardedIdent\n#eval guardedNumeral\n#eval (nestedNative! ((3)))\n#eval (nestedGuardNative! ((4)))\n#eval (nestedNative! ((Nat.zero)))\n#eval (nestedNative! (Nat.zero))\n#eval (nestedNative! (7))\n#eval (literalNative! \"β\")\n#eval (literalNative! 'λ')\n#eval (literalNative! \"other\")\n#eval (nullNative! with 8)\n"
+        "{CONSUMER}\n#eval generated\n#eval (scopedNative! (20 : Nat))\n#eval generatedRule\n#eval (ruleScoped! (30 : Nat))\n#eval (guardedNative! 7)\n#eval (guardedNative! Nat.zero)\n#eval (skipNative! 7)\n#eval (skipNative! Nat.zero)\n#eval guardedIdent\n#eval guardedNumeral\n#eval (nestedNative! ((3)))\n#eval (nestedGuardNative! ((4)))\n#eval (nestedNative! ((Nat.zero)))\n#eval (nestedNative! (Nat.zero))\n#eval (nestedNative! (7))\n#eval (literalNative! \"β\")\n#eval (literalNative! 'λ')\n#eval (literalNative! \"other\")\n#eval (nullNative! with 8)\n#eval (manyForward![])\n#eval (manyForward![4 2])\n#eval (manyForward![4])\n#eval (sepForward![])\n#eval (sepForward![4, 2])\n#eval (sepForward![4])\n#eval (nestedForward! (sepForward![4, 2]))\n#eval (hygieneForward![4, 2])\n#eval (scopedForward![4, 2])\n"
     );
     let executed = imported.execute_source_modules_with_deferred_imported_macros(
         &[SourceModuleInput {
@@ -563,6 +643,15 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
             Some(crate::ClosedVmValue::Scalar(55)),
             Some(crate::ClosedVmValue::Scalar(66)),
             Some(crate::ClosedVmValue::Scalar(9)),
+            Some(crate::ClosedVmValue::Scalar(0)),
+            Some(crate::ClosedVmValue::Scalar(6)),
+            Some(crate::ClosedVmValue::Scalar(7)),
+            Some(crate::ClosedVmValue::Scalar(0)),
+            Some(crate::ClosedVmValue::Scalar(6)),
+            Some(crate::ClosedVmValue::Scalar(7)),
+            Some(crate::ClosedVmValue::Scalar(6)),
+            Some(crate::ClosedVmValue::Scalar(6)),
+            Some(crate::ClosedVmValue::Scalar(6)),
         ]
     );
     for source in [
@@ -583,9 +672,11 @@ fn check_consumers(artifact: &SourceModuleArtifact, code: &IrModule) {
         format!(
             "{CONSUMER}\ntheorem wrongStringLiteral : Eq (literalNative! \"other\") 44 := Eq.refl 44\n"
         ),
+        format!("{CONSUMER}\ntheorem wrongRepeated : Eq (sepForward![4, 2]) 7 := Eq.refl 7\n"),
         CONSUMER.replace("open scoped Exported", ""),
         UNOPENED_RULE.to_owned(),
         UNOPENED_GUARDED.to_owned(),
+        UNOPENED_REPEATED.to_owned(),
     ] {
         let refused = imported.check_source_modules_with_deferred_imported_macros(
             &[SourceModuleInput {
@@ -864,6 +955,51 @@ fn source_macro_artifacts_refuse_pin_rejected_pattern_programs_atomically() {
     }).unwrap().join().unwrap();
 }
 
+#[test]
+fn source_macro_artifacts_refuse_unproved_sequence_arguments_atomically() {
+    if notation_fixture().is_none() {
+        return;
+    }
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let base = load(&[], &name("Init.Notation"));
+            let engine = base.engine.clone();
+            let before = engine.logical_root(&KVMap::new());
+            let mut session = SourceModuleSession::from_lean_imports(
+                base,
+                KVMap::new(),
+                limits(),
+                SourceModuleCacheLimits::default(),
+            );
+            let module = name("DirectSequence");
+            let refused = session.compile(
+                &[SourceModuleInput {
+                    name: &module,
+                    source: UNSUPPORTED_DIRECT_SEQUENCE.as_bytes(),
+                }],
+                &module,
+                OleanWriteBudget::default(),
+            );
+            let Err(SourceModuleBuildError::Check(error)) = refused else {
+                panic!("{refused:?}")
+            };
+            assert_eq!(error.disposition(), ("capability", false, 5));
+            assert!(
+                error
+                    .to_string()
+                    .contains("same capture family, separator and syntax kind"),
+                "{error:?}"
+            );
+            assert_eq!(session.retained_modules(), 0);
+            assert_eq!(session.retained_source_bytes(), 0);
+            assert_eq!(engine.logical_root(&KVMap::new()), before);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 fn reference() -> Option<PathBuf> {
     let Some(path) = std::env::var_os("FLN_REFERENCE_LEAN").map(PathBuf::from) else {
         assert!(
@@ -958,6 +1094,10 @@ fn live_reference_executes_native_exported_macro_artifacts() {
             run(&reference, &directory, "PreludeOnlyQuotation.lean", false);
             std::fs::write(directory.join("RefusedPattern.lean"), PIN_REFUSED_LITERAL_GUARD).unwrap();
             run(&reference, &directory, "RefusedPattern.lean", false);
+            std::fs::write(directory.join("DirectSequence.lean"), UNSUPPORTED_DIRECT_SEQUENCE).unwrap();
+            // This source is valid Lean. The exporter refuses it until direct
+            // macro arguments retain their declared sequence types as data.
+            run(&reference, &directory, "DirectSequence.lean", true);
             std::fs::write(directory.join("Consumer.lean"), CONSUMER).unwrap();
             run(&reference, &directory, "Consumer.lean", true);
             std::fs::write(
@@ -976,6 +1116,8 @@ fn live_reference_executes_native_exported_macro_artifacts() {
             run(&reference, &directory, "UnopenedRule.lean", false);
             std::fs::write(directory.join("UnopenedGuarded.lean"), UNOPENED_GUARDED).unwrap();
             run(&reference, &directory, "UnopenedGuarded.lean", false);
+            std::fs::write(directory.join("UnopenedRepeated.lean"), UNOPENED_REPEATED).unwrap();
+            run(&reference, &directory, "UnopenedRepeated.lean", false);
             std::fs::write(
                 directory.join("WrongOrder.lean"),
                 format!("{CONSUMER}\ntheorem wrongOrder : Eq (orderedNative! (9 : Nat)) 10 := Eq.refl 10\n"),
@@ -998,6 +1140,7 @@ fn live_reference_executes_native_exported_macro_artifacts() {
                 ("WrongNestedLiteral.lean", "theorem wrongNestedLiteral : Eq (nestedNative! ((4))) 11 := Eq.refl 11"),
                 ("WrongNestedIdentifier.lean", "theorem wrongNestedIdentifier : Eq (nestedNative! (Nat.zero)) 1 := Eq.refl 1"),
                 ("WrongStringLiteral.lean", "theorem wrongStringLiteral : Eq (literalNative! \"other\") 44 := Eq.refl 44"),
+                ("WrongRepeated.lean", "theorem wrongRepeated : Eq (sepForward![4, 2]) 7 := Eq.refl 7"),
             ] {
                 std::fs::write(directory.join(file), format!("{CONSUMER}\n{declaration}\n")).unwrap();
                 run(&reference, &directory, file, false);

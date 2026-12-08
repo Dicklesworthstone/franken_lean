@@ -75,6 +75,7 @@ pub(crate) use macros::{
     validate_coercion_model as validate_source_macro_coercions_model,
     validate_model as validate_source_macro_model,
     validate_raw_coercion_model as validate_source_macro_raw_coercions_model,
+    whole_sequence as source_macro_whole_sequence,
 };
 #[cfg(test)]
 mod macro_primitives;

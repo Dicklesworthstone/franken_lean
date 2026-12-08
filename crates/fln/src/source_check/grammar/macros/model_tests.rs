@@ -303,6 +303,71 @@ fn source_macro_model_refuses_well_typed_counterfeit_helper_bodies() {
 }
 
 #[test]
+fn source_macro_model_binds_whole_sequence_projection_and_runtime_identity() {
+    with_fixture(|environment| {
+        validate(environment, &BTreeSet::new(), usize::MAX).unwrap();
+        for label in ["Lean.Syntax.getArgs", "Lean.TSyntaxArray.rawImpl"] {
+            let target = name(label);
+            let Some(ConstantInfo::Defn(original)) = environment.find(&target) else {
+                panic!("actual pinned sequence helper {label}");
+            };
+            let mut changed = original.clone();
+            let mut binders = Vec::new();
+            let mut remaining = &original.base.type_;
+            while let ExprNode::ForallE {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } = remaining.node()
+            {
+                binders.push((binder_name.clone(), binder_type.clone(), *binder_info));
+                remaining = body;
+            }
+            let syntax = Expr::const_(name("Lean.Syntax"), Vec::new());
+            let nil = Expr::app(
+                Expr::const_(name("List.nil"), vec![Level::zero()]),
+                syntax.clone(),
+            );
+            let mut value = Expr::app(
+                Expr::app(Expr::const_(name("Array.mk"), vec![Level::zero()]), syntax),
+                nil,
+            );
+            for (label, domain, info) in binders.into_iter().rev() {
+                value = Expr::lam(label, domain, value, info);
+            }
+            assert_ne!(value, changed.value);
+            changed.value = value;
+            let admitted =
+                Engine::from_environment(declarations_without(environment, Some(&target)))
+                    .admit_declaration(
+                        Declaration::Defn(changed),
+                        &KVMap::new(),
+                        EngineAdmissionLimits::new(Budget::for_stack_bytes(STACK)),
+                    )
+                    .expect("empty-array counterfeit is well typed under both checkers")
+                    .into_complete()
+                    .unwrap();
+            refused(&journals(
+                environment,
+                admitted.engine.environment().clone(),
+            ));
+        }
+        for label in ["Lean.TSyntaxArray.mk", "Lean.TSyntaxArray.raw"] {
+            let helper = name(label);
+            let altered =
+                implemented_by::register(environment, &helper, &name("Changed.sequenceCast"))
+                    .unwrap();
+            refused(&altered);
+            assert!(matches!(
+                validate(environment, &BTreeSet::from([helper]), usize::MAX),
+                Err(EngineExecutionError::NotImplemented { .. })
+            ));
+        }
+    });
+}
+
+#[test]
 fn source_macro_model_refuses_imported_helper_metadata_changes() {
     with_fixture(|environment| {
         validate(environment, &BTreeSet::new(), usize::MAX).unwrap();

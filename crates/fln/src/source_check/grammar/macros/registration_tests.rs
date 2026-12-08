@@ -117,6 +117,151 @@ fn scalar_rule_export_retains_concrete_guards_and_one_complete_registration() {
 }
 
 #[test]
+fn whole_sequence_export_keeps_type_metadata_without_runtime_shape_guards() {
+    for (parser, registration) in [
+        (
+            "syntax (name := repeated) \"repeated![\" term:max* \"]\" : term",
+            "macro_rules | `(repeated![$xs*]) => `(Nat.add $xs*)",
+        ),
+        (
+            "syntax (name := repeated) \"repeated![\" term,* \"]\" : term",
+            "macro_rules | `(repeated![$xs,*]) => `([$xs,*])",
+        ),
+    ] {
+        let (key, original) = rule(parser, registration);
+        let normalized = scalar_registration(&key, original.cases()).unwrap();
+        assert_eq!(normalized.pattern, original.pattern);
+        assert_eq!(normalized.variables, original.variables);
+        let definition = SourceMacroDefinition {
+            module: name("ScalarRules"),
+            key_module: name("ScalarRules"),
+            declaration: name("ScalarRules.repeatedMacro"),
+            key,
+            scope: None,
+            uses_scalar_coercions: false,
+            uses_raw_coercions: true,
+            rule: normalized,
+        };
+        let (program, used) = scalar_program(&definition, Limits::default()).unwrap();
+        assert_eq!(program, vec![vec![]], "suffix capture is unconditional");
+        for limits in [
+            Limits {
+                max_nodes: used.work - 1,
+                ..Limits::default()
+            },
+            Limits {
+                max_bytes: used.bytes - 1,
+                ..Limits::default()
+            },
+            Limits {
+                max_depth: 2,
+                ..Limits::default()
+            },
+        ] {
+            assert!(matches!(
+                validate_shape(&definition, limits),
+                Err(EngineExecutionError::SourceScopeLimit { .. })
+            ));
+        }
+        let mut missing_pattern = definition;
+        Arc::make_mut(&mut missing_pattern.rule).pattern = None;
+        assert!(matches!(
+            validate_shape(&missing_pattern, Limits::default()),
+            Err(EngineExecutionError::NotImplemented { .. })
+        ));
+    }
+}
+
+#[test]
+fn whole_sequence_export_refuses_changed_families_kinds_and_unproved_splices() {
+    let (key, original) = rule(
+        "syntax (name := repeated) \"repeated![\" term,* \"]\" : term",
+        "macro_rules | `(repeated![$xs,*]) => `([$xs,*])",
+    );
+    let normalized = scalar_registration(&key, original.cases()).unwrap();
+    let base = SourceMacroDefinition {
+        module: name("ScalarRules"),
+        key_module: name("ScalarRules"),
+        declaration: name("ScalarRules.repeatedMacro"),
+        key,
+        scope: None,
+        uses_scalar_coercions: false,
+        uses_raw_coercions: true,
+        rule: normalized,
+    };
+    validate_shape(&base, Limits::default()).unwrap();
+    for mutation in 0..6 {
+        let mut changed = base.clone();
+        let rule = Arc::make_mut(&mut changed.rule);
+        if mutation == 0 {
+            rule.rhs = Syntax::Ident {
+                info: fln_syntax::source::SourceInfo::None,
+                raw_val: Default::default(),
+                val: rule.variables[0].1.clone(),
+                preresolved: Vec::new(),
+            };
+        } else if mutation == 1 {
+            rule.variables[0].0[0] += 1;
+        } else {
+            let mut pending = vec![&mut rule.rhs];
+            let (kind, args) = loop {
+                let syntax = pending.pop().expect("the quote contains a suffix splice");
+                if let Syntax::Node { kind, args, .. } = syntax {
+                    if kind.leaf_view() == LeafView::Str("antiquot_suffix_splice") {
+                        break (kind, args);
+                    }
+                    pending.extend(args);
+                }
+            };
+            match mutation {
+                2 => {
+                    *kind = name("many.antiquot_suffix_splice");
+                    args[1] = Syntax::atom(fln_syntax::source::SourceInfo::None, "*");
+                }
+                3 => args[1] = Syntax::atom(fln_syntax::source::SourceInfo::None, ";*"),
+                4 => {
+                    let Syntax::Node { kind, .. } = &mut args[0] else {
+                        unreachable!()
+                    };
+                    *kind = name("ident.antiquot");
+                }
+                5 => args.push(Syntax::Missing),
+                _ => unreachable!(),
+            }
+        }
+        assert!(
+            matches!(
+                validate_shape(&changed, Limits::default()),
+                Err(EngineExecutionError::NotImplemented { .. })
+            ),
+            "mutation {mutation}"
+        );
+    }
+
+    for registration in [
+        "macro_rules | `(repeated![$xs,*]) => `([0, $xs,*])",
+        "macro_rules | `(repeated![$xs,*]) => `([$[$xs],*])",
+        "macro_rules | `(repeated![$xs,*]) => `([$[Nat.succ $xs],*])",
+    ] {
+        let (_, rule) = rule(
+            "syntax (name := repeated) \"repeated![\" term,* \"]\" : term",
+            registration,
+        );
+        let changed = SourceMacroDefinition {
+            rule: Arc::new(rule),
+            ..base.clone()
+        };
+        assert!(
+            matches!(
+                validate_shape(&changed, Limits::default()),
+                Err(EngineExecutionError::NotImplemented { .. })
+            ),
+            "{registration}"
+        );
+    }
+}
+
+#[test]
 fn scalar_rule_export_retains_nested_literal_identifier_and_null_patterns() {
     for (registration, expected) in [
         (

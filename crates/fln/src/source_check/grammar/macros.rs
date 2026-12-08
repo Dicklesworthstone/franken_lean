@@ -17,7 +17,7 @@ use fln_kernel::Declaration;
 use fln_parse::extensions::{Descr, NotationRule, SyntaxDecl};
 use fln_syntax::source::SourceText;
 use fln_syntax::tree::{Preresolved, Syntax};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 mod contracts;
@@ -32,6 +32,8 @@ pub(super) use coercions::validate as validate_coercions;
 pub(super) use coercions::validate_kinds;
 mod raw_coercions;
 pub(super) use raw_coercions::validate as validate_raw;
+mod sequences;
+pub(crate) use sequences::whole as whole_sequence;
 
 pub(super) fn validate_contracts(
     base: &Environment,
@@ -151,6 +153,12 @@ impl ScalarGuard {
     }
 }
 
+#[derive(Default)]
+struct PatternProgram {
+    guards: Vec<ScalarGuard>,
+    sequences: BTreeMap<Name, sequences::SequenceType>,
+}
+
 /// Retain exactly one registration from a newest-first source clause chain.
 /// Each later registration has a different checked owner and must not become
 /// an implicit fallback inside this owner's logical implementation.
@@ -169,13 +177,13 @@ pub(super) fn scalar_registration<'a>(
     let limits = Limits::default();
     let mut usage = Usage { work: 0, bytes: 0 };
     let mut normalize = |rule: &NotationRule| {
-        let guards = scalar_guards(key, rule, &mut usage, limits)?;
+        let pattern = pattern_program(key, rule, &mut usage, limits)?;
         Ok::<_, EngineExecutionError>(NotationRule {
             variables: rule.variables.clone(),
             rhs: rule.rhs.clone(),
             throws_unsupported: rule.throws_unsupported,
             prechecked: rule.prechecked,
-            pattern: if guards.is_empty() {
+            pattern: if pattern.guards.is_empty() && pattern.sequences.is_empty() {
                 None
             } else {
                 rule.pattern.clone()
@@ -195,18 +203,19 @@ pub(super) fn scalar_registration<'a>(
     Ok(Arc::new(normalized))
 }
 
-fn scalar_guards(
+fn pattern_program(
     key: &Name,
     rule: &NotationRule,
     usage: &mut Usage,
     limits: Limits,
-) -> Result<Vec<ScalarGuard>, EngineExecutionError> {
+) -> Result<PatternProgram, EngineExecutionError> {
     usage.work = usage
         .work
         .checked_add(1)
         .filter(|work| *work <= limits.max_nodes)
         .ok_or_else(|| limit("source macro pattern work", limits.max_nodes))?;
     let mut guards = Vec::new();
+    let mut sequences = BTreeMap::new();
     if let Some(pattern) = &rule.pattern {
         // Annotation contents and capture spelling metadata do not affect
         // matching, but equality, cloning and journals still visit them. Bound
@@ -244,6 +253,21 @@ fn scalar_guards(
                 .ok_or_else(|| limit("source macro pattern work", limits.max_nodes))?;
             if path.len() >= limits.max_depth.min(64) {
                 return Err(limit("source macro pattern path", limits.max_depth.min(64)));
+            }
+            if let Some(sequence) = whole_sequence(operand)? {
+                if let Some(variable) = sequence.variable {
+                    let variable = fln_syntax::hygiene::add_macro_scope(
+                        &name("Lean.Elab.Command.elabMacro"),
+                        variable,
+                        1,
+                    )
+                    .map_err(|_| {
+                        unsupported("an exported sequence capture with invalid hygiene")
+                    })?;
+                    variables.push((path, variable.clone()));
+                    sequences.insert(variable, sequence.type_);
+                }
+                continue;
             }
             if let Syntax::Atom { val, .. } = operand {
                 usage.bytes = usage
@@ -432,13 +456,32 @@ fn scalar_guards(
             ));
         }
     }
-    Ok(guards)
+    Ok(PatternProgram { guards, sequences })
+}
+
+#[cfg(test)]
+fn scalar_guards(
+    key: &Name,
+    rule: &NotationRule,
+    usage: &mut Usage,
+    limits: Limits,
+) -> Result<Vec<ScalarGuard>, EngineExecutionError> {
+    pattern_program(key, rule, usage, limits).map(|pattern| pattern.guards)
 }
 
 fn measure_pattern_metadata(
     pattern: &Syntax,
     usage: &mut Usage,
     limits: Limits,
+) -> Result<(), EngineExecutionError> {
+    measure_pattern_metadata_at(pattern, usage, limits, 0)
+}
+
+fn measure_pattern_metadata_at(
+    pattern: &Syntax,
+    usage: &mut Usage,
+    limits: Limits,
+    initial_depth: usize,
 ) -> Result<(), EngineExecutionError> {
     let charge = |usage: &mut Usage, work: usize, bytes: usize| {
         usage.work = usage
@@ -453,7 +496,7 @@ fn measure_pattern_metadata(
             .ok_or_else(|| limit("source macro pattern metadata bytes", limits.max_bytes))?;
         Ok::<_, EngineExecutionError>(())
     };
-    let mut pending = vec![(pattern, 0usize)];
+    let mut pending = vec![(pattern, initial_depth)];
     while let Some((syntax, depth)) = pending.pop() {
         charge(usage, 1, 0)?;
         if depth >= limits.max_depth.min(64) {
@@ -521,15 +564,23 @@ pub(crate) fn dependencies() -> BTreeSet<Name> {
         "Lean.Macro.throwUnsupported._redArg",
         "Lean.TSyntax.mk",
         "Lean.TSyntax.raw",
+        "Lean.TSyntaxArray",
+        "Lean.TSyntaxArray.mk",
+        "Lean.TSyntaxArray.raw",
         "Lean.Syntax",
+        "Lean.SyntaxNodeKind",
         "Lean.Syntax.node",
         "Lean.Syntax.atom",
         "Lean.Syntax.ident",
         "Lean.Syntax.getArg",
+        "Lean.Syntax.getArgs",
         "Lean.Syntax.isOfKind",
         "Lean.Syntax.matchesNull",
         "Lean.Syntax.matchesIdent",
         "Lean.Syntax.matchesLit",
+        "Lean.Syntax.TSepArray",
+        "Lean.Syntax.TSepArray.mk",
+        "Lean.Syntax.TSepArray.elemsAndSeps",
         "Lean.Syntax.Preresolved",
         "Lean.Syntax.Preresolved.namespace",
         "Lean.Syntax.Preresolved.decl",
@@ -643,7 +694,8 @@ pub(crate) fn scalar_program(
                 "an exported macro clause without its complete quoted result",
             ));
         }
-        let guards = scalar_guards(&definition.key, rule, &mut usage, limits)?;
+        let PatternProgram { guards, sequences } =
+            pattern_program(&definition.key, rule, &mut usage, limits)?;
         control_depth = control_depth
             .checked_add(guards.len().saturating_add(1))
             .filter(|depth| *depth <= limits.max_depth.min(64))
@@ -669,7 +721,7 @@ pub(crate) fn scalar_program(
                 || !paths.insert(path)
             {
                 return Err(unsupported(
-                    "an exported macro with non-scalar or repeated capture names",
+                    "an exported macro with invalid or repeated capture names",
                 ));
             }
             if path.len() >= limits.max_depth.min(64) {
@@ -706,6 +758,25 @@ pub(crate) fn scalar_program(
                     limits.max_depth.min(64),
                 ));
             }
+            if sequences::is_whole_slot(syntax) {
+                // The marker's annotation, dollar framing and names are
+                // metadata, but still consume the same complete budget as
+                // executable quotation nodes before anything is cloned.
+                let mut measured = Usage { work, bytes };
+                measure_pattern_metadata_at(syntax, &mut measured, limits, depth)?;
+                work = measured.work;
+                bytes = measured.bytes;
+                let sequence = whole_sequence(syntax)?.expect("whole sequence slot checked");
+                let variable = sequence.variable.ok_or_else(|| {
+                    unsupported("an exported quotation splice without a bound sequence")
+                })?;
+                if sequences.get(variable) != Some(&sequence.type_) {
+                    return Err(unsupported(
+                        "exported sequence macros require the same capture family, separator and syntax kind",
+                    ));
+                }
+                continue;
+            }
             match syntax {
                 Syntax::Missing if rule.throws_unsupported => {}
                 Syntax::Missing => {
@@ -734,6 +805,11 @@ pub(crate) fn scalar_program(
                     preresolved,
                     ..
                 } => {
+                    if sequences.contains_key(val) {
+                        return Err(unsupported(
+                            "an exported macro uses a sequence capture as scalar syntax",
+                        ));
+                    }
                     if seen.contains(val) {
                         continue;
                     }
@@ -1232,6 +1308,46 @@ impl Builder<'_> {
         match syntax {
             Syntax::Missing => Err(unsupported("missing syntax in an exported quotation")),
             Syntax::Node { kind, args, .. } => {
+                if let Some(sequence) = whole_sequence(syntax)? {
+                    let variable = sequence.variable.ok_or_else(|| {
+                        unsupported("an exported quotation splice without a bound sequence")
+                    })?;
+                    let (path, _) = variables
+                        .iter()
+                        .find(|(_, name)| name == variable)
+                        .ok_or_else(|| {
+                            unsupported("an exported quotation splice without its capture")
+                        })?;
+                    let captured = self.capture(input, path)?;
+                    let array = self.app("Lean.Syntax.getArgs", &[], [captured])?;
+                    let kind_type = self.constant("Lean.SyntaxNodeKind", &[])?;
+                    let kind_value = self.quoted_name(&sequence.type_.kind)?;
+                    let kinds = self.list(kind_type, vec![kind_value])?;
+                    let array = match sequence.type_.family {
+                        sequences::SequenceFamily::Many => {
+                            // These are opaque logically and identity only
+                            // under their pinned implemented_by contracts.
+                            let typed =
+                                self.app("Lean.TSyntaxArray.mk", &[], [kinds.clone(), array])?;
+                            self.app("Lean.TSyntaxArray.raw", &[], [kinds, typed])?
+                        }
+                        sequences::SequenceFamily::Separated(separator) => {
+                            let separator = self.string(&separator)?;
+                            let typed = self.app(
+                                "Lean.Syntax.TSepArray.mk",
+                                &[],
+                                [kinds.clone(), separator.clone(), array],
+                            )?;
+                            self.app(
+                                "Lean.Syntax.TSepArray.elemsAndSeps",
+                                &[],
+                                [kinds, separator, typed],
+                            )?
+                        }
+                    };
+                    let kind = self.quoted_name(kind)?;
+                    return self.app("Lean.Syntax.node", &[], [info.clone(), kind, array]);
+                }
                 let mut children = Vec::new();
                 for child in args {
                     children.push(self.syntax(

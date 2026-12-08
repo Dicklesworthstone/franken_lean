@@ -15,11 +15,21 @@ Lean.Macro.throwUnsupported
 # These Prelude helpers are required even without an implicit CoeOut conversion.
 Lean.TSyntax.mk
 Lean.TSyntax.raw
+# Whole repetition forwarding preserves the pin's logical wrappers. Native
+# lowering erases their exact implemented_by identities only after validation.
+Lean.TSyntaxArray
+Lean.TSyntaxArray.mk
+Lean.TSyntaxArray.raw
+Lean.Syntax.TSepArray
+Lean.Syntax.TSepArray.mk
+Lean.Syntax.TSepArray.elemsAndSeps
 Lean.Syntax
+Lean.SyntaxNodeKind
 Lean.Syntax.node
 Lean.Syntax.atom
 Lean.Syntax.ident
 Lean.Syntax.getArg
+Lean.Syntax.getArgs
 Lean.Syntax.isOfKind
 Lean.Syntax.matchesNull
 Lean.Syntax.matchesIdent
