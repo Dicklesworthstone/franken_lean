@@ -96,6 +96,12 @@ const SELF_CLEANING: &[(&str, &str)] = &[
         "crates/fln-admission/tests/consensus_receipt_council.rs",
         "remove_dir_all",
     ),
+    // CLI audit --receipt / --transparency-log / --audit-bundle E2E tests
+    // remove their per-test scratch directories in `Drop` (beads d2h5, nix9).
+    (
+        "crates/fln-cli/tests/audit_receipts_and_transparency.rs",
+        "remove_dir_all",
+    ),
     (
         "tools/structure-guard/tests/agent_anchor_cli.rs",
         "remove_dir_all",

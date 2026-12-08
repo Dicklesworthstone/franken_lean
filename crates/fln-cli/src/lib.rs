@@ -251,6 +251,9 @@ const USAGE: &str = concat!(
     "  fln ir run (--entry NAME | --entry-key KEY) --partition PATH [--nat N | --string TEXT | --float64-bits HEX16 | --float32-bits HEX8 | --erased] [--user NAME | --user-key KEY] [--initialize-globals | --initialize-modules] [--capture-output BYTES] [--json] [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] IR_PATH...\n",
     "    Or replace IR_PATH... with --module NAME --search-path DIR (repeatable).\n",
     "  fln audit --tcb [--json] [--max-bytes BYTES] PATH\n",
+    "  fln audit --receipt [--json] [--max-bytes BYTES] PATH\n",
+    "  fln audit --transparency-log [--json] DIR\n",
+    "  fln audit --audit-bundle [--json] [--max-bytes BYTES] PATH\n",
     "  fln why-trusts [--json] [--max-bytes BYTES] [--max-nodes N] NAME PATH\n",
     "  fln identity [--json]\n",
     "  fln serve-lsp\n",
@@ -641,6 +644,20 @@ enum MultiplexerCommand {
         json: bool,
     },
     AuditTcb {
+        path: PathBuf,
+        max_bytes: usize,
+        json: bool,
+    },
+    AuditReceipt {
+        path: PathBuf,
+        max_bytes: usize,
+        json: bool,
+    },
+    AuditTransparencyLog {
+        path: PathBuf,
+        json: bool,
+    },
+    AuditTransparencyBundle {
         path: PathBuf,
         max_bytes: usize,
         json: bool,
@@ -1423,8 +1440,19 @@ fn parse_check_olean(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usa
     })
 }
 
-fn parse_audit_tcb(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageError> {
-    let mut tcb = false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuditScope {
+    Tcb,
+    Receipt,
+    TransparencyLog,
+    AuditBundle,
+}
+
+fn parse_audit(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageError> {
+    if arguments.len() == 1 && matches!(arguments[0].to_str(), Some("--help" | "-h")) {
+        return Ok(MultiplexerCommand::Help);
+    }
+    let mut scope: Option<AuditScope> = None;
     let mut filtered = Vec::new();
     let mut options = true;
     for argument in arguments {
@@ -1433,27 +1461,76 @@ fn parse_audit_tcb(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usage
             filtered.push(argument);
             continue;
         }
-        if options && argument == "--tcb" {
-            if tcb {
-                return Err(UsageError("--tcb may be supplied at most once".to_owned()));
+        if options {
+            let parsed_scope = match argument.to_str() {
+                Some("--tcb") => Some(AuditScope::Tcb),
+                Some("--receipt") => Some(AuditScope::Receipt),
+                Some("--transparency-log") => Some(AuditScope::TransparencyLog),
+                Some("--audit-bundle") => Some(AuditScope::AuditBundle),
+                _ => None,
+            };
+            if let Some(next_scope) = parsed_scope {
+                if scope.is_some() {
+                    return Err(UsageError(
+                        "audit accepts at most one scope flag (--tcb, --receipt, --transparency-log, or --audit-bundle)".to_owned(),
+                    ));
+                }
+                scope = Some(next_scope);
+                continue;
             }
-            tcb = true;
-            continue;
-        }
-        if options && argument.to_str() == Some("--help") {
-            return Err(UsageError("--help must be used alone".to_owned()));
+            if argument.to_str() == Some("--help") {
+                return Err(UsageError("--help must be used alone".to_owned()));
+            }
         }
         filtered.push(argument);
     }
-    if !tcb {
+    let Some(scope) = scope else {
         return Err(UsageError(
-            "audit requires --tcb; no other audit scope is implemented".to_owned(),
+            "audit requires --tcb, --receipt, --transparency-log, or --audit-bundle".to_owned(),
         ));
+    };
+    let (label, default_max_bytes) = match scope {
+        AuditScope::Tcb => ("audit --tcb", OLEAN_INSPECT_DEFAULT_MAX_BYTES),
+        AuditScope::Receipt => ("audit --receipt", 4 * 1024 * 1024),
+        AuditScope::TransparencyLog => ("audit --transparency-log", 4 * 1024 * 1024),
+        AuditScope::AuditBundle => ("audit --audit-bundle", 4 * 1024 * 1024),
+    };
+    if scope == AuditScope::TransparencyLog {
+        let mut json = false;
+        let mut paths = Vec::new();
+        let mut opts = true;
+        for arg in filtered {
+            if opts && arg == "--" {
+                opts = false;
+                continue;
+            }
+            if opts && arg == "--json" {
+                if json {
+                    return Err(UsageError("--json may be supplied at most once".to_owned()));
+                }
+                json = true;
+                continue;
+            }
+            if opts && arg.to_str().is_some_and(|s| s.starts_with('-')) {
+                return Err(UsageError(format!(
+                    "unknown {label} option {:?}",
+                    arg.to_string_lossy()
+                )));
+            }
+            paths.push(PathBuf::from(arg));
+        }
+        let [path] = paths.as_slice() else {
+            return Err(UsageError(
+                "audit --transparency-log accepts exactly one directory path".to_owned(),
+            ));
+        };
+        return Ok(MultiplexerCommand::AuditTransparencyLog {
+            path: path.clone(),
+            json,
+        });
     }
-    let Some((paths, max_bytes, json)) =
-        parse_path_options(filtered, "audit --tcb", OLEAN_INSPECT_DEFAULT_MAX_BYTES)?
+    let Some((paths, max_bytes, json)) = parse_path_options(filtered, label, default_max_bytes)?
     else {
-        // `audit --tcb --help` is answered by the multiplexer usage text.
         return Ok(MultiplexerCommand::Help);
     };
     let [path] = paths.as_slice() else {
@@ -1461,10 +1538,23 @@ fn parse_audit_tcb(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usage
             "audit accepts exactly one input path".to_owned(),
         ));
     };
-    Ok(MultiplexerCommand::AuditTcb {
-        path: path.clone(),
-        max_bytes,
-        json,
+    Ok(match scope {
+        AuditScope::Tcb => MultiplexerCommand::AuditTcb {
+            path: path.clone(),
+            max_bytes,
+            json,
+        },
+        AuditScope::Receipt => MultiplexerCommand::AuditReceipt {
+            path: path.clone(),
+            max_bytes,
+            json,
+        },
+        AuditScope::AuditBundle => MultiplexerCommand::AuditTransparencyBundle {
+            path: path.clone(),
+            max_bytes,
+            json,
+        },
+        AuditScope::TransparencyLog => unreachable!("handled above"),
     })
 }
 
@@ -1999,7 +2089,7 @@ fn parse_command(
         return parse_check_olean(arguments.collect());
     }
     if command == "audit" {
-        return parse_audit_tcb(arguments.collect());
+        return parse_audit(arguments.collect());
     }
     if command == "why-trusts" {
         return parse_why_trusts(arguments.collect());
@@ -11237,6 +11327,9 @@ fn check_olean(
 
 const RECEIPT_SET_SCHEMA: &str = "fln.check-olean.run-receipt/3";
 const AUDIT_TCB_SCHEMA: &str = "fln.audit-tcb/1";
+const AUDIT_RECEIPT_SCHEMA: &str = "fln.audit-receipt/1";
+const AUDIT_TRANSPARENCY_LOG_SCHEMA: &str = "fln.audit-transparency-log/1";
+const AUDIT_TRANSPARENCY_BUNDLE_SCHEMA: &str = "fln.audit-transparency-bundle/1";
 const WHY_TRUSTS_SCHEMA: &str = "fln.why-trusts/1";
 const IDENTITY_SCHEMA: &str = "fln.identity/1";
 const DOCTOR_SCHEMA: &str = "fln.doctor/2";
@@ -12454,6 +12547,409 @@ fn audit_tcb(path: &Path, max_bytes: usize, json: bool) -> MultiplexerOutput {
     match execution() {
         Ok(output) => output,
         Err(error) => run_trust_surface_failure(&error, json),
+    }
+}
+
+fn audit_error_output(
+    schema: &str,
+    class: &str,
+    detail: &str,
+    exit_code: u8,
+    json: bool,
+) -> MultiplexerOutput {
+    if json {
+        MultiplexerOutput {
+            stdout: format!(
+                "{{\"schema\":{},\"ok\":false,\"errorClass\":{},\"detail\":{}}}\n",
+                json_string(schema),
+                json_string(class),
+                json_string(detail),
+            ),
+            stderr: String::new(),
+            exit_code,
+        }
+    } else {
+        MultiplexerOutput::failure(format!("fln audit: {class}: {detail}\n"), exit_code)
+    }
+}
+
+fn seat_kind_label(kind: fln_hash::receipt::ReceiptSeatKindV1) -> &'static str {
+    match kind {
+        fln_hash::receipt::ReceiptSeatKindV1::KernelK1 => "kernel_k1",
+        fln_hash::receipt::ReceiptSeatKindV1::KernelK2 => "kernel_k2",
+        fln_hash::receipt::ReceiptSeatKindV1::IndependentChecker => "independent_checker",
+        fln_hash::receipt::ReceiptSeatKindV1::SimpleCertificateVerifier => {
+            "simple_certificate_verifier"
+        }
+        fln_hash::receipt::ReceiptSeatKindV1::ExternalWitness => "external_witness",
+    }
+}
+
+fn consensus_policy_label(policy: fln_hash::certificate::ConsensusPolicyV1) -> &'static str {
+    match policy {
+        fln_hash::certificate::ConsensusPolicyV1::Standard => "standard",
+        fln_hash::certificate::ConsensusPolicyV1::Release => "release",
+        fln_hash::certificate::ConsensusPolicyV1::Paranoid => "paranoid",
+        fln_hash::certificate::ConsensusPolicyV1::CompatibilityBenchmark => "compat-bench",
+    }
+}
+
+fn seat_outcome_label(outcome: &fln_hash::receipt::SeatOutcomeV1) -> String {
+    match outcome {
+        fln_hash::receipt::SeatOutcomeV1::Accepted { .. } => "accepted".to_owned(),
+        fln_hash::receipt::SeatOutcomeV1::Rejected { reason } => format!("rejected:{reason:?}"),
+        fln_hash::receipt::SeatOutcomeV1::Exhausted {
+            kind,
+            limit,
+            observed,
+            ..
+        } => format!("exhausted:{kind:?}({observed}/{limit})"),
+        fln_hash::receipt::SeatOutcomeV1::NoAnswer { reason } => format!("no_answer:{reason:?}"),
+    }
+}
+
+fn consensus_status_label(status: &fln_hash::receipt::ConsensusStatusV1) -> String {
+    match status {
+        fln_hash::receipt::ConsensusStatusV1::AgreedAccepted => "agreed_accepted".to_owned(),
+        fln_hash::receipt::ConsensusStatusV1::AgreedRejected { reason } => {
+            format!("agreed_rejected:{reason:?}")
+        }
+        fln_hash::receipt::ConsensusStatusV1::Halted(reason) => format!("halted:{reason:?}"),
+    }
+}
+
+fn audit_receipt(path: &Path, max_bytes: usize, json: bool) -> MultiplexerOutput {
+    let bytes = match read_bounded(path, max_bytes, "consensus receipt") {
+        Ok(b) => b,
+        Err(err) => {
+            let exit = if err.class() == "resource" { 3 } else { 1 };
+            let detail = match &err {
+                BoundedReadFailure::Input { detail, .. } => detail.clone(),
+                BoundedReadFailure::TooLarge {
+                    subject,
+                    observed,
+                    limit,
+                } => format!("{subject} exceeds {limit} byte limit ({observed} bytes)"),
+                BoundedReadFailure::Allocation { subject, requested } => {
+                    format!("cannot allocate {requested} bytes for {subject}")
+                }
+                BoundedReadFailure::Resource { detail } => detail.clone(),
+            };
+            return audit_error_output(AUDIT_RECEIPT_SCHEMA, err.class(), &detail, exit, json);
+        }
+    };
+    let budget = fln_hash::canon::DecodeBudget::new(max_bytes as u64, 1_000_000);
+    let receipt = match fln_hash::receipt::ConsensusReceiptV1::from_canonical_bytes_budgeted(
+        &bytes, budget,
+    ) {
+        fln_core::outcome::Outcome::Complete(Ok(r)) => r,
+        fln_core::outcome::Outcome::Complete(Err(refusal)) => {
+            return audit_error_output(
+                AUDIT_RECEIPT_SCHEMA,
+                "invalid_receipt",
+                &format!("{refusal:?}"),
+                1,
+                json,
+            );
+        }
+        fln_core::outcome::Outcome::Inconclusive(inc) => {
+            return audit_error_output(
+                AUDIT_RECEIPT_SCHEMA,
+                "inconclusive",
+                &format!("{inc:?}"),
+                3,
+                json,
+            );
+        }
+        fln_core::outcome::Outcome::InternalFault(fault) => {
+            return audit_error_output(
+                AUDIT_RECEIPT_SCHEMA,
+                "internal_fault",
+                &format!("{fault:?}"),
+                4,
+                json,
+            );
+        }
+    };
+    let (semantic_root, publication_root) =
+        match (receipt.semantic_root(), receipt.publication_root()) {
+            (Ok(s), Ok(p)) => (s, p),
+            (Err(err), _) | (_, Err(err)) => {
+                return audit_error_output(
+                    AUDIT_RECEIPT_SCHEMA,
+                    "invalid_receipt",
+                    &format!("{err:?}"),
+                    1,
+                    json,
+                );
+            }
+        };
+    let halted = receipt.consensus_status.is_halted();
+    let agreed = !halted;
+    let status_text = consensus_status_label(&receipt.consensus_status);
+    let policy_text = consensus_policy_label(receipt.consensus_policy);
+    let exit_code = if agreed { 0 } else { 1 };
+
+    if json {
+        let mut stdout = format!(
+            "{{\"schema\":{},\"ok\":{},\"authority\":\"observational_only\",\"policy\":{},\"consensusStatus\":{},\"agreed\":{},\"halted\":{},\"semanticRoot\":{},\"publicationRoot\":{},\"environmentRoot\":{},\"declarationRoot\":{},\"seatCount\":{},\"seats\":[",
+            json_string(AUDIT_RECEIPT_SCHEMA),
+            agreed,
+            json_string(policy_text),
+            json_string(&status_text),
+            agreed,
+            halted,
+            json_string(&semantic_root.to_hex()),
+            json_string(&publication_root.to_hex()),
+            json_string(&root_hex(receipt.provenance.environment_root)),
+            json_string(&root_hex(receipt.provenance.declaration_root)),
+            receipt.seats.len(),
+        );
+        for (idx, seat) in receipt.seats.iter().enumerate() {
+            if idx > 0 {
+                stdout.push(',');
+            }
+            stdout.push_str(&format!(
+                "{{\"seat\":{},\"engineId\":{},\"engineVersion\":{},\"outcome\":{}}}",
+                json_string(seat_kind_label(seat.seat)),
+                json_string(&seat.engine_id),
+                seat.engine_version,
+                json_string(&seat_outcome_label(&seat.outcome)),
+            ));
+        }
+        stdout.push_str("]}\n");
+        MultiplexerOutput {
+            stdout,
+            stderr: String::new(),
+            exit_code,
+        }
+    } else {
+        let mut stdout = format!(
+            "consensus receipt audit: {}\nauthority: observational_only\npolicy: {policy_text}\nsemantic root: {}\npublication root: {}\nseats ({}):\n",
+            status_text,
+            semantic_root.to_hex(),
+            publication_root.to_hex(),
+            receipt.seats.len(),
+        );
+        for seat in &receipt.seats {
+            stdout.push_str(&format!(
+                "  {} ({} v{}): {}\n",
+                seat_kind_label(seat.seat),
+                seat.engine_id,
+                seat.engine_version,
+                seat_outcome_label(&seat.outcome),
+            ));
+        }
+        MultiplexerOutput {
+            stdout,
+            stderr: String::new(),
+            exit_code,
+        }
+    }
+}
+
+fn audit_transparency_log(path: &Path, json: bool) -> MultiplexerOutput {
+    let mut never_cancel = || false;
+    let info = match fln_hash::transparency::TransparencyLogStoreV1::inspect_read_only(
+        path,
+        fln_hash::transparency::TransparencyStorageLimits::default(),
+        &mut never_cancel,
+    ) {
+        fln_core::outcome::Outcome::Complete(Ok(i)) => i,
+        fln_core::outcome::Outcome::Complete(Err(err)) => {
+            return audit_error_output(
+                AUDIT_TRANSPARENCY_LOG_SCHEMA,
+                "corrupt_or_unreadable_log",
+                &format!("{err:?}"),
+                1,
+                json,
+            );
+        }
+        fln_core::outcome::Outcome::Inconclusive(inc) => {
+            return audit_error_output(
+                AUDIT_TRANSPARENCY_LOG_SCHEMA,
+                "inconclusive",
+                &format!("{inc:?}"),
+                3,
+                json,
+            );
+        }
+        fln_core::outcome::Outcome::InternalFault(fault) => {
+            return audit_error_output(
+                AUDIT_TRANSPARENCY_LOG_SCHEMA,
+                "internal_fault",
+                &format!("{fault:?}"),
+                4,
+                json,
+            );
+        }
+    };
+    let clean = info.torn_tail_bytes == 0 && (!info.checkpoint_present || info.checkpoint_verified);
+    let exit_code = if clean { 0 } else { 1 };
+    if json {
+        let cp_log_id = info
+            .checkpoint_log_id
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), json_string);
+        let cp_size = info
+            .checkpoint_tree_size
+            .map_or_else(|| "null".to_owned(), |n| n.to_string());
+        MultiplexerOutput {
+            stdout: format!(
+                "{{\"schema\":{},\"ok\":{},\"clean\":{},\"readOnly\":true,\"authority\":\"history_attestation_only\",\"treeSize\":{},\"rootHash\":{},\"tornTailBytes\":{},\"walPresent\":{},\"checkpointPresent\":{},\"checkpointLogId\":{cp_log_id},\"checkpointTreeSize\":{cp_size},\"checkpointSignaturesPresent\":{},\"checkpointVerified\":{}}}\n",
+                json_string(AUDIT_TRANSPARENCY_LOG_SCHEMA),
+                clean,
+                clean,
+                info.tree_size,
+                json_string(&info.root_hash.to_hex()),
+                info.torn_tail_bytes,
+                info.wal_present,
+                info.checkpoint_present,
+                info.checkpoint_signatures,
+                info.checkpoint_verified,
+            ),
+            stderr: String::new(),
+            exit_code,
+        }
+    } else {
+        let stdout = format!(
+            "transparency log audit (read-only): {}\nauthority: history_attestation_only\ntree size: {}\nroot hash: {}\ntorn tail bytes: {}\ncheckpoint present: {} (verified={}, signatures_present={})\n",
+            if clean { "clean" } else { "unclean" },
+            info.tree_size,
+            info.root_hash.to_hex(),
+            info.torn_tail_bytes,
+            info.checkpoint_present,
+            info.checkpoint_verified,
+            info.checkpoint_signatures,
+        );
+        MultiplexerOutput {
+            stdout,
+            stderr: String::new(),
+            exit_code,
+        }
+    }
+}
+
+fn audit_transparency_bundle(path: &Path, max_bytes: usize, json: bool) -> MultiplexerOutput {
+    let bytes = match read_bounded(path, max_bytes, "transparency audit bundle") {
+        Ok(b) => b,
+        Err(err) => {
+            let exit = if err.class() == "resource" { 3 } else { 1 };
+            let detail = match &err {
+                BoundedReadFailure::Input { detail, .. } => detail.clone(),
+                BoundedReadFailure::TooLarge {
+                    subject,
+                    observed,
+                    limit,
+                } => format!("{subject} exceeds {limit} byte limit ({observed} bytes)"),
+                BoundedReadFailure::Allocation { subject, requested } => {
+                    format!("cannot allocate {requested} bytes for {subject}")
+                }
+                BoundedReadFailure::Resource { detail } => detail.clone(),
+            };
+            return audit_error_output(
+                AUDIT_TRANSPARENCY_BUNDLE_SCHEMA,
+                err.class(),
+                &detail,
+                exit,
+                json,
+            );
+        }
+    };
+    let budget = fln_hash::canon::DecodeBudget::new(max_bytes as u64, 1_000_000);
+    let bundle =
+        match fln_hash::transparency::TransparencyAuditBundleV1::from_canonical_bytes_budgeted(
+            &bytes, budget,
+        ) {
+            fln_core::outcome::Outcome::Complete(Ok(b)) => b,
+            fln_core::outcome::Outcome::Complete(Err(refusal)) => {
+                return audit_error_output(
+                    AUDIT_TRANSPARENCY_BUNDLE_SCHEMA,
+                    "invalid_bundle",
+                    &format!("{refusal:?}"),
+                    1,
+                    json,
+                );
+            }
+            fln_core::outcome::Outcome::Inconclusive(inc) => {
+                return audit_error_output(
+                    AUDIT_TRANSPARENCY_BUNDLE_SCHEMA,
+                    "inconclusive",
+                    &format!("{inc:?}"),
+                    3,
+                    json,
+                );
+            }
+            fln_core::outcome::Outcome::InternalFault(fault) => {
+                return audit_error_output(
+                    AUDIT_TRANSPARENCY_BUNDLE_SCHEMA,
+                    "internal_fault",
+                    &format!("{fault:?}"),
+                    4,
+                    json,
+                );
+            }
+        };
+
+    if let Err(err) = fln_hash::transparency::verify_inclusion_proof(
+        bundle.entry.leaf_hash(),
+        &bundle.inclusion_proof,
+        bundle.checkpoint.root_hash,
+    ) {
+        return audit_error_output(
+            AUDIT_TRANSPARENCY_BUNDLE_SCHEMA,
+            "inclusion_proof_invalid",
+            &format!("{err:?}"),
+            1,
+            json,
+        );
+    }
+    let consistency_verified = if let Some((prev, cproof)) = &bundle.consistency {
+        if let Err(err) =
+            fln_hash::transparency::check_checkpoint_pair(prev, &bundle.checkpoint, Some(cproof))
+        {
+            return audit_error_output(
+                AUDIT_TRANSPARENCY_BUNDLE_SCHEMA,
+                "consistency_proof_invalid",
+                &format!("{err:?}"),
+                1,
+                json,
+            );
+        }
+        true
+    } else {
+        false
+    };
+
+    if json {
+        MultiplexerOutput::success(format!(
+            "{{\"schema\":{},\"ok\":true,\"authority\":\"history_attestation_only\",\"logId\":{},\"treeSize\":{},\"rootHash\":{},\"entryLogIndex\":{},\"receiptRoot\":{},\"declarationRoot\":{},\"inclusionProofVerified\":true,\"consistencyProofPresent\":{},\"consistencyProofVerified\":{},\"witnessSignaturesPresent\":{},\"witnessSignaturesVerified\":false}}\n",
+            json_string(AUDIT_TRANSPARENCY_BUNDLE_SCHEMA),
+            json_string(&bundle.checkpoint.log_id),
+            bundle.checkpoint.tree_size,
+            json_string(&bundle.checkpoint.root_hash.to_hex()),
+            bundle.entry.log_index,
+            json_string(&bundle.entry.receipt_root.to_hex()),
+            json_string(&root_hex(bundle.entry.declaration_root)),
+            bundle.consistency.is_some(),
+            consistency_verified,
+            bundle.checkpoint.signatures.len(),
+        ))
+    } else {
+        MultiplexerOutput::success(format!(
+            "transparency audit bundle: merkle proofs verified\nauthority: history_attestation_only\nlog id: {}\ntree size: {}\nroot hash: {}\nentry index: {}\nreceipt root: {}\ninclusion proof: verified\nconsistency proof: {}\nwitness signatures present: {} (not verified without trusted witness registry)\n",
+            bundle.checkpoint.log_id,
+            bundle.checkpoint.tree_size,
+            bundle.checkpoint.root_hash.to_hex(),
+            bundle.entry.log_index,
+            bundle.entry.receipt_root.to_hex(),
+            if consistency_verified {
+                "verified"
+            } else {
+                "absent"
+            },
+            bundle.checkpoint.signatures.len(),
+        ))
     }
 }
 
@@ -16281,6 +16777,19 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
             max_bytes,
             json,
         }) => audit_tcb(&path, max_bytes, json),
+        Ok(MultiplexerCommand::AuditReceipt {
+            path,
+            max_bytes,
+            json,
+        }) => audit_receipt(&path, max_bytes, json),
+        Ok(MultiplexerCommand::AuditTransparencyLog { path, json }) => {
+            audit_transparency_log(&path, json)
+        }
+        Ok(MultiplexerCommand::AuditTransparencyBundle {
+            path,
+            max_bytes,
+            json,
+        }) => audit_transparency_bundle(&path, max_bytes, json),
         Ok(MultiplexerCommand::WhyTrusts {
             name,
             path,

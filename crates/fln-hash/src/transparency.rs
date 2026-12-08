@@ -1365,6 +1365,10 @@ impl TransparencyLogV1 {
         &self.checkpoints
     }
 
+    pub const fn limits(&self) -> TransparencyStorageLimits {
+        self.limits
+    }
+
     /// Append one receipt root to the transparency log under storage limits
     /// and cooperative cancellation (`FL-INV-07`).
     pub fn append(
@@ -1801,6 +1805,25 @@ pub enum LogStoreError {
     Io(String),
 }
 
+/// Read-only inspection summary returned by
+/// [`TransparencyLogStoreV1::inspect_read_only`].
+///
+/// Unlike [`TransparencyLogStoreV1::open_and_recover`], inspection never
+/// creates directories, never opens files for writing, and never truncates
+/// torn tails on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransparencyLogInspectionV1 {
+    pub tree_size: u64,
+    pub root_hash: Digest,
+    pub torn_tail_bytes: u64,
+    pub wal_present: bool,
+    pub checkpoint_present: bool,
+    pub checkpoint_log_id: Option<String>,
+    pub checkpoint_tree_size: Option<u64>,
+    pub checkpoint_signatures: usize,
+    pub checkpoint_verified: bool,
+}
+
 /// Crash-safe framed WAL + atomic checkpoint store for [`TransparencyLogV1`].
 #[derive(Debug)]
 pub struct TransparencyLogStoreV1 {
@@ -2009,6 +2032,287 @@ impl TransparencyLogStoreV1 {
             log,
         };
         Outcome::Complete(Ok((store, report)))
+    }
+
+    /// Strictly read-only verification of an existing transparency log
+    /// directory. Never creates files or directories, never opens any file for
+    /// writing, and never truncates torn tails on disk.
+    pub fn inspect_read_only(
+        dir: &Path,
+        limits: TransparencyStorageLimits,
+        cancel: &mut dyn FnMut() -> bool,
+    ) -> Outcome<Result<TransparencyLogInspectionV1, LogStoreError>> {
+        if cancel() {
+            return Outcome::Inconclusive(Inconclusive::cancelled("transparency log inspect"));
+        }
+        match fs::metadata(dir) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => {
+                return Outcome::Complete(Err(LogStoreError::Io(format!(
+                    "transparency log path is not a directory: {}",
+                    dir.display()
+                ))));
+            }
+            Err(err) => return Outcome::Complete(Err(LogStoreError::Io(err.to_string()))),
+        }
+
+        let wal_path = dir.join("entries.tlog");
+        let checkpoint_path = dir.join("checkpoint.bin");
+
+        let wal_present = match fs::symlink_metadata(&wal_path) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                return Outcome::Complete(Err(LogStoreError::Io(
+                    "entries.tlog is not a regular non-symlink file".to_owned(),
+                )));
+            }
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Outcome::Complete(Err(LogStoreError::Io(err.to_string()))),
+        };
+        let checkpoint_present = match fs::symlink_metadata(&checkpoint_path) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                return Outcome::Complete(Err(LogStoreError::Io(
+                    "checkpoint.bin is not a regular non-symlink file".to_owned(),
+                )));
+            }
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Outcome::Complete(Err(LogStoreError::Io(err.to_string()))),
+        };
+        if !wal_present && !checkpoint_present {
+            return Outcome::Complete(Err(LogStoreError::Io(format!(
+                "no transparency log artifacts (entries.tlog or checkpoint.bin) found in {}",
+                dir.display()
+            ))));
+        }
+
+        let mut log = match TransparencyLogV1::new("fln.inspect.readonly", limits) {
+            Ok(l) => l,
+            Err(err) => return Outcome::Complete(Err(LogStoreError::Log(err))),
+        };
+        let mut torn_tail_bytes = 0u64;
+
+        let parsed_cp = if checkpoint_present {
+            const MAX_CHECKPOINT_BYTES: u64 = 1024 * 1024;
+            let cp_file = match std::fs::File::open(&checkpoint_path) {
+                Ok(f) => f,
+                Err(err) => return Outcome::Complete(Err(LogStoreError::Io(err.to_string()))),
+            };
+            let cp_meta = match cp_file.metadata() {
+                Ok(m) => m,
+                Err(err) => return Outcome::Complete(Err(LogStoreError::Io(err.to_string()))),
+            };
+            if cp_meta.len() > MAX_CHECKPOINT_BYTES {
+                return Outcome::Inconclusive(Inconclusive::resource(ResourceUsage {
+                    reason: ResourceReason::StructuralBudget {
+                        unit: fln_core::diag::StructuralUnit::ProducedNodes,
+                    },
+                    allowed: MAX_CHECKPOINT_BYTES,
+                    observed: cp_meta.len(),
+                }));
+            }
+            let mut cp_bytes = Vec::new();
+            if let Err(err) = std::io::Read::read_to_end(
+                &mut std::io::Read::take(cp_file, MAX_CHECKPOINT_BYTES + 1),
+                &mut cp_bytes,
+            ) {
+                return Outcome::Complete(Err(LogStoreError::Io(err.to_string())));
+            }
+            if cp_bytes.len() as u64 > MAX_CHECKPOINT_BYTES {
+                return Outcome::Inconclusive(Inconclusive::resource(ResourceUsage {
+                    reason: ResourceReason::StructuralBudget {
+                        unit: fln_core::diag::StructuralUnit::ProducedNodes,
+                    },
+                    allowed: MAX_CHECKPOINT_BYTES,
+                    observed: cp_bytes.len() as u64,
+                }));
+            }
+            match SignedCheckpointV1::from_canonical_bytes_budgeted(
+                &cp_bytes,
+                DecodeBudget::new(MAX_CHECKPOINT_BYTES, 100_000),
+            ) {
+                Outcome::Complete(Ok(cp)) => Some(cp),
+                Outcome::Complete(Err(refusal)) => {
+                    return Outcome::Complete(Err(LogStoreError::CorruptCheckpoint(refusal)));
+                }
+                Outcome::Inconclusive(inc) => return Outcome::Inconclusive(inc),
+                Outcome::InternalFault(fault) => return Outcome::InternalFault(fault),
+            }
+        } else {
+            None
+        };
+        let checkpoint_target_size = parsed_cp.as_ref().map(|cp| cp.tree_size);
+        let mut checkpoint_expected_root = if checkpoint_target_size == Some(0) {
+            Some(empty_tree_root())
+        } else {
+            None
+        };
+
+        if wal_present {
+            let frame_len_u64 = (8 + WAL_ENTRY_PAYLOAD_LEN + 32) as u64;
+            let max_wal_bytes = limits
+                .max_total_entries
+                .saturating_mul(frame_len_u64)
+                .saturating_add(frame_len_u64);
+            let file = match std::fs::File::open(&wal_path) {
+                Ok(f) => f,
+                Err(err) => return Outcome::Complete(Err(LogStoreError::Io(err.to_string()))),
+            };
+            let meta = match file.metadata() {
+                Ok(m) => m,
+                Err(err) => return Outcome::Complete(Err(LogStoreError::Io(err.to_string()))),
+            };
+            if meta.len() > max_wal_bytes {
+                return Outcome::Inconclusive(Inconclusive::resource(ResourceUsage {
+                    reason: ResourceReason::StructuralBudget {
+                        unit: fln_core::diag::StructuralUnit::ProducedNodes,
+                    },
+                    allowed: max_wal_bytes,
+                    observed: meta.len(),
+                }));
+            }
+            let mut bytes = Vec::new();
+            if let Err(err) = std::io::Read::read_to_end(
+                &mut std::io::Read::take(file, max_wal_bytes + 1),
+                &mut bytes,
+            ) {
+                return Outcome::Complete(Err(LogStoreError::Io(err.to_string())));
+            }
+            if bytes.len() as u64 > max_wal_bytes {
+                return Outcome::Inconclusive(Inconclusive::resource(ResourceUsage {
+                    reason: ResourceReason::StructuralBudget {
+                        unit: fln_core::diag::StructuralUnit::ProducedNodes,
+                    },
+                    allowed: max_wal_bytes,
+                    observed: bytes.len() as u64,
+                }));
+            }
+
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                if cancel() {
+                    return Outcome::Inconclusive(Inconclusive::cancelled(
+                        "transparency log inspect frame loop",
+                    ));
+                }
+                let remaining = bytes.len() - offset;
+                if remaining < 8 {
+                    let prefix_len = remaining.min(WAL_FRAME_MAGIC.len());
+                    if bytes[offset..offset + prefix_len] != WAL_FRAME_MAGIC[..prefix_len] {
+                        return Outcome::Complete(Err(LogStoreError::CorruptFrame {
+                            offset: offset as u64,
+                            reason: "corrupt trailing bytes do not match WAL magic prefix",
+                        }));
+                    }
+                    torn_tail_bytes = remaining as u64;
+                    break;
+                }
+                if bytes[offset..offset + 4] != WAL_FRAME_MAGIC {
+                    return Outcome::Complete(Err(LogStoreError::CorruptFrame {
+                        offset: offset as u64,
+                        reason: "bad WAL frame magic",
+                    }));
+                }
+                let payload_len = u32::from_le_bytes(
+                    bytes[offset + 4..offset + 8]
+                        .try_into()
+                        .expect("4-byte len"),
+                ) as usize;
+                if payload_len != WAL_ENTRY_PAYLOAD_LEN {
+                    return Outcome::Complete(Err(LogStoreError::CorruptFrame {
+                        offset: offset as u64,
+                        reason: "invalid WAL entry payload length",
+                    }));
+                }
+                let frame_len = 8 + WAL_ENTRY_PAYLOAD_LEN + 32;
+                if offset + frame_len > bytes.len() {
+                    torn_tail_bytes = (bytes.len() - offset) as u64;
+                    break;
+                }
+                let frame_body = &bytes[offset..offset + 8 + payload_len];
+                let expected_mac = wal_frame_digest(frame_body);
+                let stored_mac: [u8; 32] = bytes[offset + 8 + payload_len..offset + frame_len]
+                    .try_into()
+                    .expect("32-byte mac");
+                if !ct_eq_digest(expected_mac, Digest(stored_mac)) {
+                    return Outcome::Complete(Err(LogStoreError::CorruptFrame {
+                        offset: offset as u64,
+                        reason: "WAL frame integrity digest mismatch",
+                    }));
+                }
+                let payload = &bytes[offset + 8..offset + 8 + payload_len];
+                let mut reader = CanonReader::new(payload);
+                let entry = match read_entry(&mut reader).and_then(|e| reader.finish().map(|()| e))
+                {
+                    Ok(e) => e,
+                    Err(_) => {
+                        return Outcome::Complete(Err(LogStoreError::CorruptFrame {
+                            offset: offset as u64,
+                            reason: "malformed canonical entry payload",
+                        }));
+                    }
+                };
+                let expected_index = log.tree_size();
+                if entry.log_index != expected_index {
+                    return Outcome::Complete(Err(LogStoreError::IndexContinuityViolation {
+                        expected: expected_index,
+                        found: entry.log_index,
+                    }));
+                }
+                match log.append(
+                    entry.receipt_root,
+                    entry.epoch,
+                    entry.mode,
+                    entry.declaration_root,
+                    cancel,
+                ) {
+                    Outcome::Complete(Ok(_)) => {
+                        if checkpoint_target_size == Some(log.tree_size()) {
+                            checkpoint_expected_root = Some(log.root_hash());
+                        }
+                    }
+                    Outcome::Complete(Err(err)) => {
+                        return Outcome::Complete(Err(LogStoreError::Log(err)));
+                    }
+                    Outcome::Inconclusive(inc) => return Outcome::Inconclusive(inc),
+                    Outcome::InternalFault(fault) => return Outcome::InternalFault(fault),
+                }
+                offset += frame_len;
+            }
+        }
+
+        let mut checkpoint_log_id = None;
+        let mut checkpoint_tree_size = None;
+        let mut checkpoint_signatures = 0usize;
+        let mut checkpoint_verified = false;
+        if let Some(cp) = parsed_cp {
+            if cp.tree_size > log.tree_size() {
+                return Outcome::Complete(Err(LogStoreError::CheckpointAheadOfLog {
+                    checkpoint_size: cp.tree_size,
+                    log_size: log.tree_size(),
+                }));
+            }
+            match checkpoint_expected_root {
+                Some(expected_root) if ct_eq_digest(cp.root_hash, expected_root) => {}
+                _ => return Outcome::Complete(Err(LogStoreError::CheckpointRootMismatch)),
+            }
+            checkpoint_log_id = Some(cp.log_id);
+            checkpoint_tree_size = Some(cp.tree_size);
+            checkpoint_signatures = cp.signatures.len();
+            checkpoint_verified = true;
+        }
+
+        Outcome::Complete(Ok(TransparencyLogInspectionV1 {
+            tree_size: log.tree_size(),
+            root_hash: log.root_hash(),
+            torn_tail_bytes,
+            wal_present,
+            checkpoint_present,
+            checkpoint_log_id,
+            checkpoint_tree_size,
+            checkpoint_signatures,
+            checkpoint_verified,
+        }))
     }
 
     pub fn log(&self) -> &TransparencyLogV1 {
