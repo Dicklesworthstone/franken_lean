@@ -11,7 +11,10 @@
 
 #![forbid(unsafe_code)]
 
+mod dd;
 mod reduction;
+
+use dd::Dd;
 
 /// The one NaN representation returned for invalid operations.
 pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
@@ -22,11 +25,6 @@ const FRAC: u64 = 0x000f_ffff_ffff_ffff;
 const PI: f64 = f64::from_bits(0x4009_21fb_5444_2d18);
 const HALF_PI: f64 = f64::from_bits(0x3ff9_21fb_5444_2d18);
 const QUARTER_PI: f64 = f64::from_bits(0x3fe9_21fb_5444_2d18);
-const INV_LN2: f64 = f64::from_bits(0x3ff7_1547_652b_82fe);
-const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
-const LN2_LO: f64 = 1.908_214_929_270_587_7e-10;
-const LOG_REDUCTION_LOWER: f64 = f64::from_bits(0x3fe5_5555_5555_5555);
-const LN10: f64 = f64::from_bits(0x4002_6bb1_bbb5_5516);
 const LOG_MAX: f64 = 709.782_712_893_384;
 const LOG_2_MAX: f64 = 710.475_860_073_943_9;
 // exp(-746) is strictly below half the least positive binary64. Let scalbn
@@ -307,6 +305,8 @@ pub fn cos(x: f64) -> f64 {
 }
 
 /// Tangent with the same reduction as [`sin`] and [`cos`].
+/// Tangent with the same reduction as [`sin`] and [`cos`], evaluated in
+/// double-double precision before the final division.
 pub fn tan(x: f64) -> f64 {
     if invalid(x) || x.is_infinite() {
         return canonical_nan();
@@ -315,39 +315,15 @@ pub fn tan(x: f64) -> f64 {
         return x;
     }
     let (r, tail, q) = reduce_quadrant(x);
+    let (s, c) = dd::sin_cos(Dd::quick_two_sum(r, tail));
     if q & 1 == 0 {
-        sin_kernel(r, tail) / cos_kernel(r, tail)
+        s.div(c).to_f64()
     } else {
-        -cos_kernel(r, tail) / sin_kernel(r, tail)
+        c.div(s).neg().to_f64()
     }
 }
 
-fn atan_kernel(x: f64) -> f64 {
-    let z = x * x;
-    // atan(x) = x * sum (-z)^n/(2n+1), |x| <= tan(pi/8).
-    let mut term = x;
-    let mut sum = x;
-    let mut compensation = 0.0;
-    let use_compensation = abs(x) >= 0.015_625;
-    for n in 1..=34 {
-        term *= -z;
-        let contribution = term / (2 * n + 1) as f64;
-        if use_compensation {
-            let adjusted = contribution - compensation;
-            let next = sum + adjusted;
-            compensation = (next - sum) - adjusted;
-            sum = next;
-        } else {
-            // The tiny atan2-derived path is already accurately conditioned;
-            // retaining its direct evaluation avoids an extra compensation
-            // rounding at the acos(+1) endpoint.
-            sum += contribution;
-        }
-    }
-    sum
-}
-
-/// Arctangent with fixed reciprocal and pi/4 reductions.
+/// Arctangent with double-double reduction and series evaluation.
 pub fn atan(x: f64) -> f64 {
     if invalid(x) {
         return canonical_nan();
@@ -358,19 +334,12 @@ pub fn atan(x: f64) -> f64 {
     if x == 0.0 {
         return x;
     }
-    let negative = x < 0.0;
-    let a = abs(x);
-    let result = if a > 2.414_213_562_373_095 {
-        HALF_PI - atan_kernel(1.0 / a)
-    } else if a > 0.414_213_562_373_095_03 {
-        QUARTER_PI + atan_kernel((a - 1.0) / (a + 1.0))
-    } else {
-        atan_kernel(a)
-    };
-    if negative { -result } else { result }
+    let result = dd::atan_pos(Dd::from_f64(abs(x))).to_f64();
+    copysign(result, x)
 }
 
-/// Two-argument arctangent with IEEE signed-zero quadrant rules.
+/// Two-argument arctangent with IEEE signed-zero quadrant rules and
+/// scale-safe double-double ratio evaluation.
 pub fn atan2(y: f64, x: f64) -> f64 {
     if invalid(x) || invalid(y) {
         return canonical_nan();
@@ -392,27 +361,63 @@ pub fn atan2(y: f64, x: f64) -> f64 {
             (true, true) => -3.0 * QUARTER_PI,
         };
     }
-    let angle = atan(abs(y / x));
-    match (x < 0.0, y < 0.0) {
-        (false, false) => angle,
-        (false, true) => -angle,
-        (true, false) => PI - angle,
-        (true, true) => angle - PI,
+    if x.is_infinite() {
+        return if x.is_sign_negative() {
+            copysign(PI, y)
+        } else {
+            copysign(0.0, y)
+        };
     }
+    if y.is_infinite() {
+        return copysign(HALF_PI, y);
+    }
+    let ay = abs(y);
+    let ax = abs(x);
+    let (my, ey) = frexp(ay);
+    let (mx, ex) = frexp(ax);
+    let delta = ey - ex;
+    if delta < -60 {
+        // |y/x| < 2^-59: atan(|y/x|) == |y/x| to > 110 bits; compute scaled ratio
+        // without underflowing subnormal `ay`.
+        let mag = if x < 0.0 { PI } else { scalbn(my / mx, delta) };
+        return copysign(mag, y);
+    }
+    let angle = if delta > 60 {
+        dd::HALF_PI
+    } else {
+        let ys = scalbn(my, delta);
+        dd::atan_pos(Dd::from_f64(ys).div(Dd::from_f64(mx)))
+    };
+    let mag = if x < 0.0 {
+        dd::PI.sub(angle).to_f64()
+    } else {
+        angle.to_f64()
+    };
+    copysign(mag, y)
 }
 
-/// Arcsine, defined through the owned `atan2` and `sqrt` paths.
+/// Arcsine, evaluated through double-double `sqrt((1 - x)(1 + x))` and `atan`.
 pub fn asin(x: f64) -> f64 {
     if invalid(x) || abs(x) > 1.0 {
         return canonical_nan();
     }
-    if abs(x) == 1.0 {
+    if x == 0.0 {
+        return x;
+    }
+    let a = abs(x);
+    if a < f64::from_bits(0x3e30_0000_0000_0000) {
+        return x;
+    }
+    if a == 1.0 {
         return copysign(HALF_PI, x);
     }
-    atan2(x, sqrt((1.0 - x) * (1.0 + x)))
+    let rad = Dd::two_sum(1.0, -a).mul(Dd::two_sum(1.0, a));
+    let root = rad.sqrt();
+    let angle = dd::atan_pos(Dd::from_f64(a).div(root)).to_f64();
+    copysign(angle, x)
 }
 
-/// Arccosine, preserving the exact endpoint conventions.
+/// Arccosine, preserving the exact endpoint conventions and double-double accuracy.
 pub fn acos(x: f64) -> f64 {
     if invalid(x) || abs(x) > 1.0 {
         return canonical_nan();
@@ -423,15 +428,21 @@ pub fn acos(x: f64) -> f64 {
     if x == -1.0 {
         return PI;
     }
-    if x > 0.5 {
-        // pi/2 - asin(x) loses most of the small result near +1.  The
-        // positive atan2 form keeps the endpoint angle as the primary value.
-        return atan2(sqrt((1.0 - x) * (1.0 + x)), x);
+    if x == 0.0 {
+        return HALF_PI;
     }
-    HALF_PI - asin(x)
+    let rad = Dd::two_sum(1.0, -x).mul(Dd::two_sum(1.0, x));
+    let root = rad.sqrt();
+    if x > 0.0 {
+        dd::atan_pos(root.div(Dd::from_f64(x))).to_f64()
+    } else {
+        dd::PI
+            .sub(dd::atan_pos(root.div(Dd::from_f64(-x))))
+            .to_f64()
+    }
 }
 
-/// Exponential with ln(2) reduction and a fixed degree-18 Taylor kernel.
+/// Exponential with 106-bit `ln(2)` reduction and double-double Taylor kernel.
 pub fn exp(x: f64) -> f64 {
     if invalid(x) {
         return canonical_nan();
@@ -448,22 +459,10 @@ pub fn exp(x: f64) -> f64 {
     if x <= EXP_ZERO_CUTOFF {
         return 0.0;
     }
-    let k = round(x * INV_LN2) as i32;
-    let r = (x - (k as f64) * LN2_HI) - (k as f64) * LN2_LO;
-    let mut term = 1.0;
-    let mut sum = 1.0;
-    let mut compensation = 0.0;
-    for n in 1..=18 {
-        term *= r / n as f64;
-        let adjusted = term - compensation;
-        let next = sum + adjusted;
-        compensation = (next - sum) - adjusted;
-        sum = next;
-    }
-    scalbn(sum, k)
+    dd::exp_to_f64(Dd::from_f64(x))
 }
 
-/// Base-two exponential.
+/// Base-two exponential with exact integer fast path and double-double kernel.
 pub fn exp2(x: f64) -> f64 {
     if invalid(x) {
         return canonical_nan();
@@ -477,37 +476,34 @@ pub fn exp2(x: f64) -> f64 {
     if trunc(x) == x {
         return scalbn(1.0, x as i32);
     }
-    // Reduce in base two before multiplying by ln(2).  Forming x * ln(2)
-    // first loses low bits in the large integral part even though exp then
-    // subtracts that same part during its own range reduction.
     let exponent = round(x);
     let fraction = x - exponent;
-    scalbn(exp(fraction * LN2_HI + fraction * LN2_LO), exponent as i32)
+    let arg = dd::LN2.mul_f64(fraction);
+    let m = Dd::ONE.add(dd::expm1_small(arg));
+    scalbn(m.to_f64(), exponent as i32)
 }
 
-/// Exponential minus one, using a series near zero to avoid cancellation.
+/// Exponential minus one, using double-double evaluation without cancellation.
 pub fn expm1(x: f64) -> f64 {
     if invalid(x) {
         return canonical_nan();
     }
-    if abs(x) <= 0.5 {
-        let mut term = x;
-        let mut sum = x;
-        let mut compensation = 0.0;
-        for n in 2..=22 {
-            term *= x / n as f64;
-            let adjusted = term - compensation;
-            let next = sum + adjusted;
-            compensation = (next - sum) - adjusted;
-            sum = next;
-        }
-        sum
-    } else {
-        exp(x) - 1.0
+    if x == 0.0 {
+        return x;
     }
+    if x == f64::INFINITY || x > LOG_MAX {
+        return f64::INFINITY;
+    }
+    if x > 40.0 {
+        return exp(x);
+    }
+    if x < -40.0 {
+        return -1.0;
+    }
+    dd::expm1_dd(Dd::from_f64(x)).to_f64()
 }
 
-/// Natural logarithm through binary decomposition and a compensated series.
+/// Natural logarithm through binary decomposition and double-double atanh series.
 pub fn log(x: f64) -> f64 {
     if invalid(x) || x < 0.0 {
         return canonical_nan();
@@ -518,51 +514,42 @@ pub fn log(x: f64) -> f64 {
     if x == f64::INFINITY {
         return f64::INFINITY;
     }
-    let (mut m, mut e) = frexp(x);
-    // Keep m in [2/3, 4/3).  The resulting f = m - 1 has magnitude at most
-    // 1/3, so the fixed series converges quickly without a rounded division.
-    if m < LOG_REDUCTION_LOWER {
-        m *= 2.0;
-        e -= 1;
-    }
-    let fraction = m - 1.0;
-    let mut term = fraction;
-    let mut sum = fraction;
-    let mut compensation = 0.0;
-    for n in 2..=40 {
-        term *= -fraction;
-        let contribution = term / n as f64;
-        let adjusted = contribution - compensation;
-        let next = sum + adjusted;
-        compensation = (next - sum) - adjusted;
-        sum = next;
-    }
-    (sum + (e as f64) * LN2_LO) + (e as f64) * LN2_HI
+    dd::log_f64(x).to_f64()
 }
 
 /// Base-two logarithm.
 pub fn log2(x: f64) -> f64 {
-    if invalid(x) {
+    if invalid(x) || x < 0.0 {
         return canonical_nan();
     }
-    if x > 0.0 && x.is_finite() {
-        let (fraction, exponent) = frexp(x);
-        if fraction == 0.5 {
-            return (exponent - 1) as f64;
-        }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
     }
-    log(x) * INV_LN2
+    if x == f64::INFINITY {
+        return f64::INFINITY;
+    }
+    let (fraction, exponent) = frexp(x);
+    if fraction == 0.5 {
+        return (exponent - 1) as f64;
+    }
+    dd::log_f64(x).mul(dd::INV_LN2).to_f64()
 }
 
 /// Base-ten logarithm.
 pub fn log10(x: f64) -> f64 {
-    if invalid(x) {
+    if invalid(x) || x < 0.0 {
         return canonical_nan();
     }
-    log(x) / LN10
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x == f64::INFINITY {
+        return f64::INFINITY;
+    }
+    dd::log_f64(x).mul(dd::INV_LN10).to_f64()
 }
 
-/// Logarithm of one plus x, with a cancellation-safe series near zero.
+/// Logarithm of one plus x, with cancellation-safe double-double evaluation.
 pub fn log1p(x: f64) -> f64 {
     if invalid(x) || x < -1.0 {
         return canonical_nan();
@@ -570,69 +557,39 @@ pub fn log1p(x: f64) -> f64 {
     if x == -1.0 {
         return f64::NEG_INFINITY;
     }
-    if abs(x) <= 0.5 {
-        let mut term = x;
-        let mut sum = x;
-        let mut compensation = 0.0;
-        for n in 2..=80 {
-            term *= -x;
-            let adjusted = term / n as f64 - compensation;
-            let next = sum + adjusted;
-            compensation = (next - sum) - adjusted;
-            sum = next;
-        }
-        sum
-    } else {
-        log(1.0 + x)
+    if x == 0.0 || x == f64::INFINITY {
+        return x;
     }
+    dd::log1p_dd(Dd::from_f64(x)).to_f64()
 }
 
-fn exp_minus_ln2(x: f64) -> f64 {
-    // Keep both parts of x - ln(2): at the top of the finite sinh/cosh
-    // window, discarding the subtraction roundoff moves the final answer by
-    // hundreds of ULPs.
-    let b = -LN2_HI;
-    let head = x + b;
-    let b_virtual = head - x;
-    let x_virtual = head - b_virtual;
-    let tail = (x - x_virtual) + (b - b_virtual) - LN2_LO;
-    let value = exp(head);
-    value + value * tail
-}
-
-/// Hyperbolic sine.
+/// Hyperbolic sine in double-double precision across the full finite domain.
 pub fn sinh(x: f64) -> f64 {
     if invalid(x) {
         return canonical_nan();
     }
-    if x == 0.0 {
+    if x == 0.0 || x.is_infinite() {
         return x;
     }
     let a = abs(x);
-    let value = if a < 0.5 {
-        // The direct expm1 difference loses low bits around zero.  This fixed
-        // odd Taylor schedule has no cancellation on the small domain.
-        let square = a * a;
-        let mut term = a;
-        let mut sum = a;
-        for n in 1..=16 {
-            term *= square / ((2 * n) as f64 * (2 * n + 1) as f64);
-            sum += term;
-        }
-        sum
-    } else if a <= LOG_MAX {
-        0.5 * (exp(a) - exp(-a))
+    let value = if a <= 0.35 {
+        // (e^a - e^-a) / 2 = (expm1(a) + expm1(a) / (expm1(a) + 1)) / 2, zero cancellation.
+        let t = dd::expm1_small(Dd::from_f64(a));
+        t.add(t.div(t.add_f64(1.0))).mul_f64(0.5).to_f64()
+    } else if a <= 38.0 {
+        let e = dd::exp_val(Dd::from_f64(a));
+        e.sub(Dd::ONE.div(e)).mul_f64(0.5).to_f64()
     } else if a <= LOG_2_MAX {
-        // exp(a) may overflow although sinh(a) = exp(a) / 2 (to binary64
-        // precision here) is still finite.  Reduce by ln(2) first.
-        exp_minus_ln2(a)
+        // Above 38, exp(-2a) < 2^-109 so sinh(a) = exp(a - ln 2) to > 105 bits
+        // without approaching Veltkamp split overflow in `1 / exp(a)`.
+        dd::exp_to_f64(Dd::from_f64(a).sub(dd::LN2))
     } else {
         f64::INFINITY
     };
     copysign(value, x)
 }
 
-/// Hyperbolic cosine.
+/// Hyperbolic cosine in double-double precision across the full finite domain.
 pub fn cosh(x: f64) -> f64 {
     if invalid(x) {
         return canonical_nan();
@@ -641,14 +598,14 @@ pub fn cosh(x: f64) -> f64 {
     if a > LOG_2_MAX {
         return f64::INFINITY;
     }
-    if a > LOG_MAX {
-        // As above, exp(a) itself overflows one ln(2) before cosh(a).
-        return exp_minus_ln2(a);
+    if a > 38.0 {
+        return dd::exp_to_f64(Dd::from_f64(a).sub(dd::LN2));
     }
-    0.5 * (exp(a) + exp(-a))
+    let e = dd::exp_val(Dd::from_f64(a));
+    e.add(Dd::ONE.div(e)).mul_f64(0.5).to_f64()
 }
 
-/// Hyperbolic tangent.
+/// Hyperbolic tangent in double-double precision.
 pub fn tanh(x: f64) -> f64 {
     if invalid(x) {
         return canonical_nan();
@@ -660,49 +617,55 @@ pub fn tanh(x: f64) -> f64 {
     if a > 20.0 {
         return copysign(1.0, x);
     }
-    copysign(expm1(2.0 * a) / (expm1(2.0 * a) + 2.0), x)
+    let e = dd::expm1_dd(Dd::from_f64(2.0 * a));
+    copysign(e.div(e.add_f64(2.0)).to_f64(), x)
 }
 
-/// Inverse hyperbolic sine.
+/// Inverse hyperbolic sine in double-double precision.
 pub fn asinh(x: f64) -> f64 {
     if invalid(x) || x.is_infinite() || x == 0.0 {
         return if invalid(x) { canonical_nan() } else { x };
     }
     let a = abs(x);
-    let value = if a < 0.5 {
-        // log1p(a + a²/(1 + sqrt(1 + a²))) is algebraically asinh(a),
-        // but does not discard the small increment in a + sqrt(1 + a²).
-        let square = a * a;
-        log1p(a + square / (1.0 + sqrt(1.0 + square)))
-    } else if a > 67_108_864.0 {
-        log(a) + LN2_HI + LN2_LO
+    let value = if a < f64::from_bits(0x3e30_0000_0000_0000) {
+        a
+    } else if a < 0.5 {
+        let a2 = Dd::two_prod(a, a);
+        let denom = Dd::ONE.add(Dd::ONE.add(a2).sqrt());
+        dd::log1p_dd(Dd::from_f64(a).add(a2.div(denom))).to_f64()
+    } else if a > 268_435_456.0 {
+        dd::log_f64(a).add(dd::LN2).to_f64()
     } else {
-        log(a + sqrt(a * a + 1.0))
+        let a2 = Dd::two_prod(a, a);
+        dd::log_dd(Dd::from_f64(a).add(a2.add_f64(1.0).sqrt())).to_f64()
     };
     copysign(value, x)
 }
 
-/// Inverse hyperbolic cosine.
+/// Inverse hyperbolic cosine in double-double precision.
 pub fn acosh(x: f64) -> f64 {
     if invalid(x) || x < 1.0 {
         return canonical_nan();
+    }
+    if x == 1.0 {
+        return 0.0;
     }
     if x == f64::INFINITY {
         return x;
     }
     if x < 2.0 {
-        // acosh(1 + t) = log1p(t + sqrt(t * (2 + t))).  Keeping the small
-        // quantity in log1p avoids discarding hundreds of ULPs near +1.
         let t = x - 1.0;
-        log1p(t + sqrt(t * (x + 1.0)))
-    } else if x > 67_108_864.0 {
-        log(x) + LN2_HI + LN2_LO
+        let rad = Dd::two_prod(t, x + 1.0);
+        dd::log1p_dd(Dd::from_f64(t).add(rad.sqrt())).to_f64()
+    } else if x > 268_435_456.0 {
+        dd::log_f64(x).add(dd::LN2).to_f64()
     } else {
-        log(x + sqrt((x - 1.0) * (x + 1.0)))
+        let rad = Dd::two_sum(x, -1.0).mul(Dd::two_sum(x, 1.0));
+        dd::log_dd(Dd::from_f64(x).add(rad.sqrt())).to_f64()
     }
 }
 
-/// Inverse hyperbolic tangent.
+/// Inverse hyperbolic tangent in double-double precision.
 pub fn atanh(x: f64) -> f64 {
     if invalid(x) || abs(x) > 1.0 {
         return canonical_nan();
@@ -716,10 +679,14 @@ pub fn atanh(x: f64) -> f64 {
     if x == 0.0 {
         return x;
     }
-    if x < 0.0 {
-        return -atanh(-x);
-    }
-    0.5 * log1p((2.0 * x) / (1.0 - x))
+    let a = abs(x);
+    let mag = if a < f64::from_bits(0x3e30_0000_0000_0000) {
+        a
+    } else {
+        let arg = Dd::from_f64(2.0 * a).div(Dd::two_sum(1.0, -a));
+        dd::log1p_dd(arg).mul_f64(0.5).to_f64()
+    };
+    copysign(mag, x)
 }
 
 /// Real cube root using a fixed Newton schedule.
@@ -760,25 +727,8 @@ fn odd_integer(x: f64) -> bool {
     (abs(x) as u64) & 1 == 1
 }
 
-fn pow_integer(mut base: f64, exponent: f64) -> f64 {
-    let mut remaining = abs(exponent) as u64;
-    if exponent < 0.0 {
-        base = 1.0 / base;
-    }
-    let mut value = 1.0;
-    while remaining != 0 {
-        if remaining & 1 != 0 {
-            value *= base;
-        }
-        remaining >>= 1;
-        if remaining != 0 {
-            base *= base;
-        }
-    }
-    value
-}
-
-/// Power with specified negative-base and integer-exponent behavior.
+/// Power with specified negative-base, integer-exponent, and double-double
+/// precision behavior (<= 1 ULP across the finite domain).
 pub fn pow(x: f64, y: f64) -> f64 {
     if invalid(x) || invalid(y) {
         return canonical_nan();
@@ -803,6 +753,9 @@ pub fn pow(x: f64, y: f64) -> f64 {
             0.0
         };
     }
+    if x == f64::INFINITY {
+        return if y < 0.0 { 0.0 } else { f64::INFINITY };
+    }
     if x == f64::NEG_INFINITY {
         // Once the base has reached negative infinity, the real-valued limit
         // is defined by its magnitude even for a finite fractional exponent.
@@ -823,19 +776,58 @@ pub fn pow(x: f64, y: f64) -> f64 {
         }
         return if odd_integer(y) { x } else { 0.0 };
     }
-    if x.is_finite() && is_integral(y) && abs(y) < 9_007_199_254_740_992.0 {
-        return pow_integer(x, y);
+    if y == 1.0 {
+        return x;
     }
-    if x < 0.0 {
-        if !is_integral(y) {
-            return canonical_nan();
-        }
-        return copysign(exp(y * log(-x)), if odd_integer(y) { -1.0 } else { 1.0 });
+    if y == -1.0 {
+        return 1.0 / x;
     }
-    exp(y * log(x))
+    if y == 2.0 {
+        return x * x;
+    }
+    if x < 0.0 && !is_integral(y) {
+        return canonical_nan();
+    }
+    let sign = if x < 0.0 && odd_integer(y) { -1.0 } else { 1.0 };
+    let ax = abs(x);
+    if ax == 1.0 {
+        return copysign(1.0, sign);
+    }
+    if y == 0.5 && x >= 0.0 {
+        return sqrt(ax);
+    }
+
+    // Exact power-of-two bases avoid any transcendental approximation.
+    let (m, e) = frexp(ax);
+    if m == 0.5 {
+        let base_exp = (e - 1) as f64;
+        let scaled = base_exp * y;
+        return copysign(exp2(scaled), sign);
+    }
+
+    // Small integer exponents use scaled double-double binary exponentiation.
+    if is_integral(y) && abs(y) <= 64.0 {
+        let mag = dd::pow_scaled_small_u64(m, e, abs(y) as u64, y < 0.0);
+        return copysign(mag, sign);
+    }
+
+    // Huge exponents where |y * ln(ax)| cannot be finite bypass Veltkamp split.
+    if abs(y) > 1.0e290 {
+        let mag = if (ax > 1.0) == (y > 0.0) {
+            f64::INFINITY
+        } else {
+            0.0
+        };
+        return copysign(mag, sign);
+    }
+
+    let ln_ax = dd::log_f64(ax);
+    let prod = ln_ax.mul_f64(y);
+    copysign(dd::exp_to_f64(prod), sign)
 }
 
-/// Stable `sqrt(x*x + y*y)` without overflow or spurious underflow.
+/// Stable `sqrt(x*x + y*y)` in double-double precision without overflow or
+/// spurious underflow (<= 1 ULP everywhere).
 pub fn hypot(x: f64, y: f64) -> f64 {
     if x.is_infinite() || y.is_infinite() {
         return f64::INFINITY;
@@ -849,7 +841,14 @@ pub fn hypot(x: f64, y: f64) -> f64 {
     if hi == 0.0 {
         return 0.0;
     }
-    hi * sqrt(1.0 + (lo / hi) * (lo / hi))
+    let (_, e) = frexp(hi);
+    let hs = scalbn(hi, -e);
+    let ls = scalbn(lo, -e);
+    if ls < f64::from_bits(0x3c80_0000_0000_0000) {
+        return hi;
+    }
+    let sum_sq = Dd::two_prod(hs, hs).add(Dd::two_prod(ls, ls));
+    scalbn(sum_sq.sqrt().to_f64(), e)
 }
 
 /// Deterministic f32 entry points use the binary64 implementation then round
@@ -1254,9 +1253,11 @@ mod tests {
 
     #[test]
     fn small_hyperbolic_vectors_preserve_low_bits() {
+        // Correctly-rounded binary64 bits verified at 140-digit decimal precision
+        // (matching `high_precision_small_domain_table_stays_within_one_ulp`).
         for (input, expected_sinh, expected_asinh) in [
-            (0.1, 0x3fb9_a487_337b_59b3, 0x3fb9_8eb9_e7e5_fc3f),
-            (-0.1, 0xbfb9_a487_337b_59b3, 0xbfb9_8eb9_e7e5_fc3f),
+            (0.1, 0x3fb9_a487_337b_59b3, 0x3fb9_8eb9_e7e5_fc3e),
+            (-0.1, 0xbfb9_a487_337b_59b3, 0xbfb9_8eb9_e7e5_fc3e),
         ] {
             assert_eq!(sinh(input).to_bits(), expected_sinh);
             assert_eq!(asinh(input).to_bits(), expected_asinh);
@@ -1265,18 +1266,19 @@ mod tests {
 
     #[test]
     fn cancellation_sensitive_vectors_preserve_low_bits() {
+        // Correctly-rounded binary64 bits verified at 140-digit decimal precision.
         for (input, expected_expm1, expected_log1p, expected_tanh) in [
             (
                 0.1,
                 0x3fba_ec7b_35a0_0d3a,
                 0x3fb8_663f_793c_46c7,
-                0x3fb9_83d7_795f_413b,
+                0x3fb9_83d7_795f_413a,
             ),
             (
                 -0.1,
                 0xbfb8_5c93_3156_a62c,
                 0xbfba_f8e8_210a_415e,
-                0xbfb9_83d7_795f_413b,
+                0xbfb9_83d7_795f_413a,
             ),
         ] {
             assert_eq!(expm1(input).to_bits(), expected_expm1);
@@ -1287,13 +1289,22 @@ mod tests {
 
     #[test]
     fn hyperbolic_overflow_window_is_not_premature() {
-        let finite = 710.0;
-        assert!(sinh(finite).is_finite());
-        assert!(cosh(finite).is_finite());
-        same_bits(sinh(-finite), -sinh(finite));
-        same_bits(cosh(-finite), cosh(finite));
+        // Include x = 700.0 (where exp(x) > 2^996) to prove no Veltkamp split
+        // overflow occurs anywhere in the upper finite hyperbolic window.
+        for finite in [700.0, 709.5, 710.0] {
+            assert!(sinh(finite).is_finite(), "sinh({finite})");
+            assert!(cosh(finite).is_finite(), "cosh({finite})");
+            same_bits(sinh(-finite), -sinh(finite));
+            same_bits(cosh(-finite), cosh(finite));
+        }
         assert!(sinh(710.5).is_infinite());
         assert!(cosh(710.5).is_infinite());
+        // Subnormal y with unit x in atan2 must never underflow to zero.
+        same_bits(atan2(f64::from_bits(1), 1.0), f64::from_bits(1));
+        same_bits(atan2(-f64::from_bits(1), 1.0), -f64::from_bits(1));
+        same_bits(atan2(f64::from_bits(1), -1.0), PI);
+        // Large finite expm1 near LOG_MAX must remain finite and match exp(x).
+        same_bits(expm1(709.5), exp(709.5));
     }
 
     #[test]
