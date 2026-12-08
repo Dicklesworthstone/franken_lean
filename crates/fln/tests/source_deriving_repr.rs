@@ -751,6 +751,8 @@ def gridPrinter {A : Type} {m n : Nat} [Repr A] : Repr (Grid A m n) := inferInst
 
 #[test]
 fn repr_helpers_are_checked_and_match_reference_statements_and_module_replay() {
+    use fln_env::constants::DefinitionSafety;
+
     std::thread::Builder::new()
         .stack_size(STACK)
         .spawn(|| {
@@ -855,11 +857,32 @@ theorem chain_ne : Not (Chain.cons 7 (Chain.cons 9 Chain.nil) = Chain.cons 7 (Ch
                 assert_eq!(fln::nat_decimal(&value.value).as_deref(), Some(expected));
             }
 
+            // The pin accepts this nested family without a leaf constructor:
+            // an empty child list supplies the base value. Its generated
+            // helper is opaque, while the partial companion prints both nodes.
+            let nested = checked(
+                base,
+                "inductive Nested where\n | node (children : List Nested)\nderiving Repr",
+            );
+            let nested_helper = name("instReprNested.repr");
+            let nested_executable = Name::str(nested_helper.clone(), "_unsafe_rec");
+            assert!(matches!(nested.environment().find(&nested_helper),
+                Some(ConstantInfo::Opaque(value)) if !value.is_unsafe));
+            assert!(matches!(nested.environment().find(&nested_executable),
+                Some(ConstantInfo::Defn(value))
+                    if value.safety == DefinitionSafety::Partial
+                        && value.all == vec![nested_executable.clone()]));
+            rendered(
+                &nested,
+                "reprStr (Nested.node [.node []])",
+                "Nested.node [Nested.node []]",
+            );
+            assert_eq!(root, base.logical_root(&KVMap::new()));
+
             for invalid in [
                 "structure Bad where\n  run : Nat → Nat\nderiving Repr",
                 "structure DictBox (A : Type) [Repr A] where\n  val : A\nderiving Repr",
                 "inductive HigherOrder where\n | node (next : Nat → HigherOrder)\nderiving Repr",
-                "inductive Nested where\n | node (children : List Nested)\nderiving Repr",
                 "inductive Indexed : Type -> Type 1 where\n | nat : Indexed Nat\n | bool : Indexed Bool\nderiving Repr",
                 "structure Partial where\n n : Nat\nderiving Repr, BEq, UnknownHandler",
                 "inductive Partial where\n | leaf\n | node (child : Partial)\nderiving Repr, BEq, UnknownHandler",
@@ -1057,7 +1080,6 @@ theorem implicit_recursive_field_is_not_printed :
             }
 
             for invalid in [
-                "inductive Nested where\n | node (children : List Nested)\nderiving Repr",
                 "inductive HigherOrder where\n | node (next : Nat → HigherOrder)\nderiving Repr",
                 "inductive Rollback where\n | nil\n | cons (tail : Rollback)\nderiving Repr, UnknownHandler",
             ] {
@@ -1070,11 +1092,231 @@ theorem implicit_recursive_field_is_not_printed :
                     "the unsupported recursive family or handler must refuse atomically: {invalid}",
                 );
                 assert_eq!(base.logical_root(&KVMap::new()), original);
-                for generated in ["Nested", "HigherOrder", "Rollback", "instReprRollback.repr"] {
+                for generated in ["HigherOrder", "Rollback", "instReprRollback.repr"] {
                     assert!(!base.environment().contains(&name(generated)), "{generated}");
                 }
             }
             assert_eq!(base.logical_root(&KVMap::new()), original);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+const NESTED_REPR: &str = r#"
+namespace Nested
+universe u
+inductive Rose (A : Type u) : Type u where
+  | leaf (value : A)
+  | node (children : List (Rose A))
+deriving Repr
+inductive MaybeTree where
+  | leaf (value : Nat)
+  | node (child : Option MaybeTree)
+  | direct (child : MaybeTree)
+deriving Repr
+inductive Children (A : Type u) : Type u where
+  | nil
+  | cons (head : A) (tail : Children A)
+deriving Repr
+inductive CustomTree where
+  | leaf (value : Bool)
+  | node (children : Children CustomTree)
+deriving Repr
+inductive Deep where
+  | leaf
+  | node (children : List (List Deep))
+deriving Repr
+def dictionaryExpected {A : Type u} [Repr A] : Repr (Rose A) := inferInstance
+def helperExpected {A : Type u} [Repr A] : Rose A → Nat → Std.Format := instReprRose.repr
+end Nested
+def unusualNat : Repr Nat := ⟨fun _ _ => Std.Format.text "payload"⟩
+"#;
+
+#[test]
+fn nested_repr_executes_partial_helpers_and_preserves_recursive_dictionaries() {
+    use fln_env::constants::DefinitionSafety;
+
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let Some(imported) = imported() else {
+                return;
+            };
+            let base = &imported.engine;
+            let before = base.logical_root(&KVMap::new());
+            let result = checked(base, NESTED_REPR);
+            for family in ["Rose", "MaybeTree", "CustomTree", "Deep"] {
+                let helper = name(&format!("Nested.instRepr{family}.repr"));
+                let executable = Name::str(helper.clone(), "_unsafe_rec");
+                assert!(matches!(result.environment().find(&helper),
+                    Some(ConstantInfo::Opaque(value)) if !value.is_unsafe));
+                assert!(matches!(result.environment().find(&executable),
+                    Some(ConstantInfo::Defn(value))
+                        if value.safety == DefinitionSafety::Partial
+                            && value.all == vec![executable.clone()]));
+                assert!(matches!(result.environment().find(&name(&format!("Nested.instRepr{family}"))),
+                    Some(ConstantInfo::Defn(value)) if value.safety == DefinitionSafety::Safe));
+            }
+            for (generated, expected) in [
+                ("Nested.instReprRose", "Nested.dictionaryExpected"),
+                ("Nested.instReprRose.repr", "Nested.helperExpected"),
+            ] {
+                let actual = result.environment().find(&name(generated)).unwrap().constant_val();
+                let expected = result.environment().find(&name(expected)).unwrap().constant_val();
+                assert_eq!(actual.level_params, expected.level_params);
+                assert_eq!(alpha_type(&actual.type_), alpha_type(&expected.type_));
+            }
+            // These exact strings were executed with the pinned v4.32.0.
+            // Each native result is also replayed from serialized FLBC with
+            // no source engine or printer generation callback available.
+            for (expression, expected) in [
+                (
+                    "reprStr (Nested.Rose.node [.leaf 1, .node [.leaf 2]])",
+                    "Nested.Rose.node [Nested.Rose.leaf 1, Nested.Rose.node [Nested.Rose.leaf 2]]",
+                ),
+                (
+                    "reprStr (Nested.MaybeTree.node (some (.direct (.leaf 7))))",
+                    "Nested.MaybeTree.node (some (Nested.MaybeTree.direct (Nested.MaybeTree.leaf 7)))",
+                ),
+                ("reprStr (Nested.MaybeTree.node none)", "Nested.MaybeTree.node none"),
+                (
+                    "reprStr (Nested.CustomTree.node (.cons (.leaf true) .nil))",
+                    "Nested.CustomTree.node (Nested.Children.cons (Nested.CustomTree.leaf true) (Nested.Children.nil))",
+                ),
+                (
+                    "reprStr (Nested.Deep.node [[.leaf], []])",
+                    "Nested.Deep.node [[Nested.Deep.leaf], []]",
+                ),
+                (
+                    "@reprStr (Nested.Rose Nat) (@Nested.instReprRose Nat unusualNat) (.node [.leaf 9])",
+                    "Nested.Rose.node [Nested.Rose.leaf payload]",
+                ),
+            ] {
+                rendered(&result, expression, expected);
+            }
+            // The nil logical witness is not the executable result, and the
+            // executable companion never becomes a safe source definition.
+            for source in [
+                "theorem leakedWitness : Nested.instReprRose.repr (Nested.Rose.leaf 1) 0 = Std.Format.nil := by rfl",
+                "def leakedImplementation := @Nested.instReprRose.repr._unsafe_rec Nat inferInstance (Nested.Rose.leaf 1) 0",
+            ] {
+                assert!(result.check_source_files(
+                    &[source.as_bytes()],
+                    &KVMap::new(),
+                    SourceCheckLimits::new(admission()),
+                ).is_err(), "partial helper opacity must survive execution: {source}");
+            }
+            let again = checked(base, NESTED_REPR);
+            assert_eq!(result.logical_root(&KVMap::new()), again.logical_root(&KVMap::new()));
+            assert_eq!(base.logical_root(&KVMap::new()), before);
+            assert!(!base.environment().contains(&name("Nested.Rose")));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn nested_repr_standalone_derivation_and_failures_are_atomic() {
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let Some(imported) = imported() else {
+                return;
+            };
+            let base = checked(&imported.engine, r#"
+inductive DeferredTree where
+  | leaf (n : Nat)
+  | node (children : List DeferredTree)
+inductive NoRepr where | mk
+inductive MissingField where
+  | leaf (value : NoRepr)
+  | node (children : List MissingField)
+"#);
+            let before = base.logical_root(&KVMap::new());
+            let derived = checked(&base, "deriving instance Repr for DeferredTree");
+            rendered(&derived, "reprStr (DeferredTree.node [.leaf 4])", "DeferredTree.node [DeferredTree.leaf 4]");
+            for source in [
+                "deriving instance Repr for MissingField",
+                "inductive RollbackNested where\n | leaf\n | node (children : List RollbackNested)\nderiving Repr, UnknownHandler",
+                "inductive MissingFunction where\n | leaf (fn : Nat → Nat)\n | node (children : List MissingFunction)\nderiving Repr",
+            ] {
+                assert!(base.check_source_files(
+                    &[source.as_bytes()],
+                    &KVMap::new(),
+                    SourceCheckLimits::new(admission()),
+                ).is_err(), "a rejected nested deriving command must not publish helpers: {source}");
+                assert_eq!(base.logical_root(&KVMap::new()), before);
+                for candidate in [
+                    "instReprMissingField.repr", "instReprMissingField.repr._unsafe_rec",
+                    "instReprMissingField", "RollbackNested", "MissingFunction",
+                ] {
+                    assert!(!base.environment().contains(&name(candidate)));
+                }
+            }
+            let stopped = fln_elab::source::deriving::elaborate_handler(
+                &name("Repr"),
+                &name("DeferredTree"),
+                false,
+                base.environment(),
+                admission().kernel.narrowed(0, admission().kernel.depth),
+                &fln_elab::source::scope::SourceScope::default(),
+            ).expect_err("a zero-step deriving kernel budget cannot publish a result");
+            let error = fln::SourceCheckError::Command {
+                file: 0, command: 0, offset: 0,
+                error: Box::new(fln::EngineExecutionError::Frontend(
+                    fln_elab::DefinitionFrontendError::Elaborate(stopped),
+                )),
+            };
+            assert_eq!(error.disposition(), ("inconclusive", false, 3), "{error}");
+            assert_eq!(base.logical_root(&KVMap::new()), before);
+            assert!(!base.environment().contains(&name("instReprDeferredTree")));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn nested_repr_generalizes_data_indices_in_the_checked_helper() {
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let Some(imported) = imported() else {
+                return;
+            };
+            // The fixed nested index is permitted by the pin's nested
+            // parameter rule. The direct recursive child changes its index,
+            // so its printer cannot capture the original receiver's index.
+            // This checks logical generation and the instance telescope;
+            // execution of indexed nested recursors is a separate boundary.
+            let source = r#"
+universe u
+inductive IndexedRose (A : Type u) : Nat → Type u where
+  | leaf (value : A) : IndexedRose A 0
+  | direct {n : Nat} (child : IndexedRose A n) : IndexedRose A (n + 1)
+  | node (children : List (IndexedRose A 0)) : IndexedRose A 1
+deriving Repr
+def indexedDictionary {A : Type u} {n : Nat} [Repr A] : Repr (IndexedRose A n) := inferInstance
+def indexedPrinter {A : Type u} {n : Nat} [Repr A] : IndexedRose A n → Nat → Std.Format := instReprIndexedRose.repr
+"#;
+            let base = &imported.engine;
+            let before = base.logical_root(&KVMap::new());
+            let result = checked(base, source);
+            for (generated, expected) in [
+                ("instReprIndexedRose", "indexedDictionary"),
+                ("instReprIndexedRose.repr", "indexedPrinter"),
+            ] {
+                let actual = result.environment().find(&name(generated)).unwrap().constant_val();
+                let expected = result.environment().find(&name(expected)).unwrap().constant_val();
+                assert_eq!(actual.level_params, expected.level_params);
+                assert_eq!(alpha_type(&actual.type_), alpha_type(&expected.type_));
+            }
+            assert!(matches!(result.environment().find(&name("instReprIndexedRose.repr")),
+                Some(ConstantInfo::Opaque(value)) if !value.is_unsafe));
+            assert_eq!(base.logical_root(&KVMap::new()), before);
+            assert!(!base.environment().contains(&name("IndexedRose")));
         })
         .unwrap()
         .join()
