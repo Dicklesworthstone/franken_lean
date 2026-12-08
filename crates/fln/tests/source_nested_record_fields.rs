@@ -110,7 +110,7 @@ theorem inferred (n : Nat) : (inferBeforeDefault n).value = n := by rfl
 def refined : Package := by
   refine' { carrier := Nat, .. }
   exact 11
-theorem refined_value : refined.value = 11 := by rfl
+theorem refined_value : refined.value = (11 : Nat) := by rfl
 def preset := { .. : Preset }
 theorem default_value : preset.second = 8 := by rfl
 def changed : Preset := { preset with first := 9, .. }
