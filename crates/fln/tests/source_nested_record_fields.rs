@@ -80,6 +80,59 @@ theorem copied_default : changedDefaults.tag = 7 := by rfl
 }
 
 #[test]
+fn record_ellipsis_leaves_omissions_for_inference_and_preserves_defaults() {
+    let base = check(
+        &engine(),
+        r#"
+structure Package where
+  carrier : Type
+  value : carrier
+structure Wrapped where
+  package : Package
+structure WithDefaultType where
+  carrier : Type := String
+  value : carrier
+structure Preset where
+  first : Nat := 7
+  second : Nat := first + 1
+"#,
+    )
+    .engine;
+    check(
+        &base,
+        r#"
+def pack (n : Nat) : Package := { value := n, .. }
+theorem packed (n : Nat) : (pack n).value = n := by rfl
+def wrap (n : Nat) : Wrapped := { package.value := n, .. }
+theorem wrapped (n : Nat) : (wrap n).package.value = n := by rfl
+def inferBeforeDefault (n : Nat) : WithDefaultType := { value := n, .. }
+theorem inferred (n : Nat) : (inferBeforeDefault n).value = n := by rfl
+def refined : Package := by
+  refine' { carrier := Nat, .. }
+  exact 11
+theorem refined_value : refined.value = 11 := by rfl
+def preset := { .. : Preset }
+theorem default_value : preset.second = 8 := by rfl
+def changed : Preset := { preset with first := 9, .. }
+theorem copied_value : changed.second = 8 := by rfl
+"#,
+    );
+    for source in [
+        "def bad (n : Nat) : Package := { value := n }",
+        "def bad : Package := { carrier := Nat, .. }",
+        "def bad : Wrapped := { package.carrier := Nat, .. }",
+        "def bad : Package := { absent := 1, .. }",
+    ] {
+        let result = base.check_source_files(
+            &[source.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        );
+        assert!(result.is_err(), "accepted {source}: {result:?}");
+    }
+}
+
+#[test]
 fn nested_updates_preserve_unspecified_fields_and_scope() {
     let base = check(&engine(), RECORDS).engine;
     check(

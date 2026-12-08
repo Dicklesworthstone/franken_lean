@@ -64,6 +64,7 @@ pub(super) struct RecordParts<'a> {
     fields: Vec<(Name, &'a Syntax)>,
     pub(super) annotation: Option<&'a Syntax>,
     pub(super) sources: Vec<&'a Syntax>,
+    ellipsis: bool,
 }
 
 /// Keep nested assignments as paths until their expected record type is known.
@@ -97,6 +98,7 @@ struct RecordFrame<'a> {
     sources: Vec<Typed>,
     source_bindings: Vec<LocalDecl>,
     saved_lctx: LocalContext,
+    ellipsis: bool,
     defaults: Vec<Option<Name>>,
     levels: Vec<Level>,
     auto_parameters: Vec<optional::AutoParameter>,
@@ -1766,7 +1768,14 @@ impl Context {
             1,
             "record ellipsis",
         )?;
-        expect_empty_null(&ellipsis[0], "unsupported record ellipsis")?;
+        let ellipsis = match expect_null_args(&ellipsis[0], "optional record ellipsis")? {
+            [] => false,
+            [token] => {
+                expect_atom(token, "..", "record ellipsis")?;
+                true
+            }
+            _ => return Err(failure(SourceInferenceError::Scope)),
+        };
         let annotation = match expect_null_args(&parts[4], "record type annotation")? {
             [] => None,
             [colon, type_] => {
@@ -1870,6 +1879,7 @@ impl Context {
             fields,
             annotation,
             sources,
+            ellipsis,
         })
     }
 
@@ -1994,6 +2004,7 @@ impl Context {
         name: &Name,
         domain: Expr,
         sources: &[Typed],
+        ellipsis: bool,
         target: RecordTarget,
     ) -> Result<RecordStep<'a>, NatDefinitionElabError> {
         let mut projected = Vec::new();
@@ -2012,6 +2023,7 @@ impl Context {
                 fields,
                 annotation: None,
                 sources: Vec::new(),
+                ellipsis,
             },
             domain,
             sources: projected,
@@ -2025,8 +2037,10 @@ impl Context {
         expected: Option<Expr>,
         sources: Vec<Typed>,
     ) -> Result<RecordBuild<'a>, NatDefinitionElabError> {
-        let empty_braces =
-            parts.fields.is_empty() && parts.sources.is_empty() && parts.annotation.is_none();
+        let empty_braces = parts.fields.is_empty()
+            && parts.sources.is_empty()
+            && parts.annotation.is_none()
+            && !parts.ellipsis;
         let frame = self.start_record_frame(parts, expected, sources)?;
         if let Some(layout) = self.imported_record_layout(&frame)? {
             return Ok(RecordBuild {
@@ -2276,6 +2290,7 @@ impl Context {
             saved_lctx,
             defaults,
             levels,
+            ellipsis: parts.ellipsis,
             auto_parameters: Vec::new(),
         })
     }
@@ -2469,6 +2484,7 @@ impl Context {
                 }
             }
             let sources = frame.sources.clone();
+            let ellipsis = frame.ellipsis;
             if state.frames.len() >= RecordBudget::default().max_binders {
                 return Err(failure(SourceInferenceError::ResourceLimit));
             }
@@ -2477,6 +2493,7 @@ impl Context {
                     fields,
                     annotation: None,
                     sources: Vec::new(),
+                    ellipsis,
                 },
                 Some(domain),
                 sources,
@@ -2631,6 +2648,22 @@ impl Context {
                     target: RecordTarget::Constructor(body.clone()),
                 });
             }
+            // Parent fields are rebuilt from their leaves by the outer frame.
+            if state.ellipsis && !state.parents.contains_key(binder_name) {
+                let domain = self.projection_domain(binder_type.clone())?;
+                let value = if *binder_info == BinderInfo::InstImplicit {
+                    self.instance_hole(domain.clone())?
+                } else {
+                    self.hole(domain.clone())?
+                };
+                return Ok(RecordStep::Copy {
+                    value: Typed {
+                        value,
+                        type_: domain,
+                    },
+                    target: RecordTarget::Constructor(body.clone()),
+                });
+            }
             return Err(error(RecordTermError::MissingField(binder_name.clone())));
         };
         match field {
@@ -2644,6 +2677,7 @@ impl Context {
                 binder_name,
                 binder_type.clone(),
                 &state.sources,
+                state.ellipsis,
                 RecordTarget::Constructor(body.clone()),
             ),
         }

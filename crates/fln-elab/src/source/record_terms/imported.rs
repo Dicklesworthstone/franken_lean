@@ -196,7 +196,15 @@ impl Context {
                 break;
             }
         }
+        // With `..`, a later field may fix an earlier one before defaults run.
+        // The flat constructor allocates the full field telescope up front.
+        let flat_ellipsis = frame.ellipsis
+            && self
+                .txn
+                .env
+                .contains(&Name::str(name.clone(), "_flat_ctor"));
         if native
+            && !flat_ellipsis
             && flat_defaults.is_empty()
             && !leaves.iter().any(|field| {
                 self.txn.env.contains(&field_helper_name(
@@ -444,6 +452,7 @@ impl Context {
                         &field.name,
                         domain,
                         &state.frame.sources,
+                        state.frame.ellipsis,
                         RecordTarget::Imported(index),
                     );
                 }
@@ -1052,6 +1061,11 @@ impl Context {
                 }
             }
             if !progress {
+                // StructInst.handleStuck leaves these field metavariables available
+                // to enclosing constraints and refinement when `..` was written.
+                if state.frame.ellipsis {
+                    return Ok(());
+                }
                 if let Some(problem) = last_problem {
                     return Err(problem);
                 }
