@@ -184,11 +184,12 @@ impl Preparation<'_> {
                 let mut hypotheses = Vec::new();
                 // Value parameters are not threaded through mutual peers: a
                 // child index computed from one is refused, never guessed.
-                let mut logical_fields = self.indexed_constructor_telescope(
-                    &group.constructor_families[index],
-                    ctor,
-                    &[],
-                )?;
+                let constructor_family = group
+                    .constructor_families
+                    .as_ref()
+                    .map_or(&shape.source, |families| &families[index]);
+                let mut logical_fields =
+                    self.indexed_constructor_telescope(constructor_family, ctor, &[])?;
                 for (field_index, field_type) in ctor.fields.iter().enumerate() {
                     self.tick()?;
                     let field = Expr::proj(
@@ -207,7 +208,13 @@ impl Preparation<'_> {
                         return Err(unsupported("mutual constructor field telescope"));
                     };
                     logical_fields = self.substitution(next_field, &field)?;
-                    if let Some(recursive) = self.recursive_field(field_type, families)? {
+                    if let Some(mut recursive) = self.recursive_field(field_type, families)? {
+                        if let Some(peers) = group.shared_layouts.get(&families[recursive.target]) {
+                            recursive.target =
+                                self.logical_nested_peer(peers, logical_type)?.ok_or_else(
+                                    || unsupported("unresolved logical nested recursive field"),
+                                )?;
+                        }
                         let target = recursive.target;
                         let marker = FVarId(Name::num(
                             Name::num(case_name.clone(), constructor_index as u64),

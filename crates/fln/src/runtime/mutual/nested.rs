@@ -44,9 +44,11 @@ impl Preparation<'_> {
         let mut shapes = Vec::new();
         let mut families = Vec::new();
         let mut constructor_counts = Vec::new();
-        let mut constructor_families = Vec::new();
+        let mut constructor_families: Vec<Expr> = Vec::new();
         let mut indices = Vec::new();
-        let mut seen = HashSet::new();
+        let mut first_member = std::collections::HashMap::<Expr, usize>::new();
+        let mut shared_layouts =
+            std::collections::HashMap::<Expr, std::collections::HashMap<Expr, usize>>::new();
         for (position, argument) in args[..major].iter().enumerate() {
             self.tick()?;
             let normal = self.type_head(&telescope)?;
@@ -62,12 +64,25 @@ impl Preparation<'_> {
                 };
                 let index = position - rec.num_params as usize;
                 let source = member.layout;
-                if (index < rec.all.len() && member.name != rec.all[index])
-                    || !seen.insert(source.clone())
-                {
-                    // Two logical specializations with one erased layout
-                    // cannot select distinct peer closures by that layout.
+                if index < rec.all.len() && member.name != rec.all[index] {
                     return Ok(None);
+                }
+                if let Some(&first) = first_member.get(&source) {
+                    let peers = shared_layouts.entry(source.clone()).or_default();
+                    peers
+                        .entry(constructor_families[first].clone())
+                        .or_insert(first);
+                    if peers
+                        .insert(member.constructor_family.clone(), index)
+                        .is_some()
+                    {
+                        // Even the full logical parameters fail to distinguish
+                        // these motives. Neither constructor names nor ordering
+                        // can supply the missing peer identity.
+                        return Ok(None);
+                    }
+                } else {
+                    first_member.insert(source.clone(), index);
                 }
                 let constructor_count = member.constructor_count;
                 reserve(&mut constructor_families, self.limits.max_context_depth)?;
@@ -103,8 +118,28 @@ impl Preparation<'_> {
         // List (List Tree) and List Tree share constructor names. The actual
         // major TYPE selects the member, never a recursor spelling or a first
         // matching constructor name which would conflate those instantiations.
-        let Some(selected) = families.iter().position(|family| *family == source) else {
+        let selected = if let Some(peers) = shared_layouts.get(&source) {
+            self.logical_nested_peer(peers, binder_type)?
+        } else {
+            first_member.get(&source).copied()
+        };
+        let Some(selected) = selected else {
             return Ok(None);
+        };
+        // An unindexed, unambiguous group consumes only physical parameters.
+        // Keep its existing treatment of open, erased value parameters. A
+        // logical static parameter retained for codegen must be closed in
+        // the peer closure, which is built in a different local scope.
+        let constructor_families = if shared_layouts.is_empty() && indices.iter().all(Vec::is_empty)
+        {
+            None
+        } else if constructor_families
+            .iter()
+            .any(|ty| ty.has_fvar() || ty.has_loose_bvars())
+        {
+            return Ok(None);
+        } else {
+            Some(constructor_families)
         };
         if indices[selected].len() != rec.num_indices as usize {
             return Ok(None);
@@ -138,12 +173,42 @@ impl Preparation<'_> {
             shapes,
             families,
             constructor_families,
+            shared_layouts,
             selected,
             indices,
             minor_offset,
             arity,
         }))
     }
+
+    /// A constructor field may return a member after additional arguments.
+    /// Use its admitted parameter application, before index erasure, to
+    /// distinguish e.g. Children (Tree 0) from Children (Tree 1).
+    pub(super) fn logical_nested_peer(
+        &mut self,
+        candidates: &std::collections::HashMap<Expr, usize>,
+        type_: &Expr,
+    ) -> Result<Option<usize>, IngressError> {
+        let mut result = self.type_head(type_)?;
+        while let ExprNode::ForallE { body, .. } = result.node() {
+            self.tick()?;
+            result = self.type_head(body)?;
+        }
+        let (head, args) = self.spine(&result)?;
+        let ExprNode::Const { name, .. } = head.node() else {
+            return Ok(None);
+        };
+        let Some(ConstantInfo::Induct(family)) = self.environment.find(name) else {
+            return Ok(None);
+        };
+        let parameters = family.num_params as usize;
+        if args.len() != parameters.saturating_add(family.num_indices as usize) {
+            return Ok(None);
+        }
+        let key = args.into_iter().take(parameters).fold(head, Expr::app);
+        Ok(candidates.get(&key).copied())
+    }
+
     /// Recover each member's index telescope from its own admitted motive.
     /// The primary family and its container auxiliaries may have different
     /// numbers of indices. Only independent, supported data-index domains
@@ -183,12 +248,6 @@ impl Preparation<'_> {
                     {
                         return Ok(None);
                     }
-                }
-                if parameters
-                    .iter()
-                    .any(|arg| arg.has_loose_bvars() || arg.has_fvar())
-                {
-                    return Ok(None);
                 }
                 let Some(expected) = self.index_domains(info, levels, parameters)? else {
                     return Ok(None);

@@ -493,3 +493,45 @@ fn indexed_nested_match_executes_through_ordinary_source_admission() {
         }
     }).unwrap().join().unwrap();
 }
+
+#[test]
+fn indexed_nested_layout_sharing_keeps_distinct_nat_and_bool_peer_motives() {
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let engine = Engine::builder()
+                .mode(Mode::Frontier)
+                .build_with_source_seed(fln::EngineAdmissionLimits::new(limits().kernel))
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            let data = r#"
+inductive PeerChildren (A : Type) where
+  | nil
+  | cons (head : A) (tail : PeerChildren A)
+inductive MarkedTree : Nat → Type where
+  | leaf (index value : Nat) : MarkedTree index
+  | fork (left : PeerChildren (MarkedTree 0)) (right : PeerChildren (MarkedTree 1)) : MarkedTree 2
+"#;
+            let branches = r#"
+    (fun (i : Nat) (_ : MarkedTree i) => Nat)
+    (fun (_ : PeerChildren (MarkedTree 0)) => Nat)
+    (fun (_ : PeerChildren (MarkedTree 1)) => Bool)
+    (fun (_ n : Nat) => n)
+    (fun (_ : PeerChildren (MarkedTree 0)) (_ : PeerChildren (MarkedTree 1))
+      (left : Nat) (right : Bool) => if right then Nat.add left 10 else left)
+    3 (fun (_ : MarkedTree 0) (_ : PeerChildren (MarkedTree 0)) (x xs : Nat) => Nat.add x xs)
+    false (fun (_ : MarkedTree 1) (_ : PeerChildren (MarkedTree 1)) (_ : Nat) (_ : Bool) => true)"#;
+            let left = "PeerChildren.cons (MarkedTree.leaf 0 29) PeerChildren.nil";
+            let right = "PeerChildren.cons (MarkedTree.leaf 1 8) PeerChildren.nil";
+            let main = format!("{data}def score (n : Nat) (t : MarkedTree n) : Nat :=\n  @MarkedTree.rec {branches} n t\n");
+            run(&engine, &format!("{main}#eval score 2 (MarkedTree.fork ({left}) ({right}))"), 42);
+            let zeros = format!("{data}def subtotal (xs : PeerChildren (MarkedTree 0)) : Nat :=\n  @MarkedTree.rec_1 {branches} xs\n");
+            run(&engine, &format!("{zeros}#eval subtotal ({left})"), 32);
+            let ones = format!("{data}def present (xs : PeerChildren (MarkedTree 1)) : Bool :=\n  @MarkedTree.rec_2 {branches} xs\n");
+            run(&engine, &format!("{ones}#eval if present ({right}) then 10 else 0"), 10);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

@@ -27,7 +27,9 @@ pub(super) struct Group {
     shapes: Vec<Option<records::Shape>>,
     families: Vec<Expr>,
     // Logical static parameters retained for reconstructing child indices.
-    constructor_families: Vec<Expr>,
+    constructor_families: Option<Vec<Expr>>,
+    // A shared physical layout may serve several distinct logical motives.
+    shared_layouts: std::collections::HashMap<Expr, std::collections::HashMap<Expr, usize>>,
     selected: usize,
     indices: Vec<Vec<Expr>>,
     minor_offset: usize,
@@ -141,7 +143,8 @@ impl Preparation<'_> {
             .ok_or_else(|| unsupported("mutual recursor arity"))?;
         Ok(Some(Group {
             families: shapes.iter().map(|shape| shape.source.clone()).collect(),
-            constructor_families: shapes.iter().map(|shape| shape.source.clone()).collect(),
+            constructor_families: None,
+            shared_layouts: Default::default(),
             shapes: shapes.into_iter().map(Some).collect(),
             selected,
             indices,
