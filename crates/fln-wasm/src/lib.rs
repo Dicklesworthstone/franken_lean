@@ -6,15 +6,46 @@
 //! dependencies, then independently checks every declaration through
 //! `fln-checker`'s own `.olean` reader and verification seat.
 //!
+//! Also provides:
+//! - [`transparency`]: offline RFC 6962 / RFC 9162 Merkle inclusion,
+//!   consistency, and capsule-bound receipt-attestation verification;
+//! - [`browse`]: bounded, paginated declaration browsing and cycle-safe
+//!   dependency-graph slice inspection sharing the single verified decode path;
+//! - [`package`]: OQ-12 offline package integrity verification, two-seat
+//!   consensus gating, and service-worker cache generation guarding.
+//!
 //! Resource exhaustion and checker deferrals always yield `Verdict::Inconclusive`
-//! (FL-INV-07) and are never promoted to acceptance or rejection. Browser shell
-//! packaging and full OQ-12 transparency-log verification remain tracked under
-//! `fln-wasm-judge-browser-kvj` and `franken_lean-wasm-judge-packaging-contract-xte`.
+//! (FL-INV-07) and are never promoted to acceptance or rejection. Browser HTML/JS
+//! shell delivery, a second K1 WASM seat, and stock-browser E2E remain tracked
+//! under `fln-wasm-judge-browser-kvj` and
+//! `franken_lean-wasm-judge-packaging-contract-xte`.
 
 #![forbid(unsafe_code)]
 
+pub mod browse;
 mod declaration_plan;
 mod import_repeats;
+pub mod package;
+pub mod transparency;
+
+pub use browse::{
+    BrowseError, BrowseQuery, CapsuleBinding, CapsuleBrowser, CapsuleInspectionReport,
+    DEFAULT_MAX_DEP_SLICE_DEPTH, DEFAULT_MAX_DEP_SLICE_NODES, DeclarationKind, DeclarationPage,
+    DeclarationSummary, DependencyClosureSlice, DependencySliceNode, MAX_BROWSE_PAGE_SIZE,
+    ModuleSummary, SCHEMA_WASM_JUDGE_BROWSE, SCHEMA_WASM_JUDGE_DEPS, inspect_flnpack_capsule,
+};
+pub use package::{
+    CacheAuditDecision, CacheGenerationError, CacheReplacementPlan, ConsensusVerdict, EngineSeat,
+    OfflineCacheGenerationGuard, PACKAGE_MANIFEST_VERSION, PackageAssetRole, PackageAssetSpec,
+    PackageError, PackageManifestV1, SCHEMA_WASM_JUDGE_CONSENSUS, SCHEMA_WASM_JUDGE_PACKAGE,
+    UntrustedUiHint, VerifiedPackageBundle, package_asset_digest, reconcile_two_seat_verdicts,
+};
+pub use transparency::{
+    ConsistencyProof, InclusionProof, LogCheckpoint, MAX_MERKLE_PROOF_DEPTH, ReceiptAttestation,
+    ReceiptClaim, SCHEMA_TRANSPARENCY_RECEIPT, SCHEMA_WASM_JUDGE_TRANSPARENCY, TransparencyError,
+    TransparencyLogTree, VerifiedTransparencyReport, empty_tree_root, tlog_leaf_hash,
+    tlog_node_hash, verify_consistency_proof, verify_inclusion_proof, verify_receipt_attestation,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -298,7 +329,7 @@ const fn capsule_error_kind(error: &CapsuleError) -> &'static str {
     }
 }
 
-fn hex_bytes(bytes: &[u8]) -> String {
+pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {
@@ -308,7 +339,16 @@ fn hex_bytes(bytes: &[u8]) -> String {
     out
 }
 
-fn push_json_str(out: &mut String, text: &str) {
+#[inline]
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+pub(crate) fn push_json_str(out: &mut String, text: &str) {
     use std::fmt::Write as _;
 
     out.push('"');
@@ -365,13 +405,30 @@ struct ModuleRow {
     name: Name,
     public: CartridgeObjectIdV1,
     companions: Option<(CartridgeObjectIdV1, CartridgeObjectIdV1)>,
+    base_root: Digest,
+    result_root: Digest,
     declarations: u64,
 }
 
-struct DecodedModule {
-    name: Name,
-    imports: Vec<Name>,
-    constants: Vec<ConstantEntry>,
+struct DecodedProfile {
+    base_root: Digest,
+    result_root: Digest,
+    modules: Vec<ModuleRow>,
+}
+
+pub(crate) struct DecodedModule {
+    pub(crate) name: Name,
+    pub(crate) imports: Vec<Name>,
+    pub(crate) base_root: Digest,
+    pub(crate) result_root: Digest,
+    pub(crate) constants: Vec<ConstantEntry>,
+}
+
+pub(crate) struct DecodedCapsule {
+    pub(crate) receipt_id: CartridgeObjectIdV1,
+    pub(crate) base_root: Digest,
+    pub(crate) result_root: Digest,
+    pub(crate) modules: Vec<DecodedModule>,
 }
 
 impl ModuleRow {
@@ -384,7 +441,7 @@ impl ModuleRow {
     }
 }
 
-fn wire_name_to_core(wire: &WireName) -> Name {
+pub(crate) fn wire_name_to_core(wire: &WireName) -> Name {
     let mut name = Name::anonymous();
     for part in wire.parts() {
         match part {
@@ -417,7 +474,7 @@ fn checker_budgets(budget: VerificationBudget) -> (AdmissionBudget, EnvironmentB
 fn decode_semantic_profile(
     bytes: &[u8],
     max_profile_bytes: u64,
-) -> Result<Vec<ModuleRow>, Verdict> {
+) -> Result<DecodedProfile, Verdict> {
     let decode_nodes = max_profile_bytes.saturating_mul(2).max(4_096);
     let mut reader =
         CanonReader::with_budget(bytes, DecodeBudget::new(max_profile_bytes, decode_nodes));
@@ -461,8 +518,8 @@ fn decode_semantic_profile(
         return Err(Verdict::Malformed(CapsuleError::AxiomMismatch));
     }
     let _options = KVMap::read_body(&mut reader).map_err(|_| read_err(&reader))?;
-    let _base_root = read_digest(&mut reader).map_err(|_| read_err(&reader))?;
-    let _result_root = read_digest(&mut reader).map_err(|_| read_err(&reader))?;
+    let base_root = read_digest(&mut reader).map_err(|_| read_err(&reader))?;
+    let result_root = read_digest(&mut reader).map_err(|_| read_err(&reader))?;
     let count = reader.u64().map_err(|_| read_err(&reader))?;
     if count == 0 || count > (bytes.len() / 113) as u64 {
         return Err(Verdict::Malformed(CapsuleError::Truncated));
@@ -485,13 +542,15 @@ fn decode_semantic_profile(
         } else {
             None
         };
-        let _mod_base = read_digest(&mut reader).map_err(|_| read_err(&reader))?;
-        let _mod_result = read_digest(&mut reader).map_err(|_| read_err(&reader))?;
+        let mod_base = read_digest(&mut reader).map_err(|_| read_err(&reader))?;
+        let mod_result = read_digest(&mut reader).map_err(|_| read_err(&reader))?;
         let declarations = reader.u64().map_err(|_| read_err(&reader))?;
         modules.push(ModuleRow {
             name,
             public,
             companions,
+            base_root: mod_base,
+            result_root: mod_result,
             declarations,
         });
     }
@@ -506,7 +565,11 @@ fn decode_semantic_profile(
             Verdict::Malformed(CapsuleError::Truncated)
         });
     }
-    Ok(modules)
+    Ok(DecodedProfile {
+        base_root,
+        result_root,
+        modules,
+    })
 }
 
 fn read_digest(reader: &mut CanonReader<'_>) -> Result<Digest, ()> {
@@ -599,23 +662,21 @@ fn decode_module_parts(parts: &[&[u8]], max_objects: u64) -> Result<OleanReading
     Ok(private)
 }
 
-/// Verify a sealed `.flnpack` capsule (`fln.capsule.olean-replay/1`) offline
-/// using `fln-checker`'s WASM-clean independent `.olean` reader and checker seat.
-///
-/// Requires a valid semantic profile; legacy integrity-only capsules return
-/// `Verdict::Malformed(CapsuleError::Truncated)`.
-/// Compatible theorem repeats are independently rechecked without replacing
-/// their imported binding. Nonidentical axiom/axiom subsumption remains unsupported.
-pub fn verify_flnpack_capsule(bytes: &[u8], budget: VerificationBudget) -> Verdict {
+/// Single shared decode path for `.flnpack` capsules used by both
+/// [`verify_flnpack_capsule`] and [`browse::inspect_flnpack_capsule`].
+pub(crate) fn decode_flnpack_capsule(
+    bytes: &[u8],
+    budget: VerificationBudget,
+) -> Result<DecodedCapsule, Verdict> {
     if bytes.len() as u64 > budget.max_payload_bytes {
-        return Verdict::Inconclusive {
+        return Err(Verdict::Inconclusive {
             verified_so_far: 0,
             reason: format!(
                 "archive size {} exceeds byte budget {}",
                 bytes.len(),
                 budget.max_payload_bytes
             ),
-        };
+        });
     }
     let decode_nodes = budget.max_payload_bytes.saturating_mul(2).max(4_096);
     let decode_budget = DecodeBudget::new(budget.max_payload_bytes, decode_nodes);
@@ -627,18 +688,18 @@ pub fn verify_flnpack_capsule(bytes: &[u8], budget: VerificationBudget) -> Verdi
         },
     ) {
         Outcome::Complete(Ok(archive)) => archive,
-        Outcome::Complete(Err(_)) => return Verdict::Malformed(CapsuleError::BadMagic),
+        Outcome::Complete(Err(_)) => return Err(Verdict::Malformed(CapsuleError::BadMagic)),
         Outcome::Inconclusive(stop) => {
-            return Verdict::Inconclusive {
+            return Err(Verdict::Inconclusive {
                 verified_so_far: 0,
                 reason: format!("archive decode budget exhausted: {stop:?}"),
-            };
+            });
         }
         Outcome::InternalFault(fault) => {
-            return Verdict::Inconclusive {
+            return Err(Verdict::Inconclusive {
                 verified_so_far: 0,
                 reason: format!("archive decode internal fault: {fault:?}"),
-            };
+            });
         }
     };
 
@@ -646,7 +707,7 @@ pub fn verify_flnpack_capsule(bytes: &[u8], budget: VerificationBudget) -> Verdi
         archive.transport_state(),
         CartridgeTransportStateV1::Complete | CartridgeTransportStateV1::Sealed { .. }
     ) {
-        return Verdict::Malformed(CapsuleError::Truncated);
+        return Err(Verdict::Malformed(CapsuleError::Truncated));
     }
 
     let expanded: u64 = archive
@@ -655,13 +716,13 @@ pub fn verify_flnpack_capsule(bytes: &[u8], budget: VerificationBudget) -> Verdi
         .iter()
         .fold(0u64, |acc, obj| acc.saturating_add(obj.len));
     if expanded > budget.max_payload_bytes {
-        return Verdict::Inconclusive {
+        return Err(Verdict::Inconclusive {
             verified_so_far: 0,
             reason: format!(
                 "expanded capsule size {expanded} exceeds budget {}",
                 budget.max_payload_bytes
             ),
-        };
+        });
     }
 
     // Locate the unique semantic receipt marker.
@@ -671,52 +732,50 @@ pub fn verify_flnpack_capsule(bytes: &[u8], budget: VerificationBudget) -> Verdi
     let mut candidate = None;
     for object in &archive.manifest.objects {
         if object_starts_with(&archive, object, &marker) && candidate.replace(object.id).is_some() {
-            return Verdict::Malformed(CapsuleError::Truncated);
+            return Err(Verdict::Malformed(CapsuleError::Truncated));
         }
     }
     let Some(receipt_id) = candidate else {
         // Legacy integrity-only archive without a semantic profile.
-        return Verdict::Malformed(CapsuleError::Truncated);
+        return Err(Verdict::Malformed(CapsuleError::Truncated));
     };
 
     let max_profile_bytes = budget.max_payload_bytes.min(8 * 1024 * 1024);
     let profile_bytes = match archive.assemble_object(receipt_id, max_profile_bytes) {
         Outcome::Complete(Ok(Some(b))) => b,
-        Outcome::Complete(Ok(None)) => return Verdict::Malformed(CapsuleError::Truncated),
-        Outcome::Complete(Err(_)) => return Verdict::Malformed(CapsuleError::BadMagic),
+        Outcome::Complete(Ok(None)) => return Err(Verdict::Malformed(CapsuleError::Truncated)),
+        Outcome::Complete(Err(_)) => return Err(Verdict::Malformed(CapsuleError::BadMagic)),
         Outcome::Inconclusive(stop) => {
-            return Verdict::Inconclusive {
+            return Err(Verdict::Inconclusive {
                 verified_so_far: 0,
                 reason: format!("profile assembly budget exhausted: {stop:?}"),
-            };
+            });
         }
         Outcome::InternalFault(fault) => {
-            return Verdict::Inconclusive {
+            return Err(Verdict::Inconclusive {
                 verified_so_far: 0,
                 reason: format!("profile assembly fault: {fault:?}"),
-            };
+            });
         }
     };
 
-    let modules = match decode_semantic_profile(&profile_bytes, max_profile_bytes) {
-        Ok(m) => m,
-        Err(verdict) => return verdict,
-    };
+    let profile = decode_semantic_profile(&profile_bytes, max_profile_bytes)?;
+    let modules = profile.modules;
 
     if archive.manifest.epoch != PINNED_EPOCH {
-        return Verdict::Malformed(CapsuleError::AxiomMismatch);
+        return Err(Verdict::Malformed(CapsuleError::AxiomMismatch));
     }
     if archive.manifest.root_receipts.as_slice() != [receipt_id] {
-        return Verdict::Malformed(CapsuleError::Truncated);
+        return Err(Verdict::Malformed(CapsuleError::Truncated));
     }
     let Some(receipt) = archive.manifest.object(receipt_id) else {
-        return Verdict::Malformed(CapsuleError::Truncated);
+        return Err(Verdict::Malformed(CapsuleError::Truncated));
     };
     if receipt.kind != CartridgeObjectKindV1::Receipt
         || receipt.requirement != ObjectRequirementV1::Required
         || receipt.portability != ObjectPortabilityV1::EpochBound
     {
-        return Verdict::Malformed(CapsuleError::Truncated);
+        return Err(Verdict::Malformed(CapsuleError::Truncated));
     }
 
     let mut bound = BTreeSet::from([receipt_id]);
@@ -725,35 +784,35 @@ pub fn verify_flnpack_capsule(bytes: &[u8], budget: VerificationBudget) -> Verdi
     for row in &modules {
         declared_count = declared_count.saturating_add(row.declarations);
         if declared_count > u64::from(budget.max_declarations) {
-            return Verdict::Inconclusive {
+            return Err(Verdict::Inconclusive {
                 verified_so_far: 0,
                 reason: format!(
                     "declaration count {declared_count} exceeds budget {}",
                     budget.max_declarations
                 ),
-            };
+            });
         }
         for obj_id in row.objects() {
             let Some(meta) = archive.manifest.object(obj_id) else {
-                return Verdict::Malformed(CapsuleError::Truncated);
+                return Err(Verdict::Malformed(CapsuleError::Truncated));
             };
             if meta.kind != CartridgeObjectKindV1::Declaration
                 || meta.requirement != ObjectRequirementV1::Required
                 || meta.portability != ObjectPortabilityV1::EpochBound
             {
-                return Verdict::Malformed(CapsuleError::Truncated);
+                return Err(Verdict::Malformed(CapsuleError::Truncated));
             }
             // A shared object may be decoded under many module names. Bound
             // that presentation cost as well as the unique transport bytes.
             presented_bytes = presented_bytes.saturating_add(meta.len);
             if presented_bytes > budget.max_payload_bytes {
-                return Verdict::Inconclusive {
+                return Err(Verdict::Inconclusive {
                     verified_so_far: 0,
                     reason: format!(
                         "module input size {presented_bytes} exceeds byte budget {}",
                         budget.max_payload_bytes
                     ),
-                };
+                });
             }
             bound.insert(obj_id);
         }
@@ -770,7 +829,7 @@ pub fn verify_flnpack_capsule(bytes: &[u8], budget: VerificationBudget) -> Verdi
                         | CartridgeObjectKindV1::Receipt
                 ))
         {
-            return Verdict::Malformed(CapsuleError::Truncated);
+            return Err(Verdict::Malformed(CapsuleError::Truncated));
         }
         if object.id == receipt_id {
             continue;
@@ -781,24 +840,24 @@ pub fn verify_flnpack_capsule(bytes: &[u8], budget: VerificationBudget) -> Verdi
                     assembled_objects.insert(object.id, data);
                 }
             }
-            Outcome::Complete(Ok(None)) => return Verdict::Malformed(CapsuleError::Truncated),
+            Outcome::Complete(Ok(None)) => return Err(Verdict::Malformed(CapsuleError::Truncated)),
             Outcome::Complete(Err(_)) => {
-                return Verdict::Malformed(CapsuleError::IntegrityMismatch {
+                return Err(Verdict::Malformed(CapsuleError::IntegrityMismatch {
                     expected: object.id.digest().0,
                     observed: [0u8; 32],
-                });
+                }));
             }
             Outcome::Inconclusive(stop) => {
-                return Verdict::Inconclusive {
+                return Err(Verdict::Inconclusive {
                     verified_so_far: 0,
                     reason: format!("object assembly budget exhausted: {stop:?}"),
-                };
+                });
             }
             Outcome::InternalFault(fault) => {
-                return Verdict::Inconclusive {
+                return Err(Verdict::Inconclusive {
                     verified_so_far: 0,
                     reason: format!("object assembly fault: {fault:?}"),
-                };
+                });
             }
         }
     }
@@ -807,7 +866,7 @@ pub fn verify_flnpack_capsule(bytes: &[u8], budget: VerificationBudget) -> Verdi
     let mut decoded = Vec::with_capacity(modules.len());
     for row in &modules {
         let Some(public_bytes) = assembled_objects.get(&row.public) else {
-            return Verdict::Malformed(CapsuleError::Truncated);
+            return Err(Verdict::Malformed(CapsuleError::Truncated));
         };
         let mut parts: Vec<&[u8]> = vec![public_bytes.as_slice()];
         if let Some((server_id, private_id)) = row.companions {
@@ -815,31 +874,48 @@ pub fn verify_flnpack_capsule(bytes: &[u8], budget: VerificationBudget) -> Verdi
                 assembled_objects.get(&server_id),
                 assembled_objects.get(&private_id),
             ) else {
-                return Verdict::Malformed(CapsuleError::Truncated);
+                return Err(Verdict::Malformed(CapsuleError::Truncated));
             };
             parts.push(s.as_slice());
             parts.push(p.as_slice());
         }
-        match decode_module_parts(&parts, max_objects) {
-            Ok(reading) => {
-                if row.declarations != reading.constants.len() as u64 {
-                    return Verdict::Malformed(CapsuleError::Truncated);
-                }
-                decoded.push(DecodedModule {
-                    name: row.name.clone(),
-                    imports: reading
-                        .imports
-                        .iter()
-                        .map(|import| wire_name_to_core(&import.module))
-                        .collect(),
-                    constants: reading.constants,
-                });
-            }
-            Err(verdict) => return verdict,
+        let reading = decode_module_parts(&parts, max_objects)?;
+        if row.declarations != reading.constants.len() as u64 {
+            return Err(Verdict::Malformed(CapsuleError::Truncated));
         }
+        decoded.push(DecodedModule {
+            name: row.name.clone(),
+            imports: reading
+                .imports
+                .iter()
+                .map(|import| wire_name_to_core(&import.module))
+                .collect(),
+            base_root: row.base_root,
+            result_root: row.result_root,
+            constants: reading.constants,
+        });
     }
 
-    check_module_closure(&decoded, budget)
+    Ok(DecodedCapsule {
+        receipt_id,
+        base_root: profile.base_root,
+        result_root: profile.result_root,
+        modules: decoded,
+    })
+}
+
+/// Verify a sealed `.flnpack` capsule (`fln.capsule.olean-replay/1`) offline
+/// using `fln-checker`'s WASM-clean independent `.olean` reader and checker seat.
+///
+/// Requires a valid semantic profile; legacy integrity-only capsules return
+/// `Verdict::Malformed(CapsuleError::Truncated)`.
+/// Compatible theorem repeats are independently rechecked without replacing
+/// their imported binding. Nonidentical axiom/axiom subsumption remains unsupported.
+pub fn verify_flnpack_capsule(bytes: &[u8], budget: VerificationBudget) -> Verdict {
+    match decode_flnpack_capsule(bytes, budget) {
+        Ok(capsule) => check_module_closure(&capsule.modules, budget),
+        Err(verdict) => verdict,
+    }
 }
 
 /// Verify a standalone `.olean` part chain (`[X.olean]` or
@@ -887,7 +963,10 @@ pub fn verify_olean_parts_json(parts: &[&[u8]], budget: VerificationBudget) -> S
 /// The profile sorts module names for canonical encoding; that is not their
 /// dependency order. Resolve the independently decoded imports before checking,
 /// then give each module exactly its own transitive import environment.
-fn check_module_closure(modules: &[DecodedModule], budget: VerificationBudget) -> Verdict {
+pub(crate) fn check_module_closure(
+    modules: &[DecodedModule],
+    budget: VerificationBudget,
+) -> Verdict {
     // A capsule claims one final environment. Exact repeats and compatible
     // theorem/erased-axiom signatures may coexist, but every new proof must
     // still be admitted in its own module's actual import closure below.
