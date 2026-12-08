@@ -1787,8 +1787,8 @@ impl Engine {
         // failure of any later helper, target, or handler drops the prefix.
         for handler in handlers {
             let size_of =
-                match elaboration_outcome(fln_elab::source::deriving::is_size_of_handler(
-                    handler.name(),
+                match elaboration_outcome(fln_elab::source::deriving::is_size_of_class_handler(
+                    handler,
                     batch.engine.environment(),
                     limits.kernel,
                     scope,

@@ -4,7 +4,9 @@
 //! explicit non-output parameter, synthesize the underlying dictionary, then
 //! check dependent instance arguments again at the alias.
 use super::*;
+use fln_core::level::LevelView;
 use fln_env::constants::{DefinitionVal, TheoremVal};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 fn typed(context: &mut Context, value: Expr) -> Result<Typed, NatDefinitionElabError> {
     let type_ = context
@@ -56,6 +58,7 @@ struct ClassArgument {
 }
 
 struct ClassApplication {
+    name: Name,
     head: Expr,
     arguments: Vec<ClassArgument>,
     type_: Expr,
@@ -63,22 +66,48 @@ struct ClassApplication {
 
 fn class_application(
     context: &mut Context,
-    class: &Name,
-    syntax: Option<&Syntax>,
+    mut expression: Expr,
 ) -> Result<ClassApplication, NatDefinitionElabError> {
-    let (function, supplied) = if let Some(syntax) = syntax {
-        let term = context.term(syntax, None)?;
-        context.flush(false)?;
-        context.resolve_instances(false)?;
-        // `mkInst` uses whnfCore: preserve named class abbreviations while
-        // reducing syntactic beta/zeta/projection wrappers around applications.
-        let value =
-            context.reduce_source_core(&term.value, UnificationTransparency::Default, true)?;
-        let (head, supplied) = operators::spine(&value);
-        (typed(context, head)?, supplied)
-    } else {
-        (context.constant(class)?, Vec::new())
+    context.flush(false)?;
+    context.resolve_instances(false)?;
+    expression = context.instantiate(&expression)?;
+    // Basic.processDefDeriving opens precisely the written forall expression,
+    // without unfolding abbreviations such as DecidableEq. These hypotheses
+    // are real local instance candidates and are closed only if used.
+    let mut hypotheses = 0;
+    while let ExprNode::ForallE {
+        binder_name,
+        binder_type,
+        body,
+        binder_info,
+    } = expression.node()
+    {
+        context.tick()?;
+        if hypotheses >= crate::records::RecordBudget::default().max_binders {
+            return Err(failure(SourceInferenceError::ResourceLimit));
+        }
+        hypotheses += 1;
+        let id = FVarId(context.fresh_name()?);
+        let argument = Expr::fvar(id.clone());
+        let next = context.substitute(body, &argument)?;
+        context
+            .txn
+            .lctx
+            .add_param(id, binder_name.clone(), binder_type.clone(), *binder_info);
+        expression = next;
+    }
+    // `mkInst` uses whnfCore: preserve named class abbreviations while
+    // reducing syntactic beta/zeta/projection wrappers around applications.
+    let expression =
+        context.reduce_source_core(&expression, UnificationTransparency::Default, true)?;
+    let (head, supplied) = operators::spine(&expression);
+    let ExprNode::Const { name: class, .. } = head.node() else {
+        return Err(NatDefinitionElabError::UnexpectedSyntax {
+            expected: "a deriving expression ending in a registered class application",
+        });
     };
+    let class = class.clone();
+    let function = typed(context, head)?;
     let mut supplied = supplied.into_iter();
     let mut type_ = function.type_;
     let mut applied = function.value.clone();
@@ -130,18 +159,19 @@ fn class_application(
         type_ = context.substitute(body, &value)?;
     }
     if supplied.next().is_some() || !matches!(type_.node(), ExprNode::Sort { .. }) {
-        return Err(unsupported_class(class));
+        return Err(unsupported_class(&class));
     }
     context.flush(false)?;
     // In particular, `DecidableEq` is an abbreviation for a telescope ending
     // in `Decidable`. Do not require the written handler itself to be a class.
     let Some((_, head)) = crate::instances::instance_telescope(&context.txn.env, &applied) else {
-        return Err(unsupported_class(class));
+        return Err(unsupported_class(&class));
     };
     if !context.instance_registry()?.is_class(&head) {
-        return Err(unsupported_class(class));
+        return Err(unsupported_class(&class));
     }
     Ok(ClassApplication {
+        name: class,
         head: function.value,
         arguments,
         type_: applied,
@@ -617,37 +647,410 @@ fn candidate(
     ))
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ClosureVariable {
+    Local(FVarId),
+    Hole(MVarId),
+}
+
+/// Ordered, metered dependencies of instantiated expressions. Local domains
+/// are visited separately so closure can topologically order dependencies that
+/// inference introduced after the original local declaration was opened.
+fn closure_variables(
+    context: &mut Context,
+    roots: &[Expr],
+) -> Result<Vec<ClosureVariable>, NatDefinitionElabError> {
+    let mut work: Vec<_> = roots.iter().rev().collect();
+    let mut seen = HashSet::new();
+    let mut variables = HashSet::new();
+    let mut result = Vec::new();
+    while let Some(expression) = work.pop() {
+        context.tick()?;
+        if !seen.insert(expression.allocation_identity()) {
+            continue;
+        }
+        let variable = match expression.node() {
+            ExprNode::FVar { id } => Some(ClosureVariable::Local(id.clone())),
+            ExprNode::MVar { id } => Some(ClosureVariable::Hole(id.clone())),
+            ExprNode::App { f, a } => {
+                work.extend([a, f]);
+                None
+            }
+            ExprNode::ForallE {
+                binder_type, body, ..
+            }
+            | ExprNode::Lam {
+                binder_type, body, ..
+            } => {
+                work.extend([body, binder_type]);
+                None
+            }
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => {
+                work.extend([body, value, type_]);
+                None
+            }
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                work.push(expr);
+                None
+            }
+            _ => None,
+        };
+        if let Some(variable) = variable
+            && variables.insert(variable.clone())
+        {
+            result.push(variable);
+        }
+    }
+    Ok(result)
+}
+
+fn closure_expression(
+    context: &mut Context,
+    expression: &Expr,
+) -> Result<Expr, NatDefinitionElabError> {
+    let expression = context.instantiate(expression)?;
+    context.zeta_locals(&expression)
+}
+
+/// Meta.Closure numbers universes by first occurrence in the open type, then
+/// value, then captured local domains in reverse context order. A generalized
+/// metavariable's domain is visited immediately at its first occurrence.
+/// Source declaration order is different and would reverse explicit universe
+/// arguments when an ambient carrier precedes the alias's own universe here.
+fn closure_level_params(
+    context: &mut Context,
+    term: &Typed,
+    parameters: &[LocalDecl],
+    generalized: &HashSet<FVarId>,
+) -> Result<Vec<Name>, NatDefinitionElabError> {
+    let positions: HashMap<_, _> = parameters
+        .iter()
+        .enumerate()
+        .map(|(index, local)| (local.id.clone(), index))
+        .collect();
+    let roots = [
+        context.instantiate(&term.type_)?,
+        context.instantiate(&term.value)?,
+    ];
+    let domains = parameters
+        .iter()
+        .map(|local| context.instantiate(&local.type_))
+        .collect::<Result<Vec<_>, _>>()?;
+    // Retain every instantiated root while allocation identities are memoized.
+    let mut expressions = vec![roots[1].clone(), roots[0].clone()];
+    let mut pending_locals = BinaryHeap::<(usize, usize)>::new();
+    let mut seen = HashSet::new();
+    let mut locals = HashSet::new();
+    let mut names = HashSet::new();
+    let mut result = Vec::new();
+    loop {
+        let expression = if let Some(expression) = expressions.pop() {
+            expression
+        } else if let Some((_, index)) = pending_locals.pop() {
+            domains[index].clone()
+        } else {
+            break;
+        };
+        context.tick()?;
+        if !seen.insert(expression.allocation_identity()) {
+            continue;
+        }
+        let mut levels = Vec::new();
+        match expression.node() {
+            ExprNode::Sort { level } => levels.push(level.clone()),
+            ExprNode::Const {
+                levels: arguments, ..
+            } => {
+                levels.extend(arguments.iter().rev().cloned());
+            }
+            ExprNode::FVar { id } if locals.insert(id.clone()) => {
+                let index = positions
+                    .get(id)
+                    .copied()
+                    .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                if generalized.contains(id) {
+                    expressions.push(domains[index].clone());
+                } else {
+                    pending_locals.push((parameters[index].index, index));
+                }
+            }
+            ExprNode::App { f, a } => expressions.extend([a.clone(), f.clone()]),
+            ExprNode::ForallE {
+                binder_type, body, ..
+            }
+            | ExprNode::Lam {
+                binder_type, body, ..
+            } => expressions.extend([body.clone(), binder_type.clone()]),
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => expressions.extend([body.clone(), value.clone(), type_.clone()]),
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                expressions.push(expr.clone());
+            }
+            ExprNode::MVar { .. } => return Err(failure(SourceInferenceError::Scope)),
+            _ => {}
+        }
+        while let Some(level) = levels.pop() {
+            context.tick()?;
+            match level.view() {
+                LevelView::Param(name) => {
+                    if names.insert(name.clone()) {
+                        result.push(name.clone());
+                    }
+                }
+                LevelView::Succ(inner) => levels.push(inner.clone()),
+                LevelView::Max(left, right) | LevelView::IMax(left, right) => {
+                    levels.extend([right.clone(), left.clone()]);
+                }
+                LevelView::MVar(_) => return Err(failure(SourceInferenceError::Scope)),
+                LevelView::Zero => {}
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Close the dictionary's actual dependency graph, not the ambient context or
+/// the syntactically written binders. This is the zetaDelta=true closure used
+/// by Basic.processDefDeriving: dictionary-only locals are captured, unused
+/// hypotheses disappear, and inference holes become explicit parameters only
+/// after all instance and equation obligations have been discharged.
+fn close_dictionary(
+    context: &mut Context,
+    term: Typed,
+    alias_parameters: &[LocalDecl],
+    generalized_inputs: &[LocalDecl],
+) -> Result<(Typed, Name, Vec<Name>), NatDefinitionElabError> {
+    context.resolve_instances(true)?;
+    context.flush(true)?;
+    let mut term = Typed {
+        type_: closure_expression(context, &term.type_)?,
+        value: closure_expression(context, &term.value)?,
+    };
+    let mut work = closure_variables(context, &[term.type_.clone(), term.value.clone()])?;
+    let mut selected = HashMap::new();
+    let mut parameters = Vec::new();
+    let mut dependencies = Vec::new();
+    let mut holes = HashMap::new();
+    let mut index = 0;
+    while index < work.len() {
+        context.tick()?;
+        let variable = work[index].clone();
+        index += 1;
+        if selected.contains_key(&variable) {
+            continue;
+        }
+        if parameters.len() >= crate::records::RecordBudget::default().max_binders {
+            return Err(failure(SourceInferenceError::ResourceLimit));
+        }
+        let mut local = match &variable {
+            ClosureVariable::Local(id) => {
+                let mut local = context
+                    .txn
+                    .lctx
+                    .find(id)
+                    .cloned()
+                    .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                if local.value.is_some() {
+                    return Err(failure(SourceInferenceError::Scope));
+                }
+                if let Some(alias) = alias_parameters.iter().find(|alias| alias.id == *id) {
+                    local.user_name = alias.user_name.clone();
+                }
+                local
+            }
+            ClosureVariable::Hole(id) => {
+                let declaration = context
+                    .txn
+                    .mvars
+                    .get_decl(id)
+                    .cloned()
+                    .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                // Synthetic goals are obligations, never new assumptions.
+                if declaration.kind != MetavarKind::Natural || declaration.delayed.is_some() {
+                    return Err(failure(SourceInferenceError::UnresolvedHoles { count: 1 }));
+                }
+                let fresh = FVarId(context.fresh_name()?);
+                holes.insert(id.clone(), fresh.clone());
+                LocalDecl {
+                    id: fresh,
+                    user_name: Name::str(Name::anonymous(), format!("_x_{}", holes.len())),
+                    type_: declaration.type_,
+                    value: None,
+                    binder_info: BinderInfo::Default,
+                    index: context.txn.lctx.len() + holes.len() - 1,
+                }
+            }
+        };
+        local.type_ = closure_expression(context, &local.type_)?;
+        let used = closure_variables(context, std::slice::from_ref(&local.type_))?;
+        work.extend(used.iter().cloned());
+        selected.insert(variable, parameters.len());
+        parameters.push(local);
+        dependencies.push(used);
+    }
+
+    // Preserve the existing section-variable reinterpretation check. Closure
+    // itself ignores include/omit directives, just as Meta.Closure does.
+    let mut roots = vec![term.type_.clone(), term.value.clone()];
+    roots.extend(parameters.iter().map(|parameter| parameter.type_.clone()));
+    context.section_parameters(&roots, false)?;
+
+    // Meta.checkImpossibleInstance rejects an ordinary value-only capture:
+    // callers cannot supply it through typeclass synthesis. Instance binders
+    // seed reachability along with the result, and their domains can determine
+    // further ordinary parameters transitively.
+    let mut inferable = HashSet::new();
+    let mut possible = closure_variables(context, std::slice::from_ref(&term.type_))?
+        .iter()
+        .map(|variable| {
+            selected
+                .get(variable)
+                .copied()
+                .ok_or_else(|| failure(SourceInferenceError::Scope))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    possible.extend(parameters.iter().enumerate().filter_map(|(index, local)| {
+        (local.binder_info == BinderInfo::InstImplicit).then_some(index)
+    }));
+    while let Some(index) = possible.pop() {
+        context.tick()?;
+        if !inferable.insert(index) {
+            continue;
+        }
+        for dependency in &dependencies[index] {
+            possible.push(
+                selected
+                    .get(dependency)
+                    .copied()
+                    .ok_or_else(|| failure(SourceInferenceError::Scope))?,
+            );
+        }
+    }
+    if let Some((_, parameter)) = parameters
+        .iter()
+        .enumerate()
+        .find(|(index, _)| !inferable.contains(index))
+    {
+        return Err(failure(SourceInferenceError::Deriving(
+            DerivingError::UninferableParameter(parameter.user_name.clone()),
+        )));
+    }
+
+    let replace_holes = |context: &mut Context, expression: &Expr| {
+        context
+            .transform_subterms(expression, |_, expression| match expression.node() {
+                ExprNode::MVar { id } => holes
+                    .get(id)
+                    .map(|id| Some(Expr::fvar(id.clone())))
+                    .ok_or_else(|| failure(SourceInferenceError::Scope)),
+                _ => Ok(None),
+            })
+            .map(|(expression, _)| expression)
+    };
+    term.type_ = replace_holes(context, &term.type_)?;
+    term.value = replace_holes(context, &term.value)?;
+    for parameter in &mut parameters {
+        parameter.type_ = replace_holes(context, &parameter.type_)?;
+    }
+
+    // Existing locals retain their declaration order; newly abstracted holes
+    // follow them except where a domain dependency requires earlier insertion.
+    // A cycle is an invalid closure, never permission to emit an open term.
+    let mut order: Vec<_> = (0..parameters.len()).collect();
+    order.sort_by_key(|index| parameters[*index].index);
+    let mut states = vec![0_u8; parameters.len()];
+    let mut sorted = Vec::with_capacity(parameters.len());
+    for start in order {
+        let mut pending = vec![(start, false)];
+        while let Some((index, exit)) = pending.pop() {
+            context.tick()?;
+            if exit {
+                states[index] = 2;
+                sorted.push(parameters[index].clone());
+                continue;
+            }
+            match states[index] {
+                2 => continue,
+                1 => return Err(failure(SourceInferenceError::Scope)),
+                _ => {}
+            }
+            states[index] = 1;
+            pending.push((index, true));
+            for dependency in dependencies[index].iter().rev() {
+                let dependency = selected
+                    .get(dependency)
+                    .copied()
+                    .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                pending.push((dependency, false));
+            }
+        }
+    }
+    let mut lctx = LocalContext::new();
+    for local in &sorted {
+        lctx.add_param(
+            local.id.clone(),
+            local.user_name.clone(),
+            local.type_.clone(),
+            local.binder_info,
+        );
+    }
+    context.txn.lctx = lctx;
+    let mut roots = vec![term.type_.clone(), term.value.clone()];
+    roots.extend(sorted.iter().map(|parameter| parameter.type_.clone()));
+    context.generalize_declaration_universes(&roots)?;
+    let generalized = holes
+        .values()
+        .cloned()
+        .chain(generalized_inputs.iter().map(|local| local.id.clone()))
+        .collect();
+    let original_levels = closure_level_params(context, &term, &sorted, &generalized)?;
+    let instance = context.generated_instance_name(&sorted, &term.type_)?;
+    let mut term = close(context, term, &sorted)?;
+    let level_params: Vec<_> = (1..=original_levels.len())
+        .map(|index| Name::str(Name::anonymous(), format!("u_{index}")))
+        .collect();
+    let levels: Vec<_> = level_params.iter().cloned().map(Level::param).collect();
+    term.type_ = context.instantiate_params(&term.type_, &original_levels, &levels)?;
+    term.value = context.instantiate_params(&term.value, &original_levels, &levels)?;
+    context.level_params = level_params.clone();
+    Ok((term, instance, level_params))
+}
+
 pub(super) fn elaborate(
     context: &mut Context,
     definition: &DefinitionVal,
     class_name: &Name,
 ) -> Result<DerivedInstance, NatDefinitionElabError> {
-    elaborate_with_syntax(context, definition, class_name, None, false)
+    elaborate_with_syntax(context, definition, Some(class_name), None, false)
 }
 
 pub(super) fn elaborate_application(
     context: &mut Context,
     definition: &DefinitionVal,
-    class_name: &Name,
     syntax: &Syntax,
     suffix: bool,
 ) -> Result<DerivedInstance, NatDefinitionElabError> {
-    elaborate_with_syntax(context, definition, class_name, Some(syntax), suffix)
+    elaborate_with_syntax(context, definition, None, Some(syntax), suffix)
 }
 
 fn elaborate_with_syntax(
     context: &mut Context,
     definition: &DefinitionVal,
-    class_name: &Name,
+    class_name: Option<&Name>,
     syntax: Option<&Syntax>,
     suffix: bool,
 ) -> Result<DerivedInstance, NatDefinitionElabError> {
     if definition.safety != DefinitionSafety::Safe {
         return Err(unsupported(&definition.base.name));
     }
-    // A standalone command cannot capture unrelated section locals. Parameters
-    // already captured by the definition are reopened from its checked body.
-    context.txn.lctx = LocalContext::new();
+    // MutualDef opens a suffix in an empty context. Standalone commands retain
+    // their ambient section locals and dictionaries, as runTermElabM does.
+    if suffix {
+        context.txn.lctx = LocalContext::new();
+    }
     context.level_params = definition.base.level_params.clone();
     context.explicit_levels = 0;
     let levels = definition
@@ -695,7 +1098,12 @@ fn elaborate_with_syntax(
         target = Expr::app(target, argument);
         value = next;
     }
-    let class = class_application(context, class_name, syntax)?;
+    let expression = match (class_name, syntax) {
+        (_, Some(syntax)) => context.term(syntax, None)?.value,
+        (Some(name), None) => context.constant(name)?.value,
+        (None, None) => return Err(failure(SourceInferenceError::Scope)),
+    };
+    let class = class_application(context, expression)?;
     // Try each underlying spelling before unfolding it further. Eager full
     // WHNF would skip a deliberately registered instance for an intermediate
     // alias; searching the original target could select a competing instance.
@@ -703,7 +1111,7 @@ fn elaborate_with_syntax(
         context.tick()?;
         value = context.reduce_source_core(&value, UnificationTransparency::Default, true)?;
         let mut selected = None;
-        let mut last_error = unsupported_class(class_name);
+        let mut last_error = unsupported_class(&class.name);
         for (slot, argument) in class.arguments.iter().enumerate() {
             context.tick()?;
             if argument.style != BinderInfo::Default || argument.mode == ParameterMode::Output {
@@ -723,7 +1131,7 @@ fn elaborate_with_syntax(
                 slot,
                 &value,
                 &target,
-                class_name,
+                &class.name,
                 &definition.base.name,
             );
             context.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
@@ -753,12 +1161,8 @@ fn elaborate_with_syntax(
         }
         value = unfolded;
     };
-    parameters.extend(generalized);
-    let mut roots = vec![term.type_.clone(), term.value.clone()];
-    roots.extend(parameters.iter().map(|parameter| parameter.type_.clone()));
-    context.generalize_declaration_universes(&roots)?;
-    let instance = context.generated_instance_name(&parameters, &term.type_)?;
-    let term = close(context, term, &parameters)?;
+    let (term, instance, level_params) =
+        close_dictionary(context, term, &parameters, &generalized)?;
     let sort = context
         .known_type(&term.type_)?
         .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
@@ -771,7 +1175,7 @@ fn elaborate_with_syntax(
     }
     let base = ConstantVal {
         name: instance.clone(),
-        level_params: context.declaration_levels(&[term.type_.clone(), term.value.clone()])?,
+        level_params,
         type_: term.type_,
     };
     let declaration = if is_prop {

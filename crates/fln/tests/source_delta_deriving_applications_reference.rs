@@ -227,6 +227,315 @@ def Alias := Nat
 instance : Parent Alias := ⟨63⟩
 "#;
 
+const CLOSURES: &str = r#"
+namespace SectionCarrier
+class Pick (A B : Type) where
+  value : Nat
+instance (A : Type) : Pick A Nat := ⟨73⟩
+def Alias := Nat
+section
+variable (A : Type) (unused : Nat)
+deriving instance Pick A for Alias
+end
+theorem selected (A : Type) : @Pick.value A Alias (inferInstance : Pick A Alias) = 73 := rfl
+def result : Nat := @Pick.value Bool Alias (inferInstance : Pick Bool Alias)
+end SectionCarrier
+
+namespace SectionDictionary
+class Token where
+  value : Nat
+instance : Token := ⟨75⟩
+class Pick (A B : Type) where
+  value : Nat
+instance [Token] : Pick Bool Nat := ⟨Token.value⟩
+def Alias := Nat
+section
+variable [Token] (unused : Nat)
+deriving instance Pick Bool for Alias
+end
+theorem selected [Token] : @Pick.value Bool Alias (inferInstance : Pick Bool Alias) = Token.value := rfl
+def result : Nat := @Pick.value Bool Alias (@instPickBoolAliasOfToken ⟨83⟩)
+end SectionDictionary
+
+namespace ForallDictionary
+class Token where
+  value : Nat
+class Unused where
+  value : Nat
+class Pick (A B : Type) where
+  value : Nat
+instance [Token] : Pick Bool Nat := ⟨Token.value⟩
+def Alias := Nat
+deriving instance (∀ [Token] [Unused] (unused : Nat), Pick Bool _) for Alias
+theorem selected [Token] : @Pick.value Bool Alias (inferInstance : Pick Bool Alias) = Token.value := rfl
+def result : Nat := @Pick.value Bool Alias (@instPickBoolAliasOfToken ⟨89⟩)
+end ForallDictionary
+
+namespace DependentSection
+class Indexed (A : Type) (value : A) (B : Type) where
+  number : Nat
+instance (A : Type) (value : A) : Indexed A value Nat := ⟨97⟩
+def Alias := Nat
+section
+variable (A : Type) (value : A) (unused : Nat)
+deriving instance Indexed A value for Alias
+end
+theorem selected (A : Type) (value : A) :
+    @Indexed.number A value Alias (inferInstance : Indexed A value Alias) = 97 := rfl
+def result : Nat := @Indexed.number Nat 5 Alias (inferInstance : Indexed Nat 5 Alias)
+end DependentSection
+
+namespace DependentForall
+class Indexed (A : Type) (value : A) (B : Type) where
+  number : Nat
+instance (A : Type) (value : A) : Indexed A value Nat := ⟨99⟩
+def Alias := Nat
+deriving instance (∀ {A : Type} (value : A) (unused : Nat), Indexed A value _) for Alias
+theorem selected (A : Type) (value : A) :
+    @Indexed.number A value Alias (inferInstance : Indexed A value Alias) = 99 := rfl
+def result : Nat := @Indexed.number Nat 5 Alias (inferInstance : Indexed Nat 5 Alias)
+end DependentForall
+
+namespace ClosureUniverses
+universe u v
+class Pick (A : Type u) (B : Type v) where
+  value : Nat
+instance (A : Type u) : Pick A Nat := ⟨101⟩
+def Alias (B : Type v) := Nat
+section
+variable (A : Type u)
+deriving instance Pick A for Alias
+end
+theorem selected (A : Type u) (B : Type v) :
+    @Pick.value A (Alias B) (inferInstance : Pick A (Alias B)) = 101 := rfl
+def result : Nat := @Pick.value Type (Alias Bool) (inferInstance : Pick Type (Alias Bool))
+def reverse : Nat := @Pick.value Nat (Alias Type) (inferInstance : Pick Nat (Alias Type))
+end ClosureUniverses
+
+namespace ProviderDependency
+class Token (A : outParam Type) where
+  value : Nat
+class Pick (B : Type) where
+  value : Nat
+instance (A : Type) [Token A] : Pick Nat := ⟨Token.value (A := A)⟩
+def Alias := Nat
+section
+variable (A : Type) [Token A]
+deriving instance Pick for Alias
+end
+def result : Nat := @Pick.value Alias (@instPickAliasOfToken Bool ⟨103⟩)
+end ProviderDependency
+
+namespace SuffixHypothesis
+class Token where
+  value : Nat
+class Pick (A : Type) where
+  value : Nat
+instance [Token] : Pick Nat := ⟨Token.value⟩
+def Alias := Nat deriving (∀ [Token], Pick _)
+def result : Nat := @Pick.value Alias (@instPickAliasOfToken ⟨107⟩)
+end SuffixHypothesis
+
+namespace QualifiedSection
+def Number := Nat
+class Pick (A B : Type) where
+  value : Nat
+instance : Pick Number Nat := ⟨109⟩
+def Alias := Nat
+section
+variable (Number : Type)
+deriving instance Pick _root_.QualifiedSection.Number for Alias
+end
+def result : Nat := @Pick.value Number Alias (inferInstance : Pick Number Alias)
+end QualifiedSection
+
+namespace LocalHeadExpression
+class Pick (A B : Type) where
+  value : Nat
+instance (A : Type) : Pick A Nat := ⟨113⟩
+def Alias := Nat
+section
+variable (A : Type)
+deriving instance (let family := Pick A; family _) for Alias
+end
+def result : Nat := @Pick.value Bool Alias (inferInstance : Pick Bool Alias)
+end LocalHeadExpression
+
+namespace ExplicitUniverses
+universe u v
+class Pick (A : Type u) (B : Type v) where
+  value : Nat
+instance (A : Type u) : Pick A Nat := ⟨117⟩
+def Alias (B : Type u) := Nat
+section
+variable (A : Type v)
+deriving instance Pick A for Alias
+end
+def result : Nat := @Pick.value Type (Alias Bool) (instPickAlias.{1, 0} Type Bool)
+theorem selected : result = 117 := rfl
+end ExplicitUniverses
+"#;
+
+const CLOSURE_EVALUATIONS: &str = r#"
+#eval SectionCarrier.result
+#eval SectionDictionary.result
+#eval ForallDictionary.result
+#eval DependentSection.result
+#eval DependentForall.result
+#eval ClosureUniverses.result
+#eval ClosureUniverses.reverse
+#eval ProviderDependency.result
+#eval SuffixHypothesis.result
+#eval QualifiedSection.result
+#eval LocalHeadExpression.result
+#eval ExplicitUniverses.result
+"#;
+
+const CLOSURE_PROVIDER: &str = r#"
+class Token where
+  value : Nat
+class Pick (A B : Type) where
+  value : Nat
+instance [Token] : Pick Bool Nat := ⟨Token.value⟩
+def Alias := Nat
+"#;
+
+#[test]
+fn section_and_forall_closures_match_the_pin_and_replayed_bytecode() {
+    let Some(reference) = reference() else {
+        return;
+    };
+    let root = std::env::var_os("FLN_IR_REFERENCE_ARTIFACTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let directory = root.join(format!(
+        "fln-delta-closures-reference-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    eprintln!("retained section/forall delta differential: {directory:?}");
+    let source = format!("{CLOSURES}\n{CLOSURE_EVALUATIONS}");
+    let expected = oracle(&reference, &directory, "accepted", &source);
+    assert!(expected.status.success(), "{directory:?}: {expected:?}");
+    assert_eq!(
+        expected.stdout,
+        b"73\n83\n89\n97\n99\n101\n101\n103\n107\n109\n113\n117\n"
+    );
+    let base = Engine::with_source_seed(limits())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    base.check_source_files(
+        &[CLOSURES.as_bytes()],
+        &KVMap::new(),
+        SourceCheckLimits::new(limits()),
+    )
+    .unwrap_or_else(|error| panic!("{directory:?}: {error:?}"))
+    .into_complete()
+    .expect("complete dependent closures must pass both checkers");
+    let executed = base
+        .execute_source_definitions(
+            &[source.as_bytes()],
+            &KVMap::new(),
+            EngineExecutionLimits::new(limits().kernel),
+        )
+        .unwrap_or_else(|error| panic!("{directory:?}: {error:?}"))
+        .into_complete()
+        .expect("all closed dictionaries must execute");
+    let mut native = String::new();
+    let mut replayed = String::new();
+    for execution in &executed.executions {
+        let VmExit::Returned(value) = &execution.exit else {
+            panic!("{directory:?}: native execution did not return");
+        };
+        native.push_str(&fln_vm::interpreter::nat_decimal(&value.value).expect("Nat result"));
+        native.push('\n');
+        let replay =
+            fln::execute_flbc_artifact(&execution.flbc_artifact, &KVMap::new(), Default::default())
+                .unwrap()
+                .into_complete()
+                .expect("dependent closure bytecode must replay");
+        let VmExit::Returned(value) = replay else {
+            panic!("{directory:?}: replay did not return");
+        };
+        replayed.push_str(&fln_vm::interpreter::nat_decimal(&value.value).expect("replayed Nat"));
+        replayed.push('\n');
+    }
+    std::fs::write(directory.join("accepted.native"), &native).unwrap();
+    std::fs::write(directory.join("accepted.replayed"), &replayed).unwrap();
+    assert_eq!(native.as_bytes(), expected.stdout, "{directory:?}");
+    assert_eq!(replayed, native, "{directory:?}");
+
+    for (label, prefix, command, diagnostic) in [
+        (
+            "uninferable-value-capture",
+            CLOSURE_PROVIDER,
+            "section\nvariable (provider : Token)\nderiving instance Pick Bool for Alias\nend\n",
+            "UninferableParameter",
+        ),
+        (
+            "suffix-does-not-capture-ambient-instance",
+            CLOSURE_PROVIDER,
+            "section\nvariable [Token]\ndef Bad := Nat deriving Pick Bool\nend\n",
+            "InstanceSynthesisRequired",
+        ),
+        (
+            "late-handler-rolls-back-closure",
+            CLOSURE_PROVIDER,
+            "deriving instance (∀ [Token], Pick Bool _), Pick Bool Nat for Alias\n",
+            "UnsupportedHandler",
+        ),
+        (
+            "section-head-cannot-select-global",
+            "class Pick (A B : Type) where\n  value : Nat\ninstance (A : Type) : Pick A Nat := ⟨1⟩\ndef Alias := Nat\n",
+            "section\nvariable (Pick : Type → Type)\nderiving instance Pick _ for Alias\nend\n",
+            "registered class application",
+        ),
+    ] {
+        let prefix_output = oracle(&reference, &directory, &format!("{label}-prefix"), prefix);
+        assert!(prefix_output.status.success(), "{label}: {prefix_output:?}");
+        let prepared = base
+            .check_source_files(
+                &[prefix.as_bytes()],
+                &KVMap::new(),
+                SourceCheckLimits::new(limits()),
+            )
+            .unwrap_or_else(|error| panic!("{label} prefix: {error:?}"))
+            .into_complete()
+            .expect("every negative control starts with valid checked declarations");
+        let refused = oracle(
+            &reference,
+            &directory,
+            label,
+            &format!("{prefix}\n{command}"),
+        );
+        assert_eq!(refused.status.code(), Some(1), "{label}: {refused:?}");
+        let root = prepared.engine.logical_root(&KVMap::new());
+        let error = prepared
+            .engine
+            .check_source_files(
+                &[command.as_bytes()],
+                &KVMap::new(),
+                SourceCheckLimits::new(limits()),
+            )
+            .expect_err("resource exhaustion cannot substitute for the semantic refusal");
+        let error = format!("{error:?}");
+        std::fs::write(directory.join(format!("{label}.native")), &error).unwrap();
+        assert!(error.contains(diagnostic), "{label}: {error}");
+        assert_eq!(prepared.engine.logical_root(&KVMap::new()), root);
+        assert!(
+            !prepared
+                .engine
+                .environment()
+                .contains(&Name::from_components(["instPickBoolAliasOfToken"]))
+        );
+    }
+}
+
 #[test]
 fn supplied_class_arguments_match_the_exact_pin_and_replayed_bytecode() {
     let Some(reference) = reference() else {

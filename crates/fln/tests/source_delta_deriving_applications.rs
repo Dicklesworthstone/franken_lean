@@ -7,7 +7,7 @@ use fln::{
     Budget, ConstantInfo, Engine, EngineAdmissionLimits, EngineExecutionLimits, KVMap, Name,
     SourceCheckLimits, SourceModuleInput, VmExit,
 };
-use fln_core::expr::{Expr, ExprNode};
+use fln_core::expr::{BinderInfo, Expr, ExprNode};
 use fln_elab::instances::InstanceRegistry;
 
 const STACK: usize = 8 * 1024 * 1024;
@@ -359,10 +359,222 @@ end
     });
 }
 
+const CLOSURES: &str = r#"
+namespace SectionCarrier
+class Pick (A B : Type) where
+  value : Nat
+instance (A : Type) : Pick A Nat := ⟨73⟩
+def Alias := Nat
+section
+variable (A : Type) (unused : Nat)
+deriving instance Pick A for Alias
+end
+theorem selected (A : Type) : @Pick.value A Alias (inferInstance : Pick A Alias) = 73 := rfl
+def result : Nat := @Pick.value Bool Alias (inferInstance : Pick Bool Alias)
+end SectionCarrier
+
+namespace SectionDictionary
+class Token where
+  value : Nat
+instance : Token := ⟨75⟩
+class Pick (A B : Type) where
+  value : Nat
+instance [Token] : Pick Bool Nat := ⟨Token.value⟩
+def Alias := Nat
+section
+variable [Token] (unused : Nat)
+deriving instance Pick Bool for Alias
+end
+theorem selected [Token] : @Pick.value Bool Alias (inferInstance : Pick Bool Alias) = Token.value := rfl
+def result : Nat := @Pick.value Bool Alias (@instPickBoolAliasOfToken ⟨83⟩)
+end SectionDictionary
+
+namespace ForallDictionary
+class Token where
+  value : Nat
+class Unused where
+  value : Nat
+class Pick (A B : Type) where
+  value : Nat
+instance [Token] : Pick Bool Nat := ⟨Token.value⟩
+def Alias := Nat
+deriving instance (∀ [Token] [Unused] (unused : Nat), Pick Bool _) for Alias
+theorem selected [Token] : @Pick.value Bool Alias (inferInstance : Pick Bool Alias) = Token.value := rfl
+def result : Nat := @Pick.value Bool Alias (@instPickBoolAliasOfToken ⟨89⟩)
+end ForallDictionary
+
+namespace DependentSection
+class Indexed (A : Type) (value : A) (B : Type) where
+  number : Nat
+instance (A : Type) (value : A) : Indexed A value Nat := ⟨97⟩
+def Alias := Nat
+section
+variable (A : Type) (value : A) (unused : Nat)
+deriving instance Indexed A value for Alias
+end
+theorem selected (A : Type) (value : A) :
+    @Indexed.number A value Alias (inferInstance : Indexed A value Alias) = 97 := rfl
+def result : Nat := @Indexed.number Nat 5 Alias (inferInstance : Indexed Nat 5 Alias)
+end DependentSection
+
+namespace DependentForall
+class Indexed (A : Type) (value : A) (B : Type) where
+  number : Nat
+instance (A : Type) (value : A) : Indexed A value Nat := ⟨99⟩
+def Alias := Nat
+deriving instance (∀ {A : Type} (value : A) (unused : Nat), Indexed A value _) for Alias
+theorem selected (A : Type) (value : A) :
+    @Indexed.number A value Alias (inferInstance : Indexed A value Alias) = 99 := rfl
+def result : Nat := @Indexed.number Nat 5 Alias (inferInstance : Indexed Nat 5 Alias)
+end DependentForall
+
+namespace ClosureUniverses
+universe u v
+class Pick (A : Type u) (B : Type v) where
+  value : Nat
+instance (A : Type u) : Pick A Nat := ⟨101⟩
+def Alias (B : Type v) := Nat
+section
+variable (A : Type u)
+deriving instance Pick A for Alias
+end
+theorem selected (A : Type u) (B : Type v) :
+    @Pick.value A (Alias B) (inferInstance : Pick A (Alias B)) = 101 := rfl
+def result : Nat := @Pick.value Type (Alias Bool) (inferInstance : Pick Type (Alias Bool))
+def reverse : Nat := @Pick.value Nat (Alias Type) (inferInstance : Pick Nat (Alias Type))
+end ClosureUniverses
+
+namespace ProviderDependency
+class Token (A : outParam Type) where
+  value : Nat
+class Pick (B : Type) where
+  value : Nat
+instance (A : Type) [Token A] : Pick Nat := ⟨Token.value (A := A)⟩
+def Alias := Nat
+section
+variable (A : Type) [Token A]
+deriving instance Pick for Alias
+end
+def result : Nat := @Pick.value Alias (@instPickAliasOfToken Bool ⟨103⟩)
+end ProviderDependency
+
+namespace SuffixHypothesis
+class Token where
+  value : Nat
+class Pick (A : Type) where
+  value : Nat
+instance [Token] : Pick Nat := ⟨Token.value⟩
+def Alias := Nat deriving (∀ [Token], Pick _)
+def result : Nat := @Pick.value Alias (@instPickAliasOfToken ⟨107⟩)
+end SuffixHypothesis
+
+namespace QualifiedSection
+def Number := Nat
+class Pick (A B : Type) where
+  value : Nat
+instance : Pick Number Nat := ⟨109⟩
+def Alias := Nat
+section
+variable (Number : Type)
+deriving instance Pick _root_.QualifiedSection.Number for Alias
+end
+def result : Nat := @Pick.value Number Alias (inferInstance : Pick Number Alias)
+end QualifiedSection
+
+namespace LocalHeadExpression
+class Pick (A B : Type) where
+  value : Nat
+instance (A : Type) : Pick A Nat := ⟨113⟩
+def Alias := Nat
+section
+variable (A : Type)
+deriving instance (let family := Pick A; family _) for Alias
+end
+def result : Nat := @Pick.value Bool Alias (inferInstance : Pick Bool Alias)
+end LocalHeadExpression
+
+namespace ExplicitUniverses
+universe u v
+class Pick (A : Type u) (B : Type v) where
+  value : Nat
+instance (A : Type u) : Pick A Nat := ⟨117⟩
+def Alias (B : Type u) := Nat
+section
+variable (A : Type v)
+deriving instance Pick A for Alias
+end
+def result : Nat := @Pick.value Type (Alias Bool) (instPickAlias.{1, 0} Type Bool)
+theorem selected : result = 117 := rfl
+end ExplicitUniverses
+"#;
+
 #[test]
-fn standalone_supplied_classes_refuse_section_capture_without_global_fallback() {
+fn section_and_forall_closures_capture_only_inferable_dependencies() {
     with_stack(|| {
-        let refuse = |base: &Engine, source: &str| {
+        let result = checked(&engine(), CLOSURES);
+        let plain = BinderInfo::Default;
+        let implicit = BinderInfo::Implicit;
+        let instance = BinderInfo::InstImplicit;
+        for (dictionary, expected) in [
+            ("SectionCarrier.instPickAlias", vec![plain]),
+            ("SectionDictionary.instPickBoolAliasOfToken", vec![instance]),
+            ("ForallDictionary.instPickBoolAliasOfToken", vec![instance]),
+            ("DependentSection.instIndexedAlias", vec![plain, plain]),
+            ("DependentForall.instIndexedAlias", vec![implicit, plain]),
+            ("ClosureUniverses.instPickAlias", vec![plain, plain]),
+            (
+                "ProviderDependency.instPickAliasOfToken",
+                vec![plain, instance],
+            ),
+            ("SuffixHypothesis.instPickAliasOfToken", vec![instance]),
+            ("QualifiedSection.instPickNumberAlias", vec![]),
+            ("LocalHeadExpression.instPickAlias", vec![plain]),
+            ("ExplicitUniverses.instPickAlias", vec![plain, plain]),
+        ] {
+            let Some(ConstantInfo::Defn(declaration)) =
+                result.environment().find(&name(dictionary))
+            else {
+                panic!("missing checked closure {dictionary}");
+            };
+            for term in [&declaration.base.type_, &declaration.value] {
+                assert!(!term.has_fvar(), "{dictionary}");
+                assert!(!term.has_expr_mvar(), "{dictionary}");
+                assert!(!term.has_level_mvar(), "{dictionary}");
+                assert!(!term.has_loose_bvars(), "{dictionary}");
+            }
+            let mut actual = Vec::new();
+            let mut type_ = &declaration.base.type_;
+            while let ExprNode::ForallE {
+                binder_info, body, ..
+            } = type_.node()
+            {
+                actual.push(*binder_info);
+                type_ = body;
+            }
+            assert_eq!(actual, expected, "exact retained binders of {dictionary}");
+            if dictionary == "ClosureUniverses.instPickAlias"
+                || dictionary == "ExplicitUniverses.instPickAlias"
+            {
+                assert_eq!(
+                    declaration.base.level_params,
+                    vec![name("u_1"), name("u_2")]
+                );
+            }
+        }
+        execute_and_replay(
+            &result,
+            "#eval SectionCarrier.result\n#eval SectionDictionary.result\n#eval ForallDictionary.result\n#eval DependentSection.result\n#eval DependentForall.result\n#eval ClosureUniverses.result\n#eval ClosureUniverses.reverse\n#eval ProviderDependency.result\n#eval SuffixHypothesis.result\n#eval QualifiedSection.result\n#eval LocalHeadExpression.result\n#eval ExplicitUniverses.result\n",
+            &[
+                "73", "83", "89", "97", "99", "101", "101", "103", "107", "109", "113", "117",
+            ],
+        );
+    });
+}
+
+#[test]
+fn closure_failures_preserve_scope_and_roll_back_the_complete_group() {
+    with_stack(|| {
+        let refuse = |base: &Engine, source: &str, expected: &str| {
             let options = KVMap::new();
             let original = base.logical_root(&options);
             let error = base
@@ -371,9 +583,9 @@ fn standalone_supplied_classes_refuse_section_capture_without_global_fallback() 
                     &options,
                     SourceCheckLimits::new(limits()),
                 )
-                .expect_err("unsupported section capture must not choose a global substitute");
+                .expect_err("invalid closure must fail before any publication");
             let error = format!("{error:?}");
-            assert!(error.contains("section"), "{source}\n{error}");
+            assert!(error.contains(expected), "{source}\n{error}");
             assert_eq!(base.logical_root(&options), original);
         };
         let generic = checked(
@@ -382,11 +594,8 @@ fn standalone_supplied_classes_refuse_section_capture_without_global_fallback() 
         );
         refuse(
             &generic,
-            "section\nvariable (A : Type)\nderiving instance Pick A for Alias\nend\n",
-        );
-        refuse(
-            &generic,
             "section\nvariable (Pick : Type → Type)\nderiving instance Pick _ for Alias\nend\n",
+            "registered class application",
         );
 
         let global = checked(
@@ -396,6 +605,7 @@ fn standalone_supplied_classes_refuse_section_capture_without_global_fallback() 
         refuse(
             &global,
             "section\nvariable (Number : Type)\nderiving instance Pick Number for Alias\nend\n",
+            "InstanceSynthesisRequired",
         );
         let qualified = checked(
             &global,
@@ -413,11 +623,47 @@ fn standalone_supplied_classes_refuse_section_capture_without_global_fallback() 
         );
         refuse(
             &provider,
-            "section\nvariable [Token]\nderiving instance Pick Bool for Alias\nend\n",
+            "section\nvariable (provider : Token)\nderiving instance Pick Bool for Alias\nend\n",
+            "UninferableParameter",
         );
-        refuse(
+        let unused = checked(
             &provider,
             "set_option checkBinderAnnotations false\nsection\nvariable [unused : Nat]\nderiving instance Pick Bool for Alias\nend\n",
+        );
+        assert_class_arguments(&unused, "instPickBoolAlias", "Pick", &["Bool", "Alias"]);
+
+        let no_global = checked(
+            &engine(),
+            "class Token where\n  value : Nat\nclass Pick (A B : Type) where\n  value : Nat\ninstance [Token] : Pick Bool Nat := ⟨Token.value⟩\ndef Alias := Nat\n",
+        );
+        refuse(
+            &no_global,
+            "section\nvariable [Token]\ndef Bad := Nat deriving Pick Bool\nend\n",
+            "InstanceSynthesisRequired",
+        );
+        refuse(
+            &no_global,
+            "deriving instance (∀ [Token], Pick Bool _), Pick Bool Nat for Alias\n",
+            "UnsupportedHandler",
+        );
+        assert!(
+            !no_global
+                .environment()
+                .contains(&name("instPickBoolAliasOfToken"))
+        );
+        let retried = checked(
+            &no_global,
+            "deriving instance (∀ [Token], Pick Bool _) for Alias\n",
+        );
+        assert!(
+            retried
+                .environment()
+                .contains(&name("instPickBoolAliasOfToken"))
+        );
+        assert!(
+            !retried
+                .environment()
+                .contains(&name("instPickBoolAliasOfToken_1"))
         );
     });
 }

@@ -137,7 +137,7 @@ theorem ticketValue : @Ticket.serial Seven instTicketSeven = 42 := rfl
     else {
         panic!("parameterized derived dictionary");
     };
-    assert_eq!(instance.base.level_params, vec![n("u")]);
+    assert_eq!(instance.base.level_params, vec![n("u_1")]);
     let ExprNode::ForallE {
         binder_info, body, ..
     } = instance.base.type_.node()

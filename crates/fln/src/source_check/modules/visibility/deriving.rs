@@ -77,8 +77,8 @@ pub(super) fn prepare(
     let mut publications = Vec::new();
     for handler in &request.handlers {
         let publication =
-            match elaboration_outcome(fln_elab::source::deriving::handler_publication(
-                handler.name(),
+            match elaboration_outcome(fln_elab::source::deriving::class_handler_publication(
+                handler,
                 private.environment(),
                 limits.kernel,
                 private_scope,
