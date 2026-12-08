@@ -26,6 +26,8 @@ pub(super) struct Group {
     // case needs the selected layout; a fold needs every member's layout.
     shapes: Vec<Option<records::Shape>>,
     families: Vec<Expr>,
+    // Logical static parameters retained for reconstructing child indices.
+    constructor_families: Vec<Expr>,
     selected: usize,
     indices: Vec<Vec<Expr>>,
     minor_offset: usize,
@@ -139,6 +141,7 @@ impl Preparation<'_> {
             .ok_or_else(|| unsupported("mutual recursor arity"))?;
         Ok(Some(Group {
             families: shapes.iter().map(|shape| shape.source.clone()).collect(),
+            constructor_families: shapes.iter().map(|shape| shape.source.clone()).collect(),
             shapes: shapes.into_iter().map(Some).collect(),
             selected,
             indices,

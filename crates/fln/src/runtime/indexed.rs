@@ -626,11 +626,11 @@ impl Preparation<'_> {
     /// marker, so nothing computed from it can reach executable code.
     pub(super) fn indexed_constructor_telescope(
         &mut self,
-        shape: &records::Shape,
+        family_type: &Expr,
         ctor: &records::ShapeConstructor,
         values: &[Expr],
     ) -> Result<Expr, IngressError> {
-        let (head, args) = self.spine(&shape.source)?;
+        let (head, args) = self.spine(family_type)?;
         let ExprNode::Const { name, levels } = head.node() else {
             return Err(unsupported("constructor family head"));
         };

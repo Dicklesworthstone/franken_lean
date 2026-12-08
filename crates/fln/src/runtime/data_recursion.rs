@@ -364,7 +364,8 @@ impl Preparation<'_> {
                 .lift_loose(0, lift)
                 .map_err(|_| unsupported("recursive data minor scope"))?;
             let mut hypotheses = Vec::new();
-            let mut logical_fields = self.indexed_constructor_telescope(&shape, ctor, &values)?;
+            let mut logical_fields =
+                self.indexed_constructor_telescope(&shape.source, ctor, &values)?;
             for (field_index, field_type) in ctor.fields.iter().enumerate() {
                 self.tick()?;
                 let field = Expr::proj(

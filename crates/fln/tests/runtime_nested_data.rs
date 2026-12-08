@@ -445,3 +445,51 @@ fn nested_runtime_limits_publish_nothing_and_retries_reproduce_the_bytecode() {
         run(engine, &source, 42);
     });
 }
+
+const INDEXED_NESTED: &str = r#"
+inductive Children (A : Type) where
+  | nil : Children A
+  | cons (head : A) (tail : Children A) : Children A
+inductive IndexedTree : Nat → Type where
+  | leaf (value : Nat) : IndexedTree 0
+  | step (i : Nat) (child : IndexedTree i) : IndexedTree (Nat.succ i)
+  | node (children : Children (IndexedTree 1)) : IndexedTree 2
+"#;
+const INDEXED_MOTIVES: &str =
+    "(fun (i : Nat) (_ : IndexedTree i) => Nat) (fun (_ : Children (IndexedTree 1)) => Nat)";
+const INDEXED_MINORS: &str = "(fun (n : Nat) => n) (fun (i : Nat) (_ : IndexedTree i) (ih : Nat) => Nat.add (Nat.succ i) ih) (fun (_ : Children (IndexedTree 1)) (ih : Nat) => ih) 0 (fun (_ : IndexedTree 1) (_ : Children (IndexedTree 1)) (x xs : Nat) => Nat.add x xs)";
+const INDEXED_CHILDREN: &str = "Children.cons (IndexedTree.step 0 (IndexedTree.leaf 20)) (Children.cons (IndexedTree.step 0 (IndexedTree.leaf 20)) Children.nil)";
+
+#[test]
+fn indexed_nested_folds_preserve_each_childs_index_and_select_both_recursor_entries() {
+    std::thread::Builder::new().stack_size(STACK).spawn(|| {
+        let engine = Engine::builder().mode(Mode::Frontier)
+            .build_with_source_seed(fln::EngineAdmissionLimits::new(limits().kernel))
+            .unwrap().into_complete().unwrap();
+        for (entry, telescope, major, call, expected) in [
+            ("IndexedTree.rec", "(i : Nat) (t : IndexedTree i)", "i t",
+                format!("3 (IndexedTree.step 2 (IndexedTree.node ({INDEXED_CHILDREN})))"), 45),
+            ("IndexedTree.rec_1", "(xs : Children (IndexedTree 1))", "xs",
+                format!("({INDEXED_CHILDREN})"), 42),
+        ] {
+            let def = format!("def total {telescope} : Nat := @{entry} {INDEXED_MOTIVES} {INDEXED_MINORS} {major}");
+            run(&engine, &format!("{INDEXED_NESTED}{def}\n#eval total {call}\n"), expected);
+        }
+    }).unwrap().join().unwrap();
+}
+
+#[test]
+fn indexed_nested_match_executes_through_ordinary_source_admission() {
+    std::thread::Builder::new().stack_size(STACK).spawn(|| {
+        let engine = Engine::with_source_seed(fln::EngineAdmissionLimits::new(limits().kernel))
+            .unwrap().into_complete().unwrap();
+        let definitions = format!("{INDEXED_NESTED}def inspect {{n : Nat}} (tree : IndexedTree n) : Nat := match tree with\n  | .leaf value => value\n  | .step i _ => Nat.succ i\n  | .node _ => 17\n");
+        for (major, expected) in [
+            ("IndexedTree.leaf 42", 42),
+            ("IndexedTree.step 2 (IndexedTree.node Children.nil)", 3),
+            ("IndexedTree.node Children.nil", 17),
+        ] {
+            run(&engine, &format!("{definitions}#eval inspect ({major})\n"), expected);
+        }
+    }).unwrap().join().unwrap();
+}
