@@ -1324,3 +1324,84 @@ fn inductive_dependency_closure_traces_constructor_field_axioms() {
     assert!(slice.edges.contains(&(wrapper_name, mk_name.clone())));
     assert!(slice.edges.contains(&(mk_name, n("Trust.SecretAxiom"))));
 }
+
+#[test]
+fn fln_hash_transparency_log_proofs_verify_bit_for_bit_in_wasm_judge() {
+    use fln_core::mode::{ContentRoot, Mode};
+    use fln_hash::domain::Digest;
+    use fln_hash::transparency::{
+        TransparencyLogV1, TransparencyStorageLimits, empty_tree_root as hash_empty_root,
+        tlog_leaf_hash as hash_leaf, tlog_node_hash as hash_node,
+    };
+    use fln_wasm::transparency::{
+        ConsistencyProof as WasmConsistencyProof, InclusionProof as WasmInclusionProof,
+        empty_tree_root as wasm_empty_root, tlog_leaf_hash as wasm_leaf,
+        tlog_node_hash as wasm_node, verify_consistency_proof as wasm_verify_consistency,
+        verify_inclusion_proof as wasm_verify_inclusion,
+    };
+
+    // 1. Exact bit-for-bit primitive domain-hash parity between fln-hash and fln-wasm.
+    assert_eq!(hash_empty_root(), wasm_empty_root());
+    assert_eq!(hash_leaf(b"parity-entry"), wasm_leaf(b"parity-entry"));
+    assert_eq!(
+        hash_node(Digest([0x11; 32]), Digest([0x22; 32])),
+        wasm_node(Digest([0x11; 32]), Digest([0x22; 32]))
+    );
+
+    // 2. Append 11 receipt roots in fln-hash::transparency::TransparencyLogV1,
+    //    export inclusion & consistency proofs, and verify every single one
+    //    independently via fln-wasm::transparency!
+    let mut log =
+        TransparencyLogV1::new("fln.cross-crate.tlog", TransparencyStorageLimits::default())
+            .expect("create log");
+    let mut roots_by_size = vec![log.root_hash()];
+    let mut leaf_hashes = Vec::new();
+    for i in 0u8..11 {
+        let entry = log
+            .append(
+                Digest([i + 1; 32]),
+                PINNED_EPOCH,
+                Mode::Sound,
+                ContentRoot::new([i + 0x40; 32]),
+                &mut || false,
+            )
+            .into_complete()
+            .unwrap()
+            .unwrap();
+        leaf_hashes.push(entry.leaf_hash());
+        roots_by_size.push(log.root_hash());
+    }
+
+    // Verify inclusion for EVERY leaf at size 11 inside fln-wasm.
+    let root_11 = roots_by_size[11];
+    for idx in 0u64..11 {
+        let h_proof = log.inclusion_proof(idx, 11).expect("hash inclusion proof");
+        let w_proof = WasmInclusionProof {
+            leaf_index: h_proof.leaf_index,
+            tree_size: h_proof.tree_size,
+            audit_path: h_proof.audit_path,
+        };
+        assert_eq!(
+            wasm_verify_inclusion(leaf_hashes[idx as usize], &w_proof, root_11),
+            Ok(()),
+            "fln-wasm failed to verify fln-hash inclusion proof for leaf {idx}"
+        );
+    }
+
+    // Verify consistency for EVERY (old, 11) pair inside fln-wasm.
+    for old_size in 1u64..=11 {
+        let h_cons = log
+            .consistency_proof(old_size, 11)
+            .expect("hash consistency proof");
+        let w_cons = WasmConsistencyProof {
+            first_size: h_cons.old_size,
+            second_size: h_cons.new_size,
+            proof_hashes: h_cons.proof_hashes,
+        };
+        assert_eq!(
+            wasm_verify_consistency(roots_by_size[old_size as usize], root_11, &w_cons),
+            Ok(()),
+            "fln-wasm failed to verify fln-hash consistency proof ({old_size} -> 11)"
+        );
+    }
+}

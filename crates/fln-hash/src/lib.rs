@@ -32,5 +32,7 @@ pub mod certificate;
 pub mod domain;
 pub mod ir_graph;
 pub mod product;
+pub mod receipt;
 pub mod root;
 pub mod shadow;
+pub mod transparency;

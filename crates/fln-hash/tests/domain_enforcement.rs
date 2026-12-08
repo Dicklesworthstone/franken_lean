@@ -438,18 +438,20 @@ fn blanking_a_string_preserves_the_length_of_the_line() {
 /// The frozen public module surface of fln-hash. `blake3` is deliberately absent:
 /// publishing it would hand every external consumer an unregistered hash and reduce
 /// the registry to a naming convention. Adding a module here is a reviewed act.
-// `cartridge`, `certificate`, `product`, and `shadow` are reviewed candidate/codec surfaces.
-// They hash only through the public domain registry and do not re-export or name the
-// crate-private BLAKE3 core.
-const PUBLIC_MODULES: [&str; 8] = [
+// `cartridge`, `certificate`, `product`, `receipt`, `shadow`, and `transparency` are
+// reviewed candidate/codec/audit surfaces. They hash only through the public domain
+// registry and do not re-export or name the crate-private BLAKE3 core.
+const PUBLIC_MODULES: [&str; 10] = [
     "canon",
     "cartridge",
     "certificate",
     "domain",
     "ir_graph",
     "product",
+    "receipt",
     "root",
     "shadow",
+    "transparency",
 ];
 
 /// The modules a crate root declares, each paired with whether it is reachable from

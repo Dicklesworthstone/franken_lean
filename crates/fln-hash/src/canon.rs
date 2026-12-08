@@ -98,6 +98,27 @@ pub const SCHEMA_IR_CALL_GRAPH: SchemaId = SchemaId {
     version: 1,
 };
 
+/// Multi-seat consensus receipt binding K1/K2/checker/verifier evidence and provenance
+/// roots without granting declaration admission authority (plan §8.6; bead franken_lean-d2h5).
+pub const SCHEMA_CONSENSUS_RECEIPT: SchemaId = SchemaId {
+    name: "fln.canon.consensus-receipt",
+    version: 1,
+};
+
+/// Signed transparency-log checkpoint committing to a tree head over receipt roots
+/// (plan §8.6; bead franken_lean-nix9). Attests history only; never grants authority.
+pub const SCHEMA_TRANSPARENCY_CHECKPOINT: SchemaId = SchemaId {
+    name: "fln.canon.transparency-checkpoint",
+    version: 1,
+};
+
+/// Self-contained offline transparency audit export bundling entry, inclusion proof,
+/// signed checkpoint, and optional consistency proof (plan §8.6; bead franken_lean-nix9).
+pub const SCHEMA_TRANSPARENCY_AUDIT_BUNDLE: SchemaId = SchemaId {
+    name: "fln.canon.transparency-audit-bundle",
+    version: 1,
+};
+
 /// The crate that defines a durable format's codec.
 ///
 /// Formats live in the crate that encodes them — the registry does not centralize the
@@ -181,7 +202,7 @@ pub struct SchemaRow {
 ///
 /// Adding a durable format means adding a row here. That is the point: the registry is
 /// the reviewed inventory the conformance corpus is meant to be a projection of.
-pub const SCHEMA_REGISTRY: [SchemaRow; 22] = [
+pub const SCHEMA_REGISTRY: [SchemaRow; 25] = [
     SchemaRow {
         id: SCHEMA_IR_CALL_GRAPH,
         owner: SchemaOwner::Hash,
@@ -256,6 +277,21 @@ pub const SCHEMA_REGISTRY: [SchemaRow; 22] = [
         id: SCHEMA_FLBC_PRODUCT_SIDECAR,
         owner: SchemaOwner::Hash,
         covers: "a standard-profile FLBC product root and its complete typed closure",
+    },
+    SchemaRow {
+        id: SCHEMA_CONSENSUS_RECEIPT,
+        owner: SchemaOwner::Hash,
+        covers: "a versioned multi-seat consensus receipt binding engine verdicts, provenance roots, and operational metadata without granting authority",
+    },
+    SchemaRow {
+        id: SCHEMA_TRANSPARENCY_CHECKPOINT,
+        owner: SchemaOwner::Hash,
+        covers: "a signed append-only transparency-log checkpoint over receipt roots; history attestation only",
+    },
+    SchemaRow {
+        id: SCHEMA_TRANSPARENCY_AUDIT_BUNDLE,
+        owner: SchemaOwner::Hash,
+        covers: "a self-contained offline transparency audit export with inclusion, checkpoint, and optional consistency proofs",
     },
     SchemaRow {
         id: SchemaId {
@@ -2368,6 +2404,15 @@ mod tests {
                 SCHEMA_FLBC_PRODUCT_SIDECAR,
                 "fln.canon.flbc-product-sidecar",
             ),
+            (SCHEMA_CONSENSUS_RECEIPT, "fln.canon.consensus-receipt"),
+            (
+                SCHEMA_TRANSPARENCY_CHECKPOINT,
+                "fln.canon.transparency-checkpoint",
+            ),
+            (
+                SCHEMA_TRANSPARENCY_AUDIT_BUNDLE,
+                "fln.canon.transparency-audit-bundle",
+            ),
         ] {
             assert_eq!(constant.name, expected);
             let row = registered(constant.name)
@@ -2385,7 +2430,7 @@ mod tests {
             .filter(|row| row.owner == SchemaOwner::Hash)
             .count();
         assert_eq!(
-            hash_rows, 15,
+            hash_rows, 18,
             "fln-hash owns a schema the constant join above does not cover"
         );
     }
