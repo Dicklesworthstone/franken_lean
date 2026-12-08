@@ -1495,6 +1495,49 @@ fn artifact_identity_is_checked_even_inside_a_resealed_capsule() {
 }
 
 #[test]
+fn both_companions_bind_the_declarations_the_judge_actually_checks() {
+    let theorem = identity_theorem("Visible.id", "A", BinderInfo::Default);
+    let erased = erased_theorem(&theorem, false);
+    let private = encode_module_kind(std::slice::from_ref(&theorem), &[], 6, true);
+    let mut other_levels = erased.clone();
+    let ConstantInfo::Axiom(axiom) = &mut other_levels else {
+        unreachable!()
+    };
+    axiom.base.level_params.push(n("u"));
+    let budget = VerificationBudget::default();
+
+    for different in [
+        simple_axiom("Visible.id"),
+        other_levels,
+        erased_theorem(&theorem, true),
+        alternate_proof(theorem.clone()),
+        simple_axiom("Server.only"),
+    ] {
+        for server_mismatch in [false, true] {
+            let (p, s) = if server_mismatch {
+                (&erased, &different)
+            } else {
+                (&different, &erased)
+            };
+            let public = encode_module_kind(std::slice::from_ref(p), &[], 2, true);
+            let server = encode_module_kind(std::slice::from_ref(s), &[], 4, true);
+            assert!(matches!(
+                verify_olean_parts(&[&public, &server, &private], budget),
+                Verdict::Malformed(CapsuleError::ModuleGraph(_))
+            ));
+        }
+    }
+
+    let public = encode_module_kind(&[erased], &[], 2, true);
+    let server = encode_module_kind(std::slice::from_ref(&theorem), &[], 4, true);
+    let private_with_extra = encode_module_kind(&[theorem, simple_axiom("Local.P")], &[], 6, true);
+    assert_eq!(
+        verify_olean_parts(&[&public, &server, &private_with_extra], budget),
+        Verdict::Accepted { declarations: 2 }
+    );
+}
+
+#[test]
 fn module_parts_require_checked_private_bodies_and_public_imports() {
     let theorem = generic_theorem("Module.keep", false);
     let public = encode_module_kind(std::slice::from_ref(&theorem), &[], 2, true);
