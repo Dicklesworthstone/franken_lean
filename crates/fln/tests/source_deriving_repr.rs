@@ -1279,7 +1279,7 @@ inductive MissingField where
 }
 
 #[test]
-fn nested_repr_generalizes_data_indices_in_the_checked_helper() {
+fn nested_repr_generalizes_data_indices_and_executes_the_checked_helper() {
     std::thread::Builder::new()
         .stack_size(STACK)
         .spawn(|| {
@@ -1289,8 +1289,8 @@ fn nested_repr_generalizes_data_indices_in_the_checked_helper() {
             // The fixed nested index is permitted by the pin's nested
             // parameter rule. The direct recursive child changes its index,
             // so its printer cannot capture the original receiver's index.
-            // This checks logical generation and the instance telescope;
-            // execution of indexed nested recursors is a separate boundary.
+            // Both the logical helper telescope and its executable companion
+            // retain the actual indices across direct and nested children.
             let source = r#"
 universe u
 inductive IndexedRose (A : Type u) : Nat → Type u where
@@ -1315,6 +1315,16 @@ def indexedPrinter {A : Type u} {n : Nat} [Repr A] : IndexedRose A n → Nat →
             }
             assert!(matches!(result.environment().find(&name("instReprIndexedRose.repr")),
                 Some(ConstantInfo::Opaque(value)) if !value.is_unsafe));
+            rendered(
+                &result,
+                "reprStr (IndexedRose.direct (IndexedRose.node [IndexedRose.leaf 40, IndexedRose.leaf 2]))",
+                "IndexedRose.direct (IndexedRose.node [IndexedRose.leaf 40, IndexedRose.leaf 2])",
+            );
+            rendered(
+                &result,
+                "reprStr (IndexedRose.node [IndexedRose.leaf \"kept\"])",
+                "IndexedRose.node [IndexedRose.leaf \"kept\"]",
+            );
             assert_eq!(base.logical_root(&KVMap::new()), before);
             assert!(!base.environment().contains(&name("IndexedRose")));
         })

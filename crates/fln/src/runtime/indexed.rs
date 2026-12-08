@@ -619,11 +619,12 @@ impl Preparation<'_> {
         Ok(Some(result))
     }
 
-    /// Open a constructor's parameter telescope at its layout's family. Static
-    /// type arguments come from the layout key, which carries no value
-    /// parameter: `values` supplies each value parameter in order (a runtime
-    /// value the caller threads), and any one not supplied is the pending
-    /// marker, so nothing computed from it can reach executable code.
+    /// Open a constructor's parameter telescope at the supplied family prefix.
+    /// Nested recursors retain logical indices inside static type arguments;
+    /// erasing those to a layout key would lose the indices of recursive fields.
+    /// `values` supplies each value parameter in order (a runtime value the
+    /// caller threads), and any one not supplied is the pending marker, so
+    /// nothing computed from it can reach executable code.
     pub(super) fn indexed_constructor_telescope(
         &mut self,
         family_type: &Expr,

@@ -268,7 +268,12 @@ impl Preparation<'_> {
                 }));
             }
             let domain = self.normalize_type(binder_type)?;
-            if domain.has_loose_bvars() || domain.has_fvar() {
+            // The mutual runtime interface carries scalar indices. Type
+            // indices require erased slots which this lane does not provide.
+            if domain.has_loose_bvars()
+                || domain.has_fvar()
+                || matches!(domain.node(), ExprNode::Sort { .. })
+            {
                 return Ok(None);
             }
             reserve(&mut domains, self.limits.max_context_depth)?;
