@@ -237,6 +237,74 @@ fn decode_case(row: &Syntax) -> Result<NotationRule, EngineExecutionError> {
     })
 }
 
+fn decode_macro(header: &Syntax) -> Result<super::SourceMacroDefinition, EngineExecutionError> {
+    let [module, declaration, key, scope, coercions, rule] = children(header, "moduleMacro")?
+    else {
+        return Err(malformed());
+    };
+    Ok(super::SourceMacroDefinition {
+        module: as_name(module)?,
+        declaration: as_name(declaration)?,
+        key: as_name(key)?,
+        scope: as_optional_name(scope)?,
+        uses_scalar_coercions: as_bool(coercions)?,
+        rule: Arc::new(decode_case(rule)?),
+    })
+}
+
+/// Append checked executable producers after this module's pure parser rows.
+/// The complete normalized program is part of the journal, so replay cannot
+/// replace it with an unrelated same-typed implementation.
+pub(super) fn publish_macros(
+    environment: &Environment,
+    definitions: &[super::SourceMacroDefinition],
+) -> Result<Environment, EngineExecutionError> {
+    if definitions.is_empty() {
+        return Ok(environment.clone());
+    }
+    let state = environment.extension(&name()).ok_or_else(malformed)?;
+    if state.descriptor != descriptor() || state.len().saturating_add(definitions.len()) > MAX_ROWS
+    {
+        return Err(limit("native grammar journal entries", MAX_ROWS));
+    }
+    let mut bytes = 0usize;
+    for entry in state.entries() {
+        bytes = bytes
+            .checked_add(entry.payload.len())
+            .filter(|bytes| *bytes <= MAX_BYTES)
+            .ok_or_else(|| limit("native grammar journal bytes", MAX_BYTES))?;
+    }
+    let mut payloads = Vec::new();
+    for definition in definitions {
+        let source = definition.rule.source.as_deref().ok_or_else(malformed)?;
+        let (rule, _) = encode_case(&definition.rule, source)?;
+        let header = node(
+            "moduleMacro",
+            vec![
+                ident(&definition.module),
+                ident(&definition.declaration),
+                ident(&definition.key),
+                optional_name(definition.scope.as_ref()),
+                atom(definition.uses_scalar_coercions),
+                rule,
+            ],
+        );
+        let payload = encode(header, &[], &[])?;
+        bytes = bytes
+            .checked_add(payload.len())
+            .filter(|bytes| *bytes <= MAX_BYTES)
+            .ok_or_else(|| limit("native grammar journal bytes", MAX_BYTES))?;
+        payloads.push(payload);
+    }
+    let mut result = environment.clone();
+    for payload in payloads {
+        result = result
+            .push_extension_entry(&name(), payload)
+            .map_err(|_| malformed())?;
+    }
+    Ok(result)
+}
+
 fn encode_rules(
     rule: Option<&Arc<NotationRule>>,
     source: Option<&Arc<[u8]>>,
@@ -493,6 +561,8 @@ pub(super) fn load_with_meta(
         return Err(limit("native grammar journal entries", MAX_ROWS));
     }
     let mut total = 0usize;
+    let mut parser_owners = BTreeMap::new();
+    let mut macro_limits = super::MacroDeclarationLimits::default();
     for entry in state.entries() {
         let payload = entry.payload.as_ref();
         total = total
@@ -538,10 +608,40 @@ pub(super) fn load_with_meta(
         // legacy grammar rows cannot acquire that phase through an importer.
         let module_parser = trees.header.kind() == Some(&Name::str(name(), "moduleParser"));
         let module_category = trees.header.kind() == Some(&Name::str(name(), "moduleCategory"));
-        if module_system && !module_parser && !module_category {
+        let module_macro = trees.header.kind() == Some(&Name::str(name(), "moduleMacro"));
+        if module_system && !module_parser && !module_category && !module_macro {
             return Err(SourceGrammar::module_phase_refusal());
         }
         let mut module = NativeSyntaxModule::default();
+        if module_macro {
+            if !source.is_empty() || !trees.commands.is_empty() {
+                return Err(malformed());
+            }
+            let definition = decode_macro(&trees.header)?;
+            if parser_owners.get(&definition.key) != Some(&definition.module)
+                || !meta_parsers.insert(definition.declaration.clone())
+            {
+                return Err(malformed());
+            }
+            let usage = super::macros::validate_imported(&definition, environment, macro_limits)?;
+            macro_limits.max_nodes = macro_limits
+                .max_nodes
+                .checked_sub(usage.work)
+                .ok_or_else(|| limit("source macro import work", 0))?;
+            macro_limits.max_bytes = macro_limits
+                .max_bytes
+                .checked_sub(usage.bytes)
+                .ok_or_else(|| limit("source macro import bytes", 0))?;
+            module.rules.insert(definition.key.clone(), definition.rule);
+            if definition.scope.is_some() {
+                module
+                    .rule_scopes
+                    .insert(definition.key, vec![definition.scope]);
+            }
+            file.import_native(&module)
+                .map_err(SourceGrammar::parser_data_error)?;
+            continue;
+        }
         if let Ok([category, behavior]) = children(
             &trees.header,
             if module_category {
@@ -660,6 +760,12 @@ pub(super) fn load_with_meta(
                 if !base.level_params.is_empty()
                     || base.type_ != expected
                     || !meta_parsers.insert(declaration.decl.clone())
+                {
+                    return Err(malformed());
+                }
+                if parser_owners
+                    .insert(declaration.decl.clone(), declaration.module.clone())
+                    .is_some()
                 {
                     return Err(malformed());
                 }

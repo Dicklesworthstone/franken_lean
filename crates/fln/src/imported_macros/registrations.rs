@@ -682,7 +682,9 @@ impl RegisteredMacros {
 
     /// A prepared registry is not transferable authority. An Engine source
     /// invocation must still have imported each owner module and retain its
-    /// exact checked declaration, including inactive scoped registrations.
+    /// exact checked executable declaration, including inactive registrations.
+    /// Public interfaces may hide the body; the existing runtime receipt binds
+    /// their unchanged declarations to the complete checked implementation.
     pub(crate) fn validate_source_engine(
         &self,
         engine: &crate::Engine,
@@ -690,10 +692,12 @@ impl RegisteredMacros {
         for (declaration, (module, owner)) in self.owners.iter() {
             let reason = if !engine.imported_modules().contains(module) {
                 Some("macro module is not an admitted import of the source engine")
-            } else if engine.environment().find(declaration) != Some(owner) {
-                Some("source engine declaration differs from the checked macro owner")
             } else {
-                None
+                match engine.execution_dependency(declaration) {
+                    Ok(Some(actual)) if actual == owner => None,
+                    Ok(_) => Some("source engine declaration differs from the checked macro owner"),
+                    Err(_) => Some("source macro implementation differs from its checked imports"),
+                }
             };
             if let Some(reason) = reason {
                 return Err(MacroRegistrationError::Owner {

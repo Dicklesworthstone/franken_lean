@@ -429,17 +429,19 @@ fn section_and_forall_closures_match_the_pin_and_replayed_bytecode() {
         .unwrap()
         .into_complete()
         .unwrap();
-    base.check_source_files(
-        &[CLOSURES.as_bytes()],
-        &KVMap::new(),
-        SourceCheckLimits::new(limits()),
-    )
-    .unwrap_or_else(|error| panic!("{directory:?}: {error:?}"))
-    .into_complete()
-    .expect("complete dependent closures must pass both checkers");
-    let executed = base
+    let checked = base
+        .check_source_files(
+            &[CLOSURES.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        )
+        .unwrap_or_else(|error| panic!("{directory:?}: {error:?}"))
+        .into_complete()
+        .expect("complete dependent closures must pass both checkers");
+    let executed = checked
+        .engine
         .execute_source_definitions(
-            &[source.as_bytes()],
+            &[CLOSURE_EVALUATIONS.as_bytes()],
             &KVMap::new(),
             EngineExecutionLimits::new(limits().kernel),
         )

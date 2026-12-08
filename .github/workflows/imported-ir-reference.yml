@@ -9,6 +9,11 @@ on:
       - 'crates/fln/src/imported_ir/**'
       - 'crates/fln/src/imported_macros.rs'
       - 'crates/fln/src/imported_macros/**'
+      - 'crates/fln/src/ir.rs'
+      - 'crates/fln/src/ir/source_macros/**'
+      - 'crates/fln/src/ir/source_macros.rs'
+      - 'crates/fln-olean/src/write/**'
+      - 'crates/fln-olean/examples/source_macro_contracts.rs'
       - 'crates/fln/src/lib.rs'
       - 'crates/fln/src/source_check.rs'
       - 'crates/fln/src/source_check/**'
@@ -129,6 +134,27 @@ jobs:
             --test source_deriving_standalone --no-fail-fast \
             -- --nocapture --test-threads=1 \
             2>&1 | tee target/imported-ir-reference/delta-deriving.log
+      - name: Verify native source macro publication and physical execution
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked -p fln-olean --example source_macro_contracts -- --check \
+            2>&1 | tee target/imported-ir-reference/source-macro-model.log
+          cargo run --locked -p fln-olean --example source_macro_contracts -- --check-coercions \
+            2>&1 | tee target/imported-ir-reference/source-macro-coercion-model.log
+          cargo test --locked -p fln-olean --lib write::source::macros \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/source-macro-journal.log
+          cargo test --locked -p fln --lib ir::source_macros:: \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/source-macro-ir.log
+          cargo test --locked -p fln --lib source_check::grammar::macros:: \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/source-macro-contracts.log
+          cargo test --locked -p fln --lib parsers::macro_source_tests:: \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/source-macro-artifacts.log
       - name: Check native Thunk linkage against real pinned IR
         shell: bash
         run: |

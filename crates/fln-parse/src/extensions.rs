@@ -84,6 +84,15 @@ mod generated;
 pub(crate) use generated::{quoted_builtin_operand, with_parse_errors};
 mod local_rules;
 mod macro_body;
+/// Scalar coercions erased while normalizing a direct macro command. Callers
+/// exporting that program must bind these pairs to the actual source scope's
+/// selected coercion behavior, just as they bind its monadic operations.
+pub fn scalar_macro_coercions(
+    command: &Syntax,
+    builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
+) -> Result<Vec<(Name, Name)>, &'static str> {
+    macro_body::scalar_macro_coercions(command, builtin)
+}
 mod macro_rules;
 mod modules;
 mod quotation;
@@ -2641,7 +2650,14 @@ impl FileGrammar {
             self.rule_scopes.insert(
                 decl.decl.clone(),
                 vec![scoped_rules::RuleScope {
-                    namespace: decl.scope.clone(),
+                    // elabMacro elides `scoped` on the generated macro_rules
+                    // registration. Only its parser requires activation; a
+                    // surrounding macro may construct this syntax directly.
+                    namespace: if parts.as_slice() == ["Lean", "Parser", "Command", "macro"] {
+                        None
+                    } else {
+                        decl.scope.clone()
+                    },
                     registered: self.generation,
                 }],
             );

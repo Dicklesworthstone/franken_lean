@@ -1,0 +1,22 @@
+# Scalar syntax conversions actually normalized by the source macro compiler.
+# Observe from the exact Init.Coe + Init.Meta.Defs import closure.
+Lean.TSyntax.instCoeIdentTerm
+Lean.TSyntax.instCoeStrLitTerm
+Lean.TSyntax.instCoeNumLitTerm
+Lean.TSyntax.instCoeCharLitTerm
+Lean.TSyntax.instCoeNameLitTerm
+Lean.TSyntax.instCoeScientificLitTerm
+Lean.TSyntax.instCoeNumLitPrec
+Lean.TSyntax.instCoeNumLitPrio
+instCoeTOfCoeHTCT
+CoeT.coe
+Lean.TSyntax.raw
+Lean.Syntax.Ident
+Lean.Syntax.Term
+Lean.Syntax.StrLit
+Lean.Syntax.NumLit
+Lean.Syntax.CharLit
+Lean.Syntax.NameLit
+Lean.Syntax.ScientificLit
+Lean.Syntax.Prec
+Lean.Syntax.Prio

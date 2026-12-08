@@ -52,8 +52,12 @@ impl Value {
 struct Compiler<'a> {
     bound: BTreeMap<Name, Value>,
     builtin: &'a dyn Fn(&Name) -> Option<MacroBuiltin>,
+    coercions: BTreeSet<(Name, Name)>,
     visited: usize,
 }
+
+mod coercions;
+pub(super) use coercions::scalar_macro_coercions;
 
 fn item_category(item: &StxItem) -> Option<Name> {
     match item {
@@ -303,6 +307,7 @@ impl<'a> Compiler<'a> {
         Self {
             bound: BTreeMap::new(),
             builtin,
+            coercions: BTreeSet::new(),
             visited: 0,
         }
     }
@@ -349,6 +354,11 @@ impl<'a> Compiler<'a> {
         {
             return Err(TYPE_MISMATCH);
         }
+        if let (Some(actual), Some(expected)) = (&value.category, expected)
+            && actual != expected
+        {
+            self.coercions.insert((actual.clone(), expected.clone()));
+        }
         Ok(if value.throws_unsupported {
             Body {
                 template: Syntax::Missing,
@@ -361,10 +371,17 @@ impl<'a> Compiler<'a> {
 
     fn quote(&mut self, category: Name, contents: &Syntax) -> Result<Value, &'static str> {
         let bound = &self.bound;
+        let coercions = &mut self.coercions;
         let contents = coerce_declaration_names(contents, &mut 0, |name, _| {
             let value = bound.get(name).ok_or(UNSUPPORTED)?;
             if value.monadic {
                 return Err(TYPE_MISMATCH);
+            }
+            if value.category.as_ref() == Some(&Name::from_components(["ident"])) {
+                coercions.insert((
+                    Name::from_components(["ident"]),
+                    Name::from_components(["Lean", "Parser", "Command", "declId"]),
+                ));
             }
             Ok((value.family.clone(), value.category.clone()))
         })?;
@@ -403,6 +420,11 @@ impl<'a> Compiler<'a> {
                     .is_none_or(|actual| !compatible(actual, &expected))
             {
                 return Err(TYPE_MISMATCH);
+            }
+            if let Some(actual) = &value.category
+                && actual != &expected
+            {
+                self.coercions.insert((actual.clone(), expected));
             }
             return Ok(());
         }

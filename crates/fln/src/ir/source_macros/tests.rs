@@ -1,0 +1,390 @@
+use super::*;
+use crate::imported_ir::{IrExecutionLimits, VerifiedPartition};
+use crate::imported_macros::{self, MacroContext, MacroLimits, MacroResult, MacroState};
+use fln_core::outcome::Outcome;
+use fln_parse::extensions::NotationRule;
+use fln_syntax::source::{BytePos, ByteSpan, SourceInfo, SourceText};
+use std::sync::Arc;
+
+fn span(start: usize, end: usize) -> ByteSpan {
+    ByteSpan::new(BytePos(start), BytePos(end)).unwrap()
+}
+
+fn capture() -> Name {
+    fln_syntax::hygiene::add_macro_scope(&name("Lean.Elab.Command.elabMacro"), &name("x"), 1)
+        .unwrap()
+}
+
+fn variable() -> Syntax {
+    Syntax::Ident {
+        info: SourceInfo::None,
+        raw_val: RawIdentifier::default(),
+        val: capture(),
+        preresolved: Vec::new(),
+    }
+}
+
+fn definition(rhs: Syntax) -> SourceMacroDefinition {
+    SourceMacroDefinition {
+        module: name("SourceMacros"),
+        declaration: name("SourceMacros.twiceMacro"),
+        key: name("SourceMacros.twice"),
+        scope: None,
+        uses_scalar_coercions: false,
+        rule: Arc::new(NotationRule {
+            variables: vec![(vec![1], capture())],
+            rhs,
+            throws_unsupported: false,
+            prechecked: false,
+            pattern: None,
+            source: Some(Arc::from("quoted β backing".as_bytes())),
+            starts_registration: true,
+            fallbacks: Vec::new(),
+        }),
+    }
+}
+
+fn invocation() -> (Syntax, SourceText, MacroContext, MacroState) {
+    let source = SourceText::from_utf8(b"twice! x").unwrap();
+    let input = Syntax::Node {
+        info: SourceInfo::Synthetic {
+            pos: BytePos(0),
+            end_pos: BytePos(8),
+            canonical: true,
+        },
+        kind: name("SourceMacros.twice"),
+        args: vec![
+            Syntax::atom(
+                SourceInfo::Synthetic {
+                    pos: BytePos(0),
+                    end_pos: BytePos(6),
+                    canonical: true,
+                },
+                "twice!",
+            ),
+            Syntax::Ident {
+                info: SourceInfo::Original {
+                    leading: span(6, 7),
+                    pos: BytePos(7),
+                    trailing: span(8, 8),
+                    end_pos: BytePos(8),
+                },
+                raw_val: span(7, 8).into(),
+                val: name("caller"),
+                preresolved: vec![Preresolved::Decl {
+                    name: name("Caller.x"),
+                    fields: Vec::new(),
+                }],
+            },
+        ],
+    };
+    let context = MacroContext {
+        quotation_context: name("Consumer"),
+        current_macro_scope: 41,
+        current_recursion_depth: 2,
+        max_recursion_depth: 128,
+    };
+    let state = MacroState {
+        macro_scope: 103,
+        trace_messages: vec![(name("trace.kept"), "β\0🙂".into())],
+        expanded_macro_declarations: vec![name("Previous.macro")],
+    };
+    (input, source, context, state)
+}
+
+fn prepared(definition: &SourceMacroDefinition) -> imported_macros::CompiledMacro {
+    let compiled = compile(definition, Limits::default()).unwrap();
+    assert!(compiled.work > 0);
+    assert!(compiled.bytes > 0);
+    assert!(compiled.module.initializers.is_empty());
+    imported_macros::compile(
+        &[compiled.module],
+        &definition.declaration,
+        &VerifiedPartition::user_fixture(),
+        &BTreeSet::from([definition.declaration.clone()]),
+        IrExecutionLimits::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn quoted_source_macro_ir_preserves_captures_hygiene_reference_and_complete_state() {
+    let literal = Syntax::Ident {
+        info: SourceInfo::None,
+        raw_val: span(7, 9).into(),
+        val: name("β"),
+        preresolved: vec![
+            Preresolved::Decl {
+                name: name("Definition.β"),
+                fields: vec!["field".into()],
+            },
+            Preresolved::Namespace {
+                ns: name("Definition"),
+            },
+        ],
+    };
+    let definition = definition(Syntax::node(
+        name("pair"),
+        vec![
+            literal,
+            variable(),
+            Syntax::atom(SourceInfo::None, "λ\0🙂"),
+            variable(),
+        ],
+    ));
+    let compiled = prepared(&definition);
+    let (input, source, context, state) = invocation();
+    let expected = definition
+        .rule
+        .expand_root(
+            &input,
+            &context.quotation_context,
+            context.current_macro_scope,
+            SourceInfo::Synthetic {
+                pos: BytePos(0),
+                end_pos: BytePos(8),
+                canonical: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let report = compiled.execute(
+        &input,
+        &source,
+        &context,
+        &state,
+        MacroLimits::default(),
+        None,
+    );
+    let Outcome::Complete(Ok(MacroResult::Expanded {
+        syntax,
+        state: actual_state,
+    })) = report.outcome
+    else {
+        panic!("{report:?}")
+    };
+    assert_eq!(syntax, expected);
+    assert_eq!(actual_state, state);
+    assert!(
+        report
+            .native_functions
+            .iter()
+            .any(|row| row == "mirror:Lean.addMacroScope")
+    );
+    assert!(
+        report
+            .native_functions
+            .iter()
+            .any(|row| row == "mirror:Lean.SourceInfo.fromRef")
+    );
+    assert!(
+        report
+            .native_functions
+            .iter()
+            .any(|row| row == "extern:Array.push")
+    );
+    let Syntax::Node { args, .. } = &syntax else {
+        panic!("quoted node")
+    };
+    let Syntax::Ident { raw_val, val, .. } = &args[0] else {
+        panic!("quoted identifier")
+    };
+    assert_eq!(raw_val.owned_backing(), Some("quoted β backing"));
+    assert_eq!(raw_val.text(&source), Some("β"));
+    assert!(val.has_macro_scopes());
+    let Syntax::Node { args: original, .. } = &input else {
+        panic!("input node")
+    };
+    assert_eq!(args[1], original[1]);
+    assert_eq!(args[3], original[1]);
+}
+
+#[test]
+fn quoted_source_macro_ir_uses_kind_only_and_returns_missing_for_an_absent_capture() {
+    let definition = definition(variable());
+    let compiled = prepared(&definition);
+    let (input, source, context, state) = invocation();
+    let short = Syntax::node(definition.key.clone(), Vec::new());
+    let report = compiled.execute(
+        &short,
+        &source,
+        &context,
+        &state,
+        MacroLimits::default(),
+        None,
+    );
+    assert!(
+        matches!(&report.outcome,
+        Outcome::Complete(Ok(MacroResult::Expanded { syntax: Syntax::Missing, state: actual })) if actual == &state),
+        "{report:?}"
+    );
+    for wrong in [
+        Syntax::Missing,
+        Syntax::node(name("Other.kind"), vec![input]),
+    ] {
+        let report = compiled.execute(
+            &wrong,
+            &source,
+            &context,
+            &state,
+            MacroLimits::default(),
+            None,
+        );
+        assert!(
+            matches!(&report.outcome,
+            Outcome::Complete(Ok(MacroResult::Unsupported { state: actual })) if actual == &state),
+            "{report:?}"
+        );
+    }
+}
+
+#[test]
+fn quoted_source_macro_ir_preserves_owned_identifier_backing_and_throwing_results() {
+    let literal = Syntax::Ident {
+        info: SourceInfo::None,
+        raw_val: RawIdentifier::owned(Arc::from("other λ source"), span(6, 8)).unwrap(),
+        val: name("λ"),
+        preresolved: Vec::new(),
+    };
+    let mut definition = definition(literal);
+    let compiled = prepared(&definition);
+    let (input, source, context, state) = invocation();
+    let report = compiled.execute(
+        &input,
+        &source,
+        &context,
+        &state,
+        MacroLimits::default(),
+        None,
+    );
+    let Outcome::Complete(Ok(MacroResult::Expanded { syntax, .. })) = report.outcome else {
+        panic!("{report:?}")
+    };
+    let Syntax::Ident { raw_val, .. } = &syntax else {
+        panic!("identifier")
+    };
+    assert_eq!(raw_val.owned_backing(), Some("other λ source"));
+    assert_eq!(raw_val.text(&source), Some("λ"));
+
+    let rule = Arc::make_mut(&mut definition.rule);
+    rule.rhs = Syntax::Missing;
+    rule.throws_unsupported = true;
+    let compiled = prepared(&definition);
+    let report = compiled.execute(
+        &input,
+        &source,
+        &context,
+        &state,
+        MacroLimits::default(),
+        None,
+    );
+    assert!(
+        matches!(&report.outcome,
+        Outcome::Complete(Ok(MacroResult::Unsupported { state: actual })) if actual == &state),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn quoted_source_macro_ir_refuses_unproved_forms_and_bounds_compilation() {
+    let base = definition(variable());
+    for mutation in 0..7 {
+        let mut changed = base.clone();
+        let rule = Arc::make_mut(&mut changed.rule);
+        match mutation {
+            0 => rule.pattern = Some(Syntax::Missing),
+            1 => rule.starts_registration = false,
+            2 => rule.variables[0].0.push(0),
+            3 => rule.variables.push(rule.variables[0].clone()),
+            4 => rule.rhs = Syntax::node(name("many.antiquot_suffix_splice"), Vec::new()),
+            5 => rule.source = None,
+            6 => {
+                rule.rhs = Syntax::Ident {
+                    info: SourceInfo::None,
+                    raw_val: span(0, 100).into(),
+                    val: name("bad"),
+                    preresolved: Vec::new(),
+                }
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(
+                compile(&changed, Limits::default()),
+                Err(EngineExecutionError::NotImplemented { .. })
+            ),
+            "mutation {mutation}"
+        );
+    }
+    for limits in [
+        Limits {
+            max_nodes: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_bytes: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_depth: 0,
+            ..Limits::default()
+        },
+    ] {
+        assert!(matches!(
+            compile(&base, limits),
+            Err(EngineExecutionError::SourceScopeLimit { .. })
+        ));
+    }
+    let compiled = compile(&base, Limits::default()).unwrap();
+    assert_eq!(
+        compile(
+            &base,
+            Limits {
+                max_nodes: compiled.work,
+                ..Limits::default()
+            },
+        )
+        .unwrap()
+        .work,
+        compiled.work,
+        "helper indexing and both validation passes share the exact work budget",
+    );
+    assert!(matches!(
+        compile(
+            &base,
+            Limits {
+                max_nodes: compiled.work - 1,
+                ..Limits::default()
+            },
+        ),
+        Err(EngineExecutionError::SourceScopeLimit { .. }),
+    ));
+    prepared(&base);
+}
+
+#[test]
+fn quoted_source_macro_ir_vm_exhaustion_has_no_successor_and_clean_retry_works() {
+    let definition = definition(Syntax::node(name("pair"), vec![variable(), variable()]));
+    let compiled = prepared(&definition);
+    let (input, source, context, state) = invocation();
+    let mut limits = MacroLimits::default();
+    limits.vm.max_steps = 1;
+    let stopped = compiled.execute(&input, &source, &context, &state, limits, None);
+    assert!(
+        matches!(stopped.outcome, Outcome::Inconclusive(_)),
+        "{stopped:?}"
+    );
+    let retry = compiled.execute(
+        &input,
+        &source,
+        &context,
+        &state,
+        MacroLimits::default(),
+        None,
+    );
+    assert!(
+        matches!(&retry.outcome,
+        Outcome::Complete(Ok(MacroResult::Expanded { state: actual, .. })) if actual == &state),
+        "{retry:?}"
+    );
+}

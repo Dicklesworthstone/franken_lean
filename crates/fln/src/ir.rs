@@ -36,6 +36,7 @@ use fln_olean::write::source::CompilerData;
 mod constructor_flow;
 mod native_scalars;
 mod recursive_signatures;
+pub(crate) mod source_macros;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CompileLimits {

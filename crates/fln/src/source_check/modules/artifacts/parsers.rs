@@ -9,6 +9,7 @@ use crate::source_check::grammar::ArtifactCategory;
 use fln_core::name::LeafView;
 use fln_olean::ir::IrDecl;
 use fln_olean::source_extensions::ParserAttributeEntry;
+use fln_olean::source_extensions::macros::MacroEntry;
 use fln_olean::source_extensions::parsers::{LeadingIdentBehavior, ParserEntry, ParserEntryKind};
 use fln_parse::extensions::{Descr, IdentBehavior, NativeSyntaxModule, SyntaxDecl};
 
@@ -17,6 +18,7 @@ const MAX_DEPTH: usize = 64;
 pub(super) struct ParserArtifacts {
     entries: Vec<ParserEntry>,
     attributes: Vec<ParserAttributeEntry>,
+    macros: Vec<MacroEntry>,
     meta: Vec<Name>,
     signatures: Vec<CompilerSignature>,
     declarations: Vec<IrDecl>,
@@ -29,6 +31,7 @@ impl ParserArtifacts {
         metadata
             .parser_attributes
             .extend(self.attributes.iter().cloned());
+        metadata.macros.extend(self.macros.iter().cloned());
         metadata.meta.extend(self.meta.iter().cloned());
         if private {
             metadata.decl_meta.extend(self.meta.iter().cloned());
@@ -94,8 +97,21 @@ pub(super) fn capture(
         meter.work(1)?;
         producers.insert(category.declaration.clone());
     }
-    reject_executable_overrides(name, checked, &producers, meter)?;
-    let declarations = if data.own.declarations.is_empty() && data.own_categories.is_empty() {
+    for definition in &data.own_macros {
+        meter.work(1)?;
+        producers.insert(definition.declaration.clone());
+    }
+    reject_executable_overrides(
+        name,
+        checked,
+        &producers,
+        !data.own_macros.is_empty(),
+        data.own_macros
+            .iter()
+            .any(|definition| definition.uses_scalar_coercions),
+        meter,
+    )?;
+    let mut declarations = if data.own.declarations.is_empty() && data.own_categories.is_empty() {
         Vec::new()
     } else {
         let defaults = crate::source_check::grammar::ParserIrLimits::default();
@@ -119,6 +135,49 @@ pub(super) fn capture(
         meter.bytes(compiled.bytes)?;
         compiled.declarations
     };
+    let mut macros = Vec::new();
+    for definition in &data.own_macros {
+        let defaults = crate::source_check::grammar::MacroDeclarationLimits::default();
+        let usage = crate::source_check::grammar::validate_source_macro(
+            definition,
+            private,
+            public,
+            crate::source_check::grammar::MacroDeclarationLimits {
+                max_nodes: defaults
+                    .max_nodes
+                    .min(meter.limits.max_work.saturating_sub(meter.work)),
+                max_bytes: defaults
+                    .max_bytes
+                    .min(meter.limits.max_extension_bytes.saturating_sub(meter.bytes)),
+                ..defaults
+            },
+        )
+        .map_err(|cause| error(name, cause))?;
+        meter.work(usage.work)?;
+        meter.bytes(usage.bytes)?;
+        let defaults = crate::ir::source_macros::Limits::default();
+        let compiled = crate::ir::source_macros::compile(
+            definition,
+            crate::ir::source_macros::Limits {
+                max_nodes: defaults
+                    .max_nodes
+                    .min(meter.limits.max_work.saturating_sub(meter.work)),
+                max_bytes: defaults
+                    .max_bytes
+                    .min(meter.limits.max_extension_bytes.saturating_sub(meter.bytes)),
+                ..defaults
+            },
+        )
+        .map_err(|cause| error(name, cause))?;
+        meter.work(compiled.work)?;
+        meter.bytes(compiled.bytes)?;
+        declarations.extend(compiled.module.decls);
+        macros.push(MacroEntry {
+            key: definition.key.clone(),
+            declaration: definition.declaration.clone(),
+            scope: definition.scope.clone(),
+        });
+    }
     let mut meta: Vec<_> = data
         .own
         .declarations
@@ -129,6 +188,11 @@ pub(super) fn capture(
                 .iter()
                 .map(|category| category.declaration.clone()),
         )
+        .chain(
+            data.own_macros
+                .iter()
+                .map(|definition| definition.declaration.clone()),
+        )
         .collect();
     meta.sort_by(Name::quick_cmp);
     let signatures = declarations
@@ -138,6 +202,7 @@ pub(super) fn capture(
     Ok(ParserArtifacts {
         entries,
         attributes,
+        macros,
         meta,
         signatures,
         declarations,
@@ -246,6 +311,8 @@ fn reject_executable_overrides(
     module: &Name,
     checked: &Engine,
     producers: &BTreeSet<Name>,
+    has_macros: bool,
+    has_scalar_coercions: bool,
     meter: &mut Meter,
 ) -> Result<(), SourceModuleCheckError> {
     if producers.is_empty() {
@@ -277,6 +344,24 @@ fn reject_executable_overrides(
         .map_or(checked.runtime_initializers.as_ref(), |runtime| {
             runtime.runtime_initializers.as_ref()
         });
+    if has_macros {
+        let work = crate::source_check::grammar::validate_source_macro_model(
+            environment,
+            runtime_initializers,
+            meter.limits.max_work.saturating_sub(meter.work),
+        )
+        .map_err(|cause| error(module, cause))?;
+        meter.work(work)?;
+    }
+    if has_scalar_coercions {
+        let work = crate::source_check::grammar::validate_source_macro_coercions_model(
+            environment,
+            runtime_initializers,
+            meter.limits.max_work.saturating_sub(meter.work),
+        )
+        .map_err(|cause| error(module, cause))?;
+        meter.work(work)?;
+    }
     let (work, bytes) = crate::imported_parsers::check_parser_code_dependencies(
         environment,
         module,
@@ -656,5 +741,7 @@ fn registrations(
 mod alias_source_tests;
 #[cfg(test)]
 mod category_source_tests;
+#[cfg(test)]
+mod macro_source_tests;
 #[cfg(test)]
 mod tests;

@@ -120,6 +120,7 @@ pub(super) fn encode(
         return if metadata.classes.is_empty()
             && metadata.parsers.is_empty()
             && metadata.parser_attributes.is_empty()
+            && metadata.macros.is_empty()
             && metadata.meta.is_empty()
             && metadata.decl_meta.is_empty()
             && metadata.original_const_kinds.is_empty()

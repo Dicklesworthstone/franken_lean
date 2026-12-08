@@ -24,6 +24,8 @@ pub(in crate::source_check) struct ArtifactCategory {
 #[derive(Debug, Default)]
 pub(in crate::source_check) struct ArtifactParserData {
     pub own: NativeSyntaxModule,
+    /// Exact checked MacroM producers, separately keyed from pure parser data.
+    pub own_macros: Vec<super::super::SourceMacroDefinition>,
     /// Category commands in source order, identified by their checked quotation
     /// parser's position among the owned declarations. Journal category rows
     /// alone are sorted by name and cannot establish that chronology.
@@ -81,6 +83,27 @@ impl Meter {
             .ok_or_else(|| limit("source parser artifact bytes", self.max_bytes))?;
         // Meter every input byte before invoking the lossless structural codec.
         self.charge(size.saturating_add(1))
+    }
+
+    fn macro_limits(&self) -> super::super::MacroDeclarationLimits {
+        super::super::MacroDeclarationLimits {
+            max_nodes: self.max_work.saturating_sub(self.work),
+            max_depth: 64,
+            max_bytes: self.max_bytes.saturating_sub(self.bytes),
+        }
+    }
+
+    fn macro_usage(
+        &mut self,
+        usage: super::super::macros::Usage,
+    ) -> Result<(), EngineExecutionError> {
+        self.charge(usage.work)?;
+        self.bytes = self
+            .bytes
+            .checked_add(usage.bytes)
+            .filter(|bytes| *bytes <= self.max_bytes)
+            .ok_or_else(|| limit("source macro artifact bytes", self.max_bytes))?;
+        Ok(())
     }
 
     fn structural_name(&mut self, name: &Name) -> Result<(), EngineExecutionError> {
@@ -200,6 +223,7 @@ enum Row {
         category: Name,
         behavior: IdentBehavior,
     },
+    Macro(super::super::SourceMacroDefinition),
     Other,
 }
 
@@ -284,6 +308,15 @@ fn row(payload: &[u8], meter: &mut Meter) -> Result<Row, EngineExecutionError> {
             return Err(malformed());
         }
         return Ok(Row::Usage { module, complete });
+    }
+    if trees.header.kind() == Some(&Name::str(name(), "moduleMacro")) {
+        if !source.is_empty() {
+            return Err(malformed());
+        }
+        let definition = decode_macro(&trees.header)?;
+        let usage = super::super::macros::validate_shape(&definition, meter.macro_limits())?;
+        meter.macro_usage(usage)?;
+        return Ok(Row::Macro(definition));
     }
     let module = trees.header.kind() == Some(&Name::str(name(), "moduleParser"));
     if module || trees.header.kind() == Some(&Name::str(name(), "declaration")) {
@@ -571,6 +604,9 @@ pub(in crate::source_check) fn supports_artifact_journal<'a>(
     let mut owner = None;
     let mut own = NativeSyntaxModule::default();
     let mut categories = Categories::default();
+    let mut parser_owners = BTreeMap::new();
+    let mut names = BTreeSet::new();
+    let mut macro_keys = BTreeSet::new();
     for (index, payload) in entries.into_iter().enumerate() {
         if index >= MAX_ROWS {
             return Err(limit("native grammar journal entries", MAX_ROWS));
@@ -603,7 +639,20 @@ pub(in crate::source_check) fn supports_artifact_journal<'a>(
                 meter.description(&declaration)?;
                 categories.quotation(&declaration)?;
                 owner = Some(declaration.module.clone());
+                if !names.insert(declaration.decl.clone()) {
+                    return Ok(false);
+                }
+                parser_owners.insert(declaration.decl.clone(), declaration.module.clone());
                 own.declarations.push(Arc::new(declaration));
+            }
+            Row::Macro(definition) if complete => {
+                if parser_owners.get(&definition.key) != Some(&definition.module)
+                    || owner.as_ref() != Some(&definition.module)
+                    || !names.insert(definition.declaration)
+                    || !macro_keys.insert(definition.key)
+                {
+                    return Ok(false);
+                }
             }
             _ => return Ok(false),
         }
@@ -669,6 +718,8 @@ pub(in crate::source_check) fn artifact_export(
     let mut complete = false;
     let mut categories = Categories::default();
     let mut journal_owner: Option<Name> = None;
+    let mut parser_owners = BTreeMap::new();
+    let mut macro_keys = BTreeSet::new();
     for (index, entry) in state.entries().enumerate() {
         let imported = index < base_len;
         if index == base_len {
@@ -761,12 +812,53 @@ pub(in crate::source_check) fn artifact_export(
                 if !result.all_meta_names.insert(declaration.decl.clone()) {
                     return Err(unsupported("duplicate source parser artifact declarations"));
                 }
+                parser_owners.insert(declaration.decl.clone(), declaration.module.clone());
                 if imported {
                     result
                         .imported_descriptions
                         .insert(declaration.decl.clone(), declaration);
                 } else {
                     result.own.declarations.push(Arc::new(declaration));
+                }
+            }
+            Row::Macro(definition) => {
+                if !module_phase
+                    || journal_owner.as_ref() != Some(&definition.module)
+                    || parser_owners.get(&definition.key) != Some(&definition.module)
+                    || !macro_keys.insert(definition.key.clone())
+                    || (!imported && (!complete || &definition.module != module))
+                {
+                    return Err(unsupported(
+                        "a source macro artifact without its earlier owned parser journal",
+                    ));
+                }
+                if imported {
+                    let usage = super::super::macros::validate_imported(
+                        &definition,
+                        base,
+                        meter.macro_limits(),
+                    )?;
+                    meter.macro_usage(usage)?;
+                    let usage = super::super::macros::validate_imported(
+                        &definition,
+                        private,
+                        meter.macro_limits(),
+                    )?;
+                    meter.macro_usage(usage)?;
+                } else {
+                    let usage = super::super::validate_source_macro(
+                        &definition,
+                        private,
+                        public,
+                        meter.macro_limits(),
+                    )?;
+                    meter.macro_usage(usage)?;
+                }
+                if !result.all_meta_names.insert(definition.declaration.clone()) {
+                    return Err(unsupported("duplicate source macro artifact declarations"));
+                }
+                if !imported {
+                    result.own_macros.push(definition);
                 }
             }
             Row::Parser { .. } | Row::Other if imported => {}
@@ -781,6 +873,14 @@ pub(in crate::source_check) fn artifact_export(
     // This binds every owned description to the independently checked logical
     // body and public signature, including public visibility of alias targets.
     super::super::export::validate_module_parsers(private, public, &result.own)?;
+    if !result.own_macros.is_empty() {
+        let usage = super::super::macros::validate_contracts(
+            base,
+            private,
+            meter.max_work.saturating_sub(meter.work),
+        )?;
+        meter.charge(usage)?;
+    }
     result.work = meter.work;
     result.bytes = meter.bytes;
     Ok(result)

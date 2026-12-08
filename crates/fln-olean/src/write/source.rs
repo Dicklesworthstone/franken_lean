@@ -5,6 +5,7 @@
 //! arrays and records share the module's object and byte budgets.
 use super::*;
 use crate::source_extension_format as layout;
+use crate::source_extensions::macros::MacroEntry;
 use crate::source_extensions::parsers::{LeadingIdentBehavior, ParserEntry, ParserEntryKind};
 use crate::source_extensions::{
     AliasEntry, ClassEntry, CoeEntry, DefaultEntry, DeprecationEntry, DiscrTreeKey,
@@ -25,6 +26,7 @@ mod grammar;
 mod grind;
 mod inlining;
 mod instances;
+mod macros;
 mod namespaces;
 mod original_const_kinds;
 mod projections;
@@ -45,6 +47,9 @@ pub struct SourceMetadata {
     /// Explicit chronological parser attribute builder registrations. A category
     /// row alone does not imply one. These records install no native handlers.
     pub parser_attributes: Vec<ParserAttributeEntry>,
+    /// Chronological global/scoped macro registrations. These name separately
+    /// checked executable declarations; the journal itself grants no authority.
+    pub macros: Vec<MacroEntry>,
     /// Owned declaration-level `meta` annotations, sorted by Name.quickLt.
     /// These do not grant code authority or supply an implementation.
     pub meta: Vec<Name>,
@@ -214,6 +219,9 @@ impl Encoder {
         }
         if !metadata.parser_attributes.is_empty() {
             blocks.push(self.parser_attribute_block(&metadata.parser_attributes)?);
+        }
+        if !metadata.macros.is_empty() {
+            blocks.push(self.macro_block(&metadata.macros)?);
         }
         if !metadata.meta.is_empty() {
             blocks.push(self.tagged_names_block_named(

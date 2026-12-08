@@ -1,0 +1,746 @@
+//! Checked logical producers for exported scalar quotation macros.
+//!
+//! The source journal retains the complete program, not merely a same-typed
+//! declaration name. Both admission and artifact capture reconstruct this
+//! ordinary `Lean.Macro` definition. Its companion IR is another compilation
+//! of the same bounded program, using the pin's Syntax and MacroM layouts.
+
+use crate::{EngineExecutionError, Environment};
+use fln_core::expr::{BinderInfo, Expr, Literal, NatLit};
+use fln_core::level::Level;
+use fln_core::name::{LeafView, Name};
+use fln_env::constants::{
+    ConstantInfo, ConstantVal, DefinitionSafety, DefinitionVal, ReducibilityHints,
+};
+use fln_hash::canon::Canonical;
+use fln_kernel::Declaration;
+use fln_parse::extensions::NotationRule;
+use fln_syntax::source::SourceText;
+use fln_syntax::tree::{Preresolved, Syntax};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+mod contracts;
+mod model;
+pub(crate) use model::validate as validate_model;
+pub(crate) use model::validate_coercions as validate_coercion_model;
+mod selection;
+pub(super) use selection::validate as validate_selection;
+mod coercions;
+pub(super) use coercions::validate as validate_coercions;
+
+pub(super) fn validate_contracts(
+    base: &Environment,
+    current: &Environment,
+    max_work: usize,
+) -> Result<usize, EngineExecutionError> {
+    contracts::validate(base, current, max_work)
+}
+
+/// Exact source ownership and the normalized quotation program. This is data,
+/// never an admission token. Callers must bind it to independently checked
+/// implementations and public interfaces before publishing executable code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SourceMacroDefinition {
+    pub module: Name,
+    pub declaration: Name,
+    pub key: Name,
+    pub scope: Option<Name>,
+    /// The source compiler proved selected TSyntax conversions before erasing
+    /// them. Their separate pinned execution model remains a publish gate.
+    pub uses_scalar_coercions: bool,
+    pub rule: Arc<NotationRule>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    pub max_nodes: usize,
+    pub max_depth: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        let parser = super::declarations::Limits::default();
+        Self {
+            max_nodes: parser.max_nodes,
+            max_depth: parser.max_depth.min(64),
+            max_bytes: parser.max_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Usage {
+    pub work: usize,
+    pub bytes: usize,
+}
+
+fn unsupported(feature: &'static str) -> EngineExecutionError {
+    EngineExecutionError::NotImplemented { feature }
+}
+
+fn limit(resource: &'static str, limit: usize) -> EngineExecutionError {
+    EngineExecutionError::SourceScopeLimit { resource, limit }
+}
+
+fn name(text: &str) -> Name {
+    Name::from_components(text.split('.'))
+}
+
+/// Both logical construction and its dedicated IR lowering depend on these
+/// imported operations. Generated compiler names retain their logical owner
+/// here as well, so an absent `_redArg` header cannot hide a source override.
+pub(crate) fn dependencies() -> BTreeSet<Name> {
+    [
+        "Lean.Macro",
+        "Lean.MacroM",
+        "Lean.Macro.Context",
+        "Lean.Macro.State",
+        "Lean.Macro.Exception",
+        "Lean.Macro.Exception.unsupportedSyntax",
+        "Lean.Macro.Context.ref",
+        "Lean.Macro.Context.quotContext",
+        "Lean.Macro.Context.currMacroScope",
+        "Lean.Macro.throwUnsupported",
+        "Lean.Macro.throwUnsupported._redArg",
+        "Lean.Syntax",
+        "Lean.Syntax.node",
+        "Lean.Syntax.atom",
+        "Lean.Syntax.ident",
+        "Lean.Syntax.getArg",
+        "Lean.Syntax.isOfKind",
+        "Lean.Syntax.Preresolved",
+        "Lean.Syntax.Preresolved.namespace",
+        "Lean.Syntax.Preresolved.decl",
+        "Lean.SourceInfo.fromRef",
+        "Lean.addMacroScope",
+        "Lean.Name.anonymous",
+        "Lean.Name.str",
+        "Lean.Name.num",
+        "Lean.Name.str._override",
+        "Lean.Name.num._override",
+        "EStateM.Result",
+        "EStateM.Result.ok",
+        "EStateM.Result.error",
+        "List.nil",
+        "List.cons",
+        "Array.mk",
+        "Array.emptyWithCapacity",
+        "Array.push",
+        "String",
+        "String.Pos.Raw.mk",
+        "Substring.Raw.mk",
+        "Bool",
+        "Bool.false",
+        "Bool.rec",
+    ]
+    .into_iter()
+    .map(name)
+    .collect()
+}
+
+fn measure_name(
+    value: &Name,
+    usage: &mut Usage,
+    limits: Limits,
+) -> Result<(), EngineExecutionError> {
+    let mut current = value.clone();
+    let mut depth = 0usize;
+    while !current.is_anonymous() {
+        if depth >= limits.max_depth.min(64) || current.component_overflowed() {
+            return Err(limit(
+                "source macro template name depth",
+                limits.max_depth.min(64),
+            ));
+        }
+        usage.work = usage
+            .work
+            .checked_add(1)
+            .filter(|work| *work <= limits.max_nodes)
+            .ok_or_else(|| limit("source macro template work", limits.max_nodes))?;
+        let bytes = match current.leaf_view() {
+            LeafView::Str(text) => text.len(),
+            LeafView::Num(_) => 8,
+            LeafView::Anonymous => 0,
+        };
+        usage.bytes = usage
+            .bytes
+            .checked_add(bytes)
+            .filter(|bytes| *bytes <= limits.max_bytes)
+            .ok_or_else(|| limit("source macro template bytes", limits.max_bytes))?;
+        current = current.parent();
+        depth += 1;
+    }
+    Ok(())
+}
+
+/// The supported producer has no pattern program or splice interpreter hidden
+/// behind its declaration. More complicated templates retain their existing
+/// local source path and do not acquire a physical export by passing this test.
+pub(crate) fn validate_shape(
+    definition: &SourceMacroDefinition,
+    limits: Limits,
+) -> Result<Usage, EngineExecutionError> {
+    if definition.module.is_anonymous()
+        || definition.declaration.is_anonymous()
+        || definition.key.is_anonymous()
+        || definition.key == name("null")
+        || definition.scope.as_ref().is_some_and(Name::is_anonymous)
+        || definition.rule.pattern.is_some()
+        || !definition.rule.starts_registration
+        || !definition.rule.fallbacks.is_empty()
+        || definition.rule.source.is_none()
+    {
+        return Err(unsupported(
+            "an exported macro without a complete scalar quotation program",
+        ));
+    }
+    let mut usage = Usage { work: 1, bytes: 0 };
+    for value in [&definition.module, &definition.declaration, &definition.key]
+        .into_iter()
+        .chain(definition.scope.iter())
+    {
+        measure_name(value, &mut usage, limits)?;
+    }
+    let mut seen = BTreeSet::new();
+    let mut paths = BTreeSet::new();
+    for (path, variable) in &definition.rule.variables {
+        measure_name(variable, &mut usage, limits)?;
+        usage.work = usage
+            .work
+            .checked_add(1)
+            .filter(|work| *work <= limits.max_nodes)
+            .ok_or_else(|| limit("source macro template work", limits.max_nodes))?;
+        if path.len() != 1
+            || variable.is_anonymous()
+            || !seen.insert(variable)
+            || !paths.insert(path)
+        {
+            return Err(unsupported(
+                "an exported macro with non-scalar or repeated capture names",
+            ));
+        }
+    }
+    let source = definition
+        .rule
+        .source
+        .as_deref()
+        .expect("source checked above");
+    let source = SourceText::from_utf8(source)
+        .map_err(|_| unsupported("an exported macro with invalid quotation source"))?;
+    usage.bytes = usage
+        .bytes
+        .checked_add(source.len_bytes())
+        .filter(|bytes| *bytes <= limits.max_bytes)
+        .ok_or_else(|| limit("source macro template bytes", limits.max_bytes))?;
+    let mut work = usage.work;
+    let mut bytes = usage.bytes;
+    let mut pending = vec![(&definition.rule.rhs, 0usize)];
+    while let Some((syntax, depth)) = pending.pop() {
+        work = work
+            .checked_add(1)
+            .filter(|work| *work <= limits.max_nodes)
+            .ok_or_else(|| limit("source macro template work", limits.max_nodes))?;
+        if depth >= limits.max_depth.min(64) {
+            return Err(limit(
+                "source macro template depth",
+                limits.max_depth.min(64),
+            ));
+        }
+        match syntax {
+            Syntax::Missing if definition.rule.throws_unsupported => {}
+            Syntax::Missing => return Err(unsupported("missing syntax in an exported quotation")),
+            Syntax::Node { kind, args, .. } => {
+                if kind.to_display_string().contains("antiquot") {
+                    return Err(unsupported(
+                        "repetition or escaped antiquotation in an exported macro",
+                    ));
+                }
+                bytes = bytes.saturating_add(kind.to_canonical_bytes().len());
+                work = work.saturating_add(args.len());
+                if args.len() >= limits.max_depth.min(64) {
+                    return Err(limit(
+                        "source macro quotation node arguments",
+                        limits.max_depth.min(64),
+                    ));
+                }
+                pending.extend(args.iter().map(|child| (child, depth + 1)));
+            }
+            Syntax::Atom { val, .. } => bytes = bytes.saturating_add(val.len()),
+            Syntax::Ident {
+                raw_val,
+                val,
+                preresolved,
+                ..
+            } => {
+                if seen.contains(val) {
+                    continue;
+                }
+                if raw_val.text(&source).is_none() {
+                    return Err(unsupported(
+                        "an exported quotation identifier with an invalid substring",
+                    ));
+                }
+                bytes = bytes
+                    .saturating_add(raw_val.backing(&source).len())
+                    .saturating_add(val.to_canonical_bytes().len());
+                if preresolved.len() >= limits.max_depth.min(64) {
+                    return Err(limit(
+                        "source macro quotation pre-resolution",
+                        limits.max_depth.min(64),
+                    ));
+                }
+                for target in preresolved {
+                    work = work.saturating_add(1);
+                    match target {
+                        Preresolved::Namespace { ns } => {
+                            bytes = bytes.saturating_add(ns.to_canonical_bytes().len());
+                        }
+                        Preresolved::Decl { name, fields } => {
+                            bytes = bytes.saturating_add(name.to_canonical_bytes().len());
+                            if fields.len() >= limits.max_depth.min(64) {
+                                return Err(limit(
+                                    "source macro quotation fields",
+                                    limits.max_depth.min(64),
+                                ));
+                            }
+                            for field in fields {
+                                bytes = bytes.saturating_add(field.len());
+                            }
+                            work = work.saturating_add(fields.len());
+                        }
+                    }
+                }
+            }
+        }
+        if work > limits.max_nodes {
+            return Err(limit("source macro template work", limits.max_nodes));
+        }
+        if bytes > limits.max_bytes {
+            return Err(limit("source macro template bytes", limits.max_bytes));
+        }
+    }
+    if bytes > limits.max_bytes {
+        return Err(limit("source macro template bytes", limits.max_bytes));
+    }
+    Ok(Usage { work, bytes })
+}
+
+/// AuxDef.elabAuxDef starts a fresh DeclNameGenerator at index one. Generated
+/// macro declarations remain public even when their implementation is hidden.
+pub(super) fn declaration_name(
+    module: &Name,
+    key: &Name,
+    namespace: &Name,
+    mut occupied: impl FnMut(&Name) -> bool,
+) -> Result<Name, EngineExecutionError> {
+    let suggestion = name("_aux")
+        .append_core(module)
+        .append_core(&name("_"))
+        .append_core(&name("macroRules"))
+        .append_core(&key.erase_macro_scopes());
+    let mut components = Vec::new();
+    let mut current = suggestion;
+    while !current.is_anonymous() {
+        if components.len() >= 4096 || current.component_overflowed() {
+            return Err(limit("source macro declaration name components", 4096));
+        }
+        components.push(match current.leaf_view() {
+            LeafView::Str(value) => value.to_owned(),
+            LeafView::Num(value) => value.to_string(),
+            LeafView::Anonymous => unreachable!("nonanonymous component"),
+        });
+        current = current.parent();
+    }
+    components.reverse();
+    let base = components.join("_");
+    if base.len() > 64 * 1024 {
+        return Err(limit("source macro declaration name bytes", 64 * 1024));
+    }
+    for index in 1..=4096 {
+        let candidate = Name::str(namespace.clone(), format!("{base}_{index}"));
+        if !occupied(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(limit("source macro declaration name search", 4096))
+}
+
+pub(crate) fn generate(
+    definition: &SourceMacroDefinition,
+    environment: &Environment,
+    limits: Limits,
+) -> Result<Declaration, EngineExecutionError> {
+    if environment.contains(&definition.declaration) {
+        return Err(unsupported(
+            "an exported macro declaration name is already occupied",
+        ));
+    }
+    logical_definition(definition, environment, limits).map(|(value, _)| Declaration::Defn(value))
+}
+
+/// Bind the exact body first, then its independently admitted public interface.
+/// The measured construction work is returned for the artifact graph's meter.
+pub(crate) fn validate_admitted(
+    definition: &SourceMacroDefinition,
+    private: &Environment,
+    public: Option<&Environment>,
+    limits: Limits,
+) -> Result<Usage, EngineExecutionError> {
+    let (expected, usage) = logical_definition(definition, private, limits)?;
+    if !matches!(private.find(&definition.declaration), Some(ConstantInfo::Defn(actual)) if *actual == expected)
+    {
+        return Err(unsupported(
+            "an exported macro without its exact checked logical implementation",
+        ));
+    }
+    if let Some(public) = public {
+        let valid = match public.find(&definition.declaration) {
+            Some(ConstantInfo::Axiom(actual)) => !actual.is_unsafe && actual.base == expected.base,
+            Some(ConstantInfo::Defn(actual)) => *actual == expected,
+            _ => false,
+        };
+        if !valid {
+            return Err(unsupported(
+                "an exported macro without its independently checked public interface",
+            ));
+        }
+    }
+    Ok(usage)
+}
+
+/// Native source journals carry the checked producer's full program. An
+/// imported public signature must match its reconstructed header; a visible
+/// definition additionally has to retain the exact implementation.
+pub(super) fn validate_imported(
+    definition: &SourceMacroDefinition,
+    environment: &Environment,
+    limits: Limits,
+) -> Result<Usage, EngineExecutionError> {
+    let (expected, usage) = logical_definition(definition, environment, limits)?;
+    let valid = match environment.find(&definition.declaration) {
+        Some(ConstantInfo::Axiom(actual)) => !actual.is_unsafe && actual.base == expected.base,
+        Some(ConstantInfo::Defn(actual)) => *actual == expected,
+        _ => false,
+    };
+    if !valid {
+        return Err(unsupported(
+            "a source macro journal differs from its checked producer",
+        ));
+    }
+    Ok(usage)
+}
+
+fn logical_definition(
+    definition: &SourceMacroDefinition,
+    environment: &Environment,
+    limits: Limits,
+) -> Result<(DefinitionVal, Usage), EngineExecutionError> {
+    let usage = validate_shape(definition, limits)?;
+    crate::imported_parsers::check_local_grammar_prerequisites(environment)?;
+    let source =
+        SourceText::from_utf8(definition.rule.source.as_deref().expect("validated source"))
+            .map_err(|_| unsupported("an exported macro with invalid quotation source"))?;
+    let mut builder = Builder {
+        environment,
+        limits,
+        usage,
+        max_height: 0,
+    };
+    let syntax_type = builder.constant("Lean.Syntax", &[])?;
+    let context_type = builder.constant("Lean.Macro.Context", &[])?;
+    let state_type = builder.constant("Lean.Macro.State", &[])?;
+    let exception_type = builder.constant("Lean.Macro.Exception", &[])?;
+    let input = Expr::bvar(2).expect("fixed binder index");
+    let context = Expr::bvar(1).expect("fixed binder index");
+    let state = Expr::bvar(0).expect("fixed binder index");
+    let ref_ = builder.app("Lean.Macro.Context.ref", &[], [context.clone()])?;
+    let no = builder.constant("Bool.false", &[])?;
+    let info = builder.app("Lean.SourceInfo.fromRef", &[], [ref_, no])?;
+    let quotation = builder.app("Lean.Macro.Context.quotContext", &[], [context.clone()])?;
+    let scope = builder.app("Lean.Macro.Context.currMacroScope", &[], [context])?;
+    let unsupported_exception = builder.constant("Lean.Macro.Exception.unsupportedSyntax", &[])?;
+    let result_type = builder.app(
+        "EStateM.Result",
+        &[Level::zero()],
+        [
+            exception_type.clone(),
+            state_type.clone(),
+            syntax_type.clone(),
+        ],
+    )?;
+    let failure = builder.app(
+        "EStateM.Result.error",
+        &[Level::zero()],
+        [
+            exception_type.clone(),
+            state_type.clone(),
+            syntax_type.clone(),
+            unsupported_exception,
+            state.clone(),
+        ],
+    )?;
+    let body = if definition.rule.throws_unsupported {
+        failure
+    } else {
+        let output = builder.syntax(
+            &definition.rule.rhs,
+            &definition.rule.variables,
+            &source,
+            &input,
+            &info,
+            &quotation,
+            &scope,
+            0,
+        )?;
+        let success = builder.app(
+            "EStateM.Result.ok",
+            &[Level::zero()],
+            [
+                exception_type,
+                state_type.clone(),
+                syntax_type.clone(),
+                output,
+                state,
+            ],
+        )?;
+        let key = builder.quoted_name(&definition.key)?;
+        let guard = builder.app("Lean.Syntax.isOfKind", &[], [input, key])?;
+        let boolean = builder.constant("Bool", &[])?;
+        let motive = Expr::lam(Name::anonymous(), boolean, result_type, BinderInfo::Default);
+        builder.app(
+            "Bool.rec",
+            &[Level::one()],
+            [motive, failure, success, guard],
+        )?
+    };
+    let value = Expr::lam(
+        name("stx"),
+        syntax_type,
+        Expr::lam(
+            name("context"),
+            context_type,
+            Expr::lam(name("state"), state_type, body, BinderInfo::Default),
+            BinderInfo::Default,
+        ),
+        BinderInfo::Default,
+    );
+    let type_ = builder.constant("Lean.Macro", &[])?;
+    let result = DefinitionVal {
+        base: ConstantVal {
+            name: definition.declaration.clone(),
+            level_params: Vec::new(),
+            type_,
+        },
+        value,
+        hints: ReducibilityHints::Regular(builder.max_height.saturating_add(1)),
+        safety: DefinitionSafety::Safe,
+        all: vec![definition.declaration.clone()],
+    };
+    Ok((result, builder.usage))
+}
+
+struct Builder<'a> {
+    environment: &'a Environment,
+    limits: Limits,
+    usage: Usage,
+    max_height: u32,
+}
+
+impl Builder<'_> {
+    fn work(&mut self, amount: usize) -> Result<(), EngineExecutionError> {
+        self.usage.work = self
+            .usage
+            .work
+            .checked_add(amount)
+            .filter(|work| *work <= self.limits.max_nodes)
+            .ok_or_else(|| limit("source macro declaration work", self.limits.max_nodes))?;
+        Ok(())
+    }
+
+    fn bytes(&mut self, amount: usize) -> Result<(), EngineExecutionError> {
+        self.usage.bytes = self
+            .usage
+            .bytes
+            .checked_add(amount)
+            .filter(|bytes| *bytes <= self.limits.max_bytes)
+            .ok_or_else(|| limit("source macro declaration bytes", self.limits.max_bytes))?;
+        Ok(())
+    }
+
+    fn constant(&mut self, spelling: &str, levels: &[Level]) -> Result<Expr, EngineExecutionError> {
+        self.work(1)?;
+        self.bytes(spelling.len())?;
+        let name = name(spelling);
+        if let Some(ConstantInfo::Defn(definition)) = self.environment.find(&name) {
+            self.max_height = self.max_height.max(definition.hints.height());
+        }
+        Ok(Expr::const_(name, levels.to_vec()))
+    }
+
+    fn app<const N: usize>(
+        &mut self,
+        spelling: &str,
+        levels: &[Level],
+        arguments: [Expr; N],
+    ) -> Result<Expr, EngineExecutionError> {
+        let mut result = self.constant(spelling, levels)?;
+        self.work(N)?;
+        for argument in arguments {
+            result = Expr::app(result, argument);
+        }
+        Ok(result)
+    }
+
+    fn natural(&mut self, value: usize) -> Result<Expr, EngineExecutionError> {
+        self.work(1)?;
+        let value = u64::try_from(value)
+            .map_err(|_| unsupported("an unrepresentable macro capture index"))?;
+        Ok(Expr::lit(Literal::Nat(NatLit::from_u64(value))))
+    }
+
+    fn string(&mut self, text: &str) -> Result<Expr, EngineExecutionError> {
+        self.work(1)?;
+        self.bytes(text.len())?;
+        Ok(Expr::lit(Literal::Str(text.to_owned())))
+    }
+
+    fn quoted_name(&mut self, value: &Name) -> Result<Expr, EngineExecutionError> {
+        let mut components = Vec::new();
+        let mut current = value.clone();
+        while !current.is_anonymous() {
+            self.work(1)?;
+            if components.len() >= self.limits.max_depth.min(64) || current.component_overflowed() {
+                return Err(limit(
+                    "source macro name depth",
+                    self.limits.max_depth.min(64),
+                ));
+            }
+            components.push(current.clone());
+            current = current.parent();
+        }
+        let mut result = self.constant("Lean.Name.anonymous", &[])?;
+        for component in components.into_iter().rev() {
+            result = match component.leaf_view() {
+                LeafView::Str(text) => {
+                    let text = self.string(text)?;
+                    self.app("Lean.Name.str", &[], [result, text])?
+                }
+                LeafView::Num(number) => {
+                    self.work(1)?;
+                    let number = Expr::lit(Literal::Nat(NatLit::from_u64(number)));
+                    self.app("Lean.Name.num", &[], [result, number])?
+                }
+                LeafView::Anonymous => unreachable!("nonanonymous component"),
+            };
+        }
+        Ok(result)
+    }
+
+    fn list(&mut self, type_: Expr, values: Vec<Expr>) -> Result<Expr, EngineExecutionError> {
+        let mut list = self.app("List.nil", &[Level::zero()], [type_.clone()])?;
+        for value in values.into_iter().rev() {
+            list = self.app("List.cons", &[Level::zero()], [type_.clone(), value, list])?;
+        }
+        Ok(list)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn syntax(
+        &mut self,
+        syntax: &Syntax,
+        variables: &[(Vec<usize>, Name)],
+        source: &SourceText,
+        input: &Expr,
+        info: &Expr,
+        quotation: &Expr,
+        scope: &Expr,
+        depth: usize,
+    ) -> Result<Expr, EngineExecutionError> {
+        self.work(1)?;
+        if depth >= self.limits.max_depth.min(64) {
+            return Err(limit(
+                "source macro declaration depth",
+                self.limits.max_depth.min(64),
+            ));
+        }
+        match syntax {
+            Syntax::Missing => Err(unsupported("missing syntax in an exported quotation")),
+            Syntax::Node { kind, args, .. } => {
+                let mut children = Vec::new();
+                for child in args {
+                    children.push(self.syntax(
+                        child,
+                        variables,
+                        source,
+                        input,
+                        info,
+                        quotation,
+                        scope,
+                        depth + 1,
+                    )?);
+                }
+                let type_ = self.constant("Lean.Syntax", &[])?;
+                let list = self.list(type_.clone(), children)?;
+                let array = self.app("Array.mk", &[Level::zero()], [type_, list])?;
+                let kind = self.quoted_name(kind)?;
+                self.app("Lean.Syntax.node", &[], [info.clone(), kind, array])
+            }
+            Syntax::Atom { val, .. } => {
+                let value = self.string(val)?;
+                self.app("Lean.Syntax.atom", &[], [info.clone(), value])
+            }
+            Syntax::Ident {
+                raw_val,
+                val,
+                preresolved,
+                ..
+            } => {
+                if let Some((path, _)) = variables.iter().find(|(_, variable)| variable == val) {
+                    let index = self.natural(path[0])?;
+                    return self.app("Lean.Syntax.getArg", &[], [input.clone(), index]);
+                }
+                let backing = self.string(raw_val.backing(source))?;
+                let span = raw_val.span();
+                let start = self.natural(span.start().0)?;
+                let stop = self.natural(span.end().0)?;
+                let start = self.app("String.Pos.Raw.mk", &[], [start])?;
+                let stop = self.app("String.Pos.Raw.mk", &[], [stop])?;
+                let raw = self.app("Substring.Raw.mk", &[], [backing, start, stop])?;
+                let value = self.quoted_name(val)?;
+                let value = self.app(
+                    "Lean.addMacroScope",
+                    &[],
+                    [quotation.clone(), value, scope.clone()],
+                )?;
+                let mut resolved = Vec::new();
+                for target in preresolved {
+                    resolved.push(match target {
+                        Preresolved::Namespace { ns } => {
+                            let target = self.quoted_name(ns)?;
+                            self.app("Lean.Syntax.Preresolved.namespace", &[], [target])?
+                        }
+                        Preresolved::Decl { name, fields } => {
+                            let target = self.quoted_name(name)?;
+                            let mut names = Vec::new();
+                            for field in fields {
+                                names.push(self.string(field)?);
+                            }
+                            let string = self.constant("String", &[])?;
+                            let fields = self.list(string, names)?;
+                            self.app("Lean.Syntax.Preresolved.decl", &[], [target, fields])?
+                        }
+                    });
+                }
+                let type_ = self.constant("Lean.Syntax.Preresolved", &[])?;
+                let resolved = self.list(type_, resolved)?;
+                self.app(
+                    "Lean.Syntax.ident",
+                    &[],
+                    [info.clone(), raw, value, resolved],
+                )
+            }
+        }
+    }
+}
