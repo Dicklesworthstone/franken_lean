@@ -29,6 +29,8 @@ pub enum RecordTermError {
     },
     /// `e.i` on a type that is not a one-constructor inductive.
     ProjectionNotStructure,
+    /// A numeric projection would extract data from a proof.
+    ProjectionNonPropFromProp,
 }
 impl std::fmt::Display for RecordTermError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -49,6 +51,9 @@ impl std::fmt::Display for RecordTermError {
             Self::ProjectionIndex { index, fields } => write!(
                 f,
                 "Invalid projection: Index `{index}` is invalid for this structure; it must be between 1 and {fields}"
+            ),
+            Self::ProjectionNonPropFromProp => f.write_str(
+                "Invalid projection: Cannot project a value of non-propositional type from a proof",
             ),
             Self::ProjectionNotStructure => f.write_str(
                 "Invalid projection: Projections extract constructor fields for one-constructor inductive types.",
@@ -1564,10 +1569,23 @@ impl Context {
         let type_ = self
             .projection_type(&name, position, &receiver.value, &target)?
             .ok_or_else(|| error(RecordTermError::ProjectionNotStructure))?;
+        // The pin checks this before exposing a projection to tactics or #check
+        // (Lean.Elab.App.mkProjAndCheck), even if no declaration will be admitted.
+        if self.projection_type_is_prop(&target)? && !self.projection_type_is_prop(&type_)? {
+            return Err(error(RecordTermError::ProjectionNonPropFromProp));
+        }
         Ok(FieldResolution::Value(Typed {
             value: Expr::proj(name, position, receiver.value),
             type_,
         }))
+    }
+
+    fn projection_type_is_prop(&mut self, type_: &Expr) -> Result<bool, NatDefinitionElabError> {
+        let sort = self
+            .known_type(type_)?
+            .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+        let sort = self.whnf(&sort)?;
+        Ok(matches!(sort.node(), ExprNode::Sort { level } if level.normalize_fixpoint().is_zero()))
     }
 
     pub(super) fn record_field(

@@ -992,6 +992,10 @@ def head (p : Link) : Nat := p.1
 def tail (p : Link) : Link := p.2
 theorem head_step (p : Link) : head (Link.step 42 p) = 42 := by rfl
 
+inductive Holds (p : Prop) : Prop where
+  | intro (proof : p)
+theorem recover_proof {p : Prop} (h : Holds p) : p := h.1
+
 structure Registered where
   first : Nat
   second : Nat
@@ -1012,6 +1016,20 @@ fn numeric_inductive_projections_refuse_invalid_positions_and_data_from_proofs()
         .into_complete()
         .unwrap()
         .engine;
+    // A consumer may inspect the elaborated term without attempting kernel
+    // admission. A proof-to-data projection must already fail at that boundary.
+    let parsed = fln_parse::parse_definition(b"def leak (h : Hidden) : Nat := h.1").unwrap();
+    let error = fln_elab::elaborate_definition_in_with_budget(
+        parsed.syntax(),
+        base.environment(),
+        limits().admission.kernel,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Cannot project a value of non-propositional type")
+    );
     for source in [
         "def bad (p : Packet) := p.0",
         "def bad (p : Packet) := p.2",
