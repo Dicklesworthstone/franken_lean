@@ -517,8 +517,11 @@ fn nested_size_of_instances_compute_container_sizes_when_specs_are_disabled() {
     let limits = SourceCheckLimits::new(limits());
     let error = initial
         .check_source_files(&[b"deriving instance SizeOf for Rose"], &options, limits)
-        .expect_err("nested constructor specifications need induction");
-    assert!(error.to_string().contains("genSizeOfSpec false"), "{error}");
+        .expect_err("Children was declared before SizeOf and has no instance or specifications");
+    assert!(
+        error.to_string().contains("checked specifications"),
+        "{error}"
+    );
     let collision = initial
         .check_source_files(
             &[b"def Rose._sizeOf_2 : Nat := 42
@@ -534,8 +537,6 @@ deriving instance SizeOf for Rose"],
     let checked = initial.check_source_files(&[br#"
         set_option genSizeOfSpec false in
         deriving instance SizeOf for Rose
-        inductive DefaultRose where
-          | branch (kids : Children DefaultRose)
         set_option genSizeOfSpec false in
         inductive AutoRose where
           | branch (kids : Children AutoRose)
@@ -546,11 +547,7 @@ deriving instance SizeOf for Rose"],
         theorem deepSize : SizeOf.sizeOf (Rose.branch (Children.more (Rose.branch Children.none) Children.none)) = 5 := by rfl
     "#], &options, limits).unwrap().into_complete().unwrap();
     let name = |components: &str| Name::from_components(components.split('.'));
-    for missing in [
-        "DefaultRose._sizeOf_1",
-        "DefaultRose._sizeOf_inst",
-        "AutoRose.branch.sizeOf_spec",
-    ] {
+    for missing in ["AutoRose.branch.sizeOf_spec", "AutoRose._sizeOf_2_eq"] {
         assert!(
             !checked.engine.environment().contains(&name(missing)),
             "{missing}"

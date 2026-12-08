@@ -16,6 +16,8 @@ use fln_env::constants::{
 use fln_env::environment::Environment;
 use fln_kernel::verdict::Budget;
 
+mod nested;
+
 /// Generated `_sizeOf_<k>` helpers and `_sizeOf_inst` dictionaries, ordered so
 /// every function precedes the instance that references it.
 pub struct GeneratedSizeOfDefs {
@@ -691,6 +693,7 @@ impl Context {
         &mut self,
         inductive: &InductiveVal,
         ctor_name: &Name,
+        nested: &mut nested::NestedSpecs,
     ) -> Result<Option<TheoremVal>, NatDefinitionElabError> {
         let Some(ConstantInfo::Ctor(ctor_info)) = self.txn.env.find(ctor_name).cloned() else {
             return Ok(None);
@@ -757,12 +760,24 @@ impl Context {
             }
             let target = apply_all(
                 Expr::const_(Name::from_components(["Eq"]), vec![Level::one()]),
-                [nat_const(), lhs, rhs.clone()],
+                [nat_const(), lhs.clone(), rhs.clone()],
             );
-            let proof = apply_all(
-                Expr::const_(Name::from_components(["Eq", "refl"]), vec![Level::one()]),
-                [nat_const(), rhs],
-            );
+            let proof = if inductive.num_nested == 0 {
+                nested::reflexivity(rhs)
+            } else {
+                nested.parameters = params
+                    .iter()
+                    .map(|local| Expr::fvar(local.id.clone()))
+                    .collect();
+                nested.instances = local_insts
+                    .iter()
+                    .map(|local| Expr::fvar(local.id.clone()))
+                    .collect();
+                let Some(proof) = self.nested_size_of_sum(nested, &[], &lhs, &rhs, 0)? else {
+                    return Ok(None);
+                };
+                proof
+            };
             let mut thm_params = params.to_vec();
             thm_params.extend(local_insts);
             thm_params.extend(fields.iter().cloned());
@@ -796,19 +811,18 @@ impl Context {
 }
 
 /// Generate `<first>._sizeOf_<k>` and `<I>._sizeOf_inst` declarations for a
-/// newly admitted non-Prop, non-nested safe inductive block.
+/// newly admitted non-Prop safe inductive block, including nested recursors.
 pub fn generate_inductive_size_of_defs(
     env: &Environment,
     block: &[InductiveVal],
     kernel: Budget,
 ) -> Result<Option<GeneratedSizeOfDefs>, NatDefinitionElabError> {
-    generate_size_of_defs(env, block, kernel, false)
+    generate_size_of_defs(env, block, kernel, true)
 }
 
-/// When constructor specs are disabled the nested auxiliary recursors suffice:
-/// every nested container gets a size function, but only the original families
-/// get dictionaries. With specs enabled nested derivation additionally needs
-/// inductive proofs relating container size functions to their dictionaries.
+/// Every nested container gets a size function, but only the original families
+/// get dictionaries. Constructor specifications are generated separately, once
+/// these definitions and their instance registrations have been checked.
 pub fn generate_size_of_defs(
     env: &Environment,
     block: &[InductiveVal],
@@ -863,7 +877,12 @@ pub fn generate_inductive_size_of_specs(
     block: &[InductiveVal],
     kernel: Budget,
 ) -> Result<Option<GeneratedSizeOfSpecs>, NatDefinitionElabError> {
-    if !eligible_block(env, block, false) {
+    if !eligible_block(env, block, true) {
+        return Ok(None);
+    }
+    if block.iter().any(|inductive| inductive.num_nested != 0)
+        && !env.contains(&Name::from_components(["Eq", "rec"]))
+    {
         return Ok(None);
     }
     for inductive in block {
@@ -877,13 +896,20 @@ pub fn generate_inductive_size_of_specs(
         }
     }
     let mut context = Context::new(env, kernel);
+    let mut nested = nested::NestedSpecs::new(&block[0], block);
     let mut declarations = Vec::new();
     let mut theorems = Vec::new();
     for inductive in block {
         for ctor_name in &inductive.ctors {
-            let Some(theorem) = context.build_size_of_spec(inductive, ctor_name)? else {
+            let Some(theorem) = context.build_size_of_spec(inductive, ctor_name, &mut nested)?
+            else {
                 return Ok(None);
             };
+            // A later constructor may reuse a nested helper equality. Those
+            // predecessors are checked before their names become visible to
+            // generation; the facade still independently checks this complete
+            // ordered batch before publishing any of it.
+            declarations.append(&mut nested.declarations);
             theorems.push(theorem.base.name.clone());
             declarations.push(Declaration::Thm(theorem));
         }

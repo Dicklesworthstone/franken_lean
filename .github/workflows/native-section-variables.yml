@@ -17,6 +17,7 @@ on:
       - 'examples/native_section_inductives.lean'
       - 'examples/native_section_records.lean'
       - 'crates/fln/tests/source_section_inductives.rs'
+      - 'crates/fln/tests/source_nested_size_of.rs'
   workflow_dispatch:
 permissions:
   contents: read
@@ -43,7 +44,7 @@ jobs:
           rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt
           rustc -Vv | tee target/section-verification/compiler.txt
           cargo test --locked -p fln-parse -p fln-elab --no-fail-fast 2>&1 | tee target/section-verification/frontend.log
-          cargo test --locked -p fln --test source_section_variables --test source_section_records --test source_section_inductive_regressions --test source_section_record_regressions --test source_section_inductives --test source_inductive --test source_indexed --test source_mutual_inductives --test source_mutual_matching --test source_mutual_cases --test source_record_defaults --test source_inheritance --test source_scopes --test source_auto_bound_implicits --test source_contextual_recursion --test source_instances --test source_module_check --test source_module_session --no-fail-fast 2>&1 | tee target/section-verification/source.log
+          cargo test --locked -p fln --test source_section_variables --test source_section_records --test source_section_inductive_regressions --test source_section_record_regressions --test source_section_inductives --test source_inductive --test source_nested_size_of --test source_indexed --test source_mutual_inductives --test source_mutual_matching --test source_mutual_cases --test source_record_defaults --test source_inheritance --test source_scopes --test source_auto_bound_implicits --test source_contextual_recursion --test source_instances --test source_module_check --test source_module_session --no-fail-fast 2>&1 | tee target/section-verification/source.log
           cargo test --locked -p fln-cli --test source_section_data 2>&1 | tee target/section-verification/cli.log
           cargo check --locked --workspace --all-targets 2>&1 | tee target/section-verification/check.log
           cargo clippy --locked -p fln-elab -p fln-parse -p fln --all-targets -- -D warnings 2>&1 | tee target/section-verification/clippy.log
