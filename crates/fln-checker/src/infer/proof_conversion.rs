@@ -47,6 +47,10 @@ pub(crate) enum ProofConversionOutcome {
 struct SpineHead {
     delta_priority: Option<(u8, u32)>,
     is_projection: bool,
+    /// True when the head is a concrete non-reducible value form (constructor,
+    /// Nat/String literal, or Sort) that can never match a delta-reducible head
+    /// on the opposite side without unfolding that side to WHNF first.
+    is_concrete_terminal: bool,
     /// The projection's structure when only applications precede the head.
     /// The K preflight does not peel metadata, unlike lazy delta.
     unwrapped_projection: Option<ExprId>,
@@ -2380,16 +2384,24 @@ impl Probe<'_> {
             },
             Some(ExprNode::Constant { name, .. }) => {
                 let reduction = context.reduction();
-                let delta_priority = self
-                    .constant_lookup
-                    .find(reduction.constants(), name)
+                let constant = self.constant_lookup.find(reduction.constants(), name);
+                let delta_priority = constant
                     .and_then(|constant| reduction.delta_body(constant))
                     .map(|definition| definition.hint().delta_priority());
+                let is_concrete_terminal = delta_priority.is_none()
+                    && constant.is_some_and(|c| c.constructor_metadata().is_some());
                 SpineHead {
                     delta_priority,
+                    is_concrete_terminal,
                     ..SpineHead::default()
                 }
             }
+            Some(
+                ExprNode::NatLiteral { .. } | ExprNode::StringLiteral(_) | ExprNode::Sort { .. },
+            ) => SpineHead {
+                is_concrete_terminal: true,
+                ..SpineHead::default()
+            },
             _ => SpineHead::default(),
         })
     }
@@ -4110,8 +4122,11 @@ impl Probe<'_> {
                         }
                         state.right_proj_stuck = true;
                     }
-                    let Some(reduced) = self.whnf_comparand_delta_for_priority(&l, lh, &context)?
-                    else {
+                    let Some(reduced) = (if right_head.is_concrete_terminal {
+                        self.whnf(&l.expr, &context)?.map(Term::new)
+                    } else {
+                        self.whnf_comparand_delta_for_priority(&l, lh, &context)?
+                    }) else {
                         fail!()
                     };
                     if reduced.expr != l.expr {
@@ -4142,8 +4157,11 @@ impl Probe<'_> {
                         }
                         state.left_proj_stuck = true;
                     }
-                    let Some(reduced) = self.whnf_comparand_delta_for_priority(&r, rh, &context)?
-                    else {
+                    let Some(reduced) = (if left_head.is_concrete_terminal {
+                        self.whnf(&r.expr, &context)?.map(Term::new)
+                    } else {
+                        self.whnf_comparand_delta_for_priority(&r, rh, &context)?
+                    }) else {
                         fail!()
                     };
                     if reduced.expr != r.expr {

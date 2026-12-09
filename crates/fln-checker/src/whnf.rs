@@ -1155,7 +1155,19 @@ impl ArenaFacts {
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<(u32, u64, bool), Halt> {
         let missing = |index| Halt::Fault(WhnfFault::MissingExpression { input: 0, index });
-        let mut work = vec![(root.index(), false)];
+        let root_index = root.index();
+        if *self
+            .known
+            .get(root_index)
+            .ok_or_else(|| missing(root_index))?
+        {
+            return Ok((
+                self.loose[root_index],
+                self.mask[root_index],
+                self.free[root_index],
+            ));
+        }
+        let mut work = vec![(root_index, false)];
         while let Some((index, built)) = work.pop() {
             if *self.known.get(index).ok_or_else(|| missing(index))? {
                 continue;
@@ -2270,8 +2282,19 @@ impl<'a, 'c> Reducer<'a, 'c> {
     /// A cursor's term with its environment substituted, as one arena.
     fn close(&mut self, cursor: &Cursor, phase: WhnfPhase) -> Result<WireExpr, Halt> {
         self.control.step(cursor.root.index(), self.cancelled)?;
+        let budget = self.control.budget.materialization;
+        let nodes = u64::try_from(cursor.arena.nodes().len()).unwrap_or(u64::MAX);
+        if cursor.env.is_empty()
+            && cursor.root == cursor.arena.root()
+            && cursor.arena.is_compact()
+            && nodes <= budget.max_steps
+            && nodes <= budget.max_arena_nodes
+            && cursor.arena.owned_units() <= budget.max_output_units
+        {
+            return Ok((*cursor.arena).clone());
+        }
         let mut composer = Composer::new(
-            self.control.budget.materialization,
+            budget,
             phase,
             self.control.steps,
             self.control.reductions,
@@ -4587,6 +4610,25 @@ impl<'a, 'c> Reducer<'a, 'c> {
                     self.delta_mode = frame.delta_mode;
                     self.unfolded_bindings = frame.unfolded_bindings;
                     self.force_string_delta = frame.force_string_delta;
+                    // Inspect `stuck` directly before ever materializing a spine:
+                    // when a quotient major reduces to `Quot.mk α r rep`, extracting
+                    // `stuck.args[2]` directly avoids copying the entire `rep`
+                    // arena AND preserves every `Thunk` inside `rep` for sharing
+                    // across repeated `Quot.lift` evaluations (e.g. `Finset`/`Multiset`
+                    // under `decide +kernel`).
+                    if let Some(representative) =
+                        self.quotient_representative_spine(&frame.head, &stuck)?
+                    {
+                        self.control
+                            .reduction(frame.head.root.index(), self.cancelled)?;
+                        let function = frame.arguments[3].clone();
+                        let mut args = frame.arguments.split_off(frame.major + 1);
+                        args.push_front(representative);
+                        return Ok(Resumed::Continue(Spine {
+                            head: function,
+                            args,
+                        }));
+                    }
                     // A major whose normal form is the major exactly is that
                     // cursor: reuse it instead of rebuilding it, charging the
                     // step the rebuild would (one to compose its spine, if it has
@@ -4608,19 +4650,6 @@ impl<'a, 'c> Reducer<'a, 'c> {
                     } else {
                         self.build_spine(stuck)?
                     };
-                    if let Some(representative) =
-                        self.quotient_representative(&frame.head, &major)?
-                    {
-                        self.control
-                            .reduction(frame.head.root.index(), self.cancelled)?;
-                        let function = frame.arguments[3].clone();
-                        let mut args = frame.arguments.split_off(frame.major + 1);
-                        args.push_front(representative);
-                        return Ok(Resumed::Continue(Spine {
-                            head: function,
-                            args,
-                        }));
-                    }
                     // Preserve progress within a blocked major, but do not
                     // re-enter the same unchanged eliminator in a loop.
                     frame.arguments[frame.major] = major;

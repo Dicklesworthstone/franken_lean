@@ -86,16 +86,15 @@ impl Reducer<'_, '_> {
         Ok(Some(major))
     }
 
-    pub(super) fn quotient_representative(
+    pub(super) fn quotient_representative_spine(
         &mut self,
         eliminator: &Cursor,
-        major: &Cursor,
+        major: &Spine,
     ) -> Result<Option<Cursor>, Halt> {
-        let (head, arguments) = self.peel_application(major)?;
-        if arguments.len() != 3 {
+        if major.args.len() != 3 {
             return Ok(None);
         }
-        let ExprNode::Constant { name, levels } = self.node(&head)? else {
+        let ExprNode::Constant { name, levels } = self.node(&major.head)? else {
             return Ok(None);
         };
         if !primitive_name(name, Some("mk")) || levels.len() != 1 {
@@ -114,17 +113,17 @@ impl Reducer<'_, '_> {
         if !level_roots_equal(
             eliminator.arena.levels(),
             *source_level,
-            head.arena.levels(),
+            major.head.arena.levels(),
             levels[0],
         )
         .map_err(|error| {
             Halt::Fault(WhnfFault::Universe {
-                at: head.root.index(),
+                at: major.head.root.index(),
                 error,
             })
         })? {
             return Ok(None);
         }
-        Ok(Some(arguments[2].clone()))
+        Ok(Some(major.args[2].clone()))
     }
 }

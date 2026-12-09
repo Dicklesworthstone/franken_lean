@@ -1655,12 +1655,13 @@ fn compare_challenge(config: CompareConfig) -> Result<MultiplexerOutput> {
             .chain(config.definition_names.iter())
             .collect();
 
-        // Stream only challenge-only modules not already checked in Stage 1,
-        // dropping each raw `.olean` buffer immediately after decoding and
-        // retaining only constants relevant to `sol_env` or target names.
+        // Discover all challenge-only modules not already checked in Stage 1 via
+        // lightweight import-header traversal, then decode them in parallel across
+        // `config.jobs` threads while keeping only constants relevant to `sol_env`
+        // or target names.
         let mut challenge_shared_modules: HashSet<Name> = HashSet::new();
         let mut challenge_only_visited: HashSet<Name> = HashSet::new();
-        let mut challenge_only_consts: BTreeMap<Name, ConstantInfo> = BTreeMap::new();
+        let mut challenge_only_order: Vec<Name> = Vec::new();
         let mut pending_challenge: VecDeque<Name> = VecDeque::from([challenge_mod.clone()]);
         let mut challenge_bytes_used: usize = 0;
 
@@ -1714,12 +1715,60 @@ fn compare_challenge(config: CompareConfig) -> Result<MultiplexerOutput> {
                     pending_challenge.push_back(dep);
                 }
             }
-            for info in decode_module_for_challenge(&module, limits.decode)? {
-                if sol_env.find(info.name()).is_some() || target_names.contains(info.name()) {
+            drop(module);
+            challenge_only_order.push(mod_name);
+        }
+
+        let mut challenge_only_consts: BTreeMap<Name, ConstantInfo> = BTreeMap::new();
+        if !challenge_only_order.is_empty() {
+            let worker_count = config.jobs.get().min(challenge_only_order.len());
+            let next_index = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<Result<Vec<ConstantInfo>>>>> = (0
+                ..challenge_only_order.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            let search_ref = &search;
+            let order_ref = &challenge_only_order;
+            let target_ref = &target_names;
+            let slots_ref = &slots;
+            let next_ref = &next_index;
+            let decode_limits = limits.decode;
+            let max_bytes = config.max_bytes;
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(move || {
+                        loop {
+                            let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= order_ref.len() {
+                                break;
+                            }
+                            let mod_name = &order_ref[idx];
+                            let outcome = capture_single_module(mod_name, search_ref, max_bytes)
+                                .and_then(|(module, _)| {
+                                    let consts =
+                                        decode_module_for_challenge(&module, decode_limits)?;
+                                    Ok(consts
+                                        .into_iter()
+                                        .filter(|info| {
+                                            sol_env.find(info.name()).is_some()
+                                                || target_ref.contains(info.name())
+                                        })
+                                        .collect::<Vec<_>>())
+                                });
+                            *slots_ref[idx].lock().expect("challenge slot lock") = Some(outcome);
+                        }
+                    });
+                }
+            });
+            for slot in slots {
+                let consts = slot
+                    .into_inner()
+                    .expect("challenge slot lock")
+                    .expect("challenge worker populated slot")?;
+                for info in consts {
                     challenge_only_consts.insert(info.name().clone(), info);
                 }
             }
-            drop(module);
         }
 
         let is_in_challenge_shared = |name: &Name| -> bool {

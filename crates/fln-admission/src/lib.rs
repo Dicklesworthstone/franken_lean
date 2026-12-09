@@ -10465,9 +10465,15 @@ impl Default for CheckerExecutionLimits {
     fn default() -> Self {
         let term = fln_checker::term::TermBudget::new(100_000_000, 200_000_000)
             .with_max_arena_nodes(100_000_000);
-        let whnf = fln_checker::whnf::WhnfBudget::new(100_000_000, 100_000_000, term);
+        // Align WHNF/inference step ceilings with K1's `Budget::DEFAULT_STEPS`
+        // (500_000_000): `fln-checker` charges ~8 micro-steps per beta/iota/delta
+        // reduction (spine peeling, cursor dispatch, binder steps), so heavy
+        // kernel-reduced `decide +kernel` proofs (e.g. `ZMod 80` in GRH) that K1
+        // and stock `leanchecker` accept in a few seconds (~15-25M reductions)
+        // exceed 100M micro-steps while staying well below 100M reductions.
+        let whnf = fln_checker::whnf::WhnfBudget::new(500_000_000, 100_000_000, term);
         let inference =
-            fln_checker::infer::InferenceBudget::new(100_000_000, 100_000_000, term, term)
+            fln_checker::infer::InferenceBudget::new(500_000_000, 100_000_000, term, term)
                 .with_whnf(whnf);
         // Every unit the decoder produces reads at least one input byte right
         // after it is charged, so the byte bound already bounds the units. A
