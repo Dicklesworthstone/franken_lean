@@ -357,7 +357,8 @@ fn clear_whnf_head(stop: Stop) -> Stop {
 const TYPE_CHECKER_CACHE_MAX_ENTRIES: usize = 1_048_576;
 const TYPE_CHECKER_CACHE_MAX_BUCKET_ENTRIES: usize = 64;
 const TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCY_CELLS: usize = 8_388_608;
-const TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCIES_PER_ENTRY: usize = 256;
+const TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCIES_PER_ENTRY: usize = 512;
+const SCRATCH_MAP_RETAIN_MAX_CAP: usize = 2_048;
 const TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCY_SCAN_NODES: usize = 536_870_912;
 const TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCY_SCAN_NODES_PER_ENTRY: usize = 65_536;
 /// Rows a `FreeVars` memo holds before the next scan starts it over.
@@ -446,8 +447,16 @@ struct DependencyScanSeen {
 
 impl DependencyScanSeen {
     fn clear(&mut self) {
-        self.structural.clear();
-        self.allocations.clear();
+        if self.structural.capacity() > SCRATCH_MAP_RETAIN_MAX_CAP {
+            self.structural = KMap::default();
+        } else {
+            self.structural.clear();
+        }
+        if self.allocations.capacity() > SCRATCH_MAP_RETAIN_MAX_CAP {
+            self.allocations = KMap::default();
+        } else {
+            self.allocations.clear();
+        }
         self.degraded = false;
     }
 
@@ -2061,7 +2070,11 @@ impl EquivManager {
             return false;
         }
 
-        self.done_scratch.clear();
+        if self.done_scratch.capacity() > SCRATCH_MAP_RETAIN_MAX_CAP {
+            self.done_scratch = KMap::default();
+        } else {
+            self.done_scratch.clear();
+        }
         if self.entries == 0 {
             let mut pending = vec![(t, s)];
             let mut visits = 0_usize;
@@ -2410,61 +2423,6 @@ impl InstantiateCache {
         }
         self.buckets
             .insert(packed, vec![(source, binder, substitute, result)]);
-        self.entries += 1;
-    }
-}
-
-type InstantiateRevCacheKey = (u64, u32);
-type InstantiateRevCacheEntry = (Expr, u32, Expr);
-
-struct InstantiateRevCache {
-    buckets: KMap<InstantiateRevCacheKey, Vec<InstantiateRevCacheEntry>>,
-    entries: usize,
-    max_entries: usize,
-    max_bucket_entries: usize,
-}
-
-impl InstantiateRevCache {
-    fn new() -> Self {
-        Self {
-            buckets: KMap::default(),
-            entries: 0,
-            max_entries: TYPE_CHECKER_CACHE_MAX_ENTRIES,
-            max_bucket_entries: TYPE_CHECKER_CACHE_MAX_BUCKET_ENTRIES,
-        }
-    }
-
-    fn get(&self, source: &Expr, bound: u32) -> Option<Expr> {
-        self.buckets
-            .get(&(source.data().0, bound))?
-            .iter()
-            .find_map(|(candidate, candidate_bound, result)| {
-                (candidate == source && *candidate_bound == bound).then(|| result.clone())
-            })
-    }
-
-    fn insert(&mut self, source: Expr, bound: u32, result: Expr) {
-        let packed = (source.data().0, bound);
-        if let Some(bucket) = self.buckets.get_mut(&packed) {
-            if let Some((_, _, existing)) =
-                bucket.iter_mut().find(|(candidate, candidate_bound, _)| {
-                    candidate == &source && *candidate_bound == bound
-                })
-            {
-                *existing = result;
-                return;
-            }
-            if self.entries >= self.max_entries || bucket.len() >= self.max_bucket_entries {
-                return;
-            }
-            bucket.push((source, bound, result));
-            self.entries += 1;
-            return;
-        }
-        if self.entries >= self.max_entries || self.max_bucket_entries == 0 {
-            return;
-        }
-        self.buckets.insert(packed, vec![(source, bound, result)]);
         self.entries += 1;
     }
 }
@@ -3395,6 +3353,27 @@ impl<'a> TypeChecker<'a> {
         bound: u32,
         depth: u32,
     ) -> KResult<Expr> {
+        self.instantiate_rev_mode(e, fvars, bound, depth, true)
+    }
+
+    fn instantiate_rev_uncached(
+        &mut self,
+        e: &Expr,
+        fvars: &[Expr],
+        bound: u32,
+        depth: u32,
+    ) -> KResult<Expr> {
+        self.instantiate_rev_mode(e, fvars, bound, depth, false)
+    }
+
+    fn instantiate_rev_mode(
+        &mut self,
+        e: &Expr,
+        fvars: &[Expr],
+        bound: u32,
+        depth: u32,
+        cache_context: bool,
+    ) -> KResult<Expr> {
         if e.loose_bvar_range() <= bound || fvars.is_empty() {
             self.step(depth)?;
             return Ok(e.clone());
@@ -3418,13 +3397,12 @@ impl<'a> TypeChecker<'a> {
             };
             return Ok(res);
         }
-        let context = self.instantiate_rev_context_cache.context_id(fvars);
-        let mut fallback = if context.is_none() {
-            Some(InstantiateRevCache::new())
+        let context = if cache_context {
+            self.instantiate_rev_context_cache.context_id(fvars)
         } else {
             None
         };
-        self.instantiate_rev_cached(e, fvars, bound, depth, fallback.as_mut(), context)
+        self.instantiate_rev_cached(e, fvars, bound, depth, context)
     }
 
     fn instantiate_rev_cached(
@@ -3433,7 +3411,6 @@ impl<'a> TypeChecker<'a> {
         fvars: &[Expr],
         bound: u32,
         depth: u32,
-        mut cache: Option<&mut InstantiateRevCache>,
         context: Option<(u32, bool)>,
     ) -> KResult<Expr> {
         // Post-order heap walk. Batched beta and telescope opening feed this
@@ -3474,9 +3451,8 @@ impl<'a> TypeChecker<'a> {
                 .ok_or(Stop::Exhausted(ExhaustionReason::Depth))
         };
         let entry_cached = match context {
-            Some((_, true)) => None,
             Some((ctx, false)) => self.instantiate_rev_context_cache.get(ctx, e, bound),
-            None => cache.as_ref().and_then(|c| c.get(e, bound)),
+            _ => None,
         };
         if let Some(cached) = entry_cached {
             self.step(depth)?;
@@ -3499,7 +3475,6 @@ impl<'a> TypeChecker<'a> {
             return Ok(result);
         }
         let mut done = std::mem::take(&mut self.inst_rev_done);
-        done.clear();
         let outcome: KResult<Expr> = (|| {
             let mut stack = Vec::with_capacity(32);
             stack.push(Op::Enter { e, bound, depth });
@@ -3515,11 +3490,10 @@ impl<'a> TypeChecker<'a> {
                             continue;
                         }
                         let cached = match context {
-                            Some((_, true)) => None,
                             Some((ctx, false)) => {
                                 self.instantiate_rev_context_cache.get(ctx, e, bound)
                             }
-                            None => cache.as_ref().and_then(|c| c.get(e, bound)),
+                            _ => None,
                         };
                         if let Some(cached) = cached {
                             done.insert(key, cached);
@@ -3721,18 +3695,13 @@ impl<'a> TypeChecker<'a> {
                             _ => e.clone(),
                         };
                         let result = self.interner.intern(result);
-                        match context {
-                            Some((ctx, _)) => self.instantiate_rev_context_cache.insert(
+                        if let Some((ctx, _)) = context {
+                            self.instantiate_rev_context_cache.insert(
                                 ctx,
                                 e.clone(),
                                 bound,
                                 result.clone(),
-                            ),
-                            None => {
-                                if let Some(c) = cache.as_deref_mut() {
-                                    c.insert(e.clone(), bound, result.clone());
-                                }
-                            }
+                            );
                         }
                         done.insert(key, result);
                     }
@@ -3742,8 +3711,10 @@ impl<'a> TypeChecker<'a> {
                 .cloned()
                 .ok_or(Stop::Exhausted(ExhaustionReason::Depth))
         })();
-        done.clear();
-        self.inst_rev_done = done;
+        if done.capacity() <= SCRATCH_MAP_RETAIN_MAX_CAP {
+            done.clear();
+            self.inst_rev_done = done;
+        }
         outcome
     }
 
@@ -3788,7 +3759,6 @@ impl<'a> TypeChecker<'a> {
             return Ok(cached);
         }
         let mut done = std::mem::take(&mut self.inst_lparams_done);
-        done.clear();
         let outcome: KResult<Expr> = (|| {
             let mut stack = vec![Op::Enter { e, depth }];
             while let Some(op) = stack.pop() {
@@ -3967,8 +3937,10 @@ impl<'a> TypeChecker<'a> {
                 .cloned()
                 .ok_or(Stop::Exhausted(ExhaustionReason::Depth))
         })();
-        done.clear();
-        self.inst_lparams_done = done;
+        if done.capacity() <= SCRATCH_MAP_RETAIN_MAX_CAP {
+            done.clear();
+            self.inst_lparams_done = done;
+        }
         outcome
     }
 
@@ -6972,7 +6944,8 @@ impl<'a> TypeChecker<'a> {
             {
                 self.step(depth)?;
                 let binder_name = binder_name.clone();
-                let binder_type = self.instantiate_rev(binder_type, &opened_fvars, 0, depth)?;
+                let binder_type =
+                    self.instantiate_rev_uncached(binder_type, &opened_fvars, 0, depth)?;
                 let body = body.clone();
                 let binder_info = *binder_info;
                 if mode == InferMode::Check {
@@ -6988,7 +6961,7 @@ impl<'a> TypeChecker<'a> {
                 binders.push((binder_name, closed_type, binder_info, id));
                 current = body;
             }
-            let body = self.instantiate_rev(&current, &opened_fvars, 0, depth)?;
+            let body = self.instantiate_rev_uncached(&current, &opened_fvars, 0, depth)?;
             let body_type = self.infer_core_mode(&body, depth, mode)?;
             let body_type = self.cheap_beta_reduce(&body_type);
             let active = u32::try_from(opened_fvars.len())
@@ -7019,7 +6992,8 @@ impl<'a> TypeChecker<'a> {
             } = current.node()
             {
                 self.step(depth)?;
-                let binder_type = self.instantiate_rev(binder_type, &opened_fvars, 0, depth)?;
+                let binder_type =
+                    self.instantiate_rev_uncached(binder_type, &opened_fvars, 0, depth)?;
                 let body = body.clone();
                 let domain_level = self.ensure_sort_of_mode(&binder_type, depth, mode)?;
                 let id = self.fresh_fvar(binder_type, None);
@@ -7027,7 +7001,7 @@ impl<'a> TypeChecker<'a> {
                 domain_levels.push(domain_level);
                 current = body;
             }
-            let codomain = self.instantiate_rev(&current, &opened_fvars, 0, depth)?;
+            let codomain = self.instantiate_rev_uncached(&current, &opened_fvars, 0, depth)?;
             let codomain_type = self.infer_core_mode(&codomain, depth, mode)?;
             let codomain_sort = self.whnf(&codomain_type, depth)?;
             let ExprNode::Sort { level } = codomain_sort.node() else {
@@ -7069,8 +7043,8 @@ impl<'a> TypeChecker<'a> {
                 let decl_name = decl_name.clone();
                 let orig_type = type_.clone();
                 let orig_value = value.clone();
-                let type_ = self.instantiate_rev(type_, &opened_fvars, 0, depth)?;
-                let value = self.instantiate_rev(value, &opened_fvars, 0, depth)?;
+                let type_ = self.instantiate_rev_uncached(type_, &opened_fvars, 0, depth)?;
+                let value = self.instantiate_rev_uncached(value, &opened_fvars, 0, depth)?;
                 let body = body.clone();
                 if mode == InferMode::Check {
                     self.ensure_sort_of(&type_, depth)?;
@@ -7087,7 +7061,7 @@ impl<'a> TypeChecker<'a> {
                 lets.push((decl_name, orig_type, type_, orig_value, value, active));
                 current = body;
             }
-            let body = self.instantiate_rev(&current, &opened_fvars, 0, depth)?;
+            let body = self.instantiate_rev_uncached(&current, &opened_fvars, 0, depth)?;
             let body_type = self.infer_core_mode(&body, depth, mode)?;
             let body_type = self.cheap_beta_reduce(&body_type);
             let active = u32::try_from(opened_fvars.len())
