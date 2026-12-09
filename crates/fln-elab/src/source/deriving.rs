@@ -138,6 +138,95 @@ pub struct ExistingDeriving {
     pub scope: SourceScope,
 }
 
+/// An atomic mutual family's stripped members and its ordered suffix requests.
+/// Each class is requested only for the members that actually named it.
+pub struct MutualDeriving {
+    pub syntax: Vec<Syntax>,
+    pub groups: Vec<ExistingDeriving>,
+}
+
+pub fn prepare_mutual(
+    members: &[Syntax],
+    environment: &Environment,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<Option<MutualDeriving>, NatDefinitionElabError> {
+    if !members.iter().all(super::is_inductive) {
+        return Ok(None);
+    }
+    let mut context = Context::scoped(environment, kernel, scope)?;
+    let mut requests = Vec::new();
+    let mut targets = Vec::new();
+    for member in members {
+        context.tick()?;
+        let request = prepare(member)?.ok_or_else(|| failure(SourceInferenceError::Scope))?;
+        let name = scope
+            .for_declaration(member)?
+            .declaration_name(&request.type_name)
+            .map_err(|error| failure(SourceInferenceError::NameScope(error)))?;
+        targets.push(DerivingTarget {
+            name,
+            is_record: request.is_record,
+        });
+        requests.push(request);
+    }
+    let same_spelling = |left: &DerivingHandler, right: &DerivingHandler| match (left, right) {
+        (DerivingHandler::Named(left), DerivingHandler::Named(right)) => left == right,
+        (
+            DerivingHandler::Applied { syntax: left, .. },
+            DerivingHandler::Applied { syntax: right, .. },
+        ) => left == right,
+        _ => false,
+    };
+    let mut processed = std::collections::HashSet::new();
+    let mut groups = Vec::new();
+    // MutualInductive.applyDerivingHandlers visits first-seen resolved classes,
+    // but selects their targets by the original class spelling. In particular,
+    // Repr and _root_.Repr do not silently request both instances at the pin.
+    for request in &requests {
+        for handler in &request.handlers {
+            context.tick()?;
+            if let DerivingHandler::Named(name) = handler {
+                let resolved = context
+                    .resolve_source_name(name)?
+                    .unwrap_or_else(|| name.clone());
+                if !processed.insert(resolved) {
+                    continue;
+                }
+            }
+            let mut selected = Vec::new();
+            for (candidate, target) in requests.iter().zip(&targets) {
+                context.tick()?;
+                if candidate
+                    .handlers
+                    .iter()
+                    .any(|candidate| same_spelling(candidate, handler))
+                {
+                    selected.push(target.clone());
+                }
+            }
+            let mut selected_scope = scope.clone();
+            let private = selected
+                .iter()
+                .any(|target| SourceScope::is_private_name(&target.name));
+            selected_scope.public_declarations = !private;
+            // The pin changes isPublic, not the surrounding module mode.
+            // Legacy mutual suffixes still generate ordinary instance names
+            // when one requested family was explicitly private; module files
+            // already carry their private_module and retain private helpers.
+            groups.push(ExistingDeriving {
+                handlers: vec![handler.clone()],
+                targets: selected,
+                scope: selected_scope,
+            });
+        }
+    }
+    Ok(Some(MutualDeriving {
+        syntax: requests.into_iter().map(|request| request.syntax).collect(),
+        groups,
+    }))
+}
+
 pub fn is_command(syntax: &Syntax) -> bool {
     syntax.kind() == Some(&parser_kind(&["Command", "deriving"]))
 }

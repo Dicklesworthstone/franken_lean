@@ -2,14 +2,22 @@
 //! the full world. Only independently checked interfaces enter public replay.
 use super::*;
 use crate::source_records::{elaboration_outcome, tag_noncomputable};
-use fln_elab::source::deriving::{DerivingTarget, ExistingDeriving, HandlerPublication};
+use fln_elab::source::deriving::{
+    DerivingHandler, DerivingTarget, ExistingDeriving, HandlerPublication,
+};
 use fln_elab::source::scope::SourceScope;
 use fln_env::constants::AxiomVal;
 
 pub(super) struct Plan {
-    base: Option<fln_parse::ParsedDefinition>,
-    request: ExistingDeriving,
-    publications: Vec<HandlerPublication>,
+    base: Option<ScopedCommandSyntax>,
+    namespace: Name,
+    steps: Vec<Step>,
+}
+
+struct Step {
+    handler: DerivingHandler,
+    target: DerivingTarget,
+    publication: HandlerPublication,
 }
 
 pub(super) fn prepare(
@@ -19,7 +27,7 @@ pub(super) fn prepare(
     scopes: (&SourceScope, &SourceScope),
 ) -> Result<Outcome<Option<Plan>>, EngineExecutionError> {
     let (public_scope, private_scope) = scopes;
-    let (base, mut request) = match parsed {
+    let (base, requests) = match parsed {
         ScopedCommandSyntax::Deriving(syntax) => {
             let request = match elaboration_outcome(fln_elab::source::deriving::prepare_existing(
                 syntax,
@@ -36,7 +44,7 @@ pub(super) fn prepare(
                     detail: "a private deriving group entered public publication",
                 });
             }
-            (None, request)
+            (None, vec![request])
         }
         ScopedCommandSyntax::Definition(parsed) => {
             let request =
@@ -61,70 +69,119 @@ pub(super) fn prepare(
                 },
             )?;
             (
-                Some(base),
-                ExistingDeriving {
+                Some(ScopedCommandSyntax::Definition(base)),
+                vec![ExistingDeriving {
                     handlers: request.handlers,
                     targets: vec![DerivingTarget {
                         name,
                         is_record: request.is_record,
                     }],
                     scope: public_scope.clone(),
-                },
+                }],
+            )
+        }
+        ScopedCommandSyntax::Mutual(members) => {
+            let request = match elaboration_outcome(fln_elab::source::deriving::prepare_mutual(
+                members,
+                private.environment(),
+                limits.kernel,
+                public_scope,
+            ))? {
+                Outcome::Complete(Some(request)) if !request.groups.is_empty() => request,
+                Outcome::Complete(_) => return Ok(Outcome::Complete(None)),
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+            (
+                Some(ScopedCommandSyntax::Mutual(request.syntax)),
+                request.groups,
             )
         }
         _ => return Ok(Outcome::Complete(None)),
     };
-    let mut publications = Vec::new();
-    for handler in &request.handlers {
-        let publication =
-            match elaboration_outcome(fln_elab::source::deriving::class_handler_publication(
-                handler,
-                private.environment(),
-                limits.kernel,
-                private_scope,
-            ))? {
-                Outcome::Complete(publication) => publication,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            };
-        publications.push(publication);
-    }
-    if publications
-        .iter()
-        .all(|publication| *publication == HandlerPublication::Exposed)
-        && !base.as_ref().is_some_and(|base| {
-            fln_elab::source::is_record(base.syntax())
-                || fln_elab::source::is_definition_body(base.syntax())
-        })
-        // A standalone deriving command has no base syntax to classify. Keep
-        // definition aliases and private-constructor families in paired
-        // publication so neither can bypass its actual body visibility.
-        && !request.targets.iter().any(|target| {
-            match private.environment().find(&target.name) {
-                Some(ConstantInfo::Defn(_)) => true,
-                Some(ConstantInfo::Induct(family)) => {
-                    family.ctors.iter().any(SourceScope::is_private_name)
-                }
-                _ => false,
+    let definition_base = matches!(&base,
+        Some(ScopedCommandSyntax::Definition(base))
+            if fln_elab::source::is_definition_body(base.syntax()));
+    let paired_base = matches!(&base,
+        Some(ScopedCommandSyntax::Definition(base))
+            if fln_elab::source::is_record(base.syntax())
+                || fln_elab::source::is_definition_body(base.syntax()))
+        || matches!(&base, Some(ScopedCommandSyntax::Mutual(_)));
+    let namespace = if definition_base {
+        requests[0].targets[0].name.parent()
+    } else {
+        public_scope.namespace.clone()
+    };
+    let mut steps = Vec::new();
+    let mut paired_target = false;
+    for request in requests {
+        let mut publications = Vec::new();
+        for handler in &request.handlers {
+            let publication =
+                match elaboration_outcome(fln_elab::source::deriving::class_handler_publication(
+                    handler,
+                    private.environment(),
+                    limits.kernel,
+                    private_scope,
+                ))? {
+                    Outcome::Complete(publication) => publication,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+            publications.push(publication);
+        }
+        paired_target |=
+            request
+                .targets
+                .iter()
+                .any(|target| match private.environment().find(&target.name) {
+                    Some(ConstantInfo::Defn(_)) => true,
+                    Some(ConstantInfo::Induct(family)) => {
+                        family.ctors.iter().any(SourceScope::is_private_name)
+                    }
+                    _ => false,
+                });
+        // Delta deriving visits targets before classes. Inductive suffix
+        // groups already have the pin's first-seen-class/member order.
+        let delta = definition_base
+            || request.targets.first().is_some_and(|target| {
+                matches!(
+                    private.environment().find(&target.name),
+                    Some(ConstantInfo::Defn(_))
+                )
+            });
+        let (outer_len, inner_len) = if delta {
+            (request.targets.len(), request.handlers.len())
+        } else {
+            (request.handlers.len(), request.targets.len())
+        };
+        for outer in 0..outer_len {
+            for inner in 0..inner_len {
+                let (handler, target) = if delta {
+                    (inner, outer)
+                } else {
+                    (outer, inner)
+                };
+                steps.push(Step {
+                    handler: request.handlers[handler].clone(),
+                    target: request.targets[target].clone(),
+                    publication: publications[handler],
+                });
             }
-        })
+        }
+    }
+    if !paired_base
+        && !paired_target
+        && steps
+            .iter()
+            .all(|step| step.publication == HandlerPublication::Exposed)
     {
         return Ok(Outcome::Complete(None));
     }
-    request.scope = public_scope.clone();
-    if base
-        .as_ref()
-        .is_some_and(|base| fln_elab::source::is_definition_body(base.syntax()))
-        && let Some(target) = request.targets.first()
-    {
-        // A suffix runs in its definition's user namespace; a standalone
-        // deriving command retains the namespace of the command itself.
-        request.scope.namespace = target.name.parent();
-    }
     Ok(Outcome::Complete(Some(Plan {
         base,
-        request,
-        publications,
+        namespace,
+        steps,
     })))
 }
 
@@ -161,13 +218,14 @@ impl PublicWorld<'_> {
             body_scope.expose_definitions = public_scope.expose_definitions;
         }
         if let Some(base) = plan.base {
-            if fln_elab::source::is_record(base.syntax())
-                || fln_elab::source::is_definition_body(base.syntax())
+            if matches!(&base, ScopedCommandSyntax::Definition(base)
+                if fln_elab::source::is_record(base.syntax())
+                    || fln_elab::source::is_definition_body(base.syntax()))
             {
                 let checked = match staged.private.admit_public_scoped_command_syntax(
                     &staged.public,
                     source,
-                    ScopedCommandSyntax::Definition(base),
+                    base,
                     options,
                     limits,
                     public_scope,
@@ -234,7 +292,7 @@ impl PublicWorld<'_> {
             } else {
                 let checked = match staged.public.admit_scoped_command_syntax_with_base(
                     source,
-                    ScopedCommandSyntax::Definition(base),
+                    base,
                     options,
                     limits,
                     public_scope,
@@ -251,168 +309,142 @@ impl PublicWorld<'_> {
                 }
             }
         }
-        let delta = plan.request.targets.first().is_some_and(|target| {
-            matches!(
+        for step in &plan.steps {
+            let handler = &step.handler;
+            let target = &step.target;
+            let publication = step.publication;
+            self.meter.work(1).map_err(execution_error)?;
+            if self
+                .cancellation
+                .is_some_and(CancellationProbe::is_cancelled)
+            {
+                return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                    "source-module/deriving",
+                )));
+            }
+            if matches!(
                 staged.private.environment().find(&target.name),
                 Some(ConstantInfo::Defn(_))
-            )
-        });
-        // Delta deriving visits each target and then its requested classes.
-        // Inductive handlers instead receive the complete target group.
-        let (outer_len, inner_len) = if delta {
-            (plan.request.targets.len(), plan.request.handlers.len())
-        } else {
-            (plan.request.handlers.len(), plan.request.targets.len())
-        };
-        for outer in 0..outer_len {
-            for inner in 0..inner_len {
-                let (handler_index, target_index) = if delta {
-                    (inner, outer)
+            ) {
+                // Delta deriving follows the alias's actual exposure,
+                // not the inductive handler's helper policy or the current
+                // section's exposure setting.
+                let exposed = matches!(
+                    (
+                        staged.public.environment().find(&target.name),
+                        staged.private.environment().find(&target.name),
+                    ),
+                    (Some(ConstantInfo::Defn(public)), Some(ConstantInfo::Defn(private)))
+                        if public == private
+                );
+                let mut scope = if exposed {
+                    public_scope.clone()
                 } else {
-                    (outer, inner)
+                    body_scope.clone()
                 };
-                let handler = &plan.request.handlers[handler_index];
-                let publication = plan.publications[handler_index];
-                let target = &plan.request.targets[target_index];
-                self.meter.work(1).map_err(execution_error)?;
-                if self
-                    .cancellation
-                    .is_some_and(CancellationProbe::is_cancelled)
-                {
-                    return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
-                        "source-module/deriving",
-                    )));
+                scope.expose_definitions = exposed;
+                scope.namespace = plan.namespace.clone();
+                scope.computability = if exposed {
+                    Some(staged.public.public_computability_provider(&staged.private))
+                } else {
+                    staged.private.computability_provider()
+                };
+                let request = ExistingDeriving {
+                    handlers: vec![handler.clone()],
+                    targets: vec![target.clone()],
+                    scope,
+                };
+                match self.stage_derived_delta(&mut staged, &request, exposed, options, limits)? {
+                    Outcome::Complete(()) => {}
+                    Outcome::Inconclusive(reason) => {
+                        return Ok(Outcome::Inconclusive(reason));
+                    }
+                    Outcome::InternalFault(fault) => {
+                        return Ok(Outcome::InternalFault(fault));
+                    }
                 }
-                if matches!(
-                    staged.private.environment().find(&target.name),
-                    Some(ConstantInfo::Defn(_))
-                ) {
-                    // Delta deriving follows the alias's actual exposure,
-                    // not the inductive handler's helper policy or the current
-                    // section's exposure setting.
-                    let exposed = matches!(
-                        (
-                            staged.public.environment().find(&target.name),
-                            staged.private.environment().find(&target.name),
-                        ),
-                        (Some(ConstantInfo::Defn(public)), Some(ConstantInfo::Defn(private)))
-                            if public == private
-                    );
-                    let mut scope = if exposed {
-                        public_scope.clone()
-                    } else {
-                        body_scope.clone()
-                    };
-                    scope.expose_definitions = exposed;
-                    scope.namespace = plan.request.scope.namespace.clone();
-                    scope.computability = if exposed {
-                        Some(staged.public.public_computability_provider(&staged.private))
-                    } else {
-                        staged.private.computability_provider()
-                    };
-                    let request = ExistingDeriving {
-                        handlers: vec![handler.clone()],
-                        targets: vec![target.clone()],
-                        scope,
-                    };
-                    match self.stage_derived_delta(
+                continue;
+            }
+            let Some(ConstantInfo::Induct(family)) =
+                staged.private.environment().find(&target.name)
+            else {
+                return Err(EngineExecutionError::UnexpectedPublication {
+                    detail: "derivation requires its admitted inductive target",
+                });
+            };
+            let has_private_constructor = family.ctors.iter().any(SourceScope::is_private_name);
+            if has_private_constructor
+                && publication == HandlerPublication::Inhabited
+                && family.ctors.len() != 1
+            {
+                return Err(EngineExecutionError::NotImplemented {
+                    feature: "paired Inhabited derivation over mixed private constructor alternatives",
+                });
+            }
+            if has_private_constructor && publication == HandlerPublication::Exposed {
+                return Err(EngineExecutionError::NotImplemented {
+                    feature: "paired public deriving helpers for this private-constructor handler",
+                });
+            }
+            let exposed = publication == HandlerPublication::Exposed
+                || publication == HandlerPublication::Inhabited && !has_private_constructor;
+            let mut selected_scope = if exposed {
+                public_scope.clone()
+            } else {
+                body_scope.clone()
+            };
+            if has_private_constructor && publication == HandlerPublication::Inhabited {
+                // withoutExposeFromCtors removes inherited section exposure
+                // for the private default implementation; its dictionary
+                // still passes an independent ordinary public admission.
+                selected_scope.expose_definitions = false;
+            }
+            let request = ExistingDeriving {
+                handlers: vec![handler.clone()],
+                targets: vec![target.clone()],
+                scope: selected_scope,
+            };
+            let outcome = match publication {
+                HandlerPublication::Proof => {
+                    self.stage_derived_proof(&mut staged, &request, options, limits)?
+                }
+                HandlerPublication::HiddenHashHelper => self.stage_derived_hidden_helper(
+                    &mut staged,
+                    &request,
+                    "hash",
+                    options,
+                    limits,
+                )?,
+                HandlerPublication::Inhabited if has_private_constructor => self
+                    .stage_derived_hidden_helper(
                         &mut staged,
                         &request,
-                        exposed,
+                        "default",
+                        options,
+                        limits,
+                    )?,
+                HandlerPublication::Exposed | HandlerPublication::Inhabited => {
+                    let checked = match staged.public.admit_existing_deriving(
+                        &request,
+                        Some(staged.private.environment()),
                         options,
                         limits,
                     )? {
-                        Outcome::Complete(()) => {}
+                        Outcome::Complete(checked) => checked,
                         Outcome::Inconclusive(reason) => {
                             return Ok(Outcome::Inconclusive(reason));
                         }
                         Outcome::InternalFault(fault) => {
                             return Ok(Outcome::InternalFault(fault));
                         }
-                    }
-                    continue;
+                    };
+                    self.stage_derived_data(&mut staged, checked, options, limits)?
                 }
-                let Some(ConstantInfo::Induct(family)) =
-                    staged.private.environment().find(&target.name)
-                else {
-                    return Err(EngineExecutionError::UnexpectedPublication {
-                        detail: "derivation requires its admitted inductive target",
-                    });
-                };
-                let has_private_constructor = family.ctors.iter().any(SourceScope::is_private_name);
-                if has_private_constructor
-                    && publication == HandlerPublication::Inhabited
-                    && family.ctors.len() != 1
-                {
-                    return Err(EngineExecutionError::NotImplemented {
-                        feature: "paired Inhabited derivation over mixed private constructor alternatives",
-                    });
-                }
-                if has_private_constructor && publication == HandlerPublication::Exposed {
-                    return Err(EngineExecutionError::NotImplemented {
-                        feature: "paired public deriving helpers for this private-constructor handler",
-                    });
-                }
-                let exposed = publication == HandlerPublication::Exposed
-                    || publication == HandlerPublication::Inhabited && !has_private_constructor;
-                let mut selected_scope = if exposed {
-                    public_scope.clone()
-                } else {
-                    body_scope.clone()
-                };
-                if has_private_constructor && publication == HandlerPublication::Inhabited {
-                    // withoutExposeFromCtors removes inherited section exposure
-                    // for the private default implementation; its dictionary
-                    // still passes an independent ordinary public admission.
-                    selected_scope.expose_definitions = false;
-                }
-                let request = ExistingDeriving {
-                    handlers: vec![handler.clone()],
-                    targets: vec![target.clone()],
-                    scope: selected_scope,
-                };
-                let outcome = match publication {
-                    HandlerPublication::Proof => {
-                        self.stage_derived_proof(&mut staged, &request, options, limits)?
-                    }
-                    HandlerPublication::HiddenHashHelper => self.stage_derived_hidden_helper(
-                        &mut staged,
-                        &request,
-                        "hash",
-                        options,
-                        limits,
-                    )?,
-                    HandlerPublication::Inhabited if has_private_constructor => self
-                        .stage_derived_hidden_helper(
-                            &mut staged,
-                            &request,
-                            "default",
-                            options,
-                            limits,
-                        )?,
-                    HandlerPublication::Exposed | HandlerPublication::Inhabited => {
-                        let checked = match staged.public.admit_existing_deriving(
-                            &request,
-                            Some(staged.private.environment()),
-                            options,
-                            limits,
-                        )? {
-                            Outcome::Complete(checked) => checked,
-                            Outcome::Inconclusive(reason) => {
-                                return Ok(Outcome::Inconclusive(reason));
-                            }
-                            Outcome::InternalFault(fault) => {
-                                return Ok(Outcome::InternalFault(fault));
-                            }
-                        };
-                        self.stage_derived_data(&mut staged, checked, options, limits)?
-                    }
-                };
-                match outcome {
-                    Outcome::Complete(()) => {}
-                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                }
+            };
+            match outcome {
+                Outcome::Complete(()) => {}
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             }
         }
         match self.check_new_names(original_private, &staged.public, public_scope)? {

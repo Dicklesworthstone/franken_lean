@@ -914,6 +914,19 @@ impl Engine {
         limits: EngineAdmissionLimits,
         scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
+        let deriving = match elaboration_outcome(fln_elab::source::deriving::prepare_mutual(
+            members,
+            self.environment(),
+            limits.kernel,
+            scope,
+        ))? {
+            Outcome::Complete(request) => request,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        let members = deriving
+            .as_ref()
+            .map_or(members, |request| request.syntax.as_slice());
         let computed = if members.len() == 1 {
             fln_elab::source::computed_fields::prepare(&members[0], scope)
                 .map_err(DefinitionFrontendError::Elaborate)
@@ -962,7 +975,32 @@ impl Engine {
             self.finish_source_inductive_auxiliaries(result, options, limits, scope, is_class)?;
         let result =
             self.finish_source_computed_fields(result, computed.as_ref(), options, limits)?;
-        self.finish_source_data_attributes(result, members, options, scope)
+        let result = self.finish_source_data_attributes(result, members, options, scope)?;
+        let Some(deriving) = deriving else {
+            return Ok(result);
+        };
+        let mut batch = match result {
+            Outcome::Complete(batch) => batch,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        // The base family and all requested suffixes remain one unpublished
+        // successor. A failure in any later class/member discards the prefix.
+        for request in deriving.groups {
+            batch = match self.finish_deriving_handlers(
+                batch,
+                (&request.handlers, &request.targets),
+                None,
+                options,
+                limits,
+                &request.scope,
+            )? {
+                Outcome::Complete(batch) => batch,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+        }
+        Ok(Outcome::Complete(batch))
     }
 
     fn finish_source_data_attributes(

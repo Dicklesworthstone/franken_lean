@@ -1,7 +1,7 @@
-//! The pin derives a nested family's printer as a partial helper with a local
-//! recursive Repr instance (Deriving/Util.lean and Deriving/Repr.lean). Its
-//! logical interface remains opaque: only the separately admitted executable
-//! companion may inspect the receiver or call the printer recursively.
+//! The pin derives nested and mutual printers as partial helpers with local
+//! recursive Repr instances (Deriving/Util.lean and Deriving/Repr.lean). Their
+//! logical interfaces remain opaque: only the separately admitted executable
+//! companion group may inspect receivers or call the printers recursively.
 use super::*;
 use fln_env::constants::OpaqueVal;
 
@@ -57,6 +57,123 @@ struct Body<'a> {
     target: &'a Expr,
     header: &'a [LocalDecl],
     reference: &'a LocalDecl,
+}
+
+struct Member {
+    family: InductiveVal,
+    indices: Vec<LocalDecl>,
+    target: Expr,
+    header: Vec<LocalDecl>,
+    receiver: LocalDecl,
+    precedence: LocalDecl,
+    helper_header: Vec<LocalDecl>,
+    helper: ConstantVal,
+    executable: Name,
+    witness: Expr,
+}
+
+/// Mutual families share parameters, but each peer owns its complete index
+/// telescope. Build every closed interface and inhabitance witness before
+/// introducing any recursive reference or dictionary into instance search.
+fn members(
+    context: &mut Context,
+    family: &InductiveVal,
+    parameters: &[LocalDecl],
+    indices: &[LocalDecl],
+    target: &Expr,
+    header: &[LocalDecl],
+    instance: &Name,
+) -> Result<Vec<Member>, NatDefinitionElabError> {
+    let budget = crate::records::RecordBudget::default();
+    if family.all.len() > budget.max_binders {
+        return Err(failure(SourceInferenceError::ResourceLimit));
+    }
+    if family.all.is_empty() || !family.all.contains(&family.base.name) {
+        return Err(unsupported(&family.base.name));
+    }
+    let dictionaries = header
+        .get(parameters.len() + indices.len()..)
+        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+    let levels: Vec<_> = family
+        .base
+        .level_params
+        .iter()
+        .cloned()
+        .map(Level::param)
+        .collect();
+    let mut members = Vec::new();
+    for (index, name) in family.all.iter().enumerate() {
+        context.tick()?;
+        let Some(ConstantInfo::Induct(peer)) = context.txn.env.find(name).cloned() else {
+            return Err(unsupported(&family.base.name));
+        };
+        if peer.is_unsafe
+            || peer.all != family.all
+            || peer.num_params != family.num_params
+            || peer.base.level_params != family.base.level_params
+        {
+            return Err(unsupported(&peer.base.name));
+        }
+        if peer.num_indices as usize > budget.max_binders.saturating_sub(parameters.len())
+            || peer.ctors.len() > budget.max_binders
+        {
+            return Err(failure(SourceInferenceError::ResourceLimit));
+        }
+        let (indices, target, header) = if peer.base.name == family.base.name {
+            (indices.to_vec(), target.clone(), header.to_vec())
+        } else {
+            let mut application = Typed {
+                value: Expr::const_(peer.base.name.clone(), levels.clone()),
+                type_: context.instantiate_params(
+                    &peer.base.type_,
+                    &peer.base.level_params,
+                    &levels,
+                )?,
+            };
+            for parameter in parameters {
+                context.tick()?;
+                application = context.match_apply(application, value(parameter))?;
+            }
+            let (indices, target) = family_indices(context, &peer, &application.value)?;
+            let mut header = parameters.to_vec();
+            header.extend(indices.iter().cloned());
+            header.extend(dictionaries.iter().cloned());
+            (indices, target, header)
+        };
+        let helper = Name::str(
+            instance.clone(),
+            if family.all.len() == 1 {
+                "repr".to_owned()
+            } else {
+                format!("repr_{}", index + 1)
+            },
+        );
+        let executable = Name::str(helper.clone(), "_unsafe_rec");
+        let receiver = local(context, named("x"), target.clone(), BinderInfo::Default)?;
+        let precedence = local(context, named("prec"), nat_const(), BinderInfo::Default)?;
+        let mut helper_header = header.clone();
+        helper_header.extend([receiver.clone(), precedence.clone()]);
+        let nil = context.constant(&named("Std.Format.nil"))?;
+        let helper_type = close(context, nil, &helper_header)?.type_;
+        let witness = context.partial_inhabitant(&helper_type)?;
+        members.push(Member {
+            family: peer,
+            indices,
+            target,
+            header,
+            receiver,
+            precedence,
+            helper_header,
+            helper: ConstantVal {
+                name: helper,
+                level_params: family.base.level_params.clone(),
+                type_: helper_type,
+            },
+            executable,
+            witness,
+        });
+    }
+    Ok(members)
 }
 
 impl Body<'_> {
@@ -195,53 +312,21 @@ pub(super) fn elaborate(
     header: &[LocalDecl],
     instance: Name,
 ) -> Result<DerivedInstance, NatDefinitionElabError> {
-    let helper = Name::str(instance.clone(), "repr");
-    let executable = Name::str(helper.clone(), "_unsafe_rec");
-    let receiver = local(context, named("x"), target.clone(), BinderInfo::Default)?;
-    let precedence = local(context, named("prec"), nat_const(), BinderInfo::Default)?;
-    let mut helper_header = header.to_vec();
-    helper_header.extend([receiver.clone(), precedence.clone()]);
-    let nil = context.constant(&named("Std.Format.nil"))?;
-    let helper_type = close(context, nil, &helper_header)?.type_;
-    // Find the witness before installing the recursive dictionary. The
-    // executable function must never justify its own logical inhabitance.
-    let witness = context.partial_inhabitant(&helper_type)?;
-    let reference = local(
-        context,
-        Name::anonymous(),
-        helper_type.clone(),
-        BinderInfo::Default,
+    let members = members(
+        context, family, parameters, indices, target, header, &instance,
     )?;
-    let dictionary = recursive_dictionary(
-        context,
-        &reference,
-        header,
-        indices,
-        target,
-        parameters.len(),
-    )?;
-    let mut body = Body {
-        family,
-        parameters,
-        indices,
-        target,
-        header,
-        reference: &reference,
-    }
-    .elaborate(context, &receiver, &precedence)?;
-    body.value = Expr::let_e(
-        dictionary.user_name,
-        dictionary.type_,
-        dictionary
-            .value
-            .ok_or_else(|| failure(SourceInferenceError::Scope))?,
-        body.value
-            .abstract_fvar(&dictionary.id, 0)
-            .map_err(|_| failure(SourceInferenceError::Scope))?,
-        false,
-    );
-    let mut implementation = bind(context, body, &helper_header)?;
-    context.constrain_type(&implementation.type_, &helper_type)?;
+    let selected = members
+        .iter()
+        .position(|member| member.family.base.name == family.base.name)
+        .ok_or_else(|| unsupported(&family.base.name))?;
+    let helpers: Vec<_> = members
+        .iter()
+        .map(|member| member.helper.name.clone())
+        .collect();
+    let executables: Vec<_> = members
+        .iter()
+        .map(|member| member.executable.clone())
+        .collect();
     let levels: Vec<_> = family
         .base
         .level_params
@@ -249,21 +334,90 @@ pub(super) fn elaborate(
         .cloned()
         .map(Level::param)
         .collect();
-    let abstracted = implementation
-        .value
-        .abstract_fvar(&reference.id, 0)
-        .map_err(|_| failure(SourceInferenceError::Scope))?;
-    implementation.value = context.substitute(
-        &abstracted,
-        &Expr::const_(executable.clone(), levels.clone()),
-    )?;
-    context.require_resolved(&[implementation.value.clone(), implementation.type_.clone()])?;
-    if implementation.value.has_fvar() || implementation.value.has_loose_bvars() {
-        return Err(failure(SourceInferenceError::Scope));
+    let mut references = Vec::new();
+    for member in &members {
+        context.tick()?;
+        references.push(local(
+            context,
+            Name::anonymous(),
+            member.helper.type_.clone(),
+            BinderInfo::Default,
+        )?);
     }
+    let mut implementations = Vec::new();
+    for (member, reference) in members.iter().zip(&references) {
+        context.tick()?;
+        let saved = context.txn.lctx.clone();
+        let mut dictionaries = Vec::new();
+        for (peer, reference) in members.iter().zip(&references) {
+            context.tick()?;
+            dictionaries.push(recursive_dictionary(
+                context,
+                reference,
+                &peer.header,
+                &peer.indices,
+                &peer.target,
+                parameters.len(),
+            )?);
+        }
+        let mut body = Body {
+            family: &member.family,
+            parameters,
+            indices: &member.indices,
+            target: &member.target,
+            header: &member.header,
+            reference,
+        }
+        .elaborate(context, &member.receiver, &member.precedence)?;
+        for dictionary in dictionaries.into_iter().rev() {
+            context.tick()?;
+            body.value = Expr::let_e(
+                dictionary.user_name,
+                dictionary.type_,
+                dictionary
+                    .value
+                    .ok_or_else(|| failure(SourceInferenceError::Scope))?,
+                body.value
+                    .abstract_fvar(&dictionary.id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                false,
+            );
+        }
+        let mut implementation = bind(context, body, &member.helper_header)?;
+        context.constrain_type(&implementation.type_, &member.helper.type_)?;
+        // Peers remain typed private locals during elaboration. Only a closed
+        // body may replace them by names in the one untrusted Partial block.
+        for (reference, executable) in references.iter().zip(&executables) {
+            context.tick()?;
+            let abstracted = implementation
+                .value
+                .abstract_fvar(&reference.id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            implementation.value = context.substitute(
+                &abstracted,
+                &Expr::const_(executable.clone(), levels.clone()),
+            )?;
+        }
+        context.require_resolved(&[implementation.value.clone(), implementation.type_.clone()])?;
+        if implementation.value.has_fvar() || implementation.value.has_loose_bvars() {
+            return Err(failure(SourceInferenceError::Scope));
+        }
+        implementations.push(DefinitionVal {
+            base: ConstantVal {
+                name: member.executable.clone(),
+                ..member.helper.clone()
+            },
+            value: implementation.value,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Partial,
+            all: executables.clone(),
+        });
+        context.txn.lctx = saved;
+    }
+    let selected = &members[selected];
     let mut printer = Typed {
-        value: Expr::const_(helper.clone(), levels),
-        type_: helper_type.clone(),
+        value: Expr::const_(selected.helper.name.clone(), levels),
+        type_: selected.helper.type_.clone(),
     };
     for parameter in header {
         printer = context.match_apply(printer, value(parameter))?;
@@ -271,41 +425,30 @@ pub(super) fn elaborate(
     let carrier = typed(context, target.clone())?;
     let dictionary = call(context, "Repr.mk", &[carrier, printer])?;
     let instance_term = close(context, dictionary, header)?;
-    let helper_base = ConstantVal {
-        name: helper.clone(),
-        level_params: family.base.level_params.clone(),
-        type_: helper_type,
-    };
+    let mut declarations = Vec::new();
+    for member in members {
+        context.tick()?;
+        declarations.push(Declaration::Opaque(OpaqueVal {
+            base: member.helper,
+            value: member.witness,
+            is_unsafe: false,
+            all: helpers.clone(),
+        }));
+    }
+    declarations.push(Declaration::Mutual(implementations));
+    declarations.push(Declaration::Defn(DefinitionVal {
+        base: ConstantVal {
+            name: instance.clone(),
+            level_params: family.base.level_params.clone(),
+            type_: instance_term.type_,
+        },
+        value: instance_term.value,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![instance.clone()],
+    }));
     Ok(DerivedInstance {
-        declarations: vec![
-            Declaration::Opaque(OpaqueVal {
-                base: helper_base.clone(),
-                value: witness,
-                is_unsafe: false,
-                all: vec![helper],
-            }),
-            Declaration::Mutual(vec![DefinitionVal {
-                base: ConstantVal {
-                    name: executable.clone(),
-                    ..helper_base
-                },
-                value: implementation.value,
-                hints: ReducibilityHints::Regular(1),
-                safety: DefinitionSafety::Partial,
-                all: vec![executable],
-            }]),
-            Declaration::Defn(DefinitionVal {
-                base: ConstantVal {
-                    name: instance.clone(),
-                    level_params: family.base.level_params.clone(),
-                    type_: instance_term.type_,
-                },
-                value: instance_term.value,
-                hints: ReducibilityHints::Regular(1),
-                safety: DefinitionSafety::Safe,
-                all: vec![instance.clone()],
-            }),
-        ],
+        declarations,
         instance,
     })
 }

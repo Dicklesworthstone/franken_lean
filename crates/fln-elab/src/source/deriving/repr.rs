@@ -508,7 +508,7 @@ pub(super) fn elaborate(
     target: &Expr,
     is_record: bool,
 ) -> Result<DerivedInstance, NatDefinitionElabError> {
-    if family.all.len() != 1 || (is_record && family.num_nested != 0) {
+    if is_record && (family.all.len() != 1 || family.num_nested != 0) {
         return Err(unsupported(&family.base.name));
     }
     let mut parameter_type = &family.base.type_;
@@ -560,7 +560,7 @@ pub(super) fn elaborate(
             Err(error) => return Err(error),
         }
     }
-    if family.num_nested != 0 {
+    if family.num_nested != 0 || family.all.len() != 1 {
         return nested::elaborate(
             context, family, parameters, &indices, &target, &header, instance,
         );
