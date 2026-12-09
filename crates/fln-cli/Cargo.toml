@@ -14,10 +14,14 @@ fln = { path = "../fln" }
 fln-bignum = { path = "../fln-bignum" }
 fln-core = { path = "../fln-core" }
 fln-hash = { path = "../fln-hash" }
+fln-hound = { path = "../fln-hound" }
 fln-lake = { path = "../fln-lake" }
+fln-ledger = { path = "../fln-ledger" }
+fln-mcp = { path = "../fln-mcp" }
 fln-parse = { path = "../fln-parse" }
 fln-server = { path = "../fln-server" }
 fln-syntax = { path = "../fln-syntax" }
+fln-trace = { path = "../fln-trace" }
 
 [dev-dependencies]
 fln-elab = { path = "../fln-elab" }

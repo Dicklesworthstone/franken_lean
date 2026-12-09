@@ -151,6 +151,10 @@ impl CasStore {
         self.objects.get(digest)
     }
 
+    pub fn objects(&self) -> &BTreeMap<Digest, StoredCasObject> {
+        &self.objects
+    }
+
     /// Retrieve an untrusted [`CasCandidate`] copy of a stored object (or `None`
     /// on miss), enforcing FL-INV-05 by returning candidate data rather than an
     /// unverified admission token.

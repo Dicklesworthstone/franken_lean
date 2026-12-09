@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod cache_cli;
 mod capsule;
 mod goal_traces;
 #[cfg(test)]
@@ -19,7 +20,9 @@ mod guard_spec_tests;
 mod imported_ir;
 mod lake_build;
 mod lean_deps;
+pub mod mcp_server;
 mod output;
+mod replay_cli;
 pub mod runtime_plane;
 mod source_check;
 mod source_evaluation;
@@ -258,9 +261,9 @@ const USAGE: &str = concat!(
     "  fln identity [--json]\n",
     "  fln serve-lsp\n",
     "  fln doctor [--json]\n",
-    "  fln serve-mcp [--json]\n",
-    "  fln replay [--json] PATH\n",
-    "  fln cache [inspect | clear | stats]\n",
+    "  fln serve-mcp [--cache-dir DIR] [--max-bytes BYTES] [--allow-write-tools]\n",
+    "  fln replay [--json] [--max-bytes BYTES] [--blame NODE_ID] [--impact NODE_ID] [--trust-cone DECL] PATH\n",
+    "  fln cache [stats | inspect | put | verify | clear] [--dir DIR] [--json]\n",
     "  fln build explain\n",
     "  fln seal-capsule [--json] [--max-bytes BYTES] --output PATH MODULE_DIR\n",
     "  fln verify-capsule [--json] [--require-semantic] [--max-bytes BYTES] PATH\n",
@@ -272,8 +275,10 @@ const USAGE: &str = concat!(
     "`doctor` probes the local toolchain environment (pinned Reference toolchain,\n",
     "pin agreement, census shards, optional D2 tools, a live kernel admission) and\n",
     "names the planned subsystems that are not implemented yet.\n",
-    "`serve-mcp`, `replay`, and `cache` are planned capabilities that are not\n",
-    "implemented; they print a typed notice and exit 5.\n",
+    "`serve-mcp` runs the Envoy stdio JSON-RPC 2.0 MCP server (write tools default-off).\n",
+    "`replay` verifies SHA-256 Palimpsest replay bundles (FLNRPLY1) / trace streams (FLNTRCE1)\n",
+    "and rebuilds the Welding-Law CausalProofGraph for blame/impact/trust queries.\n",
+    "`cache` manages the FL-INV-05 crash-safe DiskCasStore (stats, inspect, put, verify, clear).\n",
     "`build explain` compares the last successful `lake build` snapshot with the\n",
     "tree: changed inputs with old and new hashes, and the Reference (file-cone)\n",
     "rebuild decision. The native decision is unavailable (no Ledger records). It\n",
@@ -673,6 +678,9 @@ enum MultiplexerCommand {
         olean_epoch: Option<String>,
     },
     ServeLsp,
+    ServeMcp(mcp_server::McpServerConfig),
+    Replay(replay_cli::ReplayCommand),
+    Cache(cache_cli::CacheSubcommand),
     Goals {
         path: PathBuf,
         line: Option<usize>,
@@ -2259,11 +2267,14 @@ fn parse_command(
     if command == "doctor" {
         return parse_doctor(arguments.collect());
     }
-    if command == "serve-mcp" || command == "replay" || command == "cache" {
-        return parse_capability_notice(
-            command.to_string_lossy().into_owned(),
-            arguments.collect(),
-        );
+    if command == "serve-mcp" {
+        return mcp_server::parse(arguments.collect()).map(MultiplexerCommand::ServeMcp);
+    }
+    if command == "replay" {
+        return replay_cli::parse(arguments.collect()).map(MultiplexerCommand::Replay);
+    }
+    if command == "cache" {
+        return cache_cli::parse(arguments.collect()).map(MultiplexerCommand::Cache);
     }
     if command == "build" {
         let mut rest: Vec<OsString> = arguments.collect();
@@ -17064,6 +17075,9 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
         }) => inspect_ir(&path, max_bytes, json, declarations),
         Ok(MultiplexerCommand::IrRun(arguments)) => imported_ir::run(arguments),
         Ok(MultiplexerCommand::ServeLsp) => serve_lsp(),
+        Ok(MultiplexerCommand::ServeMcp(config)) => mcp_server::run(config),
+        Ok(MultiplexerCommand::Replay(command)) => replay_cli::run(command),
+        Ok(MultiplexerCommand::Cache(command)) => cache_cli::run(command),
         Ok(MultiplexerCommand::Goals {
             path,
             line,

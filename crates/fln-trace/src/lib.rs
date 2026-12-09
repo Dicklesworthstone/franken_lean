@@ -45,10 +45,10 @@ pub use graph::{
     ConservativePotentialCone, RichGraphEdge,
 };
 pub use journal::{
-    EdgeMetadata, EdgeSpan, JournalEvent, JournalEventPayload, RedactionPolicy,
-    TRACE_CODEC_VERSION, TRACE_WIRE_MAGIC, TraceError, TraceInconclusive, TraceLimits, TracePhase,
-    TraceRingBuffer, decode_events, encode_events, journal_digest, pack_replay_bundle,
-    redact_events, unpack_replay_bundle,
+    EdgeMetadata, EdgeSpan, JournalEvent, JournalEventPayload, REPLAY_BUNDLE_MAGIC,
+    RedactionPolicy, TRACE_CODEC_VERSION, TRACE_WIRE_MAGIC, TraceError, TraceInconclusive,
+    TraceLimits, TracePhase, TraceRingBuffer, decode_events, decode_replay_bundle, encode_events,
+    encode_replay_bundle, journal_digest, pack_replay_bundle, redact_events, unpack_replay_bundle,
 };
 
 // ---------------------------------------------------------------------------

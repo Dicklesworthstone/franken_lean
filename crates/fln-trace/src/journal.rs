@@ -17,6 +17,8 @@ use crate::{
 
 /// Magic header for canonical Palimpsest trace streams (`FLNTRCE1`).
 pub const TRACE_WIRE_MAGIC: &[u8; 8] = b"FLNTRCE1";
+/// Magic header for self-contained SHA-256 sealed replay bundles (`FLNRPLY1`).
+pub const REPLAY_BUNDLE_MAGIC: &[u8; 8] = b"FLNRPLY1";
 /// Current canonical Palimpsest wire version.
 pub const TRACE_CODEC_VERSION: u32 = 1;
 
@@ -534,6 +536,68 @@ pub fn unpack_replay_bundle(
         });
     }
     decode_events(&bundle.trace_bytes, limits)
+}
+
+/// Serialize a sealed [`ReplayBundle`] into a self-contained `FLNRPLY1` file
+/// carrying its SHA-256 digest, declaration list, and canonical `FLNTRCE1` trace.
+pub fn encode_replay_bundle(bundle: &ReplayBundle) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(REPLAY_BUNDLE_MAGIC);
+    out.extend_from_slice(&TRACE_CODEC_VERSION.to_le_bytes());
+    out.extend_from_slice(&bundle.hash);
+    out.extend_from_slice(&(bundle.declarations.len() as u64).to_le_bytes());
+    for decl in &bundle.declarations {
+        write_name(&mut out, decl);
+    }
+    out.extend_from_slice(&(bundle.trace_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&bundle.trace_bytes);
+    out
+}
+
+/// Decode and SHA-256 verify a self-contained `FLNRPLY1` file under `limits`,
+/// returning both the [`ReplayBundle`] header and its decoded [`JournalEvent`]s.
+pub fn decode_replay_bundle(
+    bytes: &[u8],
+    limits: TraceLimits,
+) -> Result<(ReplayBundle, Vec<JournalEvent>), TraceError> {
+    if bytes.len() > limits.max_bytes {
+        return Err(TraceInconclusive::ByteLimit.into());
+    }
+    let mut r = ByteReader::new(bytes);
+    let magic = r.take(8)?;
+    if magic != REPLAY_BUNDLE_MAGIC {
+        return Err(TraceError::Encoding("bad replay bundle magic"));
+    }
+    let version = r.u32()?;
+    if version != TRACE_CODEC_VERSION {
+        return Err(TraceError::UnsupportedVersion(version));
+    }
+    let hash_slice = r.take(32)?;
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(hash_slice);
+    let decl_count = usize::try_from(r.u64()?).map_err(|_| TraceInconclusive::NodeLimit)?;
+    if decl_count > limits.max_nodes {
+        return Err(TraceInconclusive::NodeLimit.into());
+    }
+    let mut declarations = Vec::with_capacity(decl_count.min(1024));
+    for _ in 0..decl_count {
+        declarations.push(read_name(&mut r)?);
+    }
+    let trace_len = usize::try_from(r.u64()?).map_err(|_| TraceInconclusive::ByteLimit)?;
+    if trace_len > limits.max_bytes {
+        return Err(TraceInconclusive::ByteLimit.into());
+    }
+    let trace_bytes = r.take(trace_len)?.to_vec();
+    if !r.is_eof() {
+        return Err(TraceError::Encoding("trailing bytes in replay bundle"));
+    }
+    let bundle = ReplayBundle {
+        hash,
+        declarations,
+        trace_bytes,
+    };
+    let events = unpack_replay_bundle(&bundle, limits)?;
+    Ok((bundle, events))
 }
 
 pub fn encode_events(events: &[JournalEvent]) -> Vec<u8> {
