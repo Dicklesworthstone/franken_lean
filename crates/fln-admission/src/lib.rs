@@ -9065,6 +9065,39 @@ pub fn decode_checker_name(
 /// allocation, children before parents, so a term shared in memory crosses as
 /// its DAG rather than its tree. `None` once the encoding would pass `limit`
 /// bytes, without ever holding more than that.
+/// Fast multiplicative pointer/integer hasher for internal DAG dedup sets
+/// (avoids SipHash overhead on trusted internal pointer/usize keys).
+#[derive(Default)]
+struct FastPtrHasher(u64);
+
+impl std::hash::Hasher for FastPtrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type FastPtrMap<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FastPtrHasher>>;
+type FastPtrSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FastPtrHasher>>;
+
 fn encode_checker_expr_dag(expression: &Expr, limit: usize) -> Option<Vec<u8>> {
     use fln_checker::wire as tag;
     use fln_core::expr::ExprNode;
@@ -9095,7 +9128,7 @@ fn encode_checker_expr_dag(expression: &Expr, limit: usize) -> Option<Vec<u8>> {
     // nodes stay separate records, which costs bytes and never meaning.
     let identity = |term: &Expr| std::ptr::from_ref(term.node()).addr();
 
-    let mut index: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+    let mut index: FastPtrMap<usize, u32> = FastPtrMap::default();
     let mut order: Vec<&Expr> = Vec::new();
     let mut pending: Vec<(&Expr, bool)> = vec![(expression, false)];
     while let Some((term, children_done)) = pending.pop() {
@@ -9422,7 +9455,7 @@ const QUOTIENT_FAMILY: &[&[&str]] = &[
 
 fn collect_constant_names(
     root: &Expr,
-    seen: &mut std::collections::HashSet<*const ExprNode>,
+    seen: &mut FastPtrSet<*const ExprNode>,
     out: &mut Vec<Name>,
 ) {
     let mut stack = vec![root];
@@ -9474,7 +9507,7 @@ fn collect_constant_names(
 /// not walked eagerly here. Opaque values stay folded.
 fn queue_base_dependencies(
     info: &ConstantInfo,
-    seen: &mut std::collections::HashSet<*const ExprNode>,
+    seen: &mut FastPtrSet<*const ExprNode>,
     pending: &mut Vec<Name>,
 ) {
     collect_constant_names(&info.constant_val().type_, seen, pending);
@@ -9735,7 +9768,7 @@ fn frontier_closure_merge_delta_bytes(job: &FrontierJob) -> u64 {
 
 fn checker_wire_expr_bytes(
     expr: &fln_checker::wire::WireExpr,
-    seen_slices: &mut std::collections::HashSet<usize>,
+    seen_slices: &mut FastPtrSet<usize>,
 ) -> u64 {
     let mut total = 0_u64;
     if !expr.nodes().is_empty() && seen_slices.insert(expr.nodes().as_ptr().addr()) {
@@ -9748,7 +9781,7 @@ fn checker_wire_expr_bytes(
 }
 
 fn checker_entries_bytes(entries: &[CheckerConstantEntry]) -> u64 {
-    let mut seen_slices = std::collections::HashSet::new();
+    let mut seen_slices = FastPtrSet::default();
     let mut total = 0_u64;
     for entry in entries {
         let decl = entry.declaration();
@@ -9835,7 +9868,7 @@ impl CheckerProjectionCache {
             Ok(validated) => validated,
             Err(other) => return Err(checker_projection_failure(other).unwrap_err()),
         };
-        let mut seen_nodes = std::collections::HashSet::new();
+        let mut seen_nodes = FastPtrSet::default();
         let mut raw_deps = Vec::new();
         queue_base_dependencies(info, &mut seen_nodes, &mut raw_deps);
         let mut seen_names = std::collections::HashSet::with_capacity(raw_deps.len());
@@ -9903,7 +9936,7 @@ fn checker_environment_covering_cached(
     limits: CheckerExecutionLimits,
     projection_cache: Option<&CheckerProjectionCache>,
 ) -> Result<(CheckerConstantEnvironment, u64), String> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = FastPtrSet::default();
     let mut pending = Vec::new();
     for root in roots {
         collect_constant_names(root, &mut seen, &mut pending);
@@ -10575,7 +10608,7 @@ fn review_with_independent_checker(
     let retained_candidate_bytes = match declaration {
         Declaration::Thm(_) | Declaration::Opaque(_) => {
             // Retained base entries drop theorem/opaque bodies; only header type stays.
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = FastPtrSet::default();
             (std::mem::size_of::<CheckerConstantEntry>() + 64) as u64
                 + checker_wire_expr_bytes(candidate.declaration().type_(), &mut seen)
         }

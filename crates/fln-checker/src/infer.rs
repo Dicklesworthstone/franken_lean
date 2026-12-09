@@ -4343,27 +4343,7 @@ impl<'a> InferenceEngine<'a> {
         } else {
             (self.control.budget.defeq, false)
         };
-        let mut saw_cancellation = false;
-        let outcome = {
-            let cancelled = &mut *self.cancelled;
-            let mut observed = || {
-                let stop = cancelled();
-                saw_cancellation |= stop;
-                stop
-            };
-            def_eq_before_typed_with(
-                actual,
-                declared,
-                self.reduction.as_ref(),
-                preflight_budget,
-                &mut observed,
-            )
-        };
-        let outcome = if preflight_capped
-            && !saw_cancellation
-            && let DefEqOutcome::Inconclusive(ref stop) = outcome
-            && stop.missing_theorem_body().is_none()
-        {
+        if preflight_capped {
             let steps_before = self.control.progress.steps;
             if self.proof_conversion(actual, declared)? {
                 let steps_needed = self.control.progress.steps.saturating_sub(steps_before);
@@ -4371,16 +4351,18 @@ impl<'a> InferenceEngine<'a> {
                     .insert(cache_fp, actual, declared, steps_needed);
                 return Ok(());
             }
-            def_eq_before_typed_with(
-                actual,
-                declared,
-                self.reduction.as_ref(),
-                self.control.budget.defeq,
-                &mut *self.cancelled,
-            )
-        } else {
-            outcome
-        };
+        }
+        let outcome = def_eq_before_typed_with(
+            actual,
+            declared,
+            self.reduction.as_ref(),
+            if preflight_capped {
+                self.control.budget.defeq
+            } else {
+                preflight_budget
+            },
+            &mut *self.cancelled,
+        );
         match outcome {
             DefEqOutcome::Equal(_) => {
                 self.domain_conversions
@@ -5348,6 +5330,23 @@ impl<'a> InferenceEngine<'a> {
         root: ExprId,
         phase: InferencePhase,
     ) -> Result<WireExpr, LeafHalt> {
+        if function.instantiations.is_empty()
+            && root == function.term.root()
+            && wire_expr_fits_materialization(&function.term, self.control.budget.materialization)
+        {
+            if (self.cancelled)() {
+                return Err(LeafHalt::stop(InferenceStop::Materialization {
+                    phase,
+                    stop: TermStop::Cancelled {
+                        at: root.index(),
+                        polls: 1,
+                        completed_steps: 0,
+                    },
+                    progress: self.control.progress,
+                }));
+            }
+            return Ok((*function.term).clone());
+        }
         if let Some(node) = function.term.node(root) {
             match node {
                 ExprNode::Bound { index } => {
@@ -5895,50 +5894,9 @@ impl<'a> InferenceEngine<'a> {
         } else {
             None
         };
-        let mut preflight_capped = false;
-        let mut saw_cancellation = false;
-        let outcome = match conversion {
-            ConversionMode::Ordinary => {
-                let current_bindings = self.reduction.free_bindings();
-                if current_bindings != self.argument_memo_bindings.as_slice() {
-                    self.argument_memo = ArgumentMemo::default();
-                    self.argument_memo_bindings.clear();
-                    self.argument_memo_bindings
-                        .extend_from_slice(current_bindings);
-                }
-                let (preflight_budget, capped) = if self.allow_proof_conversion {
-                    untyped_preflight_budget(self.control.budget.defeq)
-                } else {
-                    (self.control.budget.defeq, false)
-                };
-                preflight_capped = capped;
-                let cancelled = &mut *self.cancelled;
-                let mut observed = || {
-                    let stop = cancelled();
-                    saw_cancellation |= stop;
-                    stop
-                };
-                def_eq_before_typed_with_memo(
-                    actual,
-                    expected,
-                    self.reduction.as_ref(),
-                    preflight_budget,
-                    &mut self.argument_memo,
-                    &mut observed,
-                )
-            }
-            ConversionMode::EagerReduce => def_eq_eager_with(
-                actual,
-                expected,
-                self.reduction.as_ref(),
-                self.control.budget.defeq,
-                &mut *self.cancelled,
-            ),
-        };
-        let outcome = if preflight_capped
-            && !saw_cancellation
-            && let DefEqOutcome::Inconclusive(ref stop) = outcome
-            && stop.missing_theorem_body().is_none()
+        if conversion == ConversionMode::Ordinary
+            && self.allow_proof_conversion
+            && untyped_preflight_budget(self.control.budget.defeq).1
         {
             let steps_before = self.control.progress.steps;
             if self.proof_conversion(actual, expected)? {
@@ -5949,16 +5907,32 @@ impl<'a> InferenceEngine<'a> {
                 }
                 return Ok(());
             }
-            def_eq_before_typed_with_memo(
+        }
+        let outcome = match conversion {
+            ConversionMode::Ordinary => {
+                let current_bindings = self.reduction.free_bindings();
+                if current_bindings != self.argument_memo_bindings.as_slice() {
+                    self.argument_memo = ArgumentMemo::default();
+                    self.argument_memo_bindings.clear();
+                    self.argument_memo_bindings
+                        .extend_from_slice(current_bindings);
+                }
+                def_eq_before_typed_with_memo(
+                    actual,
+                    expected,
+                    self.reduction.as_ref(),
+                    self.control.budget.defeq,
+                    &mut self.argument_memo,
+                    &mut *self.cancelled,
+                )
+            }
+            ConversionMode::EagerReduce => def_eq_eager_with(
                 actual,
                 expected,
                 self.reduction.as_ref(),
                 self.control.budget.defeq,
-                &mut self.argument_memo,
                 &mut *self.cancelled,
-            )
-        } else {
-            outcome
+            ),
         };
         match outcome {
             DefEqOutcome::Equal(_) => {
