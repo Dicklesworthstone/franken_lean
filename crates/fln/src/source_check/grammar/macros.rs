@@ -33,7 +33,7 @@ pub(super) use coercions::validate_kinds;
 mod raw_coercions;
 pub(super) use raw_coercions::validate as validate_raw;
 mod sequences;
-pub(crate) use sequences::whole as whole_sequence;
+pub(crate) use sequences::quotation as whole_sequence;
 
 pub(super) fn validate_contracts(
     base: &Environment,
@@ -254,7 +254,7 @@ fn pattern_program(
             if path.len() >= limits.max_depth.min(64) {
                 return Err(limit("source macro pattern path", limits.max_depth.min(64)));
             }
-            if let Some(sequence) = whole_sequence(operand)? {
+            if let Some(sequence) = sequences::whole(operand)? {
                 if let Some(variable) = sequence.variable {
                     let variable = fln_syntax::hygiene::add_macro_scope(
                         &name("Lean.Elab.Command.elabMacro"),
@@ -758,23 +758,37 @@ pub(crate) fn scalar_program(
                     limits.max_depth.min(64),
                 ));
             }
-            if sequences::is_whole_slot(syntax) {
+            if sequences::is_quotation_slot(syntax) {
                 // The marker's annotation, dollar framing and names are
                 // metadata, but still consume the same complete budget as
                 // executable quotation nodes before anything is cloned.
+                let Syntax::Node { kind, args, .. } = syntax else {
+                    unreachable!("quotation slot checked")
+                };
+                if args.len() >= limits.max_depth.min(64) {
+                    return Err(limit(
+                        "source macro quotation node arguments",
+                        limits.max_depth.min(64),
+                    ));
+                }
+                work = work.saturating_add(args.len());
+                bytes = bytes.saturating_add(kind.to_canonical_bytes().len());
                 let mut measured = Usage { work, bytes };
-                measure_pattern_metadata_at(syntax, &mut measured, limits, depth)?;
+                measure_pattern_metadata_at(&args[0], &mut measured, limits, depth + 1)?;
                 work = measured.work;
                 bytes = measured.bytes;
                 let sequence = whole_sequence(syntax)?.expect("whole sequence slot checked");
-                let variable = sequence.variable.ok_or_else(|| {
+                let variable = sequence.capture.variable.ok_or_else(|| {
                     unsupported("an exported quotation splice without a bound sequence")
                 })?;
-                if sequences.get(variable) != Some(&sequence.type_) {
+                if sequences.get(variable) != Some(&sequence.capture.type_) {
                     return Err(unsupported(
                         "exported sequence macros require the same capture family, separator and syntax kind",
                     ));
                 }
+                // These are ordinary quoted children, subject to exactly the
+                // same capture, hygiene, depth and byte checks as other nodes.
+                pending.extend(sequence.tail.iter().map(|child| (child, depth + 1)));
                 continue;
             }
             match syntax {
@@ -1309,7 +1323,7 @@ impl Builder<'_> {
             Syntax::Missing => Err(unsupported("missing syntax in an exported quotation")),
             Syntax::Node { kind, args, .. } => {
                 if let Some(sequence) = whole_sequence(syntax)? {
-                    let variable = sequence.variable.ok_or_else(|| {
+                    let variable = sequence.capture.variable.ok_or_else(|| {
                         unsupported("an exported quotation splice without a bound sequence")
                     })?;
                     let (path, _) = variables
@@ -1321,9 +1335,9 @@ impl Builder<'_> {
                     let captured = self.capture(input, path)?;
                     let array = self.app("Lean.Syntax.getArgs", &[], [captured])?;
                     let kind_type = self.constant("Lean.SyntaxNodeKind", &[])?;
-                    let kind_value = self.quoted_name(&sequence.type_.kind)?;
+                    let kind_value = self.quoted_name(&sequence.capture.type_.kind)?;
                     let kinds = self.list(kind_type, vec![kind_value])?;
-                    let array = match sequence.type_.family {
+                    let mut array = match sequence.capture.type_.family {
                         sequences::SequenceFamily::Many => {
                             // These are opaque logically and identity only
                             // under their pinned implemented_by contracts.
@@ -1345,6 +1359,21 @@ impl Builder<'_> {
                             )?
                         }
                     };
+                    for child in sequence.tail {
+                        let child = self.syntax(
+                            child,
+                            variables,
+                            source,
+                            input,
+                            info,
+                            quotation,
+                            scope,
+                            depth + 1,
+                        )?;
+                        let syntax_type = self.constant("Lean.Syntax", &[])?;
+                        array =
+                            self.app("Array.push", &[Level::zero()], [syntax_type, array, child])?;
+                    }
                     let kind = self.quoted_name(kind)?;
                     return self.app("Lean.Syntax.node", &[], [info.clone(), kind, array]);
                 }

@@ -28,6 +28,8 @@ use std::process::Command;
 
 #[path = "macro_source_tests/direct_sequences.rs"]
 mod direct_sequences;
+#[path = "macro_source_tests/fixed_tail_sequences.rs"]
+mod fixed_tail_sequences;
 #[path = "macro_source_tests/mixed_kinds.rs"]
 mod mixed_kinds;
 #[path = "macro_source_tests/physical_keys.rs"]

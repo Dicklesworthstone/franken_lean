@@ -4,7 +4,8 @@
 //! without checking its null kind, separator spelling, or element kinds. Its
 //! type still matters when quotation inserts the array: changing the family,
 //! separator or syntax kinds may select a nontrivial coercion. This compiler
-//! supports identity forwarding and leaves those conversions explicit refusals.
+//! supports identity forwarding with a fixed quotation suffix and leaves those
+//! conversions explicit refusals.
 
 use super::*;
 
@@ -25,22 +26,26 @@ pub(crate) struct SequenceCapture<'a> {
     pub type_: SequenceType,
 }
 
+pub(crate) struct SequenceQuotation<'a> {
+    pub capture: SequenceCapture<'a>,
+    pub tail: &'a [Syntax],
+}
+
 fn empty(syntax: &Syntax) -> bool {
     matches!(syntax, Syntax::Node { kind, args, .. }
         if *kind == name("null") && args.is_empty())
 }
 
-pub(super) fn is_whole_slot(syntax: &Syntax) -> bool {
+pub(super) fn is_quotation_slot(syntax: &Syntax) -> bool {
     matches!(syntax, Syntax::Node { kind, args, .. }
         if *kind == name("null")
-            && matches!(args.as_slice(), [Syntax::Node { kind, .. }]
+            && matches!(args.first(), Some(Syntax::Node { kind, .. })
                 if kind.leaf_view() == LeafView::Str("antiquot_suffix_splice")))
 }
 
-/// Read one complete null slot containing a plain repetition suffix. Both
-/// source patterns and normalized templates retain this framing. Bracketed
-/// iteration, optional captures, and fixed syntax mixed into this slot are
-/// deliberately outside this algebra.
+/// Pattern captures consume the entire carrier. A fixed pattern suffix would
+/// require the pin's separate slice matching algebra, so it is not admitted by
+/// the quotation-side extension below.
 pub(crate) fn whole(syntax: &Syntax) -> Result<Option<SequenceCapture<'_>>, EngineExecutionError> {
     let Syntax::Node { kind, args, .. } = syntax else {
         return Ok(None);
@@ -48,7 +53,30 @@ pub(crate) fn whole(syntax: &Syntax) -> Result<Option<SequenceCapture<'_>>, Engi
     if *kind != name("null") || args.len() != 1 {
         return Ok(None);
     }
-    let Syntax::Node { kind, args, .. } = &args[0] else {
+    suffix(&args[0])
+}
+
+/// The pin appends the raw captured array and then pushes every fixed quoted
+/// child. In particular, a separated array's trailing punctuation is preserved
+/// and the fixed suffix is present even when the capture is empty. This does
+/// not map elements, join arrays, or normalize separators.
+pub(crate) fn quotation(
+    syntax: &Syntax,
+) -> Result<Option<SequenceQuotation<'_>>, EngineExecutionError> {
+    let Syntax::Node { kind, args, .. } = syntax else {
+        return Ok(None);
+    };
+    if *kind != name("null") {
+        return Ok(None);
+    }
+    let Some((first, tail)) = args.split_first() else {
+        return Ok(None);
+    };
+    Ok(suffix(first)?.map(|capture| SequenceQuotation { capture, tail }))
+}
+
+fn suffix(syntax: &Syntax) -> Result<Option<SequenceCapture<'_>>, EngineExecutionError> {
+    let Syntax::Node { kind, args, .. } = syntax else {
         return Ok(None);
     };
     if kind.leaf_view() != LeafView::Str("antiquot_suffix_splice") {

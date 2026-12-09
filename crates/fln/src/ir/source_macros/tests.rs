@@ -779,6 +779,190 @@ fn whole_sequence_macro_ir_forwards_get_args_without_null_or_element_guards() {
 }
 
 #[test]
+fn fixed_tail_sequence_macro_ir_preserves_raw_prefixes_and_quoted_source_info() {
+    for (parser, registration, separator) in [
+        (
+            "syntax (name := repeated) \"repeated![\" num* \"]\" : term",
+            "macro_rules | `(repeated![$xs:num*]) => `(repeated![$xs:num* 9])",
+            None,
+        ),
+        (
+            "syntax (name := repeated) \"repeated![\" num,* \"]\" : term",
+            "macro_rules | `(repeated![$xs:num,*]) => `(repeated![$xs:num,*, 9])",
+            Some(","),
+        ),
+        (
+            "syntax (name := repeated) \"repeated![\" sepBy(num, \";\") \"]\" : term",
+            "macro_rules | `(repeated![$xs:num;*]) => `(repeated![$xs:num;*; 9])",
+            Some(";"),
+        ),
+    ] {
+        let definition = patterned_definition(parser, registration);
+        let compiled = prepared(&definition);
+        let (original, source, context, state) = invocation();
+        let Syntax::Node { info, args, .. } = &original else {
+            unreachable!()
+        };
+        let caller = args[1].clone();
+        let caller_separator = Syntax::atom(
+            SourceInfo::Synthetic {
+                pos: BytePos(1),
+                end_pos: BytePos(2),
+                canonical: true,
+            },
+            separator.unwrap_or(","),
+        );
+        let malformed = vec![
+            caller.clone(),
+            Syntax::atom(SourceInfo::None, "not-a-separator"),
+            Syntax::Missing,
+        ];
+        let payloads = [
+            Syntax::node(name("null"), Vec::new()),
+            Syntax::node(name("null"), vec![caller.clone()]),
+            Syntax::node(name("null"), malformed.clone()),
+            Syntax::node(name("null"), vec![caller.clone(), caller_separator]),
+            Syntax::node(name("Other.carrier"), malformed),
+            Syntax::Missing,
+            Syntax::atom(SourceInfo::None, "null"),
+            caller,
+        ];
+        let quotation_info = SourceInfo::Synthetic {
+            pos: BytePos(0),
+            end_pos: BytePos(8),
+            canonical: false,
+        };
+        let mut tail = Vec::new();
+        if let Some(separator) = separator {
+            tail.push(Syntax::atom(quotation_info, separator));
+        }
+        tail.push(Syntax::Node {
+            info: quotation_info,
+            kind: name("num"),
+            args: vec![Syntax::atom(quotation_info, "9")],
+        });
+
+        for payload in payloads.iter().map(Some).chain([None]) {
+            let input = Syntax::Node {
+                info: *info,
+                kind: definition.key.clone(),
+                args: payload.map_or_else(Vec::new, |payload| {
+                    vec![
+                        Syntax::atom(SourceInfo::None, "unchecked header"),
+                        payload.clone(),
+                    ]
+                }),
+            };
+            let mut expected = match payload {
+                Some(Syntax::Node { args, .. }) => args.clone(),
+                _ => Vec::new(),
+            };
+            expected.extend(tail.iter().cloned());
+            let report = compiled.execute(
+                &input,
+                &source,
+                &context,
+                &state,
+                MacroLimits::default(),
+                None,
+            );
+            let Outcome::Complete(Ok(MacroResult::Expanded {
+                syntax,
+                state: actual,
+            })) = &report.outcome
+            else {
+                panic!("fixed tail on {payload:?}: {report:?}")
+            };
+            assert_eq!(actual, &state);
+            let Syntax::Node { args, .. } = syntax else {
+                panic!("quoted outer node")
+            };
+            assert_eq!(
+                args[1],
+                Syntax::Node {
+                    info: quotation_info,
+                    kind: name("null"),
+                    args: expected,
+                },
+                "{payload:?}"
+            );
+            assert_eq!(
+                *syntax,
+                definition
+                    .rule
+                    .expand_root(
+                        &input,
+                        &context.quotation_context,
+                        context.current_macro_scope,
+                        quotation_info,
+                    )
+                    .unwrap()
+                    .unwrap(),
+                "local and compiled quotation agree, including caller hygiene"
+            );
+        }
+        let short = Syntax::node(definition.key.clone(), Vec::new());
+        let mut exhausted = MacroLimits::default();
+        exhausted.vm.max_steps = 0;
+        let report = compiled.execute(&short, &source, &context, &state, exhausted, None);
+        assert!(matches!(report.outcome, Outcome::Inconclusive(_)));
+    }
+}
+
+#[test]
+fn fixed_tail_sequence_macro_ir_does_not_mutate_a_shared_capture() {
+    let definition = patterned_definition(
+        "syntax (name := repeated) \"repeated![\" term:max* \"]\" : term",
+        "macro_rules | `(repeated![$xs*]) => `(Prod.mk (repeated![$xs* 9]) (repeated![$xs*]))",
+    );
+    let compiled = prepared(&definition);
+    let (original, source, context, state) = invocation();
+    let Syntax::Node { args, .. } = &original else {
+        unreachable!()
+    };
+    let captured = vec![args[1].clone(), Syntax::Missing];
+    let input = Syntax::node(
+        definition.key.clone(),
+        vec![
+            Syntax::Missing,
+            Syntax::node(name("Other.carrier"), captured.clone()),
+        ],
+    );
+    let report = compiled.execute(
+        &input,
+        &source,
+        &context,
+        &state,
+        MacroLimits::default(),
+        None,
+    );
+    let Outcome::Complete(Ok(MacroResult::Expanded { syntax, .. })) = report.outcome else {
+        panic!("{report:?}")
+    };
+    let mut pending = vec![&syntax];
+    let mut arrays = Vec::new();
+    while let Some(syntax) = pending.pop() {
+        if let Syntax::Node { kind, args, .. } = syntax {
+            if *kind == definition.key {
+                let Syntax::Node { args, .. } = &args[1] else {
+                    panic!("a fresh null carrier")
+                };
+                arrays.push(args.clone());
+            } else {
+                pending.extend(args.iter().rev());
+            }
+        }
+    }
+    assert_eq!(arrays.len(), 2);
+    assert_eq!(&arrays[0][..captured.len()], captured.as_slice());
+    assert_eq!(arrays[0].len(), captured.len() + 1);
+    assert_eq!(
+        arrays[1], captured,
+        "appending must retain the shared input array"
+    );
+}
+
+#[test]
 fn quoted_source_macro_ir_refuses_unproved_forms_and_bounds_compilation() {
     let base = definition(variable());
     for mutation in 0..7 {

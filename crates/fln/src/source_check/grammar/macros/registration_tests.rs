@@ -173,6 +173,88 @@ fn whole_sequence_export_keeps_type_metadata_without_runtime_shape_guards() {
 }
 
 #[test]
+fn fixed_tail_sequence_export_checks_children_without_changing_capture_types() {
+    for (parser, registration) in [
+        (
+            "syntax (name := repeated) \"repeated![\" num* \"]\" : term",
+            "macro_rules | `(repeated![$xs:num*]) => `(repeated![$xs:num* 9])",
+        ),
+        (
+            "syntax (name := repeated) \"repeated![\" num,* \"]\" : term",
+            "macro_rules | `(repeated![$xs:num,*]) => `(repeated![$xs:num,*, 9])",
+        ),
+        (
+            "syntax (name := repeated) \"repeated![\" sepBy(num, \";\") \"]\" : term",
+            "macro_rules | `(repeated![$xs:num;*]) => `(repeated![$xs:num;*; 9])",
+        ),
+    ] {
+        let (key, original) = rule(parser, registration);
+        let normalized = scalar_registration(&key, original.cases()).unwrap();
+        let definition = SourceMacroDefinition {
+            module: name("ScalarRules"),
+            key_module: name("ScalarRules"),
+            declaration: name("ScalarRules.fixedTailMacro"),
+            key,
+            scope: None,
+            uses_scalar_coercions: false,
+            uses_raw_coercions: true,
+            rule: normalized,
+        };
+        let (guards, used) = scalar_program(&definition, Limits::default()).unwrap();
+        assert_eq!(guards, vec![vec![]]);
+        for limits in [
+            Limits {
+                max_nodes: used.work - 1,
+                ..Limits::default()
+            },
+            Limits {
+                max_bytes: used.bytes - 1,
+                ..Limits::default()
+            },
+        ] {
+            assert!(matches!(
+                validate_shape(&definition, limits),
+                Err(EngineExecutionError::SourceScopeLimit { .. })
+            ));
+        }
+
+        // A tail still passes the ordinary quotation validator. It cannot
+        // smuggle a second raw-array splice, an untyped sequence as a scalar,
+        // or malformed syntax behind the validated leading marker.
+        for mutation in 0..3 {
+            let mut changed = definition.clone();
+            let rule = Arc::make_mut(&mut changed.rule);
+            let variable = rule.variables[0].1.clone();
+            let Syntax::Node { args, .. } = &mut rule.rhs else {
+                panic!("quoted repeated node")
+            };
+            let Syntax::Node { args, .. } = &mut args[1] else {
+                panic!("quoted repetition slot")
+            };
+            let bad = match mutation {
+                0 => args[0].clone(),
+                1 => Syntax::Ident {
+                    info: fln_syntax::source::SourceInfo::None,
+                    raw_val: Default::default(),
+                    val: variable,
+                    preresolved: Vec::new(),
+                },
+                2 => Syntax::Missing,
+                _ => unreachable!(),
+            };
+            args.push(bad);
+            assert!(
+                matches!(
+                    validate_shape(&changed, Limits::default()),
+                    Err(EngineExecutionError::NotImplemented { .. })
+                ),
+                "tail mutation {mutation}: {registration}"
+            );
+        }
+    }
+}
+
+#[test]
 fn whole_sequence_export_refuses_changed_families_kinds_and_unproved_splices() {
     let (key, original) = rule(
         "syntax (name := repeated) \"repeated![\" term,* \"]\" : term",
@@ -240,6 +322,7 @@ fn whole_sequence_export_refuses_changed_families_kinds_and_unproved_splices() {
 
     for registration in [
         "macro_rules | `(repeated![$xs,*]) => `([0, $xs,*])",
+        "macro_rules | `(repeated![$xs,*, 9]) => `([$xs,*])",
         "macro_rules | `(repeated![$xs,*]) => `([$[$xs],*])",
         "macro_rules | `(repeated![$xs,*]) => `([$[Nat.succ $xs],*])",
     ] {

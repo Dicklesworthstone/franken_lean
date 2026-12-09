@@ -619,20 +619,26 @@ impl<'a> Builder<'a> {
                 args: vec![IrArg::Erased, IrArg::Var(capacity)],
             },
         )?;
-        let push = name("Array.push");
-        self.externs.insert(push.clone(), 3);
         for value in values {
-            self.retain(array)?;
-            self.retain(*value)?;
-            array = self.bind(
-                IrType::Object,
-                IrExpr::Fap {
-                    function: push.clone(),
-                    args: vec![IrArg::Erased, IrArg::Var(array), IrArg::Var(*value)],
-                },
-            )?;
+            array = self.push(array, *value)?;
         }
         Ok(array)
+    }
+
+    fn push(&mut self, array: IrIndex, value: IrIndex) -> Result<IrIndex> {
+        let push = name("Array.push");
+        self.externs.insert(push.clone(), 3);
+        // Both values remain owned by this builder. Retain them before the
+        // consuming call, including arrays borrowed from an input capture.
+        self.retain(array)?;
+        self.retain(value)?;
+        self.bind(
+            IrType::Object,
+            IrExpr::Fap {
+                function: push,
+                args: vec![IrArg::Erased, IrArg::Var(array), IrArg::Var(value)],
+            },
+        )
     }
 
     fn raw_identifier(&mut self, raw: &RawIdentifier, source: &str) -> Result<IrIndex> {
@@ -738,7 +744,7 @@ impl<'a> Builder<'a> {
             }
             Syntax::Node { kind, args, .. } => {
                 if let Some(sequence) = source_macro_whole_sequence(tree)? {
-                    let variable = sequence.variable.ok_or_else(|| {
+                    let variable = sequence.capture.variable.ok_or_else(|| {
                         unsupported("an exported quotation splice without a bound sequence")
                     })?;
                     let captured = captures.get(variable).copied().ok_or_else(|| {
@@ -747,7 +753,19 @@ impl<'a> Builder<'a> {
                     // Whole suffix patterns bind getArgs unconditionally.
                     // The logical TSyntaxArray / TSepArray wrappers erase
                     // under the separately checked pinned helper contracts.
-                    let children = self.native("Lean.Syntax.getArgs", &[captured])?;
+                    let mut children = self.native("Lean.Syntax.getArgs", &[captured])?;
+                    for child in sequence.tail {
+                        let child = self.syntax(
+                            child,
+                            source,
+                            captures,
+                            info,
+                            quotation,
+                            scope,
+                            depth + 1,
+                        )?;
+                        children = self.push(children, child)?;
+                    }
                     let kind = self.name(kind)?;
                     return self.constructor(
                         layout::SYNTAX_NODE,
