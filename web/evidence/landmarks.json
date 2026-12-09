@@ -1,0 +1,474 @@
+{
+ "schema": "frankenlean.site.landmarks/1",
+ "recorded": "2026-12-08 to 2026-12-09",
+ "host": "AMD EPYC 7282, 2 sockets, 64 hardware threads, 251 GiB RAM",
+ "method": "Each target ran alone on the host. FrankenLean: fln compare-challenge --jobs 48 under VerificationPolicy::Release (fln-kernel and the independent fln-checker both check every declaration). Stock: leanchecker --fresh from the toolchain the project pins. Both read the same .olean files, built once by Lake.",
+ "targets": [
+  {
+   "id": "euler",
+   "title": "Finite-time blowup for the Euler equation",
+   "authors": "OpenAI",
+   "claim": "Smooth, compactly supported, divergence-free initial velocity on R³ whose solution to the unforced incompressible Euler equations develops a singularity in finite time.",
+   "repo": "https://github.com/openai/NavierStokesAndEuler",
+   "commit": "f9e8bc5b38b6e212696e8a30e3e91517af887bbd",
+   "frankenlean": {
+    "result": {
+     "schema": "fln.compare-challenge/1",
+     "outcome": "verified",
+     "authority": true,
+     "oleanEpoch": "v4.34.0-rc2",
+     "oleanCommit": "6a10ac8c22beadecabdbb0919c2b50214762f91d",
+     "checkers": [
+      "k1",
+      "independent"
+     ],
+     "solutionModule": "Euler.Solution",
+     "challengeModule": "ComparatorChallenges.Euler",
+     "solutionModuleCount": 12411,
+     "solutionDeclarations": 810868,
+     "artifactBytes": 7683783640,
+     "definitionConeChecked": 282,
+     "permittedAxioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "usedAxioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "forbiddenAxiomsFound": [],
+     "unsafeDepsFound": [],
+     "resultLogicalRoot": "4ef0913c1b0b4242145346809b4868a25c025ccd977a0024645dddc048f0c6d5",
+     "elapsedMs": 729804,
+     "verifiedTargets": [
+      {
+       "name": "Euler.euler_breakdown_R3",
+       "axioms": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+       ]
+      },
+      {
+       "name": "Euler.exists_compact_smooth_euler_singularity",
+       "axioms": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+       ]
+      }
+     ]
+    },
+    "time": {
+     "Command being timed": "/data/ssd/build/fln-native-target/release/fln compare-challenge --config /data/ssd/work/fln-corpora/NavierStokesAndEuler/ComparatorChallenges/Euler.json --olean-epoch v4.34.0-rc2 --max-bytes 34359738368 --jobs 48 --json /data/ssd/work/fln-elan/toolchains/leanprover--lean4---v4.34.0-rc2/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/build/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/aesop/.lake/build/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/batteries/.lake/build/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/importGraph/.lake/build/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/LeanSearchClient/.lake/build/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/mathlib/.lake/build/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/plausible/.lake/build/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/proofwidgets/.lake/build/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/Qq/.lake/build/lib/lean",
+     "Percent of CPU this job got": "3200%",
+     "Elapsed (wall clock) time (h:mm:ss or m:ss)": "12:28.99",
+     "Maximum resident set size (kbytes)": "48540164",
+     "Exit status": "0"
+    }
+   },
+   "leanchecker": {
+    "time": {
+     "Command being timed": "/data/ssd/work/fln-elan/toolchains/leanprover--lean4---v4.34.0-rc2/bin/leanchecker --fresh Euler.Solution",
+     "Percent of CPU this job got": "95%",
+     "Elapsed (wall clock) time (h:mm:ss or m:ss)": "1:26:28",
+     "Maximum resident set size (kbytes)": "6453600",
+     "Exit status": "0"
+    }
+   }
+  },
+  {
+   "id": "exotic-sphere",
+   "title": "An exotic four-sphere",
+   "authors": "Levent Alpöge at Anthropic, with Claude; posted by a group of topologists",
+   "claim": "A counterexample to the smooth four-dimensional Poincaré conjecture.",
+   "repo": "https://github.com/manolesc/ExoticFourSphere",
+   "commit": "5845c7a2c1838138f1b73a862cb7225736977f77",
+   "frankenlean": {
+    "result": {
+     "schema": "fln.compare-challenge/1",
+     "outcome": "verified",
+     "authority": true,
+     "oleanEpoch": "v4.33.1",
+     "oleanCommit": "819816b2e0a3bf405af45ae5c7af2491d8f5bee6",
+     "checkers": [
+      "k1",
+      "independent"
+     ],
+     "solutionModule": "ExoticFourSphere",
+     "challengeModule": null,
+     "solutionModuleCount": 16919,
+     "solutionDeclarations": 899875,
+     "artifactBytes": 11552852928,
+     "definitionConeChecked": 0,
+     "permittedAxioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "usedAxioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "forbiddenAxiomsFound": [],
+     "unsafeDepsFound": [],
+     "resultLogicalRoot": "643c01dd5f10e883edbd9beb1a85ead14ce3c91c7c65c50dcdb671576ba6f123",
+     "elapsedMs": 1026552,
+     "verifiedTargets": [
+      {
+       "name": "MonopoleEquations.existsExoticFourSphere",
+       "axioms": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+       ]
+      }
+     ]
+    },
+    "time": {
+     "Command being timed": "/data/ssd/build/fln-native-target/release/fln compare-challenge --solution-module ExoticFourSphere --theorem MonopoleEquations.existsExoticFourSphere --olean-epoch v4.33.1 --max-bytes 34359738368 --jobs 48 --json /data/ssd/work/fln-elan/toolchains/leanprover--lean4---v4.33.1/lib/lean /data/ssd/work/fln-corpora/ExoticFourSphere/.lake/build/lib/lean /data/ssd/work/fln-corpora/ExoticFourSphere/.lake/packages/aesop/.lake/build/lib/lean /data/ssd/work/fln-corpora/ExoticFourSphere/.lake/packages/batteries/.lake/build/lib/lean /data/ssd/work/fln-corpora/ExoticFourSphere/.lake/packages/importGraph/.lake/build/lib/lean /data/ssd/work/fln-corpora/ExoticFourSphere/.lake/packages/LeanSearchClient/.lake/build/lib/lean /data/ssd/work/fln-corpora/ExoticFourSphere/.lake/packages/mathlib/.lake/build/lib/lean /data/ssd/work/fln-corpora/ExoticFourSphere/.lake/packages/plausible/.lake/build/lib/lean /data/ssd/work/fln-corpora/ExoticFourSphere/.lake/packages/proofwidgets/.lake/build/lib/lean /data/ssd/work/fln-corpora/ExoticFourSphere/.lake/packages/Qq/.lake/build/lib/lean",
+     "Percent of CPU this job got": "3824%",
+     "Elapsed (wall clock) time (h:mm:ss or m:ss)": "17:34.67",
+     "Maximum resident set size (kbytes)": "80861048",
+     "Exit status": "0"
+    }
+   },
+   "leanchecker": {
+    "time": {
+     "Command being timed": "/data/ssd/work/fln-elan/toolchains/leanprover--lean4---v4.33.1/bin/leanchecker --fresh ExoticFourSphere",
+     "Percent of CPU this job got": "97%",
+     "Elapsed (wall clock) time (h:mm:ss or m:ss)": "1:54:07",
+     "Maximum resident set size (kbytes)": "11707836",
+     "Exit status": "0"
+    }
+   }
+  },
+  {
+   "id": "navier-stokes-openai",
+   "title": "Finite-time blowup for Navier–Stokes",
+   "authors": "OpenAI",
+   "claim": "For every positive viscosity, smooth data and forcing for which no global smooth solution exists, on R³ and on the periodic torus: alternatives (C) and (D) of the Clay problem description.",
+   "repo": "https://github.com/openai/NavierStokesAndEuler",
+   "commit": "f9e8bc5b38b6e212696e8a30e3e91517af887bbd",
+   "frankenlean": {
+    "result": {
+     "schema": "fln.compare-challenge/1",
+     "outcome": "verified",
+     "authority": true,
+     "oleanEpoch": "v4.34.0-rc2",
+     "oleanCommit": "6a10ac8c22beadecabdbb0919c2b50214762f91d",
+     "checkers": [
+      "k1",
+      "independent"
+     ],
+     "solutionModule": "NavierStokes.ComparatorSolution",
+     "challengeModule": "ComparatorChallenges.NavierStokes",
+     "solutionModuleCount": 11191,
+     "solutionDeclarations": 829889,
+     "artifactBytes": 7778785360,
+     "definitionConeChecked": 203,
+     "permittedAxioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "usedAxioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "forbiddenAxiomsFound": [],
+     "unsafeDepsFound": [],
+     "resultLogicalRoot": "a0b3252e8e0fcf88c5c194ba5f86f57300b8f631b88bea7c98f20203fd8b4e06",
+     "elapsedMs": 709816,
+     "verifiedTargets": [
+      {
+       "name": "NavierStokes.Comparator.navier_stokes_breakdown_R3",
+       "axioms": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+       ]
+      },
+      {
+       "name": "NavierStokes.Comparator.navier_stokes_breakdown_periodic",
+       "axioms": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+       ]
+      }
+     ]
+    },
+    "time": {
+     "Command being timed": "/data/ssd/build/fln-native-target/release/fln compare-challenge --config /data/ssd/work/fln-corpora/NavierStokesAndEuler/ComparatorChallenges/NavierStokes.json --olean-epoch v4.34.0-rc2 --max-bytes 34359738368 --jobs 48 --json /data/ssd/work/fln-elan/toolchains/leanprover--lean4---v4.34.0-rc2/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/build/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/aesop/.lake/build/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/batteries/.lake/build/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/importGraph/.lake/build/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/LeanSearchClient/.lake/build/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/mathlib/.lake/build/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/plausible/.lake/build/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/proofwidgets/.lake/build/lib/lean /data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/Qq/.lake/build/lib/lean",
+     "Percent of CPU this job got": "3248%",
+     "Elapsed (wall clock) time (h:mm:ss or m:ss)": "12:09.24",
+     "Maximum resident set size (kbytes)": "49367096",
+     "Exit status": "0"
+    }
+   },
+   "leanchecker": {
+    "time": {
+     "Command being timed": "env LEAN_PATH=/data/ssd/work/fln-elan/toolchains/leanprover--lean4---v4.34.0-rc2/lib/lean:/data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/build/lib/lean:/data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/aesop/.lake/build/lib/lean:/data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/batteries/.lake/build/lib/lean:/data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/importGraph/.lake/build/lib/lean:/data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/LeanSearchClient/.lake/build/lib/lean:/data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/mathlib/.lake/build/lib/lean:/data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/plausible/.lake/build/lib/lean:/data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/proofwidgets/.lake/build/lib/lean:/data/ssd/work/fln-corpora/NavierStokesAndEuler/.lake/packages/Qq/.lake/build/lib/lean /data/ssd/work/fln-elan/toolchains/leanprover--lean4---v4.34.0-rc2/bin/leanchecker --fresh NavierStokes.ComparatorSolution",
+     "Percent of CPU this job got": "93%",
+     "Elapsed (wall clock) time (h:mm:ss or m:ss)": "1:11:39",
+     "Maximum resident set size (kbytes)": "8936032",
+     "Exit status": "0"
+    }
+   }
+  },
+  {
+   "id": "navier-stokes-alpoge-buckmaster",
+   "title": "Finite-time blow-up for the Navier–Stokes equations",
+   "authors": "L. Alpöge and T. Buckmaster",
+   "claim": "Breakdown of Navier–Stokes solutions on space and on the torus, formalizing Theorem 1.1, Theorem 7.1 and Corollary 7.2 of their 79-page paper.",
+   "repo": "https://github.com/tristanbuckmaster/navier-stokes",
+   "commit": "ad53419de079eb8f95f60313473374624a348546",
+   "frankenlean": {
+    "result": {
+     "schema": "fln.compare-challenge/1",
+     "outcome": "verified",
+     "authority": true,
+     "oleanEpoch": "v4.33.1",
+     "oleanCommit": "819816b2e0a3bf405af45ae5c7af2491d8f5bee6",
+     "checkers": [
+      "k1",
+      "independent"
+     ],
+     "solutionModule": "Solution",
+     "challengeModule": "Challenge",
+     "solutionModuleCount": 12755,
+     "solutionDeclarations": 838738,
+     "artifactBytes": 8886298512,
+     "definitionConeChecked": 270,
+     "permittedAxioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "usedAxioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "forbiddenAxiomsFound": [],
+     "unsafeDepsFound": [],
+     "resultLogicalRoot": "3f6e021f0b06c163c21b768fa061d1ab3f23ed8c4ff25218de297ad67994f19a",
+     "elapsedMs": 995776,
+     "verifiedTargets": [
+      {
+       "name": "Breakdown.breakdown_on_space",
+       "axioms": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+       ]
+      },
+      {
+       "name": "Breakdown.breakdown_on_torus",
+       "axioms": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+       ]
+      },
+      {
+       "name": "Breakdown.breakdown_on_space_of_weak",
+       "axioms": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+       ]
+      }
+     ]
+    },
+    "time": {
+     "Command being timed": "/data/ssd/build/fln-native-target/release/fln compare-challenge --config /data/ssd/work/fln-corpora/navier-stokes/lean/comparator.json --olean-epoch v4.33.1 --max-bytes 34359738368 --jobs 48 --json /data/ssd/work/fln-elan/toolchains/leanprover--lean4---v4.33.1/lib/lean /data/ssd/work/fln-corpora/navier-stokes/lean/.lake/build/lib/lean /data/ssd/work/fln-corpora/navier-stokes/lean/.lake/packages/aesop/.lake/build/lib/lean /data/ssd/work/fln-corpora/navier-stokes/lean/.lake/packages/batteries/.lake/build/lib/lean /data/ssd/work/fln-corpora/navier-stokes/lean/.lake/packages/importGraph/.lake/build/lib/lean /data/ssd/work/fln-corpora/navier-stokes/lean/.lake/packages/LeanSearchClient/.lake/build/lib/lean /data/ssd/work/fln-corpora/navier-stokes/lean/.lake/packages/mathlib/.lake/build/lib/lean /data/ssd/work/fln-corpora/navier-stokes/lean/.lake/packages/plausible/.lake/build/lib/lean /data/ssd/work/fln-corpora/navier-stokes/lean/.lake/packages/proofwidgets/.lake/build/lib/lean /data/ssd/work/fln-corpora/navier-stokes/lean/.lake/packages/Qq/.lake/build/lib/lean",
+     "Percent of CPU this job got": "2821%",
+     "Elapsed (wall clock) time (h:mm:ss or m:ss)": "16:58.63",
+     "Maximum resident set size (kbytes)": "67928324",
+     "Exit status": "0"
+    }
+   },
+   "leanchecker": {
+    "time": {
+     "Command being timed": "/data/ssd/work/fln-elan/toolchains/leanprover--lean4---v4.33.1/bin/leanchecker --fresh Solution",
+     "Percent of CPU this job got": "95%",
+     "Elapsed (wall clock) time (h:mm:ss or m:ss)": "1:32:13",
+     "Maximum resident set size (kbytes)": "9378472",
+     "Exit status": "0"
+    }
+   }
+  },
+  {
+   "id": "smooth-poincare",
+   "title": "The smooth four-dimensional Poincaré conjecture is false",
+   "authors": "OpenAI",
+   "claim": "The smooth four-dimensional Poincaré conjecture is false (family 381 of OpenAI's math collection).",
+   "repo": "https://github.com/openai/math",
+   "commit": "231fff3d84657fd4e36282e32c099d048bbe6b68",
+   "frankenlean": {
+    "result": {
+     "schema": "fln.compare-challenge/1",
+     "outcome": "verified",
+     "authority": true,
+     "oleanEpoch": "v4.34.1",
+     "oleanCommit": "5045d0056413266e57c625dcd7c365b10e377c52",
+     "checkers": [
+      "k1",
+      "independent"
+     ],
+     "solutionModule": "OAI.Geometry.SmoothPoincare",
+     "challengeModule": "ComparatorChallenges.SmoothPoincare",
+     "solutionModuleCount": 7980,
+     "solutionDeclarations": 568213,
+     "artifactBytes": 5128417728,
+     "definitionConeChecked": 70,
+     "permittedAxioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "usedAxioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "forbiddenAxiomsFound": [],
+     "unsafeDepsFound": [],
+     "resultLogicalRoot": "efb928e70822d70768c9d2d5d17bb4e1629a78a88a286fa967ce108a35c64827",
+     "elapsedMs": 464691,
+     "verifiedTargets": [
+      {
+       "name": "OAI.Geometry.SmoothPoincare.smooth_dimension_four_false",
+       "axioms": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+       ]
+      }
+     ]
+    },
+    "time": {
+     "Command being timed": "/data/ssd/build/fln-native-target/release/fln compare-challenge --config /data/ssd/work/fln-corpora/openai-math/lean/ComparatorChallenges/SmoothPoincare.json --olean-epoch v4.34.1 --max-bytes 34359738368 --jobs 48 --json /data/ssd/work/fln-elan/toolchains/leanprover--lean4---v4.34.1/lib/lean /data/ssd/work/fln-corpora/openai-math/lean/.lake/build/lib/lean /data/ssd/work/fln-corpora/openai-math/lean/.lake/packages/aesop/.lake/build/lib/lean /data/ssd/work/fln-corpora/openai-math/lean/.lake/packages/batteries/.lake/build/lib/lean /data/ssd/work/fln-corpora/openai-math/lean/.lake/packages/importGraph/.lake/build/lib/lean /data/ssd/work/fln-corpora/openai-math/lean/.lake/packages/LeanSearchClient/.lake/build/lib/lean /data/ssd/work/fln-corpora/openai-math/lean/.lake/packages/mathlib/.lake/build/lib/lean /data/ssd/work/fln-corpora/openai-math/lean/.lake/packages/plausible/.lake/build/lib/lean /data/ssd/work/fln-corpora/openai-math/lean/.lake/packages/proofwidgets/.lake/build/lib/lean /data/ssd/work/fln-corpora/openai-math/lean/.lake/packages/Qq/.lake/build/lib/lean",
+     "Percent of CPU this job got": "2685%",
+     "Elapsed (wall clock) time (h:mm:ss or m:ss)": "7:57.24",
+     "Maximum resident set size (kbytes)": "38324932",
+     "Exit status": "0"
+    }
+   },
+   "leanchecker": {
+    "time": {
+     "Command being timed": "env LEAN_PATH=/data/ssd/work/fln-elan/toolchains/leanprover--lean4---v4.34.1/lib/lean:/data/ssd/work/fln-corpora/openai-math/lean/.lake/build/lib/lean:/data/ssd/work/fln-corpora/openai-math/lean/.lake/packages/aesop/.lake/build/lib/lean:/data/ssd/work/fln-corpora/openai-math/lean/.lake/packages/batteries/.lake/build/lib/lean:/data/ssd/work/fln-corpora/openai-math/lean/.lake/packages/importGraph/.lake/build/lib/lean:/data/ssd/work/fln-corpora/openai-math/lean/.lake/packages/LeanSearchClient/.lake/build/lib/lean:/data/ssd/work/fln-corpora/openai-math/lean/.lake/packages/mathlib/.lake/build/lib/lean:/data/ssd/work/fln-corpora/openai-math/lean/.lake/packages/plausible/.lake/build/lib/lean:/data/ssd/work/fln-corpora/openai-math/lean/.lake/packages/proofwidgets/.lake/build/lib/lean:/data/ssd/work/fln-corpora/openai-math/lean/.lake/packages/Qq/.lake/build/lib/lean /data/ssd/work/fln-elan/toolchains/leanprover--lean4---v4.34.1/bin/leanchecker --fresh OAI.Geometry.SmoothPoincare",
+     "Percent of CPU this job got": "96%",
+     "Elapsed (wall clock) time (h:mm:ss or m:ss)": "39:14.15",
+     "Maximum resident set size (kbytes)": "4688104",
+     "Exit status": "0"
+    }
+   }
+  },
+  {
+   "id": "grh",
+   "title": "GRH for Dirichlet L-functions",
+   "authors": "Levent Alpöge, with Claude; compact edition by colleagues at Anthropic",
+   "claim": "A Lean 4 proof of the Riemann Hypothesis and of the Generalized Riemann Hypothesis for Dirichlet L-functions, using only propext, Classical.choice and Quot.sound.",
+   "repo": "https://github.com/lsernau/grh-lean",
+   "commit": "72fead102f663d5c7a407964a13dc0cf9d977207",
+   "frankenlean": {
+    "result": {
+     "schema": "fln.compare-challenge/1",
+     "outcome": "verified",
+     "authority": true,
+     "oleanEpoch": "v4.35.0",
+     "oleanCommit": "eb6cafb7290e8bd5f2937522d8d804f58f02bafc",
+     "checkers": [
+      "k1",
+      "independent"
+     ],
+     "solutionModule": "Main",
+     "challengeModule": "Challenge",
+     "solutionModuleCount": 11770,
+     "solutionDeclarations": 850583,
+     "artifactBytes": 9930049184,
+     "definitionConeChecked": 5,
+     "permittedAxioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "usedAxioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "forbiddenAxiomsFound": [],
+     "unsafeDepsFound": [],
+     "resultLogicalRoot": "486c67d232ebbea5c2ae364a2679f40d5b4ec6400c9fc5696e73356654f0c8fb",
+     "elapsedMs": 1386774,
+     "verifiedTargets": [
+      {
+       "name": "riemannHypothesis",
+       "axioms": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+       ]
+      },
+      {
+       "name": "riemannZeta_eq_zero_re",
+       "axioms": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+       ]
+      },
+      {
+       "name": "LFunction_ne_zero_of_half_lt_re",
+       "axioms": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+       ]
+      },
+      {
+       "name": "LFunction_eq_zero_re",
+       "axioms": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+       ]
+      },
+      {
+       "name": "LFunction_eq_zero_re_of_isPrimitive",
+       "axioms": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+       ]
+      }
+     ]
+    },
+    "time": {
+     "Command being timed": "/data/ssd/build/fln-native-target/release/fln compare-challenge --config /data/ssd/work/fln-corpora/grh-lean/grh-compact/comparator.json --olean-epoch v4.35.0 --max-bytes 34359738368 --jobs 48 --json /data/ssd/work/fln-elan/toolchains/leanprover--lean4---v4.35.0/lib/lean /data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/build/lib/lean /data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/packages/aesop/.lake/build/lib/lean /data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/packages/batteries/.lake/build/lib/lean /data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/packages/importGraph/.lake/build/lib/lean /data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/packages/LeanSearchClient/.lake/build/lib/lean /data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/packages/mathlib/.lake/build/lib/lean /data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/packages/plausible/.lake/build/lib/lean /data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/packages/proofwidgets/.lake/build/lib/lean /data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/packages/Qq/.lake/build/lib/lean",
+     "Percent of CPU this job got": "2129%",
+     "Elapsed (wall clock) time (h:mm:ss or m:ss)": "23:36.64",
+     "Maximum resident set size (kbytes)": "111490800",
+     "Exit status": "0"
+    }
+   },
+   "leanchecker": {
+    "time": {
+     "Command being timed": "env LEAN_PATH=/data/ssd/work/fln-elan/toolchains/leanprover--lean4---v4.35.0/lib/lean:/data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/build/lib/lean:/data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/packages/aesop/.lake/build/lib/lean:/data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/packages/batteries/.lake/build/lib/lean:/data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/packages/importGraph/.lake/build/lib/lean:/data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/packages/LeanSearchClient/.lake/build/lib/lean:/data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/packages/mathlib/.lake/build/lib/lean:/data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/packages/plausible/.lake/build/lib/lean:/data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/packages/proofwidgets/.lake/build/lib/lean:/data/ssd/work/fln-corpora/grh-lean/grh-compact/.lake/packages/Qq/.lake/build/lib/lean /data/ssd/work/fln-elan/toolchains/leanprover--lean4---v4.35.0/bin/leanchecker --fresh Main",
+     "Percent of CPU this job got": "98%",
+     "Elapsed (wall clock) time (h:mm:ss or m:ss)": "1:24:59",
+     "Maximum resident set size (kbytes)": "8468380",
+     "Exit status": "0"
+    }
+   }
+  }
+ ]
+}
