@@ -210,8 +210,8 @@ impl Preparation<'_> {
                 return Ok(None);
             };
             let domain = self.normalize_type(binder_type)?;
-            let type_index = family.all.len() == 1
-                && matches!(domain.node(), ExprNode::Sort { level } if level.is_never_zero());
+            let type_index =
+                matches!(domain.node(), ExprNode::Sort { level } if level.is_never_zero());
             if domain.has_loose_bvars()
                 || domain.has_fvar()
                 || (!type_index
@@ -709,30 +709,31 @@ impl Preparation<'_> {
         &mut self,
         type_: &Expr,
         family: &Expr,
-        count: usize,
+        domains: &[Expr],
     ) -> Result<Vec<Expr>, IngressError> {
         let normal = self.type_head(type_)?;
         let (head, args) = self.spine(&normal)?;
         let (family_head, parameters) = self.spine(family)?;
         if head != family_head
-            || args.len() != parameters.len().saturating_add(count)
+            || args.len() != parameters.len().saturating_add(domains.len())
             || self.erase_data_indices(&normal)? != *family
         {
             return Err(unsupported("dependent or function-valued indexed child"));
         }
         let mut indices = Vec::new();
-        for index in &args[parameters.len()..] {
+        for (domain, index) in domains.iter().zip(&args[parameters.len()..]) {
             self.tick()?;
             // The pending marker is the only free variable in an opened
             // constructor telescope. An index computed from a value parameter
             // the caller does not thread has no runtime value here.
-            if index.has_fvar() {
+            let argument = runtime_index_argument(domain, index);
+            if argument.has_fvar() {
                 return Err(unsupported(
                     "index computed from an unthreaded value parameter",
                 ));
             }
             reserve(&mut indices, self.limits.max_application_args)?;
-            indices.push(index.clone());
+            indices.push(argument);
         }
         Ok(indices)
     }

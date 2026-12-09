@@ -153,6 +153,32 @@ impl Preparation<'_> {
         }))
     }
 
+    /// An index-dependent boxed return needs an adapter for the selected peer.
+    /// Mutual peers currently share only their checked concrete interfaces.
+    fn mutual_indexed_motive(
+        &mut self,
+        syntax: &Expr,
+        indices: &[Expr],
+        family: &Expr,
+    ) -> Result<Option<Expr>, IngressError> {
+        let motive = self.indexed_motive(syntax, indices, family)?;
+        if let (Some(motive), Some(boxed)) = (&motive, self.value_types.boxed.clone())
+            && indices
+                .iter()
+                .any(|index| matches!(index.node(), ExprNode::Sort { .. }))
+        {
+            let mut result = motive;
+            while let ExprNode::ForallE { body, .. } = result.node() {
+                self.tick()?;
+                result = body;
+            }
+            if result == &boxed {
+                return Ok(None);
+            }
+        }
+        Ok(motive)
+    }
+
     /// An ordinary match does not consume any induction hypothesis. Open the
     /// actual selected minors with private markers to establish that fact,
     /// rather than evaluating sibling recursors or inventing dummy values.
@@ -187,7 +213,7 @@ impl Preparation<'_> {
         let Some(shape) = &group.shapes[group.selected] else {
             return Ok(None);
         };
-        let Some(motive) = self.indexed_motive(
+        let Some(motive) = self.mutual_indexed_motive(
             &args[rec.num_params as usize + group.selected],
             &group.indices[group.selected],
             &shape.source,
@@ -267,8 +293,8 @@ impl Preparation<'_> {
             constructors,
             result,
         });
-        // Index arguments are ordinary computations, not disposable type
-        // syntax. Evaluate each once, in order, before selecting the major.
+        // Evaluate each value index once and in order. A Type index has only
+        // an inert slot, with the same layout as the corresponding fold peer.
         let indices = &group.indices[group.selected];
         let count =
             u32::try_from(indices.len()).map_err(|_| unsupported("mutual case index depth"))?;
@@ -279,8 +305,8 @@ impl Preparation<'_> {
             let arg = &args[group.arity - 1 - indices.len() + index];
             major = Expr::let_e(
                 Name::anonymous(),
-                self.lift(domain, depth)?,
-                self.lift(arg, depth)?,
+                self.lift(&indexed::runtime_index_domain(domain), depth)?,
+                self.lift(&indexed::runtime_index_argument(domain, arg), depth)?,
                 major,
                 false,
             );

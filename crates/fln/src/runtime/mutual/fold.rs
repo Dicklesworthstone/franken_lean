@@ -23,19 +23,23 @@ impl Preparation<'_> {
         family: &Expr,
         indices: &[Expr],
     ) -> Result<Option<Motive>, IngressError> {
-        let Some(body) = self.indexed_motive(syntax, indices, family)? else {
+        let Some(body) = self.mutual_indexed_motive(syntax, indices, family)? else {
             return Ok(None);
         };
         let mut domains = Vec::new();
         let mut parameters = Vec::new();
-        for domain in indices.iter().chain(std::iter::once(family)) {
+        for domain in indices
+            .iter()
+            .map(indexed::runtime_index_domain)
+            .chain(std::iter::once(family.clone()))
+        {
             self.tick()?;
-            let Some(parameter) = self.value_type(domain)? else {
+            let Some(parameter) = self.value_type(&domain)? else {
                 return Ok(None);
             };
             reserve(&mut domains, self.limits.max_context_depth)?;
             reserve(&mut parameters, self.limits.max_context_depth)?;
-            domains.push(domain.clone());
+            domains.push(domain);
             parameters.push(parameter);
         }
         let first_extra = domains.len();
@@ -228,7 +232,7 @@ impl Preparation<'_> {
                             &recursive,
                             logical_type,
                             &families[target],
-                            group.indices[target].len(),
+                            &group.indices[target],
                         )?;
                         // A function-valued child supplies a function-valued
                         // IH. Capture the peer and prior fields, but defer
@@ -307,9 +311,13 @@ impl Preparation<'_> {
             });
         }
         let mut arguments = Vec::new();
-        for arg in &args[group.arity - 1 - group.indices[group.selected].len()..] {
+        let indices = &group.indices[group.selected];
+        for (position, arg) in args[group.arity - 1 - indices.len()..].iter().enumerate() {
             reserve(&mut arguments, self.limits.max_application_args)?;
-            arguments.push(arg.clone());
+            arguments.push(match indices.get(position) {
+                Some(domain) => indexed::runtime_index_argument(domain, arg),
+                None => arg.clone(),
+            });
         }
         Ok(Some(Fold {
             group: id,
