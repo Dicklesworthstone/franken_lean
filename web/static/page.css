@@ -1,0 +1,324 @@
+/* The inner pages: Get started, Status and the 404. */
+.page-head {
+  position: relative;
+  padding-top: calc(8.5rem + env(safe-area-inset-top));
+  padding-bottom: clamp(2rem, 4vw, 3rem);
+  border-bottom: 1px solid var(--line);
+  background:
+    radial-gradient(50% 80% at 85% 0%, rgb(129 140 248 / 0.12), transparent 70%),
+    radial-gradient(40% 70% at 10% 0%, rgb(167 139 250 / 0.12), transparent 70%);
+}
+.page-head .d2 {
+  max-width: 14em;
+}
+.page-head .lede {
+  margin-top: 1.4rem;
+  max-width: 46rem;
+}
+.page-note {
+  margin-top: 1rem;
+  max-width: 46rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.page-toc {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-top: 2rem;
+}
+.page-toc a {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-height: 2.5rem;
+  padding: 0.35rem 0.85rem 0.35rem 0.6rem;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  color: var(--soft);
+  font-size: 0.85rem;
+  font-weight: 600;
+  transition:
+    color 0.2s,
+    border-color 0.2s;
+}
+.page-toc a:hover {
+  color: #fff;
+  border-color: var(--line-3);
+}
+.page-toc .num {
+  color: var(--life);
+  font-size: 0.72rem;
+}
+.missing {
+  min-height: 70svh;
+  border-bottom: 0;
+}
+
+/* ---------- Steps ---------- */
+.steps {
+  padding-top: clamp(1.5rem, 3vw, 2.5rem);
+}
+.step {
+  display: grid;
+  grid-template-columns: 4rem minmax(0, 1fr);
+  gap: 1.25rem;
+  padding-block: clamp(2rem, 4vw, 3rem);
+  border-bottom: 1px solid var(--line);
+}
+.step:last-child {
+  border-bottom: 0;
+}
+.step-n {
+  color: var(--life);
+  font-size: 1.05rem;
+  font-weight: 700;
+  padding-top: 0.35rem;
+}
+.step-body {
+  max-width: 52rem;
+  min-width: 0;
+}
+.step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1rem;
+  margin-bottom: 1rem;
+}
+.step h2 {
+  color: #fff;
+  font-size: clamp(1.35rem, 2.2vw, 1.75rem);
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+}
+.step-body > p {
+  margin-top: 0.9rem;
+  color: var(--soft);
+  line-height: 1.7;
+}
+.step-body > p:first-of-type {
+  margin-top: 0;
+}
+.exits {
+  display: grid;
+  gap: 0.4rem;
+  margin-top: 1.2rem;
+}
+.exits div {
+  display: grid;
+  grid-template-columns: 2.5rem minmax(0, 1fr);
+  align-items: baseline;
+  gap: 0.8rem;
+  padding: 0.65rem 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+}
+.exits dt {
+  color: var(--life-2);
+  font-weight: 700;
+}
+.exits dd {
+  color: var(--soft);
+  font-size: 0.93rem;
+}
+@media (max-width: 640px) {
+  .step {
+    grid-template-columns: 1fr;
+    gap: 0.4rem;
+  }
+}
+
+/* ---------- Status ---------- */
+.status {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: clamp(3rem, 6vw, 4.5rem);
+  padding-top: clamp(2.5rem, 5vw, 3.5rem);
+}
+.block-lede {
+  margin-top: 0.8rem;
+  max-width: 46rem;
+  color: var(--soft);
+}
+.table-scroll {
+  margin-top: 1.5rem;
+  overflow-x: auto;
+  border: 1px solid var(--line-2);
+  border-radius: 1rem;
+  background: var(--panel);
+}
+.ledger {
+  width: 100%;
+  min-width: 40rem;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+.ledger th,
+.ledger td {
+  padding: 0.85rem 1rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+  line-height: 1.55;
+}
+.ledger thead th {
+  font: 500 0.68rem/1.4 var(--mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: rgb(255 255 255 / 0.02);
+}
+.ledger tbody th {
+  width: 34%;
+  color: #fff;
+  font-weight: 600;
+}
+.ledger td {
+  color: var(--soft);
+}
+.ledger tr:last-child > * {
+  border-bottom: 0;
+}
+/* On a phone each row becomes a card, entry point above result, so nothing hides off to the side. */
+@media (max-width: 640px) {
+  .ledger {
+    min-width: 0;
+  }
+  .ledger thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .ledger tr,
+  .ledger tbody th,
+  .ledger td {
+    display: block;
+    width: auto;
+  }
+  .ledger tbody th {
+    padding-bottom: 0.35rem;
+    border-bottom: 0;
+  }
+  .ledger td {
+    padding-top: 0;
+  }
+}
+.since {
+  display: block;
+  margin-top: 0.55rem;
+  color: var(--amber);
+  font-size: 0.86rem;
+}
+.receipts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.8rem;
+  margin-top: 1.5rem;
+}
+.receipts li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 0.6rem;
+  padding: 1.1rem 1.1rem 1rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1rem;
+  background: var(--panel);
+  min-width: 0;
+}
+.r-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.r-head h3 {
+  color: #fff;
+  font-size: 1rem;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+}
+.r-value {
+  color: var(--soft);
+  font-size: 0.92rem;
+}
+.r-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem 0.9rem;
+  color: var(--faint);
+  font-size: 0.78rem;
+  min-width: 0;
+}
+.r-meta .src {
+  min-width: 0;
+  min-height: 2.5rem;
+}
+@media (max-width: 1023px) {
+  .receipts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 640px) {
+  .receipts {
+    grid-template-columns: 1fr;
+  }
+}
+.vision {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.7rem;
+  margin-top: 1.5rem;
+}
+.vision li {
+  display: grid;
+  grid-template-columns: 2.4rem minmax(0, 1fr);
+  gap: 0.8rem;
+  padding: 1.05rem 1.1rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: rgb(255 255 255 / 0.015);
+}
+.v-n {
+  color: var(--life);
+  font-weight: 700;
+  padding-top: 0.05rem;
+}
+.v-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.5rem;
+  min-width: 0;
+}
+.v-body h3 {
+  color: #fff;
+  font-size: 0.98rem;
+  letter-spacing: -0.01em;
+  line-height: 1.35;
+}
+.v-state {
+  color: var(--soft);
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+.v-done {
+  color: var(--muted);
+  font-size: 0.84rem;
+  line-height: 1.55;
+}
+.v-done .micro {
+  display: block;
+  margin-bottom: 0.15rem;
+  font-size: 0.62rem;
+  color: var(--faint);
+}
+@media (max-width: 860px) {
+  .vision {
+    grid-template-columns: 1fr;
+  }
+}
