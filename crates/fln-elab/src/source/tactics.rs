@@ -688,7 +688,7 @@ enum Work<'a> {
     Close(ProofGoal, Expr),
     Script(ProofGoal, Vec<&'a Syntax>),
     EliminationPreTactic(ProofGoal, eliminate::PreTactic<'a>),
-    Term(ProofGoal, &'a Syntax),
+    Term(ProofGoal, &'a Syntax, Option<matching::SourceBranchTyping>),
     EndScript(Vec<&'a Syntax>, usize),
 }
 #[derive(Clone)]
@@ -841,6 +841,7 @@ pub(super) enum ProofAction<'a> {
     MatchTerm {
         syntax: &'a Syntax,
         goal: ProofGoal,
+        source: Option<matching::SourceBranchTyping>,
     },
     Complete(Typed),
     OwnedComplete(imported_macros::TacticCompletion),
@@ -1481,10 +1482,14 @@ impl Context {
                     self.finish_tactic_options(proof, *scope)?;
                     continue;
                 }
-                Work::Term(mut goal, syntax) => {
+                Work::Term(mut goal, syntax, source) => {
                     self.txn.lctx = goal.lctx.clone();
                     goal.target = self.instantiate(&goal.target)?;
-                    return Ok(ProofAction::MatchTerm { syntax, goal });
+                    return Ok(ProofAction::MatchTerm {
+                        syntax,
+                        goal,
+                        source,
+                    });
                 }
                 Work::Script(goal, instructions) => {
                     let parent = std::mem::replace(&mut proof.instructions, instructions);

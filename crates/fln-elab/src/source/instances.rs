@@ -5,6 +5,7 @@
 use super::*;
 use crate::instances::{InstanceRegistry, InstanceRegistryError, result_head};
 use fln_env::constants::ConstantInfo;
+use std::collections::HashSet;
 
 pub(super) mod audit;
 mod first_order;
@@ -39,6 +40,7 @@ pub(super) struct BoundMetavar {
     abstracted: MVarId,
     goal: MVarId,
     locals: Vec<LocalDecl>,
+    preserve_lets: bool,
 }
 
 /// The pin distinguishes a failed search from a goal whose inputs are still
@@ -439,6 +441,28 @@ impl Context {
         outer: &LocalContext,
         body: &mut Typed,
     ) -> Result<(), NatDefinitionElabError> {
+        self.capture_bound_metavars_with_lets(locals, outer, body, false)
+    }
+
+    /// A source-typing certificate closes an entire lexical context, including
+    /// its definitions. Keep those definitions in the captured telescope so a
+    /// postponed solution can still use their definitional equalities.
+    pub(super) fn capture_source_bound_metavars(
+        &mut self,
+        locals: &[LocalDecl],
+        outer: &LocalContext,
+        body: &mut Typed,
+    ) -> Result<(), NatDefinitionElabError> {
+        self.capture_bound_metavars_with_lets(locals, outer, body, true)
+    }
+
+    fn capture_bound_metavars_with_lets(
+        &mut self,
+        locals: &[LocalDecl],
+        outer: &LocalContext,
+        body: &mut Typed,
+        preserve_lets: bool,
+    ) -> Result<(), NatDefinitionElabError> {
         if locals.is_empty() || !(body.value.has_expr_mvar() || body.type_.has_expr_mvar()) {
             return Ok(());
         }
@@ -470,6 +494,13 @@ impl Context {
         // Redirect ordinary dependencies before forming opaque goals' closed types.
         // Keep the existing relative order of the instance goals.
         inferred.extend(goals);
+        if preserve_lets {
+            // A metavariable's type can hide another scoped metavariable that
+            // occurs nowhere in the branch itself. Close dependencies first;
+            // refinement holes also need delayed captures, not only instances.
+            inferred = self.source_capture_goal_order(&present)?;
+            present.extend(inferred.iter().cloned());
+        }
         let mut replacements = crate::mvar::MetavarStore::new();
         let mut captured_any = false;
         for goal in inferred {
@@ -483,7 +514,7 @@ impl Context {
                 .get_decl(&goal)
                 .cloned()
                 .ok_or_else(|| failure(SourceInferenceError::Scope))?;
-            let captured: Vec<LocalDecl> = locals
+            let mut captured: Vec<LocalDecl> = locals
                 .iter()
                 .filter(|local| declaration.lctx.find(&local.id).is_some())
                 .cloned()
@@ -491,8 +522,25 @@ impl Context {
             if captured.is_empty() {
                 continue;
             }
-            let type_ = self.instantiate(&declaration.type_)?;
-            let type_ = self.forall_captured(&captured, type_)?;
+            let mut type_ = self.instantiate(&declaration.type_)?;
+            if preserve_lets {
+                // Opaque dependency captures are deliberately not assignments
+                // to their original goals. Their closed placeholders must also
+                // appear in a later goal's telescope, not just in the branch.
+                type_ = replacements.instantiate(&type_);
+                for local in &mut captured {
+                    self.tick()?;
+                    local.type_ = replacements.instantiate(&self.instantiate(&local.type_)?);
+                    if let Some(value) = &local.value {
+                        local.value = Some(replacements.instantiate(&self.instantiate(value)?));
+                    }
+                }
+            }
+            let type_ = if preserve_lets {
+                self.forall_source_captured(&captured, type_)?
+            } else {
+                self.forall_captured(&captured, type_)?
+            };
             let name = self.fresh_name()?;
             let abstracted = MVarId(name.clone());
             self.txn.mvars.declare(
@@ -510,6 +558,7 @@ impl Context {
             );
             let application = captured
                 .iter()
+                .filter(|local| !preserve_lets || local.value.is_none())
                 .fold(Expr::mvar(abstracted.clone()), |head, local| {
                     Expr::app(head, Expr::fvar(local.id.clone()))
                 });
@@ -517,7 +566,12 @@ impl Context {
                 let scope_args = declaration
                     .scope_args
                     .unwrap_or(0)
-                    .checked_add(captured.len())
+                    .checked_add(
+                        captured
+                            .iter()
+                            .filter(|local| !preserve_lets || local.value.is_none())
+                            .count(),
+                    )
                     .ok_or_else(|| failure(SourceInferenceError::ResourceLimit))?;
                 self.txn
                     .mvars
@@ -561,6 +615,7 @@ impl Context {
                 abstracted,
                 goal,
                 locals: captured,
+                preserve_lets,
             });
             captured_any = true;
         }
@@ -571,6 +626,69 @@ impl Context {
             body.type_ = self.instantiate(&body.type_)?;
         }
         Ok(())
+    }
+
+    /// Dependency order for closing a whole source context. The stack is
+    /// explicit and each metavariable is visited once, including types of
+    /// synthetic holes which ordinary term traversal cannot see.
+    fn source_capture_goal_order(
+        &mut self,
+        roots: &HashSet<MVarId>,
+    ) -> Result<Vec<MVarId>, NatDefinitionElabError> {
+        let mut roots: Vec<_> = roots.iter().cloned().collect();
+        roots.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut pending: Vec<_> = roots.into_iter().rev().map(|id| (id, false)).collect();
+        let mut seen = HashSet::new();
+        let mut ordered = Vec::new();
+        while let Some((id, exiting)) = pending.pop() {
+            self.tick()?;
+            if exiting {
+                ordered.push(id);
+                continue;
+            }
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let declaration = self
+                .txn
+                .mvars
+                .get_decl(&id)
+                .cloned()
+                .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+            let type_ = self.instantiate(&declaration.type_)?;
+            let mut dependencies: Vec<_> =
+                self.txn.mvars.collect_mvars(&type_).into_iter().collect();
+            dependencies.sort_by(|left, right| left.0.cmp(&right.0));
+            pending.push((id, true));
+            pending.extend(dependencies.into_iter().rev().map(|id| (id, false)));
+        }
+        Ok(ordered)
+    }
+
+    pub(super) fn forall_source_captured(
+        &mut self,
+        captured: &[LocalDecl],
+        mut type_: Expr,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        for local in captured.iter().rev() {
+            self.tick()?;
+            let domain = self.instantiate(&local.type_)?;
+            let body = type_
+                .abstract_fvar(&local.id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            type_ = if let Some(value) = &local.value {
+                Expr::let_e(
+                    local.user_name.clone(),
+                    domain,
+                    self.instantiate(value)?,
+                    body,
+                    false,
+                )
+            } else {
+                Expr::forall_e(local.user_name.clone(), domain, body, local.binder_info)
+            };
+        }
+        Ok(type_)
     }
 
     /// `∀ x₁ … xₖ, type_` over `captured`, outermost first: the type of a metavariable standing
@@ -631,14 +749,24 @@ impl Context {
                     .txn
                     .instantiate_expr(&local.type_)
                     .map_err(|error| failure(SourceInferenceError::Universe(error)))?;
-                value = Expr::lam(
-                    local.user_name.clone(),
-                    domain,
-                    value
-                        .abstract_fvar(&local.id, 0)
-                        .map_err(|_| failure(SourceInferenceError::Scope))?,
-                    local.binder_info,
-                );
+                let body = value
+                    .abstract_fvar(&local.id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?;
+                value = if bound.preserve_lets
+                    && let Some(local_value) = &local.value
+                {
+                    Expr::let_e(
+                        local.user_name.clone(),
+                        domain,
+                        self.txn
+                            .instantiate_expr(local_value)
+                            .map_err(|error| failure(SourceInferenceError::Universe(error)))?,
+                        body,
+                        false,
+                    )
+                } else {
+                    Expr::lam(local.user_name.clone(), domain, body, local.binder_info)
+                };
             }
             self.txn
                 .assign_mvar(

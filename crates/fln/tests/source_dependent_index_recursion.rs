@@ -36,7 +36,11 @@ fn dependent_index_matches_refine_result_domains_without_casts() {
         def rebuild {{A : Type}} {{P : A -> Type}} (a : A) (v : P a) (t : Trace A P a v) : Trace A P a v := match t with
           | .stop x vx => Trace.stop x vx
           | .step x y vx vy child => Trace.step x y vx vy child
+        def inferred {{A : Type}} {{P : A -> Type}} (a : A) (v : P a) (t : Trace A P a v) := match t with
+          | .stop x vx => vx
+          | .step x y vx vy child => vy
         theorem extracted : extract (P := fun a => Bool) 2 false trace = false := by rfl
+        theorem inferred_value : inferred (P := fun a => Bool) 2 false trace = false := by rfl
         theorem rebuilt : rebuild (P := fun a => Bool) 2 false trace = trace := by rfl"));
 }
 
@@ -54,16 +58,29 @@ fn recursive_dependent_indices_and_inferred_fixed_families_are_preserved() {
 }
 
 #[test]
-fn dependent_original_index_names_follow_the_current_constructor() {
+fn dependent_source_names_keep_their_types_before_recursive_specialization() {
     check(&format!("{TRACE}
         def current {{A : Type}} {{P : A -> Type}} (a : A) (v : P a) (t : Trace A P a v) : P a := match t with
-          | .stop x vx => v
-          | .step x y vx vy child => let prior := current x vx child; v
+          | .stop x vx => vx
+          | .step x y vx vy child => let prior := current x vx child; vy
+        def shadowed {{A : Type}} {{P : A -> Type}} (a : A) (v : P a) (t : Trace A P a v) : P a := match t with
+          | .stop a v => v
+          | .step x a vx v child => let prior := shadowed x vx child; v
         def sumIndices (a : Nat) (v : Bool) (t : Trace Nat (fun a => Bool) a v) : Nat := match t with
           | .stop x vx => a
           | .step x y vx vy child => sumIndices x vx child + a
+        def consume {{A : Type}} (value : A) : Nat := 1
+        def inspectValue {{A : Type}} {{P : A -> Type}} (a : A) (v : P a) (t : Trace A P a v) : Nat := match t with
+          | .stop x vx => consume v
+          | .step x y vx vy child => inspectValue x vx child + consume v
+        def inspectMajor {{A : Type}} {{P : A -> Type}} (a : A) (v : P a) (t : Trace A P a v) : Nat := match t with
+          | .stop x vx => consume t
+          | .step x y vx vy child => inspectMajor x vx child + consume t
         theorem value : current (P := fun a => Bool) 2 false trace = false := by rfl
-        theorem indices : sumIndices 2 false trace = 3 := by rfl"));
+        theorem shadow : shadowed (P := fun a => Bool) 2 false trace = false := by rfl
+        theorem indices : sumIndices 2 false trace = 3 := by rfl
+        theorem inspected_value : inspectValue (P := fun a => Bool) 2 false trace = 2 := by rfl
+        theorem inspected_major : inspectMajor (P := fun a => Bool) 2 false trace = 2 := by rfl"));
 }
 
 #[test]
@@ -174,14 +191,69 @@ fn dependent_index_failures_never_discard_a_branch_or_publish_a_prefix() {
 }
 
 #[test]
-fn field_index_equations_preserve_the_original_major_at_its_actual_type() {
+fn field_index_source_typing_keeps_original_locals_and_constructor_binders_distinct() {
     check(&format!("{TRACE}
-        def original {{A : Type}} {{P : A -> Type}} (a : A) (v : P a) (t : Trace A P a v) : Trace A P a v := match t with
-          | .stop x vx => t
-          | .step x y vx vy child => t
-        theorem same : original (P := fun a => Bool) 2 false trace = trace := by rfl
+        def consume {{A : Type}} (value : A) : Nat := 1
+        def original {{A : Type}} {{P : A -> Type}} (a : A) (v : P a) (t : Trace A P a v) : Nat := match t with
+          | .stop x vx => consume t
+          | .step x y vx vy child => consume v
+        def originalLet {{A : Type}} {{P : A -> Type}} (a : A) (v : P a) (t : Trace A P a v) : Nat := let saved := v; match t with
+          | .stop x vx => consume saved
+          | .step x y vx vy child => consume saved
+        def inferLet (a : Nat) (v : Bool) (t : Trace Nat (fun a => Bool) a v) := let N := Nat; match t with
+          | .stop x vx => (1 : N)
+          | .step x y vx vy child => (2 : N)
+        def generalized {{A : Type}} {{P : A -> Type}} {{Q : A -> Prop}} (a : A) (v : P a) (h : Q a) (t : Trace A P a v) : Nat := match t with
+          | .stop x vx => let current : Q x := h; 0
+          | .step x y vx vy child => let current : Q y := h; 0
+        theorem same : original (P := fun a => Bool) 2 false trace = 1 := by rfl
+        theorem saved : originalLet (P := fun a => Bool) 2 false trace = 1 := by rfl
+        theorem inferred : inferLet 2 false trace = 2 := by rfl
+        theorem generalized_value : generalized (P := fun a => Bool) (Q := fun a => a = a) 2 false rfl trace = 0 := by rfl
         def terminal : Trace Nat (fun a => Bool) 1 true := Trace.stop (P := fun a => Bool) 1 true
-        theorem stopped : original (P := fun a => Bool) 1 true terminal = terminal := by rfl"));
+        theorem stopped : original (P := fun a => Bool) 1 true terminal = 1 := by rfl"));
+}
+
+#[test]
+fn constructor_specialization_cannot_repair_rejected_dependent_source_branches() {
+    // The pin rejects an outer value at a fresh constructor index. A checked
+    // recursor produced after specialization cannot replace that source check.
+    let base = engine();
+    let root = base.logical_root(&KVMap::new());
+    for source in [
+        "def bad {A : Type} {P : A -> Type} (a : A) (v : P a) (t : Trace A P a v) : P a := match t with | .stop x vx => v | .step x y vx vy child => v",
+        "def bad {A : Type} {P : A -> Type} (a : A) (v : P a) (t : Trace A P a v) : P a := match t with | .stop x vx => v | .step x y vx vy child => let prior := bad x vx child; v",
+        "def bad {A : Type} {P : A -> Type} (a : A) (v : P a) (t : Trace A P a v) : P a := match t with | .stop x vx => vx | .step x y vx vy child => let prior := bad x vx child; v",
+        "def bad {A : Type} {P : A -> Type} (a : A) (v : P a) (t : Trace A P a v) : Trace A P a v := match t with | .stop x vx => t | .step x y vx vy child => t",
+        "def bad {A : Type} {P : A -> Type} (a : A) (v : P a) (t : Trace A P a v) : Trace A P a v := match t with | .stop x vx => t | .step x y vx vy child => let prior := bad x vx child; t",
+        "def bad {A : Type} {P : A -> Type} (a : A) (v : P a) (t : Trace A P a v) : Trace A P a v := match t with | .stop x vx => Trace.stop x vx | .step x y vx vy child => let prior := bad x vx child; t",
+        "def bad {A : Type} {P : A -> Type} (a : A) (v : P a) (t : Trace A P a v) : P a := match t with | .stop x vx => let unused : P x := v; vx | .step x y vx vy child => vy",
+        "def bad {A : Type} {P : A -> Type} (a : A) (v : P a) (t : Trace A P a v) : P a := match t with | .stop x vx => by exact v | .step x y vx vy child => by exact v",
+        "def bad {A : Type} {P : A -> Type} (a : A) (v : P a) (t : Trace A P a v) : P a := let saved := v; match t with | .stop x vx => saved | .step x y vx vy child => saved",
+        "def bad {A : Type} {P : A -> Type} {Q : A -> Prop} (a : A) (v : P a) (h : Q a) (t : Trace A P a v) : Nat := match t with | .stop x vx => let old : Q a := (by assumption); 0 | .step x y vx vy child => 0",
+    ] {
+        match base.check_source_files(
+            &[TRACE.as_bytes(), source.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        ) {
+            Err(error) => assert!(
+                matches!(
+                    error.disposition(),
+                    ("elaboration", false, 1) | ("kernel-rejection", true, 1)
+                ),
+                "{source}\n{error}"
+            ),
+            Ok(_) => panic!("dependent source mismatch was accepted: {source}"),
+        }
+        assert_eq!(base.logical_root(&KVMap::new()), root);
+        assert!(!base.environment().contains(&Name::from_components(["bad"])));
+        assert!(
+            !base
+                .environment()
+                .contains(&Name::from_components(["Trace"]))
+        );
+    }
 }
 
 #[test]

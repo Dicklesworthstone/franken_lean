@@ -2835,7 +2835,11 @@ impl Context {
                 Option<usize>,
                 Option<usize>,
             ),
-            MatchTerm(tactics::ProofState<'a>, tactics::ProofGoal),
+            MatchTerm(
+                tactics::ProofState<'a>,
+                tactics::ProofGoal,
+                Option<matching::SourceBranchTyping>,
+            ),
             RefineTerm(tactics::ProofState<'a>, tactics::ProofGoal, usize),
         }
         let mut values: Vec<Typed> = Vec::new();
@@ -5008,9 +5012,20 @@ impl Context {
                                         tasks.push(Task::Visit(rule.syntax, None, true));
                                     }
                                 }
-                                tactics::ProofAction::MatchTerm { syntax, goal } => {
-                                    self.txn.lctx = goal.lctx.clone();
-                                    let mut expected = self.instantiate(&goal.target)?;
+                                tactics::ProofAction::MatchTerm {
+                                    syntax,
+                                    goal,
+                                    source,
+                                } => {
+                                    self.txn.lctx = source.as_ref().map_or_else(
+                                        || goal.lctx.clone(),
+                                        |source| source.lctx.clone(),
+                                    );
+                                    let mut expected = self.instantiate(
+                                        source
+                                            .as_ref()
+                                            .map_or(&goal.target, |source| &source.target),
+                                    )?;
                                     let mut head = &expected;
                                     while let ExprNode::App { f, .. } = head.node() {
                                         self.tick()?;
@@ -5031,7 +5046,7 @@ impl Context {
                                         expected = proxy;
                                     }
                                     let check = self.begin_application_typing(syntax, &expected)?;
-                                    tasks.push(Task::MatchTerm(proof, goal));
+                                    tasks.push(Task::MatchTerm(proof, goal, source));
                                     if let Some(check) = check {
                                         tasks.push(Task::ApplicationTyping(syntax, check));
                                     }
@@ -5161,8 +5176,14 @@ impl Context {
                                 self.finish_refinement(&mut proof, goal, term, depth)?;
                                 tasks.push(Task::Proof(proof));
                             }
-                            Task::MatchTerm(proof, goal) => {
+                            Task::MatchTerm(proof, goal, source) => {
                                 let term = values.pop().expect("match branch term visit");
+                                let term = match source {
+                                    Some(source) => {
+                                        self.finish_source_match_branch(source, term)?
+                                    }
+                                    None => term,
+                                };
                                 self.txn.lctx = goal.lctx.clone();
                                 self.resolve_instances(false)?;
                                 self.flush(false)?;

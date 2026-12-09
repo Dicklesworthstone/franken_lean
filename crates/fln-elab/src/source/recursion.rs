@@ -2255,6 +2255,7 @@ impl Context {
     pub(super) fn recursive_parameters(
         &mut self,
         locals: &mut Vec<LocalDecl>,
+        specializations: &mut Vec<(FVarId, Expr)>,
         mut target: Expr,
     ) -> Result<Expr, NatDefinitionElabError> {
         let recursion = self
@@ -2295,25 +2296,32 @@ impl Context {
                     .expect("generalized argument")
                     .clone(),
             );
-            target = self.substitute(body, &Expr::fvar(id))?;
+            let value = Expr::fvar(id);
+            specializations.push((parameter.id.clone(), value.clone()));
+            target = self.substitute(body, &value)?;
         }
         Ok(target)
     }
 
-    /// The original major must not remain captured in a recursive minor: its
-    /// value at smaller arguments is the constructor currently being inspected.
+    /// Keep the original indices and major rigid while typing the written
+    /// branch. Its completed value is specialized only after retaining a closed
+    /// source typing obligation. Varying arguments still receive the motive's
+    /// generalized binders, as they do in the reference elaborator.
     pub(super) fn recursive_branch_context(&mut self) -> Result<(), NatDefinitionElabError> {
         let recursion = self
             .recursion
             .clone()
             .expect("recursive match has a specification");
-        let removed: HashSet<_> = recursion
-            .indices
+        let mut removed: HashSet<_> = recursion
+            .varying
             .iter()
-            .chain(&recursion.varying)
             .map(|position| recursion.parameters[*position].id.clone())
-            .chain([recursion.parameters[recursion.decreasing].id.clone()])
             .collect();
+        if recursion.indices.is_empty() {
+            // An unindexed major keeps the established constructor alias:
+            // its fixed family type cannot acquire a different result index.
+            removed.insert(recursion.parameters[recursion.decreasing].id.clone());
+        }
         let previous = self.txn.lctx.clone();
         self.txn.lctx = LocalContext::new();
         for local in previous.decls() {
@@ -2351,19 +2359,34 @@ impl Context {
         Ok(())
     }
 
-    /// Rebind source index names to this branch's constructor result, just as
-    /// the original major is rebound to the constructor. Pattern names shadow
-    /// these aliases, but core identities never do. Domains are specialized in
-    /// family order for genuinely dependent index telescopes.
-    pub(super) fn recursive_index_aliases(
+    /// The recursor executes a branch at its current indices and constructor.
+    /// Record that lowering without changing the source context: prematurely
+    /// rebinding `v : P a` to a field `vx : P x` would make rejected source terms
+    /// typecheck. Actual pattern binders already have distinct core identities.
+    pub(super) fn recursive_branch_specializations(
         &mut self,
         locals: &mut Vec<LocalDecl>,
+        constructor: &Expr,
         constructor_type: &Expr,
-    ) -> Result<(), NatDefinitionElabError> {
+    ) -> Result<Vec<(FVarId, Expr)>, NatDefinitionElabError> {
         let recursion = self
             .recursion
             .clone()
             .expect("recursive match specification");
+        if recursion.indices.is_empty() {
+            let name = recursion.parameters[recursion.decreasing].user_name.clone();
+            if !locals.iter().any(|local| local.user_name == name) {
+                let id = FVarId(self.fresh_name()?);
+                self.txn.lctx.add_let(
+                    id.clone(),
+                    name,
+                    constructor_type.clone(),
+                    constructor.clone(),
+                );
+                locals.push(self.txn.lctx.find(&id).expect("major alias").clone());
+            }
+            return Ok(Vec::new());
+        }
         let (family, parameters) = recursion
             .family
             .as_ref()
@@ -2376,46 +2399,15 @@ impl Context {
         )?;
         let mut replacements = Vec::new();
         for (position, value) in recursion.indices.iter().zip(values) {
+            self.tick()?;
             let old = &recursion.parameters[*position];
-            let mut type_ = self.instantiate(&old.type_)?;
-            for (id, replacement) in &replacements {
-                self.tick()?;
-                type_ = type_
-                    .abstract_fvar(id, 0)
-                    .map_err(|_| failure(SourceInferenceError::Scope))?;
-                type_ = self.substitute(&type_, replacement)?;
-            }
-            if !locals.iter().any(|local| local.user_name == old.user_name) {
-                let id = FVarId(self.fresh_name()?);
-                self.txn
-                    .lctx
-                    .add_let(id.clone(), old.user_name.clone(), type_, value.clone());
-                locals.push(self.txn.lctx.find(&id).expect("branch index alias").clone());
-            }
             replacements.push((old.id.clone(), value));
         }
-        Ok(())
-    }
-
-    pub(super) fn recursive_major_alias(
-        &mut self,
-        locals: &mut Vec<LocalDecl>,
-        constructor: &Expr,
-        family_type: &Expr,
-    ) -> Result<(), NatDefinitionElabError> {
-        let recursion = self
-            .recursion
-            .as_ref()
-            .expect("recursive match specification");
-        let name = recursion.parameters[recursion.decreasing].user_name.clone();
-        if !locals.iter().any(|local| local.user_name == name) {
-            let id = FVarId(self.fresh_name()?);
-            self.txn
-                .lctx
-                .add_let(id.clone(), name, family_type.clone(), constructor.clone());
-            locals.push(self.txn.lctx.find(&id).expect("major alias").clone());
-        }
-        Ok(())
+        replacements.push((
+            recursion.parameters[recursion.decreasing].id.clone(),
+            constructor.clone(),
+        ));
+        Ok(replacements)
     }
 
     /// Recognize a constructor child or a fully applied function-valued child.
