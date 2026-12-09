@@ -1,4 +1,4 @@
-import { history, pin } from "./data";
+import { history, pin, unpublished } from "./data";
 import { escape, icon, repoUrl } from "./parts";
 
 export const origin = "https://frankenlean.com";
@@ -37,7 +37,10 @@ const site = (path: string) =>
 
 export function shell(o: Shell) {
   const full = o.path === "/" ? o.title : `${o.title} · FrankenLean`;
-  const stamp = `Built from commit <a href="${repoUrl}/commit/${history.head}" rel="noopener"><code>${history.head}</code></a> (${history.headDate}). Every number on this site is read from the repository at build time.`;
+  const commit = history.published
+    ? `<a href="${repoUrl}/commit/${history.head}" rel="noopener"><code>${history.head}</code></a>`
+    : `<code>${history.head}</code>`;
+  const stamp = `Built from commit ${commit} (${history.headDate}). Every number on this site is read from the repository at build time.${unpublished ? ` ${escape(unpublished)}` : ""}`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#06060d"><title>${escape(full)}</title><meta name="description" content="${escape(o.description)}">${o.path === "/404/" ? `<meta name="robots" content="noindex">` : `<link rel="canonical" href="${origin + o.path}">`}<meta property="og:type" content="website"><meta property="og:site_name" content="FrankenLean"><meta property="og:title" content="${escape(full)}"><meta property="og:description" content="${escape(o.description)}"><meta property="og:url" content="${host + o.path}"><meta property="og:image" content="${host + o.share.src}"><meta property="og:image:type" content="image/jpeg"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="${escape(o.share.alt)}"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="${escape(full)}"><meta name="twitter:description" content="${escape(o.description)}"><meta name="twitter:image" content="${host + o.share.src}"><meta name="twitter:image:alt" content="${escape(o.share.alt)}"><link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="preload" href="/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="${o.version("/site.css")}">${o.head ?? ""}<script type="module" src="${o.version("/site.js")}"></script></head>
 <body class="${o.solid ? "solid" : ""}"><a class="skip" href="#main">Skip to content</a><header class="top"><div class="bar"><a href="/" class="brand" aria-label="FrankenLean home">${mark}<span>FrankenLean</span></a><nav class="chapters" aria-label="${o.nav ? "Chapters" : "Site"}">${o.nav ?? site(o.path)}</nav><div class="tools"><a class="btn sm ghost hide-narrow" href="/start/">Get started</a><a class="btn go sm" href="${repoUrl}" rel="noopener">${icon("github")}<span>GitHub</span></a><details class="menu"><summary aria-label="Menu">${icon("menu")}</summary><nav aria-label="Menu">${o.nav ? `<p class="menu-label">On this page</p>${o.nav}<p class="menu-label">Pages</p>` : ""}${site(o.path)}<a class="btn go" href="${repoUrl}" rel="noopener">${icon("github")}GitHub</a></nav></details></div></div><span class="progress" aria-hidden="true"><i></i></span></header>
 <main id="main">${o.body}</main>

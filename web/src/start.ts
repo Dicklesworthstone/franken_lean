@@ -1,4 +1,4 @@
-import { cli, n, pin, pinLib, reality, stdlib } from "./data";
+import { cli, n, pin, pinLib, reality, stdlib, unpublished } from "./data";
 import { and, chip, copy, escape, icon, paras, repoUrl, terminal, title, type State } from "./parts";
 
 
@@ -120,7 +120,7 @@ export const start = () => `
 <section class="page-head"><div class="wrap"><p class="kick">Get started</p><h1 class="d2">${title("Run the part *that works today*.")}</h1>
 <p class="lede">${copy(
   "Each step below uses commands and flags from the current source, says what it needs, and shows what it prints. What is not built yet is listed in the last section.",
-)}</p>
+)}</p>${unpublished ? `<p class="page-note">${copy(unpublished)}</p>` : ""}
 <nav class="page-toc" aria-label="Steps">${STEPS.map((s, i) => `<a href="#${s.id}"><span class="num">${String(i + 1).padStart(2, "0")}</span>${escape(s.title)}</a>`).join("")}<a href="#exits"><span class="num">${String(STEPS.length + 1).padStart(2, "0")}</span>Exit codes</a><a href="#not-yet"><span class="num">${String(STEPS.length + 2).padStart(2, "0")}</span>Not there yet</a></nav></div></section>
 <div class="wrap steps">${STEPS.map(
   (s, i) =>

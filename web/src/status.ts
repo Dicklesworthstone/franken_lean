@@ -1,4 +1,4 @@
-import { cli, corpus, history, matrix, n, parity, paths, reality, speed, stdlib, t2 } from "./data";
+import { cli, corpus, history, unpublished, matrix, n, parity, paths, reality, speed, stdlib, t2 } from "./data";
 import { and, chip, copy, escape, icon, repoUrl, source, title } from "./parts";
 
 /**
@@ -42,7 +42,7 @@ export const status = () => `
 <section class="page-head"><div class="wrap"><p class="kick">Status · checked ${escape(reality.date)}</p><h1 class="d2">${title("Where FrankenLean *stands*.")}</h1>
 <p class="lede">${copy(reality.headline)}</p>
 <p class="page-note">${copy(
-  `This page is generated from [IMPLEMENTATION_STATUS.md](${repoUrl}/blob/main/IMPLEMENTATION_STATUS.md) and the evidence files it cites, at commit \`${history.head}\`. It quotes the latest reality check instead of paraphrasing it.`,
+  `This page is generated from [IMPLEMENTATION_STATUS.md](${repoUrl}/blob/main/IMPLEMENTATION_STATUS.md) and the evidence files it cites, at commit \`${history.head}\`. It quotes the latest reality check instead of paraphrasing it.${unpublished ? ` ${unpublished}` : ""}`,
 )}</p></div></section>
 <div class="wrap status">
 <section class="block" id="runs" aria-labelledby="runs-title"><h2 class="d3" id="runs-title">${title("What you can *run*")}</h2><p class="block-lede">${copy(

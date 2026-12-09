@@ -365,7 +365,21 @@ const beads = read(".beads/issues.jsonl")
   .split("\n")
   .filter(Boolean)
   .map((l) => (JSON.parse(l) as { status: string }).status);
+/**
+ * Whether GitHub's main (as of this checkout's last fetch) already contains `rev`. Development
+ * happens in a shared checkout that can run ahead of GitHub; when it does, the pages say so, since
+ * a reader following a link or cloning the repository gets GitHub's main, not `rev`.
+ */
+function publication(): { published: boolean; notOnGitHub: number } {
+  const origin = Bun.spawnSync(["git", "-C", repoRoot, "rev-parse", "--verify", "-q", "refs/remotes/origin/main"]);
+  if (origin.exitCode !== 0) return { published: false, notOnGitHub: Number.NaN };
+  const tip = origin.stdout.toString().trim();
+  const ancestor = Bun.spawnSync(["git", "-C", repoRoot, "merge-base", "--is-ancestor", rev, tip]).exitCode;
+  if (ancestor > 1) throw new Error("git merge-base --is-ancestor failed");
+  return { published: ancestor === 0, notOnGitHub: Number(git("rev-list", "--count", `${tip}..${rev}`)) };
+}
 export const history = {
+  ...publication(),
   commits: Number(git("rev-list", "--count", rev)),
   first: git("log", "--reverse", "--format=%cs", "--max-parents=0", rev).split("\n")[0]!,
   head: rev.slice(0, 10),
@@ -376,6 +390,13 @@ export const history = {
     .split("\n")
     .filter((p) => /^examples\/native_.*\.lean$/.test(p)).length,
 };
+
+/** One sentence for every page while `rev` is not on GitHub's main, and nothing once it is. */
+export const unpublished = history.published
+  ? ""
+  : Number.isFinite(history.notOnGitHub)
+    ? `GitHub's main does not include this commit yet: ${history.notOnGitHub.toLocaleString("en-US")} commits here have not been pushed, so a fresh clone may lack commands this site describes.`
+    : "This checkout has no record of GitHub's main, so whether a fresh clone has every command described here is unknown.";
 
 /*
  * ---------- The command line as its own tests describe it ----------
