@@ -17,7 +17,7 @@ use std::sync::Arc;
 use crate::defeq::{
     ArgumentMemo, DefEqBudget, DefEqDeferred, DefEqFault, DefEqMismatch, DefEqOutcome, DefEqSide,
     DefEqStop, QuickDefEqBudget, QuickDefEqStop, def_eq_before_typed_with,
-    def_eq_before_typed_with_memo, def_eq_eager_with,
+    def_eq_before_typed_with_memo, def_eq_eager_with, untyped_preflight_budget,
 };
 use crate::environment::{ConstantEnvironment, ConstantKind, ConstantSafety, DefinitionSafety};
 use crate::instantiate::{
@@ -4335,13 +4335,50 @@ impl<'a> InferenceEngine<'a> {
         {
             return Ok(());
         }
-        match def_eq_before_typed_with(
-            actual,
-            declared,
-            self.reduction.as_ref(),
-            self.control.budget.defeq,
-            &mut *self.cancelled,
-        ) {
+        let (preflight_budget, preflight_capped) = if self.allow_proof_conversion {
+            untyped_preflight_budget(self.control.budget.defeq)
+        } else {
+            (self.control.budget.defeq, false)
+        };
+        let mut saw_cancellation = false;
+        let outcome = {
+            let cancelled = &mut *self.cancelled;
+            let mut observed = || {
+                let stop = cancelled();
+                saw_cancellation |= stop;
+                stop
+            };
+            def_eq_before_typed_with(
+                actual,
+                declared,
+                self.reduction.as_ref(),
+                preflight_budget,
+                &mut observed,
+            )
+        };
+        let outcome = if preflight_capped
+            && !saw_cancellation
+            && let DefEqOutcome::Inconclusive(ref stop) = outcome
+            && stop.missing_theorem_body().is_none()
+        {
+            let steps_before = self.control.progress.steps;
+            if self.proof_conversion(actual, declared)? {
+                let steps_needed = self.control.progress.steps.saturating_sub(steps_before);
+                self.domain_conversions
+                    .insert(cache_fp, actual, declared, steps_needed);
+                return Ok(());
+            }
+            def_eq_before_typed_with(
+                actual,
+                declared,
+                self.reduction.as_ref(),
+                self.control.budget.defeq,
+                &mut *self.cancelled,
+            )
+        } else {
+            outcome
+        };
+        match outcome {
             DefEqOutcome::Equal(_) => {
                 self.domain_conversions
                     .insert(cache_fp, actual, declared, 0);
@@ -5853,6 +5890,8 @@ impl<'a> InferenceEngine<'a> {
         } else {
             None
         };
+        let mut preflight_capped = false;
+        let mut saw_cancellation = false;
         let outcome = match conversion {
             ConversionMode::Ordinary => {
                 let current_bindings = self.reduction.free_bindings();
@@ -5862,13 +5901,25 @@ impl<'a> InferenceEngine<'a> {
                     self.argument_memo_bindings
                         .extend_from_slice(current_bindings);
                 }
+                let (preflight_budget, capped) = if self.allow_proof_conversion {
+                    untyped_preflight_budget(self.control.budget.defeq)
+                } else {
+                    (self.control.budget.defeq, false)
+                };
+                preflight_capped = capped;
+                let cancelled = &mut *self.cancelled;
+                let mut observed = || {
+                    let stop = cancelled();
+                    saw_cancellation |= stop;
+                    stop
+                };
                 def_eq_before_typed_with_memo(
                     actual,
                     expected,
                     self.reduction.as_ref(),
-                    self.control.budget.defeq,
+                    preflight_budget,
                     &mut self.argument_memo,
-                    &mut *self.cancelled,
+                    &mut observed,
                 )
             }
             ConversionMode::EagerReduce => def_eq_eager_with(
@@ -5878,6 +5929,31 @@ impl<'a> InferenceEngine<'a> {
                 self.control.budget.defeq,
                 &mut *self.cancelled,
             ),
+        };
+        let outcome = if preflight_capped
+            && !saw_cancellation
+            && let DefEqOutcome::Inconclusive(ref stop) = outcome
+            && stop.missing_theorem_body().is_none()
+        {
+            let steps_before = self.control.progress.steps;
+            if self.proof_conversion(actual, expected)? {
+                if let Some(fp) = cache_fp {
+                    let steps_needed = self.control.progress.steps.saturating_sub(steps_before);
+                    self.domain_conversions
+                        .insert(fp, actual, expected, steps_needed);
+                }
+                return Ok(());
+            }
+            def_eq_before_typed_with_memo(
+                actual,
+                expected,
+                self.reduction.as_ref(),
+                self.control.budget.defeq,
+                &mut self.argument_memo,
+                &mut *self.cancelled,
+            )
+        } else {
+            outcome
         };
         match outcome {
             DefEqOutcome::Equal(_) => {

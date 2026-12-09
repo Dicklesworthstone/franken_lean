@@ -109,7 +109,7 @@ const MAX_MUTUAL_TYPES: usize = 32;
 use crate::defeq::{
     DefEqBudget, DefEqDeferred, DefEqFault, DefEqMismatch, DefEqOutcome, DefEqSide, DefEqStop,
     QuickDefEqBudget, QuickDefEqFault, QuickDefEqLimit, QuickDefEqSide, QuickDefEqStop,
-    def_eq_before_typed_with,
+    def_eq_before_typed_with, untyped_preflight_budget,
 };
 use crate::environment::{
     ConstantDeclaration, ConstantEntry, ConstantEnvironment, ConstantKind, ConstantSafety,
@@ -1147,14 +1147,76 @@ fn body_matches_declared_type(
     {
         return Ok(());
     }
-    match def_eq_before_typed_with(
-        &body_type,
-        declaration.type_(),
-        // Again the context that INFERRED, not one rebuilt from the same inputs.
-        context.reduction(),
-        budget.conversion,
-        &mut *cancelled,
-    ) {
+    let (preflight_budget, preflight_capped) = untyped_preflight_budget(budget.conversion);
+    let mut saw_cancellation = false;
+    let body_outcome = {
+        let mut observed = || {
+            let stop = cancelled();
+            saw_cancellation |= stop;
+            stop
+        };
+        def_eq_before_typed_with(
+            &body_type,
+            declaration.type_(),
+            // Again the context that INFERRED, not one rebuilt from the same inputs.
+            context.reduction(),
+            preflight_budget,
+            &mut observed,
+        )
+    };
+    let body_outcome = if preflight_capped
+        && !saw_cancellation
+        && let DefEqOutcome::Inconclusive(ref stop) = body_outcome
+        && stop.missing_theorem_body().is_none()
+    {
+        let mut probe_budget = budget.inference;
+        probe_budget.defeq = budget.conversion;
+        match crate::infer::proof_conversion_with(
+            &body_type,
+            declaration.type_(),
+            context,
+            InferenceMode::Checking {
+                declaration_safety: scope,
+            },
+            probe_budget,
+            &mut *cancelled,
+        ) {
+            crate::infer::ProofConversionOutcome::Complete { equal: true, .. } => {
+                return Ok(());
+            }
+            crate::infer::ProofConversionOutcome::Halted(outcome) => match *outcome {
+                InferenceOutcome::Inconclusive(stop) => {
+                    return Err(Verdict::Inconclusive(AdmissionStop::BodyTypeInference {
+                        name: name.clone(),
+                        stop: Box::new(stop),
+                    }));
+                }
+                InferenceOutcome::InternalFault { fault, .. } => {
+                    return Err(Verdict::InternalFault(AdmissionFault::BodyTypeInference {
+                        name: name.clone(),
+                        fault: Box::new(fault),
+                    }));
+                }
+                _ => def_eq_before_typed_with(
+                    &body_type,
+                    declaration.type_(),
+                    context.reduction(),
+                    budget.conversion,
+                    &mut *cancelled,
+                ),
+            },
+            _ => def_eq_before_typed_with(
+                &body_type,
+                declaration.type_(),
+                context.reduction(),
+                budget.conversion,
+                &mut *cancelled,
+            ),
+        }
+    } else {
+        body_outcome
+    };
+    match body_outcome {
         DefEqOutcome::Equal(_) => Ok(()),
         DefEqOutcome::NotEqual { mismatch, .. } => {
             Err(Verdict::Rejected(AdmissionRejection::BodyTypeMismatch {

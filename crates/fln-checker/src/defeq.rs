@@ -3854,7 +3854,30 @@ pub(crate) enum UndecidedArguments {
 /// the query's whole budget was gone (42.6 s, no answer; the pin needs 2 ms).
 /// The shortcut only accelerates, so giving up on it decides nothing: the pair
 /// defers exactly as an undecided one does, and typed conversion takes it.
-const DEFERRED_SHORTCUT_ARGUMENT_WORK: u64 = 100_000;
+const DEFERRED_SHORTCUT_ARGUMENT_WORK: u64 = 512;
+
+/// Fast-path preflight cap for untyped conversion when the caller has a typed
+/// `proof_conversion` lane ready immediately behind it. Cheap structural /
+/// short-delta conversions finish in microseconds without constructing a typed
+/// `Probe`; expensive proof/instance mismatches hand off to `proof_conversion`
+/// (with `EquivManager`, `InferredTypes`, proof irrelevance, and failure caches)
+/// instead of burning up to millions of untyped WHNF steps first.
+const UNTYPED_PREFLIGHT_WORK: u64 = 512;
+
+pub(crate) fn untyped_preflight_budget(full: DefEqBudget) -> (DefEqBudget, bool) {
+    let work = UNTYPED_PREFLIGHT_WORK;
+    let mut budget = full;
+    budget.max_slow_comparisons = full.max_slow_comparisons.min(work);
+    budget.max_normalizations = full.max_normalizations.min(work);
+    budget.max_materialized_arena_nodes = full
+        .max_materialized_arena_nodes
+        .min(work.saturating_mul(16));
+    budget.max_materialized_owned_units = full
+        .max_materialized_owned_units
+        .min(work.saturating_mul(128));
+    budget.whnf.max_steps = full.whnf.max_steps.min(work.saturating_mul(2));
+    (budget, budget != full)
+}
 
 /// The query-wide choices of one conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
