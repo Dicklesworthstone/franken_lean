@@ -81,6 +81,12 @@ pub enum TermStop {
     },
 }
 
+impl TermStop {
+    pub(crate) const fn is_cancelled(&self) -> bool {
+        matches!(self, TermStop::Cancelled { .. })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TermInput {
     Subject,

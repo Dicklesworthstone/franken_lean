@@ -91,6 +91,13 @@ impl Reducer<'_, '_> {
         eliminator: &Cursor,
         major: &Spine,
     ) -> Result<Option<Cursor>, Halt> {
+        // Charge the same inspection steps `peel_application` paid on the major
+        // spine (one per argument plus one for the head) so callers' budgets
+        // and cancellation checkpoints stay invariant.
+        let at = major.head.root.index();
+        for _ in 0..=major.args.len() {
+            self.control.step(at, self.cancelled)?;
+        }
         if major.args.len() != 3 {
             return Ok(None);
         }

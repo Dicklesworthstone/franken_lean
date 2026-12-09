@@ -78,6 +78,10 @@ pub enum StringExpansionStop {
 }
 
 impl StringExpansionStop {
+    pub(crate) const fn is_cancelled(&self) -> bool {
+        matches!(self, StringExpansionStop::Cancelled { .. })
+    }
+
     pub const fn progress(self) -> StringExpansionProgress {
         match self {
             StringExpansionStop::Resource { progress, .. }

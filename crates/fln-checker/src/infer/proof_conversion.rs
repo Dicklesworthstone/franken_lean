@@ -2426,7 +2426,6 @@ impl Probe<'_> {
         &mut self,
         left: &WireExpr,
         right: &WireExpr,
-        context: &InferenceContext,
         record_cache: bool,
     ) -> Result<Option<bool>> {
         let fingerprint = if record_cache {
@@ -2438,80 +2437,219 @@ impl Probe<'_> {
         } else {
             None
         };
-        let answer = if has_nat_or_string_head(left) || has_nat_or_string_head(right) {
-            let budget = self.budget.defeq;
-            let result =
-                def_eq_before_typed_with(left, right, context.reduction(), budget, &mut || {
-                    self.poll()
-                });
-            self.check_stop()?;
-            match result {
-                DefEqOutcome::Equal(_) => Some(true),
-                DefEqOutcome::NotEqual { .. } | DefEqOutcome::Refused { .. } => Some(false),
-                DefEqOutcome::Deferred { .. } => None,
-                DefEqOutcome::Inconclusive(stop) if stop.missing_theorem_body().is_some() => None,
-                DefEqOutcome::Inconclusive(stop) => {
-                    return Err(Box::new(InferenceOutcome::Inconclusive(
-                        InferenceStop::DefEq {
-                            argument: 0,
-                            stop: Box::new(stop),
-                            progress: self.progress(),
-                        },
-                    )));
-                }
-                DefEqOutcome::InternalFault(fault) => {
-                    return Err(self.fault(InferenceFault::DefEq { argument: 0, fault }));
+        // `Probe::run` owns typed lazy delta, congruence, eta, K-reduction,
+        // Nat offset peeling, String literal expansion, and closed-pair Nat
+        // reduction. Running untyped `run_slow` here (even on Nat/String heads)
+        // would discard `Probe`'s `EquivManager`, `proven`/`disproven` caches,
+        // and proof irrelevance and re-walk regular-head spines with a fresh
+        // empty `ArgumentMemo`. Use quick alpha/metadata/universe equality only;
+        // a literal/sort mismatch is final only at the undecomposed root pair.
+        let result =
+            crate::defeq::quick_def_eq_with(left, right, self.budget.defeq.quick, &mut || {
+                self.poll()
+            });
+        self.check_stop()?;
+        let answer = match result {
+            crate::defeq::QuickDefEqOutcome::Equal(_) => Some(true),
+            crate::defeq::QuickDefEqOutcome::NotEqual { mismatch, .. } => {
+                let (ml, mr) = match mismatch {
+                    crate::defeq::QuickDefEqMismatch::SortLevels { left, right }
+                    | crate::defeq::QuickDefEqMismatch::NatLiterals { left, right }
+                    | crate::defeq::QuickDefEqMismatch::StringLiterals { left, right } => {
+                        (left, right)
+                    }
+                };
+                if ml == left.root().index() && mr == right.root().index() {
+                    Some(false)
+                } else {
+                    None
                 }
             }
-        } else {
-            // `Probe::run` owns typed lazy delta, congruence, eta, and K-reduction.
-            // Running untyped `run_slow` at every intermediate lazy-delta step
-            // would re-walk the remaining delta chain O(N^2) times without proof
-            // irrelevance. Use quick alpha/metadata/universe equality only; a
-            // literal/sort mismatch is final only at the undecomposed root pair.
-            let result =
-                crate::defeq::quick_def_eq_with(left, right, self.budget.defeq.quick, &mut || {
-                    self.poll()
-                });
-            self.check_stop()?;
-            match result {
-                crate::defeq::QuickDefEqOutcome::Equal(_) => Some(true),
-                crate::defeq::QuickDefEqOutcome::NotEqual { mismatch, .. } => {
-                    let (ml, mr) = match mismatch {
-                        crate::defeq::QuickDefEqMismatch::SortLevels { left, right }
-                        | crate::defeq::QuickDefEqMismatch::NatLiterals { left, right }
-                        | crate::defeq::QuickDefEqMismatch::StringLiterals { left, right } => {
-                            (left, right)
-                        }
-                    };
-                    if ml == left.root().index() && mr == right.root().index() {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                }
-                crate::defeq::QuickDefEqOutcome::Deferred { .. } => None,
-                crate::defeq::QuickDefEqOutcome::Inconclusive(stop) => {
-                    return Err(Box::new(InferenceOutcome::Inconclusive(
-                        InferenceStop::DefEq {
-                            argument: 0,
-                            stop: Box::new(DefEqStop::Quick(stop)),
-                            progress: self.progress(),
-                        },
-                    )));
-                }
-                crate::defeq::QuickDefEqOutcome::InternalFault(fault) => {
-                    return Err(self.fault(InferenceFault::DefEq {
+            crate::defeq::QuickDefEqOutcome::Deferred { .. } => None,
+            crate::defeq::QuickDefEqOutcome::Inconclusive(stop) => {
+                return Err(Box::new(InferenceOutcome::Inconclusive(
+                    InferenceStop::DefEq {
                         argument: 0,
-                        fault: crate::defeq::DefEqFault::Quick(fault),
-                    }));
-                }
+                        stop: Box::new(DefEqStop::Quick(stop)),
+                        progress: self.progress(),
+                    },
+                )));
+            }
+            crate::defeq::QuickDefEqOutcome::InternalFault(fault) => {
+                return Err(self.fault(InferenceFault::DefEq {
+                    argument: 0,
+                    fault: crate::defeq::DefEqFault::Quick(fault),
+                }));
             }
         };
         if let Some(fingerprint) = fingerprint {
             self.answers.insert(fingerprint, left, right, answer);
         }
         Ok(answer)
+    }
+
+    /// Native KR-313 Nat offset peeling (`type_checker.cpp:740`): settles
+    /// `Nat.zero` ↔ `0`, constructor/literal mismatches (`0` vs `Nat.succ _`),
+    /// and peels contiguous `Nat.succ^k(e)` against a `NatLiteral(n)` in one
+    /// step (`e` vs `n - k`, or `NotEqual` if `n < k`).
+    fn nat_offset_step(&mut self, left: &WireExpr, right: &WireExpr) -> Result<NatOffsetStep> {
+        let l_shape = classify_nat_shape(left, left.root());
+        let r_shape = classify_nat_shape(right, right.root());
+        match (l_shape, r_shape) {
+            (NatShape::Zero, NatShape::Zero) => Ok(NatOffsetStep::Equal),
+            (NatShape::Zero, NatShape::SuccLiteral(_) | NatShape::SuccApp(_))
+            | (NatShape::SuccLiteral(_) | NatShape::SuccApp(_), NatShape::Zero) => {
+                Ok(NatOffsetStep::NotEqual)
+            }
+            (NatShape::SuccLiteral(ll), NatShape::SuccLiteral(rl)) => Ok(if ll == rl {
+                NatOffsetStep::Equal
+            } else {
+                NatOffsetStep::NotEqual
+            }),
+            (NatShape::SuccApp(la), NatShape::SuccApp(ra)) => Ok(NatOffsetStep::PeelArgs(la, ra)),
+            (NatShape::SuccApp(la), NatShape::SuccLiteral(rl)) => {
+                let (inner, k) = peel_nat_succ_chain(left, la);
+                let Some(rem) = sub_u64_limbs(rl, k) else {
+                    return Ok(NatOffsetStep::NotEqual);
+                };
+                let pred_left = self.comparison_subterm(left, inner)?;
+                let pred_right = Term::new(nat_literal_wire(rem));
+                Ok(NatOffsetStep::PeelTerms(pred_left, pred_right))
+            }
+            (NatShape::SuccLiteral(ll), NatShape::SuccApp(ra)) => {
+                let (inner, k) = peel_nat_succ_chain(right, ra);
+                let Some(rem) = sub_u64_limbs(ll, k) else {
+                    return Ok(NatOffsetStep::NotEqual);
+                };
+                let pred_left = Term::new(nat_literal_wire(rem));
+                let pred_right = self.comparison_subterm(right, inner)?;
+                Ok(NatOffsetStep::PeelTerms(pred_left, pred_right))
+            }
+            _ => Ok(NatOffsetStep::NoMatch),
+        }
+    }
+
+    /// Native KR-314 String literal expansion when one side is a `StringLiteral`
+    /// and the companion is `String.ofList _` or a `String` constructor.
+    fn try_string_expansion(
+        &mut self,
+        left: &WireExpr,
+        right: &WireExpr,
+        context: &InferenceContext,
+    ) -> Result<Option<(DefEqSide, WireExpr)>> {
+        let constants = context.constants();
+        if let Some(ExprNode::StringLiteral(value)) = left.node(left.root())
+            && is_string_of_list_or_ctor(right, constants)
+        {
+            return self
+                .expand_string_literal(value, DefEqSide::Left)
+                .map(|expanded| Some((DefEqSide::Left, expanded)));
+        }
+        if let Some(ExprNode::StringLiteral(value)) = right.node(right.root())
+            && is_string_of_list_or_ctor(left, constants)
+        {
+            return self
+                .expand_string_literal(value, DefEqSide::Right)
+                .map(|expanded| Some((DefEqSide::Right, expanded)));
+        }
+        Ok(None)
+    }
+
+    fn expand_string_literal(&mut self, value: &str, side: DefEqSide) -> Result<WireExpr> {
+        let outcome = crate::string_reduce::expand_string_literal_with(
+            value,
+            self.budget.defeq.string,
+            &mut || self.poll(),
+        );
+        self.check_stop()?;
+        match outcome {
+            crate::string_reduce::StringExpansionOutcome::Expanded(result) => Ok(result.term),
+            crate::string_reduce::StringExpansionOutcome::Inconclusive(stop) => Err(Box::new(
+                InferenceOutcome::Inconclusive(InferenceStop::DefEq {
+                    argument: 0,
+                    stop: Box::new(DefEqStop::StringExpansion {
+                        side,
+                        stop,
+                        progress: crate::defeq::DefEqProgress::default(),
+                    }),
+                    progress: self.progress(),
+                }),
+            )),
+            crate::string_reduce::StringExpansionOutcome::InternalFault { fault, .. } => Err(self
+                .fault(InferenceFault::DefEq {
+                    argument: 0,
+                    fault: DefEqFault::StringExpansion { side, fault },
+                })),
+        }
+    }
+
+    /// Native KR-313 closed-pair Nat arithmetic reduction (`type_checker.cpp:1007`)
+    /// run directly in `Probe::run` before lazy delta unfolding.
+    fn try_reduce_nat(
+        &mut self,
+        candidate: &WireExpr,
+        companion: &WireExpr,
+        side: DefEqSide,
+        context: &InferenceContext,
+        stuck: &mut bool,
+    ) -> Result<Option<WireExpr>> {
+        if *stuck || !crate::nat_reduce::is_potential_nat_reduction(candidate, candidate.root()) {
+            return Ok(None);
+        }
+        let outcome = crate::nat_reduce::reduce_nat_at_with(
+            crate::nat_reduce::NatReductionQuery::new(
+                candidate,
+                candidate.root(),
+                companion,
+                companion.root(),
+                context.reduction(),
+            ),
+            self.budget.defeq.nat,
+            crate::nat_reduce::NatReductionScope::ClosedPair,
+            &mut || self.poll(),
+        );
+        self.check_stop()?;
+        match outcome {
+            crate::nat_reduce::NatReductionOutcome::Reduced(result) => Ok(Some(result.term)),
+            crate::nat_reduce::NatReductionOutcome::NotReduced { reason, .. } => {
+                if !matches!(
+                    reason,
+                    crate::nat_reduce::NatNotReduced::OpenPair {
+                        input: crate::nat_reduce::NatReductionInput::Companion
+                    }
+                ) {
+                    *stuck = true;
+                }
+                Ok(None)
+            }
+            crate::nat_reduce::NatReductionOutcome::Refused { .. } => {
+                *stuck = true;
+                Ok(None)
+            }
+            crate::nat_reduce::NatReductionOutcome::Inconclusive(stop)
+                if stop.missing_theorem_body().is_some() =>
+            {
+                *stuck = true;
+                Ok(None)
+            }
+            crate::nat_reduce::NatReductionOutcome::Inconclusive(stop) => Err(Box::new(
+                InferenceOutcome::Inconclusive(InferenceStop::DefEq {
+                    argument: 0,
+                    stop: Box::new(DefEqStop::NatReduction {
+                        side,
+                        stop,
+                        progress: crate::defeq::DefEqProgress::default(),
+                    }),
+                    progress: self.progress(),
+                }),
+            )),
+            crate::nat_reduce::NatReductionOutcome::InternalFault(fault) => {
+                Err(self.fault(InferenceFault::DefEq {
+                    argument: 0,
+                    fault: DefEqFault::NatReduction { side, fault },
+                }))
+            }
+        }
     }
     /// Classify two applications of one matching constant head (at equal
     /// universe levels and arity):
@@ -3371,6 +3509,8 @@ impl Probe<'_> {
             right_k_done: bool,
             left_proj_stuck: bool,
             right_proj_stuck: bool,
+            left_nat_stuck: bool,
+            right_nat_stuck: bool,
         }
         impl PairState {
             const FRESH: Self = Self {
@@ -3382,6 +3522,8 @@ impl Probe<'_> {
                 right_k_done: false,
                 left_proj_stuck: false,
                 right_proj_stuck: false,
+                left_nat_stuck: false,
+                right_nat_stuck: false,
             };
             const fn after_left_step(self) -> Self {
                 Self {
@@ -3393,6 +3535,8 @@ impl Probe<'_> {
                     right_k_done: self.right_k_done,
                     left_proj_stuck: false,
                     right_proj_stuck: self.right_proj_stuck,
+                    left_nat_stuck: false,
+                    right_nat_stuck: self.right_nat_stuck,
                 }
             }
             const fn after_right_step(self) -> Self {
@@ -3405,6 +3549,8 @@ impl Probe<'_> {
                     right_k_done: false,
                     left_proj_stuck: self.left_proj_stuck,
                     right_proj_stuck: false,
+                    left_nat_stuck: self.left_nat_stuck,
+                    right_nat_stuck: false,
                 }
             }
             const fn after_both_steps(self) -> Self {
@@ -3417,6 +3563,8 @@ impl Probe<'_> {
                     right_k_done: false,
                     left_proj_stuck: false,
                     right_proj_stuck: false,
+                    left_nat_stuck: false,
+                    right_nat_stuck: false,
                 }
             }
             const fn after_attempt_rollback(self) -> Self {
@@ -3897,10 +4045,29 @@ impl Probe<'_> {
                 continue;
             }
             if !skip {
-                match self.equal(&left, &right, &context, state.record_pair)? {
+                match self.equal(&left, &right, state.record_pair)? {
                     Some(true) => continue,
                     Some(false) => fail!(),
                     None => {}
+                }
+            }
+            match self.nat_offset_step(&left, &right)? {
+                NatOffsetStep::NoMatch => {}
+                NatOffsetStep::Equal => continue,
+                NatOffsetStep::NotEqual => fail!(),
+                NatOffsetStep::PeelArgs(la, ra) => {
+                    work.push(Work::Argument(
+                        Arc::clone(&left.expr),
+                        la,
+                        Arc::clone(&right.expr),
+                        ra,
+                        context,
+                    ));
+                    continue;
+                }
+                NatOffsetStep::PeelTerms(next_l, next_r) => {
+                    work.push(Work::Pair(next_l, next_r, context));
+                    continue;
                 }
             }
             let l_core = if state.left_core_done {
@@ -3949,6 +4116,40 @@ impl Probe<'_> {
             state.left_core_done = true;
             state.right_core_done = true;
             let (l, r) = (left, right);
+            if let Some((side, expanded)) = self.try_string_expansion(&l, &r, &context)? {
+                let (next_l, next_r, next_state) = match side {
+                    DefEqSide::Left => (Term::new(expanded), r, state.after_left_step()),
+                    DefEqSide::Right => (l, Term::new(expanded), state.after_right_step()),
+                };
+                work.push(Work::DeltaStep(next_l, next_r, context, next_state));
+                continue 'work;
+            }
+            if let Some(reduced) =
+                self.try_reduce_nat(&l, &r, DefEqSide::Left, &context, &mut state.left_nat_stuck)?
+            {
+                work.push(Work::DeltaStep(
+                    Term::new(reduced),
+                    r,
+                    context,
+                    state.after_left_step(),
+                ));
+                continue 'work;
+            }
+            if let Some(reduced) = self.try_reduce_nat(
+                &r,
+                &l,
+                DefEqSide::Right,
+                &context,
+                &mut state.right_nat_stuck,
+            )? {
+                work.push(Work::DeltaStep(
+                    l,
+                    Term::new(reduced),
+                    context,
+                    state.after_right_step(),
+                ));
+                continue 'work;
+            }
             // KR-317: a K recursor stuck on a non-constructor major. Like the pin,
             // reduce only once the gate is established, so an unmet gate leaves
             // the pair to lazy delta, structure eta, and congruence instead of
@@ -4692,20 +4893,141 @@ fn is_exact_injective_head(
         .is_some_and(crate::environment::ConstantDeclaration::inductive_result_sort_is_nonzero)
 }
 
-/// Whether `term` has a Nat/String literal or `Nat.*` head where untyped
-/// `defeq`'s specialized numeric/string rules should run with the full budget.
-fn has_nat_or_string_head(term: &WireExpr) -> bool {
-    let mut id = term.root();
-    loop {
-        match term.node(id) {
-            Some(ExprNode::Apply { function, .. }) => id = *function,
-            Some(ExprNode::Metadata { expression, .. }) => id = *expression,
-            Some(ExprNode::NatLiteral { .. } | ExprNode::StringLiteral(_)) => return true,
-            Some(ExprNode::Constant { name, .. }) => {
-                return matches!(name.parts().first(), Some(NamePart::Text(root)) if root == "Nat");
+enum NatShape<'a> {
+    Zero,
+    SuccLiteral(&'a [u64]),
+    SuccApp(ExprId),
+    Other,
+}
+
+fn peel_meta_id(term: &WireExpr, mut id: ExprId) -> ExprId {
+    while let Some(ExprNode::Metadata { expression, .. }) = term.node(id) {
+        id = *expression;
+    }
+    id
+}
+
+fn is_nat_const_id(term: &WireExpr, id: ExprId, leaf: &str) -> bool {
+    let id = peel_meta_id(term, id);
+    matches!(
+        term.node(id),
+        Some(ExprNode::Constant { name, levels })
+            if levels.is_empty()
+                && matches!(
+                    name.parts(),
+                    [NamePart::Text(ns), NamePart::Text(l)]
+                        if ns == "Nat" && l == leaf
+                )
+    )
+}
+
+fn classify_nat_shape<'a>(term: &'a WireExpr, root: ExprId) -> NatShape<'a> {
+    let id = peel_meta_id(term, root);
+    match term.node(id) {
+        Some(ExprNode::NatLiteral { limbs_le }) => {
+            if limbs_le.is_empty() {
+                NatShape::Zero
+            } else if limbs_le.last() == Some(&0) {
+                NatShape::Other
+            } else {
+                NatShape::SuccLiteral(limbs_le.as_slice())
             }
-            _ => return false,
         }
+        Some(ExprNode::Constant { name, levels })
+            if levels.is_empty()
+                && matches!(
+                    name.parts(),
+                    [NamePart::Text(ns), NamePart::Text(l)]
+                        if ns == "Nat" && l == "zero"
+                ) =>
+        {
+            NatShape::Zero
+        }
+        Some(ExprNode::Apply { function, argument })
+            if is_nat_const_id(term, *function, "succ") =>
+        {
+            NatShape::SuccApp(*argument)
+        }
+        _ => NatShape::Other,
+    }
+}
+
+fn peel_nat_succ_chain(term: &WireExpr, mut arg: ExprId) -> (ExprId, u64) {
+    let mut k = 1_u64;
+    loop {
+        let id = peel_meta_id(term, arg);
+        if let Some(ExprNode::Apply { function, argument }) = term.node(id)
+            && is_nat_const_id(term, *function, "succ")
+            && let Some(next_k) = k.checked_add(1)
+        {
+            arg = *argument;
+            k = next_k;
+        } else {
+            break (id, k);
+        }
+    }
+}
+
+enum NatOffsetStep {
+    NoMatch,
+    Equal,
+    NotEqual,
+    PeelArgs(ExprId, ExprId),
+    PeelTerms(Term, Term),
+}
+
+fn sub_u64_limbs(limbs: &[u64], mut borrow: u64) -> Option<Vec<u64>> {
+    let mut out = Vec::with_capacity(limbs.len());
+    for &limb in limbs {
+        let (diff, underflow) = limb.overflowing_sub(borrow);
+        out.push(diff);
+        borrow = u64::from(underflow);
+    }
+    if borrow != 0 {
+        return None;
+    }
+    while out.last() == Some(&0) {
+        out.pop();
+    }
+    Some(out)
+}
+
+fn nat_literal_wire(limbs_le: Vec<u64>) -> WireExpr {
+    WireExpr::from_parts(
+        vec![ExprNode::NatLiteral {
+            limbs_le: limbs_le.into(),
+        }],
+        Vec::new(),
+        ExprId::ZERO,
+    )
+}
+
+fn is_string_of_list_or_ctor(
+    term: &WireExpr,
+    constants: &crate::environment::ConstantEnvironment,
+) -> bool {
+    let mut id = term.root();
+    while let Some(ExprNode::Metadata { expression, .. }) = term.node(id) {
+        id = *expression;
+    }
+    let Some(ExprNode::Apply { function, .. }) = term.node(id) else {
+        return false;
+    };
+    let mut fn_id = *function;
+    while let Some(ExprNode::Metadata { expression, .. }) = term.node(fn_id) {
+        fn_id = *expression;
+    }
+    match term.node(fn_id) {
+        Some(ExprNode::Constant { name, levels }) if levels.is_empty() => matches!(
+            name.parts(),
+            [NamePart::Text(ns), NamePart::Text(leaf)] if ns == "String" && leaf == "ofList"
+        ) || constants
+            .find(name)
+            .and_then(|decl| decl.constructor_metadata())
+            .is_some_and(
+                |ctor| matches!(ctor.inductive().parts(), [NamePart::Text(ns)] if ns == "String"),
+            ),
+        _ => false,
     }
 }
 
@@ -7255,9 +7577,8 @@ mod tests {
     #[test]
     fn equiv_manager_closes_congruence_transitivity_and_exponential_abbrev_dag() {
         use crate::environment::{
-            ConstantDeclaration, ConstantEntry, ConstantEnvironment, ConstantKind, ConstantSafety,
-            DefinitionBody, DefinitionSafety, EnvironmentBudget, EnvironmentOutcome,
-            ReducibilityHint,
+            ConstantDeclaration, ConstantEntry, ConstantKind, ConstantSafety, DefinitionBody,
+            DefinitionSafety, EnvironmentBudget, EnvironmentOutcome, ReducibilityHint,
         };
         use crate::wire::{BinderStyle, LevelId, LevelNode, MetadataValue};
 
@@ -7620,9 +7941,8 @@ mod tests {
     #[test]
     fn equiv_manager_preserves_soundness_on_distinct_terms_loose_bvars_levels_and_limits() {
         use crate::environment::{
-            ConstantDeclaration, ConstantEntry, ConstantEnvironment, ConstantKind, ConstantSafety,
-            DefinitionBody, DefinitionSafety, EnvironmentBudget, EnvironmentOutcome,
-            ReducibilityHint,
+            ConstantDeclaration, ConstantEntry, ConstantKind, ConstantSafety, DefinitionBody,
+            DefinitionSafety, EnvironmentBudget, EnvironmentOutcome, ReducibilityHint,
         };
         use crate::wire::{BinderStyle, LevelId, LevelNode};
 
@@ -8378,9 +8698,8 @@ mod tests {
     fn persistent_equiv_manager_shares_congruence_and_isolates_proof_conversion_locals_across_calls()
      {
         use crate::environment::{
-            ConstantDeclaration, ConstantEntry, ConstantEnvironment, ConstantKind, ConstantSafety,
-            DefinitionBody, DefinitionSafety, EnvironmentBudget, EnvironmentOutcome,
-            ReducibilityHint,
+            ConstantDeclaration, ConstantEntry, ConstantKind, ConstantSafety, DefinitionBody,
+            DefinitionSafety, EnvironmentBudget, EnvironmentOutcome, ReducibilityHint,
         };
 
         let name = |s: &str| WireName::from_parts(vec![NamePart::Text(s.into())]);
@@ -8717,5 +9036,474 @@ mod tests {
             &mut || false,
         );
         assert_eq!(shared_equiv.merges, before_merges);
+    }
+
+    #[test]
+    fn native_nat_offset_nat_reduce_and_string_expansion_stay_inside_probe() {
+        use crate::environment::{
+            ConstantDeclaration, ConstantEntry, ConstantKind, ConstantSafety, DefinitionBody,
+            DefinitionSafety, EnvironmentBudget, EnvironmentOutcome, ReducibilityHint,
+        };
+        use crate::wire::{LevelId, LevelNode};
+
+        // Multi-limb subtraction edge cases for Nat offset peeling.
+        assert_eq!(sub_u64_limbs(&[5], 2), Some(vec![3]));
+        assert_eq!(sub_u64_limbs(&[2], 2), Some(Vec::new()));
+        assert_eq!(sub_u64_limbs(&[1], 2), None);
+        assert_eq!(sub_u64_limbs(&[0, 1], 1), Some(vec![u64::MAX]));
+        assert_eq!(sub_u64_limbs(&[0, 0, 1], 1), Some(vec![u64::MAX, u64::MAX]));
+        assert_eq!(sub_u64_limbs(&[], 1), None);
+
+        let name = |s: &str| {
+            WireName::from_parts(s.split('.').map(|p| NamePart::Text(p.to_owned())).collect())
+        };
+        let sort_prop = WireExpr::from_parts(
+            vec![ExprNode::Sort {
+                level: LevelId::ZERO,
+            }],
+            vec![LevelNode::Zero],
+            ExprId::ZERO,
+        );
+        let sort_type = WireExpr::from_parts(
+            vec![ExprNode::Sort {
+                level: LevelId::from_index(1).expect("one"),
+            }],
+            vec![LevelNode::Zero, LevelNode::Succ(LevelId::ZERO)],
+            ExprId::ZERO,
+        );
+        let c = |s: &str| {
+            WireExpr::from_parts(
+                vec![ExprNode::Constant {
+                    name: name(s),
+                    levels: crate::wire::SmallLevels::new(),
+                }],
+                Vec::new(),
+                ExprId::ZERO,
+            )
+        };
+        let arrow = |dom: &str, cod: &str| {
+            WireExpr::from_parts(
+                vec![
+                    ExprNode::Constant {
+                        name: name(dom),
+                        levels: crate::wire::SmallLevels::new(),
+                    },
+                    ExprNode::Constant {
+                        name: name(cod),
+                        levels: crate::wire::SmallLevels::new(),
+                    },
+                    ExprNode::Forall {
+                        binder_name: name("_"),
+                        binder_type: ExprId::ZERO,
+                        body: ExprId::from_index(1).expect("cod"),
+                        style: crate::wire::BinderStyle::Default,
+                    },
+                ],
+                Vec::new(),
+                ExprId::from_index(2).expect("arrow"),
+            )
+        };
+        let nat_binop_ty = WireExpr::from_parts(
+            vec![
+                ExprNode::Constant {
+                    name: name("Nat"),
+                    levels: crate::wire::SmallLevels::new(),
+                },
+                ExprNode::Forall {
+                    binder_name: name("b"),
+                    binder_type: ExprId::ZERO,
+                    body: ExprId::ZERO,
+                    style: crate::wire::BinderStyle::Default,
+                },
+                ExprNode::Forall {
+                    binder_name: name("a"),
+                    binder_type: ExprId::ZERO,
+                    body: ExprId::from_index(1).expect("inner"),
+                    style: crate::wire::BinderStyle::Default,
+                },
+            ],
+            Vec::new(),
+            ExprId::from_index(2).expect("binop"),
+        );
+        // Stub `Nat.add` body (Regular(1) returning 0) so only closed-pair
+        // `try_reduce_nat` can equate `Nat.add 2 3` with `5` and `Nat.add 1 4`.
+        let nat_add_stub = WireExpr::from_parts(
+            vec![
+                ExprNode::Constant {
+                    name: name("Nat"),
+                    levels: crate::wire::SmallLevels::new(),
+                },
+                ExprNode::NatLiteral {
+                    limbs_le: crate::wire::SmallLimbs::new(),
+                },
+                ExprNode::Lambda {
+                    binder_name: name("b"),
+                    binder_type: ExprId::ZERO,
+                    body: ExprId::from_index(1).expect("zero"),
+                    style: crate::wire::BinderStyle::Default,
+                },
+                ExprNode::Lambda {
+                    binder_name: name("a"),
+                    binder_type: ExprId::ZERO,
+                    body: ExprId::from_index(2).expect("inner"),
+                    style: crate::wire::BinderStyle::Default,
+                },
+            ],
+            Vec::new(),
+            ExprId::from_index(3).expect("lam"),
+        );
+        let entries = vec![
+            ConstantEntry::new(
+                name("Nat"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    sort_type.clone(),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                name("Nat.zero"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    c("Nat"),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                name("Nat.succ"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    arrow("Nat", "Nat"),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                name("Nat.add"),
+                ConstantDeclaration::definition(
+                    Vec::new(),
+                    nat_binop_ty,
+                    ConstantSafety::Safe,
+                    DefinitionBody::new(
+                        nat_add_stub,
+                        ReducibilityHint::Regular(1),
+                        DefinitionSafety::Safe,
+                        Vec::new(),
+                    ),
+                ),
+            ),
+            ConstantEntry::new(
+                name("P"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    sort_prop,
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                name("p1"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    c("P"),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                name("p2"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    c("P"),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                name("fromProof"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    arrow("P", "Nat"),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                name("String"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    sort_type.clone(),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                name("Char"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    sort_type.clone(),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                name("Char.ofNat"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    arrow("Nat", "Char"),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                name("List"),
+                ConstantDeclaration::header(
+                    vec![name("u")],
+                    sort_type.clone(),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                name("List.nil"),
+                ConstantDeclaration::header(
+                    vec![name("u")],
+                    sort_type.clone(),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                name("List.cons"),
+                ConstantDeclaration::header(
+                    vec![name("u")],
+                    sort_type,
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+            ConstantEntry::new(
+                name("String.ofList"),
+                ConstantDeclaration::header(
+                    Vec::new(),
+                    arrow("Char", "String"),
+                    ConstantKind::Axiom,
+                    ConstantSafety::Safe,
+                ),
+            ),
+        ];
+        let constants = match crate::environment::ConstantEnvironment::build(
+            entries,
+            EnvironmentBudget::unlimited(),
+        ) {
+            EnvironmentOutcome::Complete { environment, .. } => environment,
+            other => panic!("environment must build: {other:?}"),
+        };
+        let context = InferenceContext::empty(constants);
+
+        // 1. Nat.zero ≟ 0 and Nat.succ (Nat.succ Nat.zero) ≟ 2 vs 1.
+        let succ2_zero = WireExpr::from_parts(
+            vec![
+                ExprNode::Constant {
+                    name: name("Nat.succ"),
+                    levels: crate::wire::SmallLevels::new(),
+                },
+                ExprNode::Constant {
+                    name: name("Nat.zero"),
+                    levels: crate::wire::SmallLevels::new(),
+                },
+                ExprNode::Apply {
+                    function: ExprId::ZERO,
+                    argument: ExprId::from_index(1).expect("zero"),
+                },
+                ExprNode::Apply {
+                    function: ExprId::ZERO,
+                    argument: ExprId::from_index(2).expect("s1"),
+                },
+            ],
+            Vec::new(),
+            ExprId::from_index(3).expect("s2"),
+        );
+        let lit = |v: u64| {
+            let limbs = if v == 0 {
+                crate::wire::SmallLimbs::new()
+            } else {
+                crate::wire::SmallLimbs::one(v)
+            };
+            WireExpr::from_parts(
+                vec![ExprNode::NatLiteral { limbs_le: limbs }],
+                Vec::new(),
+                ExprId::ZERO,
+            )
+        };
+        assert!(matches!(
+            proof_conversion_with(
+                &c("Nat.zero"),
+                &lit(0),
+                &context,
+                InferenceMode::InferOnly,
+                InferenceBudget::unlimited(),
+                &mut || false,
+            ),
+            ProofConversionOutcome::Complete { equal: true, .. }
+        ));
+        assert!(matches!(
+            proof_conversion_with(
+                &succ2_zero,
+                &lit(2),
+                &context,
+                InferenceMode::InferOnly,
+                InferenceBudget::unlimited(),
+                &mut || false,
+            ),
+            ProofConversionOutcome::Complete { equal: true, .. }
+        ));
+        assert!(matches!(
+            proof_conversion_with(
+                &succ2_zero,
+                &lit(1),
+                &context,
+                InferenceMode::InferOnly,
+                InferenceBudget::unlimited(),
+                &mut || false,
+            ),
+            ProofConversionOutcome::Complete { equal: false, .. }
+        ));
+
+        // 2. Closed-pair Nat.add reduction: `Nat.add 2 3 ≟ Nat.add 1 4`.
+        let nat_add = |a: u64, b: u64| {
+            WireExpr::from_parts(
+                vec![
+                    ExprNode::Constant {
+                        name: name("Nat.add"),
+                        levels: crate::wire::SmallLevels::new(),
+                    },
+                    ExprNode::NatLiteral {
+                        limbs_le: crate::wire::SmallLimbs::one(a),
+                    },
+                    ExprNode::NatLiteral {
+                        limbs_le: crate::wire::SmallLimbs::one(b),
+                    },
+                    ExprNode::Apply {
+                        function: ExprId::ZERO,
+                        argument: ExprId::from_index(1).expect("a"),
+                    },
+                    ExprNode::Apply {
+                        function: ExprId::from_index(3).expect("fa"),
+                        argument: ExprId::from_index(2).expect("b"),
+                    },
+                ],
+                Vec::new(),
+                ExprId::from_index(4).expect("fab"),
+            )
+        };
+        assert!(matches!(
+            proof_conversion_with(
+                &nat_add(2, 3),
+                &nat_add(1, 4),
+                &context,
+                InferenceMode::InferOnly,
+                InferenceBudget::unlimited(),
+                &mut || false,
+            ),
+            ProofConversionOutcome::Complete { equal: true, .. }
+        ));
+        assert!(matches!(
+            proof_conversion_with(
+                &nat_add(2, 3),
+                &lit(5),
+                &context,
+                InferenceMode::InferOnly,
+                InferenceBudget::unlimited(),
+                &mut || false,
+            ),
+            ProofConversionOutcome::Complete { equal: true, .. }
+        ));
+
+        // 3. String literal expansion: `"a" ≟ String.ofList (List.cons Char (Char.ofNat 97) (List.nil Char))`.
+        let str_lit = WireExpr::from_parts(
+            vec![ExprNode::StringLiteral("a".to_owned())],
+            Vec::new(),
+            ExprId::ZERO,
+        );
+        let str_expanded = match crate::string_reduce::expand_string_literal_with(
+            "a",
+            crate::string_reduce::StringExpansionBudget::unlimited(),
+            || false,
+        ) {
+            crate::string_reduce::StringExpansionOutcome::Expanded(res) => res.term,
+            other => panic!("expected expansion: {other:?}"),
+        };
+        assert!(matches!(
+            proof_conversion_with(
+                &str_lit,
+                &str_expanded,
+                &context,
+                InferenceMode::InferOnly,
+                InferenceBudget::unlimited(),
+                &mut || false,
+            ),
+            ProofConversionOutcome::Complete { equal: true, .. }
+        ));
+
+        // 4. Deep nested `Nat.add` DAG with a proof-irrelevant leaf (`fromProof p1`
+        //    vs `fromProof p2`) settles directly inside `Probe::run` in bounded
+        //    steps without re-entering untyped `defeq` or blowing up exponentially.
+        let build_nat_add_dag = |proof_leaf: &str, depth: usize| {
+            let mut nodes = vec![
+                ExprNode::Constant {
+                    name: name("Nat.add"),
+                    levels: crate::wire::SmallLevels::new(),
+                },
+                ExprNode::Constant {
+                    name: name("fromProof"),
+                    levels: crate::wire::SmallLevels::new(),
+                },
+                ExprNode::Constant {
+                    name: name(proof_leaf),
+                    levels: crate::wire::SmallLevels::new(),
+                },
+                ExprNode::Apply {
+                    function: ExprId::from_index(1).expect("fp"),
+                    argument: ExprId::from_index(2).expect("p"),
+                },
+            ];
+            let mut cur = ExprId::from_index(3).expect("leaf");
+            for _ in 0..depth {
+                let fa = ExprId::from_index(nodes.len()).expect("fa");
+                nodes.push(ExprNode::Apply {
+                    function: ExprId::ZERO,
+                    argument: cur,
+                });
+                let fab = ExprId::from_index(nodes.len()).expect("fab");
+                nodes.push(ExprNode::Apply {
+                    function: fa,
+                    argument: cur,
+                });
+                cur = fab;
+            }
+            WireExpr::from_parts(nodes, Vec::new(), cur)
+        };
+        let dag_l = build_nat_add_dag("p1", 32);
+        let dag_r = build_nat_add_dag("p2", 32);
+        let mut tight = InferenceBudget::unlimited();
+        tight.max_steps = 5_000;
+        let dag_out = proof_conversion_with(
+            &dag_l,
+            &dag_r,
+            &context,
+            InferenceMode::InferOnly,
+            tight,
+            &mut || false,
+        );
+        assert!(
+            matches!(
+                dag_out,
+                ProofConversionOutcome::Complete { equal: true, .. }
+            ),
+            "deep shared Nat.add DAG with proof-irrelevant leaf must settle in <5k steps inside Probe::run: {dag_out:?}"
+        );
     }
 }

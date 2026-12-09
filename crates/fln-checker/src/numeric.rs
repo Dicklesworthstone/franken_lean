@@ -177,6 +177,12 @@ pub enum NatStop {
     },
 }
 
+impl NatStop {
+    pub(crate) const fn is_cancelled(&self) -> bool {
+        matches!(self, NatStop::Cancelled { .. })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NatFault {
     NonCanonicalOperand { operand: NatOperand },

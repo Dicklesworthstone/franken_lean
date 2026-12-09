@@ -258,6 +258,17 @@ pub enum NatReductionStop {
 }
 
 impl NatReductionStop {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        match self {
+            NatReductionStop::Cancelled { .. } => true,
+            NatReductionStop::Whnf { stop, .. } => stop.is_cancelled(),
+            NatReductionStop::Numeric { stop, .. } => stop.is_cancelled(),
+            NatReductionStop::Resource { .. }
+            | NatReductionStop::AllocationFailed { .. }
+            | NatReductionStop::OutputSizeOverflow { .. } => false,
+        }
+    }
+
     pub fn missing_theorem_body(&self) -> Option<&WireName> {
         match self {
             NatReductionStop::Whnf { stop, .. } => stop.missing_theorem_body(),

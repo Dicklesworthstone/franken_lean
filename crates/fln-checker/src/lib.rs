@@ -61,8 +61,8 @@
 //! * **Universe judgments.** [`fln_core::level::Level::is_equiv`],
 //!   `normalize`, `normalize_fixpoint`, `is_zero`. These are not helpers; they
 //!   *are* judgments of the type theory, and `fln-kernel` returns their result
-//!   directly as its verdict — `tc.rs:5358` answers KR-303 sort definitional
-//!   equality with `lt.is_equiv(ls)`, and `tc.rs:5283`/`5959`/`7694` decide
+//!   directly as its verdict — `tc.rs:5393` answers KR-303 sort definitional
+//!   equality with `lt.is_equiv(ls)`, and `tc.rs:5318`/`6019`/`7756` decide
 //!   "is this a Prop?" (the KR-974 theorem check) with
 //!   `level.is_equiv(&Level::zero())`. A checker that calls `is_equiv` does not
 //!   check universe equivalence at all. `imax`/`max` fixpoint normalization is
@@ -72,9 +72,9 @@
 //!   `loose_bvar_range`, `has_fvar`, `has_expr_mvar`, `has_level_mvar`,
 //!   `has_level_param`, `approx_depth`. These are precomputed answers that the
 //!   kernel *skips work* on: `instantiate` returns early when
-//!   `loose_bvar_range() <= k` (`tc.rs:3124`), and the iterative
+//!   `loose_bvar_range() <= k` (`tc.rs:3142`), and the iterative
 //!   `abstract_fvar_set` and `lower_loose_bvars` paths return early when
-//!   `!has_fvar()` (`tc.rs:7197`) or `s1 >= e.loose_bvar_range()` (`tc.rs:7404`). An under-reporting flag makes
+//!   `!has_fvar()` (`tc.rs:7253`) or `s1 >= e.loose_bvar_range()` (`tc.rs:7460`). An under-reporting flag makes
 //!   substitution silently skip a subterm that needed rewriting. Shared, both
 //!   engines skip the same subterm and agree for the same wrong reason.
 //! * **Hashing that feeds a decision.** [`fln_core::lean_hash`] and the
@@ -89,8 +89,8 @@
 //! `gii` requires this crate to bring "its OWN decoder over Grimoire canonical
 //! wire objects". The graph enforces that by prohibiting `fln-olean` — but
 //! `fln-hash` is *permitted*, and `fln-hash::canon` carries
-//! `impl Canonical for Expr` (`canon.rs:1364`) whose trait supplies
-//! `to_canonical_bytes` / `from_canonical_bytes` (`canon.rs:853-882`). A
+//! `impl Canonical for Expr` (`canon.rs:1400`) whose trait supplies
+//! `to_canonical_bytes` / `from_canonical_bytes` (`canon.rs:889-918`). A
 //! checker can therefore read canonical bytes, call `Expr::from_canonical_bytes`,
 //! and share the decode path with the rest of the workspace **while satisfying
 //! every prohibition structure-guard currently enforces**. The "own decoder"
@@ -188,7 +188,7 @@
 //!
 //! * **ENFORCED at item granularity.** `FLN-STRUCT-037` refuses `fln-checker`
 //!   *reaching* a SEMANTIC item across this boundary
-//!   (`tools/structure-guard/src/checks.rs:1120`). It is planted three ways:
+//!   (`tools/structure-guard/src/checks.rs:1126`). It is planted three ways:
 //!   `seeded.rs:1322` proves the baseline clean, `seeded.rs:1332`
 //!   `every_semantic_item_is_refused_inside_fln_checker` plants one violation per
 //!   inventory item and asserts each fires **alone** so an over-broad matcher
@@ -402,18 +402,18 @@
 //! that the prose reading the site is sound.
 //!
 //! ```text
-//! cite crates/fln-kernel/src/tc.rs:5358 :: lt.is_equiv(ls)
-//! cite crates/fln-kernel/src/tc.rs:5283 :: ExprNode::Sort { level } @@ fn major_to_cnstr_when_structure
-//! cite crates/fln-kernel/src/tc.rs:5965 :: ExprNode::Sort { level } @@ fn is_prop
-//! cite crates/fln-kernel/src/tc.rs:7700 :: ExprNode::Sort { level } @@ fn finish_infer_proj
-//! cite crates/fln-kernel/src/tc.rs:3124 :: e.loose_bvar_range() <= k @@ fn instantiate
-//! cite crates/fln-kernel/src/tc.rs:7197 :: !e.has_fvar() || active == 0
-//! cite crates/fln-kernel/src/tc.rs:7404 :: if s1 >= e.loose_bvar_range() {
-//! cite crates/fln-hash/src/canon.rs:1364 :: impl Canonical for Expr
-//! cite crates/fln-hash/src/canon.rs:853 :: pub trait Canonical: Sized
+//! cite crates/fln-kernel/src/tc.rs:5393 :: lt.is_equiv(ls)
+//! cite crates/fln-kernel/src/tc.rs:5318 :: ExprNode::Sort { level } @@ fn major_to_cnstr_when_structure
+//! cite crates/fln-kernel/src/tc.rs:6019 :: ExprNode::Sort { level } @@ fn is_prop
+//! cite crates/fln-kernel/src/tc.rs:7756 :: ExprNode::Sort { level } @@ fn finish_infer_proj
+//! cite crates/fln-kernel/src/tc.rs:3142 :: e.loose_bvar_range() <= k @@ fn instantiate
+//! cite crates/fln-kernel/src/tc.rs:7253 :: !e.has_fvar() || active == 0
+//! cite crates/fln-kernel/src/tc.rs:7460 :: if s1 >= e.loose_bvar_range() {
+//! cite crates/fln-hash/src/canon.rs:1400 :: impl Canonical for Expr
+//! cite crates/fln-hash/src/canon.rs:889 :: pub trait Canonical: Sized
 //! cite crates/fln-core/src/expr.rs:565 :: impl PartialEq for Expr
 //! cite crates/fln-conformance/src/witness.rs:585 :: id: "B3-INDEPENDENT-CHECKER"
-//! cite tools/structure-guard/src/checks.rs:1120 :: code: "FLN-STRUCT-037"
+//! cite tools/structure-guard/src/checks.rs:1126 :: code: "FLN-STRUCT-037"
 //! cite tools/structure-guard/tests/seeded.rs:1322 :: fn the_checker_boundary_baseline_is_clean
 //! cite tools/structure-guard/tests/seeded.rs:1332 :: fn every_semantic_item_is_refused_inside_fln_checker
 //! cite tools/structure-guard/tests/seeded.rs:1367 :: fn naming_a_semantic_item_in_prose_is_not_a_violation

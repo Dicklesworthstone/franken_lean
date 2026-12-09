@@ -573,6 +573,17 @@ pub enum WhnfStop {
 }
 
 impl WhnfStop {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        match self {
+            WhnfStop::Cancelled { .. } => true,
+            WhnfStop::NatReduction { stop, .. } => stop.is_cancelled(),
+            WhnfStop::Materialization { stop, .. }
+            | WhnfStop::DefinitionInstantiation { stop, .. } => stop.is_cancelled(),
+            WhnfStop::StringExpansion { stop, .. } => stop.is_cancelled(),
+            WhnfStop::Resource { .. } | WhnfStop::MissingTheoremBody { .. } => false,
+        }
+    }
+
     /// If this stop was caused by attempting to unfold a header-only theorem,
     /// returns that theorem's name so the admission host can hydrate it.
     pub fn missing_theorem_body(&self) -> Option<&WireName> {
@@ -2707,13 +2718,8 @@ impl<'a, 'c> Reducer<'a, 'c> {
         let budget = k_gate_conversion_budget(materialization);
         let context = self.context.source;
         let cancelled = &mut *self.cancelled;
-        let mut saw_cancellation = false;
         K_GATE_CONVERTING.with(|converting| converting.set(true));
-        let outcome = crate::defeq::def_eq_with(domain, result, context, budget, || {
-            let stop = cancelled();
-            saw_cancellation |= stop;
-            stop
-        });
+        let outcome = crate::defeq::def_eq_with(domain, result, context, budget, cancelled);
         K_GATE_CONVERTING.with(|converting| converting.set(false));
         let (mut decided, progress) = match &outcome {
             crate::defeq::DefEqOutcome::Equal(progress) => (Some(true), *progress),
@@ -2721,6 +2727,14 @@ impl<'a, 'c> Reducer<'a, 'c> {
             crate::defeq::DefEqOutcome::Deferred { progress, .. }
             | crate::defeq::DefEqOutcome::Refused { progress, .. } => (None, *progress),
             crate::defeq::DefEqOutcome::Inconclusive(stop) => {
+                if stop.is_cancelled() {
+                    return Err(Halt::Stop(Box::new(WhnfStop::Cancelled {
+                        at,
+                        polls: self.control.polls,
+                        completed_steps: self.control.steps,
+                        completed_reductions: self.control.reductions,
+                    })));
+                }
                 (None, crate::defeq::stop_progress(stop))
             }
             crate::defeq::DefEqOutcome::InternalFault(fault) => {
@@ -2730,14 +2744,6 @@ impl<'a, 'c> Reducer<'a, 'c> {
                 }));
             }
         };
-        if saw_cancellation {
-            return Err(Halt::Stop(Box::new(WhnfStop::Cancelled {
-                at,
-                polls: self.control.polls,
-                completed_steps: self.control.steps,
-                completed_reductions: self.control.reductions,
-            })));
-        }
         let mut steps = progress
             .whnf_steps
             .saturating_add(progress.slow_comparisons);

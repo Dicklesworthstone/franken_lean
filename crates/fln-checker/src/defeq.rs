@@ -388,6 +388,17 @@ pub enum DefEqStop {
 }
 
 impl DefEqStop {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        match self {
+            DefEqStop::Cancelled { .. } => true,
+            DefEqStop::Quick(stop) => matches!(stop, QuickDefEqStop::Cancelled { .. }),
+            DefEqStop::Whnf { stop, .. } => stop.is_cancelled(),
+            DefEqStop::NatReduction { stop, .. } => stop.is_cancelled(),
+            DefEqStop::StringExpansion { stop, .. } => stop.is_cancelled(),
+            DefEqStop::Resource { .. } => false,
+        }
+    }
+
     pub fn missing_theorem_body(&self) -> Option<&WireName> {
         match self {
             DefEqStop::Whnf { stop, .. } => stop.missing_theorem_body(),
@@ -3865,6 +3876,14 @@ const DEFERRED_SHORTCUT_ARGUMENT_WORK: u64 = 100_000;
 const UNTYPED_PREFLIGHT_WORK: u64 = 512;
 
 pub(crate) fn untyped_preflight_budget(full: DefEqBudget) -> (DefEqBudget, bool) {
+    if full.quick.max_comparisons == 0
+        || full.quick.max_level_arena_nodes == 0
+        || full.max_slow_comparisons == 0
+        || full.max_normalizations == 0
+        || full.whnf.max_steps == 0
+    {
+        return (full, false);
+    }
     let work = UNTYPED_PREFLIGHT_WORK;
     let mut budget = full;
     budget.max_slow_comparisons = full.max_slow_comparisons.min(work);
@@ -4046,83 +4065,72 @@ fn regular_same_head_apps_def_eq(
         // Fast zero-copy structural/alpha check directly in the existing arenas:
         // identical type and instance arguments on polymorphic regular calls no
         // longer copy two compact `WireExpr` arenas only to discover quick equality.
-        let quick_comparisons = {
-            let mut quick_cancelled = false;
-            let mut observed = || {
-                let stop = cancelled();
-                quick_cancelled |= stop;
-                stop
-            };
-            match run_at(
-                left_arena,
-                left_visible.root,
-                right_arena,
-                right_visible.root,
-                sub_budget.quick,
-                &mut observed,
-            ) {
-                Ok(QuickDefEqOutcome::Equal(res)) => {
-                    control.progress.quick_comparisons = control
-                        .progress
-                        .quick_comparisons
-                        .saturating_add(res.comparisons);
-                    continue;
-                }
-                Ok(QuickDefEqOutcome::NotEqual {
-                    completed_comparisons,
-                    ..
-                }) => {
-                    if matches!(
-                        (
-                            left_arena.node(left_visible.root),
-                            right_arena.node(right_visible.root)
-                        ),
-                        (Some(ExprNode::Sort { .. }), Some(ExprNode::Sort { .. }))
-                            | (
-                                Some(ExprNode::NatLiteral { .. }),
-                                Some(ExprNode::NatLiteral { .. })
-                            )
-                            | (
-                                Some(ExprNode::StringLiteral(_)),
-                                Some(ExprNode::StringLiteral(_))
-                            )
-                    ) {
-                        control.progress.quick_comparisons = control
-                            .progress
-                            .quick_comparisons
-                            .saturating_add(completed_comparisons);
-                        return Ok(SameHeadArguments::Unfold);
-                    }
-                    completed_comparisons
-                }
-                Ok(QuickDefEqOutcome::Deferred {
-                    completed_comparisons,
-                    ..
-                }) => completed_comparisons,
-                Err(Halt::Stop(QuickDefEqStop::Cancelled {
-                    polls,
-                    completed_comparisons,
-                })) => {
+        // Pass `cancelled` directly without wrapping in a per-recursion closure
+        // (nested regular-head argument comparisons can recurse hundreds of levels
+        // deep; per-level closure wrappers turn each poll into O(depth) indirect calls).
+        let quick_comparisons = match run_at(
+            left_arena,
+            left_visible.root,
+            right_arena,
+            right_visible.root,
+            sub_budget.quick,
+            cancelled,
+        ) {
+            Ok(QuickDefEqOutcome::Equal(res)) => {
+                control.progress.quick_comparisons = control
+                    .progress
+                    .quick_comparisons
+                    .saturating_add(res.comparisons);
+                continue;
+            }
+            Ok(QuickDefEqOutcome::NotEqual {
+                completed_comparisons,
+                ..
+            }) => {
+                if matches!(
+                    (
+                        left_arena.node(left_visible.root),
+                        right_arena.node(right_visible.root)
+                    ),
+                    (Some(ExprNode::Sort { .. }), Some(ExprNode::Sort { .. }))
+                        | (
+                            Some(ExprNode::NatLiteral { .. }),
+                            Some(ExprNode::NatLiteral { .. })
+                        )
+                        | (
+                            Some(ExprNode::StringLiteral(_)),
+                            Some(ExprNode::StringLiteral(_))
+                        )
+                ) {
                     control.progress.quick_comparisons = control
                         .progress
                         .quick_comparisons
                         .saturating_add(completed_comparisons);
-                    return Err(SlowHalt::Stop(Box::new(DefEqStop::Cancelled {
-                        polls: control.polls.saturating_add(polls),
-                        progress: control.progress,
-                    })));
+                    return Ok(SameHeadArguments::Unfold);
                 }
-                Err(Halt::Fault(fault)) => {
-                    return Err(SlowHalt::Fault(DefEqFault::Quick(fault)));
-                }
-                _ if quick_cancelled => {
-                    return Err(SlowHalt::Stop(Box::new(DefEqStop::Cancelled {
-                        polls: control.polls,
-                        progress: control.progress,
-                    })));
-                }
-                _ => 0,
+                completed_comparisons
             }
+            Ok(QuickDefEqOutcome::Deferred {
+                completed_comparisons,
+                ..
+            }) => completed_comparisons,
+            Err(Halt::Stop(QuickDefEqStop::Cancelled {
+                polls,
+                completed_comparisons,
+            })) => {
+                control.progress.quick_comparisons = control
+                    .progress
+                    .quick_comparisons
+                    .saturating_add(completed_comparisons);
+                return Err(SlowHalt::Stop(Box::new(DefEqStop::Cancelled {
+                    polls: control.polls.saturating_add(polls),
+                    progress: control.progress,
+                })));
+            }
+            Err(Halt::Fault(fault)) => {
+                return Err(SlowHalt::Fault(DefEqFault::Quick(fault)));
+            }
+            _ => 0,
         };
 
         // If either non-equal argument is a Theorem application and we can defer
@@ -4178,15 +4186,8 @@ fn regular_same_head_apps_def_eq(
             UndecidedArguments::Defer => deferred_shortcut_budget(remaining),
             UndecidedArguments::Unfold => (remaining, false),
         };
-        // A cancellation can reach the attempt's stop through any nested
-        // reduction, so it is recorded where it is observed rather than read
-        // back out of the stop.
-        let mut saw_cancellation = false;
-        let mut observed = || {
-            let stop = cancelled();
-            saw_cancellation |= stop;
-            stop
-        };
+        // Pass `cancelled` directly without wrapping in a per-recursion closure,
+        // and inspect `DefEqStop::is_cancelled()` across every nested stop kind.
         let outcome = def_eq_after_quick_scoped_with(
             &left_wire,
             &right_wire,
@@ -4195,13 +4196,13 @@ fn regular_same_head_apps_def_eq(
             quick_comparisons,
             scope,
             memo,
-            &mut observed,
+            cancelled,
         );
         // A stop the bound caused defers the pair, as an undecided one does. A
         // cancellation, or a stop of the query's own budget, remains its stop.
         if bounded
-            && !saw_cancellation
             && let DefEqOutcome::Inconclusive(stop) = &outcome
+            && !stop.is_cancelled()
             && stop.missing_theorem_body().is_none()
         {
             control.absorb_defeq_progress(&stop_progress(stop));
