@@ -61,10 +61,44 @@ macro_rules
 #check (queryMacroTarget)
 #check undeclaredMacroTarget
 "#;
+    let throw_unsupported = r#"prelude
+import Init.Core
+macro_rules
+  | `($n:num) => Lean.Macro.throwUnsupported
+#check 2
+
+macro_rules | `(num| 2) => `("old")
+local macro_rules | `(num| 2) => Lean.Macro.throwUnsupported
+#check 2
+
+open Lean in
+macro_rules
+  | `(num| 2) => Macro.throwUnsupported
+  | `($_:num) => `("fallback")
+#check 2
+#check 3
+
+open Lean Macro in
+macro_rules | `(num| 3) => throwUnsupported
+#check 3
+"#;
+    let custom_throw_unsupported = r#"prelude
+import Init.Core
+syntax "custom! " term : term
+macro_rules
+  | `(custom! $x) => `($x)
+macro_rules
+  | `(custom! 0) => Lean.Macro.throwUnsupported
+  | `(custom! $_) => `(99)
+#check custom! 0
+#check custom! 1
+"#;
     for (file, source, warning_count) in [
         ("Upstream414.lean", source.as_str(), 3),
         ("WarningOptions.lean", options, 1),
         ("IdentifierQueries.lean", identifiers, 0),
+        ("ThrowUnsupported.lean", throw_unsupported, 1),
+        ("CustomThrowUnsupported.lean", custom_throw_unsupported, 0),
     ] {
         std::fs::write(root.join(file), source).unwrap();
         let oracle = Command::new(&reference)

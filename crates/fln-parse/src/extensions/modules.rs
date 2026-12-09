@@ -179,6 +179,13 @@ impl FileGrammar {
                 } else if atoms::is_kind(kind) {
                     return Err("an imported atomic macro has no quoted pattern");
                 }
+                if !rule.is_throw_unsupported()
+                    && macro_body::contains_throw_unsupported_sentinel(&rule.rhs)
+                {
+                    return Err(
+                        "an imported macro template contains an internal throwUnsupported sentinel",
+                    );
+                }
                 quotation::capture_kinds::imported(rule, descr)?;
             }
         }

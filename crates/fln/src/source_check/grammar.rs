@@ -561,7 +561,7 @@ impl SourceGrammar {
         }
         let declaration = self
             .file
-            .try_declare_with_macro_pure(
+            .try_declare_with_macro_env(
                 syntax,
                 &|name| match resolve(name) {
                     Resolution::Global(resolved) => {
@@ -570,6 +570,20 @@ impl SourceGrammar {
                     Resolution::Unchecked => ["pure", "Pure.pure", "_root_.Pure.pure"]
                         .into_iter()
                         .any(|candidate| *name == Name::from_components(candidate.split('.'))),
+                    _ => false,
+                },
+                &|name| match resolve(name) {
+                    Resolution::Global(resolved) => {
+                        resolved == Name::from_components(["Lean", "Macro", "throwUnsupported"])
+                    }
+                    Resolution::Unchecked => [
+                        "throwUnsupported",
+                        "Macro.throwUnsupported",
+                        "Lean.Macro.throwUnsupported",
+                        "_root_.Lean.Macro.throwUnsupported",
+                    ]
+                    .into_iter()
+                    .any(|candidate| *name == Name::from_components(candidate.split('.'))),
                     _ => false,
                 },
                 &is_declared,

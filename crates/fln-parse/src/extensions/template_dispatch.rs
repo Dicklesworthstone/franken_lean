@@ -49,6 +49,9 @@ impl NotationRule {
         let mut matched_nodes = 0;
         for rule in self.cases() {
             if quotation::matches_with_budget(rule, operands, &mut matched_nodes)? {
+                if rule.is_throw_unsupported() {
+                    return Ok(None);
+                }
                 let template = literal_source(rule, reference)?;
                 return quotation::templates::instantiate_rhs(
                     rule,

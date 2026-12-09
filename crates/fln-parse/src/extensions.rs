@@ -2290,6 +2290,18 @@ impl FileGrammar {
         is_pure: &dyn Fn(&Name) -> bool,
         is_declared: &dyn Fn(&Name) -> bool,
     ) -> Result<Option<Arc<SyntaxDecl>>, GrammarDeclarationError> {
+        self.try_declare_with_macro_env(command, is_pure, &|_| false, is_declared)
+    }
+
+    /// Register a declaration while resolving both `Pure.pure` and
+    /// `Lean.Macro.throwUnsupported` inside pure macro bodies.
+    pub fn try_declare_with_macro_env(
+        &mut self,
+        command: &Syntax,
+        is_pure: &dyn Fn(&Name) -> bool,
+        is_throw_unsupported: &dyn Fn(&Name) -> bool,
+        is_declared: &dyn Fn(&Name) -> bool,
+    ) -> Result<Option<Arc<SyntaxDecl>>, GrammarDeclarationError> {
         let Syntax::Node { kind, args, .. } = command else {
             return Ok(None);
         };
@@ -2516,7 +2528,12 @@ impl FileGrammar {
                 // A template this does not translate leaves the syntax without a rule: its uses
                 // reach the elaborator unexpanded and are refused there.
                 let translated = macro_body::direct(
-                    template, &category, &variables, &items, is_pure,
+                    template,
+                    &category,
+                    &variables,
+                    &items,
+                    is_pure,
+                    is_throw_unsupported,
                 )
                 .and_then(|rhs| {
                     quotation::capture_kinds::direct(&rhs, &variables, &items)?;
@@ -2547,7 +2564,7 @@ impl FileGrammar {
                 }
             }
             ["Lean", "Parser", "Command", "macro_rules"] => {
-                self.declare_macro_rules(args, is_pure)?;
+                self.declare_macro_rules(args, is_pure, is_throw_unsupported)?;
                 return Ok(None);
             }
             _ => return Ok(None),
@@ -2599,8 +2616,9 @@ impl FileGrammar {
         &mut self,
         args: &[Syntax],
         is_pure: &dyn Fn(&Name) -> bool,
+        is_throw_unsupported: &dyn Fn(&Name) -> bool,
     ) -> Result<(), &'static str> {
-        macro_rules::declare(self, args, is_pure)
+        macro_rules::declare(self, args, is_pure, is_throw_unsupported)
     }
 
     fn expander(&self) -> Expander {
@@ -3219,13 +3237,10 @@ impl Expander {
                     let kind = Name::from_components(["ident"]);
                     let args = std::slice::from_ref(syntax);
                     let mut expansion = None;
-                    if let Some(rule) = self.rules.get(&kind) {
-                        for candidate in rule.cases() {
-                            if quotation::matches(candidate, args)? {
-                                expansion = Some(self.instantiate(candidate, args)?);
-                                break;
-                            }
-                        }
+                    if let Some(rule) = self.rules.get(&kind)
+                        && let Some(candidate) = select_rule_case(rule, args)?
+                    {
+                        expansion = Some(self.instantiate(candidate, args)?);
                     }
                     built.push(match expansion {
                         Some(expansion) => self.expand_at(&expansion, depth + 1)?,
@@ -3239,14 +3254,7 @@ impl Expander {
                         } else {
                             args
                         };
-                        let mut selected = None;
-                        for candidate in rule.cases() {
-                            if quotation::matches(candidate, operands)? {
-                                selected = Some(candidate);
-                                break;
-                            }
-                        }
-                        if let Some(selected) = selected {
+                        if let Some(selected) = select_rule_case(rule, operands)? {
                             let expansion = self.instantiate(selected, operands)?;
                             built.push(self.expand_at(&expansion, depth + 1)?);
                             continue;
@@ -3493,7 +3501,41 @@ pub struct NotationRule {
     pub fallbacks: Vec<NotationRule>,
 }
 
+/// Select the first matching clause across registrations in newest-first order.
+/// When a clause throws `Lean.Macro.throwUnsupported`, it exits its entire
+/// `macro_rules` registration (matching Lean 4's compiled `match`) and falls
+/// through to the next older registration or builtin elaborator.
+fn select_rule_case<'a>(
+    rule: &'a NotationRule,
+    operands: &[Syntax],
+) -> Result<Option<&'a NotationRule>, &'static str> {
+    let mut skip_registration = false;
+    for candidate in rule.cases() {
+        if candidate.starts_registration {
+            skip_registration = false;
+        }
+        if skip_registration {
+            continue;
+        }
+        if quotation::matches(candidate, operands)? {
+            if candidate.is_throw_unsupported() {
+                skip_registration = true;
+                continue;
+            }
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
 impl NotationRule {
+    /// Whether this clause explicitly throws `Lean.Macro.throwUnsupported`,
+    /// exiting its registration so the next older registration or builtin
+    /// elaborator runs instead.
+    pub fn is_throw_unsupported(&self) -> bool {
+        macro_body::is_throw_unsupported(&self.rhs)
+    }
+
     pub fn cases(&self) -> impl Iterator<Item = &Self> {
         std::iter::once(self).chain(&self.fallbacks)
     }

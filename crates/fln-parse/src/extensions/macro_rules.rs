@@ -6,6 +6,7 @@ pub(super) fn declare(
     file: &mut FileGrammar,
     args: &[Syntax],
     is_pure: &dyn Fn(&Name) -> bool,
+    is_throw_unsupported: &dyn Fn(&Name) -> bool,
 ) -> Result<(), &'static str> {
     let [_, _, attr_kind, _, opt_kind, alternatives] = args else {
         return Ok(());
@@ -86,18 +87,20 @@ pub(super) fn declare(
             continue;
         }
         let translated = quotation::variables(&children).and_then(|variables| {
-            macro_body::rule(rhs, &variables, &children, is_pure).and_then(|rhs| {
-                quotation::capture_kinds::pattern(&rhs, &variables, &children)?;
-                Ok(NotationRule {
-                    variables,
-                    rhs,
-                    prechecked: false,
-                    pattern: Some(Syntax::node(kind.clone(), children)),
-                    source: None,
-                    starts_registration: false,
-                    fallbacks: Vec::new(),
-                })
-            })
+            macro_body::rule(rhs, &variables, &children, is_pure, is_throw_unsupported).and_then(
+                |rhs| {
+                    quotation::capture_kinds::pattern(&rhs, &variables, &children)?;
+                    Ok(NotationRule {
+                        variables,
+                        rhs,
+                        prechecked: false,
+                        pattern: Some(Syntax::node(kind.clone(), children)),
+                        source: None,
+                        starts_registration: false,
+                        fallbacks: Vec::new(),
+                    })
+                },
+            )
         });
         match translated {
             Ok(rule) => groups.entry(kind).or_default().push(rule),
@@ -369,5 +372,66 @@ mod tests {
             consumer.import_native(&module).unwrap();
             assert!(consumer.export_native().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn throw_unsupported_exits_current_registration_and_survives_module_import() {
+        let mut file = file();
+        let register_env = |file: &mut FileGrammar, source: &str| {
+            let parsed = with_grammar(&file.grammar(), || {
+                crate::parse_source_command(source.as_bytes())
+            })
+            .unwrap();
+            file.try_declare_with_macro_env(
+                parsed.syntax(),
+                &|_| false,
+                &|name| *name == Name::from_components(["Lean", "Macro", "throwUnsupported"]),
+                &|_| false,
+            )
+            .map(|_| ())
+        };
+        register_env(&mut file, "macro_rules | `(num| 2) => `(\"old\")").unwrap();
+        register_env(
+            &mut file,
+            "macro_rules | `(num| 2) => Lean.Macro.throwUnsupported | `($n:num) => `(\"fallback\")",
+        )
+        .unwrap();
+
+        let expanded_two = with_grammar(&file.grammar(), || {
+            let term = crate::parse_source_command(b"#check 2").unwrap();
+            file.expander().expand(term.syntax()).unwrap()
+        });
+        assert!(
+            format!("{expanded_two:?}").contains("\\\"old\\\""),
+            "{expanded_two:?}"
+        );
+        assert!(
+            !format!("{expanded_two:?}").contains("fallback"),
+            "throwUnsupported must exit its registration instead of running later clauses: {expanded_two:?}"
+        );
+
+        let expanded_three = with_grammar(&file.grammar(), || {
+            let term = crate::parse_source_command(b"#check 3").unwrap();
+            file.expander().expand(term.syntax()).unwrap()
+        });
+        assert!(
+            format!("{expanded_three:?}").contains("\\\"fallback\\\""),
+            "{expanded_three:?}"
+        );
+
+        // Module export/import preserves throwUnsupported and rejects nested sentinel smuggling.
+        let exported = file.export_native().unwrap();
+        let mut consumer = self::file();
+        consumer.import_native(&exported).unwrap();
+
+        let mut forged = exported.clone();
+        let key = Name::from_components(["num"]);
+        let rule = Arc::make_mut(forged.rules.get_mut(&key).unwrap());
+        rule.rhs = Syntax::node(
+            Name::from_components(["wrapper"]),
+            vec![macro_body::throw_unsupported_syntax()],
+        );
+        let mut rejected_consumer = self::file();
+        assert!(rejected_consumer.import_native(&forged).is_err());
     }
 }

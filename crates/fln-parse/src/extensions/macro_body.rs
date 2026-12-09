@@ -13,6 +13,31 @@ use quotation::capture_kinds::{self, CaptureKind};
 const UNSUPPORTED: &str = "a macro body outside pure syntax construction";
 const TYPE_MISMATCH: &str = "a macro syntax construction with incompatible value types";
 
+const THROW_UNSUPPORTED_KIND: [&str; 2] = ["_fln_macro", "throwUnsupported"];
+
+pub(super) fn throw_unsupported_syntax() -> Syntax {
+    Syntax::node(Name::from_components(THROW_UNSUPPORTED_KIND), Vec::new())
+}
+
+pub(super) fn is_throw_unsupported(syntax: &Syntax) -> bool {
+    syntax.kind() == Some(&Name::from_components(THROW_UNSUPPORTED_KIND))
+        && node_args(syntax).is_some_and(<[Syntax]>::is_empty)
+}
+
+pub(super) fn contains_throw_unsupported_sentinel(syntax: &Syntax) -> bool {
+    let sentinel = Name::from_components(THROW_UNSUPPORTED_KIND);
+    let mut pending = vec![syntax];
+    while let Some(node) = pending.pop() {
+        if let Syntax::Node { kind, args, .. } = node {
+            if *kind == sentinel {
+                return true;
+            }
+            pending.extend(args.iter());
+        }
+    }
+    false
+}
+
 struct Value {
     template: Syntax,
     family: CaptureKind,
@@ -23,6 +48,7 @@ struct Value {
 struct Compiler<'a> {
     bound: BTreeMap<Name, Value>,
     is_pure: &'a dyn Fn(&Name) -> bool,
+    is_throw_unsupported: &'a dyn Fn(&Name) -> bool,
     visited: usize,
 }
 
@@ -205,12 +231,16 @@ pub(super) fn direct(
     variables: &[(Vec<usize>, Name)],
     items: &[StxItem],
     is_pure: &dyn Fn(&Name) -> bool,
+    is_throw_unsupported: &dyn Fn(&Name) -> bool,
 ) -> Result<Syntax, &'static str> {
     // Direct quotations preserve their capture paths. Only declaration-name slots
     // require a structural scalar coercion before ordinary template compilation.
     if let Some((actual, contents)) = quotation_contents(rhs) {
         if actual != *category {
             return Err("a macro whose right-hand side is not a quotation of its category");
+        }
+        if contains_throw_unsupported_sentinel(contents) {
+            return Err(UNSUPPORTED);
         }
         let contents = coerce_declaration_names(contents, &mut 0, |name, visited| {
             let (path, _) = variables
@@ -228,7 +258,7 @@ pub(super) fn direct(
         })?;
         return quotation::templates::checked(&contents, variables);
     }
-    let mut compiler = Compiler::new(is_pure);
+    let mut compiler = Compiler::new(is_pure, is_throw_unsupported);
     for (path, name) in variables {
         let [index] = path.as_slice() else {
             return Err(TYPE_MISMATCH);
@@ -247,8 +277,12 @@ pub(super) fn rule(
     variables: &[(Vec<usize>, Name)],
     children: &[Syntax],
     is_pure: &dyn Fn(&Name) -> bool,
+    is_throw_unsupported: &dyn Fn(&Name) -> bool,
 ) -> Result<Syntax, &'static str> {
     if let Some((_, contents)) = quotation_contents(rhs) {
+        if contains_throw_unsupported_sentinel(contents) {
+            return Err(UNSUPPORTED);
+        }
         let contents = coerce_declaration_names(contents, &mut 0, |name, visited| {
             let (path, _) = variables
                 .iter()
@@ -261,7 +295,7 @@ pub(super) fn rule(
         })?;
         return quotation::templates::checked(&contents, variables);
     }
-    let mut compiler = Compiler::new(is_pure);
+    let mut compiler = Compiler::new(is_pure, is_throw_unsupported);
     for (path, name) in variables {
         let family = capture_kinds::pattern_kind(children, path, &mut compiler.visited)?;
         compiler.capture(name, family, pattern_category(children, path))?;
@@ -270,10 +304,14 @@ pub(super) fn rule(
 }
 
 impl<'a> Compiler<'a> {
-    fn new(is_pure: &'a dyn Fn(&Name) -> bool) -> Self {
+    fn new(
+        is_pure: &'a dyn Fn(&Name) -> bool,
+        is_throw_unsupported: &'a dyn Fn(&Name) -> bool,
+    ) -> Self {
         Self {
             bound: BTreeMap::new(),
             is_pure,
+            is_throw_unsupported,
             visited: 0,
         }
     }
@@ -306,6 +344,12 @@ impl<'a> Compiler<'a> {
 
     fn finish(&mut self, rhs: &Syntax, expected: Option<&Name>) -> Result<Syntax, &'static str> {
         let value = self.eval(rhs, 0)?;
+        if is_throw_unsupported(&value.template) {
+            if !value.monadic || value.family != CaptureKind::Scalar {
+                return Err(TYPE_MISMATCH);
+            }
+            return Ok(value.template);
+        }
         if !value.monadic
             || value.family != CaptureKind::Scalar
             || expected.is_some_and(|expected| {
@@ -321,6 +365,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn quote(&mut self, category: Name, contents: &Syntax) -> Result<Value, &'static str> {
+        if contains_throw_unsupported_sentinel(contents) {
+            return Err(UNSUPPORTED);
+        }
         let bound = &self.bound;
         let contents = coerce_declaration_names(contents, &mut 0, |name, _| {
             let value = bound.get(name).ok_or(UNSUPPORTED)?;
@@ -404,13 +451,26 @@ impl<'a> Compiler<'a> {
             return self.quote(category, contents);
         }
         if let Some(name) = ident_name(syntax) {
-            let value = self.bound.get(&macro_variable(&name)).ok_or(UNSUPPORTED)?;
-            return Ok(Value {
-                template: quotation::templates::copy_capture(&value.template, &mut self.visited)?,
-                family: value.family.clone(),
-                category: value.category.clone(),
-                monadic: value.monadic,
-            });
+            if let Some(value) = self.bound.get(&macro_variable(&name)) {
+                return Ok(Value {
+                    template: quotation::templates::copy_capture(
+                        &value.template,
+                        &mut self.visited,
+                    )?,
+                    family: value.family.clone(),
+                    category: value.category.clone(),
+                    monadic: value.monadic,
+                });
+            }
+            if (self.is_throw_unsupported)(&name) {
+                return Ok(Value {
+                    template: throw_unsupported_syntax(),
+                    family: CaptureKind::Scalar,
+                    category: None,
+                    monadic: true,
+                });
+            }
+            return Err(UNSUPPORTED);
         }
         let args = node_args(syntax).ok_or(UNSUPPORTED)?;
         if kind_is(syntax, &["Lean", "Parser", "Term", "paren"]) {
@@ -546,6 +606,9 @@ impl<'a> Compiler<'a> {
                         if !value.monadic {
                             return Err(TYPE_MISMATCH);
                         }
+                        if is_throw_unsupported(&value.template) {
+                            return Err(UNSUPPORTED);
+                        }
                         value.monadic = false;
                     }
                     let key = macro_variable(&name);
@@ -561,8 +624,10 @@ impl<'a> Compiler<'a> {
                     return Ok(value);
                 }
                 // A quotation/pure expression has no mutation to discard.
-                // Returning before the last element is not such an action.
-                if kind_is(element, &["Lean", "Parser", "Term", "doReturn"]) {
+                // Returning or throwing before the last element is not such an action.
+                if kind_is(element, &["Lean", "Parser", "Term", "doReturn"])
+                    || is_throw_unsupported(&value.template)
+                {
                     return Err(UNSUPPORTED);
                 }
             }
