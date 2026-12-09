@@ -1067,7 +1067,32 @@ pub struct Environment {
     assumptions: Option<Arc<BTreeSet<Name>>>,
 }
 
+impl Drop for Environment {
+    fn drop(&mut self) {
+        if self.constants.len() >= 32_768 {
+            let _ = self.assumptions.take();
+            let _ = self.metadata_validation.take();
+            std::mem::take(&mut self.extensions).drop_parallel_if_unique(16);
+            std::mem::take(&mut self.digests).drop_parallel_if_unique(16);
+            std::mem::take(&mut self.constants).drop_parallel_if_unique(16);
+        }
+    }
+}
+
 impl Environment {
+    /// Drop a large uniquely-owned environment in parallel across up to
+    /// `max_threads` worker threads. No-op beyond normal drop when small or
+    /// structurally shared.
+    pub fn drop_parallel_if_unique(mut self, max_threads: usize) {
+        if max_threads <= 1 || self.constants.len() < 32_768 {
+            return;
+        }
+        let _ = self.assumptions.take();
+        let _ = self.metadata_validation.take();
+        std::mem::take(&mut self.extensions).drop_parallel_if_unique(max_threads);
+        std::mem::take(&mut self.digests).drop_parallel_if_unique(max_threads);
+        std::mem::take(&mut self.constants).drop_parallel_if_unique(max_threads);
+    }
     pub fn new() -> Environment {
         Environment::default()
     }
@@ -2188,10 +2213,8 @@ mod tests {
         let rebuilt = ExtensionState::new(descriptor("metadata"))
             .push_entry(vec![11])
             .push_entry(vec![22]);
-        let same = Environment {
-            extensions: bound.extensions.insert(n("metadata"), Arc::new(rebuilt)),
-            ..bound.clone()
-        };
+        let mut same = bound.clone();
+        same.extensions = bound.extensions.insert(n("metadata"), Arc::new(rebuilt));
         assert!(
             same.metadata_validation_entries(&n("metadata"))
                 .all(|(_, validation)| !validation.contains(&n("private"))),
@@ -2205,10 +2228,9 @@ mod tests {
         let changed = ExtensionState::new(descriptor("metadata"))
             .push_entry(vec![99])
             .push_entry(vec![22]);
-        let changed = Environment {
-            extensions: bound.extensions.insert(n("metadata"), Arc::new(changed)),
-            ..bound.clone()
-        };
+        let mut changed_env = bound.clone();
+        changed_env.extensions = bound.extensions.insert(n("metadata"), Arc::new(changed));
+        let changed = changed_env;
         assert!(
             changed
                 .metadata_validation_entries(&n("metadata"))
@@ -2223,12 +2245,11 @@ mod tests {
         let changed_contract = ExtensionState::new(contract)
             .push_entry(vec![11])
             .push_entry(vec![22]);
-        let changed_contract = Environment {
-            extensions: bound
-                .extensions
-                .insert(n("metadata"), Arc::new(changed_contract)),
-            ..bound
-        };
+        let mut changed_contract_env = bound;
+        changed_contract_env.extensions = changed_contract_env
+            .extensions
+            .insert(n("metadata"), Arc::new(changed_contract));
+        let changed_contract = changed_contract_env;
         assert!(
             changed_contract
                 .metadata_validation_entries(&n("metadata"))

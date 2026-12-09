@@ -853,6 +853,78 @@ impl<K: PKey, V: Clone> PMap<K, V> {
         self.len == 0
     }
 
+    /// Drop a large uniquely-owned trie in parallel across up to `max_threads`
+    /// worker threads. Returns immediately without spawning threads when the map
+    /// is small, shared at the root, or has fewer than 8 uniquely-owned
+    /// top-level subtrees (so incremental worker copies pay ~10ns).
+    pub fn drop_parallel_if_unique(mut self, max_threads: usize)
+    where
+        K: Send + Sync,
+        V: Send + Sync,
+    {
+        if max_threads <= 1 || self.len < 32_768 {
+            return;
+        }
+        let Some(root) = self.root.take() else {
+            return;
+        };
+        let Some(Node::Branch { children, .. }) = Arc::into_inner(root) else {
+            return;
+        };
+        let unique_children = children
+            .iter()
+            .filter(|child| Arc::strong_count(child) == 1)
+            .count();
+        if unique_children < 8 || unique_children.saturating_mul(2) < children.len() {
+            return;
+        }
+        // Sample up to 4 uniquely-owned top-level branch children so incremental
+        // batch commits that path-copied many top-level slots (while still
+        // sharing 95%+ of depth-2 subtrees) never spawn teardown threads.
+        let mut sampled_grandchildren = 0usize;
+        let mut unique_grandchildren = 0usize;
+        let mut sampled_branches = 0usize;
+        for child in &children {
+            if Arc::strong_count(child) != 1 {
+                continue;
+            }
+            if let Node::Branch {
+                children: grand, ..
+            } = child.as_ref()
+            {
+                sampled_grandchildren += grand.len();
+                unique_grandchildren +=
+                    grand.iter().filter(|gc| Arc::strong_count(gc) == 1).count();
+                sampled_branches += 1;
+                if sampled_branches >= 4 {
+                    break;
+                }
+            }
+        }
+        if sampled_branches > 0
+            && (unique_grandchildren < 8
+                || unique_grandchildren.saturating_mul(2) < sampled_grandchildren)
+        {
+            return;
+        }
+        let workers = max_threads.min(children.len()).min(16);
+        let chunk_size = children.len().div_ceil(workers);
+        let mut iter = children.into_iter();
+        let mut chunks: Vec<Vec<Arc<Node<K, V>>>> = Vec::with_capacity(workers);
+        loop {
+            let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push(chunk);
+        }
+        std::thread::scope(|scope| {
+            for chunk in chunks {
+                scope.spawn(move || drop(chunk));
+            }
+        });
+    }
+
     /// Whether these are the same map **by construction** — the same root node, not
     /// merely equal contents.
     ///

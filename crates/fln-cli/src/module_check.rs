@@ -516,7 +516,7 @@ fn check(config: Config) -> Result<MultiplexerOutput> {
         .check_olean_modules_scheduled(
             &inputs,
             &KVMap::new(),
-            limits,
+            limits.without_per_module_payloads(),
             fln::OleanFrontierJobs {
                 threads: config.jobs,
                 worker_stack_bytes: STACK_BYTES,
@@ -595,11 +595,37 @@ fn check(config: Config) -> Result<MultiplexerOutput> {
             modules.len()
         )
     };
+    drop_vec_parallel(checked.modules, config.jobs.get());
+    drop_vec_parallel(modules, config.jobs.get());
+    drop(checked.engine);
     Ok(MultiplexerOutput {
         stdout,
         stderr: String::new(),
         exit_code: 0,
     })
+}
+
+fn drop_vec_parallel<T: Send>(items: Vec<T>, max_threads: usize) {
+    if max_threads <= 1 || items.len() < 1_024 {
+        drop(items);
+        return;
+    }
+    let workers = max_threads.min(items.len()).min(16);
+    let chunk_size = items.len().div_ceil(workers);
+    let mut iter = items.into_iter();
+    let mut chunks: Vec<Vec<T>> = Vec::with_capacity(workers);
+    loop {
+        let chunk: Vec<T> = iter.by_ref().take(chunk_size).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        chunks.push(chunk);
+    }
+    std::thread::scope(|scope| {
+        for chunk in chunks {
+            scope.spawn(move || drop(chunk));
+        }
+    });
 }
 
 pub(super) fn run(arguments: Vec<OsString>) -> MultiplexerOutput {
@@ -2018,6 +2044,8 @@ fn compare_challenge(config: CompareConfig) -> Result<MultiplexerOutput> {
         }
         out
     };
+    drop_vec_parallel(checked.modules, config.jobs.get());
+    drop(checked.engine);
     Ok(MultiplexerOutput {
         stdout,
         stderr: String::new(),
