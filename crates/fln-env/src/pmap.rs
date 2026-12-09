@@ -907,22 +907,30 @@ impl<K: PKey, V: Clone> PMap<K, V> {
         {
             return;
         }
-        let workers = max_threads.min(children.len()).min(16);
-        let chunk_size = children.len().div_ceil(workers);
-        let mut iter = children.into_iter();
-        let mut chunks: Vec<Vec<Arc<Node<K, V>>>> = Vec::with_capacity(workers);
-        loop {
-            let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
-            if chunk.is_empty() {
-                break;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if std::thread::panicking() {
+                return;
             }
-            chunks.push(chunk);
+            let workers = max_threads.min(children.len()).min(16);
+            let chunk_size = children.len().div_ceil(workers);
+            let mut iter = children.into_iter();
+            let mut chunks: Vec<Vec<Arc<Node<K, V>>>> = Vec::with_capacity(workers);
+            loop {
+                let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                chunks.push(chunk);
+            }
+            std::thread::scope(|scope| {
+                for chunk in chunks {
+                    let _ = std::thread::Builder::new()
+                        .name("fln-pmap-drop".to_owned())
+                        .spawn_scoped(scope, move || drop(chunk));
+                }
+            });
         }
-        std::thread::scope(|scope| {
-            for chunk in chunks {
-                scope.spawn(move || drop(chunk));
-            }
-        });
     }
 
     /// Whether these are the same map **by construction** — the same root node, not

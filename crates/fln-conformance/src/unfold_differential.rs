@@ -555,25 +555,49 @@ impl LoadedOleanModule {
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
             let n_threads = workers.min(n).max(1);
             std::thread::scope(|scope| {
-                for _ in 0..n_threads {
+                let mut spawned = 0_usize;
+                for worker_idx in 0..n_threads {
                     let batch_ref = &batch;
                     let slots_ref = &slots;
                     let idx_ref = &next_idx;
-                    scope.spawn(move || {
-                        loop {
-                            let i = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if i >= batch_ref.len() {
-                                break;
+                    let worker = std::thread::Builder::new()
+                        .name(format!("fln-unfold-dec-{worker_idx}"))
+                        .stack_size(64 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            loop {
+                                let i = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if i >= batch_ref.len() {
+                                    break;
+                                }
+                                let res =
+                                    decode_module_from_roots(roots, &batch_ref[i], olean_epoch);
+                                if let Ok(mut guard) = slots_ref[i].lock() {
+                                    *guard = Some(res);
+                                }
                             }
-                            let res = decode_module_from_roots(roots, &batch_ref[i], olean_epoch);
-                            *slots_ref[i].lock().expect("decode slot") = Some(res);
+                        });
+                    if worker.is_ok() {
+                        spawned += 1;
+                    }
+                }
+                if spawned == 0 {
+                    loop {
+                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= batch.len() {
+                            break;
                         }
-                    });
+                        let res = decode_module_from_roots(roots, &batch[i], olean_epoch);
+                        if let Ok(mut guard) = slots[i].lock() {
+                            *guard = Some(res);
+                        }
+                    }
                 }
             });
             for (mod_name, slot) in batch.into_iter().zip(slots) {
-                let (imports, constants) =
-                    slot.into_inner().expect("decode slot").expect("decoded")?;
+                let (imports, constants) = slot
+                    .into_inner()
+                    .map_err(|_| "decode slot mutex poisoned".to_owned())?
+                    .ok_or_else(|| "decode worker exited without populating slot".to_owned())??;
                 for imp in &imports {
                     if seen_mods.insert(imp.clone()) {
                         frontier.push(imp.clone());

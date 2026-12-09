@@ -666,4 +666,46 @@ fn compare_challenge_verifies_valid_proof_and_kills_all_six_adversarial_mutants(
         String::from_utf8_lossy(&m7.stdout).contains("challenge closure does not declare"),
         "{m7:?}"
     );
+
+    // Mutant 8: Standalone mode with a missing `--definition` must report exit 1
+    // (`definition-mismatch`), never exit 4 (`internal-fault`).
+    let m8 = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args([
+            "compare-challenge",
+            "--json",
+            "--olean-epoch",
+            "v4.35.0",
+            "--solution-module",
+            "Solution",
+            "--definition",
+            "DoesNotExistDef",
+        ])
+        .arg(&valid_dir)
+        .output()
+        .expect("run mutant 8");
+    assert_eq!(m8.status.code(), Some(1), "{m8:?}");
+    let m8_out = String::from_utf8_lossy(&m8.stdout);
+    assert!(
+        m8_out.contains("\"class\":\"definition-mismatch\""),
+        "{m8_out}"
+    );
+
+    // Mutant 9: Empty dot-separated component in `--theorem` must be rejected as usage error (exit 2).
+    let m9 = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args([
+            "compare-challenge",
+            "--json",
+            "--solution-module",
+            "Solution",
+            "--theorem",
+            "Foo..Bar",
+        ])
+        .arg(&valid_dir)
+        .output()
+        .expect("run mutant 9");
+    assert_eq!(m9.status.code(), Some(2), "{m9:?}");
+    assert!(
+        String::from_utf8_lossy(&m9.stdout).contains("empty dot-separated component"),
+        "{m9:?}"
+    );
 }

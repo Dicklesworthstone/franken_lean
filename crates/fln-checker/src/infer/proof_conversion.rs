@@ -2115,7 +2115,9 @@ impl Probe<'_> {
             && entry.reductions <= budget.max_reductions
             && (term.nodes().len() as u64 <= budget.materialization.max_steps
                 && term.nodes().len() as u64 <= budget.materialization.max_arena_nodes
-                && term.owned_units() <= budget.materialization.max_output_units)
+                && term.owned_units() <= budget.materialization.max_output_units
+                && entry.reduced.nodes().len() as u64 <= budget.materialization.max_arena_nodes
+                && entry.reduced.owned_units() <= budget.materialization.max_output_units)
             && (!entry.has_free || all_free_locals_in_context(term, context))
         {
             let reduced = entry.reduced.clone();
@@ -2169,6 +2171,10 @@ impl Probe<'_> {
                 || (term.expr.nodes().len() as u64 <= budget.materialization.max_steps
                     && term.expr.nodes().len() as u64 <= budget.materialization.max_arena_nodes
                     && term.expr.owned_units() <= budget.materialization.max_output_units))
+            && entry.reduced.as_ref().is_none_or(|r| {
+                r.nodes().len() as u64 <= budget.materialization.max_arena_nodes
+                    && r.owned_units() <= budget.materialization.max_output_units
+            })
             && (!entry.has_free || all_free_locals_in_context(&term.expr, context))
         {
             let reduced = entry.reduced.clone();
@@ -2248,6 +2254,10 @@ impl Probe<'_> {
                 || (term.expr.nodes().len() as u64 <= budget.materialization.max_steps
                     && term.expr.nodes().len() as u64 <= budget.materialization.max_arena_nodes
                     && term.expr.owned_units() <= budget.materialization.max_output_units))
+            && entry.reduced.as_ref().is_none_or(|r| {
+                r.nodes().len() as u64 <= budget.materialization.max_arena_nodes
+                    && r.owned_units() <= budget.materialization.max_output_units
+            })
             && (!entry.has_free || all_free_locals_in_context(&term.expr, context))
         {
             let reduced = entry.reduced.clone();
@@ -2538,14 +2548,16 @@ impl Probe<'_> {
         context: &InferenceContext,
     ) -> Result<Option<(DefEqSide, WireExpr)>> {
         let constants = context.constants();
-        if let Some(ExprNode::StringLiteral(value)) = left.node(left.root())
+        let left_root = peel_meta_id(left, left.root());
+        if let Some(ExprNode::StringLiteral(value)) = left.node(left_root)
             && is_string_of_list_or_ctor(right, constants)
         {
             return self
                 .expand_string_literal(value, DefEqSide::Left)
                 .map(|expanded| Some((DefEqSide::Left, expanded)));
         }
-        if let Some(ExprNode::StringLiteral(value)) = right.node(right.root())
+        let right_root = peel_meta_id(right, right.root());
+        if let Some(ExprNode::StringLiteral(value)) = right.node(right_root)
             && is_string_of_list_or_ctor(left, constants)
         {
             return self
@@ -4901,7 +4913,9 @@ enum NatShape<'a> {
 }
 
 fn peel_meta_id(term: &WireExpr, mut id: ExprId) -> ExprId {
-    while let Some(ExprNode::Metadata { expression, .. }) = term.node(id) {
+    while let Some(ExprNode::Metadata { expression, .. }) = term.node(id)
+        && expression.index() < id.index()
+    {
         id = *expression;
     }
     id
@@ -4957,6 +4971,7 @@ fn peel_nat_succ_chain(term: &WireExpr, mut arg: ExprId) -> (ExprId, u64) {
     loop {
         let id = peel_meta_id(term, arg);
         if let Some(ExprNode::Apply { function, argument }) = term.node(id)
+            && argument.index() < id.index()
             && is_nat_const_id(term, *function, "succ")
             && let Some(next_k) = k.checked_add(1)
         {
@@ -5006,17 +5021,11 @@ fn is_string_of_list_or_ctor(
     term: &WireExpr,
     constants: &crate::environment::ConstantEnvironment,
 ) -> bool {
-    let mut id = term.root();
-    while let Some(ExprNode::Metadata { expression, .. }) = term.node(id) {
-        id = *expression;
-    }
+    let id = peel_meta_id(term, term.root());
     let Some(ExprNode::Apply { function, .. }) = term.node(id) else {
         return false;
     };
-    let mut fn_id = *function;
-    while let Some(ExprNode::Metadata { expression, .. }) = term.node(fn_id) {
-        fn_id = *expression;
-    }
+    let fn_id = peel_meta_id(term, *function);
     match term.node(fn_id) {
         Some(ExprNode::Constant { name, levels }) if levels.is_empty() => matches!(
             name.parts(),
@@ -5045,8 +5054,10 @@ fn roots_may_be_congruent(left: &WireExpr, right: &WireExpr) -> bool {
         let mut args = 0usize;
         loop {
             match term.node(id) {
-                Some(ExprNode::Metadata { expression, .. }) => id = *expression,
-                Some(ExprNode::Apply { function, .. }) => {
+                Some(ExprNode::Metadata { expression, .. }) if expression.index() < id.index() => {
+                    id = *expression;
+                }
+                Some(ExprNode::Apply { function, .. }) if function.index() < id.index() => {
                     args += 1;
                     id = *function;
                 }
@@ -9505,5 +9516,54 @@ mod tests {
             ),
             "deep shared Nat.add DAG with proof-irrelevant leaf must settle in <5k steps inside Probe::run: {dag_out:?}"
         );
+    }
+
+    #[test]
+    fn malformed_cyclic_metadata_and_apply_edges_never_loop() {
+        let self_meta = WireExpr::from_parts(
+            vec![ExprNode::Metadata {
+                entries: Vec::new(),
+                expression: ExprId::ZERO,
+            }],
+            Vec::new(),
+            ExprId::ZERO,
+        );
+        assert_eq!(peel_meta_id(&self_meta, ExprId::ZERO), ExprId::ZERO);
+
+        let succ_const = ExprNode::Constant {
+            name: WireName::from_parts(vec![
+                NamePart::Text("Nat".into()),
+                NamePart::Text("succ".into()),
+            ]),
+            levels: crate::wire::SmallLevels::new(),
+        };
+        let self_succ = WireExpr::from_parts(
+            vec![
+                succ_const,
+                ExprNode::Apply {
+                    function: ExprId::ZERO,
+                    argument: ExprId::from_index(1).expect("idx 1"),
+                },
+            ],
+            Vec::new(),
+            ExprId::from_index(1).expect("idx 1"),
+        );
+        let (tail, k) = peel_nat_succ_chain(&self_succ, ExprId::from_index(1).expect("idx 1"));
+        assert_eq!(tail, ExprId::from_index(1).expect("idx 1"));
+        assert_eq!(k, 1);
+
+        let self_app = WireExpr::from_parts(
+            vec![ExprNode::Apply {
+                function: ExprId::ZERO,
+                argument: ExprId::ZERO,
+            }],
+            Vec::new(),
+            ExprId::ZERO,
+        );
+        assert!(!is_string_of_list_or_ctor(
+            &self_meta,
+            &ConstantEnvironment::empty()
+        ));
+        assert!(!roots_may_be_congruent(&self_app, &self_meta));
     }
 }

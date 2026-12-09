@@ -7789,6 +7789,13 @@ impl Admitted {
             }
         }
 
+        enum PendingDagStop {
+            Inconclusive(Inconclusive),
+            InternalFault(InternalFault),
+            Failed(EngineAdmissionError),
+        }
+        let mut global_stop_at = total;
+        let mut pending_stop: Option<(usize, PendingDagStop)> = None;
         let mut completed = vec![false; total];
         let mut completed_count = 0_usize;
         let mut outcomes: Vec<Option<DeclarationPolicyOutcome>> =
@@ -7809,6 +7816,11 @@ impl Admitted {
         };
 
         while completed_count < total {
+            if let Some((stop_pos, _)) = &pending_stop
+                && completed[..*stop_pos].iter().all(|&done| done)
+            {
+                break;
+            }
             let sample = sample_memory();
             let high_pressure = sample
                 .limit_bytes
@@ -7835,14 +7847,18 @@ impl Admitted {
 
             // Zero-barrier dynamic intra-module DAG burst whenever multiple
             // non-trivial declarations are ready and idle threads are available.
-            if !high_pressure && ready.len() >= 2 && ready_non_trivial >= 2 {
+            if pending_stop.is_none()
+                && !high_pressure
+                && ready.len() >= 2
+                && ready_non_trivial >= 2
+            {
                 let initial_helpers =
                     budget.try_acquire_helpers(ready_non_trivial.saturating_sub(1));
                 if initial_helpers.count() >= 1 {
                     if !module_pre_covered {
                         let mut remaining_roots: Vec<&Expr> = Vec::new();
                         for (pos, &done) in completed.iter().enumerate() {
-                            if !done {
+                            if !done && pos < global_stop_at {
                                 push_declaration_roots(
                                     &plan.units[plan.order[pos]].declaration,
                                     &mut remaining_roots,
@@ -7896,7 +7912,7 @@ impl Admitted {
                         let queue_cv = &std::sync::Condvar::new();
                         let (done_tx, done_rx) = std::sync::mpsc::channel::<DagResult>();
                         let prev_retained = batch_bytes.0;
-                        let mut stop_at = total;
+                        let mut stop_at = global_stop_at;
                         let mut earliest_stop: Option<(usize, DagResultKind)> = None;
                         let mut merge_error: Option<OleanCheckError> = None;
                         let mut spawned_workers = 0_usize;
@@ -7924,103 +7940,126 @@ impl Admitted {
                                                     None => break,
                                                 }
                                             };
-                                            let unit = &plan.units[plan.order[task.order_pos]];
+                                            let order_pos = task.order_pos;
+                                            let unit = &plan.units[plan.order[order_pos]];
                                             let mut local_bytes = (0_u64, 0_u64);
-                                            let seat_helper = if limits.policy
-                                                == VerificationPolicy::Release
-                                                && !is_trivial_declaration(&unit.declaration)
-                                            {
-                                                budget.try_acquire_helpers(1)
-                                            } else {
-                                                HelperPermits::none()
-                                            };
-                                            let admit_outcome = if seat_helper.count() == 1 {
-                                                task.snapshot
-                                                    .admit_declaration_unrooted_concurrent_release(
-                                                        unit.declaration.clone(),
-                                                        options,
-                                                        limits,
-                                                        reading,
-                                                        &mut local_bytes,
-                                                        budget.worker_stack_bytes,
-                                                        projection_cache,
-                                                    )
-                                            } else {
-                                                task.snapshot.admit_declaration_unrooted_measured(
-                                                    unit.declaration.clone(),
-                                                    options,
-                                                    limits,
-                                                    reading,
-                                                    None,
-                                                    &mut local_bytes,
-                                                    projection_cache,
-                                                )
-                                            };
-                                            drop(seat_helper);
-                                            let kind = match admit_outcome {
-                                                Ok(Outcome::Complete(admitted)) => {
-                                                    let env_entries: Vec<EnvironmentEntry> = unit
-                                                        .names
-                                                        .iter()
-                                                        .filter_map(|name| {
-                                                            admitted.engine.environment.entry(name)
-                                                        })
-                                                        .collect();
-                                                    let checker_entries =
-                                                        if admitted.checker.is_some() {
-                                                            admitted
-                                                                .engine
-                                                                .checker_environment
-                                                                .as_ref()
-                                                                .map(|cenv| {
-                                                                    unit.names
-                                                                        .iter()
-                                                                        .filter_map(|name| {
-                                                                            let cname =
-                                                                                decode_checker_name(
-                                                                                    name,
-                                                                                    limits
-                                                                                        .checker
-                                                                                        .decode,
+                                            let kind = match std::panic::catch_unwind(
+                                                std::panic::AssertUnwindSafe(|| {
+                                                    let seat_helper = if limits.policy
+                                                        == VerificationPolicy::Release
+                                                        && !is_trivial_declaration(
+                                                            &unit.declaration,
+                                                        )
+                                                    {
+                                                        budget.try_acquire_helpers(1)
+                                                    } else {
+                                                        HelperPermits::none()
+                                                    };
+                                                    let admit_outcome = if seat_helper.count() == 1
+                                                    {
+                                                        task.snapshot
+                                                            .admit_declaration_unrooted_concurrent_release(
+                                                                unit.declaration.clone(),
+                                                                options,
+                                                                limits,
+                                                                reading,
+                                                                &mut local_bytes,
+                                                                budget.worker_stack_bytes,
+                                                                projection_cache,
+                                                            )
+                                                    } else {
+                                                        task.snapshot
+                                                            .admit_declaration_unrooted_measured(
+                                                                unit.declaration.clone(),
+                                                                options,
+                                                                limits,
+                                                                reading,
+                                                                None,
+                                                                &mut local_bytes,
+                                                                projection_cache,
+                                                            )
+                                                    };
+                                                    drop(seat_helper);
+                                                    match admit_outcome {
+                                                        Ok(Outcome::Complete(admitted)) => {
+                                                            let env_entries: Vec<EnvironmentEntry> =
+                                                                unit.names
+                                                                    .iter()
+                                                                    .filter_map(|name| {
+                                                                        admitted
+                                                                            .engine
+                                                                            .environment
+                                                                            .entry(name)
+                                                                    })
+                                                                    .collect();
+                                                            let checker_entries = if admitted
+                                                                .checker
+                                                                .is_some()
+                                                            {
+                                                                admitted
+                                                                    .engine
+                                                                    .checker_environment
+                                                                    .as_ref()
+                                                                    .map(|cenv| {
+                                                                        unit.names
+                                                                            .iter()
+                                                                            .filter_map(|name| {
+                                                                                let cname =
+                                                                                    decode_checker_name(
+                                                                                        name,
+                                                                                        limits
+                                                                                            .checker
+                                                                                            .decode,
+                                                                                    )
+                                                                                    .ok()?;
+                                                                                let decl = cenv
+                                                                                    .find(&cname)?;
+                                                                                Some(
+                                                                                    CheckerConstantEntry::new(
+                                                                                        cname,
+                                                                                        decl.clone(),
+                                                                                    ),
                                                                                 )
-                                                                                .ok()?;
-                                                                            let decl =
-                                                                                cenv.find(&cname)?;
-                                                                            Some(
-                                                                                CheckerConstantEntry::new(
-                                                                                    cname,
-                                                                                    decl.clone(),
-                                                                                ),
-                                                                            )
-                                                                        })
-                                                                        .collect()
-                                                                })
-                                                                .unwrap_or_default()
-                                                        } else {
-                                                            Vec::new()
-                                                        };
-                                                    DagResultKind::Accepted {
-                                                        env_entries,
-                                                        checker_entries,
-                                                        outcome: DeclarationPolicyOutcome {
-                                                            checker: admitted.checker,
-                                                            policy_decision: admitted
-                                                                .policy_decision,
-                                                            k1_step_floor: admitted.k1_step_floor,
-                                                        },
+                                                                            })
+                                                                            .collect()
+                                                                    })
+                                                                    .unwrap_or_default()
+                                                            } else {
+                                                                Vec::new()
+                                                            };
+                                                            DagResultKind::Accepted {
+                                                                env_entries,
+                                                                checker_entries,
+                                                                outcome: DeclarationPolicyOutcome {
+                                                                    checker: admitted.checker,
+                                                                    policy_decision: admitted
+                                                                        .policy_decision,
+                                                                    k1_step_floor: admitted
+                                                                        .k1_step_floor,
+                                                                },
+                                                            }
+                                                        }
+                                                        Ok(Outcome::Inconclusive(reason)) => {
+                                                            DagResultKind::Inconclusive(reason)
+                                                        }
+                                                        Ok(Outcome::InternalFault(fault)) => {
+                                                            DagResultKind::InternalFault(fault)
+                                                        }
+                                                        Err(error) => DagResultKind::Failed(error),
                                                     }
-                                                }
-                                                Ok(Outcome::Inconclusive(reason)) => {
-                                                    DagResultKind::Inconclusive(reason)
-                                                }
-                                                Ok(Outcome::InternalFault(fault)) => {
-                                                    DagResultKind::InternalFault(fault)
-                                                }
-                                                Err(error) => DagResultKind::Failed(error),
+                                                }),
+                                            ) {
+                                                Ok(kind) => kind,
+                                                Err(_) => DagResultKind::InternalFault(
+                                                    InternalFault::new(
+                                                        "FL-INV-07",
+                                                        "intra-module DAG worker panicked",
+                                                    ),
+                                                ),
                                             };
                                             if done_tx
                                                 .send(DagResult {
-                                                    order_pos: task.order_pos,
+                                                    order_pos,
                                                     kind,
                                                     bytes: local_bytes,
                                                 })
@@ -8093,13 +8132,23 @@ impl Admitted {
                                             if order_pos >= stop_at {
                                                 continue;
                                             }
-                                            if let Ok(mut guard) = queue_lock.lock() {
-                                                guard.items.push_back(DagTask {
-                                                    order_pos,
-                                                    snapshot: self.clone(),
-                                                });
-                                                in_flight += 1;
-                                                queue_cv.notify_one();
+                                            match queue_lock.lock() {
+                                                Ok(mut guard) => {
+                                                    guard.items.push_back(DagTask {
+                                                        order_pos,
+                                                        snapshot: self.clone(),
+                                                    });
+                                                    in_flight += 1;
+                                                    queue_cv.notify_one();
+                                                }
+                                                Err(_) => {
+                                                    merge_error = Some(
+                                                        OleanCheckError::InternalInvariant {
+                                                            detail: "intra-module DAG queue mutex poisoned",
+                                                        },
+                                                    );
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
@@ -8271,28 +8320,31 @@ impl Admitted {
                             return Err(err);
                         }
                         if let Some((stop_pos, stop_kind)) = earliest_stop {
-                            *checker_bytes = (*checker_bytes)
-                                .max(peak_checker_bytes)
-                                .max(batch_bytes.0.saturating_add(batch_bytes.1));
-                            return match stop_kind {
+                            let converted = match stop_kind {
                                 DagResultKind::Inconclusive(reason) => {
-                                    Ok(Outcome::Inconclusive(reason))
+                                    PendingDagStop::Inconclusive(reason)
                                 }
                                 DagResultKind::InternalFault(fault) => {
-                                    Ok(Outcome::InternalFault(fault))
+                                    PendingDagStop::InternalFault(fault)
                                 }
-                                DagResultKind::Failed(error) => Err(OleanCheckError::Admission(
-                                    EngineAdmissionError::BatchDeclaration {
-                                        index: stop_pos,
-                                        error: Box::new(error),
-                                    },
-                                )),
+                                DagResultKind::Failed(error) => PendingDagStop::Failed(error),
                                 DagResultKind::Accepted { .. } => {
-                                    Err(OleanCheckError::InternalInvariant {
+                                    *checker_bytes = (*checker_bytes)
+                                        .max(peak_checker_bytes)
+                                        .max(batch_bytes.0.saturating_add(batch_bytes.1));
+                                    return Err(OleanCheckError::InternalInvariant {
                                         detail: "accepted declaration recorded as earliest DAG stop",
-                                    })
+                                    });
                                 }
                             };
+                            if stop_pos < global_stop_at {
+                                global_stop_at = stop_pos;
+                                pending_stop = Some((stop_pos, converted));
+                            }
+                            if completed[..global_stop_at].iter().all(|&done| done) {
+                                break;
+                            }
+                            continue;
                         }
                         if spawned_workers > 0 {
                             continue;
@@ -8303,16 +8355,27 @@ impl Admitted {
 
             // Single-unit step: bottleneck declaration, high RSS pressure, or
             // all module-pool threads currently busy on sibling modules.
-            let Some((_, _, std::cmp::Reverse(order_pos))) = ready.pop() else {
-                return Err(OleanCheckError::InternalInvariant {
-                    detail: "dynamic declaration DAG exhausted ready queue before completion",
-                });
+            let order_pos = loop {
+                let Some((_, _, std::cmp::Reverse(pos))) = ready.pop() else {
+                    if pending_stop.is_some() {
+                        break None;
+                    }
+                    return Err(OleanCheckError::InternalInvariant {
+                        detail: "dynamic declaration DAG exhausted ready queue before completion",
+                    });
+                };
+                if !is_trivial_declaration(&plan.units[plan.order[pos]].declaration) {
+                    ready_non_trivial = ready_non_trivial.saturating_sub(1);
+                }
+                if pos < global_stop_at {
+                    break Some(pos);
+                }
+            };
+            let Some(order_pos) = order_pos else {
+                break;
             };
             let unit = &plan.units[plan.order[order_pos]];
             let trivial = is_trivial_declaration(&unit.declaration);
-            if !trivial {
-                ready_non_trivial = ready_non_trivial.saturating_sub(1);
-            }
             let was_empty = self.checker_environment.is_none();
             let prev_retained = batch_bytes.0;
             let helper = if ready.is_empty()
@@ -8349,27 +8412,25 @@ impl Admitted {
             let admitted = match result {
                 Ok(Outcome::Complete(admitted)) => admitted,
                 Ok(Outcome::Inconclusive(reason)) => {
-                    *checker_bytes = (*checker_bytes)
-                        .max(peak_checker_bytes)
-                        .max(batch_bytes.0.saturating_add(batch_bytes.1));
-                    return Ok(Outcome::Inconclusive(reason));
+                    if order_pos < global_stop_at {
+                        global_stop_at = order_pos;
+                        pending_stop = Some((order_pos, PendingDagStop::Inconclusive(reason)));
+                    }
+                    continue;
                 }
                 Ok(Outcome::InternalFault(fault)) => {
-                    *checker_bytes = (*checker_bytes)
-                        .max(peak_checker_bytes)
-                        .max(batch_bytes.0.saturating_add(batch_bytes.1));
-                    return Ok(Outcome::InternalFault(fault));
+                    if order_pos < global_stop_at {
+                        global_stop_at = order_pos;
+                        pending_stop = Some((order_pos, PendingDagStop::InternalFault(fault)));
+                    }
+                    continue;
                 }
                 Err(error) => {
-                    *checker_bytes = (*checker_bytes)
-                        .max(peak_checker_bytes)
-                        .max(batch_bytes.0.saturating_add(batch_bytes.1));
-                    return Err(OleanCheckError::Admission(
-                        EngineAdmissionError::BatchDeclaration {
-                            index: order_pos,
-                            error: Box::new(error),
-                        },
-                    ));
+                    if order_pos < global_stop_at {
+                        global_stop_at = order_pos;
+                        pending_stop = Some((order_pos, PendingDagStop::Failed(error)));
+                    }
+                    continue;
                 }
             };
             if !was_empty {
@@ -8389,7 +8450,7 @@ impl Admitted {
             completed_count += 1;
             for &dep_pos in &plan.order_dependents[order_pos] {
                 remaining_deps[dep_pos] -= 1;
-                if remaining_deps[dep_pos] == 0 {
+                if remaining_deps[dep_pos] == 0 && dep_pos < global_stop_at {
                     ready.push((
                         critical_weight[dep_pos],
                         unit_depth[dep_pos],
@@ -8400,6 +8461,22 @@ impl Admitted {
                     }
                 }
             }
+        }
+
+        if let Some((stop_pos, stop_kind)) = pending_stop {
+            *checker_bytes = (*checker_bytes)
+                .max(peak_checker_bytes)
+                .max(batch_bytes.0.saturating_add(batch_bytes.1));
+            return match stop_kind {
+                PendingDagStop::Inconclusive(reason) => Ok(Outcome::Inconclusive(reason)),
+                PendingDagStop::InternalFault(fault) => Ok(Outcome::InternalFault(fault)),
+                PendingDagStop::Failed(error) => Err(OleanCheckError::Admission(
+                    EngineAdmissionError::BatchDeclaration {
+                        index: stop_pos,
+                        error: Box::new(error),
+                    },
+                )),
+            };
         }
 
         self.options = options.clone();
@@ -9113,12 +9190,16 @@ impl std::hash::Hasher for FastPtrHasher {
 
     #[inline]
     fn write_usize(&mut self, i: usize) {
-        self.0 = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let x = (i as u64)
+            .rotate_right(4)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = x ^ (x >> 32);
     }
 
     #[inline]
     fn write_u64(&mut self, i: u64) {
-        self.0 = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let x = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = x ^ (x >> 32);
     }
 }
 
@@ -9915,35 +9996,43 @@ impl CheckerProjectionCache {
 
 impl Drop for CheckerProjectionCache {
     fn drop(&mut self) {
-        let mut taken = Vec::with_capacity(self.shards.len());
-        let mut total = 0usize;
-        for shard in &mut self.shards {
-            if let Ok(map) = shard.get_mut() {
-                total = total.saturating_add(map.len());
-                if !map.is_empty() {
-                    taken.push(std::mem::take(map));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if std::thread::panicking() {
+                return;
+            }
+            let mut taken = Vec::with_capacity(self.shards.len());
+            let mut total = 0usize;
+            for shard in &mut self.shards {
+                if let Ok(map) = shard.get_mut() {
+                    total = total.saturating_add(map.len());
+                    if !map.is_empty() {
+                        taken.push(std::mem::take(map));
+                    }
                 }
             }
-        }
-        if total < 16_384 || taken.len() < 8 {
-            return;
-        }
-        let workers = 16usize.min(taken.len());
-        let chunk_size = taken.len().div_ceil(workers);
-        let mut iter = taken.into_iter();
-        let mut chunks = Vec::with_capacity(workers);
-        loop {
-            let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
-            if chunk.is_empty() {
-                break;
+            if total < 16_384 || taken.len() < 8 {
+                return;
             }
-            chunks.push(chunk);
-        }
-        std::thread::scope(|scope| {
-            for chunk in chunks {
-                scope.spawn(move || drop(chunk));
+            let workers = 16usize.min(taken.len());
+            let chunk_size = taken.len().div_ceil(workers);
+            let mut iter = taken.into_iter();
+            let mut chunks = Vec::with_capacity(workers);
+            loop {
+                let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                chunks.push(chunk);
             }
-        });
+            std::thread::scope(|scope| {
+                for chunk in chunks {
+                    let _ = std::thread::Builder::new()
+                        .name("fln-proj-drop".to_owned())
+                        .spawn_scoped(scope, move || drop(chunk));
+                }
+            });
+        }
     }
 }
 
@@ -9971,7 +10060,7 @@ fn checker_environment_covering_cached(
     }
     pending.extend(checker_builtin_names().iter().cloned());
     let mut visited = std::collections::HashSet::with_capacity(pending.len());
-    if let (Some(retained), Some(cache)) = (retained, projection_cache) {
+    if let Some(cache) = projection_cache {
         let mut validated_entries = Vec::new();
         let mut covered_bytes = 0_u64;
         while let Some(name) = pending.pop() {
@@ -9982,7 +10071,7 @@ fn checker_environment_covering_cached(
                 continue;
             };
             if let Some(cached) = cache.get_cached(entry.digest()) {
-                if retained.find(cached.validated.name()).is_some() {
+                if retained.is_some_and(|env| env.find(cached.validated.name()).is_some()) {
                     continue;
                 }
                 covered_bytes = covered_bytes.saturating_add(cached.bytes);
@@ -9994,9 +10083,10 @@ fn checker_environment_covering_cached(
                 }
                 continue;
             }
-            if retained
-                .find(&decode_checker_name(&name, limits.decode)?)
-                .is_some()
+            if let Some(env) = retained
+                && env
+                    .find(&decode_checker_name(&name, limits.decode)?)
+                    .is_some()
             {
                 continue;
             }
@@ -10010,7 +10100,12 @@ fn checker_environment_covering_cached(
             }
         }
         if validated_entries.is_empty() {
-            return Ok((retained.clone(), 0));
+            return Ok((
+                retained
+                    .cloned()
+                    .unwrap_or_else(CheckerConstantEnvironment::empty),
+                0,
+            ));
         }
         let added = u64::try_from(validated_entries.len()).unwrap_or(u64::MAX);
         if added > limits.environment.max_constants {
@@ -10019,7 +10114,9 @@ fn checker_environment_covering_cached(
                 limits.environment.max_constants
             ));
         }
-        let mut projected = retained.clone();
+        let mut projected = retained
+            .cloned()
+            .unwrap_or_else(CheckerConstantEnvironment::empty);
         for validated in &validated_entries {
             match projected.extend_validated(validated) {
                 Ok(environment) => projected = environment,
@@ -12851,12 +12948,12 @@ mod tests {
         .expect("first cached projection succeeds");
         let (second, _) = super::checker_environment_covering_cached(
             &admitted.environment,
-            Some(&empty),
+            None,
             &[&root],
             limits.checker,
             Some(&cache),
         )
-        .expect("second cached projection succeeds");
+        .expect("fresh cached projection succeeds");
         assert_eq!(first, uncached);
         assert_eq!(second, uncached);
         let d_wire = super::decode_checker_name(&n("CacheShare.d"), limits.checker.decode)
@@ -12865,7 +12962,7 @@ mod tests {
         let ptr_second = std::ptr::from_ref(second.find(&d_wire).expect("d in second"));
         assert!(
             std::ptr::eq(ptr_first, ptr_second),
-            "cache hits must share the exact Arc<ConstantDeclaration> allocation"
+            "cache hits (including retained = None) must share the exact Arc<ConstantDeclaration> allocation"
         );
     }
 }

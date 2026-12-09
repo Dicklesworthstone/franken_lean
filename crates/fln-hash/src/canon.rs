@@ -1604,14 +1604,17 @@ impl std::hash::Hasher for PtrHasher {
 
     #[inline]
     fn write_usize(&mut self, i: usize) {
-        self.0 = u64::try_from(i)
+        let x = u64::try_from(i)
             .unwrap_or(u64::MAX)
+            .rotate_right(4)
             .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = x ^ (x >> 32);
     }
 
     #[inline]
     fn write_u64(&mut self, i: u64) {
-        self.0 = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let x = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = x ^ (x >> 32);
     }
 }
 

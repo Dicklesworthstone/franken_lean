@@ -1155,67 +1155,72 @@ pub struct ConstantEnvironment {
 
 impl Drop for ConstantEnvironment {
     fn drop(&mut self) {
-        if self.len < 32_768 {
-            return;
-        }
-        let Some(root) = self.constants.take() else {
-            return;
-        };
-        let Some(ConstantNode::Branch { children, .. }) = Arc::into_inner(root) else {
-            return;
-        };
-        let owned = children.into_vec();
-        let unique_children = owned
-            .iter()
-            .filter(|child| Arc::strong_count(child) == 1)
-            .count();
-        if unique_children < 16 || unique_children.saturating_mul(2) < owned.len() {
-            return;
-        }
-        // Sample up to 4 uniquely-owned top-level branch children so incremental
-        // path-copied snapshots never spawn teardown threads.
-        let mut sampled_grandchildren = 0usize;
-        let mut unique_grandchildren = 0usize;
-        let mut sampled_branches = 0usize;
-        for child in &owned {
-            if Arc::strong_count(child) != 1 {
-                continue;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.len < 32_768 || std::thread::panicking() {
+                return;
             }
-            if let ConstantNode::Branch {
-                children: grand, ..
-            } = child.as_ref()
-            {
-                sampled_grandchildren += grand.len();
-                unique_grandchildren +=
-                    grand.iter().filter(|gc| Arc::strong_count(gc) == 1).count();
-                sampled_branches += 1;
-                if sampled_branches >= 4 {
-                    break;
+            let Some(root) = self.constants.take() else {
+                return;
+            };
+            let Some(ConstantNode::Branch { children, .. }) = Arc::into_inner(root) else {
+                return;
+            };
+            let owned = children.into_vec();
+            let unique_children = owned
+                .iter()
+                .filter(|child| Arc::strong_count(child) == 1)
+                .count();
+            if unique_children < 16 || unique_children.saturating_mul(2) < owned.len() {
+                return;
+            }
+            // Sample up to 4 uniquely-owned top-level branch children so incremental
+            // path-copied snapshots never spawn teardown threads.
+            let mut sampled_grandchildren = 0usize;
+            let mut unique_grandchildren = 0usize;
+            let mut sampled_branches = 0usize;
+            for child in &owned {
+                if Arc::strong_count(child) != 1 {
+                    continue;
+                }
+                if let ConstantNode::Branch {
+                    children: grand, ..
+                } = child.as_ref()
+                {
+                    sampled_grandchildren += grand.len();
+                    unique_grandchildren +=
+                        grand.iter().filter(|gc| Arc::strong_count(gc) == 1).count();
+                    sampled_branches += 1;
+                    if sampled_branches >= 4 {
+                        break;
+                    }
                 }
             }
-        }
-        if sampled_branches > 0
-            && (unique_grandchildren < 8
-                || unique_grandchildren.saturating_mul(2) < sampled_grandchildren)
-        {
-            return;
-        }
-        let workers = 16usize.min(owned.len());
-        let chunk_size = owned.len().div_ceil(workers);
-        let mut iter = owned.into_iter();
-        let mut chunks: Vec<Vec<Arc<ConstantNode>>> = Vec::with_capacity(workers);
-        loop {
-            let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
-            if chunk.is_empty() {
-                break;
+            if sampled_branches > 0
+                && (unique_grandchildren < 8
+                    || unique_grandchildren.saturating_mul(2) < sampled_grandchildren)
+            {
+                return;
             }
-            chunks.push(chunk);
-        }
-        std::thread::scope(|scope| {
-            for chunk in chunks {
-                scope.spawn(move || drop(chunk));
+            let workers = 16usize.min(owned.len());
+            let chunk_size = owned.len().div_ceil(workers);
+            let mut iter = owned.into_iter();
+            let mut chunks: Vec<Vec<Arc<ConstantNode>>> = Vec::with_capacity(workers);
+            loop {
+                let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                chunks.push(chunk);
             }
-        });
+            std::thread::scope(|scope| {
+                for chunk in chunks {
+                    let _ = std::thread::Builder::new()
+                        .name("fln-cenv-drop".to_owned())
+                        .spawn_scoped(scope, move || drop(chunk));
+                }
+            });
+        }
     }
 }
 

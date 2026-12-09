@@ -649,7 +649,11 @@ fn check(config: Config) -> Result<MultiplexerOutput> {
 }
 
 fn drop_vec_parallel<T: Send>(items: Vec<T>, max_threads: usize) {
-    if max_threads <= 1 || items.len() < 1_024 {
+    if cfg!(target_arch = "wasm32")
+        || std::thread::panicking()
+        || max_threads <= 1
+        || items.len() < 1_024
+    {
         drop(items);
         return;
     }
@@ -666,7 +670,9 @@ fn drop_vec_parallel<T: Send>(items: Vec<T>, max_threads: usize) {
     }
     std::thread::scope(|scope| {
         for chunk in chunks {
-            scope.spawn(move || drop(chunk));
+            let _ = std::thread::Builder::new()
+                .name("fln-vec-drop".to_owned())
+                .spawn_scoped(scope, move || drop(chunk));
         }
     });
 }
@@ -1068,7 +1074,18 @@ fn parse_dotted_name(text: &str, label: &str) -> Result<Name> {
             "{label} must be nonempty UTF-8 within 16 KiB"
         )));
     }
-    Ok(Name::from_components(text.split('.')))
+    let parts: Vec<&str> = text.split('.').collect();
+    if parts.len() > MAX_NAME_DEPTH {
+        return Err(Failure::usage(format!(
+            "{label} exceeds maximum name depth ({MAX_NAME_DEPTH})"
+        )));
+    }
+    if parts.iter().any(|part| part.is_empty()) {
+        return Err(Failure::usage(format!(
+            "{label} `{text}` contains an empty dot-separated component"
+        )));
+    }
+    Ok(Name::from_components(parts))
 }
 
 fn parse_compare(arguments: Vec<OsString>) -> Result<CompareConfig> {
@@ -1485,7 +1502,12 @@ fn collect_expr_const_refs(expr: &Expr, out: &mut Vec<Name>) {
 fn collect_const_info_refs(info: &ConstantInfo, include_theorem_body: bool, out: &mut Vec<Name>) {
     collect_expr_const_refs(&info.constant_val().type_, out);
     match info {
-        ConstantInfo::Defn(v) => collect_expr_const_refs(&v.value, out),
+        ConstantInfo::Defn(v) => {
+            for peer in &v.all {
+                out.push(peer.clone());
+            }
+            collect_expr_const_refs(&v.value, out);
+        }
         ConstantInfo::Opaque(v) => collect_expr_const_refs(&v.value, out),
         ConstantInfo::Thm(v) => {
             if include_theorem_body {
@@ -1523,7 +1545,10 @@ fn constant_infos_match_definitionally(sol: &ConstantInfo, ch: &ConstantInfo) ->
     match (sol, ch) {
         (ConstantInfo::Axiom(a), ConstantInfo::Axiom(b)) => a.is_unsafe == b.is_unsafe,
         (ConstantInfo::Defn(a), ConstantInfo::Defn(b)) => {
-            a.safety == b.safety && a.hints == b.hints && exprs_alpha_eq(&a.value, &b.value)
+            a.safety == b.safety
+                && a.hints == b.hints
+                && a.all == b.all
+                && exprs_alpha_eq(&a.value, &b.value)
         }
         // Proof irrelevance: a `Thm` referenced inside a statement expression
         // (e.g. a `Fin` or `Subtype` proof obligation) need only match by type;
@@ -1818,38 +1843,99 @@ fn compare_challenge(config: CompareConfig) -> Result<MultiplexerOutput> {
             let decode_limits = limits.decode;
             let max_bytes = config.max_bytes;
             std::thread::scope(|scope| {
-                for _ in 0..worker_count {
-                    scope.spawn(move || {
-                        loop {
-                            let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if idx >= order_ref.len() {
-                                break;
+                let mut spawned = 0_usize;
+                for worker_idx in 0..worker_count {
+                    let worker = std::thread::Builder::new()
+                        .name(format!("fln-challenge-dec-{worker_idx}"))
+                        .stack_size(STACK_BYTES)
+                        .spawn_scoped(scope, move || {
+                            loop {
+                                let idx =
+                                    next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if idx >= order_ref.len() {
+                                    break;
+                                }
+                                let mod_name = &order_ref[idx];
+                                let outcome = match std::panic::catch_unwind(
+                                    std::panic::AssertUnwindSafe(|| {
+                                        capture_single_module(mod_name, search_ref, max_bytes)
+                                            .and_then(|(module, _)| {
+                                                let consts = decode_module_for_challenge(
+                                                    &module,
+                                                    decode_limits,
+                                                )?;
+                                                Ok(consts
+                                                    .into_iter()
+                                                    .filter(|info| {
+                                                        sol_env.find(info.name()).is_some()
+                                                            || target_ref.contains(info.name())
+                                                    })
+                                                    .collect::<Vec<_>>())
+                                            })
+                                    }),
+                                ) {
+                                    Ok(res) => res,
+                                    Err(_) => Err(Failure::new(
+                                        4,
+                                        "internal-fault",
+                                        format!(
+                                            "challenge module decode worker panicked on `{}`",
+                                            mod_name.to_display_string()
+                                        ),
+                                    )),
+                                };
+                                if let Ok(mut guard) = slots_ref[idx].lock() {
+                                    *guard = Some(outcome);
+                                }
                             }
-                            let mod_name = &order_ref[idx];
-                            let outcome = capture_single_module(mod_name, search_ref, max_bytes)
-                                .and_then(|(module, _)| {
-                                    let consts =
-                                        decode_module_for_challenge(&module, decode_limits)?;
-                                    Ok(consts
-                                        .into_iter()
-                                        .filter(|info| {
-                                            sol_env.find(info.name()).is_some()
-                                                || target_ref.contains(info.name())
-                                        })
-                                        .collect::<Vec<_>>())
-                                });
-                            *slots_ref[idx].lock().expect("challenge slot lock") = Some(outcome);
+                        });
+                    if worker.is_ok() {
+                        spawned += 1;
+                    }
+                }
+                if spawned == 0 {
+                    // Synchronous fallback on the already-64-MiB compare-challenge thread
+                    // if OS thread creation fails.
+                    loop {
+                        let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= order_ref.len() {
+                            break;
                         }
-                    });
+                        let mod_name = &order_ref[idx];
+                        let outcome = capture_single_module(mod_name, search_ref, max_bytes)
+                            .and_then(|(module, _)| {
+                                let consts = decode_module_for_challenge(&module, decode_limits)?;
+                                Ok(consts
+                                    .into_iter()
+                                    .filter(|info| {
+                                        sol_env.find(info.name()).is_some()
+                                            || target_ref.contains(info.name())
+                                    })
+                                    .collect::<Vec<_>>())
+                            });
+                        if let Ok(mut guard) = slots_ref[idx].lock() {
+                            *guard = Some(outcome);
+                        }
+                    }
                 }
             });
             for slot in slots {
                 let consts = slot
                     .into_inner()
-                    .expect("challenge slot lock")
-                    .expect("challenge worker populated slot")?;
+                    .map_err(|_| {
+                        Failure::new(4, "internal-fault", "challenge decode slot mutex poisoned")
+                    })?
+                    .ok_or_else(|| {
+                        Failure::new(
+                            4,
+                            "internal-fault",
+                            "challenge decode worker exited without populating slot",
+                        )
+                    })??;
                 for info in consts {
-                    challenge_only_consts.insert(info.name().clone(), info);
+                    challenge_only_consts
+                        .entry(info.name().clone())
+                        .or_insert(info);
                 }
             }
         }
@@ -1991,6 +2077,16 @@ fn compare_challenge(config: CompareConfig) -> Result<MultiplexerOutput> {
                     1,
                     "statement-mismatch",
                     format!("solution declaration `{label}` is not a checked Theorem"),
+                ));
+            }
+        }
+        for def_name in &config.definition_names {
+            let label = def_name.to_display_string();
+            if sol_env.find(def_name).is_none() {
+                return Err(Failure::new(
+                    1,
+                    "definition-mismatch",
+                    format!("solution closure does not declare definition `{label}`"),
                 ));
             }
         }
