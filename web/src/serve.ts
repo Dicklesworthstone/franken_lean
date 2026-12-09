@@ -13,6 +13,13 @@ function find(pathname: string) {
   if (existsSync(join(file, "index.html"))) return join(file, "index.html");
 }
 
+// The same cross-origin isolation headers worker.js sends, so the engine runs here as it does live.
+const isolation = {
+  "cross-origin-opener-policy": "same-origin",
+  "cross-origin-embedder-policy": "require-corp",
+  "cross-origin-resource-policy": "cross-origin",
+};
+
 const server = Bun.serve({
   port,
   hostname: "127.0.0.1",
@@ -22,8 +29,8 @@ const server = Bun.serve({
     if (!pathname.endsWith("/") && !pathname.includes(".") && existsSync(join(out, pathname, "index.html")))
       return Response.redirect(`${pathname}/`, 307);
     const file = find(pathname);
-    if (file) return new Response(Bun.file(file), { headers: { "cache-control": "no-store" } });
-    return new Response(Bun.file(join(out, "404.html")), { status: 404, headers: { "content-type": "text/html; charset=utf-8" } });
+    if (file) return new Response(Bun.file(file), { headers: { "cache-control": "no-store", ...isolation } });
+    return new Response(Bun.file(join(out, "404.html")), { status: 404, headers: { "content-type": "text/html; charset=utf-8", ...isolation } });
   },
 });
 console.log(`Serving ${out} at http://${server.hostname}:${server.port}/`);

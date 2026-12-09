@@ -1,7 +1,8 @@
 {
   // The static build in `dist/` (`bun run build`), served as Workers static
-  // assets at frankenlean.com. worker.js runs first and sends www. to the
-  // apex; everything else goes straight to the assets.
+  // assets at frankenlean.com. worker.js runs first: it sends www. to the
+  // apex and adds the cross-origin isolation headers the in-browser engine
+  // needs to every asset it returns.
   "name": "frankenlean",
   "main": "worker.js",
   "compatibility_date": "2026-11-01",

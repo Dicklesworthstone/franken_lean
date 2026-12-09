@@ -40,14 +40,15 @@ export const title = (s: string) => escape(s).replace(/\*(.+?)\*/g, '<em class="
 /** Inline copy: `code`, **bold** and [links](url). The text is ours, and is escaped all the same. */
 export const copy = (s: string) =>
   escape(s)
-    .replace(/`(.+?)`/g, "<code>$1</code>")
+    // A short code span such as `--permitted-axiom NAME` stays on one line instead of breaking at its hyphens.
+    .replace(/`(.+?)`/g, (_, c: string) => `<code${c.length <= 28 ? ' class="nw"' : ""}>${c}</code>`)
     .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
     .replace(/\[(.+?)\]\((.+?)\)/g, (_, text: string, to: string) => {
       const external = /^https?:/.test(to);
       return `<a class="txt" href="${to}"${external ? ' rel="noopener"' : ""}>${text}</a>`;
     })
     // Dates in running text never break at a hyphen. Code and tags are left exactly as written.
-    .replace(/<code>.*?<\/code>|<[^>]+>|\b(\d{4})-(\d{2})-(\d{2})\b/g, (m, y?: string, mo?: string, d?: string) =>
+    .replace(/<code[^>]*>.*?<\/code>|<[^>]+>|\b(\d{4})-(\d{2})-(\d{2})\b/g, (m, y?: string, mo?: string, d?: string) =>
       y ? `${y}‑${mo}‑${d}` : m,
     );
 

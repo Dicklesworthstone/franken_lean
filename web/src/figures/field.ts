@@ -125,7 +125,7 @@ export default function field(root: HTMLElement) {
   const ctx = canvas.getContext("2d")!;
   const cache = new Map<string, Promise<Dataset>>();
   let data: Dataset | undefined;
-  let which = "corpus";
+  let which = "";
   let cell = 4;
   let shown = 0; // how many modules, in recorded order, have their verdict drawn
   let frame = 0;
@@ -191,14 +191,15 @@ export default function field(root: HTMLElement) {
   }
 
   // The counts climb with the replay and finish at the receipt's own numbers.
+  // No run is chosen until the figure first scrolls into view, so there may be no box yet.
   const tallies = () => {
-    const box = root.querySelector<HTMLElement>(`[data-tally="${which}"]`)!;
-    const dd = [...box.querySelectorAll<HTMLElement>("dd")];
+    const box = which ? root.querySelector<HTMLElement>(`[data-tally="${which}"]`) : null;
+    const dd = box ? [...box.querySelectorAll<HTMLElement>("dd")] : [];
     return { box, dd, finals: dd.map((d) => d.textContent ?? "") };
   };
   let tallyState = tallies();
   function counts(k: number) {
-    if (!data) return;
+    if (!data || !tallyState.box) return;
     const by = new Map<string, number>();
     let decls = 0;
     for (const m of data.byRecord.slice(0, k)) {
@@ -338,7 +339,11 @@ export default function field(root: HTMLElement) {
     }, 120);
   }).observe(stage);
 
-  const start = wireSeg(root, "field", (v) => void show(v));
+  // One run, or a choice of runs: the figure offers whichever runs the page gives it data for.
+  const choice = root.querySelector("[data-seg=\"field\"]");
+  const runs = ["stdlib", "corpus"].filter((r) => root.dataset[r]);
+  if (!runs.length) throw new Error("The module map has no run to draw.");
+  const start = choice ? wireSeg(root, "field", (v) => void show(v)) : runs[0]!;
   root.querySelector("[data-replay]")!.addEventListener("click", () => {
     pinned = undefined;
     hide();
@@ -358,5 +363,5 @@ export default function field(root: HTMLElement) {
   );
   watch.observe(stage);
   // Warm the other run's data once the first is drawn.
-  setTimeout(() => void get(start === "corpus" ? "stdlib" : "corpus").catch(() => {}), 4000);
+  for (const other of runs.filter((r) => r !== start)) setTimeout(() => void get(other).catch(() => {}), 4000);
 }

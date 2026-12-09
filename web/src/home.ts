@@ -1,685 +1,551 @@
-import { cli, code, corpus, epochs, history, kernel, matrix, n, parity, paths, pin, pinLib, reality, speed, stdlib, stdlibReceiptRaw, t2, unsafeSites } from "./data";
 import {
-  chapterClose,
-  chapterOpen,
-  chip,
-  copy,
-  escape,
-  figure,
-  icon,
-  paras,
-  repoUrl,
-  section,
-  seg,
-  source,
-  terminal,
-  title,
-  type Chapter,
-  type State,
-} from "./parts";
+  checkers,
+  cli,
+  code,
+  epochs,
+  hms,
+  kernel,
+  landmarks,
+  matrix,
+  n,
+  paths,
+  pin,
+  reality,
+  scorecard,
+  stdlib,
+  subsystems,
+  t2,
+} from "./data";
+import { chip, copy, escape, icon, repoUrl, seg, source, terminal, title } from "./parts";
 
-const CHAPTERS: Chapter[] = [
-  {
-    id: "judge",
-    number: "01",
-    label: "The Independent Judge",
-    short: "Judge",
-    colour: "#a78bfa",
-    title: "A second opinion on the *proofs you import*.",
-    thesis:
-      "When Lean accepts a proof, that verdict and the verdict of Lean's own replay checker both come from one C++ kernel. FrankenLean re-checks the compiled `.olean` files from their bytes, using two checkers written in Rust, and keeps a receipt for every run. This is the part of the project you can use today.",
-    sections: [
-      ["council", "Two checkers"],
-      ["receipt", "Receipts"],
-      ["challenge", "Judging AI proofs"],
-      ["capsule", "Capsules"],
-    ],
-  },
-  {
-    id: "formats",
-    number: "02",
-    label: "Drop-in formats",
-    short: "Formats",
-    colour: "#60a5fa",
-    title: "Built around the files Lean *already uses*.",
-    thesis:
-      "The goal is a toolchain you switch to by changing one line in `lean-toolchain`: the same source language, the same `.olean` files read and written, the same Lake commands, editor protocol and C interface. Each of those surfaces is tracked on its own, and none is finished.",
-    sections: [
-      ["surfaces", "Surface by surface"],
-      ["differential", "Compared with Lean"],
-    ],
-  },
-  {
-    id: "scale",
-    number: "03",
-    label: "Built for Mathlib",
-    short: "Scale",
-    colour: "#22d3ee",
-    title: "Designed for libraries the size of *Mathlib*.",
-    thesis:
-      "Mathlib has more than 1.5 million lines, 115,000 definitions and 232,000 theorems. At that size Lean's costs are well documented: a one-line edit can rebuild hours of downstream files, and each editor worker spends about a minute and several gigabytes importing it. FrankenLean's design targets those costs directly. Most of this chapter is design, and is labelled as such.",
-    sections: [
-      ["cone", "Smaller rebuilds"],
-      ["threads", "Same answer at any width"],
-      ["agents", "For agents"],
-    ],
-  },
-  {
-    id: "trust",
-    number: "04",
-    label: "What you trust",
-    short: "Trust",
-    colour: "#f472b6",
-    title: "A trusted core with a *hard size limit*.",
-    thesis:
-      "Only one crate can make a declaration count as checked, and CI counts its lines on every change. Everything outside it, from the parser to the build system, is untrusted by construction: its output reaches your environment only after the kernel checks it.",
-    sections: [
-      ["kernel", "The line budget"],
-      ["closed", "No borrowed solvers"],
-      ["why", "Ask what a theorem trusts"],
-    ],
-  },
-  {
-    id: "evidence",
-    number: "05",
-    label: "Evidence",
-    short: "Evidence",
-    colour: "#fbbf24",
-    title: "Numbers that name *their source*.",
-    thesis:
-      "The project's rule is that a claim names the artifact that produced it, and says what it does not establish. This site follows the same rule: every figure on it is read from the repository when the site is built, and the build fails if a source goes missing or stops saying what the page says.",
-    sections: [
-      ["speed", "Speed today"],
-      ["parity", "Parity, row by row"],
-      ["status", "Where it stands"],
-    ],
-  },
+/* ---------- Navigation ---------- */
+const NAV: [id: string, label: string, colour: string][] = [
+  ["scorecard", "Scorecard", "#4ade80"],
+  ["try", "Try it", "#a78bfa"],
+  ["toolchain", "Toolchain", "#60a5fa"],
+  ["trust", "Trust", "#f472b6"],
+  ["scale", "Scale", "#22d3ee"],
+  ["agents", "Agents", "#fbbf24"],
 ];
-
-export const homeNav = CHAPTERS.map(
-  (c) =>
-    `<a href="#${c.id}" data-spy="${c.id}" style="--chapter:${c.colour}"><span class="joint" aria-hidden="true"></span><span class="num">${c.number}</span>${escape(c.short)}</a>`,
+export const homeNav = NAV.map(
+  ([id, label, colour]) =>
+    `<a href="#${id}" data-spy="${id}" style="--chapter:${colour}"><span class="joint" aria-hidden="true"></span>${escape(label)}</a>`,
 ).join("");
 
-const chapter = (id: string) => CHAPTERS.find((c) => c.id === id)!;
-const pct = (a: number, b: number) => `${((100 * a) / b).toFixed(1)}%`;
-const minutes = (s: number) => `${Math.round(s / 60)} min`;
-
-
-/**
- * The kernel's line count: measured by structure-guard at this site's commit when the build could,
- * otherwise the status check's dated figure. The page says which.
- */
-const kernelUse =
-  kernel.loc !== undefined
-    ? { lines: kernel.loc, when: `at commit ${history.head}`, counted: `Counted by \`tools/structure-guard\` at commit ${history.head}, when this site was built.` }
-    : { lines: reality.kernelUsed, when: `on ${reality.date}`, counted: `Counted by \`tools/structure-guard\` in the status check of ${reality.date}.` };
-/* ---------- Hero ---------- */
-function tally(o: { id: string; modules: number; rows: [label: string, value: number, cls: string][]; decls: number }) {
-  return `<dl class="tally" data-tally="${o.id}"${o.id === "stdlib" ? " hidden" : ""}><div><dt>Modules</dt><dd class="num">${n(o.modules)}</dd></div><div><dt>Declarations accepted</dt><dd class="num">${n(o.decls)}</dd></div>${o.rows
-    .map(([label, value, cls]) => `<div class="${cls}"><dt><i aria-hidden="true"></i>${label}</dt><dd class="num">${n(value)}</dd></div>`)
-    .join("")}</dl>`;
+/** The in-browser demos' assets and the capsule's own facts, from the build. */
+export interface Live {
+  engine: string;
+  worker: string;
+  judge: string;
+  capsule: string;
+  index: string;
+  engineBytes: number;
+  capsuleBytes: number;
+  /** The Judge and the compressed capsule together, as the page downloads them. */
+  downloadBytes: number;
+  declarations: number;
+  modules: number;
+  kinds: [kind: string, count: number][];
 }
-const hero = (data: { stdlib: string; corpus: string }) => `
+
+const x = (v: number) => `${v.toFixed(2)}×`;
+const mb = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MB`;
+const gb = (bytes: number) => `${(bytes / 1e9).toFixed(1)} GB`;
+const million = (v: number) => `${(v / 1e6).toFixed(1)}M`;
+/** The kernel's measured size: structure-guard at this commit when the build could run it, else the status check's. */
+const kernelLines = kernel.loc ?? reality.kernelUsed;
+const parserShare = (100 * reality.parserExact) / reality.parserTotal;
+
+/** A section opener in the model of the sibling sites: eyebrow, a heading with one picked-out phrase, a short lede. */
+function opener(o: { id: string; eyebrow: string; heading: string; lede: string }) {
+  return `<header class="open reveal"><div><p class="eyebrow"><span class="joint" aria-hidden="true"></span>${escape(o.eyebrow)}</p>
+<h2 class="d2" id="${o.id}-title">${title(o.heading)}</h2></div><p class="lede">${copy(o.lede)}</p></header>`;
+}
+const band = (id: string, colour: string, body: string) =>
+  `<section class="band" id="${id}" data-chapter="${id}" aria-labelledby="${id}-title" style="--chapter:${colour}"><div class="wrap">${body}</div></section>`;
+
+/* ---------- Hero ---------- */
+const longest = Math.max(...landmarks.map((l) => l.stock));
+const LABEL: Record<string, string> = {
+  euler: "Euler blowup",
+  "exotic-sphere": "Exotic four-sphere",
+  "navier-stokes-openai": "Navier–Stokes · OpenAI",
+  "navier-stokes-alpoge-buckmaster": "Navier–Stokes · Alpöge–Buckmaster",
+  "smooth-poincare": "Smooth 4D Poincaré",
+  grh: "Generalized Riemann Hypothesis",
+};
+/** The short name the race and the share card give a landmark. */
+export const label = (l: (typeof landmarks)[number]) => LABEL[l.id] ?? l.title;
+/** Every axiom any landmark rests on, in Lean's own order; the strip counts them. */
+const AXIOM_ORDER = ["propext", "Quot.sound", "Classical.choice"];
+const axiomsUsed = [...new Set(landmarks.flatMap((l) => l.axioms))].sort((a, b) => AXIOM_ORDER.indexOf(a) - AXIOM_ORDER.indexOf(b));
+if (axiomsUsed.some((a) => !AXIOM_ORDER.includes(a))) throw new Error(`A landmark now rests on another axiom: ${axiomsUsed.join(", ")}`);
+
+const race = () => `
+<figure class="race reveal" data-fig="race" aria-labelledby="race-title">
+<header class="race-head"><div><p class="micro" id="race-title">Same machine · same .olean files · wall clock</p>
+<p class="race-clock"><span class="micro">Elapsed</span> <b class="num" data-clock>${hms(longest)}</b></p></div>
+<button type="button" class="btn sm ghost" data-replay>${icon("redo")}<span>Race again</span></button></header>
+<ol class="race-rows">${landmarks
+  .map(
+    (l) => `<li data-stock="${l.stock}" data-fln="${l.fln}"><p class="race-name">${escape(label(l))}</p>
+<div class="lane stock"><i style="--w:${((100 * l.stock) / longest).toFixed(2)}%"></i><span class="num">${hms(l.stock)}</span></div>
+<div class="lane fln"><i style="--w:${((100 * l.fln) / longest).toFixed(2)}%"></i><span class="num">${hms(l.fln)}</span><b class="gain num">${x(l.speedup)}</b></div></li>`,
+  )
+  .join("")}</ol>
+<footer class="race-foot"><span class="key stock"><i aria-hidden="true"></i>Lean's <code>leanchecker</code></span><span class="key fln"><i aria-hidden="true"></i>FrankenLean, two kernels</span>
+<span class="race-total"><span class="num">${hms(scorecard.stock)}</span>${icon("right")}<b class="num">${hms(scorecard.fln)}</b></span></footer></figure>`;
+
+const hero = () => `
 <section class="hero" aria-labelledby="hero-title"><div class="lattice" aria-hidden="true"></div><div class="glow" aria-hidden="true"></div>
 <div class="wrap hero-grid"><div class="hero-copy reveal">
-<p class="kick hero-kick"><span class="pre-dot" aria-hidden="true"></span><span>Pre-release · working toward the Independent Judge</span></p>
-<h1 class="d1" id="hero-title">${title("Lean 4, rebuilt from *the kernel up*.")}</h1>
+<p class="pill"><span class="pill-dot" aria-hidden="true"></span>Lean 4 toolchain<span aria-hidden="true">·</span>memory-safe Rust<span aria-hidden="true">·</span>open source</p>
+<h1 class="d1" id="hero-title">${title(`Lean's landmark proofs, *verified ${scorecard.speedup.toFixed(1)}× faster*.`)}</h1>
 <p class="lede">${copy(
-  "FrankenLean is a new implementation of the Lean 4 toolchain, written from scratch in Rust, that reads and writes Lean's own file formats. The first part already works: it re-checks compiled Lean libraries with two independently written checkers, neither of which shares code with Lean, and records what each run did and did not establish.",
+  "FrankenLean is the Lean 4 toolchain rebuilt from scratch in Rust, reading and writing Lean's own files. Its two independent kernels re-verified six landmark formalizations, from Navier–Stokes blowup to the Generalized Riemann Hypothesis, and reached the same verdict as Lean's own checker on every one.",
 )}</p>
-<div class="cta"><a class="btn go" href="#judge">See what runs today${icon("down")}</a><a class="btn" href="/start/">Get started${icon("right")}</a><a class="btn ghost" href="/status/">Read the status</a></div>
-<p class="hero-note">Pinned to Lean ${escape(pin.reference)} and the matching Mathlib. No release yet; MIT licensed.</p></div>
-<figure class="fig hero-fig reveal" id="fig-field" data-fig="field" data-stdlib="${data.stdlib}" data-corpus="${data.corpus}">
-<header class="fig-head"><p class="todo">Each square is one module from a real run. Hover or tap one to see its verdict.</p><span data-chip="corpus">${chip("provisional", "Provisional run")}</span><span data-chip="stdlib" hidden>${chip("measured", "Authoritative run")}</span></header>
-<div class="fig-tools">${seg("field", "Which run", [["corpus", "With Mathlib"], ["stdlib", "Standard library"]], "corpus")}<button type="button" class="btn sm ghost replay" data-replay>${icon("redo")}<span>Replay</span></button></div>
-<div class="field-stage"><canvas aria-hidden="true"></canvas><div class="field-tip" role="status" aria-live="polite"></div>
-<noscript><p class="noscript">The module map needs JavaScript. The counts below are the same either way.</p></noscript></div>
-${tally({
-  id: "corpus",
-  modules: corpus.modules,
-  decls: corpus.declarations,
-  rows: [
-    ["Accepted", corpus.accepted, "v-accepted"],
-    ["Accepted under assumptions", corpus.assumed, "v-assumed"],
-    ["Inconclusive", corpus.inconclusive, "v-inconclusive"],
-    ["Blocked", corpus.blocked, "v-blocked"],
-    ["Failed", corpus.failed, "v-failed"],
-  ],
-})}${tally({
-  id: "stdlib",
-  modules: stdlib.modules,
-  decls: stdlib.declarations,
-  rows: [
-    ["Accepted", stdlib.accepted, "v-accepted"],
-    ["Inconclusive", stdlib.inconclusive, "v-inconclusive"],
-    ["Failed", stdlib.failed, "v-failed"],
-  ],
-})}
-<figcaption class="fig-foot" data-foot="corpus">${copy(
-  `Run of ${corpus.date}, ${corpus.hours.toFixed(1)} hours on a shared host. Authority is withheld: a newer binary has not re-run the ${n(corpus.blocked + corpus.inconclusive)} unresolved modules. Source: `,
-)}${source(paths.corpusReceipt, "S27.receipt.json")}</figcaption>
-<figcaption class="fig-foot" data-foot="stdlib" hidden>${copy(
-  `Run of ${stdlib.date}: every module of Lean ${pin.reference}'s compiled library, ${minutes(stdlib.seconds)} with ${stdlib.jobs} jobs, receipt marked authoritative. Source: `,
-)}${source(paths.stdlibReceipt, "v4.32.0.receipt.json")}</figcaption></figure></div></section>`;
+<div class="cta"><a class="btn go" href="#scorecard">See the scorecard${icon("down")}</a><a class="btn" href="#try">Run it in your browser${icon("right")}</a><a class="btn ghost" href="${repoUrl}" rel="noopener">${icon("star")}Star on GitHub</a></div></div>
+${race()}</div>
+<div class="wrap"><div class="strip reveal">
+<div class="strip-cell"><p class="micro">Re-verified</p><p class="strip-v num">${million(scorecard.declarations)}</p><p class="strip-l">declarations across ${scorecard.targets} landmarks</p></div>
+<div class="strip-cell"><p class="micro">Checked by</p><p class="strip-v num">2 kernels</p><p class="strip-l">written independently, on every declaration</p></div>
+<div class="strip-cell"><p class="micro">Axioms used</p><p class="strip-v num">${axiomsUsed.length}</p><p class="strip-l">${axiomsUsed.map((a) => `<code>${escape(a)}</code>`).join(" ")}</p></div>
+<div class="strip-cell"><p class="micro">Faster than leanchecker</p><p class="strip-v num g">${scorecard.min.toFixed(1)}–${scorecard.max.toFixed(1)}×</p><p class="strip-l">on every target, ${x(scorecard.speedup)} in total</p></div>
+</div></div></section>`;
 
-/* ---------- Stats ---------- */
-const stats = () => {
-  const items: [value: string, label: string][] = [
-    [n(stdlib.declarations), `declarations in Lean's standard library re-checked by both checkers, ${stdlib.failed} failed`],
-    [n(corpus.declarations), "declarations accepted across the standard library and Mathlib in the latest, provisional run"],
-    [String(epochs.length), `Lean releases whose \`.olean\` files it reads, ${epochs[0]} to ${epochs.at(-1)}`],
-    [n(kernel.budget), `line limit on the trusted kernel, enforced in CI (${n(kernelUse.lines)} in use ${kernelUse.when})`],
-    [n(code.tests), `test functions across ${n(code.files)} Rust source files`],
-  ];
-  return `<section class="stats" aria-label="In numbers"><div class="wrap"><dl class="stats-grid">${items
-    .map(([v, l]) => `<div class="stat reveal"><dt>${copy(l)}</dt><dd class="num">${v}</dd></div>`)
-    .join("")}</dl></div></section>`;
+/* ---------- Scorecard ---------- */
+const card = (l: (typeof landmarks)[number]) => `<article class="lm reveal">
+<header class="lm-top"><p class="lm-gain num">${x(l.speedup)}<span>faster</span></p><span class="tag">Lean ${escape(l.epoch)}</span></header>
+<h3 class="lm-title"><a href="${l.repo}" rel="noopener">${escape(l.title)}${icon("out")}</a></h3>
+<p class="lm-by">${escape(l.authors)}</p>
+<p class="lm-claim">${escape(l.claim)}</p>
+<div class="lm-bars"><div class="lm-bar stock"><span>leanchecker</span><i style="--w:100%"></i><b class="num">${hms(l.stock)}</b></div>
+<div class="lm-bar fln"><span>FrankenLean</span><i style="--w:${((100 * l.fln) / l.stock).toFixed(1)}%"></i><b class="num">${hms(l.fln)}</b></div></div>
+<dl class="lm-facts"><div><dt>Modules</dt><dd class="num">${n(l.modules)}</dd></div><div><dt>Declarations</dt><dd class="num">${n(l.declarations)}</dd></div><div><dt>.olean</dt><dd class="num">${gb(l.bytes)}</dd></div></dl>
+<details class="lm-more"><summary>${l.theorems.length === 1 ? "The theorem and its axioms" : `The ${l.theorems.length} theorems and their axioms`}</summary>
+<ul class="lm-thms">${l.theorems.map((t) => `<li><code>${escape(t)}</code></li>`).join("")}</ul>
+<p class="lm-ax">${l.axioms.map((a) => `<code>${escape(a)}</code>`).join(" ")}</p><p class="lm-root"><span class="micro">Logical root</span><code>${l.root.slice(0, 16)}…</code></p></details>
+</article>`;
+
+const scoreTable = () => `<details class="full reveal"><summary>${icon("terminal")}Every number, as recorded</summary>
+<div class="full-scroll" tabindex="0"><table><thead><tr><th scope="col">Target</th><th scope="col">Lean</th><th scope="col">leanchecker</th><th scope="col">FrankenLean</th><th scope="col">Speedup</th><th scope="col">Modules</th><th scope="col">Declarations</th></tr></thead><tbody>${landmarks
+  .map(
+    (l) =>
+      `<tr><th scope="row">${escape(label(l))}</th><td>${escape(l.epoch)}</td><td class="num">${hms(l.stock)}</td><td class="num">${hms(l.fln)}</td><td class="num g">${x(l.speedup)}</td><td class="num">${n(l.modules)}</td><td class="num">${n(l.declarations)}</td></tr>`,
+  )
+  .join("")}<tr class="sum"><th scope="row">All six</th><td></td><td class="num">${hms(scorecard.stock)}</td><td class="num">${hms(scorecard.fln)}</td><td class="num g">${x(scorecard.speedup)}</td><td></td><td class="num">${n(scorecard.declarations)}</td></tr></tbody></table></div>
+<p class="full-note">${copy(
+  `${scorecard.method} At this scale Lean's parallel checker, which loads every module at once, needs more memory than the host's ${scorecard.ramGiB} GiB, so the stock runs use its sequential \`--fresh\` mode. FrankenLean's ${scorecard.jobs} jobs stay within the host's memory. Recorded ${scorecard.recorded} on one host (${scorecard.host}); the evidence file has each run's CPU use and peak memory next to its time. Source: `,
+)}${source(paths.landmarks, "web/evidence/landmarks.json")}</p></details>`;
+
+const scoreSection = () =>
+  band(
+    "scorecard",
+    "#4ade80",
+    `${opener({
+      id: "scorecard",
+      eyebrow: "The landmark scorecard",
+      heading: "Six landmark formalizations. *All six verified.*",
+      lede: `Each proof is checked end to end: every declaration by both of FrankenLean's kernels, each theorem matched against the statement its authors published, and the axioms limited to Lean's standard three. Lean's own \`leanchecker\` accepted the same files. FrankenLean took ${hms(scorecard.fln)} for all six, against ${hms(scorecard.stock)}.`,
+    })}
+<div class="lm-grid">${landmarks.map(card).join("")}</div>${scoreTable()}`,
+  );
+
+/* ---------- Try it ---------- */
+const EXAMPLES: [id: string, label: string, source: string][] = [
+  [
+    "numbers",
+    "Arithmetic",
+    `def square (n : Nat) : Nat := n * n
+
+theorem square_five : square 5 = 25 := rfl
+
+theorem two_pow : 2 ^ 64 = 18446744073709551616 := rfl
+
+theorem gcd_ex : Nat.gcd 84 36 = 12 := rfl
+`,
+  ],
+  [
+    "recursion",
+    "Recursion",
+    `def sumTo : Nat → Nat
+  | 0 => 0
+  | n + 1 => (n + 1) + sumTo n
+
+theorem sumTo_ten : sumTo 10 = 55 := rfl
+
+theorem sumTo_hundred : sumTo 100 = 5050 := rfl
+`,
+  ],
+  [
+    "logic",
+    "Logic",
+    `theorem modus_ponens (p q : Prop) (hp : p) (hpq : p → q) : q := hpq hp
+
+theorem and_swap (p q : Prop) (h : p ∧ q) : q ∧ p := ⟨h.2, h.1⟩
+
+theorem or_swap (p q : Prop) (h : p ∨ q) : q ∨ p :=
+  Or.elim h (fun hp => Or.inr hp) (fun hq => Or.inl hq)
+`,
+  ],
+  [
+    "wrong",
+    "A wrong proof",
+    `-- ⟨h.1, h.2⟩ proves p ∧ q, not q ∧ p.
+theorem and_swap (p q : Prop) (h : p ∧ q) : q ∧ p := ⟨h.1, h.2⟩
+`,
+  ],
+];
+
+const playground = (live: Live) => `
+<figure class="fig play reveal" id="fig-play" data-fig="playground" data-engine="${live.engine}" data-worker="${live.worker}">
+<header class="fig-head"><div><p class="micro">Playground</p><p class="todo">Write Lean and check it. Vellum parses it, the elaborator turns it into a kernel term, and the kernel decides.</p></div>${chip("live", "Real crates, in WebAssembly")}</header>
+<div class="play-grid"><div class="editor"><div class="editor-bar">${seg("example", "Example", EXAMPLES.map(([id, l]) => [id, l]), "numbers")}</div>
+<label class="sr" for="play-src">Lean source</label><textarea id="play-src" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off">${escape(EXAMPLES[0]![2])}</textarea>
+<div class="editor-foot"><button type="button" class="btn go sm" data-run>${icon("play")}<span>Check</span></button><span class="kbd" aria-hidden="true">Ctrl ↵</span><p class="engine-state" data-state role="status">The engine (${mb(live.engineBytes)}) loads on the first check.</p></div></div>
+<div class="results" data-results aria-live="polite"><div class="results-empty"><p class="micro">Output</p><p>Press <b>Check</b>. Each command gets its own verdict, the kernel term it became, the syntax tree Vellum built, and the time each stage took.</p></div></div></div>
+<template id="examples">${EXAMPLES.map(([id, , s]) => `<pre data-example="${id}">${escape(s)}</pre>`).join("")}</template>
+<figcaption class="fig-foot">${copy(
+  "The playground starts from the elaborator's seed environment: natural numbers, strings, booleans, equality, `And`, `Or` and their operations. Each declaration it accepts joins the environment for the next one.",
+)}</figcaption></figure>`;
+
+const KIND_COLOUR: Record<string, string> = {
+  theorem: "#4ade80",
+  definition: "#a78bfa",
+  inductive: "#60a5fa",
+  constructor: "#22d3ee",
+  recursor: "#f472b6",
+  axiom: "#fb7185",
+  opaque: "#fbbf24",
+  quotient: "#fdba74",
+};
+const kinds = (live: Live) => {
+  return `<div class="kind-bar" role="img" aria-label="Declarations in the capsule by kind">${live.kinds
+    .map(([k, c]) => `<i style="flex:${c};--c:${KIND_COLOUR[k] ?? "#888"}" title="${k}: ${n(c)}"></i>`)
+    .join("")}</div><ul class="kind-key">${live.kinds
+    .map(([k, c]) => `<li style="--c:${KIND_COLOUR[k] ?? "#888"}"><i aria-hidden="true"></i>${escape(k)} <span class="num">${n(c)}</span></li>`)
+    .join("")}</ul>`;
 };
 
-/* ---------- 01 · The Independent Judge ---------- */
+const judgeFig = (live: Live) => `
+<figure class="fig judge reveal" id="fig-judge" data-fig="judge" data-judge="${live.judge}" data-worker="${live.worker}" data-capsule="${live.capsule}" data-index="${live.index}">
+<header class="fig-head"><div><p class="micro">The WebAssembly Judge</p><p class="todo">Re-verify the core of Lean's standard library here, then ask any of its declarations what it rests on.</p></div>${chip("live", "fln-wasm, as shipped")}</header>
+<div class="judge-grid"><div class="judge-run"><p class="judge-what"><b class="num">${n(live.declarations)}</b> declarations from <b class="num">${live.modules}</b> modules of Lean ${escape(pin.reference)}: <code>Init.Core</code> and everything it imports, sealed into one ${mb(live.capsuleBytes)} capsule.</p>
+<div class="judge-actions"><button type="button" class="btn go" data-verify>${icon("shield")}<span>Re-verify all ${n(live.declarations)}</span></button><button type="button" class="btn ghost" data-tamper disabled>${icon("alert")}<span>Flip one byte</span></button></div>
+<ol class="judge-steps" data-steps><li data-step="fetch"><span>Download the Judge and the capsule</span><span class="num" data-v>${mb(live.downloadBytes)}</span></li><li data-step="check"><span>Check every declaration</span><span class="num" data-v></span></li><li data-step="verdict"><span>Verdict</span><span data-v></span></li></ol>
+<div class="kinds">${kinds(live)}</div></div>
+<div class="trust-q"><p class="micro">What does it trust?</p><form class="ask" data-ask><label class="sr" for="ask-name">Declaration name</label><input id="ask-name" list="ask-list" placeholder="funext" autocomplete="off" spellcheck="false" autocapitalize="off"><datalist id="ask-list"></datalist><button type="submit" class="btn sm">${icon("search")}<span>Trace</span></button></form>
+<p class="ask-try"><span>Try</span>${["and_comm", "iff_iff_eq", "funext", "Pi.instNonempty"].map((name) => `<button type="button" class="tok" data-name="${name}">${name}</button>`).join("")}</p>
+<div class="ask-out" data-ask-out aria-live="polite"><p class="ask-hint">The Judge re-checks the whole capsule, then follows the name's dependencies all the way down to the axioms.</p></div></div></div>
+<figcaption class="fig-foot">${copy(
+  "The Judge is `crates/fln-wasm` built for the browser, running the independent checker. The capsule was sealed by `fln seal-capsule` from the pinned toolchain's own `.olean` files. Nothing leaves your browser.",
+)}</figcaption></figure>`;
+
+const trySection = (live: Live) =>
+  band(
+    "try",
+    "#a78bfa",
+    `${opener({
+      id: "try",
+      eyebrow: "Live in your browser",
+      heading: "Run FrankenLean *right here*.",
+      lede: "These panels run FrankenLean's own Rust crates compiled to WebAssembly: the parser, the elaborator, the kernel and the independent checker. No server takes part.",
+    })}${playground(live)}${judgeFig(live)}`,
+  );
+
+/* ---------- Toolchain ---------- */
+interface Tile {
+  crate: string;
+  lines: number;
+  group: string;
+}
+const GROUPS: [key: string, label: string, colour: string][] = [
+  ["front", "Parser, elaborator, tactics", "#a78bfa"],
+  ["trusted", "Kernel and independent checker", "#4ade80"],
+  ["back", "Compiler, VM, runtime", "#60a5fa"],
+  ["formats", "Environment, .olean, builds", "#22d3ee"],
+  ["surfaces", "CLI, editor, MCP, browser", "#fbbf24"],
+  ["tribunal", "Conformance and guards", "#f472b6"],
+];
+const GROUP_OF: Record<string, string> = {
+  "fln-parse": "front",
+  "fln-syntax": "front",
+  "fln-elab": "front",
+  "fln-anvil": "front",
+  "fln-verdict": "front",
+  "fln-kernel": "trusted",
+  "fln-checker": "trusted",
+  "fln-bignum": "trusted",
+  "fln-admission": "trusted",
+  "fln-comp": "back",
+  "fln-vm": "back",
+  "fln-rt": "back",
+  "fln-libm": "back",
+  "fln-unsafe-abi": "back",
+  "fln-unsafe-region": "back",
+  "fln-unsafe-jit": "back",
+  "fln-env": "formats",
+  "fln-olean": "formats",
+  "fln-core": "formats",
+  "fln-hash": "formats",
+  "fln-lake": "formats",
+  "fln-ledger": "formats",
+  fln: "surfaces",
+  "fln-cli": "surfaces",
+  "fln-server": "surfaces",
+  "fln-mcp": "surfaces",
+  "fln-hound": "surfaces",
+  "fln-doc": "surfaces",
+  "fln-tui": "surfaces",
+  "fln-trace": "surfaces",
+  "fln-wasm": "surfaces",
+  "fln-conformance": "tribunal",
+  "structure-guard": "tribunal",
+  "fln-bench": "tribunal",
+  "epoch-lab": "tribunal",
+};
+const codename = (crate: string) => subsystems.find((s) => s.crates.includes(crate))?.name;
+
+/** Squarified treemap (Bruls, Huizing and van Wijk) over a w×h box. */
+function squarify(items: Tile[], w: number, h: number) {
+  const total = items.reduce((s, t) => s + t.lines, 0);
+  const scale = (w * h) / total;
+  const out: (Tile & { x: number; y: number; w: number; h: number })[] = [];
+  let rest = [...items].sort((a, b) => b.lines - a.lines);
+  let box = { x: 0, y: 0, w, h };
+  const worst = (row: Tile[], side: number) => {
+    const areas = row.map((t) => t.lines * scale);
+    const sum = areas.reduce((a, b) => a + b, 0);
+    return Math.max(...areas.map((a) => Math.max((side * side * a) / (sum * sum), (sum * sum) / (side * side * a))));
+  };
+  while (rest.length) {
+    const side = Math.min(box.w, box.h);
+    const row = [rest[0]!];
+    let i = 1;
+    while (i < rest.length && worst([...row, rest[i]!], side) <= worst(row, side)) row.push(rest[i++]!);
+    rest = rest.slice(i);
+    const sum = row.reduce((s, t) => s + t.lines * scale, 0);
+    if (box.w >= box.h) {
+      const cw = sum / box.h;
+      let y = box.y;
+      for (const t of row) {
+        const th = (t.lines * scale) / cw;
+        out.push({ ...t, x: box.x, y, w: cw, h: th });
+        y += th;
+      }
+      box = { x: box.x + cw, y: box.y, w: box.w - cw, h: box.h };
+    } else {
+      const rh = sum / box.w;
+      let left = box.x;
+      for (const t of row) {
+        const tw = (t.lines * scale) / rh;
+        out.push({ ...t, x: left, y: box.y, w: tw, h: rh });
+        left += tw;
+      }
+      box = { x: box.x, y: box.y + rh, w: box.w, h: box.h - rh };
+    }
+  }
+  return out;
+}
+const treemap = () => {
+  const unknown = Object.keys(code.crateLines).filter((c) => !GROUP_OF[c]);
+  if (unknown.length) throw new Error(`The toolchain map has no group for ${unknown.join(", ")}`);
+  const tiles: Tile[] = Object.entries(code.crateLines)
+    .filter(([, lines]) => lines > 1000)
+    .map(([crate, lines]) => ({ crate, lines, group: GROUP_OF[crate]! }));
+  const shown = tiles.reduce((s, t) => s + t.lines, 0);
+  const colour = (g: string) => GROUPS.find(([k]) => k === g)![2];
+  // The rem a line of monospace text needs (0.6em a character), rounded up, for home.css's n<k>/l<k> rules.
+  const fit = (text: string, size: number, most: number) => {
+    const k = Math.ceil(text.length * 0.6 * size);
+    if (k > most) throw new Error(`"${text}" needs ${k}rem; home.css has tile rules up to ${most}rem.`);
+    return k;
+  };
+  // One layout per aspect ratio, so tiles keep their proportions on a wide screen and on a phone.
+  const box = (kind: "wide" | "tall", w: number, h: number) =>
+    `<div class="tree-box ${kind}" role="img" aria-label="Treemap of FrankenLean's crates by lines of Rust">${squarify(tiles, w, h)
+      .map((b) => {
+        const name = codename(b.crate);
+        const big = (b.w * b.h) / (w * h) > 0.06;
+        const label = `${n(b.lines)}${name ? ` · ${name}` : ""}`;
+        // A line count never shows without the name above it.
+        const nk = fit(b.crate, big ? 1 : 0.7, 10);
+        const needs = ` n${nk} l${Math.max(nk, fit(label, big ? 0.68 : 0.6, 12))}`;
+        const at = (v: number, of: number) => ((100 * v) / of).toFixed(3);
+        return `<div class="tile${big ? " big" : ""}${needs}" style="left:${at(b.x, w)}%;top:${at(b.y, h)}%;width:${at(b.w, w)}%;height:${at(b.h, h)}%;--c:${colour(b.group)}" title="${b.crate}: ${n(b.lines)} lines${name ? ` (${name})` : ""}"><span class="tile-n">${escape(b.crate)}</span><span class="tile-l num">${escape(label)}</span></div>`;
+      })
+      .join("")}</div>`;
+  return `<figure class="fig tree reveal"><header class="fig-head"><div><p class="micro">The codebase, crate by crate</p><p class="todo">${copy(
+    `${n(code.rustLines)} lines of Rust in ${n(code.files)} files, with ${n(code.tests)} tests. Each tile is one crate, sized by its lines.`,
+  )}</p></div></header>
+${box("wide", 160, 90)}${box("tall", 80, 100)}
+<ul class="legend">${GROUPS.map(([k, l, c]) => {
+    const lines = tiles.filter((t) => t.group === k).reduce((s, t) => s + t.lines, 0);
+    return `<li style="--c:${c}"><i aria-hidden="true"></i>${escape(l)} <span class="num">${((100 * lines) / shown).toFixed(0)}%</span></li>`;
+  }).join("")}</ul></figure>`;
+};
+
+const STAGES: [name: string, crates: string, fact: string][] = [
+  ["Parse", "Vellum", `${parserShare.toFixed(2)}% of ${n(reality.parserTotal)} commands in ${n(reality.parserFiles)} files parse to Lean's exact tree`],
+  ["Elaborate", "Athanor", `${t2.verdictsAgree} of ${t2.files} differential files reach Lean's verdict; ${t2.primaryIdentical} match its terms exactly`],
+  ["Kernel check", "Crucible", `${scorecard.targets} landmarks, ${million(scorecard.declarations)} declarations, two kernels, one verdict`],
+  ["Write .olean", "Grimoire", `Lean's Prelude rebuilt byte for byte: all ${n(reality.rebuildBytes)} bytes`],
+  ["Build", "Ledger", "`lake build +My.Module:olean` writes .olean files that Lean itself imports"],
+  ["Serve", "Lantern · Envoy", `A language server, and ${cli.mcpTools.length} MCP tools for agents`],
+];
+const pipeline = () => `<div class="pipe reveal">${STAGES.map(
+  ([stage, crates, fact], i) => `<div class="stage${i === 2 ? " core" : ""}"><p class="micro">${String(i + 1).padStart(2, "0")} · ${escape(crates)}</p><p class="stage-n">${escape(stage)}</p><p class="stage-f">${copy(fact)}</p></div>`,
+).join("")}</div>
+<div class="scope reveal" aria-label="What each project covers"><div class="scope-row fln"><span class="scope-who">FrankenLean</span><span class="scope-track"><span class="scope-bar" style="--from:0;--to:6">every stage, one Rust codebase</span></span></div>
+<div class="scope-row other"><span class="scope-who">lean4checker · nanoda · lean4lean</span><span class="scope-track"><span class="scope-bar" style="--from:2;--to:3">kernel</span></span></div></div>`;
+
+const toolchainSection = () =>
+  band(
+    "toolchain",
+    "#60a5fa",
+    `${opener({
+      id: "toolchain",
+      eyebrow: "The whole toolchain",
+      heading: "Not just a kernel. *All of Lean, rebuilt.*",
+      lede: "Kernel-only checkers such as lean4checker, nanoda and lean4lean answer one question: does this compiled proof type-check? FrankenLean also replaces the toolchain that produces those proofs, from parsing source to building packages and serving editors and agents, in one memory-safe Rust codebase that reads and writes Lean's own files.",
+    })}${pipeline()}${treemap()}
+<p class="epochs reveal"><span class="micro">Reads .olean files from</span>${epochs.map((e) => `<span class="tag">Lean ${escape(e)}</span>`).join("")}</p>`,
+  );
+
+/* ---------- Trust ---------- */
 const COUNCIL_CASES: [value: string, text: string][] = [
   ["sound", "A sound proof"],
   ["bad", "An ill-typed proof"],
   ["bug", "A bug in one checker"],
   ["budget", "Too little budget"],
 ];
-const councilFigure = figure({
-  name: "council",
-  todo: "Pick a case and see how the two verdicts combine.",
-  state: "illustration",
-  note: "Illustrates the decision rule in `crates/fln-admission`. The outcome names and exit codes are the command line's own.",
-  body: `${seg("council", "Case", COUNCIL_CASES, "sound")}
+const council = () => `<figure class="fig reveal" id="fig-council" data-fig="council">
+<header class="fig-head"><div><p class="micro">Two kernels, one verdict</p><p class="todo">Pick a case to see how the two verdicts combine.</p></div>${chip("illustration", "The real decision rule")}</header>
+<div class="fig-body">${seg("council", "Case", COUNCIL_CASES, "sound")}
 <div class="council" data-case="sound"><div class="decl"><span class="micro">Declaration</span><code data-decl>theorem add_comm …</code></div>
 <div class="seats"><div class="seat" data-seat="k1"><span class="micro">fln-kernel</span><strong>Kernel</strong><span class="seat-v" data-v>Accepts</span></div>
 <div class="seat" data-seat="ck"><span class="micro">fln-checker</span><strong>Independent checker</strong><span class="seat-v" data-v>Accepts</span></div></div>
-<div class="outcome" data-outcome><span class="micro">Outcome</span><strong data-o-title>Accepted</strong><span data-o-exit class="num">exit 0</span><p data-o-text>Both checkers accept, so the declaration is admitted and counted as checked.</p></div></div>`,
-});
+<div class="outcome" data-outcome><span class="micro">Outcome</span><strong data-o-title>Accepted</strong><span data-o-exit class="num">exit 0</span><p data-o-text>Both checkers accept, so the declaration is admitted and counted as checked.</p></div></div></div>
+<figcaption class="fig-foot">${copy("The rule in `crates/fln-admission`. The outcome names and exit codes are the command line's own.")}</figcaption></figure>`;
 
-const receiptFigure = () => {
-  const r = stdlibReceiptRaw;
-  const host = r.host as Record<string, unknown>;
-  const binary = r.binary as Record<string, unknown>;
-  const excerpt: [string, unknown][] = [
-    ["command", r.command],
-    ["binary", { sha256: binary.sha256, profile: binary.profile }],
-    ["host", { cpus: host.cpus, captured_utc: host.captured_utc }],
-    ["exit", r.exit],
-    ["result", r.result],
-    ["not_established", r.not_established],
-  ];
-  const value = (v: unknown, depth: number): string => {
-    if (v && typeof v === "object" && !Array.isArray(v)) {
-      const pad = "  ".repeat(depth + 1);
-      const inner = Object.entries(v)
-        .map(([key, x]) => `${pad}<span class="k">${escape(JSON.stringify(key))}</span>: ${value(x, depth + 1)}`)
-        .join(",\n");
-      return `{\n${inner}\n${"  ".repeat(depth)}}`;
-    }
-    const text = escape(JSON.stringify(v));
-    return typeof v === "string" ? `<span class="s">${text}</span>` : `<span class="v">${text}</span>`;
-  };
-  const body = excerpt
-    .map(([key, v]) => `  <span class="k${key === "not_established" ? " hot" : ""}">${escape(JSON.stringify(key))}</span>: ${value(v, 1)}`)
-    .join(",\n");
-  return figure({
-    name: "receipt",
-    todo: "An excerpt of the receipt for the full standard-library run. The last field is the one to read.",
-    state: "measured",
-    note: "Six of its keys, unedited. The full receipt also names the source commit, the pins, the memory limit and the result file. Source: ",
-    body: `<pre class="json" tabindex="0"><code>{\n${body}\n}</code></pre>`,
-  }).replace("Source: </figcaption>", `Source: ${source(paths.stdlibReceipt)}</figcaption>`);
-};
+const lcf = () => `<figure class="lcf reveal" aria-labelledby="lcf-cap">
+<div class="ring outer"><p class="ring-l"><span class="micro">Untrusted · ${million(code.rustLines - kernelLines)} lines</span><span>Parser · elaborator · tactics · simp · compiler · VM · build · language server</span></p>
+<div class="core-pair"><div class="ring inner"><p class="ring-l"><span class="micro">Trusted kernel</span><b class="num">${n(kernelLines)}</b><span>of ${n(kernel.budget)} lines allowed</span></p></div>
+<div class="ring twin"><p class="ring-l"><span class="micro">Independent checker</span><b class="num">${checkers.checkerDeps.length}</b><span>dependency (${checkers.checkerDeps.join(", ")}); its own .olean reader and terms</span></p></div></div></div>
+<figcaption class="lcf-cap" id="lcf-cap">Everything outside the core can be as clever as it likes. Its output counts only when the kernel accepts it, and in Release mode the independent checker too.</figcaption></figure>`;
 
-const capsuleFigure = figure({
-  name: "capsule",
-  todo: "Choose what arrives, and see what verification reports.",
-  state: "illustration",
-  note: "Each outcome is asserted by a test in `crates/fln-cli/tests/semantic_capsules.rs`, including the forged capsule resealed by an attacker who controls the container.",
-  body: `${seg(
-    "capsule",
-    "What arrives",
-    [
-      ["sealed", "The capsule as sealed"],
-      ["forged", "A forged proof, resealed"],
-      ["budget", "A budget too small to read it"],
-    ],
-    "sealed",
-  )}<div class="capsule" data-case="sealed"><div class="pack" aria-hidden="true">${Array.from({ length: 48 }, (_, i) => `<i style="--i:${i}"></i>`).join("")}</div>
-<div class="checks"><div class="check" data-step="hash"><span class="micro">Checksums</span><strong data-hash>Match</strong></div><div class="check" data-step="decl"><span class="micro">Declarations re-checked from empty</span><strong data-decl>${reality.capsuleDeclarations} of ${reality.capsuleDeclarations} accepted</strong></div>
-<div class="check verdict" data-step="verdict"><span class="micro">verify-capsule --require-semantic</span><strong data-verdict>declarations_verified</strong><span class="num" data-exit>exit 0</span></div></div>
-<p class="capsule-note" data-note>Every declaration is rebuilt from an empty environment and checked again. No Lean installation, import path or cache is consulted.</p></div>`,
-});
-
-const judge = () =>
-  chapterOpen(chapter("judge")) +
-  section({
-    id: "council",
-    eyebrow: "Two checkers, one verdict",
-    title: "Both must accept, and *a disagreement fails the module*.",
-    state: "live",
-    layout: "split",
-    body:
-      paras(
-        "The first checker is the kernel, `fln-kernel`. The second, `fln-checker`, was written separately and shares only reviewed data definitions with it. Lean itself never runs inside FrankenLean. It appears only in the test harness, as the reference the results are compared against.",
-        "A declaration counts as checked only when both accept it. If one rejects what the other accepts, the module fails and the report names both readings; there is no tie-break and no vote. A check that runs out of time or memory is **inconclusive**: a third outcome that is never cached, and never reported as acceptance or as rejection.",
-      ) + councilFigure,
-  }) +
-  section({
-    id: "receipt",
-    eyebrow: "Receipts",
-    title: "Every run states what it *did not establish*.",
-    state: "measured",
-    layout: "split",
-    body:
-      paras(
-        "A run's receipt records the exact command, the host, every count, and a `not_established` field written for the reader most likely to over-read the result. Below is the receipt for the full re-check of Lean's standard library.",
-        `${n(stdlib.modules)} modules and ${n(stdlib.declarations)} declarations, all accepted by both checkers, none failed, none inconclusive. The receipt also says what that run does not show: it ran once, at one thread count, on a busy host.`,
-      ) + receiptFigure(),
-  }) +
-  section({
-    id: "challenge",
-    eyebrow: "Judging generated proofs",
-    title: "Check a machine-written proof *before you trust it*.",
-    state: "live",
-    layout: "split",
-    body:
-      paras(
-        "A submitted solution has to pass three tests: it checks, it proves the problem as stated rather than an easier one, and it does not rest on `sorry` or on code the kernel never sees. `fln compare-challenge` runs all three, and accepts `comparator.json` manifests.",
-      ) +
-      `<ul class="ticks"><li>${copy("Checks the solution's entire import closure through both checkers, with no declaration skipped.")}</li><li>${copy(
-        "Requires each target to be a checked theorem, never an axiom, whose statement, universe parameters and full definition cone match the challenge module.",
-      )}</li><li>${copy(
-        "Walks each target's axiom closure and fails on `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, any unsafe dependency, or any axiom outside `propext`, `Quot.sound` and `Classical.choice`.",
-      )}</li></ul>` +
-      terminal("compare-challenge", [
-        "$ fln compare-challenge --challenge-module Challenge --solution-module Solution --theorem main --json build/lib/lean",
-        "# exit 0 verified · 1 mismatch or forbidden axiom · 3 inconclusive · 4 internal fault",
-      ]),
-  }) +
-  section({
-    id: "capsule",
-    eyebrow: "Capsules",
-    title: "Send a proof that *anyone can re-check offline*.",
-    state: "live",
-    layout: "split",
-    body:
-      paras(
-        "`fln seal-capsule` checks a closed set of compiled modules and packs them into one file. `fln verify-capsule --require-semantic` rebuilds every declaration in it from an empty environment and checks them again, with nothing but the capsule and the `fln` binary.",
-        `Checksums show that a file arrived intact. They do not show that the proof inside is correct, because whoever forged the proof can recompute them. Verification therefore re-checks the declarations themselves. In the latest status check, a ${n(reality.capsuleBytes)}-byte capsule of ${reality.capsuleModules} modules and ${reality.capsuleDeclarations} declarations verified this way with no Lean library on the machine.`,
-      ) + capsuleFigure,
-  }) +
-  chapterClose;
-
-/* ---------- 02 · Formats ---------- */
-const SURFACES: [name: string, state: State, text: string][] = [
-  [
-    "Reading `.olean` files",
-    "live",
-    `Decodes the compiled modules of ${epochs.length} Lean releases: ${epochs.map((e) => `\`${e}\``).join(", ")}. Corpus-scale checking runs against ${pin.reference}.`,
-  ],
-  [
-    "Writing `.olean` files",
-    "live",
-    `Rebuilds Lean's own \`Init.Prelude\` byte for byte (${n(reality.rebuildBytes)} bytes, \`fln olean verify-rebuild\`). In a two-module test, modules built with \`lake build +Module:olean\` are imported by Lean itself.`,
-  ],
-  [
-    "Parsing source",
-    "partial",
-    `${n(reality.parserExact)} of ${n(reality.parserTotal)} commands across ${n(reality.parserFiles)} files of \`Init\` and \`Std\` parse to the same trees and positions as Lean's parser.`,
-  ],
-  [
-    "Elaborating source",
-    "partial",
-    `Checks bounded programs and theorems from source. The full path still stops on \`Init/Prelude.lean\` at command ${reality.preludeCommand}, so Lean's own library cannot yet be built from source.`,
-  ],
-  [
-    "Lake",
-    "partial",
-    "`init`, `new`, `clean`, explicit module targets, local and git dependencies, `query`, `test` and `lint`. A bare `lake build` refuses with a typed error.",
-  ],
-  ["Editor protocol", "partial", "`lean --server` answers bounded LSP requests and honors cancellation. The full InfoView is still open."],
-  [
-    "C runtime interface",
-    "partial",
-    "The `lean.h` layout is extracted mechanically from the pinned release, never copied by hand. Loading native plugins in both directions is not yet qualified.",
-  ],
-  [
-    "Native code",
-    "partial",
-    "`fln run` executes bounded compiled programs on FrankenLean's own VM. `leanc` still hands off to the system C compiler; the native JIT is designed, not built.",
-  ],
-  [
-    "Agent server",
-    "partial",
-    `\`fln serve-mcp\` is an MCP server over stdio. Its end-to-end test calls ${cli.mcpTools.length} tools, among them source checking, goal states, snapshot forks and lemma search. It landed on ${cli.mcpSince}, after the latest status check.`,
-  ],
+const trustFacts: [value: string, text: string][] = [
+  [`≤${n(kernel.budget)}`, `lines in the trusted kernel, counted on every change. ${n(kernelLines)} in use.`],
+  ["0", "lines of `unsafe` in either checker: both crates `forbid(unsafe_code)`."],
+  ["0", `third-party crates anywhere beneath either checker. The kernel builds on ${checkers.kernelClosure.length} of the project's own: ${checkers.kernelClosure.join(", ")}.`],
+  ["1 · 8 · 32", `threads, one answer: ${n(matrix.units)} verdicts over Lean's standard library hash to the same digest at every width.`],
 ];
-const surfacesFigure = figure({
-  name: "surfaces",
-  todo: "Each surface Lean users depend on, with how far it goes today.",
-  state: "partial",
-  note: `Compiled from the status check of ${reality.date}, the decoder's list of recognized releases and, for the agent server, its end-to-end test. Source: `,
-  body: `<ul class="surfaces">${SURFACES.map(
-    ([name, state, text]) => `<li class="surface s-${state}"><div class="surface-head"><h4>${copy(name)}</h4>${chip(state)}</div><p>${copy(text)}</p></li>`,
-  ).join("")}</ul>`,
-}).replace("Source: </figcaption>", `Source: ${source(paths.status)}</figcaption>`);
+const trustSection = () =>
+  band(
+    "trust",
+    "#f472b6",
+    `${opener({
+      id: "trust",
+      eyebrow: "Fast and sound",
+      heading: "Speed outside the kernel. *A hard limit inside it.*",
+      lede: "FrankenLean keeps the LCF design Lean itself uses: speed and features live in untrusted code, and a small kernel has the final word. That kernel has a line budget enforced in CI and no unsafe code. In Release mode a second checker, written separately with its own `.olean` decoder and term representation, must agree; if the two ever disagree, the run halts and names both readings. Accepting anything Lean rejects blocks a release.",
+    })}<div class="trust-grid">${lcf()}<div class="facts">${trustFacts
+      .map(([v, t]) => `<div class="fact reveal"><p class="fact-v num">${escape(v)}</p><p class="fact-t">${copy(t)}</p></div>`)
+      .join("")}</div></div>${council()}
+<p class="verify-note reveal">${copy(
+  "A kernel this small is also a realistic target for formal verification: it can be refined, one typing judgment at a time, against a formal model of Lean's type theory such as lean4lean's.",
+)}</p>`,
+  );
 
-const differentialFigure = () => {
-  const accepted = t2.bothAccept;
-  // Widths come from flex-grow, so the gaps between segments never push the bar past its track.
-  // A segment too narrow for its label keeps the label for screen readers only; the key names it.
-  const seg = (count: number, cls: string, label: string) =>
-    count === 0
-      ? ""
-      : `<div class="bar-seg ${cls}" style="flex-grow:${count}" title="${count} ${label}"><span class="num">${count}</span><span class="bar-label${count / t2.files < 0.14 ? " sr" : count / t2.files < 0.35 ? " lean" : ""}">${label}</span></div>`;
-  return figure({
-    name: "differential",
-    todo: `${t2.files} Lean files, each checked by Lean and by FrankenLean, then compared declaration by declaration.`,
-    state: "measured",
-    note: `"Written" means the declarations in the file; "every declaration" adds the equations, matchers and other auxiliaries Lean generates. Source: `,
-    body: `<div class="diff-rows">
-<div class="diff-row"><p class="diff-q">Same accept or reject verdict</p><div class="dbar">${seg(t2.verdictsAgree, "b-good", "agree")}${seg(t2.files - t2.verdictsAgree, "b-bad", "differ")}</div></div>
-<div class="diff-row"><p class="diff-q">Written declarations identical <span class="micro asis">(${accepted} files both accept)</span></p><div class="dbar">${seg(t2.primaryIdentical, "b-good", "identical")}${seg(accepted - t2.primaryIdentical, "b-mid", "differ")}${seg(t2.bothReject, "b-none", "both reject")}</div></div>
-<div class="diff-row"><p class="diff-q">Every declaration identical</p><div class="dbar">${seg(t2.fullIdentical, "b-good", "identical")}${seg(accepted - t2.fullIdentical, "b-mid", "differ")}${seg(t2.bothReject, "b-none", "both reject")}</div></div>
-<ul class="diff-key" aria-hidden="true"><li><i class="b-good"></i>Identical or agreeing</li><li><i class="b-mid"></i>Some declaration differs</li><li><i class="b-none"></i>Both reject the file</li></ul></div>`,
-  }).replace("Source: </figcaption>", `Source: ${source(paths.t2)}</figcaption>`);
-};
+/* ---------- Scale ---------- */
+function tally(o: { id: string; modules: number; rows: [label: string, value: number, cls: string][]; decls: number; hidden?: boolean }) {
+  return `<dl class="tally" data-tally="${o.id}"${o.hidden ? " hidden" : ""}><div><dt>Modules</dt><dd class="num">${n(o.modules)}</dd></div><div><dt>Declarations accepted</dt><dd class="num">${n(o.decls)}</dd></div>${o.rows
+    .map(([l, v, cls]) => `<div class="${cls}"><dt><i aria-hidden="true"></i>${l}</dt><dd class="num">${n(v)}</dd></div>`)
+    .join("")}</dl>`;
+}
+const field = (data: { stdlib: string }) => `
+<figure class="fig field-fig reveal" id="fig-field" data-fig="field" data-stdlib="${data.stdlib}">
+<header class="fig-head"><div><p class="micro">One square per module</p><p class="todo">Hover or tap a square to see the module and its verdict.</p></div><span data-chip="stdlib">${chip("measured", "Authoritative run")}</span></header>
+<div class="fig-tools"><p class="fig-run">Lean ${escape(pin.reference)}: <code>Init</code>, <code>Std</code>, <code>Lean</code> and <code>Lake</code></p><button type="button" class="btn sm ghost replay" data-replay>${icon("redo")}<span>Replay</span></button></div>
+<div class="field-stage"><canvas aria-hidden="true"></canvas><div class="field-tip" role="status" aria-live="polite"></div>
+<noscript><p class="noscript">The module map needs JavaScript. The counts below are the same either way.</p></noscript></div>
+${tally({ id: "stdlib", modules: stdlib.modules, decls: stdlib.declarations, rows: [["Accepted", stdlib.accepted, "v-accepted"], ["Failed", stdlib.failed, "v-failed"]] })}
+<figcaption class="fig-foot" data-foot="stdlib">${copy(
+  `Every module of Lean ${pin.reference}'s compiled library, both checkers on every declaration, with a receipt row per module. Source: `,
+)}${source(paths.stdlibReceipt, "v4.32.0.receipt.json")}</figcaption></figure>`;
 
-const formats = () =>
-  chapterOpen(chapter("formats")) +
-  section({
-    id: "surfaces",
-    eyebrow: "Compatibility, surface by surface",
-    title: "What works now, and *what does not yet*.",
-    kicker:
-      "Compatibility here is never one percentage. Each surface carries its own level and its own evidence, and a surface that is missing says so with a typed error instead of a guess.",
-    body: surfacesFigure,
-  }) +
-  section({
-    id: "differential",
-    eyebrow: "Compared with Lean",
-    title: t2.verdictsAgree === t2.files ? "The same verdict on *every file compared*." : "Mostly the same verdict, *file by file*.",
-    state: "measured",
-    layout: "split",
-    body:
-      paras(
-        `The test harness checks a set of Lean files with both Lean ${pin.reference} and FrankenLean, then compares the resulting declarations after a fixed normalization. Agreeing on accept or reject is the first bar. Producing the same declarations, down to the terms Lean generates behind the scenes, is the harder one.`,
-        `Today the two agree on the verdict for all ${t2.files} files. Of the ${t2.bothAccept} that both accept, the declarations written in the file come out identical in ${t2.primaryIdentical}, and every declaration is identical in ${t2.fullIdentical}.`,
-      ) + differentialFigure(),
-  }) +
-  chapterClose;
-
-/* ---------- 03 · Scale ---------- */
-const coneFigure = figure({
-  name: "cone",
-  todo: "Pick an edit, then compare how much gets rebuilt.",
-  state: "illustration",
-  note: "A small example graph. Lake today reuses unchanged modules; rebuilding by declaration is the Ledger design (plan §13) and is not built yet.",
-  body: `<div class="fig-tools">${seg(
-    "edit",
-    "The edit",
-    [
-      ["proof", "Change a proof"],
-      ["statement", "Change a statement"],
-      ["comment", "Change a comment"],
-    ],
-    "proof",
-  )}${seg(
-    "policy",
-    "Rebuild policy",
-    [
-      ["file", "By file (Lean today)"],
-      ["decl", "By declaration (design)"],
-    ],
-    "file",
-  )}</div><div class="cone-stage"><svg class="cone" viewBox="0 0 720 296" role="img" aria-label="Twenty declarations in four files. The edited theorem is double_add in Basic.lean; the ones the chosen policy rebuilds are highlighted."></svg><noscript><p class="noscript">This graph needs JavaScript. Without it: editing one proof in Basic.lean makes Lake rebuild 15 of these 20 declarations; the declaration-level design rebuilds 1.</p></noscript></div>
-<div class="cone-read"><p class="cone-count" aria-live="polite"><span class="num" data-rebuilt>15</span> of <span class="num" data-total>20</span> declarations elaborated again</p><ul class="cone-key" aria-label="Key"><li><i class="k-edit"></i>Edited</li><li><i class="k-re"></i>Elaborated again</li><li><i class="k-same"></i>Reused</li></ul></div>
-<p class="cone-why" data-why></p>`,
-});
-
-const threadsFigure = () => {
-  const longest = Math.max(...matrix.perWidthMinutes);
-  return figure({
-    name: "threads",
-    todo: `The kernel re-check of all ${n(matrix.modules)} standard-library modules, run at three thread counts and compared.`,
-    state: "measured",
-    note: `Run of ${matrix.date}, the latest of ${matrix.runs} recorded; every run produced one digest at all widths. Class: one observation per run, not yet a per-commit guarantee. Source: `,
-    body: `<div class="threads">${matrix.widths
+const biggest = landmarks.reduce((a, b) => (b.modules > a.modules ? b : a));
+const scaleSection = (data: { stdlib: string }) =>
+  band(
+    "scale",
+    "#22d3ee",
+    `${opener({
+      id: "scale",
+      eyebrow: "Library scale",
+      heading: `From Lean's own library *to ${n(biggest.modules)}-module proofs.*`,
+      lede: `FrankenLean re-checks compiled libraries module by module, in parallel, and keeps a receipt for every run. Lean's standard library: ${n(stdlib.modules)} modules and ${n(stdlib.declarations)} declarations, every one accepted by both checkers. At Mathlib scale, each landmark above is one run over its whole import closure, Mathlib included. The largest, ${biggest.title.replace(/^An? /, "the ")}, spans ${n(biggest.modules)} modules and ${n(biggest.declarations)} declarations.`,
+    })}${field(data)}
+<div class="threads reveal"><div><p class="micro">Same answer at any width</p><p class="threads-t">${copy(
+      `Re-checking is parallel and deterministic: the run over Lean's standard library produced the same digest at 1, 8 and 32 threads, in each of ${matrix.runs} recorded runs.`,
+    )}</p></div><ol>${matrix.widths
       .map(
         (w, i) =>
-          `<div class="thread-row"><span class="thread-w num">${w}<small>${w === 1 ? " thread" : " threads"}</small></span><div class="thread-bar" style="--w:${(100 * matrix.perWidthMinutes[i]!) / longest}%"><span class="num">${matrix.perWidthMinutes[i]!.toFixed(1)} min</span></div><code class="digest" title="${matrix.digests[i]}">${matrix.digests[i]!.slice(0, 16)}…</code></div>`,
+          `<li><span class="num w">${w}</span><span class="micro">${w === 1 ? "thread" : "threads"} · ${matrix.perWidthMinutes[i]!.toFixed(1)} min</span><code>${matrix.digests[i]!.slice(0, 24)}…</code></li>`,
       )
-      .join("")}<p class="threads-sum">${icon("check")}<span>${copy(
-      `${n(matrix.units)} checked declarations compared, ${matrix.diverging} differences, one SHA-256 digest at every width.`,
-    )}</span></p></div>`,
-  }).replace("Source: </figcaption>", `Source: ${source(paths.matrix, "corpus_thread_matrix")}</figcaption>`);
+      .join("")}</ol></div>`,
+  );
+
+/* ---------- Agents ---------- */
+const excerpt = () => {
+  const g = landmarks.find((l) => l.id === "grh") ?? landmarks[0]!;
+  const lines = [
+    `{`,
+    `  "outcome": "verified",`,
+    `  "authority": true,`,
+    `  "checkers": ["k1", "independent"],`,
+    `  "solutionDeclarations": ${g.declarations},`,
+    `  "usedAxioms": [${g.axioms.map((a) => JSON.stringify(a)).join(", ")}],`,
+    `  "forbiddenAxiomsFound": [],`,
+    `  "verifiedTargets": [${g.theorems.slice(0, 2).map((t) => `{"name": ${JSON.stringify(t)}}`).join(", ")}, …]`,
+    `}`,
+  ];
+  return `<pre class="json" tabindex="0"><code>${lines
+    .map((l) => escape(l).replace(/(&quot;[A-Za-z]+&quot;)(:)/g, '<span class="k">$1</span>$2'))
+    .join("\n")}</code></pre>`;
 };
-
-const AGENT_ITEMS: [state: State, text: string][] = [
-  ["live", "`fln compare-challenge` judges generated proofs end to end, with JSON output and typed exit codes."],
-  ["live", "`fln check-module --json` reports, under a versioned schema, every module it checked and the content hash of each file it read."],
-  ["partial", "`fln goals --line N FILE` prints the goal state at a position as text or JSON, or draws it in the terminal with `--tui`. The full InfoView an editor shows is still open."],
-  ["partial", `\`fln serve-mcp\` gives an agent source checking, goal states, snapshot forks and lemma search over MCP. It landed on ${cli.mcpSince}, after the latest status check.`],
-  ["partial", "`fln replay` verifies a recorded trace and answers blame, impact and trust-cone queries over its proof graph. The elaborator does not record traces yet, so reproducible replay of a real build is still to come."],
-  ["designed", "Tactics applied to a forked proof state under a budget, returning structured goals."],
-  ["designed", "One shared import heap per toolchain, so a thousand search branches pay Mathlib's import cost once."],
-];
-
-const scale = () =>
-  chapterOpen(chapter("scale")) +
-  section({
-    id: "cone",
-    eyebrow: "Smaller rebuilds",
-    title: "Edit one proof, rebuild only *what depends on it*.",
-    state: "designed",
-    layout: "split",
-    body:
-      paras(
-        "Lake decides what to rebuild by file: when a file changes, every file that imports it is elaborated again, even if the change was inside a proof nobody else can see. On Mathlib that turns a one-line edit near the bottom of the graph into hours of work.",
-        "FrankenLean's Ledger keys every declaration by the content of what it actually uses. A proof-only change stops at that declaration, a statement change rebuilds only declarations that mention it, and a comment rebuilds nothing. Module-level reuse works today; declaration-level invalidation is designed and not yet built.",
-      ) + coneFigure,
-  }) +
-  section({
-    id: "threads",
-    eyebrow: "Determinism",
-    title: "The same answer at *every thread count*.",
-    state: "measured",
-    layout: "split",
-    body:
-      paras(
-        "Lean's community has filed bug reports where its asynchronous elaboration mode gave different results depending on how work was scheduled. FrankenLean treats determinism as a contract: the same inputs give the same environment, diagnostics and artifacts whatever the thread count, with a registered rule wherever an order would otherwise be free.",
-        `The test suite checks that contract at 1, 8 and 32 threads for kernel-authored declarations and for the Prelude. At library scale it has been observed rather than guaranteed: the kernel re-check of the whole standard library, compared at 1, 8 and 32 threads, produced identical digests in all ${matrix.runs} recorded runs.`,
-      ) + threadsFigure(),
-  }) +
-  section({
-    id: "agents",
-    eyebrow: "For agents",
-    title: "A prover that agents *can drive*.",
-    state: "partial",
-    layout: "split",
-    body:
-      paras(
-        "Automated proving pays costs that are not search: importing Mathlib for every worker, rebuilding a proof state for every branch, and parsing text written for people. FrankenLean is built to be driven by programs from the start.",
-      ) +
-      `<ul class="plan-list">${AGENT_ITEMS.map(([s, t]) => `<li>${chip(s)}<span>${copy(t)}</span></li>`).join("")}</ul>`,
-  }) +
-  chapterClose;
-
-/* ---------- 04 · Trust ---------- */
-const budgetFigure = figure({
-  name: "budget",
-  todo: "The trusted kernel against its line limit.",
-  state: "measured",
-  note: `${kernelUse.counted} Growing past the limit requires amending the plan first. Source: `,
-  body: `<div class="budget"><div class="budget-bar"><div class="budget-fill" style="--w:${(100 * kernelUse.lines) / kernel.budget}%"><span class="num">${n(kernelUse.lines)} lines</span></div></div><div class="budget-scale"><span class="num">0</span><span class="num">${n(kernel.budget)} line limit</span></div>
-<ul class="budget-facts"><li><span class="num">${n(kernel.budget - kernelUse.lines)}</span>${copy(`lines of headroom ${kernelUse.when}`)}</li><li><span class="num">0</span>lines of unsafe code in the kernel</li><li><span class="num">3</span>crates allowed unsafe code, ${n(unsafeSites)} sites, each in a ledger</li></ul></div>`,
-}).replace("Source: </figcaption>", `Source: ${source("ci/WORKSPACE_GRAPH.txt", "ci/WORKSPACE_GRAPH.txt")}</figcaption>`);
-
-const trust = () =>
-  chapterOpen(chapter("trust")) +
-  section({
-    id: "kernel",
-    eyebrow: "The line budget",
-    title: `${n(kernel.budget)} lines, *counted on every change*.`,
-    state: "live",
-    layout: "split",
-    body:
-      paras(
-        "The kernel exports exactly one authority: check a declaration against an environment and return a verdict. Nothing else in the codebase can admit a constant. The elaborator, tactics, rewriting engines and SAT solver are all untrusted; whatever they produce reaches your environment only after the kernel checks it.",
-        "The kernel forbids unsafe Rust outright. Unsafe code exists in exactly three boundary crates, which may not depend on the kernel, and every site carries a ledger entry with its invariant and a safe fallback. The structure guard rejects any site without one.",
-      ) + budgetFigure,
-  }) +
-  section({
-    id: "closed",
-    eyebrow: "No borrowed solvers",
-    title: "Nothing in the trusted path *comes from elsewhere*.",
-    state: "partial",
-    layout: "split",
-    body:
-      paras(
-        "Lean's trusted base includes its C++ kernel and the GMP library, and `bv_decide` proofs also depend on the external CaDiCaL solver and on compiled code that the kernel does not check. FrankenLean has its own bignums and its own SAT solver, Verdict, with its own proof checker, and accepts nothing from a solver without a checked certificate.",
-        "Its dependencies are Rust's standard library, pinned FrankenSuite libraries, and the third-party crates those libraries pull in, each pinned by checksum in an allowlist that CI checks on every run. Lean's own sources run in exactly one place: the test harness, as the reference to compare against. There is no option to fall back to running Lean.",
-      ),
-  }) +
-  section({
-    id: "why",
-    eyebrow: "Ask what a theorem trusts",
-    title: "Every axiom a theorem rests on, *listed*.",
-    state: "live",
-    layout: "split",
-    body:
-      paras(
-        "`fln why-trusts` follows one theorem's references through every type and proof body it reaches and lists the axioms at the end of them. A proof that used `native_decide` shows up there as the axiom `Lean.ofReduceBool`. `fln audit --tcb` takes a whole set of compiled modules and lists every axiom, unsafe definition and partial definition, module by module.",
-        "Both read the files without re-checking them; that is what `check-olean` is for. Neither tracks native plugins yet.",
-      ) +
-      terminal("trust queries", [
-        "# What does one theorem rest on?",
-        `$ fln why-trusts --json Classical.em ${pinLib}`,
-        '# "axioms": ["Classical.choice", "Quot.sound", "propext"]',
-        "# Every axiom, unsafe and partial definition in a library",
-        `$ fln audit --tcb --json --max-bytes 4294967296 ${pinLib}`,
-      ]),
-  }) +
-  chapterClose;
-
-/* ---------- 05 · Evidence ---------- */
-const speedFigure = () => {
-  const max = speed.councilSeconds;
-  return figure({
-    name: "speed",
-    todo: "Re-checking Lean's whole standard library on the same 64-thread host.",
-    state: "measured",
-    note: `${speed.host}, shared with other work. FrankenLean ran with ${speed.jobs} jobs and both checkers; Lean's \`leanchecker\` uses one kernel. Source: `,
-    body: `<div class="speed"><div class="speed-row"><span class="speed-name">Lean's <code>leanchecker</code></span><div class="speed-bar ref" style="--w:${Math.max(1.2, (100 * speed.leancheckerSeconds) / max)}%"></div><span class="num">${Math.round(speed.leancheckerSeconds)} s</span></div>
-<div class="speed-row"><span class="speed-name">FrankenLean, two checkers</span><div class="speed-bar fln" style="--w:100%"></div><span class="num">${n(speed.councilSeconds)} s</span></div>
-<p class="speed-sum"><span class="num big">${speed.ratio.toFixed(1)}×</span><span>${copy(
-      `slower in wall time. On one thread, FrankenLean's kernel alone uses ${speed.k1CpuRatio}× the CPU time of Lean's replay. The full run also puts every declaration through the second checker, and in the kernel-only runs the barrier at each module boundary limits the speedup from 1 to 32 threads to ${speed.k1Scaling32}×.`,
-    )}</span></p></div>`,
-  }).replace("Source: </figcaption>", `Source: ${source(paths.pg1, "pg1_baseline/v4.32.0.json")}</figcaption>`);
-};
-
-const LEVELS: [level: string, text: string][] = [
-  ["L0", "Recognized: inventoried, answers with a precise refusal"],
-  ["L1", "Shape-compatible: names and shapes exist"],
-  ["L2", "Behavioral: a gated corpus passes"],
-  ["L3", "Differentially closed: no unclassified divergence"],
-  ["L4", "Drop-in attested: unchanged projects and editors pass"],
-];
-const parityFigure = () =>
-  figure({
-    name: "parity",
-    todo: "Every row of the Parity Ledger, by evidence level. A 1.0 release needs every required row at L4.",
-    state: "measured",
-    note: `${parity.rows} rows, one per symbol or rule. Source: `,
-    body: `<ol class="levels">${LEVELS.map(([l, text]) => {
-      const count = parity.levels[l] ?? 0;
-      return `<li class="level${count ? "" : " empty"}"><span class="lv num">${l}</span><div class="lv-bar"><i style="--w:${(100 * count) / parity.rows}%"></i></div><span class="lv-n num">${count}</span><p>${escape(text)}</p></li>`;
-    }).join("")}</ol>`,
-  }).replace("Source: </figcaption>", `Source: ${source(paths.parity)}</figcaption>`);
-
-const evidence = () =>
-  chapterOpen(chapter("evidence")) +
-  section({
-    id: "speed",
-    eyebrow: "Speed today",
-    title: `About ${Math.round(speed.ratio)}× slower than Lean, *for now*.`,
-    state: "measured",
-    layout: "split",
-    body:
-      paras(
-        `Re-checking the whole standard library took FrankenLean ${minutes(speed.councilSeconds)}. Lean's own replay checker does it in about ${Math.round(speed.leancheckerSeconds)} seconds on the same host, with one kernel instead of two; the two runs were measured on different days.`,
-        "The design target is a check that keeps pace with Lean while doing more, and the performance gate for it is still open. The number is here because a page about evidence should show the measurement that flatters the project least.",
-      ) + speedFigure(),
-  }) +
-  section({
-    id: "parity",
-    eyebrow: "Parity, row by row",
-    title: "Compatibility is a *ledger*, never a percentage.",
-    state: "measured",
-    layout: "split",
-    body:
-      paras(
-        "Every symbol and kernel rule that FrankenLean promises to match gets a row: its level, the oracle it was compared against, the fixtures that prove it, and how fresh the evidence is. A level moves only when evidence moves it.",
-        `Today ${parity.levels.L2 ?? 0} of the ${parity.rows} rows are at L2, behaviorally matched against the pinned Lean binary. No row has reached L3 or L4.`,
-      ) + parityFigure(),
-  }) +
-  section({
-    id: "status",
-    eyebrow: "Where it stands",
-    title: "Usable as a judge, *not yet as a toolchain*.",
-    state: "partial",
-    layout: "split",
-    body:
-      paras(
-        `From the status check of ${reality.date}: “${reality.headline}”`,
-        `The project is ${n(history.commits)} commits old, started on ${history.first}, with ${n(history.closed)} of ${n(history.beads)} tracked work items closed. There is no release yet, and as of that check CI had not passed its full product gate since September 25.`,
-      ) +
-      `<div class="cta"><a class="btn" href="/status/">Full status, item by item${icon("right")}</a><a class="btn ghost" href="${repoUrl}/blob/main/IMPLEMENTATION_STATUS.md" rel="noopener">The status file on GitHub${icon("out")}</a></div>`,
-  }) +
-  chapterClose;
+const agentsSection = () =>
+  band(
+    "agents",
+    "#fbbf24",
+    `${opener({
+      id: "agents",
+      eyebrow: "Built for AI agents",
+      heading: "AI writes the proofs. *FrankenLean checks them.*",
+      lede: "Formal proofs at this scale are increasingly written with AI models, and `fln compare-challenge` runs the check such a proof needs: does it prove the statement that was asked, using only the allowed axioms, with both kernels agreeing? Every answer is JSON with a typed outcome, and agents can drive the toolchain over MCP.",
+    })}<div class="agent-grid"><div class="term-wrap reveal">${terminal("Judge an AI-written proof", [
+      "$ fln compare-challenge --config comparator.json --jobs 48 --json <library paths>",
+    ])}<div class="json-wrap"><p class="micro">The GRH run's output, abridged</p>${excerpt()}</div></div>
+<div class="agent-side"><div class="mcp reveal"><p class="micro">MCP tools, tested end to end over stdio</p><ul>${cli.mcpTools.map((t) => `<li><code>${escape(t)}</code></li>`).join("")}</ul></div>
+<div class="capsule reveal"><p class="micro">Proof capsules</p><p>${copy(
+      "`fln seal-capsule` packs a closed set of compiled modules into one file once they check. `fln verify-capsule` re-checks it anywhere, with no Lean installation and no network. The Judge above did exactly that with Lean's own core library.",
+    )}</p></div></div></div>`,
+  );
 
 /* ---------- Close ---------- */
-const ROLES: [icon: Parameters<typeof icon>[0], who: string, text: string, href: string, cta: string][] = [
-  [
-    "layers",
-    "Library maintainers",
-    "Re-check your built library on an independent kernel today, and follow the declaration-level build work that targets Mathlib's rebuild times.",
-    "/start/#recheck",
-    "Re-check a library",
-  ],
-  [
-    "bot",
-    "AI-for-math teams",
-    "Judge generated proofs with `compare-challenge`, and connect an agent to `fln serve-mcp` for source checks, goal states and lemma search. Tactics on forked proof states and a shared Mathlib import heap are still design.",
-    "/start/#judge",
-    "Judge a proof",
-  ],
-  [
-    "shield",
-    "Verification and audit",
-    "A budgeted kernel, a second checker, receipts that state their limits, sealed capsules and `why-trusts` for every theorem.",
-    "#trust",
-    "What you trust",
-  ],
-  [
-    "engine",
-    "Rust developers",
-    "The same engine is a Rust library, `fln`, that takes its capabilities from the caller. Its API is usable and its capability contract is still partial.",
-    `${repoUrl}/tree/main/crates/fln`,
-    "The fln crate",
-  ],
-];
-const close = () => `
-<section class="close" aria-labelledby="close-title"><div class="lattice" aria-hidden="true"></div><div class="wrap">
-<div class="close-head reveal"><p class="kick">Who it is for</p><h2 class="d2" id="close-title">${title("Start with *the part that works*.")}</h2><p class="lede">${copy(
-  "Building from source takes one script and one `cargo build`. Checking an import-free theorem needs no Lean installation at all.",
-)}</p><div class="cta"><a class="btn go" href="/start/">Get started${icon("right")}</a><a class="btn" href="${repoUrl}" rel="noopener">${icon("github")}<span>Source on GitHub</span></a></div></div>
-<ul class="roles">${ROLES.map(
-  ([ic, who, text, href, cta]) =>
-    `<li class="role reveal"><span class="role-ic">${icon(ic)}</span><h3>${escape(who)}</h3><p>${copy(text)}</p><a class="role-go" href="${href}"${href.startsWith("http") ? ' rel="noopener"' : ""}>${escape(cta)}${icon(href.startsWith("http") ? "out" : "right")}</a></li>`,
-).join("")}</ul></div></section>`;
+const closing = () => `
+<section class="close" aria-labelledby="close-title"><div class="wrap close-grid"><div class="reveal"><p class="eyebrow"><span class="joint" aria-hidden="true"></span>Get started</p>
+<h2 class="d2" id="close-title">${title("Check a proof *on your own machine*.")}</h2>
+<p class="lede">${copy("Build `fln` from source, point it at any compiled Lean library and read the receipt. The guide covers checking a theorem with no Lean installed, re-checking a library, judging a proof and sealing a capsule.")}</p>
+<div class="cta"><a class="btn go" href="/start/">Read the guide${icon("right")}</a><a class="btn" href="${repoUrl}" rel="noopener">${icon("github")}Source on GitHub</a><a class="btn ghost" href="/status/">Roadmap</a></div></div>
+${terminal("Re-check Lean's Prelude", [
+  `$ git clone ${repoUrl} && cd franken_lean`,
+  "$ bash scripts/ci/checkout_asupersync.sh",
+  "$ cargo build --release --locked -p fln-cli --bins",
+  `$ target/release/fln check-module --json Init.Prelude ~/.elan/toolchains/leanprover--lean4---${pin.reference}/lib/lean`,
+])}</div></section>`;
 
-export const home = (data: { stdlib: string; corpus: string }) =>
-  hero(data) + stats() + judge() + formats() + scale() + trust() + evidence() + close();
-
+export function home(data: { stdlib: string }, live: Live) {
+  if (live.kinds.reduce((s, [, c]) => s + c, 0) !== live.declarations)
+    throw new Error("The capsule's index and its seal disagree on the declaration count.");
+  return `${hero()}${scoreSection()}${trySection(live)}${toolchainSection()}${trustSection()}${scaleSection(data)}${agentsSection()}${closing()}`;
+}

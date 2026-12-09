@@ -1,6 +1,8 @@
 node_modules/
 out/
 dist/
+engine/dist/
+engine/target/
 .wrangler/
 .shots/
 *.tsbuildinfo

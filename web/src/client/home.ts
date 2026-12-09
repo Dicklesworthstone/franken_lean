@@ -1,10 +1,11 @@
 /** The home page's behaviour: entrances, the chapter marker, and figures that start as they come near. */
 
 const figures: Record<string, () => Promise<{ default: (root: HTMLElement) => void }>> = {
+  race: () => import("../figures/race"),
+  playground: () => import("../figures/playground"),
+  judge: () => import("../figures/judge"),
   field: () => import("../figures/field"),
   council: () => import("../figures/council"),
-  capsule: () => import("../figures/capsule"),
-  cone: () => import("../figures/cone"),
 };
 
 async function mount(el: HTMLElement) {

@@ -256,6 +256,9 @@ pre code {
   background: none;
   overflow-wrap: normal;
 }
+code.nw {
+  white-space: nowrap;
+}
 strong {
   color: #fff;
   font-weight: 650;

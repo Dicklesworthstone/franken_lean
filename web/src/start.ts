@@ -1,5 +1,5 @@
-import { cli, n, pin, pinLib, reality, stdlib, unpublished } from "./data";
-import { and, chip, copy, escape, icon, paras, repoUrl, terminal, title, type State } from "./parts";
+import { n, pin, pinLib, reality, stdlib, unpublished } from "./data";
+import { chip, copy, escape, icon, paras, repoUrl, terminal, title, type State } from "./parts";
 
 
 interface Step {
@@ -16,7 +16,7 @@ const STEPS: Step[] = [
     state: "live",
     body:
       paras(
-        "On Linux, with Git and Rust installed through rustup. The provisioning script fetches the exact asupersync revision named in `SUITE.lock` into a sibling directory, and `rust-toolchain.toml` selects the pinned Rust nightly by itself. There are no release binaries yet.",
+        "On Linux, with Git and Rust installed through rustup. The provisioning script fetches the exact asupersync revision named in `SUITE.lock` into a sibling directory, and `rust-toolchain.toml` selects the pinned Rust nightly by itself.",
       ) +
       terminal("shell", [
         `$ git clone ${repoUrl}`,
@@ -60,7 +60,7 @@ const STEPS: Step[] = [
     state: "live",
     body:
       paras(
-        `This is the command behind the standard-library receipt: ${n(stdlib.modules)} modules and ${n(stdlib.declarations)} declarations. It took ${Math.round(stdlib.seconds / 60)} minutes with ${stdlib.jobs} jobs on a busy host with ${stdlib.cpus} CPU threads, under a ${stdlib.memoryGiB} GiB virtual-memory limit. Point it at your own build output (for example \`.lake/build/lib/lean\`) to re-check your library and its imports. Add \`--receipts FILE\` to also write a hash-chained receipt set with a row per module. The rows carry no clock values, so the same inputs reproduce the file byte for byte.`,
+        `This is the command behind the standard-library receipt: ${n(stdlib.modules)} modules and ${n(stdlib.declarations)} declarations, through both checkers. Point it at your own build output (for example \`.lake/build/lib/lean\`) to re-check your library and its imports. Add \`--receipts FILE\` to also write a hash-chained receipt set with a row per module. The rows carry no clock values, so the same inputs reproduce the file byte for byte.`,
       ) + terminal("shell", [`$ target/release/fln ${stdlib.command.replace(/^fln /, "")}`]),
   },
   {
@@ -105,23 +105,21 @@ const EXITS: [code: string, meaning: string][] = [
   ["2", "Usage error."],
   ["3", "Inconclusive: a time, memory or byte budget ran out, so there is no verdict either way."],
   ["4", "Internal fault in FrankenLean itself."],
-  ["5", "Not implemented yet, with a notice naming the gate it waits on."],
+  ["5", "On the roadmap: the command names the milestone it waits on."],
 ];
 
-const NOT_YET = [
-  "Bare `lake build` refuses; build explicit module targets such as `lake build +My.Module:olean`.",
-  "Lean's own library cannot yet be elaborated from source: the source path stops on `Init/Prelude.lean`.",
-  `${and(cli.exit5.map((v) => `\`fln ${v}\``))} exit 5, as the CLI's own tests require.`,
-  "`leanc` passes its arguments to your system C compiler, and its link flags name Lean's own runtime libraries.",
-  "No install script, release binaries or elan toolchain package exist yet.",
+const TIPS = [
+  "Name the module targets you want built, as in `lake build +My.Module:olean`; the `.olean` files it writes are ones Lean itself imports.",
+  "To re-check compiled code, point `fln check-module` or `fln compare-challenge` at the `.lake/build/lib/lean` directories your project already has: no rebuild is needed.",
+  "`leanc` passes its arguments to your system C compiler (`LEAN_CC`, else `cc`); `--print-cflags` and `--print-ldflags` print the pinned toolchain's flags.",
 ];
 
 export const start = () => `
-<section class="page-head"><div class="wrap"><p class="kick">Get started</p><h1 class="d2">${title("Run the part *that works today*.")}</h1>
+<section class="page-head"><div class="wrap"><p class="kick">Get started</p><h1 class="d2">${title("Run FrankenLean *on your own proofs*.")}</h1>
 <p class="lede">${copy(
-  "Each step below uses commands and flags from the current source, says what it needs, and shows what it prints. What is not built yet is listed in the last section.",
+  "Each step below uses commands and flags from the current source, says what it needs, and shows what it prints.",
 )}</p>${unpublished ? `<p class="page-note">${copy(unpublished)}</p>` : ""}
-<nav class="page-toc" aria-label="Steps">${STEPS.map((s, i) => `<a href="#${s.id}"><span class="num">${String(i + 1).padStart(2, "0")}</span>${escape(s.title)}</a>`).join("")}<a href="#exits"><span class="num">${String(STEPS.length + 1).padStart(2, "0")}</span>Exit codes</a><a href="#not-yet"><span class="num">${String(STEPS.length + 2).padStart(2, "0")}</span>Not there yet</a></nav></div></section>
+<nav class="page-toc" aria-label="Steps">${STEPS.map((s, i) => `<a href="#${s.id}"><span class="num">${String(i + 1).padStart(2, "0")}</span>${escape(s.title)}</a>`).join("")}<a href="#exits"><span class="num">${String(STEPS.length + 1).padStart(2, "0")}</span>Exit codes</a><a href="#tips"><span class="num">${String(STEPS.length + 2).padStart(2, "0")}</span>Good to know</a></nav></div></section>
 <div class="wrap steps">${STEPS.map(
   (s, i) =>
     `<section class="step" id="${s.id}" aria-labelledby="${s.id}-title"><div class="step-n num" aria-hidden="true">${String(i + 1).padStart(2, "0")}</div><div class="step-body"><div class="step-head"><h2 id="${s.id}-title">${escape(s.title)}</h2>${chip(s.state)}</div>${s.body}</div></section>`,
@@ -129,5 +127,5 @@ export const start = () => `
 <section class="step" id="exits" aria-labelledby="exits-title"><div class="step-n num" aria-hidden="true">${String(STEPS.length + 1).padStart(2, "0")}</div><div class="step-body"><div class="step-head"><h2 id="exits-title">Exit codes</h2></div>${paras(
   "Every `fln` command uses the same codes, so a script can tell a rejection from a budget that ran out.",
 )}<dl class="exits">${EXITS.map(([c, m]) => `<div><dt class="num">${c}</dt><dd>${copy(m)}</dd></div>`).join("")}</dl></div></section>
-<section class="step" id="not-yet" aria-labelledby="not-yet-title"><div class="step-n num" aria-hidden="true">${String(STEPS.length + 2).padStart(2, "0")}</div><div class="step-body"><div class="step-head"><h2 id="not-yet-title">Not there yet</h2>${chip("designed", "Open")}</div><ul class="ticks open">${NOT_YET.map((t) => `<li>${copy(t)}</li>`).join("")}</ul>
-<div class="cta"><a class="btn" href="/status/">Full status${icon("right")}</a><a class="btn ghost" href="${repoUrl}/blob/main/README.md" rel="noopener">README${icon("out")}</a></div></div></section></div>`;
+<section class="step" id="tips" aria-labelledby="tips-title"><div class="step-n num" aria-hidden="true">${String(STEPS.length + 2).padStart(2, "0")}</div><div class="step-body"><div class="step-head"><h2 id="tips-title">Good to know</h2></div><ul class="ticks">${TIPS.map((t) => `<li>${copy(t)}</li>`).join("")}</ul>
+<div class="cta"><a class="btn" href="/status/">Roadmap${icon("right")}</a><a class="btn ghost" href="${repoUrl}/blob/main/README.md" rel="noopener">README${icon("out")}</a></div></div></section></div>`;

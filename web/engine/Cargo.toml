@@ -1,0 +1,33 @@
+[package]
+name = "fln-site-engine"
+version = "0.0.0"
+edition = "2024"
+license = "LicenseRef-MIT-OpenAI-Anthropic-Rider"
+publish = false
+description = "The frankenlean.com in-browser engine: real FrankenLean crates compiled to wasm32-wasip1-threads"
+
+# Its own workspace, like tribunal/epoch-lab: the site engine is not a member of the product
+# graph, adds no edge to it, and never touches the root Cargo.lock.
+[workspace]
+
+[[bin]]
+name = "fln-site-engine"
+path = "src/main.rs"
+
+[dependencies]
+fln-core = { path = "../../crates/fln-core" }
+fln-env = { path = "../../crates/fln-env" }
+fln-kernel = { path = "../../crates/fln-kernel" }
+fln-parse = { path = "../../crates/fln-parse" }
+fln-syntax = { path = "../../crates/fln-syntax" }
+fln-elab = { path = "../../crates/fln-elab" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

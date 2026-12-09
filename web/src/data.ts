@@ -62,12 +62,8 @@ const EVIDENCE = "crates/fln-conformance/evidence";
 export const paths = {
   stdlibReceipt: `${EVIDENCE}/stdlib_frontier/v4.32.0.receipt.json`,
   stdlibRows: `${EVIDENCE}/stdlib_frontier/v4.32.0.json`,
-  corpusReceipt: `${EVIDENCE}/combined_frontier/S27.receipt.json`,
-  corpusRows: `${EVIDENCE}/combined_frontier/S27.json`,
   matrix: `${EVIDENCE}/corpus_thread_matrix/v4.32.0.jsonl`,
-  pg1: `${EVIDENCE}/pg1_baseline/v4.32.0.json`,
   t2: `${EVIDENCE}/t2_differential/ledger.tsv`,
-  parity: "ci/PARITY_LEDGER.txt",
   unsafe: "ci/UNSAFE_LEDGER.txt",
   registry: "ci/SUBSYSTEM_REGISTRY.txt",
   lock: "SUITE.lock",
@@ -75,6 +71,7 @@ export const paths = {
   status: "IMPLEMENTATION_STATUS.md",
   verbsTest: "crates/fln-cli/tests/cli_personalities_and_verbs.rs",
   mcpTest: "crates/fln-cli/tests/cache_replay_mcp_e2e.rs",
+  landmarks: "web/evidence/landmarks.json",
 };
 
 interface FrontierResult {
@@ -120,34 +117,6 @@ export const stdlib = {
 if (!stdlib.authority || stdlib.accepted !== stdlib.modules)
   throw new Error("The stdlib receipt no longer says what the site says about it.");
 
-/* ---------- Standard library plus Mathlib: the latest, provisional ---------- */
-const corpusReceipt = json<{
-  launched_utc: string;
-  exit: string;
-  peak_maxrss_gib: number;
-  result: FrontierResult;
-  not_established: string[];
-}>(paths.corpusReceipt);
-const cr = corpusReceipt.result;
-export const corpus = {
-  modules: need(cr.modules, "the corpus module count"),
-  accepted: need(cr.accepted, "the corpus accepted count"),
-  assumed: need(cr.acceptedUnderAssumptions, "the corpus assumed count"),
-  failed: need(cr.failed, "the corpus failure count"),
-  inconclusive: need(cr.inconclusive, "the corpus inconclusive count"),
-  blocked: need(cr.blocked, "the corpus blocked count"),
-  declarations: need(cr.acceptedDeclarations, "the corpus declaration count"),
-  bothChecked: need(cr.checkerPolicy?.checkerSelected, "the dual-checked count"),
-  skipped: need(cr.checkerPolicy?.skipped, "the skipped count"),
-  provisional: cr.provisional === true && cr.authority === false,
-  hours: seconds(corpusReceipt.exit) / 3600,
-  peakGiB: corpusReceipt.peak_maxrss_gib,
-  date: day(corpusReceipt.launched_utc),
-  caveats: corpusReceipt.not_established,
-};
-if (!corpus.provisional)
-  throw new Error("S27 changed its authority; revisit every sentence that calls it provisional.");
-
 /* ---------- Per-module rows for the hero map ---------- */
 interface Row {
   module: string;
@@ -181,13 +150,10 @@ function packRows(rows: Row[]) {
   }
   return out;
 }
-const corpusRows = json<{ rows: Row[] }>(paths.corpusRows).rows;
 const stdlibRows = json<{ rows: Row[] }>(paths.stdlibRows).rows;
-if (corpusRows.length !== corpus.modules || stdlibRows.length !== stdlib.modules)
-  throw new Error("A frontier result file and its receipt disagree on the module count.");
+if (stdlibRows.length !== stdlib.modules) throw new Error("The stdlib frontier result file and its receipt disagree on the module count.");
 export const mapData = {
   verdicts: VERDICTS,
-  corpus: packRows(corpusRows),
   stdlib: packRows(stdlibRows),
 };
 
@@ -224,31 +190,6 @@ export const matrix = {
 if (!matrix.identical || matrix.diverging !== 0)
   throw new Error("The thread matrix now records a divergence. The determinism section must change.");
 
-/* ---------- Speed today, against Lean's own checker ---------- */
-const pg1 = json<{
-  captured_utc: string;
-  host: { cpu_model: string; hardware_threads: number };
-  reference_baselines: { leanchecker_full_stdlib_parallel_tripartite: { wall_s: number } };
-  recorded_corpus_baselines: {
-    stdlib_council_v4_32_0: { wall_s: number; wall_ratio_over_ref_leanchecker: number; jobs: number };
-    stdlib_k1_only_thread_matrix: { single_thread_ratio_over_ref_user_cpu: number; scaling_32t_over_1t: number; note: string };
-  };
-}>(paths.pg1);
-export const speed = {
-  leancheckerSeconds: pg1.reference_baselines.leanchecker_full_stdlib_parallel_tripartite.wall_s,
-  councilSeconds: pg1.recorded_corpus_baselines.stdlib_council_v4_32_0.wall_s,
-  ratio: pg1.recorded_corpus_baselines.stdlib_council_v4_32_0.wall_ratio_over_ref_leanchecker,
-  jobs: pg1.recorded_corpus_baselines.stdlib_council_v4_32_0.jobs,
-  k1CpuRatio: pg1.recorded_corpus_baselines.stdlib_k1_only_thread_matrix.single_thread_ratio_over_ref_user_cpu,
-  /** How much faster the kernel-only run got from 1 to 32 threads; the file's note blames per-module barriers. */
-  k1Scaling32: pg1.recorded_corpus_baselines.stdlib_k1_only_thread_matrix.scaling_32t_over_1t,
-  k1ScalingNote: pg1.recorded_corpus_baselines.stdlib_k1_only_thread_matrix.note,
-  host: `${pg1.host.cpu_model}, ${pg1.host.hardware_threads} threads`,
-  date: day(pg1.captured_utc),
-};
-// The speed caption attributes the scaling limit to per-module barriers because this file does.
-if (!/per-module barriers/.test(speed.k1ScalingNote)) throw new Error(`${paths.pg1}: the scaling note no longer names per-module barriers`);
-
 /* ---------- Source elaboration against Lean, file by file ---------- */
 const t2Rows = read(paths.t2)
   .split("\n")
@@ -267,11 +208,6 @@ export const t2 = {
 };
 
 /* ---------- Ledgers ---------- */
-const parityLevels = [...read(paths.parity).matchAll(/^row [^|]+\|[^|]+\|[^|]+\|[^|]+\|\s*(L\d)\s*\|/gm)].map((m) => m[1]!);
-export const parity = {
-  rows: parityLevels.length,
-  levels: Object.fromEntries(["L0", "L1", "L2", "L3", "L4"].map((l) => [l, parityLevels.filter((x) => x === l).length])),
-};
 export const unsafeSites = [...read(paths.unsafe).matchAll(/^row FLN-UL-/gm)].length;
 
 export const subsystems = [...read(paths.registry).matchAll(/^row ([^|]+)\|([^|]+)\|([^|]+)\|([^|]+)\|([^|]+)\|([^|]+)\|(.*)$/gm)]
@@ -473,3 +409,141 @@ export const statusDate = reality.date;
 /* ---------- Formatting ---------- */
 export const n = (v: number) => v.toLocaleString("en-US");
 export const k = (v: number) => (v >= 1e6 ? `${(v / 1e6).toFixed(2)}M` : v >= 1e4 ? `${Math.round(v / 1000)}K` : n(v));
+
+/* ---------- Six landmark formalizations, head to head with stock leanchecker ---------- */
+interface LandmarkFile {
+  recorded: string;
+  host: string;
+  method: string;
+  targets: {
+    id: string;
+    title: string;
+    authors: string;
+    claim: string;
+    repo: string;
+    commit: string;
+    frankenlean: {
+      result: {
+        outcome: string;
+        authority: boolean;
+        oleanEpoch: string;
+        checkers: string[];
+        solutionModuleCount: number;
+        solutionDeclarations: number;
+        artifactBytes: number;
+        permittedAxioms: string[];
+        usedAxioms: string[];
+        forbiddenAxiomsFound: unknown[];
+        unsafeDepsFound: unknown[];
+        resultLogicalRoot: string;
+        verifiedTargets: { name: string; axioms: string[] }[];
+      };
+      time: Record<string, string>;
+    };
+    leanchecker: { time: Record<string, string> };
+  }[];
+}
+const WALL = "Elapsed (wall clock) time (h:mm:ss or m:ss)";
+/** GNU time's wall clock, h:mm:ss or m:ss(.ss), in seconds. */
+const wall = (s: string | undefined, what: string) => {
+  const parts = need(s, what).split(":").map(Number);
+  if (parts.length < 2 || parts.some((p) => !Number.isFinite(p))) throw new Error(`${what}: not a wall-clock time (${s})`);
+  return parts.reduce((total, p) => total * 60 + p, 0);
+};
+const landmarkFile = json<LandmarkFile>(paths.landmarks);
+export const landmarks = landmarkFile.targets.map((t) => {
+  const r = t.frankenlean.result;
+  const ok =
+    r.outcome === "verified" &&
+    r.authority &&
+    r.checkers.join() === "k1,independent" &&
+    r.forbiddenAxiomsFound.length === 0 &&
+    r.unsafeDepsFound.length === 0 &&
+    t.frankenlean.time["Exit status"] === "0" &&
+    t.leanchecker.time["Exit status"] === "0" &&
+    r.usedAxioms.every((a) => r.permittedAxioms.includes(a));
+  if (!ok) throw new Error(`${paths.landmarks}: ${t.id} no longer records a verified, dual-checked run that matches leanchecker.`);
+  const fln = wall(t.frankenlean.time[WALL], `${t.id} FrankenLean wall time`);
+  const stock = wall(t.leanchecker.time[WALL], `${t.id} leanchecker wall time`);
+  return {
+    id: t.id,
+    title: t.title,
+    authors: t.authors,
+    claim: t.claim,
+    repo: t.repo,
+    epoch: r.oleanEpoch,
+    modules: r.solutionModuleCount,
+    declarations: r.solutionDeclarations,
+    bytes: r.artifactBytes,
+    axioms: r.usedAxioms,
+    theorems: r.verifiedTargets.map((v) => v.name),
+    root: r.resultLogicalRoot,
+    fln,
+    stock,
+    speedup: stock / fln,
+  };
+});
+const totalStock = landmarks.reduce((s, l) => s + l.stock, 0);
+const totalFln = landmarks.reduce((s, l) => s + l.fln, 0);
+// Every FrankenLean run used the same --jobs, and every stock run was leanchecker --fresh; the page says both.
+const jobs = new Set(landmarkFile.targets.map((t) => t.frankenlean.time["Command being timed"]?.match(/ --jobs (\d+) /)?.[1]));
+if (jobs.size !== 1 || [...jobs][0] === undefined) throw new Error(`${paths.landmarks}: the FrankenLean runs do not share one --jobs value`);
+if (!landmarkFile.targets.every((t) => /\/leanchecker --fresh /.test(t.leanchecker.time["Command being timed"] ?? "")))
+  throw new Error(`${paths.landmarks}: not every stock run is leanchecker --fresh`);
+export const scorecard = {
+  jobs: Number([...jobs][0]),
+  ramGiB: Number(need(landmarkFile.host.match(/(\d+) GiB RAM/)?.[1], "the landmark host's memory")),
+  targets: landmarks.length,
+  stock: totalStock,
+  fln: totalFln,
+  speedup: totalStock / totalFln,
+  min: Math.min(...landmarks.map((l) => l.speedup)),
+  max: Math.max(...landmarks.map((l) => l.speedup)),
+  declarations: landmarks.reduce((s, l) => s + l.declarations, 0),
+  bytes: landmarks.reduce((s, l) => s + l.bytes, 0),
+  theorems: landmarks.reduce((s, l) => s + l.theorems.length, 0),
+  recorded: landmarkFile.recorded,
+  host: landmarkFile.host,
+  method: landmarkFile.method,
+};
+/** 29,320 s → "8h 08m 40s". */
+export const hms = (s: number) => {
+  const t = Math.round(s);
+  const h = Math.floor(t / 3600);
+  const m = Math.floor((t % 3600) / 60);
+  const sec = t % 60;
+  return h ? `${h}h ${String(m).padStart(2, "0")}m ${String(sec).padStart(2, "0")}s` : `${m}m ${String(sec).padStart(2, "0")}s`;
+};
+
+/* ---------- What the two checkers stand on, from their manifests ---------- */
+const deps = (crate: string) => {
+  const manifest = read(`crates/${crate}/Cargo.toml`);
+  if (/^\[(?:target\..*\.)?(?:build-)?dependencies\./m.test(manifest) || /^\[target\./m.test(manifest))
+    throw new Error(`crates/${crate}/Cargo.toml declares dependencies in a form this reader does not follow.`);
+  const start = manifest.indexOf("\n[dependencies]\n");
+  if (start < 0) return [];
+  const body = manifest.slice(start + "\n[dependencies]\n".length);
+  const block = body.slice(0, body.search(/^\[/m) < 0 ? undefined : body.search(/^\[/m));
+  return [...block.matchAll(/^([a-z0-9_-]+)(?:\.[a-z-]+)?\s*=/gm)].map((m) => m[1]!);
+};
+const forbids = (crate: string) => /^#!\[forbid\(unsafe_code\)\]/m.test(read(`crates/${crate}/src/lib.rs`));
+const kernelDeps = deps("fln-kernel");
+const checkerDeps = deps("fln-checker");
+/** Every crate a crate depends on, transitively, through [dependencies] tables only. */
+const closure = (crate: string, seen = new Set<string>()): Set<string> => {
+  for (const d of deps(crate)) {
+    if (seen.has(d)) continue;
+    if (!d.startsWith("fln-")) throw new Error(`${crate} depends on ${d}, from outside the workspace.`);
+    seen.add(d);
+    closure(d, seen);
+  }
+  return seen;
+};
+export const checkers = { kernelDeps, checkerDeps, kernelClosure: [...closure("fln-kernel")].sort(), checkerClosure: [...closure("fln-checker")].sort() };
+// The page says the independent checker reads .olean files and builds terms with its own code: it
+// may not reach the kernel, the shared environment, or the shared .olean codec.
+if (checkers.kernelClosure.includes("fln-checker") || ["fln-kernel", "fln-env", "fln-olean"].some((d) => checkers.checkerClosure.includes(d)))
+  throw new Error("The independent checker now shares code the page says it does not.");
+if (!forbids("fln-kernel") || !forbids("fln-checker")) throw new Error("A checker no longer forbids unsafe code.");
+if (checkers.kernelDeps.some((d) => !d.startsWith("fln-")) || checkers.checkerDeps.some((d) => !d.startsWith("fln-")))
+  throw new Error("A checker now depends on a crate from outside the workspace.");

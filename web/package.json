@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "wasm": "bash engine/build.sh",
     "build": "bun src/build.ts && bun src/check.ts",
     "test": "tsc && bun run build",
     "serve": "bun src/serve.ts",
