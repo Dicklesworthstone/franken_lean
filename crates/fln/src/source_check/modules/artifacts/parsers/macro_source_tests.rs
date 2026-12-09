@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[path = "macro_source_tests/physical_keys.rs"]
+mod mixed_kinds;
 mod physical_keys;
 
 const STACK: usize = 128 * 1024 * 1024;

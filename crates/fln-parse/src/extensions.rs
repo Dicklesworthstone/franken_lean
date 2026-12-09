@@ -106,11 +106,28 @@ pub struct ScalarMacroCoercions {
     pub raw_results: Vec<Name>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacroRuleRegistration {
+    pub key: Name,
+    pub clauses: usize,
+    pub uses_scalar_coercions: bool,
+    pub uses_raw_coercions: bool,
+}
+
 pub fn scalar_macro_coercion_requirements(
     command: &Syntax,
     builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
 ) -> Result<ScalarMacroCoercions, &'static str> {
-    macro_body::scalar_macro_coercion_requirements(command, builtin)
+    Ok(macro_command_requirements(command, builtin)?.0)
+}
+
+/// Validate the conversions for the command and retain the pin's grouping
+/// of standalone macro_rules alternatives by first occurrence of their kind.
+pub fn macro_command_requirements(
+    command: &Syntax,
+    builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
+) -> Result<(ScalarMacroCoercions, Vec<MacroRuleRegistration>), &'static str> {
+    macro_body::macro_command_requirements(command, builtin)
 }
 mod macro_rules;
 mod modules;

@@ -6,10 +6,10 @@
 
 use super::*;
 
-pub(in crate::extensions) fn scalar_macro_coercion_requirements(
+pub(in crate::extensions) fn macro_command_requirements(
     command: &Syntax,
     builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
-) -> Result<ScalarMacroCoercions, &'static str> {
+) -> Result<(ScalarMacroCoercions, Vec<MacroRuleRegistration>), &'static str> {
     let mut compiler = Compiler::new(builtin);
     if kind_is(command, &["Lean", "Parser", "Command", "macro_rules"]) {
         let Some([_, _, _, _, _, alternatives]) = node_args(command) else {
@@ -19,6 +19,10 @@ pub(in crate::extensions) fn scalar_macro_coercion_requirements(
             .and_then(<[Syntax]>::first)
             .and_then(null_args)
             .ok_or("macro_rules alternatives")?;
+        let mut positions = BTreeMap::new();
+        let mut registrations: Vec<MacroRuleRegistration> = Vec::new();
+        let mut conversions = BTreeSet::new();
+        let mut raw_results = BTreeSet::new();
         for alternative in alternatives {
             let Some([_, patterns, _, rhs]) = node_args(alternative) else {
                 return Err("a macro_rules alternative");
@@ -35,7 +39,12 @@ pub(in crate::extensions) fn scalar_macro_coercion_requirements(
                 .and_then(quotation_contents)
                 .map(|(_, pattern)| pattern)
                 .ok_or("a scalar macro_rules quotation pattern")?;
-            let Syntax::Node { args: children, .. } = pattern else {
+            let Syntax::Node {
+                kind,
+                args: children,
+                ..
+            } = pattern
+            else {
                 return Err("a scalar macro_rules node pattern");
             };
             let variables = quotation::variables(children)?;
@@ -45,11 +54,28 @@ pub(in crate::extensions) fn scalar_macro_coercion_requirements(
                 compiler.capture(&variable, family, pattern_category(children, &path))?;
             }
             compiler.finish(rhs, None)?;
+            let index = *positions.entry(kind).or_insert_with(|| {
+                registrations.push(MacroRuleRegistration {
+                    key: kind.clone(),
+                    clauses: 0,
+                    uses_scalar_coercions: false,
+                    uses_raw_coercions: false,
+                });
+                registrations.len() - 1
+            });
+            let registration = &mut registrations[index];
+            registration.clauses += 1;
+            registration.uses_scalar_coercions |= !compiler.coercions.is_empty();
+            registration.uses_raw_coercions |= !compiler.raw_results.is_empty();
+            conversions.append(&mut compiler.coercions);
+            raw_results.append(&mut compiler.raw_results);
         }
-        return Ok(requirements(compiler));
+        compiler.coercions = conversions;
+        compiler.raw_results = raw_results;
+        return Ok((requirements(compiler), registrations));
     }
     if !kind_is(command, &["Lean", "Parser", "Command", "macro"]) {
-        return Ok(requirements(compiler));
+        return Ok((requirements(compiler), Vec::new()));
     }
     let Some([_, _, _, _, _, _, _, arguments, tail]) = node_args(command) else {
         return Err("a macro command's shape");
@@ -76,7 +102,7 @@ pub(in crate::extensions) fn scalar_macro_coercion_requirements(
         .and_then(|rhs| rhs.first())
         .ok_or("a macro's right-hand side")?;
     compiler.finish(rhs, Some(&category))?;
-    Ok(requirements(compiler))
+    Ok((requirements(compiler), Vec::new()))
 }
 
 fn requirements(compiler: Compiler<'_>) -> ScalarMacroCoercions {

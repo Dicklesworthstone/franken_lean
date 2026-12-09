@@ -59,7 +59,7 @@ struct Compiler<'a> {
 }
 
 mod coercions;
-pub(super) use coercions::scalar_macro_coercion_requirements;
+pub(super) use coercions::macro_command_requirements;
 
 fn item_category(item: &StxItem) -> Option<Name> {
     match item {
