@@ -457,6 +457,314 @@ fn whole_repetition_forwarding_reads_get_args_and_preserves_caller_syntax() {
 }
 
 #[test]
+fn direct_repetition_arguments_retain_the_generated_pattern_and_declared_kind() {
+    for (argument, target, suffix, family, kind) in [
+        (
+            "term:max*",
+            "term:max*",
+            "*",
+            "many",
+            "term.pseudo.antiquot",
+        ),
+        (
+            "term:max+",
+            "term:max*",
+            "*",
+            "many",
+            "term.pseudo.antiquot",
+        ),
+        (
+            "many(term:max)",
+            "term:max*",
+            "*",
+            "many",
+            "term.pseudo.antiquot",
+        ),
+        (
+            "many1(term:max)",
+            "term:max*",
+            "*",
+            "many",
+            "term.pseudo.antiquot",
+        ),
+        (
+            "withPosition(term:max*)",
+            "term:max*",
+            "*",
+            "many",
+            "term.pseudo.antiquot",
+        ),
+        (
+            "(ppSpace term:max)*",
+            "term:max*",
+            "*",
+            "many",
+            "term.pseudo.antiquot",
+        ),
+        (
+            "many((ppSpace term:max))",
+            "term:max*",
+            "*",
+            "many",
+            "term.pseudo.antiquot",
+        ),
+        ("term,*", "term,*", ",*", "sepBy", "term.pseudo.antiquot"),
+        ("term,+", "term,*", ",*", "sepBy", "term.pseudo.antiquot"),
+        ("term,*,?", "term,*", ",*", "sepBy", "term.pseudo.antiquot"),
+        (
+            "sepBy(term:max, \";\")",
+            "sepBy(term:max, \";\")",
+            ";*",
+            "sepBy",
+            "term.pseudo.antiquot",
+        ),
+        (
+            "sepBy1(term:max, \";\")",
+            "sepBy(term:max, \";\")",
+            ";*",
+            "sepBy",
+            "term.pseudo.antiquot",
+        ),
+        ("ident*", "ident*", "*", "many", "ident.antiquot"),
+        ("num*", "num*", "*", "many", "num.antiquot"),
+        ("str*", "str*", "*", "many", "str.antiquot"),
+        ("Single*", "Single*", "*", "many", "Single.antiquot"),
+    ] {
+        let mut file = grammar();
+        declare(&mut file, "syntax Single := ident").unwrap();
+        declare(
+            &mut file,
+            &format!(r#"syntax (name := directTarget) "directTarget![" {target} "]" : term"#),
+        )
+        .unwrap();
+        declare(
+            &mut file,
+            &format!(
+                r#"macro (name := directPattern) "directPattern![" xs:{argument} "]" : term => `(directTarget![$xs{suffix}])"#
+            ),
+        )
+        .unwrap();
+        let rule = file.rules().next().unwrap().1;
+        assert_eq!(rule.variables.len(), 1, "{argument}");
+        assert_eq!(rule.variables[0].0, [1], "{argument}");
+        assert_eq!(rule.variables[0].1.erase_macro_scopes(), name("xs"));
+        let Syntax::Node {
+            kind: root, args, ..
+        } = rule.pattern.as_ref().unwrap()
+        else {
+            panic!("direct argument pattern lost its root: {argument}")
+        };
+        assert_eq!(root, &name("directPattern"));
+        assert_eq!(args.len(), 3);
+        // The pin's otherwise-unused token binders are unconditional, even
+        // when a caller supplies the wrong keyword or no argument at all.
+        for index in [0, 2] {
+            assert_eq!(args[index], Syntax::node(name("patternIgnore"), vec![]));
+        }
+        let Syntax::Node {
+            kind: null, args, ..
+        } = &args[1]
+        else {
+            panic!("array capture lost its null framing: {argument}")
+        };
+        assert_eq!(null, &name("null"));
+        let [
+            Syntax::Node {
+                kind: marker, args, ..
+            },
+        ] = args.as_slice()
+        else {
+            panic!("array capture lost its sole suffix marker: {argument}")
+        };
+        assert_eq!(marker, &name(&format!("{family}.antiquot_suffix_splice")));
+        let [
+            Syntax::Node {
+                kind: actual, args, ..
+            },
+            Syntax::Atom { val, .. },
+        ] = args.as_slice()
+        else {
+            panic!("array capture lost its typed argument: {argument}")
+        };
+        assert_eq!(actual, &name(kind), "{argument}");
+        assert_eq!(val, suffix);
+        assert_eq!(args[1], Syntax::node(name("null"), vec![]));
+        assert_eq!(args[3], Syntax::node(name("null"), vec![]));
+        let journal = file.export_native().unwrap();
+        let mut replay = grammar();
+        replay.import_native(&journal).unwrap();
+        assert_eq!(replay.rules().next().unwrap().1, rule);
+        assert!(replay.export_native().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn direct_repetition_uses_get_args_without_header_arity_or_nonempty_guards() {
+    use fln_syntax::source::{BytePos, ByteSpan, SourceInfo};
+
+    let captured_info = SourceInfo::Synthetic {
+        pos: BytePos(3),
+        end_pos: BytePos(8),
+        canonical: true,
+    };
+    let reference = SourceInfo::Synthetic {
+        pos: BytePos(20),
+        end_pos: BytePos(40),
+        canonical: false,
+    };
+    let caller = Syntax::Ident {
+        info: captured_info,
+        raw_val: ByteSpan::new(BytePos(3), BytePos(8)).unwrap().into(),
+        val: fln_syntax::hygiene::add_macro_scope(&name("Caller"), &name("saved"), 37).unwrap(),
+        preresolved: vec![fln_syntax::tree::Preresolved::Decl {
+            name: name("Caller.saved"),
+            fields: vec!["field".to_owned()],
+        }],
+    };
+    let raw = vec![
+        caller.clone(),
+        Syntax::atom(captured_info, ";"),
+        Syntax::Missing,
+        Syntax::atom(captured_info, ","),
+    ];
+    for (argument, target, suffix) in [
+        ("term:max*", "term:max*", "*"),
+        ("many1(term:max)", "term:max*", "*"),
+        ("withPosition(term:max+)", "term:max*", "*"),
+        ("term,*", "term,*", ",*"),
+        ("sepBy1(term, \",\")", "term,*", ",*"),
+        ("num,*", "num,*", ",*"),
+    ] {
+        let mut file = grammar();
+        for source in [
+            format!(r#"syntax (name := directTarget) "directTarget![" {target} "]" : term"#),
+            format!(
+                r#"macro (name := directRaw) "directRaw![" xs:{argument} "]" : term => `(directTarget![$xs{suffix}])"#
+            ),
+        ] {
+            declare(&mut file, &source).unwrap();
+        }
+        let mut replay = grammar();
+        replay
+            .import_native(&file.export_native().unwrap())
+            .unwrap();
+        for file in [&file, &replay] {
+            let rule = file.rules().next().unwrap().1;
+            for (input, expected) in [
+                (Syntax::node(name("null"), raw.clone()), raw.clone()),
+                (
+                    Syntax::node(name("arbitraryCarrier"), raw.clone()),
+                    raw.clone(),
+                ),
+                (Syntax::node(name("null"), vec![]), vec![]),
+                (Syntax::Missing, vec![]),
+                (Syntax::atom(captured_info, "null"), vec![]),
+                (caller.clone(), vec![]),
+            ]
+            .into_iter()
+            .map(|(carrier, expected)| {
+                (
+                    Syntax::node(
+                        name("directRaw"),
+                        vec![
+                            Syntax::atom(captured_info, "wrong keyword"),
+                            carrier,
+                            Syntax::Missing,
+                            Syntax::Missing,
+                        ],
+                    ),
+                    expected,
+                )
+            })
+            .chain([
+                (Syntax::node(name("directRaw"), vec![]), vec![]),
+                (Syntax::atom(captured_info, "directRaw"), vec![]),
+            ]) {
+                let output = rule
+                    .expand_root(&input, &name("Probe"), 91, reference)
+                    .unwrap()
+                    .unwrap();
+                let Syntax::Node { kind, args, .. } = &output else {
+                    panic!("direct repeated quotation lost its root")
+                };
+                assert_eq!(kind, &name("directTarget"));
+                assert_eq!(
+                    args[1],
+                    Syntax::Node {
+                        info: reference,
+                        kind: name("null"),
+                        args: expected,
+                    },
+                    "{argument}: {input:?}"
+                );
+            }
+            assert_eq!(
+                rule.expand_root(
+                    &Syntax::node(name("differentRoot"), vec![]),
+                    &name("Probe"),
+                    91,
+                    reference,
+                ),
+                Ok(None)
+            );
+        }
+    }
+}
+
+#[test]
+fn direct_repetition_metadata_rejects_tampered_journals_atomically() {
+    let mut file = grammar();
+    for source in [
+        r#"syntax (name := directTarget) "directTarget![" term:max* "]" : term"#,
+        r#"macro (name := directRaw) "directRaw![" xs:term:max* "]" : term => `(directTarget![$xs*])"#,
+    ] {
+        declare(&mut file, source).unwrap();
+    }
+    let journal = file.export_native().unwrap();
+    for change_path in [false, true] {
+        let mut malformed = journal.clone();
+        let rule = std::sync::Arc::make_mut(malformed.rules.values_mut().next().unwrap());
+        if change_path {
+            rule.variables[0].0.push(0);
+        } else {
+            let Syntax::Node { args, .. } = rule.pattern.as_mut().unwrap() else {
+                panic!("expected generated pattern")
+            };
+            let Syntax::Node { args, .. } = &mut args[1] else {
+                panic!("expected sequence")
+            };
+            let Syntax::Node { kind, args, .. } = &mut args[0] else {
+                panic!("expected suffix marker")
+            };
+            *kind = name("sepBy.antiquot_suffix_splice");
+            args[1] = Syntax::atom(fln_syntax::source::SourceInfo::None, ",*");
+        }
+        let mut consumer = grammar();
+        let before = consumer.export_native().unwrap();
+        assert!(consumer.import_native(&malformed).is_err());
+        assert_eq!(consumer.export_native().unwrap(), before);
+        consumer.import_native(&journal).unwrap();
+    }
+}
+
+#[test]
+fn direct_multi_item_and_wrapped_repetitions_do_not_gain_array_types() {
+    for argument in ["many(ppSpace term:max)", "(term:max*)", "group(term:max*)"] {
+        let mut file = grammar();
+        declare(
+            &mut file,
+            r#"syntax (name := directTarget) "directTarget![" term:max* "]" : term"#,
+        )
+        .unwrap();
+        let before = file.export_native().unwrap();
+        assert!(declare(&mut file, &format!(
+            r#"macro (name := invalidArray) "invalidArray![" xs:{argument} "]" : term => `(directTarget![$xs*])"#
+        )).is_err(), "{argument}");
+        assert_eq!(file.export_native().unwrap(), before, "{argument}");
+    }
+}
+
+#[test]
 fn a_single_mapped_repetition_rebuilds_separators_instead_of_forwarding_them() {
     use fln_syntax::source::{BytePos, SourceInfo};
 

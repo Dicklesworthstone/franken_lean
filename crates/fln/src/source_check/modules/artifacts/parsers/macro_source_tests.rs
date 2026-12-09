@@ -26,8 +26,11 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[path = "macro_source_tests/physical_keys.rs"]
+#[path = "macro_source_tests/direct_sequences.rs"]
+mod direct_sequences;
+#[path = "macro_source_tests/mixed_kinds.rs"]
 mod mixed_kinds;
+#[path = "macro_source_tests/physical_keys.rs"]
 mod physical_keys;
 
 const STACK: usize = 128 * 1024 * 1024;
@@ -49,13 +52,13 @@ macro_rules
   | `(quotedProbe! $_x:num) => `(22)
   | `(quotedProbe! $_x) => `(33)
 "#;
-const UNSUPPORTED_DIRECT_SEQUENCE: &str = r#"module
+const UNSUPPORTED_OPTIONAL_SEQUENCE: &str = r#"module
 prelude
 public import Init.Notation
 public meta import Init.Notation
 public section
 syntax (name := sequenceTarget) "sequenceTarget![" term,* "]" : term
-macro (name := directSequence) "directSequence![" xs:term,* "]" : term => `(sequenceTarget![$xs,*])
+macro (name := directSequence) "directSequence![" xs:term,* "]" tag:optional("tag") : term => `(sequenceTarget![$xs,*])
 "#;
 const PROVIDER: &str = r#"module
 prelude
@@ -302,6 +305,10 @@ fn load(artifacts: &[&SourceModuleArtifact], root: &Name) -> SourceOleanImport {
 }
 
 fn build() -> (SourceModuleArtifact, Vec<u8>, IrModule) {
+    build_source(PROVIDER)
+}
+
+fn build_source(source: &str) -> (SourceModuleArtifact, Vec<u8>, IrModule) {
     let base = load(&[], &name("Init.Notation"));
     let mut session = SourceModuleSession::from_lean_imports(
         base,
@@ -314,7 +321,7 @@ fn build() -> (SourceModuleArtifact, Vec<u8>, IrModule) {
         .compile(
             &[SourceModuleInput {
                 name: &module,
-                source: PROVIDER.as_bytes(),
+                source: source.as_bytes(),
             }],
             &module,
             OleanWriteBudget::default(),
@@ -977,7 +984,7 @@ fn source_macro_artifacts_refuse_unproved_sequence_arguments_atomically() {
             let refused = session.compile(
                 &[SourceModuleInput {
                     name: &module,
-                    source: UNSUPPORTED_DIRECT_SEQUENCE.as_bytes(),
+                    source: UNSUPPORTED_OPTIONAL_SEQUENCE.as_bytes(),
                 }],
                 &module,
                 OleanWriteBudget::default(),
@@ -1095,9 +1102,9 @@ fn live_reference_executes_native_exported_macro_artifacts() {
             run(&reference, &directory, "PreludeOnlyQuotation.lean", false);
             std::fs::write(directory.join("RefusedPattern.lean"), PIN_REFUSED_LITERAL_GUARD).unwrap();
             run(&reference, &directory, "RefusedPattern.lean", false);
-            std::fs::write(directory.join("DirectSequence.lean"), UNSUPPORTED_DIRECT_SEQUENCE).unwrap();
-            // This source is valid Lean. The exporter refuses it until direct
-            // macro arguments retain their declared sequence types as data.
+            std::fs::write(directory.join("DirectSequence.lean"), UNSUPPORTED_OPTIONAL_SEQUENCE).unwrap();
+            // This source is valid Lean. Optional bindings remain a distinct
+            // capture family outside the compiled whole-array program.
             run(&reference, &directory, "DirectSequence.lean", true);
             std::fs::write(directory.join("Consumer.lean"), CONSUMER).unwrap();
             run(&reference, &directory, "Consumer.lean", true);

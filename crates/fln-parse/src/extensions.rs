@@ -2463,6 +2463,7 @@ impl FileGrammar {
             return Err("syntax declarations under active atomic macro rules".into());
         }
         let mut rule = None;
+        let mut direct_pattern = None;
         let declaration = match parts.as_slice() {
             ["Lean", "Parser", "Command", "syntax"] => {
                 let [
@@ -2682,6 +2683,11 @@ impl FileGrammar {
                     }
                     translated => translated,
                 };
+                if translated.is_ok() {
+                    direct_pattern = quotation::capture_kinds::direct_pattern(
+                        self, arguments, &variables, &items,
+                    )?;
+                }
                 rule = translated.ok().map(|body| NotationRule {
                     variables,
                     rhs: body.template,
@@ -2732,7 +2738,10 @@ impl FileGrammar {
         let local = declaration.attr_kind == AttrKind::Local;
         let decl = self.elab_syntax(declaration, is_declared)?;
         self.generation += 1;
-        if let Some(rule) = rule {
+        if let Some(mut rule) = rule {
+            if let Some(pattern) = direct_pattern {
+                rule.pattern = Some(Syntax::node(decl.decl.clone(), pattern));
+            }
             self.rule_scopes.insert(
                 decl.decl.clone(),
                 vec![scoped_rules::RuleScope {
@@ -3659,7 +3668,8 @@ pub struct NotationRule {
     /// Whether the pin prechecks the template's names where it is declared: a notation's are,
     /// a `macro`'s or `macro_rules`' are not (an unknown name is refused only where it is used).
     pub prechecked: bool,
-    /// Original quoted pattern. `None` is an unconditional notation/macro template.
+    /// Quoted pattern, including retained MacroArgUtil patterns for direct
+    /// sequence arguments. `None` is an unconditional notation/macro template.
     pub pattern: Option<Syntax>,
     /// Source buffer addressed by this clause's quotation spans, after pre-resolution.
     pub source: Option<Arc<[u8]>>,

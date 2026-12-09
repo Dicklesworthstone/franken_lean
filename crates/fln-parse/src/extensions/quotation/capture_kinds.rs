@@ -150,10 +150,12 @@ pub(in crate::extensions) fn item_kind(
             ",*" | ",+" | ",*,?" | ",+,?" => CaptureKind::Separated(",".to_owned()),
             _ => CaptureKind::Scalar,
         },
-        StxItem::SepBy { separator, .. } => CaptureKind::Separated(separator.clone()),
+        StxItem::SepBy {
+            items, separator, ..
+        } if items.len() == 1 => CaptureKind::Separated(separator.clone()),
         StxItem::Unary(name, items) => match simple(name).as_deref() {
-            Some("optional") => CaptureKind::Optional,
-            Some("many" | "many1") => CaptureKind::Many,
+            Some("optional") if items.len() == 1 => CaptureKind::Optional,
+            Some("many" | "many1") if items.len() == 1 => CaptureKind::Many,
             Some("withPosition") if items.len() == 1 => {
                 return item_kind(&items[0], visited, depth + 1);
             }
@@ -161,6 +163,171 @@ pub(in crate::extensions) fn item_kind(
         },
         _ => CaptureKind::Scalar,
     })
+}
+
+/// Retain MacroArgUtil's generated argument pattern when a direct macro binds
+/// whole arrays. This is the same pattern algebra as `macro_rules`, so native
+/// journals carry the types without adding an independent, unchecked type map.
+/// Unused generated binders are replaced by the pin's unconditional
+/// `patternIgnore`; named token binders and unread alias kinds remain outside
+/// this representation rather than acquiring a guessed syntax type.
+pub(in crate::extensions) fn direct_pattern(
+    file: &FileGrammar,
+    arguments: &Syntax,
+    variables: &[(Vec<usize>, Name)],
+    items: &[StxItem],
+) -> Result<Option<Vec<Syntax>>, &'static str> {
+    let arguments = null_args(arguments).ok_or("macro arguments")?;
+    if arguments.len() != items.len() {
+        return Err("a macro argument pattern with inconsistent slots");
+    }
+    let mut visited = 0;
+    let mut patterns = Vec::new();
+    let mut has_array = false;
+    for (argument, item) in arguments.iter().zip(items) {
+        charge(&mut visited, 0)?;
+        let Some([binder, _]) = node_args(argument) else {
+            return Err("a macro argument");
+        };
+        let Some([binder, _]) = null_args(binder) else {
+            patterns.push(Syntax::node(
+                Name::from_components(["patternIgnore"]),
+                Vec::new(),
+            ));
+            continue;
+        };
+        let Some((pattern, array)) = argument_pattern(file, item, binder, &mut visited, 0)? else {
+            return Ok(None);
+        };
+        has_array |= array;
+        patterns.push(pattern);
+    }
+    if !has_array {
+        return Ok(None);
+    }
+    if super::variables(&patterns)? != variables {
+        return Err("a macro argument pattern with inconsistent captures");
+    }
+    Ok(Some(patterns))
+}
+
+fn argument_pattern(
+    file: &FileGrammar,
+    item: &StxItem,
+    binder: &Syntax,
+    visited: &mut usize,
+    depth: usize,
+) -> Result<Option<(Syntax, bool)>, &'static str> {
+    charge(visited, depth)?;
+    if let StxItem::Unary(alias, items) = item
+        && simple(alias).as_deref() == Some("withPosition")
+        && let [item] = items.as_slice()
+    {
+        return argument_pattern(file, item, binder, visited, depth + 1);
+    }
+    let family = item_kind(item, visited, depth)?;
+    let (element, suffix) = match (&family, item) {
+        (CaptureKind::Many, StxItem::Postfix(_, element)) => {
+            (element.as_ref(), Some(("many", "*".to_owned())))
+        }
+        (CaptureKind::Many, StxItem::Unary(_, items)) => {
+            (&items[0], Some(("many", "*".to_owned())))
+        }
+        (CaptureKind::Separated(separator), StxItem::Postfix(_, element)) => {
+            (element.as_ref(), Some(("sepBy", format!("{separator}*"))))
+        }
+        (CaptureKind::Separated(separator), StxItem::SepBy { items, .. }) => {
+            (&items[0], Some(("sepBy", format!("{separator}*"))))
+        }
+        (CaptureKind::Optional, _) => return Ok(None),
+        (_, StxItem::Atom(_) | StxItem::NonReserved(_) | StxItem::Unicode(..)) => return Ok(None),
+        (CaptureKind::Scalar, _) => (item, None),
+        _ => return Ok(None),
+    };
+    let Some((mut kind, pseudo)) = argument_kind(file, element, visited, depth + 1)? else {
+        return Ok(None);
+    };
+    if pseudo {
+        kind = Name::str(kind, "pseudo");
+    }
+    for _ in 0..5 {
+        charge(visited, depth + 1)?;
+    }
+    let capture = Syntax::node(
+        Name::str(kind, "antiquot"),
+        vec![
+            Syntax::atom(SourceInfo::None, "$"),
+            null_node(Vec::new()),
+            binder.clone(),
+            null_node(Vec::new()),
+        ],
+    );
+    if let Some((family, suffix)) = suffix {
+        for _ in 0..3 {
+            charge(visited, depth + 1)?;
+        }
+        Ok(Some((
+            null_node(vec![Syntax::node(
+                Name::from_components([family, "antiquot_suffix_splice"]),
+                vec![capture, Syntax::atom(SourceInfo::None, suffix)],
+            )]),
+            true,
+        )))
+    } else {
+        Ok(Some((capture, false)))
+    }
+}
+
+/// `MacroArgUtil.mkAntiquotNode` resolves one declared parser/category/alias.
+/// Parentheses remove only zero-arity parser aliases around one remaining
+/// operand. A compound parser, including `group` or a parenthesized repetition,
+/// has the pin's anonymous pseudo kind; it is not its children's syntax kind.
+fn argument_kind(
+    file: &FileGrammar,
+    item: &StxItem,
+    visited: &mut usize,
+    depth: usize,
+) -> Result<Option<(Name, bool)>, &'static str> {
+    charge(visited, depth)?;
+    if let StxItem::Cat(name, _) = item {
+        if file.categories.contains_key(name) {
+            return Ok(Some((name.clone(), true)));
+        }
+        if let Some(declaration) = file.resolve_name_in(file.top(), name, |candidate| {
+            file.abbreviations.contains_key(candidate)
+        }) {
+            return Ok(Some((declaration, false)));
+        }
+        return Ok(simple(name).and_then(|alias| {
+            matches!(
+                alias.as_str(),
+                "ident" | "num" | "str" | "char" | "scientific" | "name"
+            )
+            .then(|| (Name::from_components([alias.as_str()]), false))
+        }));
+    }
+    if let StxItem::Paren(items) = item {
+        let mut selected = None;
+        for item in items {
+            charge(visited, depth + 1)?;
+            let nullary = match item {
+                StxItem::Cat(alias, _) | StxItem::Unary(alias, _) => {
+                    file.abbreviation(alias).is_none()
+                        && simple(alias)
+                            .and_then(|alias| extension_census().aliases.get(&alias))
+                            .is_some_and(|info| info.stack == Some(0))
+                }
+                _ => false,
+            };
+            if !nullary && selected.replace(item).is_some() {
+                return Ok(Some((Name::anonymous(), true)));
+            }
+        }
+        if let Some(item) = selected {
+            return argument_kind(file, item, visited, depth + 1);
+        }
+    }
+    Ok(Some((Name::anonymous(), true)))
 }
 
 pub(in crate::extensions) fn direct(
