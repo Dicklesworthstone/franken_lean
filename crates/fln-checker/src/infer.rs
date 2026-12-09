@@ -3577,6 +3577,9 @@ struct InferenceEngine<'a> {
     /// of this run so `_fln_proof_conversion.<N>` names are never reused with
     /// different binder types while `proof_conv_equiv` retains prior merges.
     proof_conv_next_local: u64,
+    /// Persistent type-inference and WHNF caches shared across all
+    /// `proof_conversion` calls of one inference run.
+    proof_conv_caches: proof_conversion::ProofConvCaches,
     /// Shared argument comparison memo for `def_eq` calls, scoped to `argument_memo_bindings`.
     argument_memo: ArgumentMemo,
     argument_memo_bindings: Vec<FreeBinding>,
@@ -5819,7 +5822,7 @@ impl<'a> InferenceEngine<'a> {
             .ok_or(LeafHalt::Fault(InferenceFault::EmptyWorklist))?;
         let mut budget = self.control.budget;
         budget.max_steps = budget.max_steps.saturating_sub(self.control.progress.steps);
-        match proof_conversion::proof_conversion_with_equiv(
+        match proof_conversion::proof_conversion_with_caches(
             actual,
             expected,
             context,
@@ -5827,6 +5830,8 @@ impl<'a> InferenceEngine<'a> {
             budget,
             &mut self.proof_conv_equiv,
             &mut self.proof_conv_next_local,
+            &mut self.proof_conv_caches,
+            &mut self.constant_lookup,
             &mut *self.cancelled,
         ) {
             ProofConversionOutcome::Complete { equal, polls } => {
@@ -6485,6 +6490,7 @@ fn infer_policy(
         domain_conversions: proof_conversion::DomainEqualityCache::default(),
         proof_conv_equiv: proof_conversion::EquivManager::new(max_equiv_nodes),
         proof_conv_next_local: 0,
+        proof_conv_caches: proof_conversion::ProofConvCaches::default(),
         argument_memo: ArgumentMemo::default(),
         argument_memo_bindings: Vec::new(),
         const_type_cache: ConstInstCache::default(),

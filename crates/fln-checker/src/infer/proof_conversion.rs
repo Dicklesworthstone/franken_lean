@@ -107,7 +107,7 @@ struct Probe<'a> {
     reserved: Option<BTreeSet<WireName>>,
     unreserved_nested: Vec<(WireExpr, WireExpr)>,
     next: u64,
-    constant_lookup: crate::environment::ConstantLookupCache,
+    constant_lookup: &'a mut crate::environment::ConstantLookupCache,
     /// Pairs whose congruence attempt failed. Like the pin's `failed_before`,
     /// it only stops the attempt being repeated; the pair itself takes the
     /// other rules.
@@ -124,8 +124,13 @@ struct Probe<'a> {
     disproven: PairSet,
     /// The untyped converter's answers in this run (`PairAnswers`).
     answers: PairAnswers,
-    /// Types already inferred in this run (`InferredTypes`).
-    inferred: InferredTypes,
+    /// Types and WHNF reductions persisted across `proof_conversion` calls of
+    /// one inference run (valid because every local name in one run has one
+    /// unique immutable type and optional `let` value).
+    caches: &'a mut ProofConvCaches,
+    /// Terms refused by `infer_without_proof_conversion` within this single
+    /// probe call (never persisted across calls).
+    local_infer_refused: InferredTypes,
     /// The local each binder and eta task opened (`OpenedLocals`).
     opened: OpenedLocals,
 }
@@ -272,18 +277,34 @@ impl OpenedLocals {
 /// inferred type is identical across contexts of this run. Stops and faults are
 /// never recorded.
 #[derive(Default)]
+pub(super) struct ProofConvCaches {
+    inferred: InferredTypes,
+    whnf: WhnfTermCache,
+    whnf_core: WhnfCoreTermCache,
+    whnf_proj_core: WhnfCoreTermCache,
+}
+
+#[derive(Clone)]
+struct InferredTypeEntry {
+    term: WireExpr,
+    answer: Option<WireExpr>,
+    has_free: bool,
+    steps_needed: u64,
+}
+
+#[derive(Default)]
 struct InferredTypes {
     current: InferredTypeTable,
     previous: InferredTypeTable,
 }
 #[derive(Default)]
 struct InferredTypeTable {
-    buckets: crate::whnf::memo::PrehashedMap<SmallBucket<(WireExpr, Option<WireExpr>)>>,
+    buckets: crate::whnf::memo::PrehashedMap<SmallBucket<InferredTypeEntry>>,
     nodes: usize,
 }
 impl InferredTypeTable {
     #[inline]
-    fn get(&self, fingerprint: u64, term: &WireExpr) -> Option<Option<WireExpr>> {
+    fn get(&self, fingerprint: u64, term: &WireExpr) -> Option<&InferredTypeEntry> {
         if self.buckets.is_empty() {
             return None;
         }
@@ -291,8 +312,7 @@ impl InferredTypeTable {
             .get(&fingerprint)?
             .as_slice()
             .iter()
-            .find(|(stored, _)| stored.alpha_eq(term))
-            .map(|(_, answer)| answer.clone())
+            .find(|entry| entry.term.alpha_eq(term))
     }
 }
 impl InferredTypes {
@@ -303,12 +323,19 @@ impl InferredTypes {
         term.alpha_cached_hash()
     }
     #[inline]
-    fn get(&self, fingerprint: u64, term: &WireExpr) -> Option<Option<WireExpr>> {
+    fn get(&self, fingerprint: u64, term: &WireExpr) -> Option<&InferredTypeEntry> {
         self.current
             .get(fingerprint, term)
             .or_else(|| self.previous.get(fingerprint, term))
     }
-    fn insert(&mut self, fingerprint: u64, term: &WireExpr, answer: Option<WireExpr>) {
+    fn insert(
+        &mut self,
+        fingerprint: u64,
+        term: &WireExpr,
+        answer: Option<WireExpr>,
+        has_free: bool,
+        steps_needed: u64,
+    ) {
         let answer_nodes = answer.as_ref().map_or(0, |ty| ty.nodes().len());
         let nodes = term.nodes().len().saturating_add(answer_nodes);
         if nodes > Self::MAX_GENERATION_NODES {
@@ -317,9 +344,15 @@ impl InferredTypes {
         if self.current.nodes.saturating_add(nodes) > Self::MAX_GENERATION_NODES {
             self.previous = std::mem::take(&mut self.current);
         }
+        let entry = InferredTypeEntry {
+            term: term.clone(),
+            answer,
+            has_free,
+            steps_needed,
+        };
         match self.current.buckets.entry(fingerprint) {
             std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(SmallBucket::One((term.clone(), answer)));
+                slot.insert(SmallBucket::One(entry));
                 self.current.nodes += nodes;
             }
             std::collections::hash_map::Entry::Occupied(mut slot) => {
@@ -328,14 +361,213 @@ impl InferredTypes {
                     && !bucket
                         .as_slice()
                         .iter()
-                        .any(|(stored, _)| stored.alpha_eq(term))
+                        .any(|stored| stored.term.alpha_eq(term))
                 {
-                    bucket.push((term.clone(), answer));
+                    bucket.push(entry);
                     self.current.nodes += nodes;
                 }
             }
         }
     }
+}
+
+#[derive(Clone)]
+struct WhnfTermEntry {
+    term: WireExpr,
+    reduced: WireExpr,
+    has_free: bool,
+    steps: u64,
+    reductions: u64,
+}
+
+#[derive(Default)]
+struct WhnfTermCache {
+    current: WhnfTermTable,
+    previous: WhnfTermTable,
+}
+
+#[derive(Default)]
+struct WhnfTermTable {
+    buckets: crate::whnf::memo::PrehashedMap<SmallBucket<WhnfTermEntry>>,
+    nodes: usize,
+}
+
+impl WhnfTermTable {
+    #[inline]
+    fn get(&self, fingerprint: u64, term: &WireExpr) -> Option<&WhnfTermEntry> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        self.buckets
+            .get(&fingerprint)?
+            .as_slice()
+            .iter()
+            .find(|entry| entry.term == *term)
+    }
+}
+
+impl WhnfTermCache {
+    const MAX_GENERATION_NODES: usize = 1 << 20;
+    const MAX_BUCKET: usize = 8;
+
+    #[inline]
+    fn fingerprint(term: &WireExpr) -> u64 {
+        term.cached_hash()
+    }
+
+    #[inline]
+    fn get(&self, fingerprint: u64, term: &WireExpr) -> Option<&WhnfTermEntry> {
+        self.current
+            .get(fingerprint, term)
+            .or_else(|| self.previous.get(fingerprint, term))
+    }
+
+    fn insert(
+        &mut self,
+        fingerprint: u64,
+        term: &WireExpr,
+        reduced: WireExpr,
+        has_free: bool,
+        steps: u64,
+        reductions: u64,
+    ) {
+        let nodes = term.nodes().len().saturating_add(reduced.nodes().len());
+        if nodes > Self::MAX_GENERATION_NODES {
+            return;
+        }
+        if self.current.nodes.saturating_add(nodes) > Self::MAX_GENERATION_NODES {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        let entry = WhnfTermEntry {
+            term: term.clone(),
+            reduced,
+            has_free,
+            steps,
+            reductions,
+        };
+        match self.current.buckets.entry(fingerprint) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(SmallBucket::One(entry));
+                self.current.nodes += nodes;
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let bucket = slot.get_mut();
+                if bucket.len() < Self::MAX_BUCKET
+                    && !bucket.as_slice().iter().any(|stored| stored.term == *term)
+                {
+                    bucket.push(entry);
+                    self.current.nodes += nodes;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct WhnfCoreTermEntry {
+    term: WireExpr,
+    /// `None` means `WhnfCoreOutcome::Unchanged`; `Some(r)` means `Complete(r)`.
+    reduced: Option<WireExpr>,
+    has_free: bool,
+    steps: u64,
+    reductions: u64,
+}
+
+#[derive(Default)]
+struct WhnfCoreTermCache {
+    current: WhnfCoreTermTable,
+    previous: WhnfCoreTermTable,
+}
+
+#[derive(Default)]
+struct WhnfCoreTermTable {
+    buckets: crate::whnf::memo::PrehashedMap<SmallBucket<WhnfCoreTermEntry>>,
+    nodes: usize,
+}
+
+impl WhnfCoreTermTable {
+    #[inline]
+    fn get(&self, fingerprint: u64, term: &WireExpr) -> Option<&WhnfCoreTermEntry> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        self.buckets
+            .get(&fingerprint)?
+            .as_slice()
+            .iter()
+            .find(|entry| entry.term == *term)
+    }
+}
+
+impl WhnfCoreTermCache {
+    const MAX_GENERATION_NODES: usize = 1 << 20;
+    const MAX_BUCKET: usize = 8;
+
+    #[inline]
+    fn fingerprint(term: &WireExpr) -> u64 {
+        term.cached_hash()
+    }
+
+    #[inline]
+    fn get(&self, fingerprint: u64, term: &WireExpr) -> Option<&WhnfCoreTermEntry> {
+        self.current
+            .get(fingerprint, term)
+            .or_else(|| self.previous.get(fingerprint, term))
+    }
+
+    fn insert(
+        &mut self,
+        fingerprint: u64,
+        term: &WireExpr,
+        reduced: Option<WireExpr>,
+        has_free: bool,
+        steps: u64,
+        reductions: u64,
+    ) {
+        let reduced_nodes = reduced.as_ref().map_or(0, |r| r.nodes().len());
+        let nodes = term.nodes().len().saturating_add(reduced_nodes);
+        if nodes > Self::MAX_GENERATION_NODES {
+            return;
+        }
+        if self.current.nodes.saturating_add(nodes) > Self::MAX_GENERATION_NODES {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        let entry = WhnfCoreTermEntry {
+            term: term.clone(),
+            reduced,
+            has_free,
+            steps,
+            reductions,
+        };
+        match self.current.buckets.entry(fingerprint) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(SmallBucket::One(entry));
+                self.current.nodes += nodes;
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let bucket = slot.get_mut();
+                if bucket.len() < Self::MAX_BUCKET
+                    && !bucket.as_slice().iter().any(|stored| stored.term == *term)
+                {
+                    bucket.push(entry);
+                    self.current.nodes += nodes;
+                }
+            }
+        }
+    }
+}
+
+/// Returns `Some(has_free)` when every free variable in `term` is bound in
+/// `context`, or `None` if any free variable is absent from `context`.
+fn scan_free_locals_in_context(term: &WireExpr, context: &InferenceContext) -> Option<bool> {
+    let mut has_free = false;
+    for node in term.nodes() {
+        if let ExprNode::Free { name } = node {
+            context.local(name)?;
+            has_free = true;
+        }
+    }
+    Some(has_free)
 }
 
 fn all_free_locals_in_context(term: &WireExpr, context: &InferenceContext) -> bool {
@@ -1814,15 +2046,33 @@ impl Probe<'_> {
         }
     }
     fn infer(&mut self, term: &WireExpr, context: &InferenceContext) -> Result<Option<WireExpr>> {
-        let scoped = all_free_locals_in_context(term, context);
         let fingerprint = InferredTypes::fingerprint(term);
-        if scoped && let Some(cached) = self.inferred.get(fingerprint, term) {
+        let remaining_steps = self.budget.max_steps.saturating_sub(self.steps);
+        if let Some(entry) = self.caches.inferred.get(fingerprint, term)
+            && remaining_steps >= entry.steps_needed
+            && (!entry.has_free || all_free_locals_in_context(term, context))
+        {
+            let answer = entry.answer.clone();
             self.tick()?;
-            return Ok(cached);
+            return Ok(answer);
         }
+        if let Some(entry) = self.local_infer_refused.get(fingerprint, term)
+            && (!entry.has_free || all_free_locals_in_context(term, context))
+        {
+            self.tick()?;
+            return Ok(None);
+        }
+        let steps_before = self.steps;
         if let Some(fast) = self.try_fast_nondep_const_app_type(term, context)? {
-            if scoped {
-                self.inferred.insert(fingerprint, term, Some(fast.clone()));
+            if let Some(has_free) = scan_free_locals_in_context(term, context) {
+                let steps_needed = self.steps.saturating_sub(steps_before);
+                self.caches.inferred.insert(
+                    fingerprint,
+                    term,
+                    Some(fast.clone()),
+                    has_free,
+                    steps_needed,
+                );
             }
             return Ok(Some(fast));
         }
@@ -1836,15 +2086,66 @@ impl Probe<'_> {
             InferenceOutcome::Refused { .. } | InferenceOutcome::Deferred { .. } => None,
             halt => return Err(Box::new(halt)),
         };
-        if scoped {
-            self.inferred.insert(fingerprint, term, answer.clone());
+        if let Some(has_free) = scan_free_locals_in_context(term, context) {
+            let steps_needed = self.steps.saturating_sub(steps_before);
+            if answer.is_some() {
+                self.caches.inferred.insert(
+                    fingerprint,
+                    term,
+                    answer.clone(),
+                    has_free,
+                    steps_needed,
+                );
+            } else {
+                self.local_infer_refused
+                    .insert(fingerprint, term, None, has_free, steps_needed);
+            }
         }
         Ok(answer)
     }
     fn whnf(&mut self, term: &WireExpr, context: &InferenceContext) -> Result<Option<WireExpr>> {
         let budget = self.budget.whnf;
+        let fingerprint = WhnfTermCache::fingerprint(term);
+        if let Some(entry) = self.caches.whnf.get(fingerprint, term)
+            && entry.steps <= budget.max_steps
+            && entry.reductions <= budget.max_reductions
+            && (term.nodes().len() as u64 <= budget.materialization.max_steps
+                && term.nodes().len() as u64 <= budget.materialization.max_arena_nodes
+                && term.owned_units() <= budget.materialization.max_output_units)
+            && (!entry.has_free || all_free_locals_in_context(term, context))
+        {
+            let reduced = entry.reduced.clone();
+            self.tick()?;
+            return Ok(Some(reduced));
+        }
         let result = whnf_with(term, context.reduction(), budget, &mut || self.poll());
-        self.whnf_result(result)
+        self.check_stop()?;
+        match result {
+            WhnfOutcome::Complete(result) => {
+                if let Some(has_free) = scan_free_locals_in_context(term, context) {
+                    self.caches.whnf.insert(
+                        fingerprint,
+                        term,
+                        result.term.clone(),
+                        has_free,
+                        result.steps,
+                        result.reductions,
+                    );
+                }
+                Ok(Some(result.term))
+            }
+            WhnfOutcome::Refused(_) => Ok(None),
+            WhnfOutcome::Inconclusive(stop) => Err(Box::new(InferenceOutcome::Inconclusive(
+                InferenceStop::Whnf {
+                    argument: 0,
+                    stop: Box::new(stop),
+                    progress: self.progress(),
+                },
+            ))),
+            WhnfOutcome::InternalFault(fault) => {
+                Err(self.fault(InferenceFault::Whnf { argument: 0, fault }))
+            }
+        }
     }
     /// Core normalization (`DeltaMode::Disabled`, `ClosedPair`) for comparands
     /// in typed lazy delta. Returns `Ok(Some(None))` when already in `whnf_core`
@@ -1856,6 +2157,24 @@ impl Probe<'_> {
         context: &InferenceContext,
     ) -> Result<Option<Option<Term>>> {
         let budget = self.budget.whnf;
+        let fingerprint = WhnfCoreTermCache::fingerprint(&term.expr);
+        if let Some(entry) = self.caches.whnf_core.get(fingerprint, &term.expr)
+            && entry.steps <= budget.max_steps
+            && entry.reductions <= budget.max_reductions
+            && (term.copied
+                || (term.expr.nodes().len() as u64 <= budget.materialization.max_steps
+                    && term.expr.nodes().len() as u64 <= budget.materialization.max_arena_nodes
+                    && term.expr.owned_units() <= budget.materialization.max_output_units))
+            && (!entry.has_free || all_free_locals_in_context(&term.expr, context))
+        {
+            let reduced = entry.reduced.clone();
+            self.tick()?;
+            return Ok(Some(reduced.map(|r| {
+                let copied = r.is_compact()
+                    && self.budget.materialization == self.budget.whnf.materialization;
+                Term::with_copy_status(r, copied)
+            })));
+        }
         let result = crate::whnf::whnf_comparand_core_of_with(
             term.as_whnf_input(),
             term.root(),
@@ -1865,8 +2184,32 @@ impl Probe<'_> {
         );
         self.check_stop()?;
         match result {
-            crate::whnf::WhnfCoreOutcome::Unchanged { .. } => Ok(Some(None)),
+            crate::whnf::WhnfCoreOutcome::Unchanged {
+                steps, reductions, ..
+            } => {
+                if let Some(has_free) = scan_free_locals_in_context(&term.expr, context) {
+                    self.caches.whnf_core.insert(
+                        fingerprint,
+                        &term.expr,
+                        None,
+                        has_free,
+                        steps,
+                        reductions,
+                    );
+                }
+                Ok(Some(None))
+            }
             crate::whnf::WhnfCoreOutcome::Complete { result, copied } => {
+                if let Some(has_free) = scan_free_locals_in_context(&term.expr, context) {
+                    self.caches.whnf_core.insert(
+                        fingerprint,
+                        &term.expr,
+                        Some(result.term.clone()),
+                        has_free,
+                        result.steps,
+                        result.reductions,
+                    );
+                }
                 Ok(Some(Some(Term::with_copy_status(result.term, copied))))
             }
             crate::whnf::WhnfCoreOutcome::Refused(_) => Ok(None),
@@ -1893,6 +2236,24 @@ impl Probe<'_> {
         context: &InferenceContext,
     ) -> Result<Option<Option<Term>>> {
         let budget = self.budget.whnf;
+        let fingerprint = WhnfCoreTermCache::fingerprint(&term.expr);
+        if let Some(entry) = self.caches.whnf_proj_core.get(fingerprint, &term.expr)
+            && entry.steps <= budget.max_steps
+            && entry.reductions <= budget.max_reductions
+            && (term.copied
+                || (term.expr.nodes().len() as u64 <= budget.materialization.max_steps
+                    && term.expr.nodes().len() as u64 <= budget.materialization.max_arena_nodes
+                    && term.expr.owned_units() <= budget.materialization.max_output_units))
+            && (!entry.has_free || all_free_locals_in_context(&term.expr, context))
+        {
+            let reduced = entry.reduced.clone();
+            self.tick()?;
+            return Ok(Some(reduced.map(|r| {
+                let copied = r.is_compact()
+                    && self.budget.materialization == self.budget.whnf.materialization;
+                Term::with_copy_status(r, copied)
+            })));
+        }
         let result = crate::whnf::whnf_comparand_proj_core_of_with(
             term.as_whnf_input(),
             term.root(),
@@ -1902,8 +2263,32 @@ impl Probe<'_> {
         );
         self.check_stop()?;
         match result {
-            crate::whnf::WhnfCoreOutcome::Unchanged { .. } => Ok(Some(None)),
+            crate::whnf::WhnfCoreOutcome::Unchanged {
+                steps, reductions, ..
+            } => {
+                if let Some(has_free) = scan_free_locals_in_context(&term.expr, context) {
+                    self.caches.whnf_proj_core.insert(
+                        fingerprint,
+                        &term.expr,
+                        None,
+                        has_free,
+                        steps,
+                        reductions,
+                    );
+                }
+                Ok(Some(None))
+            }
             crate::whnf::WhnfCoreOutcome::Complete { result, copied } => {
+                if let Some(has_free) = scan_free_locals_in_context(&term.expr, context) {
+                    self.caches.whnf_proj_core.insert(
+                        fingerprint,
+                        &term.expr,
+                        Some(result.term.clone()),
+                        has_free,
+                        result.steps,
+                        result.reductions,
+                    );
+                }
                 Ok(Some(Some(Term::with_copy_status(result.term, copied))))
             }
             crate::whnf::WhnfCoreOutcome::Refused(_) => Ok(None),
@@ -4394,10 +4779,39 @@ pub(super) fn proof_conversion_with_equiv(
     left: &WireExpr,
     right: &WireExpr,
     context: &InferenceContext,
+    mode: InferenceMode,
+    budget: InferenceBudget,
+    equiv: &mut EquivManager,
+    next_local: &mut u64,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> ProofConversionOutcome {
+    let mut caches = ProofConvCaches::default();
+    let mut constant_lookup = crate::environment::ConstantLookupCache::default();
+    proof_conversion_with_caches(
+        left,
+        right,
+        context,
+        mode,
+        budget,
+        equiv,
+        next_local,
+        &mut caches,
+        &mut constant_lookup,
+        cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn proof_conversion_with_caches(
+    left: &WireExpr,
+    right: &WireExpr,
+    context: &InferenceContext,
     _mode: InferenceMode,
     budget: InferenceBudget,
     equiv: &mut EquivManager,
     next_local: &mut u64,
+    caches: &mut ProofConvCaches,
+    constant_lookup: &mut crate::environment::ConstantLookupCache,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> ProofConversionOutcome {
     let mut probe = Probe {
@@ -4412,13 +4826,14 @@ pub(super) fn proof_conversion_with_equiv(
         reserved: None,
         unreserved_nested: Vec::new(),
         next: *next_local,
-        constant_lookup: crate::environment::ConstantLookupCache::default(),
+        constant_lookup,
         incongruent: PairSet::default(),
         proven: PairSet::default(),
         equiv,
         disproven: PairSet::default(),
         answers: PairAnswers::default(),
-        inferred: InferredTypes::default(),
+        caches,
+        local_infer_refused: InferredTypes::default(),
         opened: OpenedLocals::default(),
     };
     let outcome = match probe.run(left, right, context, true) {
@@ -5062,7 +5477,7 @@ mod tests {
             reserved: None,
             unreserved_nested: Vec::new(),
             next: 0,
-            constant_lookup: crate::environment::ConstantLookupCache::default(),
+            constant_lookup: &mut crate::environment::ConstantLookupCache::default(),
             incongruent: PairSet::default(),
             proven: PairSet::default(),
             equiv: &mut EquivManager::new(
@@ -5070,7 +5485,8 @@ mod tests {
             ),
             disproven: PairSet::default(),
             answers: PairAnswers::default(),
-            inferred: InferredTypes::default(),
+            caches: &mut ProofConvCaches::default(),
+            local_infer_refused: InferredTypes::default(),
             opened: OpenedLocals::default(),
         };
         let equal = probe
@@ -5080,9 +5496,9 @@ mod tests {
         // Only the entry term `d12` and its type `T` should have been inferred;
         // intermediate delta states `d11..d1` must not re-run `proof_status`.
         assert!(
-            probe.inferred.current.buckets.len() <= 3,
+            probe.caches.inferred.current.buckets.len() <= 3,
             "intermediate lazy-delta steps must not re-run proof_type inference: inferred_buckets={}",
-            probe.inferred.current.buckets.len()
+            probe.caches.inferred.current.buckets.len()
         );
         // Only the logical root pair `(d12, d0)` enters `proven`; intermediate
         // delta pairs `(d11, d0) .. (d1, d0)` must not thrash `PairSet`.
@@ -5252,7 +5668,7 @@ mod tests {
             reserved: None,
             unreserved_nested: Vec::new(),
             next: 0,
-            constant_lookup: crate::environment::ConstantLookupCache::default(),
+            constant_lookup: &mut crate::environment::ConstantLookupCache::default(),
             incongruent: PairSet::default(),
             proven: PairSet::default(),
             equiv: &mut EquivManager::new(
@@ -5260,7 +5676,8 @@ mod tests {
             ),
             disproven: PairSet::default(),
             answers: PairAnswers::default(),
-            inferred: InferredTypes::default(),
+            caches: &mut ProofConvCaches::default(),
+            local_infer_refused: InferredTypes::default(),
             opened: OpenedLocals::default(),
         };
         assert!(
@@ -5730,7 +6147,7 @@ mod tests {
             reserved: None,
             unreserved_nested: Vec::new(),
             next: 0,
-            constant_lookup: crate::environment::ConstantLookupCache::default(),
+            constant_lookup: &mut crate::environment::ConstantLookupCache::default(),
             incongruent: PairSet::default(),
             proven: PairSet::default(),
             equiv: &mut EquivManager::new(
@@ -5738,7 +6155,8 @@ mod tests {
             ),
             disproven: PairSet::default(),
             answers: PairAnswers::default(),
-            inferred: InferredTypes::default(),
+            caches: &mut ProofConvCaches::default(),
+            local_infer_refused: InferredTypes::default(),
             opened: OpenedLocals::default(),
         };
         assert!(
@@ -6439,7 +6857,7 @@ mod tests {
             reserved: None,
             unreserved_nested: Vec::new(),
             next: 0,
-            constant_lookup: crate::environment::ConstantLookupCache::default(),
+            constant_lookup: &mut crate::environment::ConstantLookupCache::default(),
             incongruent: PairSet::default(),
             proven: PairSet::default(),
             equiv: &mut EquivManager::new(
@@ -6447,7 +6865,8 @@ mod tests {
             ),
             disproven: PairSet::default(),
             answers: PairAnswers::default(),
-            inferred: InferredTypes::default(),
+            caches: &mut ProofConvCaches::default(),
+            local_infer_refused: InferredTypes::default(),
             opened: OpenedLocals::default(),
         };
         let structure = |term: &WireExpr| match term.node(term.root()) {
@@ -6737,7 +7156,7 @@ mod tests {
             reserved: None,
             unreserved_nested: Vec::new(),
             next: 0,
-            constant_lookup: crate::environment::ConstantLookupCache::default(),
+            constant_lookup: &mut crate::environment::ConstantLookupCache::default(),
             incongruent: PairSet::default(),
             proven: PairSet::default(),
             equiv: &mut EquivManager::new(
@@ -6745,7 +7164,8 @@ mod tests {
             ),
             disproven: PairSet::default(),
             answers: PairAnswers::default(),
-            inferred: InferredTypes::default(),
+            caches: &mut ProofConvCaches::default(),
+            local_infer_refused: InferredTypes::default(),
             opened: OpenedLocals::default(),
         };
         assert!(
