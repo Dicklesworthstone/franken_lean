@@ -1237,6 +1237,13 @@ impl OleanCheckLimits {
         self.admission = self.admission.with_high_risk_k1_steps(steps);
         self
     }
+
+    /// Override the per-declaration execution step budget for both K1 and the
+    /// independent checker (`fln-checker`), keeping their ceilings aligned.
+    pub fn with_max_steps(mut self, steps: u64) -> Self {
+        self.admission = self.admission.with_max_steps(steps);
+        self
+    }
 }
 
 /// Deterministic summary of how a [`VerificationPolicy`] routed declarations to
@@ -10827,6 +10834,23 @@ pub struct CheckerExecutionLimits {
     pub admission: CheckerAdmissionBudget,
 }
 
+impl CheckerExecutionLimits {
+    /// Scale the independent checker's WHNF, inference, defeq, and term step
+    /// ceilings to match an explicit caller-supplied per-declaration step limit.
+    /// At `steps == 500_000_000` this reproduces [`Self::default`] identically.
+    pub fn with_max_steps(mut self, steps: u64) -> Self {
+        let reductions = (steps / 5).max(100_000_000).min(steps);
+        let term_steps = (steps / 5).max(100_000_000).min(steps);
+        let term = fln_checker::term::TermBudget::new(term_steps, term_steps.saturating_mul(2))
+            .with_max_arena_nodes(100_000_000);
+        let whnf = fln_checker::whnf::WhnfBudget::new(steps, reductions, term);
+        let inference =
+            fln_checker::infer::InferenceBudget::new(steps, reductions, term, term).with_whnf(whnf);
+        self.admission = CheckerAdmissionBudget::new(inference, whnf, inference.defeq);
+        self
+    }
+}
+
 impl Default for CheckerExecutionLimits {
     fn default() -> Self {
         let term = fln_checker::term::TermBudget::new(100_000_000, 200_000_000)
@@ -10910,6 +10934,14 @@ impl EngineAdmissionLimits {
     /// Override the K1 step threshold for the high-risk checker floor.
     pub fn with_high_risk_k1_steps(mut self, steps: u64) -> Self {
         self.high_risk_k1_steps = steps;
+        self
+    }
+
+    /// Override the per-declaration execution step budget for both K1 and
+    /// `fln-checker` consistently.
+    pub fn with_max_steps(mut self, steps: u64) -> Self {
+        self.kernel.steps = steps;
+        self.checker = self.checker.with_max_steps(steps);
         self
     }
 }

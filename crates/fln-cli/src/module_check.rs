@@ -19,14 +19,15 @@ const DEFAULT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ROOTS: usize = 64;
 const MAX_NAME_BYTES: usize = 16 * 1024;
 const MAX_NAME_DEPTH: usize = 128;
-pub(super) const HELP: &str = "Usage: fln check-module [--json] [--jobs N] [--max-bytes BYTES] [--olean-epoch TAG] MODULE ROOT...\n\nCheck one compiled module and every transitive import through K1 and the\nindependent checker. ROOTs are explicit .olean search directories; no\nambient LEAN_PATH, source files, cache records or upstream executables are used.\nOnly the requested closure is read, not unrelated artifacts under those roots.\nAmbiguous modules and traversed symlinks are refused. All companion parts\ncome from the same root. --max-bytes bounds the captured closure together\n(default 256 MiB); --jobs is 1..64 (default 1); --olean-epoch selects a\nrecognized Lean 4 header identity (default: v4.32.0).\n\nThe fln.check-module/1 report names every checked module and the content\nhashes of its captured parts. Success is declaration checking relative to\nthe artifacts' axioms, not validation of the axioms or execution of extensions.\nIt is not a whole-library, source-elaboration or full Lean compatibility claim.\n\nExit: 0 complete; 1 failed; 2 usage; 3 inconclusive/resource; 4 internal fault.\n";
+pub(super) const HELP: &str = "Usage: fln check-module [--json] [--jobs N] [--max-bytes BYTES] [--max-steps N] [--olean-epoch TAG] MODULE ROOT...\n\nCheck one compiled module and every transitive import through K1 and the\nindependent checker. ROOTs are explicit .olean search directories; no\nambient LEAN_PATH, source files, cache records or upstream executables are used.\nOnly the requested closure is read, not unrelated artifacts under those roots.\nAmbiguous modules and traversed symlinks are refused. All companion parts\ncome from the same root. --max-bytes bounds the captured closure together\n(default 256 MiB); --max-steps overrides the per-declaration K1 and checker\nstep ceiling (default 500000000); --jobs is 1..64 (default 1); --olean-epoch\nselects a recognized Lean 4 header identity (default: v4.32.0).\n\nThe fln.check-module/1 report names every checked module and the content\nhashes of its captured parts. Success is declaration checking relative to\nthe artifacts' axioms, not validation of the axioms or execution of extensions.\nIt is not a whole-library, source-elaboration or full Lean compatibility claim.\n\nExit: 0 complete; 1 failed; 2 usage; 3 inconclusive/resource; 4 internal fault.\n";
 
-pub(super) const COMPARE_HELP: &str = "Usage: fln compare-challenge [--config COMPARATOR_JSON] [--challenge-module MOD] [--solution-module MOD] [--theorem NAME]... [--definition NAME]... [--permitted-axiom NAME]... [--olean-epoch TAG] [--jobs N] [--max-bytes BYTES] [--json] ROOT...\n\nEnd-to-end dual-kernel (K1 + independent checker) statement, transitive\ndefinition, and axiom verifier compatible with comparator.json manifests.\n\n1. Checks 100% of solution-module's transitive .olean import closure through\n   both K1 and fln-checker under Release policy (zero skipped declarations).\n2. When a challenge module is supplied, verifies every target theorem is a\n   checked Theorem (never an Axiom) whose universe parameters, type, and full\n   transitive definition cone match the challenge specification.\n3. Audits the exact transitive axiom closure (including recursor rules) of\n   every target theorem, failing closed on sorryAx, Lean.ofReduceBool,\n   Lean.trustCompiler, Lean.reduceBool, any unsafe dependency, or any axiom\n   outside permitted_axioms (default: propext, Quot.sound, Classical.choice).\n\nExit: 0 verified; 1 failed/mismatch/forbidden-axiom; 2 usage; 3 inconclusive/resource; 4 internal fault.\n";
+pub(super) const COMPARE_HELP: &str = "Usage: fln compare-challenge [--config COMPARATOR_JSON] [--challenge-module MOD] [--solution-module MOD] [--theorem NAME]... [--definition NAME]... [--permitted-axiom NAME]... [--olean-epoch TAG] [--jobs N] [--max-bytes BYTES] [--max-steps N] [--json] ROOT...\n\nEnd-to-end dual-kernel (K1 + independent checker) statement, transitive\ndefinition, and axiom verifier compatible with comparator.json manifests.\n\n1. Checks 100% of solution-module's transitive .olean import closure through\n   both K1 and fln-checker under Release policy (zero skipped declarations).\n2. When a challenge module is supplied, verifies every target theorem is a\n   checked Theorem (never an Axiom) whose universe parameters, type, and full\n   transitive definition cone match the challenge specification.\n3. Audits the exact transitive axiom closure (including recursor rules) of\n   every target theorem, failing closed on sorryAx, Lean.ofReduceBool,\n   Lean.trustCompiler, Lean.reduceBool, any unsafe dependency, or any axiom\n   outside permitted_axioms (default: propext, Quot.sound, Classical.choice).\n\nExit: 0 verified; 1 failed/mismatch/forbidden-axiom; 2 usage; 3 inconclusive/resource; 4 internal fault.\n";
 
 struct Config {
     module: Name,
     roots: Vec<PathBuf>,
     max_bytes: usize,
+    max_steps: Option<u64>,
     jobs: NonZeroUsize,
     olean_epoch: Option<String>,
     json: bool,
@@ -115,8 +116,31 @@ fn parse_epoch_tag(value: &OsString) -> Result<String> {
     Ok(text.to_owned())
 }
 
-fn limits_with_epoch(max_bytes: usize, olean_epoch: Option<&str>) -> OleanCheckLimits {
-    let limits = OleanCheckLimits::new(max_bytes, Budget::for_stack_bytes(STACK_BYTES));
+fn decimal_u64_positive(value: &OsString, flag: &str) -> Result<u64> {
+    let value = value
+        .to_str()
+        .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+        .ok_or_else(|| Failure::usage(format!("{flag} requires a positive decimal integer")))?;
+    let parsed: u64 = value
+        .parse()
+        .map_err(|_| Failure::usage(format!("{flag} exceeds 64-bit integer range")))?;
+    if parsed == 0 {
+        return Err(Failure::usage(format!(
+            "{flag} requires a positive decimal integer"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn limits_with_epoch(
+    max_bytes: usize,
+    max_steps: Option<u64>,
+    olean_epoch: Option<&str>,
+) -> OleanCheckLimits {
+    let mut limits = OleanCheckLimits::new(max_bytes, Budget::for_stack_bytes(STACK_BYTES));
+    if let Some(steps) = max_steps {
+        limits = limits.with_max_steps(steps);
+    }
     match olean_epoch {
         Some(tag) => limits
             .with_olean_epoch_tag(tag)
@@ -128,6 +152,7 @@ fn limits_with_epoch(max_bytes: usize, olean_epoch: Option<&str>) -> OleanCheckL
 fn parse(arguments: Vec<OsString>) -> Result<Config> {
     let mut json = false;
     let mut max_bytes = None;
+    let mut max_steps = None;
     let mut jobs = None;
     let mut olean_epoch = None;
     let mut positional = Vec::new();
@@ -170,6 +195,19 @@ fn parse(arguments: Vec<OsString>) -> Result<Config> {
                     .ok_or_else(|| Failure::usage("--max-bytes requires a value"))?,
             };
             max_bytes = Some(decimal(&value, "--max-bytes")?);
+            continue;
+        }
+        if options && (text == "--max-steps" || text.starts_with("--max-steps=")) {
+            if max_steps.is_some() {
+                return Err(Failure::usage("--max-steps may be supplied only once"));
+            }
+            let value = match text.strip_prefix("--max-steps=") {
+                Some(s) => OsString::from(s),
+                None => args
+                    .next()
+                    .ok_or_else(|| Failure::usage("--max-steps requires a value"))?,
+            };
+            max_steps = Some(decimal_u64_positive(&value, "--max-steps")?);
             continue;
         }
         if options && (text == "--jobs" || text.starts_with("--jobs=")) {
@@ -215,6 +253,7 @@ fn parse(arguments: Vec<OsString>) -> Result<Config> {
         module,
         roots: positional.into_iter().skip(1).map(PathBuf::from).collect(),
         max_bytes: max_bytes.unwrap_or(DEFAULT_BYTES),
+        max_steps,
         jobs: jobs.unwrap_or(NonZeroUsize::MIN),
         olean_epoch,
         json,
@@ -439,7 +478,7 @@ fn capture_closure(
     let mut pending = BTreeSet::from([root_module.clone()]);
     let mut loaded = BTreeMap::new();
     let mut used = 0usize;
-    let limits = limits_with_epoch(max_bytes, olean_epoch);
+    let limits = limits_with_epoch(max_bytes, None, olean_epoch);
     while let Some(name) = pending.pop_first() {
         if loaded.contains_key(&name) {
             continue;
@@ -511,7 +550,11 @@ fn check(config: Config) -> Result<MultiplexerOutput> {
     let search = roots(&config.roots)?;
     let (modules, bytes) = capture(&config, &search)?;
     let inputs: Vec<_> = modules.iter().map(Module::input).collect();
-    let limits = limits_with_epoch(config.max_bytes, config.olean_epoch.as_deref());
+    let limits = limits_with_epoch(
+        config.max_bytes,
+        config.max_steps,
+        config.olean_epoch.as_deref(),
+    );
     let checked = Engine::from_environment(Environment::new())
         .check_olean_modules_scheduled(
             &inputs,
@@ -715,6 +758,7 @@ struct CompareConfig {
     permitted_axioms: BTreeSet<String>,
     roots: Vec<PathBuf>,
     max_bytes: usize,
+    max_steps: Option<u64>,
     jobs: NonZeroUsize,
     olean_epoch: Option<String>,
     json: bool,
@@ -1036,6 +1080,7 @@ fn parse_compare(arguments: Vec<OsString>) -> Result<CompareConfig> {
     let mut permitted_cli: Vec<String> = Vec::new();
     let mut json = false;
     let mut max_bytes = None;
+    let mut max_steps = None;
     let mut jobs = None;
     let mut olean_epoch = None;
     let mut roots_raw = Vec::new();
@@ -1131,6 +1176,13 @@ fn parse_compare(arguments: Vec<OsString>) -> Result<CompareConfig> {
                     return Err(Failure::usage("--max-bytes may be supplied only once"));
                 }
                 max_bytes = Some(decimal(&v, "--max-bytes")?);
+                continue;
+            }
+            if let Some(v) = take_opt("--max-steps", text, &mut args)? {
+                if max_steps.is_some() {
+                    return Err(Failure::usage("--max-steps may be supplied only once"));
+                }
+                max_steps = Some(decimal_u64_positive(&v, "--max-steps")?);
                 continue;
             }
             if let Some(v) = take_opt("--jobs", text, &mut args)? {
@@ -1239,6 +1291,7 @@ fn parse_compare(arguments: Vec<OsString>) -> Result<CompareConfig> {
         permitted_axioms,
         roots: roots_raw,
         max_bytes: max_bytes.unwrap_or(16 * 1024 * 1024 * 1024),
+        max_steps,
         jobs: jobs.unwrap_or(NonZeroUsize::MIN),
         olean_epoch,
         json,
@@ -1602,7 +1655,11 @@ fn decode_module_for_challenge(
 fn compare_challenge(config: CompareConfig) -> Result<MultiplexerOutput> {
     let started = Instant::now();
     let search = roots(&config.roots)?;
-    let limits = limits_with_epoch(config.max_bytes, config.olean_epoch.as_deref());
+    let limits = limits_with_epoch(
+        config.max_bytes,
+        config.max_steps,
+        config.olean_epoch.as_deref(),
+    );
     let epoch_tag = limits.olean_epoch_tag();
     let epoch_commit = limits.olean_epoch_commit();
 

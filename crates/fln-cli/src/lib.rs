@@ -11095,11 +11095,11 @@ fn check_olean_limits_with_epoch(
     policy: fln::VerificationPolicy,
     olean_epoch: Option<&str>,
 ) -> fln::OleanCheckLimits {
-    let mut budget = fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES);
+    let budget = fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES);
+    let mut limits = fln::OleanCheckLimits::new(max_bytes, budget).with_policy(policy);
     if let Some(steps) = max_steps {
-        budget.steps = steps;
+        limits = limits.with_max_steps(steps);
     }
-    let limits = fln::OleanCheckLimits::new(max_bytes, budget).with_policy(policy);
     match olean_epoch {
         Some(tag) => limits
             .with_olean_epoch_tag(tag)
