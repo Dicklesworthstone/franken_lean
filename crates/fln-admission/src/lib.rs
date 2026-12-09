@@ -1165,6 +1165,13 @@ pub struct OleanCheckLimits {
     pub max_total_bytes: usize,
     pub max_declarations: usize,
     pub max_dependency_presentations: usize,
+    /// When `false`, scheduled module-set checking still performs full
+    /// dual-kernel verification on every declaration and computes the exact
+    /// final `result_logical_root`, but sheds each module's decoded constants,
+    /// extensions, independent reading, and intermediate per-module roots
+    /// immediately after admission to keep peak RSS bounded on 10k-module
+    /// closures (e.g. `fln compare-challenge`).
+    pub retain_per_module_payloads: bool,
 }
 
 /// Default K1 step threshold above which the `standard` and `compat-bench`
@@ -1183,7 +1190,17 @@ impl OleanCheckLimits {
             max_total_bytes: max_bytes,
             max_declarations: 1_000_000,
             max_dependency_presentations: 100_000_000,
+            retain_per_module_payloads: true,
         }
+    }
+
+    /// Drop per-module decoded constant tables, extensions, independent
+    /// readings, checker projections, and intermediate per-module logical roots
+    /// immediately after each module completes dual-kernel checking while
+    /// preserving the exact final merged `Environment` and `result_logical_root`.
+    pub fn without_per_module_payloads(mut self) -> Self {
+        self.retain_per_module_payloads = false;
+        self
     }
 
     /// Configure an explicit mechanically-verified Lean 4 `.olean` header epoch
@@ -5249,7 +5266,8 @@ impl Admitted {
         let mut stop_at = count;
         let mut stopped: Option<(OleanModuleVerdict, Option<FrontierRetained>)> = None;
         let mut cancelled = false;
-        let mut shed_retained_checker_entries = Self::host_memory_sheds_checker_projections();
+        let mut shed_retained_checker_entries =
+            !limits.retain_per_module_payloads || Self::host_memory_sheds_checker_projections();
         let base = self;
         let intra_budget_ref = intra_budget.as_ref();
         let check = |job: ScheduledJob<'a>| {
@@ -5597,6 +5615,22 @@ impl Admitted {
                         {
                             *checker_entries = None;
                         }
+                        if !limits.retain_per_module_payloads
+                            && let FrontierRetained::Checked {
+                                decoded,
+                                closure_digests,
+                                checker_entries,
+                                ..
+                            } = &mut checked
+                        {
+                            *checker_entries = None;
+                            decoded.constants = Vec::new();
+                            decoded.independent = IndependentReading::Read(Vec::new());
+                            decoded.module.const_names = Vec::new();
+                            decoded.module.extensions = Vec::new();
+                            closure_digests.clear();
+                            closure_digests.shrink_to_fit();
+                        }
                         let post_sample = sample_memory();
                         if post_sample.limit_bytes.is_some_and(|limit| {
                             post_sample.rss_bytes >= (limit / 20).saturating_mul(17)
@@ -5766,8 +5800,9 @@ impl Admitted {
         // once with its owner module index so per-module LogicalRoots are computed
         // via a single O(N log N) sort and parallel slab hashing instead of
         // re-encoding and re-sorting the entire environment on every module.
+        let keep_per_module = limits.retain_per_module_payloads;
         let mut added_records: Vec<(Vec<u8>, Digest, u32)> = Vec::new();
-        let mut module_decl_counts: Vec<usize> = if empty_base {
+        let mut module_decl_counts: Vec<usize> = if empty_base && keep_per_module {
             Vec::with_capacity(scheduled.len())
         } else {
             Vec::new()
@@ -5787,31 +5822,35 @@ impl Admitted {
                 closure_digests,
                 checker_entries,
             } = scheduled;
-            if closure_digests.len() != decoded.constants.len() {
-                return Err(invariant(
-                    "a module's closure digests do not cover its constants",
-                ));
-            }
             let module_base_root = root;
-            // A constant the serial environment already holds, while this module's
-            // closure did not (or held another copy), is planned differently there.
-            let own: BTreeSet<&Name> = module
-                .admitted
-                .iter()
-                .map(|entry| entry.declaration().name())
-                .collect();
-            let repeats = decoded
-                .constants
-                .iter()
-                .zip(&closure_digests)
-                .any(|(info, copy)| {
-                    environment.entry(info.name()).is_some_and(|present| {
-                        own.contains(info.name())
-                            || copy.is_none_or(|copy| copy != present.digest())
-                    })
-                });
-            let declarations = if repeats {
-                serial_olean_rows(&environment, &decoded, declarations, limits)?
+            let declarations = if keep_per_module {
+                if closure_digests.len() != decoded.constants.len() {
+                    return Err(invariant(
+                        "a module's closure digests do not cover its constants",
+                    ));
+                }
+                // A constant the serial environment already holds, while this module's
+                // closure did not (or held another copy), is planned differently there.
+                let own: BTreeSet<&Name> = module
+                    .admitted
+                    .iter()
+                    .map(|entry| entry.declaration().name())
+                    .collect();
+                let repeats = decoded
+                    .constants
+                    .iter()
+                    .zip(&closure_digests)
+                    .any(|(info, copy)| {
+                        environment.entry(info.name()).is_some_and(|present| {
+                            own.contains(info.name())
+                                || copy.is_none_or(|copy| copy != present.digest())
+                        })
+                    });
+                if repeats {
+                    serial_olean_rows(&environment, &decoded, declarations, limits)?
+                } else {
+                    declarations
+                }
             } else {
                 declarations
             };
@@ -5825,7 +5864,7 @@ impl Admitted {
                     environment = environment
                         .with_entry(entry.clone())
                         .map_err(|_| invariant("an absent admitted constant could not be added"))?;
-                    if empty_base {
+                    if empty_base && keep_per_module {
                         added_records.push((name.to_canonical_bytes(), entry.digest(), owner_tag));
                     }
                     added.push(name.clone());
@@ -5833,10 +5872,12 @@ impl Admitted {
             }
             if !added.is_empty() {
                 admitted_any = true;
-                if empty_base {
-                    changed_modules.push(module_index);
-                } else {
-                    root = environment.logical_root(options);
+                if keep_per_module {
+                    if empty_base {
+                        changed_modules.push(module_index);
+                    } else {
+                        root = environment.logical_root(options);
+                    }
                 }
                 if let Some(checker_entries) = checker_entries {
                     if checker_projections_complete {
@@ -5861,7 +5902,7 @@ impl Admitted {
                 checker_projections_complete = false;
                 candidates.clear();
             }
-            if empty_base {
+            if empty_base && keep_per_module {
                 module_decl_counts.push(added_records.len());
             }
             checked_modules.push(CheckedOleanModule {
@@ -5873,7 +5914,11 @@ impl Admitted {
             });
         }
 
-        if empty_base && !changed_modules.is_empty() {
+        if !keep_per_module && admitted_any {
+            root = environment.logical_root(options);
+        }
+
+        if empty_base && keep_per_module && !changed_modules.is_empty() {
             added_records.sort_unstable_by(|left, right| left.0.cmp(&right.0));
             let total_name_bytes: usize = added_records.iter().map(|(n, _, _)| n.len()).sum();
             let mut name_slab = Vec::new();

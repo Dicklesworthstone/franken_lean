@@ -1592,7 +1592,7 @@ fn compare_challenge(config: CompareConfig) -> Result<MultiplexerOutput> {
         .check_olean_modules_scheduled(
             &solution_inputs,
             &KVMap::new(),
-            limits,
+            limits.without_per_module_payloads(),
             fln::OleanFrontierJobs {
                 threads: config.jobs,
                 worker_stack_bytes: STACK_BYTES,
