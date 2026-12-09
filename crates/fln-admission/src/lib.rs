@@ -2732,6 +2732,10 @@ pub struct OleanDeclarationPlan {
     /// unit in `waves[w]` depends only on units in earlier waves `< w`, and
     /// positions inside each wave are strictly increasing `order` indices.
     pub waves: Vec<Vec<usize>>,
+    /// Per-`order_pos` intra-module dependency counts and dependent lists for
+    /// zero-barrier dynamic DAG execution.
+    pub order_in_degree: Vec<usize>,
+    pub order_dependents: Vec<Vec<usize>>,
     pub already_present: Vec<(Name, CheckerAgreement)>,
     /// Non-identical repeats of an admitted name that the Reference's import
     /// accepts (`subsumesInfo`); their own bodies still need a check.
@@ -3774,6 +3778,21 @@ pub fn plan_olean_declarations(
             .collect();
         return Err(OleanCheckError::DependencyCycle { declarations });
     }
+    let mut unit_to_order_pos = vec![0_usize; units.len()];
+    for (order_pos, &unit_index) in order.iter().enumerate() {
+        unit_to_order_pos[unit_index] = order_pos;
+    }
+    let mut order_in_degree = vec![0_usize; order.len()];
+    let mut order_dependents: Vec<Vec<usize>> = vec![Vec::new(); order.len()];
+    for (order_pos, &unit_index) in order.iter().enumerate() {
+        let deps_out = &mut order_dependents[order_pos];
+        deps_out.reserve(dependents[unit_index].len());
+        for &dep_unit in &dependents[unit_index] {
+            let dep_pos = unit_to_order_pos[dep_unit];
+            deps_out.push(dep_pos);
+            order_in_degree[dep_pos] += 1;
+        }
+    }
     let mut unit_level = vec![0_usize; units.len()];
     let mut max_level = 0_usize;
     for &unit_index in &order {
@@ -3799,6 +3818,8 @@ pub fn plan_olean_declarations(
         units,
         order,
         waves,
+        order_in_degree,
+        order_dependents,
         already_present,
         subsumed,
     })
@@ -5306,6 +5327,51 @@ impl Admitted {
 
             let mut in_flight = 0_usize;
             let mut next_serial = 0;
+            // Incremental O(E) module readiness tracking + critical-path byte
+            // weights so 10k-module closures avoid O(N^2 * deg) ready scans and
+            // bottleneck import spines launch immediately at t=0.
+            let mut remaining_deps: Vec<usize> = dependencies.iter().map(BTreeSet::len).collect();
+            let mut mod_dependents: Vec<Vec<usize>> = vec![Vec::new(); count];
+            for (index, deps) in dependencies.iter().enumerate() {
+                for &dep in deps {
+                    mod_dependents[dep].push(index);
+                }
+            }
+            let artifact_weight: Vec<u64> = artifacts
+                .iter()
+                .map(|slot| match slot {
+                    Some(ScheduledArtifact::OnDemand(input)) => {
+                        (input.artifact.len()
+                            + input.server_artifact.map_or(0, |s| s.len())
+                            + input.private_artifact.map_or(0, |p| p.len()))
+                            as u64
+                    }
+                    #[cfg(test)]
+                    Some(ScheduledArtifact::Decoded(d)) => d.constants.len() as u64,
+                    None => 0,
+                })
+                .collect();
+            let mut critical_weight = vec![0_u64; count];
+            for index in (0..count).rev() {
+                let child_max = mod_dependents[index]
+                    .iter()
+                    .map(|&dep| critical_weight[dep])
+                    .max()
+                    .unwrap_or(0);
+                critical_weight[index] = artifact_weight[index].saturating_add(child_max);
+            }
+            let mut ready_pool: Vec<usize> = (0..count)
+                .filter(|&index| remaining_deps[index] == 0)
+                .collect();
+            let mut cached_sample = HostProcessMemorySource.sample();
+            let mut cached_sample_at = std::time::Instant::now();
+            let mut sample_memory = || {
+                if cached_sample_at.elapsed() >= std::time::Duration::from_millis(50) {
+                    cached_sample = HostProcessMemorySource.sample();
+                    cached_sample_at = std::time::Instant::now();
+                }
+                cached_sample
+            };
             loop {
                 let mut synchronous = None;
                 if threads == 1 {
@@ -5319,110 +5385,174 @@ impl Admitted {
                     cancelled =
                         cancelled || cancellation.is_some_and(CancellationProbe::is_cancelled);
                 }
-                // Dispatch ready modules before `stop_at`, preferring modules
-                // that drain a single-user cached base engine when running
-                // multiple workers so frontier memory stays bounded (same
-                // release-aware key as streaming frontier; logical verdicts
-                // and reassembly order stay serial, FL-INV-01).
+                // Dispatch ready modules before `stop_at`. Under normal RSS (<50%),
+                // prioritize critical-path weight so long dependency spines launch
+                // immediately; above 50% RSS, switch to single-user base draining
+                // so frontier memory stays bounded (FL-INV-01).
                 if !cancelled && in_flight < threads {
-                    let start = if threads == 1 { next_serial } else { 0 };
-                    let mut ready: Vec<usize> = (start..stop_at)
-                        .filter(|&index| {
-                            !decided[index]
-                                && !running[index]
-                                && dependencies[index]
-                                    .iter()
-                                    .all(|dependency| accepted[*dependency].is_some())
-                        })
-                        .collect();
-                    if threads > 1 && ready.len() > 1 {
-                        ready.sort_by_key(|&index| {
-                            let base_users = engines.base_users(index).unwrap_or(usize::MAX);
-                            (
-                                base_users != 1,
-                                base_users,
-                                std::cmp::Reverse(closures[index].len()),
-                                index,
-                            )
-                        });
-                    }
-                    for index in ready {
-                        if in_flight >= threads {
-                            break;
-                        }
-                        let Some(artifact) = artifacts[index].take() else {
-                            return Err(OleanCheckError::InternalInvariant {
-                                detail: "a ready module-set member has no artifact input",
+                    if threads == 1 {
+                        let index = next_serial;
+                        if index < stop_at && !decided[index] && !running[index] {
+                            let Some(artifact) = artifacts[index].take() else {
+                                return Err(OleanCheckError::InternalInvariant {
+                                    detail: "a ready module-set member has no artifact input",
+                                });
+                            };
+                            let sample = sample_memory();
+                            let high_pressure = sample.limit_bytes.is_some_and(|limit| {
+                                sample.rss_bytes >= (limit / 10).saturating_mul(7)
                             });
-                        };
-                        // Source import retains checked records for serial
-                        // reassembly. Above 50% RSS, drop per-module retained
-                        // checker entries and shed idle base projections while
-                        // keeping the active base's checker projection intact.
-                        // Above 70% RSS, shed all idle base projections. Only
-                        // trim active base projections above 85% RSS so pillar-A
-                        // elided checker environments are reused instead of
-                        // rebuilding from scratch on every module.
-                        let sample = HostProcessMemorySource.sample();
-                        let high_pressure = sample.limit_bytes.is_some_and(|limit| {
-                            sample.rss_bytes >= (limit / 10).saturating_mul(7)
-                        });
-                        let critical_pressure = sample
-                            .limit_bytes
-                            .is_some_and(|limit| sample.rss_bytes >= (limit / 4).saturating_mul(3));
-                        if let Some(limit) = sample.limit_bytes
-                            && sample.rss_bytes >= (limit / 10).saturating_mul(5)
-                        {
-                            if !shed_retained_checker_entries {
-                                shed_retained_checker_entries = true;
-                                for slot in retained.iter_mut().flatten() {
-                                    if let FrontierRetained::Checked {
-                                        checker_entries, ..
-                                    } = slot
-                                    {
-                                        *checker_entries = None;
+                            let critical_pressure = sample.limit_bytes.is_some_and(|limit| {
+                                sample.rss_bytes >= (limit / 4).saturating_mul(3)
+                            });
+                            if let Some(limit) = sample.limit_bytes
+                                && sample.rss_bytes >= (limit / 10).saturating_mul(5)
+                            {
+                                if !shed_retained_checker_entries {
+                                    shed_retained_checker_entries = true;
+                                    for slot in retained.iter_mut().flatten() {
+                                        if let FrontierRetained::Checked {
+                                            checker_entries, ..
+                                        } = slot
+                                        {
+                                            *checker_entries = None;
+                                        }
                                     }
                                 }
+                                if high_pressure {
+                                    engines.shed_idle_checker_environments(None);
+                                } else {
+                                    engines.shed_idle_checker_environments(engines.base_of(index));
+                                }
                             }
-                            if high_pressure {
-                                engines.shed_idle_checker_environments(None);
-                            } else {
-                                engines.shed_idle_checker_environments(engines.base_of(index));
+                            let mut base = engines.release_indexed(index, &closures, true)?;
+                            if critical_pressure && let Some(frontier_base) = &mut base {
+                                *frontier_base = frontier_base.without_checker_environment();
                             }
-                        }
-                        let mut base = engines.release_indexed(index, &closures, true)?;
-                        if critical_pressure && let Some(frontier_base) = &mut base {
-                            *frontier_base = frontier_base.without_checker_environment();
-                        }
-                        let mut closure: Vec<_> = closures[index]
-                            .iter()
-                            .filter(|member| {
-                                *member != index
-                                    && !base
-                                        .as_ref()
-                                        .is_some_and(|base| base.closure.contains(member))
-                            })
-                            .filter_map(|member| accepted[member].clone())
-                            .collect();
-                        closure.sort_by_key(|module| module.position);
-                        running[index] = true;
-                        in_flight += 1;
-                        let job = ScheduledJob {
-                            index,
-                            name: names[index].clone(),
-                            artifact,
-                            base,
-                            closure,
-                            retain_checker_entries: !shed_retained_checker_entries,
-                        };
-                        if threads == 1 {
+                            let mut closure: Vec<_> = closures[index]
+                                .iter()
+                                .filter(|member| {
+                                    *member != index
+                                        && !base
+                                            .as_ref()
+                                            .is_some_and(|base| base.closure.contains(member))
+                                })
+                                .filter_map(|member| accepted[member].clone())
+                                .collect();
+                            closure.sort_by_key(|module| module.position);
+                            running[index] = true;
+                            in_flight += 1;
+                            let job = ScheduledJob {
+                                index,
+                                name: names[index].clone(),
+                                artifact,
+                                base,
+                                closure,
+                                retain_checker_entries: !shed_retained_checker_entries,
+                            };
                             synchronous = Some(check(job));
-                            break;
                         }
-                        if job_sender.send(job).is_err() {
-                            return Err(OleanCheckError::InternalInvariant {
-                                detail: "every module-set worker thread has stopped",
+                    } else {
+                        ready_pool
+                            .retain(|&index| index < stop_at && !decided[index] && !running[index]);
+                        let current_sample = sample_memory();
+                        let mem_pressure_half = current_sample.limit_bytes.is_some_and(|limit| {
+                            current_sample.rss_bytes >= (limit / 10).saturating_mul(5)
+                        });
+                        if ready_pool.len() > 1 {
+                            if mem_pressure_half {
+                                ready_pool.sort_by_key(|&index| {
+                                    let base_users =
+                                        engines.base_users(index).unwrap_or(usize::MAX);
+                                    (
+                                        base_users != 1,
+                                        base_users,
+                                        std::cmp::Reverse(closures[index].len()),
+                                        index,
+                                    )
+                                });
+                            } else {
+                                ready_pool.sort_by_key(|&index| {
+                                    let base_users =
+                                        engines.base_users(index).unwrap_or(usize::MAX);
+                                    (
+                                        std::cmp::Reverse(critical_weight[index]),
+                                        std::cmp::Reverse(artifact_weight[index]),
+                                        base_users != 1,
+                                        index,
+                                    )
+                                });
+                            }
+                        }
+                        let mut dispatched = 0_usize;
+                        while dispatched < ready_pool.len() && in_flight < threads {
+                            let index = ready_pool[dispatched];
+                            dispatched += 1;
+                            let Some(artifact) = artifacts[index].take() else {
+                                return Err(OleanCheckError::InternalInvariant {
+                                    detail: "a ready module-set member has no artifact input",
+                                });
+                            };
+                            let sample = sample_memory();
+                            let high_pressure = sample.limit_bytes.is_some_and(|limit| {
+                                sample.rss_bytes >= (limit / 10).saturating_mul(7)
                             });
+                            let critical_pressure = sample.limit_bytes.is_some_and(|limit| {
+                                sample.rss_bytes >= (limit / 4).saturating_mul(3)
+                            });
+                            if let Some(limit) = sample.limit_bytes
+                                && sample.rss_bytes >= (limit / 10).saturating_mul(5)
+                            {
+                                if !shed_retained_checker_entries {
+                                    shed_retained_checker_entries = true;
+                                    for slot in retained.iter_mut().flatten() {
+                                        if let FrontierRetained::Checked {
+                                            checker_entries, ..
+                                        } = slot
+                                        {
+                                            *checker_entries = None;
+                                        }
+                                    }
+                                }
+                                if high_pressure {
+                                    engines.shed_idle_checker_environments(None);
+                                } else {
+                                    engines.shed_idle_checker_environments(engines.base_of(index));
+                                }
+                            }
+                            let mut base = engines.release_indexed(index, &closures, true)?;
+                            if critical_pressure && let Some(frontier_base) = &mut base {
+                                *frontier_base = frontier_base.without_checker_environment();
+                            }
+                            let mut closure: Vec<_> = closures[index]
+                                .iter()
+                                .filter(|member| {
+                                    *member != index
+                                        && !base
+                                            .as_ref()
+                                            .is_some_and(|base| base.closure.contains(member))
+                                })
+                                .filter_map(|member| accepted[member].clone())
+                                .collect();
+                            closure.sort_by_key(|module| module.position);
+                            running[index] = true;
+                            in_flight += 1;
+                            let job = ScheduledJob {
+                                index,
+                                name: names[index].clone(),
+                                artifact,
+                                base,
+                                closure,
+                                retain_checker_entries: !shed_retained_checker_entries,
+                            };
+                            if job_sender.send(job).is_err() {
+                                return Err(OleanCheckError::InternalInvariant {
+                                    detail: "every module-set worker thread has stopped",
+                                });
+                            }
+                        }
+                        if dispatched > 0 {
+                            ready_pool.drain(..dispatched);
                         }
                     }
                 }
@@ -5467,7 +5597,7 @@ impl Admitted {
                         {
                             *checker_entries = None;
                         }
-                        let post_sample = HostProcessMemorySource.sample();
+                        let post_sample = sample_memory();
                         if post_sample.limit_bytes.is_some_and(|limit| {
                             post_sample.rss_bytes >= (limit / 20).saturating_mul(17)
                         }) && let Some(eng) = &mut engine
@@ -5475,6 +5605,12 @@ impl Admitted {
                             eng.checker_environment = None;
                         }
                         accepted[index] = Some(std::sync::Arc::new(module));
+                        for &dep in &mod_dependents[index] {
+                            remaining_deps[dep] = remaining_deps[dep].saturating_sub(1);
+                            if remaining_deps[dep] == 0 && dep < stop_at {
+                                ready_pool.push(dep);
+                            }
+                        }
                         if !unprojected_base.is_empty()
                             && let Some(projection) =
                                 engine.as_ref().and_then(|e| e.checker_environment.as_ref())
@@ -7467,10 +7603,11 @@ impl Admitted {
         }))
     }
 
-    /// Check one module's planned declaration DAG wave-by-wave, opportunistically
-    /// borrowing idle threads from the module-set pool for independent waves and
-    /// concurrent K1/checker execution while merging published `EnvironmentEntry`s
-    /// in exact canonical order (FL-INV-01).
+    /// Check one module's planned declaration DAG dynamically without wave
+    /// barriers, opportunistically borrowing idle threads from the module-set
+    /// pool for independent declarations and concurrent K1/checker execution
+    /// while preserving exact FL-INV-01 canonical determinism and earliest-error
+    /// reporting.
     fn into_admit_planned_waves_unrooted_measured(
         mut self,
         plan: &OleanDeclarationPlan,
@@ -7484,22 +7621,74 @@ impl Admitted {
         if total == 0 {
             return Err(OleanCheckError::Admission(EngineAdmissionError::EmptyBatch));
         }
+
+        let mut unit_depth = vec![0_u8; total];
+        for (order_pos, &unit_index) in plan.order.iter().enumerate() {
+            let Some(unit) = plan.units.get(unit_index) else {
+                return Err(OleanCheckError::InternalInvariant {
+                    detail: "planned declaration unit is outside the unit table",
+                });
+            };
+            unit_depth[order_pos] = declaration_approx_depth(&unit.declaration);
+        }
+
+        // Bottom-up critical-path priority: deep proofs and long dependent
+        // chains start first so straggler declarations never pile up at the
+        // tail of a module.
+        let mut critical_weight = vec![0_u32; total];
+        for order_pos in (0..total).rev() {
+            let own_weight = 1_u32.saturating_add(u32::from(unit_depth[order_pos] >> 4));
+            let child_max = plan.order_dependents[order_pos]
+                .iter()
+                .map(|&dep| critical_weight[dep])
+                .max()
+                .unwrap_or(0);
+            critical_weight[order_pos] = own_weight.saturating_add(child_max);
+        }
+
+        let mut remaining_deps = plan.order_in_degree.clone();
+        let mut ready: std::collections::BinaryHeap<(u32, u8, std::cmp::Reverse<usize>)> =
+            std::collections::BinaryHeap::new();
+        let mut ready_non_trivial = 0_usize;
+        for (order_pos, &in_degree) in remaining_deps.iter().enumerate() {
+            if in_degree == 0 {
+                ready.push((
+                    critical_weight[order_pos],
+                    unit_depth[order_pos],
+                    std::cmp::Reverse(order_pos),
+                ));
+                if !is_trivial_declaration(&plan.units[plan.order[order_pos]].declaration) {
+                    ready_non_trivial += 1;
+                }
+            }
+        }
+
+        let mut completed = vec![false; total];
+        let mut completed_count = 0_usize;
         let mut outcomes: Vec<Option<DeclarationPolicyOutcome>> =
             (0..total).map(|_| None).collect();
         let mut batch_bytes = (0_u64, 0_u64);
         let mut peak_checker_bytes = 0_u64;
         let mut retained_bytes_since_rebuild = 0_u64;
-
-        for (wave_idx, wave) in plan.waves.iter().enumerate() {
-            if wave.is_empty() {
-                continue;
+        let mut module_pre_covered = false;
+        let mut first_step = true;
+        let mut cached_sample = HostProcessMemorySource.sample();
+        let mut cached_sample_at = std::time::Instant::now();
+        let mut sample_memory = || -> FrontierMemorySample {
+            if cached_sample_at.elapsed() >= std::time::Duration::from_millis(50) {
+                cached_sample = HostProcessMemorySource.sample();
+                cached_sample_at = std::time::Instant::now();
             }
-            let sample = HostProcessMemorySource.sample();
+            cached_sample
+        };
+
+        while completed_count < total {
+            let sample = sample_memory();
             let high_pressure = sample
                 .limit_bytes
                 .is_some_and(|limit| sample.rss_bytes >= (limit / 10).saturating_mul(7));
             if self.checker_environment.is_some()
-                && ((wave_idx == 0
+                && ((first_step
                     && sample
                         .limit_bytes
                         .is_some_and(|limit| sample.rss_bytes >= (limit / 4).saturating_mul(3)))
@@ -7512,418 +7701,554 @@ impl Admitted {
                 peak_checker_bytes =
                     peak_checker_bytes.max(batch_bytes.0.saturating_add(batch_bytes.1));
                 self.checker_environment = None;
+                module_pre_covered = false;
                 batch_bytes.0 = 0;
                 retained_bytes_since_rebuild = 0;
             }
+            first_step = false;
 
-            if wave.len() == 1 {
-                let order_pos = wave[0];
-                let Some(unit) = plan.units.get(plan.order[order_pos]) else {
-                    return Err(OleanCheckError::InternalInvariant {
-                        detail: "planned declaration unit is outside the unit table",
-                    });
-                };
-                let was_empty = self.checker_environment.is_none();
-                let prev_retained = batch_bytes.0;
-                let helper = if !high_pressure
-                    && limits.policy == VerificationPolicy::Release
-                    && !matches!(
-                        unit.declaration,
-                        Declaration::Axiom(_) | Declaration::Quotient(_)
-                    ) {
-                    budget.try_acquire_helpers(1)
-                } else {
-                    HelperPermits::none()
-                };
-                let result = if helper.count() == 1 {
-                    self.admit_declaration_unrooted_concurrent_release(
-                        unit.declaration.clone(),
-                        options,
-                        limits,
-                        reading,
-                        &mut batch_bytes,
-                        budget.worker_stack_bytes,
-                    )
-                } else {
-                    self.admit_declaration_unrooted_measured(
-                        unit.declaration.clone(),
-                        options,
-                        limits,
-                        reading,
-                        None,
-                        &mut batch_bytes,
-                    )
-                };
-                drop(helper);
-                let admitted = match result {
-                    Ok(Outcome::Complete(admitted)) => admitted,
-                    Ok(Outcome::Inconclusive(reason)) => {
-                        *checker_bytes = (*checker_bytes)
-                            .max(peak_checker_bytes)
-                            .max(batch_bytes.0.saturating_add(batch_bytes.1));
-                        return Ok(Outcome::Inconclusive(reason));
+            // Zero-barrier dynamic intra-module DAG burst whenever multiple
+            // non-trivial declarations are ready and idle threads are available.
+            if !high_pressure && ready.len() >= 2 && ready_non_trivial >= 2 {
+                let initial_helpers =
+                    budget.try_acquire_helpers(ready_non_trivial.saturating_sub(1));
+                if initial_helpers.count() >= 1 {
+                    if !module_pre_covered {
+                        let mut remaining_roots: Vec<&Expr> = Vec::new();
+                        for (pos, &done) in completed.iter().enumerate() {
+                            if !done {
+                                push_declaration_roots(
+                                    &plan.units[plan.order[pos]].declaration,
+                                    &mut remaining_roots,
+                                );
+                            }
+                        }
+                        if let Ok((covered, covered_bytes)) = checker_environment_covering(
+                            &self.environment,
+                            self.checker_environment.as_ref(),
+                            &remaining_roots,
+                            limits.checker,
+                        ) {
+                            self.checker_environment = Some(covered);
+                            batch_bytes.0 = batch_bytes.0.saturating_add(covered_bytes);
+                            retained_bytes_since_rebuild =
+                                retained_bytes_since_rebuild.saturating_add(covered_bytes);
+                            module_pre_covered = true;
+                        }
                     }
-                    Ok(Outcome::InternalFault(fault)) => {
-                        *checker_bytes = (*checker_bytes)
-                            .max(peak_checker_bytes)
-                            .max(batch_bytes.0.saturating_add(batch_bytes.1));
-                        return Ok(Outcome::InternalFault(fault));
-                    }
-                    Err(error) => {
-                        *checker_bytes = (*checker_bytes)
-                            .max(peak_checker_bytes)
-                            .max(batch_bytes.0.saturating_add(batch_bytes.1));
-                        return Err(OleanCheckError::Admission(
-                            EngineAdmissionError::BatchDeclaration {
-                                index: order_pos,
-                                error: Box::new(error),
+
+                    if module_pre_covered {
+                        struct DagTask {
+                            order_pos: usize,
+                            snapshot: Admitted,
+                        }
+                        enum DagResultKind {
+                            Accepted {
+                                env_entries: Vec<EnvironmentEntry>,
+                                checker_entries: Vec<CheckerConstantEntry>,
+                                outcome: DeclarationPolicyOutcome,
                             },
-                        ));
-                    }
-                };
-                if !was_empty {
-                    retained_bytes_since_rebuild = retained_bytes_since_rebuild
-                        .saturating_add(batch_bytes.0.saturating_sub(prev_retained));
-                }
-                self = admitted.engine;
-                outcomes[order_pos] = Some(DeclarationPolicyOutcome {
-                    checker: admitted.checker,
-                    policy_decision: admitted.policy_decision,
-                    k1_step_floor: admitted.k1_step_floor,
-                });
-                continue;
-            }
+                            Inconclusive(Inconclusive),
+                            InternalFault(InternalFault),
+                            Failed(EngineAdmissionError),
+                        }
+                        struct DagResult {
+                            order_pos: usize,
+                            kind: DagResultKind,
+                            bytes: (u64, u64),
+                        }
+                        struct SharedWorkQueue {
+                            items: std::collections::VecDeque<DagTask>,
+                            closed: bool,
+                        }
 
-            let non_trivial = wave
-                .iter()
-                .filter(|&&pos| {
-                    plan.units.get(plan.order[pos]).is_some_and(|u| {
-                        !matches!(
-                            u.declaration,
-                            Declaration::Axiom(_) | Declaration::Quotient(_)
-                        )
-                    })
-                })
-                .count();
+                        let queue_lock = &std::sync::Mutex::new(SharedWorkQueue {
+                            items: std::collections::VecDeque::new(),
+                            closed: false,
+                        });
+                        let queue_cv = &std::sync::Condvar::new();
+                        let (done_tx, done_rx) = std::sync::mpsc::channel::<DagResult>();
+                        let prev_retained = batch_bytes.0;
+                        let mut stop_at = total;
+                        let mut earliest_stop: Option<(usize, DagResultKind)> = None;
+                        let mut merge_error: Option<OleanCheckError> = None;
+                        let mut spawned_workers = 0_usize;
 
-            // Pre-cover the union of all wave roots into `self.checker_environment`
-            // ONCE before fanning out so every helper shares one transitively-closed
-            // projection (avoiding both redundant per-helper projection work and any
-            // transitive-closure gap when merging sibling checker entries).
-            let slice: &[usize] = wave.as_slice();
-            let mut pre_covered = false;
-            if !high_pressure && non_trivial >= 2 && slice.len() >= 2 {
-                let mut wave_roots: Vec<&Expr> = Vec::new();
-                for &order_pos in slice {
-                    if let Some(unit) = plan.units.get(plan.order[order_pos]) {
-                        match &unit.declaration {
-                            Declaration::Axiom(a) => wave_roots.push(&a.base.type_),
-                            Declaration::Defn(d) => {
-                                wave_roots.push(&d.base.type_);
-                                wave_roots.push(&d.value);
-                            }
-                            Declaration::Thm(t) => {
-                                wave_roots.push(&t.base.type_);
-                                wave_roots.push(&t.value);
-                            }
-                            Declaration::Opaque(o) => {
-                                wave_roots.push(&o.base.type_);
-                                wave_roots.push(&o.value);
-                            }
-                            Declaration::Mutual(ds) => {
-                                for d in ds {
-                                    wave_roots.push(&d.base.type_);
-                                    wave_roots.push(&d.value);
+                        std::thread::scope(|scope| {
+                            let spawn_worker = |idx: usize| {
+                                let done_tx = done_tx.clone();
+                                std::thread::Builder::new()
+                                    .name(format!("fln-dag-{idx}"))
+                                    .stack_size(budget.worker_stack_bytes)
+                                    .spawn_scoped(scope, move || {
+                                        loop {
+                                            let task = {
+                                                let Ok(mut guard) = queue_lock.lock() else {
+                                                    break;
+                                                };
+                                                while guard.items.is_empty() && !guard.closed {
+                                                    let Ok(next) = queue_cv.wait(guard) else {
+                                                        return;
+                                                    };
+                                                    guard = next;
+                                                }
+                                                match guard.items.pop_front() {
+                                                    Some(task) => task,
+                                                    None => break,
+                                                }
+                                            };
+                                            let unit = &plan.units[plan.order[task.order_pos]];
+                                            let mut local_bytes = (0_u64, 0_u64);
+                                            let kind = match task
+                                                .snapshot
+                                                .admit_declaration_unrooted_measured(
+                                                    unit.declaration.clone(),
+                                                    options,
+                                                    limits,
+                                                    reading,
+                                                    None,
+                                                    &mut local_bytes,
+                                                ) {
+                                                Ok(Outcome::Complete(admitted)) => {
+                                                    let env_entries: Vec<EnvironmentEntry> = unit
+                                                        .names
+                                                        .iter()
+                                                        .filter_map(|name| {
+                                                            admitted.engine.environment.entry(name)
+                                                        })
+                                                        .collect();
+                                                    let checker_entries =
+                                                        if admitted.checker.is_some() {
+                                                            admitted
+                                                                .engine
+                                                                .checker_environment
+                                                                .as_ref()
+                                                                .map(|cenv| {
+                                                                    unit.names
+                                                                        .iter()
+                                                                        .filter_map(|name| {
+                                                                            let cname =
+                                                                                decode_checker_name(
+                                                                                    name,
+                                                                                    limits
+                                                                                        .checker
+                                                                                        .decode,
+                                                                                )
+                                                                                .ok()?;
+                                                                            let decl =
+                                                                                cenv.find(&cname)?;
+                                                                            Some(
+                                                                                CheckerConstantEntry::new(
+                                                                                    cname,
+                                                                                    decl.clone(),
+                                                                                ),
+                                                                            )
+                                                                        })
+                                                                        .collect()
+                                                                })
+                                                                .unwrap_or_default()
+                                                        } else {
+                                                            Vec::new()
+                                                        };
+                                                    DagResultKind::Accepted {
+                                                        env_entries,
+                                                        checker_entries,
+                                                        outcome: DeclarationPolicyOutcome {
+                                                            checker: admitted.checker,
+                                                            policy_decision: admitted
+                                                                .policy_decision,
+                                                            k1_step_floor: admitted.k1_step_floor,
+                                                        },
+                                                    }
+                                                }
+                                                Ok(Outcome::Inconclusive(reason)) => {
+                                                    DagResultKind::Inconclusive(reason)
+                                                }
+                                                Ok(Outcome::InternalFault(fault)) => {
+                                                    DagResultKind::InternalFault(fault)
+                                                }
+                                                Err(error) => DagResultKind::Failed(error),
+                                            };
+                                            if done_tx
+                                                .send(DagResult {
+                                                    order_pos: task.order_pos,
+                                                    kind,
+                                                    bytes: local_bytes,
+                                                })
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    })
+                                    .ok()
+                            };
+
+                            let mut handles = Vec::with_capacity(initial_helpers.count() + 1);
+                            let mut extra_helpers: Vec<HelperPermits<'_>> = Vec::new();
+                            for idx in 0..(initial_helpers.count() + 1) {
+                                if let Some(handle) = spawn_worker(idx) {
+                                    handles.push(handle);
                                 }
                             }
-                            Declaration::Inductive(b) => {
-                                for t in &b.types {
-                                    wave_roots.push(&t.base.type_);
-                                }
-                                for c in &b.ctors {
-                                    wave_roots.push(&c.base.type_);
-                                }
-                                for r in &b.recursors {
-                                    wave_roots.push(&r.base.type_);
-                                    for rule in &r.rules {
-                                        wave_roots.push(&rule.rhs);
+                            spawned_workers = handles.len();
+
+                            let mut in_flight = 0_usize;
+                            let mut burst_high_pressure = false;
+                            let mut singleton_streak = 0_usize;
+
+                            if spawned_workers > 0 {
+                                loop {
+                                    // Dynamically pick up newly freed module threads
+                                    // mid-burst if ready non-trivial parallelism outpaces workers.
+                                    if stop_at == total
+                                        && module_pre_covered
+                                        && !burst_high_pressure
+                                        && merge_error.is_none()
+                                        && ready_non_trivial
+                                            > spawned_workers.saturating_sub(in_flight)
+                                    {
+                                        let want = ready_non_trivial.saturating_sub(
+                                            spawned_workers.saturating_sub(in_flight),
+                                        );
+                                        let more = budget.try_acquire_helpers(want);
+                                        if more.count() > 0 {
+                                            for _ in 0..more.count() {
+                                                if let Some(handle) = spawn_worker(handles.len()) {
+                                                    handles.push(handle);
+                                                }
+                                            }
+                                            spawned_workers = handles.len();
+                                            extra_helpers.push(more);
+                                        }
+                                    }
+
+                                    // Dispatch highest-priority ready declarations up
+                                    // to our active worker count (no wave barrier).
+                                    if module_pre_covered
+                                        && !burst_high_pressure
+                                        && merge_error.is_none()
+                                    {
+                                        while in_flight < spawned_workers {
+                                            let Some((_, _, std::cmp::Reverse(order_pos))) =
+                                                ready.pop()
+                                            else {
+                                                break;
+                                            };
+                                            if !is_trivial_declaration(
+                                                &plan.units[plan.order[order_pos]].declaration,
+                                            ) {
+                                                ready_non_trivial =
+                                                    ready_non_trivial.saturating_sub(1);
+                                            }
+                                            if order_pos >= stop_at {
+                                                continue;
+                                            }
+                                            if let Ok(mut guard) = queue_lock.lock() {
+                                                guard.items.push_back(DagTask {
+                                                    order_pos,
+                                                    snapshot: self.clone(),
+                                                });
+                                                in_flight += 1;
+                                                queue_cv.notify_one();
+                                            }
+                                        }
+                                    }
+
+                                    // Release helpers when drained to completion,
+                                    // high pressure, or a stopping condition.
+                                    if in_flight == 0 {
+                                        break;
+                                    }
+                                    if in_flight >= 2 || ready.len() >= 2 {
+                                        singleton_streak = 0;
+                                    }
+
+                                    let Ok(result) = done_rx.recv() else {
+                                        break;
+                                    };
+                                    in_flight -= 1;
+                                    batch_bytes.0 = batch_bytes.0.saturating_add(result.bytes.0);
+                                    batch_bytes.1 = batch_bytes.1.max(result.bytes.1);
+
+                                    match result.kind {
+                                        DagResultKind::Accepted {
+                                            env_entries,
+                                            checker_entries,
+                                            outcome,
+                                        } => {
+                                            if merge_error.is_none() {
+                                                for entry in &env_entries {
+                                                    match merge_frontier_entry(
+                                                        self.environment.clone(),
+                                                        entry,
+                                                    ) {
+                                                        Ok(env) => self.environment = env,
+                                                        Err(err) => {
+                                                            merge_error = Some(err);
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if merge_error.is_none()
+                                                && let Some(mut cenv) =
+                                                    self.checker_environment.take()
+                                            {
+                                                let mut ok = true;
+                                                if outcome.checker.is_some() {
+                                                    for centry in checker_entries {
+                                                        match cenv.extend(
+                                                            centry,
+                                                            limits.checker.environment,
+                                                        ) {
+                                                            CheckerEnvironmentOutcome::Complete {
+                                                                environment,
+                                                                ..
+                                                            } => {
+                                                                cenv = environment;
+                                                            }
+                                                            _ => {
+                                                                ok = false;
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    for entry in &env_entries {
+                                                        let Ok(centry) = checker_base_entry(
+                                                            entry.declaration(),
+                                                            limits.checker.decode,
+                                                        ) else {
+                                                            ok = false;
+                                                            break;
+                                                        };
+                                                        match cenv.extend(
+                                                            centry,
+                                                            limits.checker.environment,
+                                                        ) {
+                                                            CheckerEnvironmentOutcome::Complete {
+                                                                environment,
+                                                                ..
+                                                            } => {
+                                                                cenv = environment;
+                                                            }
+                                                            _ => {
+                                                                ok = false;
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if ok {
+                                                    self.checker_environment = Some(cenv);
+                                                } else {
+                                                    module_pre_covered = false;
+                                                }
+                                            }
+                                            outcomes[result.order_pos] = Some(outcome);
+                                            completed[result.order_pos] = true;
+                                            completed_count += 1;
+                                            for &dep_pos in &plan.order_dependents[result.order_pos]
+                                            {
+                                                remaining_deps[dep_pos] -= 1;
+                                                if remaining_deps[dep_pos] == 0 && dep_pos < stop_at
+                                                {
+                                                    ready.push((
+                                                        critical_weight[dep_pos],
+                                                        unit_depth[dep_pos],
+                                                        std::cmp::Reverse(dep_pos),
+                                                    ));
+                                                    if !is_trivial_declaration(
+                                                        &plan.units[plan.order[dep_pos]]
+                                                            .declaration,
+                                                    ) {
+                                                        ready_non_trivial += 1;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        other => {
+                                            if result.order_pos < stop_at {
+                                                stop_at = result.order_pos;
+                                                earliest_stop = Some((result.order_pos, other));
+                                            }
+                                        }
+                                    }
+
+                                    let burst_sample = sample_memory();
+                                    burst_high_pressure =
+                                        burst_sample.limit_bytes.is_some_and(|limit| {
+                                            burst_sample.rss_bytes >= (limit / 10).saturating_mul(7)
+                                        });
+                                    if in_flight == 0 && stop_at == total {
+                                        if ready.is_empty() {
+                                            break;
+                                        }
+                                        if ready.len() == 1 {
+                                            singleton_streak += 1;
+                                            // Avoid tearing down and respawning OS threads
+                                            // across brief 1-declaration pinch points; only
+                                            // release helpers on a sustained narrow chain.
+                                            if singleton_streak >= 4 {
+                                                break;
+                                            }
+                                        } else {
+                                            singleton_streak = 0;
+                                        }
                                     }
                                 }
                             }
-                            Declaration::Quotient(qs) => {
-                                for q in qs {
-                                    wave_roots.push(&q.base.type_);
-                                }
+
+                            if let Ok(mut guard) = queue_lock.lock() {
+                                guard.closed = true;
+                                queue_cv.notify_all();
                             }
+                            drop(done_tx);
+                            for handle in handles {
+                                let _ = handle.join();
+                            }
+                            drop(extra_helpers);
+                        });
+                        drop(initial_helpers);
+
+                        retained_bytes_since_rebuild = retained_bytes_since_rebuild
+                            .saturating_add(batch_bytes.0.saturating_sub(prev_retained));
+
+                        if let Some(err) = merge_error {
+                            *checker_bytes = (*checker_bytes)
+                                .max(peak_checker_bytes)
+                                .max(batch_bytes.0.saturating_add(batch_bytes.1));
+                            return Err(err);
+                        }
+                        if let Some((stop_pos, stop_kind)) = earliest_stop {
+                            *checker_bytes = (*checker_bytes)
+                                .max(peak_checker_bytes)
+                                .max(batch_bytes.0.saturating_add(batch_bytes.1));
+                            return match stop_kind {
+                                DagResultKind::Inconclusive(reason) => {
+                                    Ok(Outcome::Inconclusive(reason))
+                                }
+                                DagResultKind::InternalFault(fault) => {
+                                    Ok(Outcome::InternalFault(fault))
+                                }
+                                DagResultKind::Failed(error) => Err(OleanCheckError::Admission(
+                                    EngineAdmissionError::BatchDeclaration {
+                                        index: stop_pos,
+                                        error: Box::new(error),
+                                    },
+                                )),
+                                DagResultKind::Accepted { .. } => {
+                                    Err(OleanCheckError::InternalInvariant {
+                                        detail: "accepted declaration recorded as earliest DAG stop",
+                                    })
+                                }
+                            };
+                        }
+                        if spawned_workers > 0 {
+                            continue;
                         }
                     }
                 }
-                if let Ok((covered, covered_bytes)) = checker_environment_covering(
-                    &self.environment,
-                    self.checker_environment.as_ref(),
-                    &wave_roots,
-                    limits.checker,
-                ) {
-                    self.checker_environment = Some(covered);
-                    batch_bytes.0 = batch_bytes.0.saturating_add(covered_bytes);
-                    retained_bytes_since_rebuild =
-                        retained_bytes_since_rebuild.saturating_add(covered_bytes);
-                    pre_covered = true;
-                }
             }
 
-            let helpers = if pre_covered && slice.len() >= 2 {
-                budget.try_acquire_helpers(slice.len().saturating_sub(1))
+            // Single-unit step: bottleneck declaration, high RSS pressure, or
+            // all module-pool threads currently busy on sibling modules.
+            let Some((_, _, std::cmp::Reverse(order_pos))) = ready.pop() else {
+                return Err(OleanCheckError::InternalInvariant {
+                    detail: "dynamic declaration DAG exhausted ready queue before completion",
+                });
+            };
+            let unit = &plan.units[plan.order[order_pos]];
+            let trivial = is_trivial_declaration(&unit.declaration);
+            if !trivial {
+                ready_non_trivial = ready_non_trivial.saturating_sub(1);
+            }
+            let was_empty = self.checker_environment.is_none();
+            let prev_retained = batch_bytes.0;
+            let helper = if ready.is_empty()
+                && !high_pressure
+                && limits.policy == VerificationPolicy::Release
+                && !trivial
+            {
+                budget.try_acquire_helpers(1)
             } else {
                 HelperPermits::none()
             };
-
-            if helpers.count() == 0 {
-                for &order_pos in slice {
-                    let Some(unit) = plan.units.get(plan.order[order_pos]) else {
-                        return Err(OleanCheckError::InternalInvariant {
-                            detail: "planned declaration unit is outside the unit table",
-                        });
-                    };
-                    let was_empty = self.checker_environment.is_none();
-                    let prev_retained = batch_bytes.0;
-                    let admitted = match self.admit_declaration_unrooted_measured(
-                        unit.declaration.clone(),
-                        options,
-                        limits,
-                        reading,
-                        None,
-                        &mut batch_bytes,
-                    ) {
-                        Ok(Outcome::Complete(admitted)) => admitted,
-                        Ok(Outcome::Inconclusive(reason)) => {
-                            *checker_bytes = (*checker_bytes)
-                                .max(peak_checker_bytes)
-                                .max(batch_bytes.0.saturating_add(batch_bytes.1));
-                            return Ok(Outcome::Inconclusive(reason));
-                        }
-                        Ok(Outcome::InternalFault(fault)) => {
-                            *checker_bytes = (*checker_bytes)
-                                .max(peak_checker_bytes)
-                                .max(batch_bytes.0.saturating_add(batch_bytes.1));
-                            return Ok(Outcome::InternalFault(fault));
-                        }
-                        Err(error) => {
-                            *checker_bytes = (*checker_bytes)
-                                .max(peak_checker_bytes)
-                                .max(batch_bytes.0.saturating_add(batch_bytes.1));
-                            return Err(OleanCheckError::Admission(
-                                EngineAdmissionError::BatchDeclaration {
-                                    index: order_pos,
-                                    error: Box::new(error),
-                                },
-                            ));
-                        }
-                    };
-                    if !was_empty {
-                        retained_bytes_since_rebuild = retained_bytes_since_rebuild
-                            .saturating_add(batch_bytes.0.saturating_sub(prev_retained));
-                    }
-                    self = admitted.engine;
-                    outcomes[order_pos] = Some(DeclarationPolicyOutcome {
-                        checker: admitted.checker,
-                        policy_decision: admitted.policy_decision,
-                        k1_step_floor: admitted.k1_step_floor,
-                    });
+            let result = if helper.count() == 1 {
+                self.admit_declaration_unrooted_concurrent_release(
+                    unit.declaration.clone(),
+                    options,
+                    limits,
+                    reading,
+                    &mut batch_bytes,
+                    budget.worker_stack_bytes,
+                )
+            } else {
+                self.admit_declaration_unrooted_measured(
+                    unit.declaration.clone(),
+                    options,
+                    limits,
+                    reading,
+                    None,
+                    &mut batch_bytes,
+                )
+            };
+            drop(helper);
+            let admitted = match result {
+                Ok(Outcome::Complete(admitted)) => admitted,
+                Ok(Outcome::Inconclusive(reason)) => {
+                    *checker_bytes = (*checker_bytes)
+                        .max(peak_checker_bytes)
+                        .max(batch_bytes.0.saturating_add(batch_bytes.1));
+                    return Ok(Outcome::Inconclusive(reason));
                 }
-                continue;
-            }
-
-            // Dynamic work-stealing across `helpers.count() + 1` threads against
-            // immutable `&self` (shared persistent `Environment` & checker base).
-            enum WaveSlotResult {
-                Accepted {
-                    env_entries: Vec<EnvironmentEntry>,
-                    checker_entries: Vec<CheckerConstantEntry>,
-                    first_checker_env: Option<CheckerConstantEnvironment>,
-                    outcome: DeclarationPolicyOutcome,
-                    bytes: (u64, u64),
-                },
-                Inconclusive(Inconclusive, (u64, u64)),
-                InternalFault(InternalFault, (u64, u64)),
-                Failed(EngineAdmissionError, (u64, u64)),
-            }
-
-            let base_ref = &self;
-            let cursor = std::sync::atomic::AtomicUsize::new(0);
-            let slots: Vec<std::sync::Mutex<Option<WaveSlotResult>>> = (0..slice.len())
-                .map(|_| std::sync::Mutex::new(None))
-                .collect();
-
-            let run_worker = || {
-                loop {
-                    let slot_idx = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if slot_idx >= slice.len() {
-                        break;
-                    }
-                    let order_pos = slice[slot_idx];
-                    let unit = &plan.units[plan.order[order_pos]];
-                    let mut local_bytes = (0_u64, 0_u64);
-                    let res = match base_ref.admit_declaration_unrooted_measured(
-                        unit.declaration.clone(),
-                        options,
-                        limits,
-                        reading,
-                        None,
-                        &mut local_bytes,
-                    ) {
-                        Ok(Outcome::Complete(admitted)) => {
-                            let env_entries: Vec<EnvironmentEntry> = unit
-                                .names
-                                .iter()
-                                .filter_map(|name| admitted.engine.environment.entry(name))
-                                .collect();
-                            let (first_checker_env, checker_entries) = if slot_idx == 0 {
-                                (admitted.engine.checker_environment, Vec::new())
-                            } else {
-                                let entries = admitted
-                                    .engine
-                                    .checker_environment
-                                    .as_ref()
-                                    .map(|cenv| {
-                                        unit.names
-                                            .iter()
-                                            .filter_map(|name| {
-                                                let cname = decode_checker_name(
-                                                    name,
-                                                    limits.checker.decode,
-                                                )
-                                                .ok()?;
-                                                let decl = cenv.find(&cname)?;
-                                                Some(CheckerConstantEntry::new(cname, decl.clone()))
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                (None, entries)
-                            };
-                            WaveSlotResult::Accepted {
-                                env_entries,
-                                checker_entries,
-                                first_checker_env,
-                                outcome: DeclarationPolicyOutcome {
-                                    checker: admitted.checker,
-                                    policy_decision: admitted.policy_decision,
-                                    k1_step_floor: admitted.k1_step_floor,
-                                },
-                                bytes: local_bytes,
-                            }
-                        }
-                        Ok(Outcome::Inconclusive(reason)) => {
-                            WaveSlotResult::Inconclusive(reason, local_bytes)
-                        }
-                        Ok(Outcome::InternalFault(fault)) => {
-                            WaveSlotResult::InternalFault(fault, local_bytes)
-                        }
-                        Err(error) => WaveSlotResult::Failed(error, local_bytes),
-                    };
-                    if let Ok(mut guard) = slots[slot_idx].lock() {
-                        *guard = Some(res);
-                    }
+                Ok(Outcome::InternalFault(fault)) => {
+                    *checker_bytes = (*checker_bytes)
+                        .max(peak_checker_bytes)
+                        .max(batch_bytes.0.saturating_add(batch_bytes.1));
+                    return Ok(Outcome::InternalFault(fault));
+                }
+                Err(error) => {
+                    *checker_bytes = (*checker_bytes)
+                        .max(peak_checker_bytes)
+                        .max(batch_bytes.0.saturating_add(batch_bytes.1));
+                    return Err(OleanCheckError::Admission(
+                        EngineAdmissionError::BatchDeclaration {
+                            index: order_pos,
+                            error: Box::new(error),
+                        },
+                    ));
                 }
             };
-
-            std::thread::scope(|scope| {
-                let mut spawned = Vec::with_capacity(helpers.count());
-                for idx in 0..helpers.count() {
-                    if let Ok(handle) = std::thread::Builder::new()
-                        .name(format!("fln-wave-{idx}"))
-                        .stack_size(budget.worker_stack_bytes)
-                        .spawn_scoped(scope, run_worker)
-                    {
-                        spawned.push(handle);
-                    }
-                }
-                run_worker();
-                for handle in spawned {
-                    let _ = handle.join();
-                }
+            if !was_empty {
+                retained_bytes_since_rebuild = retained_bytes_since_rebuild
+                    .saturating_add(batch_bytes.0.saturating_sub(prev_retained));
+            }
+            self = admitted.engine;
+            if self.checker_environment.is_none() {
+                module_pre_covered = false;
+            }
+            outcomes[order_pos] = Some(DeclarationPolicyOutcome {
+                checker: admitted.checker,
+                policy_decision: admitted.policy_decision,
+                k1_step_floor: admitted.k1_step_floor,
             });
-            drop(helpers);
-
-            let prev_retained = batch_bytes.0;
-            for (slot_idx, &order_pos) in slice.iter().enumerate() {
-                let slot = slots[slot_idx]
-                    .lock()
-                    .ok()
-                    .and_then(|mut guard| guard.take())
-                    .ok_or(OleanCheckError::InternalInvariant {
-                        detail: "parallel declaration wave slot completed without a result",
-                    })?;
-                match slot {
-                    WaveSlotResult::Accepted {
-                        env_entries,
-                        checker_entries,
-                        first_checker_env,
-                        outcome,
-                        bytes,
-                    } => {
-                        batch_bytes.0 = batch_bytes.0.saturating_add(bytes.0);
-                        batch_bytes.1 = batch_bytes.1.max(bytes.1);
-                        for entry in &env_entries {
-                            self.environment = merge_frontier_entry(self.environment, entry)?;
-                        }
-                        if slot_idx == 0 {
-                            if let Some(cenv) = first_checker_env {
-                                self.checker_environment = Some(cenv);
-                            }
-                        } else if let Some(mut cenv) = self.checker_environment.take() {
-                            let mut ok = true;
-                            for centry in checker_entries {
-                                match cenv.extend(centry, limits.checker.environment) {
-                                    CheckerEnvironmentOutcome::Complete { environment, .. } => {
-                                        cenv = environment;
-                                    }
-                                    _ => {
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if ok {
-                                self.checker_environment = Some(cenv);
-                            }
-                        }
-                        outcomes[order_pos] = Some(outcome);
-                    }
-                    WaveSlotResult::Inconclusive(reason, bytes) => {
-                        batch_bytes.0 = batch_bytes.0.saturating_add(bytes.0);
-                        batch_bytes.1 = batch_bytes.1.max(bytes.1);
-                        *checker_bytes = (*checker_bytes)
-                            .max(peak_checker_bytes)
-                            .max(batch_bytes.0.saturating_add(batch_bytes.1));
-                        return Ok(Outcome::Inconclusive(reason));
-                    }
-                    WaveSlotResult::InternalFault(fault, bytes) => {
-                        batch_bytes.0 = batch_bytes.0.saturating_add(bytes.0);
-                        batch_bytes.1 = batch_bytes.1.max(bytes.1);
-                        *checker_bytes = (*checker_bytes)
-                            .max(peak_checker_bytes)
-                            .max(batch_bytes.0.saturating_add(batch_bytes.1));
-                        return Ok(Outcome::InternalFault(fault));
-                    }
-                    WaveSlotResult::Failed(error, bytes) => {
-                        batch_bytes.0 = batch_bytes.0.saturating_add(bytes.0);
-                        batch_bytes.1 = batch_bytes.1.max(bytes.1);
-                        *checker_bytes = (*checker_bytes)
-                            .max(peak_checker_bytes)
-                            .max(batch_bytes.0.saturating_add(batch_bytes.1));
-                        return Err(OleanCheckError::Admission(
-                            EngineAdmissionError::BatchDeclaration {
-                                index: order_pos,
-                                error: Box::new(error),
-                            },
-                        ));
+            completed[order_pos] = true;
+            completed_count += 1;
+            for &dep_pos in &plan.order_dependents[order_pos] {
+                remaining_deps[dep_pos] -= 1;
+                if remaining_deps[dep_pos] == 0 {
+                    ready.push((
+                        critical_weight[dep_pos],
+                        unit_depth[dep_pos],
+                        std::cmp::Reverse(dep_pos),
+                    ));
+                    if !is_trivial_declaration(&plan.units[plan.order[dep_pos]].declaration) {
+                        ready_non_trivial += 1;
                     }
                 }
             }
-            retained_bytes_since_rebuild = retained_bytes_since_rebuild
-                .saturating_add(batch_bytes.0.saturating_sub(prev_retained));
         }
 
         self.options = options.clone();
@@ -7937,6 +8262,88 @@ impl Admitted {
             })?);
         }
         Ok(Outcome::Complete((self, checkers)))
+    }
+}
+
+fn is_trivial_declaration(declaration: &Declaration) -> bool {
+    matches!(
+        declaration,
+        Declaration::Axiom(_) | Declaration::Quotient(_)
+    )
+}
+
+fn declaration_approx_depth(declaration: &Declaration) -> u8 {
+    match declaration {
+        Declaration::Axiom(a) => a.base.type_.approx_depth(),
+        Declaration::Defn(d) => d.base.type_.approx_depth().max(d.value.approx_depth()),
+        Declaration::Thm(t) => t.base.type_.approx_depth().max(t.value.approx_depth()),
+        Declaration::Opaque(o) => o.base.type_.approx_depth().max(o.value.approx_depth()),
+        Declaration::Mutual(ds) => ds
+            .iter()
+            .map(|d| d.base.type_.approx_depth().max(d.value.approx_depth()))
+            .max()
+            .unwrap_or(0),
+        Declaration::Inductive(b) => b
+            .types
+            .iter()
+            .map(|t| t.base.type_.approx_depth())
+            .chain(b.ctors.iter().map(|c| c.base.type_.approx_depth()))
+            .chain(b.recursors.iter().map(|r| {
+                r.rules
+                    .iter()
+                    .map(|rule| rule.rhs.approx_depth())
+                    .fold(r.base.type_.approx_depth(), u8::max)
+            }))
+            .max()
+            .unwrap_or(0),
+        Declaration::Quotient(qs) => qs
+            .iter()
+            .map(|q| q.base.type_.approx_depth())
+            .max()
+            .unwrap_or(0),
+    }
+}
+
+fn push_declaration_roots<'a>(declaration: &'a Declaration, out: &mut Vec<&'a Expr>) {
+    match declaration {
+        Declaration::Axiom(a) => out.push(&a.base.type_),
+        Declaration::Defn(d) => {
+            out.push(&d.base.type_);
+            out.push(&d.value);
+        }
+        Declaration::Thm(t) => {
+            out.push(&t.base.type_);
+            out.push(&t.value);
+        }
+        Declaration::Opaque(o) => {
+            out.push(&o.base.type_);
+            out.push(&o.value);
+        }
+        Declaration::Mutual(ds) => {
+            for d in ds {
+                out.push(&d.base.type_);
+                out.push(&d.value);
+            }
+        }
+        Declaration::Inductive(b) => {
+            for t in &b.types {
+                out.push(&t.base.type_);
+            }
+            for c in &b.ctors {
+                out.push(&c.base.type_);
+            }
+            for r in &b.recursors {
+                out.push(&r.base.type_);
+                for rule in &r.rules {
+                    out.push(&rule.rhs);
+                }
+            }
+        }
+        Declaration::Quotient(qs) => {
+            for q in qs {
+                out.push(&q.base.type_);
+            }
+        }
     }
 }
 
