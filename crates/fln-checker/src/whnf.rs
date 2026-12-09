@@ -16,7 +16,7 @@ mod quotient;
 mod sharing;
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -149,10 +149,38 @@ impl ProjectionRule {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Default)]
+struct CachedBindingsSlice(std::sync::OnceLock<Arc<[FreeBinding]>>);
+
+impl Clone for CachedBindingsSlice {
+    fn clone(&self) -> Self {
+        let out = std::sync::OnceLock::new();
+        if let Some(existing) = self.0.get() {
+            let _ = out.set(Arc::clone(existing));
+        }
+        Self(out)
+    }
+}
+
+#[inline]
+fn bindings_fp_step(prev: u64, name: &WireName) -> u64 {
+    (prev.rotate_left(5) ^ name.cached_hash()).wrapping_mul(0x517c_c1b7_2722_0a95)
+}
+
+#[derive(Clone, Default)]
 pub struct WhnfContext {
     free_bindings: Vec<FreeBinding>,
+    /// Incremental name -> first-occurrence index map for `free_bindings`,
+    /// maintained across `new`, `push_scoped_binding`, and `pop_scoped_binding`
+    /// so `PreparedContext::prepare` does zero `BTreeMap` allocation per WHNF call.
+    free_binding_index: FastHashMap<WireName, usize>,
+    duplicate_free_binding: Option<(usize, usize)>,
+    indexed_free_bindings_len: usize,
+    bindings_fp_stack: Vec<u64>,
+    free_bindings_shared: CachedBindingsSlice,
     projection_rules: Vec<ProjectionRule>,
+    projection_rule_index: FastHashMap<WireName, usize>,
+    duplicate_projection_rule: Option<(usize, usize)>,
     constants: ConstantEnvironment,
     /// The safety of the declaration being checked, which decides which
     /// definitions delta may unfold (`ConstantDeclaration::delta_body_in`).
@@ -160,6 +188,18 @@ pub struct WhnfContext {
     /// Results already computed under this context; see `memo`.
     memo: WhnfMemo,
 }
+
+impl PartialEq for WhnfContext {
+    fn eq(&self, other: &WhnfContext) -> bool {
+        self.free_bindings == other.free_bindings
+            && self.projection_rules == other.projection_rules
+            && self.constants == other.constants
+            && self.scope == other.scope
+            && self.memo == other.memo
+    }
+}
+
+impl Eq for WhnfContext {}
 
 impl fmt::Debug for WhnfContext {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -179,9 +219,49 @@ impl WhnfContext {
         projection_rules: Vec<ProjectionRule>,
         constants: ConstantEnvironment,
     ) -> WhnfContext {
+        let mut free_binding_index = FastHashMap::default();
+        let mut duplicate_free_binding = None;
+        let mut bindings_fp_stack = Vec::with_capacity(free_bindings.len());
+        let mut fp = 0u64;
+        if !free_bindings.is_empty() {
+            free_binding_index.reserve(free_bindings.len());
+            for (index, binding) in free_bindings.iter().enumerate() {
+                fp = bindings_fp_step(fp, &binding.name);
+                bindings_fp_stack.push(fp);
+                if let Some(&first) = free_binding_index.get(&binding.name) {
+                    if duplicate_free_binding.is_none() {
+                        duplicate_free_binding = Some((first, index));
+                    }
+                } else {
+                    free_binding_index.insert(binding.name.clone(), index);
+                }
+            }
+        }
+        let mut projection_rule_index = FastHashMap::default();
+        let mut duplicate_projection_rule = None;
+        if !projection_rules.is_empty() {
+            projection_rule_index.reserve(projection_rules.len());
+            for (index, rule) in projection_rules.iter().enumerate() {
+                if let Some(&first) = projection_rule_index.get(&rule.structure_name) {
+                    if duplicate_projection_rule.is_none() {
+                        duplicate_projection_rule = Some((first, index));
+                    }
+                } else {
+                    projection_rule_index.insert(rule.structure_name.clone(), index);
+                }
+            }
+        }
+        let indexed_free_bindings_len = free_bindings.len();
         WhnfContext {
             free_bindings,
+            free_binding_index,
+            duplicate_free_binding,
+            indexed_free_bindings_len,
+            bindings_fp_stack,
+            free_bindings_shared: CachedBindingsSlice::default(),
             projection_rules,
+            projection_rule_index,
+            duplicate_projection_rule,
             constants,
             scope: DefinitionSafety::Safe,
             memo: WhnfMemo::default(),
@@ -224,10 +304,81 @@ impl WhnfContext {
         &self.free_bindings
     }
 
+    #[inline]
+    pub(crate) fn find_free_binding_index(&self, name: &WireName) -> Option<usize> {
+        if self.free_bindings.len() != self.indexed_free_bindings_len {
+            return self
+                .free_bindings
+                .iter()
+                .position(|binding| binding.name == *name);
+        }
+        if self.free_bindings.len() <= SMALL_CONTEXT_INDEX_LIMIT {
+            self.free_bindings
+                .iter()
+                .position(|binding| binding.name == *name)
+        } else {
+            self.free_binding_index.get(name).copied()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn find_free_binding_ref(&self, name: &WireName) -> Option<&FreeBinding> {
+        let index = self.find_free_binding_index(name)?;
+        self.free_bindings.get(index)
+    }
+
+    #[inline]
+    fn bindings_fp(&self) -> u64 {
+        if self.free_bindings.len() != self.indexed_free_bindings_len {
+            let mut fp = 0u64;
+            for binding in &self.free_bindings {
+                fp = bindings_fp_step(fp, &binding.name);
+            }
+            return fp;
+        }
+        self.bindings_fp_stack.last().copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn shared_free_bindings(&self) -> Option<&Arc<[FreeBinding]>> {
+        if self.free_bindings.is_empty()
+            || self.free_bindings.len() != self.indexed_free_bindings_len
+        {
+            return None;
+        }
+        Some(
+            self.free_bindings_shared
+                .0
+                .get_or_init(|| Arc::from(self.free_bindings.as_slice())),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn existing_shared_free_bindings(&self) -> Option<&Arc<[FreeBinding]>> {
+        if self.free_bindings.len() != self.indexed_free_bindings_len {
+            return None;
+        }
+        self.free_bindings_shared.0.get()
+    }
+
     /// Inference owns the private overlay and checks local-name freshness before
     /// installing a let. The reducer still validates the complete binding set.
     pub(crate) fn push_scoped_binding(&mut self, binding: FreeBinding) {
+        let index = self.free_bindings.len();
+        let next_fp = bindings_fp_step(self.bindings_fp(), &binding.name);
+        if self.free_bindings.len() == self.indexed_free_bindings_len {
+            if let Some(&first) = self.free_binding_index.get(&binding.name) {
+                if self.duplicate_free_binding.is_none() {
+                    self.duplicate_free_binding = Some((first, index));
+                }
+            } else {
+                self.free_binding_index.insert(binding.name.clone(), index);
+            }
+            self.bindings_fp_stack.push(next_fp);
+            self.indexed_free_bindings_len = index + 1;
+        }
         self.free_bindings.push(binding);
+        self.free_bindings_shared = CachedBindingsSlice::default();
     }
 
     /// Lexical scopes must close in reverse installation order. Never remove
@@ -238,7 +389,31 @@ impl WhnfContext {
             .last()
             .is_some_and(|binding| binding.name() == name)
         {
+            let popped_index = self.free_bindings.len() - 1;
+            let was_synced = self.free_bindings.len() == self.indexed_free_bindings_len;
             self.free_bindings.pop();
+            self.free_bindings_shared = CachedBindingsSlice::default();
+            if was_synced {
+                self.bindings_fp_stack.pop();
+                self.indexed_free_bindings_len = popped_index;
+                if self.free_binding_index.get(name) == Some(&popped_index) {
+                    self.free_binding_index.remove(name);
+                }
+                if self
+                    .duplicate_free_binding
+                    .is_some_and(|(_, second)| second >= popped_index)
+                {
+                    self.duplicate_free_binding = None;
+                    let mut seen = FastHashMap::default();
+                    for (idx, b) in self.free_bindings.iter().enumerate() {
+                        if let Some(&first) = seen.get(&b.name) {
+                            self.duplicate_free_binding = Some((first, idx));
+                            break;
+                        }
+                        seen.insert(&b.name, idx);
+                    }
+                }
+            }
             true
         } else {
             false
@@ -679,15 +854,8 @@ impl Control {
 
 const SMALL_CONTEXT_INDEX_LIMIT: usize = 8;
 
-enum NameIndex<'a> {
-    Small,
-    Large(BTreeMap<&'a WireName, usize>),
-}
-
 struct PreparedContext<'a> {
     source: &'a WhnfContext,
-    free_bindings: NameIndex<'a>,
-    projection_rules: NameIndex<'a>,
 }
 
 impl<'a> PreparedContext<'a> {
@@ -696,21 +864,9 @@ impl<'a> PreparedContext<'a> {
         control: &mut Control,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<PreparedContext<'a>, Halt> {
-        let free_bindings = if source.free_bindings.len() <= SMALL_CONTEXT_INDEX_LIMIT {
-            for (index, binding) in source.free_bindings.iter().enumerate() {
-                control.step(index, cancelled)?;
-                for (first, prior) in source.free_bindings[..index].iter().enumerate() {
-                    if prior.name == binding.name {
-                        return Err(Halt::Refusal(WhnfRefusal::DuplicateFreeBinding {
-                            first,
-                            second: index,
-                        }));
-                    }
-                }
-            }
-            NameIndex::Small
-        } else {
-            let mut map = BTreeMap::new();
+        let fb_len = source.free_bindings.len();
+        if fb_len != source.indexed_free_bindings_len {
+            let mut map = FastHashMap::default();
             for (index, binding) in source.free_bindings.iter().enumerate() {
                 control.step(index, cancelled)?;
                 if let Some(first) = map.insert(&binding.name, index) {
@@ -720,64 +876,65 @@ impl<'a> PreparedContext<'a> {
                     }));
                 }
             }
-            NameIndex::Large(map)
-        };
-
-        let projection_rules = if source.projection_rules.len() <= SMALL_CONTEXT_INDEX_LIMIT {
-            for (index, rule) in source.projection_rules.iter().enumerate() {
+        } else if let Some((first, second)) = source.duplicate_free_binding {
+            for index in 0..=second {
                 control.step(index, cancelled)?;
-                for (first, prior) in source.projection_rules[..index].iter().enumerate() {
-                    if prior.structure_name == rule.structure_name {
-                        return Err(Halt::Refusal(WhnfRefusal::DuplicateProjectionRule {
-                            first,
-                            second: index,
-                        }));
-                    }
-                }
             }
-            NameIndex::Small
+            return Err(Halt::Refusal(WhnfRefusal::DuplicateFreeBinding {
+                first,
+                second,
+            }));
+        } else if fb_len <= SMALL_CONTEXT_INDEX_LIMIT
+            || control.steps.saturating_add(fb_len as u64) > control.budget.max_steps
+        {
+            for index in 0..fb_len {
+                control.step(index, cancelled)?;
+            }
         } else {
-            let mut map = BTreeMap::new();
-            for (index, rule) in source.projection_rules.iter().enumerate() {
-                control.step(index, cancelled)?;
-                if let Some(first) = map.insert(&rule.structure_name, index) {
-                    return Err(Halt::Refusal(WhnfRefusal::DuplicateProjectionRule {
-                        first,
-                        second: index,
-                    }));
-                }
-            }
-            NameIndex::Large(map)
-        };
+            control.poll(0, cancelled)?;
+            control.steps = control.steps.saturating_add(fb_len as u64);
+        }
 
-        Ok(PreparedContext {
-            source,
-            free_bindings,
-            projection_rules,
-        })
+        let pr_len = source.projection_rules.len();
+        if let Some((first, second)) = source.duplicate_projection_rule {
+            for index in 0..=second {
+                control.step(index, cancelled)?;
+            }
+            return Err(Halt::Refusal(WhnfRefusal::DuplicateProjectionRule {
+                first,
+                second,
+            }));
+        } else if pr_len <= SMALL_CONTEXT_INDEX_LIMIT
+            || control.steps.saturating_add(pr_len as u64) > control.budget.max_steps
+        {
+            for index in 0..pr_len {
+                control.step(index, cancelled)?;
+            }
+        } else {
+            control.poll(0, cancelled)?;
+            control.steps = control.steps.saturating_add(pr_len as u64);
+        }
+
+        Ok(PreparedContext { source })
     }
 
     #[inline]
     fn find_free_binding(&self, name: &WireName) -> Option<usize> {
-        match &self.free_bindings {
-            NameIndex::Small => self
-                .source
-                .free_bindings
-                .iter()
-                .position(|binding| binding.name == *name),
-            NameIndex::Large(map) => map.get(name).copied(),
-        }
+        self.source.find_free_binding_index(name)
     }
 
     #[inline]
     fn find_projection_rule(&self, structure_name: &WireName) -> Option<usize> {
-        match &self.projection_rules {
-            NameIndex::Small => self
-                .source
+        if self.source.projection_rules.len() <= SMALL_CONTEXT_INDEX_LIMIT {
+            self.source
                 .projection_rules
                 .iter()
-                .position(|rule| rule.structure_name == *structure_name),
-            NameIndex::Large(map) => map.get(structure_name).copied(),
+                .position(|rule| rule.structure_name == *structure_name)
+        } else {
+            self.source
+                .projection_rule_index
+                .get(structure_name)
+                .copied()
         }
     }
 }
@@ -4013,6 +4170,7 @@ impl<'a, 'c> Reducer<'a, 'c> {
 
     /// The result, and whether its term is this module's own copy of a term.
     fn run(mut self, input: WhnfInput<'_>, root: ExprId) -> Result<(WhnfResult, bool), Halt> {
+        let prepare_steps = self.control.steps;
         let current = match input {
             // The copy would reproduce this arena node for node (the copy is
             // idempotent: `tests::the_input_copy_reproduces_its_own_output`),
@@ -4046,21 +4204,44 @@ impl<'a, 'c> Reducer<'a, 'c> {
             }
         };
         self.entry = Some(Arc::clone(&current.arena));
-        let (memo, bindings) = self.context.source.whnf_memo();
+        let (memo, all_bindings) = self.context.source.whnf_memo();
+        let use_bindings = !all_bindings.is_empty()
+            && (current.arena.contains_free()
+                || self.context.source.constants.has_any_free_names());
+        let (bindings, bindings_fp, bindings_arc) = if use_bindings {
+            (
+                all_bindings,
+                self.context.source.bindings_fp(),
+                self.context.source.existing_shared_free_bindings(),
+            )
+        } else {
+            (&[][..], 0u64, None)
+        };
         let (delta_mode, head_nat, budget) = (self.delta_mode, self.head_nat, self.control.budget);
-        if let Some(remembered) =
-            memo.recall(&current.arena, delta_mode, head_nat, &budget, bindings)
-        {
+        if let Some(remembered) = memo.recall(
+            &current.arena,
+            delta_mode,
+            head_nat,
+            &budget,
+            prepare_steps,
+            bindings,
+            bindings_fp,
+            bindings_arc,
+        ) {
             return Ok(remembered);
         }
         let input = Arc::clone(&current.arena);
+        let source_ctx = self.context.source;
         let (result, nat_progress, copied) = self.normalize(current)?;
         memo.remember(
             input,
             delta_mode,
             head_nat,
             budget.materialization,
+            prepare_steps,
             bindings,
+            bindings_fp,
+            use_bindings.then_some(source_ctx),
             memo::RememberedWhnf {
                 result: &result,
                 nat_progress,
@@ -4077,6 +4258,7 @@ impl<'a, 'c> Reducer<'a, 'c> {
         input: WhnfInput<'_>,
         root: ExprId,
     ) -> Result<WhnfCoreOutcome, Halt> {
+        let prepare_steps = self.control.steps;
         let (current, skipped_initial_copy) = match input {
             WhnfInput::CopiedWithinBudget(arena) if root == arena.root() => {
                 self.control.step(root.index(), self.cancelled)?;
@@ -4107,11 +4289,30 @@ impl<'a, 'c> Reducer<'a, 'c> {
             ),
         };
         self.entry = Some(Arc::clone(&current.arena));
-        let (memo, bindings) = self.context.source.whnf_memo();
+        let (memo, all_bindings) = self.context.source.whnf_memo();
+        let use_bindings = !all_bindings.is_empty()
+            && (current.arena.contains_free()
+                || self.context.source.constants.has_any_free_names());
+        let (bindings, bindings_fp, bindings_arc) = if use_bindings {
+            (
+                all_bindings,
+                self.context.source.bindings_fp(),
+                self.context.source.existing_shared_free_bindings(),
+            )
+        } else {
+            (&[][..], 0u64, None)
+        };
         let (delta_mode, head_nat, budget) = (self.delta_mode, self.head_nat, self.control.budget);
-        if let Some((result, copied)) =
-            memo.recall(&current.arena, delta_mode, head_nat, &budget, bindings)
-        {
+        if let Some((result, copied)) = memo.recall(
+            &current.arena,
+            delta_mode,
+            head_nat,
+            &budget,
+            prepare_steps,
+            bindings,
+            bindings_fp,
+            bindings_arc,
+        ) {
             if skipped_initial_copy && result.reductions == 0 && !result.has_auxiliary_work {
                 return Ok(WhnfCoreOutcome::Unchanged {
                     steps: self.control.steps.saturating_add(result.steps),
@@ -4124,6 +4325,7 @@ impl<'a, 'c> Reducer<'a, 'c> {
             return Ok(WhnfCoreOutcome::Complete { result, copied });
         }
         let input = Arc::clone(&current.arena);
+        let source_ctx = self.context.source;
         let stuck = self.normalize_to_stuck(current)?;
         if skipped_initial_copy && let Some(unchanged) = self.unchanged_input(&stuck)? {
             if !stuck.args.is_empty() {
@@ -4152,7 +4354,10 @@ impl<'a, 'c> Reducer<'a, 'c> {
             delta_mode,
             head_nat,
             budget.materialization,
+            prepare_steps,
             bindings,
+            bindings_fp,
+            use_bindings.then_some(source_ctx),
             memo::RememberedWhnf {
                 result: &result,
                 nat_progress,
@@ -4171,6 +4376,7 @@ impl<'a, 'c> Reducer<'a, 'c> {
         root: ExprId,
         numeric_budget: NatBudget,
     ) -> Result<WhnfEagerNatOutcome, Halt> {
+        let prepare_steps = self.control.steps;
         let current = match input {
             WhnfInput::CopiedWithinBudget(arena) if root == arena.root() => {
                 self.control.step(root.index(), self.cancelled)?;
@@ -4199,15 +4405,30 @@ impl<'a, 'c> Reducer<'a, 'c> {
             }
         };
         self.entry = Some(Arc::clone(&current.arena));
-        let (memo, bindings) = self.context.source.whnf_memo();
+        let (memo, all_bindings) = self.context.source.whnf_memo();
+        let use_bindings = !all_bindings.is_empty()
+            && (current.arena.contains_free()
+                || self.context.source.constants.has_any_free_names());
+        let (bindings, bindings_fp, bindings_arc) = if use_bindings {
+            (
+                all_bindings,
+                self.context.source.bindings_fp(),
+                self.context.source.existing_shared_free_bindings(),
+            )
+        } else {
+            (&[][..], 0u64, None)
+        };
         let (delta_mode, head_nat, budget) = (self.delta_mode, self.head_nat, self.control.budget);
         if let Some((result, nat_progress, _)) = memo.recall_eager_nat(
             &current.arena,
             delta_mode,
             head_nat,
             &budget,
+            prepare_steps,
             numeric_budget,
             bindings,
+            bindings_fp,
+            bindings_arc,
         ) {
             return Ok(WhnfEagerNatOutcome::Complete(WhnfEagerNatResult {
                 result,
@@ -4215,6 +4436,7 @@ impl<'a, 'c> Reducer<'a, 'c> {
             }));
         }
         let input = Arc::clone(&current.arena);
+        let source_ctx = self.context.source;
         let stuck = self.normalize_to_stuck(current)?;
         if let Some(cap) = self.nat_pow_cap {
             return Ok(WhnfEagerNatOutcome::PowCap {
@@ -4238,7 +4460,10 @@ impl<'a, 'c> Reducer<'a, 'c> {
             delta_mode,
             head_nat,
             budget.materialization,
+            prepare_steps,
             bindings,
+            bindings_fp,
+            use_bindings.then_some(source_ctx),
             memo::RememberedWhnf {
                 result: &result,
                 nat_progress,

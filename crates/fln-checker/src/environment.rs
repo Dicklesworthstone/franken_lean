@@ -1369,6 +1369,12 @@ impl ConstantEnvironment {
         self.free_names.contains(name)
     }
 
+    /// Whether any constant in this environment contains any free variable.
+    #[inline]
+    pub(crate) fn has_any_free_names(&self) -> bool {
+        !self.free_names.is_empty()
+    }
+
     pub fn build(entries: Vec<ConstantEntry>, budget: EnvironmentBudget) -> EnvironmentOutcome {
         Self::build_with(entries, budget, || false)
     }

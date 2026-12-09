@@ -1223,6 +1223,9 @@ struct WireExprData {
     /// Lazily computed total owned units (`expression_owned_units` + `level_owned_units`)
     /// for O(1) materialization-budget fit checks (`0` = uncomputed for non-empty arenas).
     owned_units: std::sync::atomic::AtomicU64,
+    /// Lazily computed presence of any `ExprNode::Free` in `nodes` (`0` = uncomputed,
+    /// `1` = false, `2` = true).
+    contains_free: std::sync::atomic::AtomicU8,
     /// True when constructed by a canonical compact copier/composer whose output
     /// is idempotent under `copy_subterm_with` (strictly backward-only, no dead nodes).
     compact: bool,
@@ -1366,6 +1369,25 @@ impl WireExpr {
 
     pub const fn root(&self) -> ExprId {
         self.root
+    }
+
+    #[inline]
+    pub(crate) fn contains_free(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        match self.data.contains_free.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+        let has = self
+            .data
+            .nodes
+            .iter()
+            .any(|node| matches!(node, ExprNode::Free { .. }));
+        self.data
+            .contains_free
+            .store(if has { 2 } else { 1 }, Ordering::Relaxed);
+        has
     }
 
     #[inline]
@@ -1550,6 +1572,7 @@ impl WireExpr {
                 alpha_hash: std::sync::atomic::AtomicU64::new(0),
                 retained_bytes: std::sync::atomic::AtomicUsize::new(0),
                 owned_units: std::sync::atomic::AtomicU64::new(owned_units),
+                contains_free: std::sync::atomic::AtomicU8::new(0),
                 compact,
             }),
             root,

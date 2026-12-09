@@ -7926,9 +7926,27 @@ impl Admitted {
                                             };
                                             let unit = &plan.units[plan.order[task.order_pos]];
                                             let mut local_bytes = (0_u64, 0_u64);
-                                            let kind = match task
-                                                .snapshot
-                                                .admit_declaration_unrooted_measured(
+                                            let seat_helper = if limits.policy
+                                                == VerificationPolicy::Release
+                                                && !is_trivial_declaration(&unit.declaration)
+                                            {
+                                                budget.try_acquire_helpers(1)
+                                            } else {
+                                                HelperPermits::none()
+                                            };
+                                            let admit_outcome = if seat_helper.count() == 1 {
+                                                task.snapshot
+                                                    .admit_declaration_unrooted_concurrent_release(
+                                                        unit.declaration.clone(),
+                                                        options,
+                                                        limits,
+                                                        reading,
+                                                        &mut local_bytes,
+                                                        budget.worker_stack_bytes,
+                                                        projection_cache,
+                                                    )
+                                            } else {
+                                                task.snapshot.admit_declaration_unrooted_measured(
                                                     unit.declaration.clone(),
                                                     options,
                                                     limits,
@@ -7936,7 +7954,10 @@ impl Admitted {
                                                     None,
                                                     &mut local_bytes,
                                                     projection_cache,
-                                                ) {
+                                                )
+                                            };
+                                            drop(seat_helper);
+                                            let kind = match admit_outcome {
                                                 Ok(Outcome::Complete(admitted)) => {
                                                     let env_entries: Vec<EnvironmentEntry> = unit
                                                         .names

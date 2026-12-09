@@ -73,9 +73,13 @@ struct Entry {
     delta_mode: DeltaMode,
     head_nat: NatReductionScope,
     materialization: TermBudget,
-    /// The let-bound locals in scope when `result` was computed.
-    bindings: Vec<FreeBinding>,
+    /// The let-bound locals in scope when `result` was computed (shared `Arc`
+    /// across entries recorded in the same scope).
+    bindings: Arc<[FreeBinding]>,
     result: WhnfResult,
+    /// Reduction steps excluding `PreparedContext::prepare` so closed-term
+    /// entries recalled under a different `let` depth report exact total steps.
+    work_steps: u64,
     nat_progress: WhnfNatProgress,
     /// Whether `result`'s term is the module's own copy of a term (`WhnfInput`).
     copied: bool,
@@ -89,12 +93,19 @@ impl Entry {
         head_nat: NatReductionScope,
         materialization: TermBudget,
         bindings: &[FreeBinding],
+        bindings_arc: Option<&Arc<[FreeBinding]>>,
     ) -> bool {
         self.delta_mode == delta_mode
             && self.head_nat == head_nat
             && self.materialization == materialization
-            && same_bindings(&self.bindings, bindings)
+            && same_bindings_arc(&self.bindings, bindings_arc, bindings)
             && (std::ptr::eq(self.input.as_ref(), input) || *self.input == *input)
+    }
+
+    fn recalled_result(&self, current_prepare_steps: u64) -> WhnfResult {
+        let mut out = self.result.clone();
+        out.steps = current_prepare_steps.saturating_add(self.work_steps);
+        out
     }
 }
 
@@ -122,7 +133,21 @@ impl<T> SmallBucket<T> {
 }
 
 /// The same names in the same order, bound to structurally equal values. A
-/// shared value is equal without a walk.
+/// shared slice or shared value is equal without a walk.
+#[inline]
+fn same_bindings_arc(
+    left: &Arc<[FreeBinding]>,
+    right_arc: Option<&Arc<[FreeBinding]>>,
+    right: &[FreeBinding],
+) -> bool {
+    if let Some(ra) = right_arc
+        && Arc::ptr_eq(left, ra)
+    {
+        return true;
+    }
+    same_bindings(left, right)
+}
+
 fn same_bindings(left: &[FreeBinding], right: &[FreeBinding]) -> bool {
     left.len() == right.len()
         && left.iter().zip(right).all(|(left, right)| {
@@ -139,11 +164,19 @@ fn admits(
     head_nat: NatReductionScope,
     materialization: TermBudget,
     bindings: &[FreeBinding],
+    bindings_arc: Option<&Arc<[FreeBinding]>>,
 ) -> bool {
     bucket.len() < MAX_BUCKET_ENTRIES
-        && !bucket
-            .iter()
-            .any(|entry| entry.matches(input, delta_mode, head_nat, materialization, bindings))
+        && !bucket.iter().any(|entry| {
+            entry.matches(
+                input,
+                delta_mode,
+                head_nat,
+                materialization,
+                bindings,
+                bindings_arc,
+            )
+        })
 }
 
 /// Reserve optional cache storage before publishing an entry. In particular,
@@ -356,7 +389,9 @@ struct LookupKey<'a> {
     input: &'a WireExpr,
     delta_mode: DeltaMode,
     head_nat: NatReductionScope,
+    prepare_steps: u64,
     bindings: &'a [FreeBinding],
+    bindings_arc: Option<&'a Arc<[FreeBinding]>>,
 }
 
 impl Table {
@@ -384,10 +419,11 @@ impl Table {
                     key.head_nat,
                     budget.materialization,
                     key.bindings,
+                    key.bindings_arc,
                 )
             })
-            .filter(|entry| covers(budget, &entry.result))
-            .map(|entry| (entry.result.clone(), entry.copied))
+            .filter(|entry| covers(budget, key.prepare_steps, entry.work_steps, &entry.result))
+            .map(|entry| (entry.recalled_result(key.prepare_steps), entry.copied))
     }
 
     fn recall_eager_nat(
@@ -407,15 +443,22 @@ impl Table {
                     key.head_nat,
                     budget.materialization,
                     key.bindings,
+                    key.bindings_arc,
                 )
             })
             .filter(|entry| {
-                covers(budget, &entry.result)
+                covers(budget, key.prepare_steps, entry.work_steps, &entry.result)
                     && entry.nat_progress.steps <= numeric_budget.max_steps
                     && entry.nat_progress.materialized_limbs
                         <= numeric_budget.max_materialized_limbs
             })
-            .map(|entry| (entry.result.clone(), entry.nat_progress, entry.copied))
+            .map(|entry| {
+                (
+                    entry.recalled_result(key.prepare_steps),
+                    entry.nat_progress,
+                    entry.copied,
+                )
+            })
     }
 
     fn recall_k_gate(
@@ -517,36 +560,42 @@ impl Hasher for Fingerprinter {
     }
 }
 
-/// The bindings enter by name only: hashing their values on every lookup would
-/// cost a walk of each, and `Entry::matches` compares the values exactly anyway.
+/// Mix precomputed order-sensitive binding-name fingerprint in O(1).
 fn fingerprint(
     input: &WireExpr,
     delta_mode: DeltaMode,
     head_nat: NatReductionScope,
     materialization: TermBudget,
-    bindings: &[FreeBinding],
+    bindings_len: usize,
+    bindings_fp: u64,
 ) -> u64 {
     let mut hasher = Fingerprinter::default();
     input.hash(&mut hasher);
     delta_mode.hash(&mut hasher);
     head_nat.hash(&mut hasher);
     materialization.hash(&mut hasher);
-    for binding in bindings {
-        binding.name.hash(&mut hasher);
+    if bindings_len > 0 {
+        hasher.write_usize(bindings_len);
+        hasher.write_u64(bindings_fp);
     }
     hasher.finish()
 }
 
 /// Whether `budget` lets a recomputation run to the end: every counter the
 /// reducer checks stays within its limit.
-fn covers(budget: &WhnfBudget, result: &WhnfResult) -> bool {
+fn covers(budget: &WhnfBudget, prepare_steps: u64, work_steps: u64, result: &WhnfResult) -> bool {
     let string = &result.string_progress;
-    result.steps <= budget.max_steps
+    prepare_steps.saturating_add(work_steps) <= budget.max_steps
         && result.reductions <= budget.max_reductions
         && string.steps <= budget.string.max_steps
         && string.code_points <= budget.string.max_code_points
         && string.arena_nodes <= budget.string.max_arena_nodes
         && string.owned_units <= budget.string.max_owned_units
+}
+
+fn empty_bindings_arc() -> Arc<[FreeBinding]> {
+    static EMPTY: std::sync::OnceLock<Arc<[FreeBinding]>> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
 }
 
 pub(super) struct RememberedWhnf<'a> {
@@ -556,13 +605,17 @@ pub(super) struct RememberedWhnf<'a> {
 }
 
 impl WhnfMemo {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn recall(
         &self,
         input: &WireExpr,
         delta_mode: DeltaMode,
         head_nat: NatReductionScope,
         budget: &WhnfBudget,
+        prepare_steps: u64,
         bindings: &[FreeBinding],
+        bindings_fp: u64,
+        bindings_arc: Option<&Arc<[FreeBinding]>>,
     ) -> Option<(WhnfResult, bool)> {
         if !self.0.non_empty.load(Ordering::Relaxed) {
             return None;
@@ -574,12 +627,15 @@ impl WhnfMemo {
                 delta_mode,
                 head_nat,
                 budget.materialization,
-                bindings,
+                bindings.len(),
+                bindings_fp,
             ),
             input,
             delta_mode,
             head_nat,
+            prepare_steps,
             bindings,
+            bindings_arc,
         };
         if is_large_comparand(input, delta_mode) {
             tables
@@ -594,14 +650,18 @@ impl WhnfMemo {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn recall_eager_nat(
         &self,
         input: &WireExpr,
         delta_mode: DeltaMode,
         head_nat: NatReductionScope,
         budget: &WhnfBudget,
+        prepare_steps: u64,
         numeric_budget: NatBudget,
         bindings: &[FreeBinding],
+        bindings_fp: u64,
+        bindings_arc: Option<&Arc<[FreeBinding]>>,
     ) -> Option<(WhnfResult, WhnfNatProgress, bool)> {
         if !self.0.non_empty.load(Ordering::Relaxed) {
             return None;
@@ -613,12 +673,15 @@ impl WhnfMemo {
                 delta_mode,
                 head_nat,
                 budget.materialization,
-                bindings,
+                bindings.len(),
+                bindings_fp,
             ),
             input,
             delta_mode,
             head_nat,
+            prepare_steps,
             bindings,
+            bindings_arc,
         };
         tables
             .current
@@ -632,19 +695,23 @@ impl WhnfMemo {
 
     /// Record a complete result. Results that reduced nothing are not worth a
     /// slot: recomputing them costs no more than the lookup.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn remember(
         &self,
         input: Arc<WireExpr>,
         delta_mode: DeltaMode,
         head_nat: NatReductionScope,
         materialization: TermBudget,
+        prepare_steps: u64,
         bindings: &[FreeBinding],
+        bindings_fp: u64,
+        source_ctx: Option<&WhnfContext>,
         value: RememberedWhnf<'_>,
     ) {
         if value.result.reductions == 0 && value.result.delta_reductions == 0 {
             return;
         }
-        let Some(mut full_size) = entry_size(&input, &value.result.term, bindings) else {
+        let Some(full_size) = entry_size(&input, &value.result.term, bindings) else {
             return;
         };
         let large_comparand = is_large_comparand(&input, delta_mode);
@@ -660,7 +727,15 @@ impl WhnfMemo {
         } else {
             (&mut tables.current, &mut tables.previous)
         };
-        let fp = fingerprint(&input, delta_mode, head_nat, materialization, bindings);
+        let fp = fingerprint(
+            &input,
+            delta_mode,
+            head_nat,
+            materialization,
+            bindings.len(),
+            bindings_fp,
+        );
+        let existing_arc = source_ctx.and_then(WhnfContext::existing_shared_free_bindings);
         if current.buckets.get(&fp).is_some_and(|bucket| {
             !admits(
                 bucket.as_slice(),
@@ -669,30 +744,29 @@ impl WhnfMemo {
                 head_nat,
                 materialization,
                 bindings,
+                existing_arc,
             )
         }) {
             return;
         }
-        // Optional retention must not turn a completed reduction into a host
-        // allocation failure. Cloning FreeBinding only increments shared refs.
-        let mut retained_bindings = Vec::new();
-        if retained_bindings.try_reserve_exact(bindings.len()).is_err() {
-            return;
-        }
-        let extra_binding_bytes = retained_bindings
-            .capacity()
-            .saturating_sub(bindings.len())
-            .saturating_mul(std::mem::size_of::<FreeBinding>());
-        full_size.bytes = full_size.bytes.saturating_add(extra_binding_bytes);
-        if !full_size.fits() {
-            return;
-        }
+        let retained_bindings: Arc<[FreeBinding]> = if bindings.is_empty() {
+            empty_bindings_arc()
+        } else if let Some(shared) = source_ctx.and_then(WhnfContext::shared_free_bindings) {
+            Arc::clone(shared)
+        } else {
+            let mut vec = Vec::new();
+            if vec.try_reserve_exact(bindings.len()).is_err() {
+                return;
+            }
+            vec.extend_from_slice(bindings);
+            Arc::from(vec)
+        };
         let inc_size = incremental_entry_size(
             &input,
             &value.result.term,
             bindings,
             &current.binding_values_accounted,
-            extra_binding_bytes,
+            0,
         );
         let charged_size = if current.fits(inc_size) {
             inc_size
@@ -708,7 +782,7 @@ impl WhnfMemo {
         {
             return;
         }
-        retained_bindings.extend_from_slice(bindings);
+        let work_steps = value.result.steps.saturating_sub(prepare_steps);
         if try_push_bucket(
             &mut current.buckets,
             fp,
@@ -719,6 +793,7 @@ impl WhnfMemo {
                 materialization,
                 bindings: retained_bindings,
                 result: value.result.clone(),
+                work_steps,
                 nat_progress: value.nat_progress,
                 copied: value.copied,
             },
@@ -1023,7 +1098,7 @@ mod tests {
             delta_mode: DeltaMode::Eager,
             head_nat: NatReductionScope::WhnfHead,
             materialization: TermBudget::unlimited(),
-            bindings: Vec::new(),
+            bindings: empty_bindings_arc(),
             result: WhnfResult {
                 term: constant("done"),
                 steps: 1,
@@ -1032,6 +1107,7 @@ mod tests {
                 has_auxiliary_work: false,
                 string_progress: StringExpansionProgress::default(),
             },
+            work_steps: 1,
             nat_progress: WhnfNatProgress::default(),
             copied: false,
         };
@@ -1043,6 +1119,7 @@ mod tests {
                 NatReductionScope::WhnfHead,
                 TermBudget::unlimited(),
                 &[],
+                None,
             )
         };
         let mut bucket: Vec<Entry> = (1..MAX_BUCKET_ENTRIES).map(entry).collect();
@@ -1058,6 +1135,7 @@ mod tests {
                 NatReductionScope::WhnfHead,
                 TermBudget::unlimited(),
                 &[],
+                None,
             ),
             "an input already present is not added twice"
         );

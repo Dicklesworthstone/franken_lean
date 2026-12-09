@@ -4431,10 +4431,26 @@ impl<'a> InferenceEngine<'a> {
     #[inline(never)]
     fn complete_let(&mut self, state: LetState, body_type: WireExpr) -> Result<WireExpr, LeafHalt> {
         let mut result = self.cheap_beta_reduce(body_type)?;
+        let mut free_names: Option<crate::whnf::memo::FastHashSet<WireName>> = None;
         for binder in state.binders.iter().rev() {
             self.control
                 .step(self.cancelled, InferencePhase::LetZeta, state.binders.len())
                 .map_err(LeafHalt::stop)?;
+            if !result.contains_free() {
+                continue;
+            }
+            let present = free_names.get_or_insert_with(|| {
+                let mut set = crate::whnf::memo::FastHashSet::default();
+                for node in result.nodes() {
+                    if let ExprNode::Free { name } = node {
+                        set.insert(name.clone());
+                    }
+                }
+                set
+            });
+            if !present.contains(&binder.local_name) {
+                continue;
+            }
             result = map_materialization(
                 substitute_free_with(
                     &result,
@@ -4446,6 +4462,7 @@ impl<'a> InferenceEngine<'a> {
                 InferencePhase::LetZeta,
                 self.control.progress,
             )?;
+            free_names = None;
         }
         self.remove_let_locals(&state.binders)?;
         self.sweep_generated_scope(state.gen_mark);
@@ -5781,11 +5798,7 @@ impl<'a> InferenceEngine<'a> {
                 self.control
                     .step(self.cancelled, InferencePhase::DomainComparison, 0)
                     .map_err(LeafHalt::stop)?;
-                let binding = self
-                    .reduction
-                    .free_bindings()
-                    .iter()
-                    .find(|b| b.name() == name);
+                let binding = self.reduction.find_free_binding_ref(name);
                 if self.proof_conv_scanned_locals.insert(name.clone()) {
                     let set = Arc::make_mut(reserved);
                     set.insert(name.clone());

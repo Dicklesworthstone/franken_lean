@@ -195,6 +195,8 @@ impl<T> SmallBucket<T> {
     }
 }
 
+const INTERNER_MAX_MISSES: u64 = 262_144;
+
 struct Interner {
     table: KMap<u64, SmallBucket<Expr>>,
     hits: u64,
@@ -212,6 +214,17 @@ impl Interner {
 
     /// The retained representative of `e`'s structural identity class.
     fn intern(&mut self, e: Expr) -> Expr {
+        if self.misses >= INTERNER_MAX_MISSES {
+            if let Some(bucket) = self.table.get(&e.data().0) {
+                for candidate in bucket.as_slice() {
+                    if *candidate == e {
+                        self.hits += 1;
+                        return candidate.clone();
+                    }
+                }
+            }
+            return e;
+        }
         use std::collections::hash_map::Entry;
         match self.table.entry(e.data().0) {
             Entry::Vacant(slot) => {
@@ -520,7 +533,7 @@ struct FreeVars {
     ids: Vec<FVarId>,
     seen: DependencyScanSeen,
     scan_ids: Vec<FVarId>,
-    scan_seen_ids: Vec<u32>,
+    scan_seen_bits: Vec<u64>,
 }
 
 impl FreeVars {
@@ -531,7 +544,7 @@ impl FreeVars {
         } else {
             self.seen.clear();
             self.scan_ids.clear();
-            self.scan_seen_ids.clear();
+            self.scan_seen_bits.fill(0);
         }
     }
 
@@ -634,11 +647,46 @@ impl FreeVars {
                         return None;
                     }
                     let first = parts[0].take()?;
-                    if count == 1
-                        || parts[1..count]
+                    let mut bits = [0u64; 16];
+                    let use_bits = first.iter().all(|&i| (i as usize) < 1024)
+                        && parts[1..count]
                             .iter()
                             .flatten()
-                            .all(|part| part.iter().all(|index| first.contains(index)))
+                            .all(|p| p.iter().all(|&i| (i as usize) < 1024));
+                    if count == 1 {
+                        first
+                    } else if use_bits {
+                        for &i in first.iter() {
+                            bits[(i >> 6) as usize] |= 1u64 << (i & 63);
+                        }
+                        if parts[1..count].iter().flatten().all(|p| {
+                            p.iter()
+                                .all(|&i| (bits[(i >> 6) as usize] & (1u64 << (i & 63))) != 0)
+                        }) {
+                            first
+                        } else {
+                            let mut merged = first.to_vec();
+                            for part in parts[1..count].iter().flatten() {
+                                for &i in part.iter() {
+                                    let w = (i >> 6) as usize;
+                                    let m = 1u64 << (i & 63);
+                                    if (bits[w] & m) == 0 {
+                                        bits[w] |= m;
+                                        merged.push(i);
+                                        if merged.len()
+                                            > TYPE_CHECKER_CACHE_MAX_LOCAL_DEPENDENCIES_PER_ENTRY
+                                        {
+                                            return None;
+                                        }
+                                    }
+                                }
+                            }
+                            Rc::from(merged)
+                        }
+                    } else if parts[1..count]
+                        .iter()
+                        .flatten()
+                        .all(|part| part.iter().all(|index| first.contains(index)))
                     {
                         first
                     } else {
@@ -703,7 +751,7 @@ impl DependencyScanRefusal {
 fn collect_fvar_ids(
     expr: &Expr,
     ids: &mut Vec<FVarId>,
-    seen_ids: &mut Vec<u32>,
+    seen_bits: &mut Vec<u64>,
     scan: (&mut FreeVars, &mut DependencyScanSeen),
     nodes_left: &mut usize,
 ) -> bool {
@@ -715,8 +763,13 @@ fn collect_fvar_ids(
         return false;
     };
     for &index in set.iter() {
-        if !seen_ids.contains(&index) {
-            seen_ids.push(index);
+        let word = (index >> 6) as usize;
+        let mask = 1u64 << (index & 63);
+        if word >= seen_bits.len() {
+            seen_bits.resize(word + 1, 0);
+        }
+        if (seen_bits[word] & mask) == 0 {
+            seen_bits[word] |= mask;
             let Some(id) = free_vars.ids.get(index as usize) else {
                 return false;
             };
@@ -742,11 +795,11 @@ fn local_dependencies(
     free_vars.start_scan();
     let mut seen_nodes = std::mem::take(&mut free_vars.seen);
     let mut ids = std::mem::take(&mut free_vars.scan_ids);
-    let mut seen_ids = std::mem::take(&mut free_vars.scan_seen_ids);
+    let mut seen_bits = std::mem::take(&mut free_vars.scan_seen_bits);
     let result = (|| {
         for expression in expressions {
             let scan = (&mut *free_vars, &mut seen_nodes);
-            if !collect_fvar_ids(expression, &mut ids, &mut seen_ids, scan, nodes_left) {
+            if !collect_fvar_ids(expression, &mut ids, &mut seen_bits, scan, nodes_left) {
                 return Err(DependencyScanRefusal::Permanent);
             }
         }
@@ -764,14 +817,14 @@ fn local_dependencies(
                 .get(position)
                 .ok_or(DependencyScanRefusal::Permanent)?;
             let scan = (&mut *free_vars, &mut seen_nodes);
-            if !collect_fvar_ids(&local.type_, &mut ids, &mut seen_ids, scan, nodes_left) {
+            if !collect_fvar_ids(&local.type_, &mut ids, &mut seen_bits, scan, nodes_left) {
                 return Err(DependencyScanRefusal::Permanent);
             }
             if let Some(value) = &local.value
                 && !collect_fvar_ids(
                     value,
                     &mut ids,
-                    &mut seen_ids,
+                    &mut seen_bits,
                     (&mut *free_vars, &mut seen_nodes),
                     nodes_left,
                 )
@@ -787,12 +840,12 @@ fn local_dependencies(
                 position,
             });
         }
-        dependencies.sort_by(|left, right| left.id.0.cmp(&right.id.0));
+        dependencies.sort_unstable_by_key(|dep| dep.position);
         Ok(dependencies)
     })();
     free_vars.seen = seen_nodes;
     free_vars.scan_ids = ids;
-    free_vars.scan_seen_ids = seen_ids;
+    free_vars.scan_seen_bits = seen_bits;
     result
 }
 
@@ -801,6 +854,14 @@ fn dependencies_are_live(
     locals: &[LocalDecl],
     local_positions: &KMap<FVarId, usize>,
 ) -> bool {
+    let Some(last) = dependencies.last() else {
+        return true;
+    };
+    if local_positions.len() == locals.len() {
+        return locals
+            .get(last.position)
+            .is_some_and(|local| local.id == last.id && local.generation == Some(last.generation));
+    }
     dependencies.iter().all(|dependency| {
         local_positions
             .get(&dependency.id)
@@ -812,11 +873,12 @@ fn dependencies_are_live(
 }
 
 fn dependencies_are_present(dependencies: &[LocalDependency], locals: &[LocalDecl]) -> bool {
-    dependencies.iter().all(|dependency| {
-        locals.get(dependency.position).is_some_and(|local| {
-            local.id == dependency.id && local.generation == Some(dependency.generation)
-        })
-    })
+    let Some(last) = dependencies.last() else {
+        return true;
+    };
+    locals
+        .get(last.position)
+        .is_some_and(|local| local.id == last.id && local.generation == Some(last.generation))
 }
 
 /// Remove every row whose local dependencies are not all present. A binder's
@@ -1758,7 +1820,7 @@ impl EquivManager {
         let mut merged = Vec::with_capacity(left.len() + right.len());
         let (mut i, mut j) = (0, 0);
         while i < left.len() && j < right.len() {
-            match left[i].id.0.cmp(&right[j].id.0) {
+            match left[i].position.cmp(&right[j].position) {
                 std::cmp::Ordering::Less => {
                     merged.push(left[i].clone());
                     i += 1;
@@ -1768,9 +1830,7 @@ impl EquivManager {
                     j += 1;
                 }
                 std::cmp::Ordering::Equal => {
-                    if left[i].generation != right[j].generation
-                        || left[i].position != right[j].position
-                    {
+                    if left[i].id != right[j].id || left[i].generation != right[j].generation {
                         return None;
                     }
                     merged.push(left[i].clone());
@@ -3694,15 +3754,18 @@ impl<'a> TypeChecker<'a> {
                             } => Expr::proj(struct_name.clone(), *idx, lookup(&done, expr, bound)?),
                             _ => e.clone(),
                         };
-                        let result = self.interner.intern(result);
-                        if let Some((ctx, _)) = context {
+                        let result = if let Some((ctx, _)) = context {
+                            let result = self.interner.intern(result);
                             self.instantiate_rev_context_cache.insert(
                                 ctx,
                                 e.clone(),
                                 bound,
                                 result.clone(),
                             );
-                        }
+                            result
+                        } else {
+                            result
+                        };
                         done.insert(key, result);
                     }
                 }
