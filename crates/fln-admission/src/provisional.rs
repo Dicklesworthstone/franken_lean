@@ -585,6 +585,7 @@ fn check_unit_against_environment(
             &declaration,
             limits.checker,
             reading,
+            None,
         );
         checker_bytes.0 = checker_bytes
             .0

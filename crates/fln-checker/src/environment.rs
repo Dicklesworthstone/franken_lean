@@ -1399,6 +1399,42 @@ impl ConstantEnvironment {
         extend_environment(self, entry, budget, &mut cancelled)
     }
 
+    /// Validate a single constant entry once so the resulting [`ValidatedConstant`]
+    /// can be structurally shared across multiple [`ConstantEnvironment`]s via
+    /// [`ConstantEnvironment::extend_validated`] without re-validating or
+    /// duplicating its `WireExpr` slices.
+    pub fn validate_entry(
+        entry: ConstantEntry,
+        budget: EnvironmentBudget,
+    ) -> Result<ValidatedConstant, EnvironmentOutcome> {
+        validate_single_entry(entry, budget)
+    }
+
+    /// Insert an already-validated constant into this environment by `Arc::clone`,
+    /// preserving exact `free_names` tracking and duplicate-name refusal.
+    pub fn extend_validated(
+        &self,
+        entry: &ValidatedConstant,
+    ) -> Result<ConstantEnvironment, WireName> {
+        let constants = insert_constant(
+            &self.constants,
+            entry.name.clone(),
+            Arc::clone(&entry.declaration),
+        )?;
+        let free_names = if entry.free_names.is_empty() {
+            Arc::clone(&self.free_names)
+        } else {
+            let mut names = (*self.free_names).clone();
+            names.extend(entry.free_names.iter().cloned());
+            Arc::new(names)
+        };
+        Ok(ConstantEnvironment {
+            constants,
+            len: self.len.saturating_add(1),
+            free_names,
+        })
+    }
+
     /// Upgrade an existing header-only `Theorem` entry in this environment to
     /// carry its validated proof body, verifying that the header (kind, safety,
     /// universe parameters, and type) matches the retained header exactly.
@@ -2062,6 +2098,62 @@ fn declaration_free_names(declaration: &ConstantDeclaration) -> Vec<WireName> {
     names
 }
 
+/// A constant entry that has passed [`ConstantEnvironment`] validation under a
+/// caller-chosen [`EnvironmentBudget`].
+///
+/// Sharing one `ValidatedConstant` across distinct environments via
+/// [`ConstantEnvironment::extend_validated`] avoids re-validating and
+/// duplicating identical `WireExpr` slices while keeping every lookup,
+/// `free_names` set, and admission verdict identical.
+#[derive(Clone)]
+pub struct ValidatedConstant {
+    name: WireName,
+    declaration: Arc<ConstantDeclaration>,
+    free_names: Arc<[WireName]>,
+}
+
+impl ValidatedConstant {
+    pub fn name(&self) -> &WireName {
+        &self.name
+    }
+
+    pub fn declaration(&self) -> &ConstantDeclaration {
+        self.declaration.as_ref()
+    }
+}
+
+fn validate_single_entry(
+    entry: ConstantEntry,
+    budget: EnvironmentBudget,
+) -> Result<ValidatedConstant, EnvironmentOutcome> {
+    let mut cancelled = || false;
+    let mut control = Control::new(budget, &mut cancelled);
+    let at = EnvironmentPosition {
+        constant: 0,
+        field: EnvironmentField::Name,
+        index: 0,
+    };
+    if let Err(stop) = control.step(at) {
+        return Err(EnvironmentOutcome::Inconclusive(stop));
+    }
+    if let Err(stop) = control.constant(at) {
+        return Err(EnvironmentOutcome::Inconclusive(stop));
+    }
+    let (name, declaration) = entry.into_parts();
+    if let Err(stop) = control.owned_units(name_owned_units(&name), at) {
+        return Err(EnvironmentOutcome::Inconclusive(stop));
+    }
+    if let Err(failure) = validate_constant(&mut control, 0, &declaration) {
+        return Err(validation_outcome(failure, control.progress));
+    }
+    let added = declaration_free_names(&declaration);
+    Ok(ValidatedConstant {
+        name,
+        declaration: Arc::new(declaration),
+        free_names: Arc::from(added),
+    })
+}
+
 fn extend_environment(
     environment: &ConstantEnvironment,
     entry: ConstantEntry,
@@ -2612,5 +2704,45 @@ mod tests {
         };
         assert_eq!(hydrated.len(), base.len());
         assert_eq!(hydrated.find(&thm_name).unwrap().body_value(), Some(&body));
+    }
+
+    #[test]
+    fn extend_validated_matches_extend_and_rejects_duplicates() {
+        let fvar_name = WireName::from_parts(vec![NamePart::Text("x".into())]);
+        let root = ExprId::from_index(0).expect("zero is a valid expression index");
+        let fvar_ty = WireExpr::from_parts(
+            vec![ExprNode::Free {
+                name: fvar_name.clone(),
+            }],
+            Vec::new(),
+            root,
+        );
+        let ax_name = WireName::from_parts(vec![NamePart::Text("Ax".into())]);
+        let entry = ConstantEntry::new(
+            ax_name.clone(),
+            ConstantDeclaration::header(
+                Vec::new(),
+                fvar_ty,
+                ConstantKind::Axiom,
+                ConstantSafety::Safe,
+            ),
+        );
+        let validated =
+            ConstantEnvironment::validate_entry(entry.clone(), EnvironmentBudget::unlimited())
+                .expect("valid axiom entry must validate");
+        let base = ConstantEnvironment::empty();
+        let EnvironmentOutcome::Complete {
+            environment: via_extend,
+            ..
+        } = base.extend(entry, EnvironmentBudget::unlimited())
+        else {
+            panic!("extend must succeed");
+        };
+        let via_validated = base
+            .extend_validated(&validated)
+            .expect("extend_validated must succeed");
+        assert_eq!(via_validated, via_extend);
+        assert!(via_validated.has_free_name(&fvar_name));
+        assert_eq!(via_validated.extend_validated(&validated), Err(ax_name));
     }
 }

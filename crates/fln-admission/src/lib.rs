@@ -72,7 +72,7 @@ use fln_checker::environment::{
     EnvironmentOutcome as CheckerEnvironmentOutcome,
     InductiveDeclaration as CheckerInductiveDeclaration, QuotientKind as CheckerQuotientKind,
     RecursorDeclaration as CheckerRecursorDeclaration, RecursorRule as CheckerRecursorRule,
-    ReducibilityHint as CheckerReducibilityHint,
+    ReducibilityHint as CheckerReducibilityHint, ValidatedConstant as CheckerValidatedConstant,
 };
 pub use fln_checker::policy::{
     ContentDigest as CheckerContentDigest, HighRiskForm as CheckerHighRiskForm,
@@ -5270,6 +5270,8 @@ impl Admitted {
             !limits.retain_per_module_payloads || Self::host_memory_sheds_checker_projections();
         let base = self;
         let intra_budget_ref = intra_budget.as_ref();
+        let projection_cache = CheckerProjectionCache::new();
+        let projection_cache_ref = Some(&projection_cache);
         let check = |job: ScheduledJob<'a>| {
             let _module_guard = intra_budget_ref.map(IntraModuleBudget::enter_module);
             let started = std::time::Instant::now();
@@ -5311,6 +5313,7 @@ impl Admitted {
                 options,
                 limits,
                 intra_budget_ref,
+                projection_cache_ref,
             )
         };
         std::thread::scope(|scope| -> Result<(), OleanCheckError> {
@@ -6155,7 +6158,7 @@ impl Admitted {
         options: &KVMap,
         limits: OleanCheckLimits,
     ) -> FrontierDone {
-        self.frontier_check_module_with_budget(job, options, limits, None)
+        self.frontier_check_module_with_budget(job, options, limits, None, None)
     }
 
     fn frontier_check_module_with_budget(
@@ -6164,11 +6167,19 @@ impl Admitted {
         options: &KVMap,
         limits: OleanCheckLimits,
         intra_budget: Option<&IntraModuleBudget>,
+        projection_cache: Option<&CheckerProjectionCache>,
     ) -> FrontierDone {
         let started = std::time::Instant::now();
         let (index, retain) = (job.index, job.retain);
         frontier_guarded(index, retain, started, || {
-            self.frontier_check_module_unguarded(job, options, limits, started, intra_budget)
+            self.frontier_check_module_unguarded(
+                job,
+                options,
+                limits,
+                started,
+                intra_budget,
+                projection_cache,
+            )
         })
     }
 
@@ -6179,6 +6190,7 @@ impl Admitted {
         limits: OleanCheckLimits,
         started: std::time::Instant,
         intra_budget: Option<&IntraModuleBudget>,
+        projection_cache: Option<&CheckerProjectionCache>,
     ) -> FrontierDone {
         let index = job.index;
         let retain = job.retain;
@@ -6255,6 +6267,7 @@ impl Admitted {
             limits,
             &mut checker_bytes,
             intra_budget,
+            projection_cache,
         ) {
             Ok(Outcome::Complete(checked)) => {
                 let declarations = checked.declarations.len();
@@ -6285,17 +6298,36 @@ impl Admitted {
                 let mut imported = (*engine.imported_modules).clone();
                 imported.insert(name.clone());
                 engine.imported_modules = std::sync::Arc::new(imported);
-                let retained = retain.then(|| FrontierRetained::Checked {
-                    closure_digests: checked
-                        .decoded
-                        .constants
-                        .iter()
-                        .map(|info| engine.environment.entry(info.name()).map(|e| e.digest()))
-                        .collect(),
-                    checker_entries: retain_checker_entries
-                        .then(|| frontier_checker_entries(&engine, &admitted, limits)),
-                    decoded: Box::new(checked.decoded),
-                    declarations: checked.declarations,
+                let retained = retain.then(|| {
+                    let mut decoded = checked.decoded;
+                    let (closure_digests, checker_entries) = if limits.retain_per_module_payloads {
+                        (
+                            decoded
+                                .constants
+                                .iter()
+                                .map(|info| {
+                                    engine.environment.entry(info.name()).map(|e| e.digest())
+                                })
+                                .collect(),
+                            retain_checker_entries
+                                .then(|| frontier_checker_entries(&engine, &admitted, limits)),
+                        )
+                    } else {
+                        // Shed per-module decoded payloads right on the worker
+                        // thread so deallocation scales across workers instead
+                        // of stalling the single coordinator thread.
+                        decoded.constants = Vec::new();
+                        decoded.independent = IndependentReading::Read(Vec::new());
+                        decoded.module.const_names = Vec::new();
+                        decoded.module.extensions = Vec::new();
+                        (Vec::new(), None)
+                    };
+                    FrontierRetained::Checked {
+                        closure_digests,
+                        checker_entries,
+                        decoded: Box::new(decoded),
+                        declarations: checked.declarations,
+                    }
                 });
                 finish(
                     OleanModuleVerdict::Accepted { declarations },
@@ -6652,6 +6684,7 @@ impl Admitted {
             limits,
             checker_bytes,
             None,
+            None,
         )
     }
 
@@ -6662,6 +6695,7 @@ impl Admitted {
         limits: OleanCheckLimits,
         checker_bytes: &mut u64,
         intra_budget: Option<&IntraModuleBudget>,
+        projection_cache: Option<&CheckerProjectionCache>,
     ) -> Result<Outcome<UnrootedOlean>, OleanCheckError> {
         let plan = plan_olean_declarations(&self.environment, &decoded.constants, limits)?;
         // The checker seat judges each declaration against its own reading of the
@@ -6735,6 +6769,7 @@ impl Admitted {
                 reading,
                 checker_bytes,
                 budget,
+                projection_cache,
             )? {
                 Outcome::Complete(admitted) => admitted,
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
@@ -6757,13 +6792,17 @@ impl Admitted {
                 declarations.push(unit.declaration.clone());
             }
             match self
-                .into_admit_declarations_unrooted_measured(
+                .into_admit_declarations_unrooted_measured_cached(
                     declarations.into_iter(),
                     options,
                     limits.admission,
                     reading,
                     checker_bytes,
-                    None,
+                    BatchAdmissionHooks {
+                        memory: &HostProcessMemorySource,
+                        on_start: None,
+                    },
+                    projection_cache,
                 )
                 .map_err(OleanCheckError::Admission)?
             {
@@ -6910,6 +6949,7 @@ impl Admitted {
                             reading,
                             Some(original_content),
                             &mut repeat_bytes,
+                            None,
                         )
                         .map_err(OleanCheckError::Admission)?
                     {
@@ -7038,9 +7078,11 @@ impl Admitted {
             reading,
             None,
             &mut checker_bytes,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn admit_declaration_unrooted_measured(
         &self,
         declaration: Declaration,
@@ -7049,6 +7091,7 @@ impl Admitted {
         reading: ReadingCheck<'_>,
         content_override: Option<CheckerContentDigest>,
         checker_bytes: &mut (u64, u64),
+        projection_cache: Option<&CheckerProjectionCache>,
     ) -> Result<Outcome<UnrootedAdmission>, EngineAdmissionError> {
         if !matches!(
             declaration,
@@ -7112,6 +7155,7 @@ impl Admitted {
                 &declaration,
                 limits.checker,
                 reading,
+                projection_cache,
             );
             checker_bytes.0 = checker_bytes
                 .0
@@ -7355,6 +7399,27 @@ impl Admitted {
     }
 
     fn into_admit_declarations_unrooted_measured_with_hooks(
+        self,
+        declarations: impl ExactSizeIterator<Item = Declaration>,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        reading: ReadingCheck<'_>,
+        checker_bytes: &mut u64,
+        hooks: BatchAdmissionHooks<'_>,
+    ) -> Result<Outcome<(Admitted, Vec<DeclarationPolicyOutcome>)>, EngineAdmissionError> {
+        self.into_admit_declarations_unrooted_measured_cached(
+            declarations,
+            options,
+            limits,
+            reading,
+            checker_bytes,
+            hooks,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn into_admit_declarations_unrooted_measured_cached(
         mut self,
         declarations: impl ExactSizeIterator<Item = Declaration>,
         options: &KVMap,
@@ -7362,6 +7427,7 @@ impl Admitted {
         reading: ReadingCheck<'_>,
         checker_bytes: &mut u64,
         mut hooks: BatchAdmissionHooks<'_>,
+        projection_cache: Option<&CheckerProjectionCache>,
     ) -> Result<Outcome<(Admitted, Vec<DeclarationPolicyOutcome>)>, EngineAdmissionError> {
         const CHECKER_ENV_SHED_PROBE_BYTES: u64 = 16 * 1024 * 1024;
         let total = declarations.len();
@@ -7419,6 +7485,7 @@ impl Admitted {
                 reading,
                 None,
                 &mut batch_bytes,
+                projection_cache,
             ) {
                 Ok(Outcome::Complete(admitted)) => admitted,
                 Ok(Outcome::Inconclusive(reason)) => {
@@ -7465,6 +7532,7 @@ impl Admitted {
     /// declaration: runs K1 (`admit`) on a scoped helper thread while the
     /// current thread runs `review_with_independent_checker`, then joins and
     /// checks K1 rejection/inconclusive/fault priority identically to serial.
+    #[allow(clippy::too_many_arguments)]
     fn admit_declaration_unrooted_concurrent_release(
         &self,
         declaration: Declaration,
@@ -7473,6 +7541,7 @@ impl Admitted {
         reading: ReadingCheck<'_>,
         checker_bytes: &mut (u64, u64),
         worker_stack_bytes: usize,
+        projection_cache: Option<&CheckerProjectionCache>,
     ) -> Result<Outcome<UnrootedAdmission>, EngineAdmissionError> {
         if limits.policy != VerificationPolicy::Release
             || !matches!(
@@ -7491,6 +7560,7 @@ impl Admitted {
                 reading,
                 None,
                 checker_bytes,
+                projection_cache,
             );
         }
 
@@ -7510,6 +7580,7 @@ impl Admitted {
                         &declaration,
                         limits.checker,
                         reading,
+                        projection_cache,
                     );
                     let k1 = match handle.join() {
                         Ok(outcome) => outcome,
@@ -7528,6 +7599,7 @@ impl Admitted {
                         &declaration,
                         limits.checker,
                         reading,
+                        projection_cache,
                     );
                     (k1, review)
                 }
@@ -7653,6 +7725,7 @@ impl Admitted {
     /// pool for independent declarations and concurrent K1/checker execution
     /// while preserving exact FL-INV-01 canonical determinism and earliest-error
     /// reporting.
+    #[allow(clippy::too_many_arguments)]
     fn into_admit_planned_waves_unrooted_measured(
         mut self,
         plan: &OleanDeclarationPlan,
@@ -7661,6 +7734,7 @@ impl Admitted {
         reading: ReadingCheck<'_>,
         checker_bytes: &mut u64,
         budget: &IntraModuleBudget,
+        projection_cache: Option<&CheckerProjectionCache>,
     ) -> Result<Outcome<(Admitted, Vec<DeclarationPolicyOutcome>)>, OleanCheckError> {
         let total = plan.order.len();
         if total == 0 {
@@ -7768,11 +7842,12 @@ impl Admitted {
                                 );
                             }
                         }
-                        if let Ok((covered, covered_bytes)) = checker_environment_covering(
+                        if let Ok((covered, covered_bytes)) = checker_environment_covering_cached(
                             &self.environment,
                             self.checker_environment.as_ref(),
                             &remaining_roots,
                             limits.checker,
+                            projection_cache,
                         ) {
                             self.checker_environment = Some(covered);
                             batch_bytes.0 = batch_bytes.0.saturating_add(covered_bytes);
@@ -7853,6 +7928,7 @@ impl Admitted {
                                                     reading,
                                                     None,
                                                     &mut local_bytes,
+                                                    projection_cache,
                                                 ) {
                                                 Ok(Outcome::Complete(admitted)) => {
                                                     let env_entries: Vec<EnvironmentEntry> = unit
@@ -8228,6 +8304,7 @@ impl Admitted {
                     reading,
                     &mut batch_bytes,
                     budget.worker_stack_bytes,
+                    projection_cache,
                 )
             } else {
                 self.admit_declaration_unrooted_measured(
@@ -8237,6 +8314,7 @@ impl Admitted {
                     reading,
                     None,
                     &mut batch_bytes,
+                    projection_cache,
                 )
             };
             drop(helper);
@@ -9699,11 +9777,131 @@ fn checker_builtin_names() -> &'static [Name] {
     })
 }
 
+#[derive(Clone)]
+struct CachedBaseProjection {
+    validated: CheckerValidatedConstant,
+    base_deps: std::sync::Arc<[Name]>,
+    bytes: u64,
+}
+
+/// Content-addressed (`Digest`-keyed) projection cache shared across workers
+/// within a single `schedule_olean_module_set_planned` run.
+///
+/// Keying by the cryptographic BLAKE3 `Digest` of each `ConstantInfo` guarantees
+/// schedule independence (`FL-INV-01`) even across subsumed repeat declarations
+/// that share a name with distinct proof digests, while ensuring every base
+/// constant merged across independent import branches is projected, validated,
+/// and allocated once and shared by `Arc` across all downstream modules.
+struct CheckerProjectionCache {
+    shards: [std::sync::RwLock<
+        std::collections::HashMap<fln_hash::domain::Digest, CachedBaseProjection>,
+    >; 64],
+}
+
+impl CheckerProjectionCache {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| {
+                std::sync::RwLock::new(std::collections::HashMap::new())
+            }),
+        }
+    }
+
+    #[inline]
+    fn shard_index(digest: fln_hash::domain::Digest) -> usize {
+        usize::from(digest.0[0] & 63)
+    }
+
+    fn get_cached(&self, digest: fln_hash::domain::Digest) -> Option<CachedBaseProjection> {
+        self.shards[Self::shard_index(digest)]
+            .read()
+            .ok()
+            .and_then(|map| map.get(&digest).cloned())
+    }
+
+    fn get_or_project(
+        &self,
+        entry: &EnvironmentEntry,
+        limits: CheckerExecutionLimits,
+    ) -> Result<CachedBaseProjection, String> {
+        let digest = entry.digest();
+        if let Some(hit) = self.get_cached(digest) {
+            return Ok(hit);
+        }
+        let info = entry.declaration();
+        let raw = checker_base_entry(info, limits.decode)?;
+        let bytes = checker_entries_bytes(std::slice::from_ref(&raw));
+        let validated = match CheckerConstantEnvironment::validate_entry(raw, limits.environment) {
+            Ok(validated) => validated,
+            Err(other) => return Err(checker_projection_failure(other).unwrap_err()),
+        };
+        let mut seen_nodes = std::collections::HashSet::new();
+        let mut raw_deps = Vec::new();
+        queue_base_dependencies(info, &mut seen_nodes, &mut raw_deps);
+        let mut seen_names = std::collections::HashSet::with_capacity(raw_deps.len());
+        raw_deps.retain(|dep| seen_names.insert(dep.clone()));
+        let cached = CachedBaseProjection {
+            validated,
+            base_deps: std::sync::Arc::from(raw_deps),
+            bytes,
+        };
+        if let Ok(mut map) = self.shards[Self::shard_index(digest)].write() {
+            return Ok(map.entry(digest).or_insert(cached).clone());
+        }
+        Ok(cached)
+    }
+}
+
+impl Drop for CheckerProjectionCache {
+    fn drop(&mut self) {
+        let mut taken = Vec::with_capacity(self.shards.len());
+        let mut total = 0usize;
+        for shard in &mut self.shards {
+            if let Ok(map) = shard.get_mut() {
+                total = total.saturating_add(map.len());
+                if !map.is_empty() {
+                    taken.push(std::mem::take(map));
+                }
+            }
+        }
+        if total < 16_384 || taken.len() < 8 {
+            return;
+        }
+        let workers = 16usize.min(taken.len());
+        let chunk_size = taken.len().div_ceil(workers);
+        let mut iter = taken.into_iter();
+        let mut chunks = Vec::with_capacity(workers);
+        loop {
+            let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push(chunk);
+        }
+        std::thread::scope(|scope| {
+            for chunk in chunks {
+                scope.spawn(move || drop(chunk));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
 fn checker_environment_covering(
     environment: &Environment,
     retained: Option<&CheckerConstantEnvironment>,
     roots: &[&Expr],
     limits: CheckerExecutionLimits,
+) -> Result<(CheckerConstantEnvironment, u64), String> {
+    checker_environment_covering_cached(environment, retained, roots, limits, None)
+}
+
+fn checker_environment_covering_cached(
+    environment: &Environment,
+    retained: Option<&CheckerConstantEnvironment>,
+    roots: &[&Expr],
+    limits: CheckerExecutionLimits,
+    projection_cache: Option<&CheckerProjectionCache>,
 ) -> Result<(CheckerConstantEnvironment, u64), String> {
     let mut seen = std::collections::HashSet::new();
     let mut pending = Vec::new();
@@ -9711,7 +9909,69 @@ fn checker_environment_covering(
         collect_constant_names(root, &mut seen, &mut pending);
     }
     pending.extend(checker_builtin_names().iter().cloned());
-    let mut visited = BTreeSet::new();
+    let mut visited = std::collections::HashSet::with_capacity(pending.len());
+    if let (Some(retained), Some(cache)) = (retained, projection_cache) {
+        let mut validated_entries = Vec::new();
+        let mut covered_bytes = 0_u64;
+        while let Some(name) = pending.pop() {
+            if !visited.insert(name.clone()) {
+                continue;
+            }
+            let Some(entry) = environment.entry(&name) else {
+                continue;
+            };
+            if let Some(cached) = cache.get_cached(entry.digest()) {
+                if retained.find(cached.validated.name()).is_some() {
+                    continue;
+                }
+                covered_bytes = covered_bytes.saturating_add(cached.bytes);
+                validated_entries.push(cached.validated);
+                for dep in cached.base_deps.iter() {
+                    if !visited.contains(dep) {
+                        pending.push(dep.clone());
+                    }
+                }
+                continue;
+            }
+            if retained
+                .find(&decode_checker_name(&name, limits.decode)?)
+                .is_some()
+            {
+                continue;
+            }
+            let cached = cache.get_or_project(&entry, limits)?;
+            covered_bytes = covered_bytes.saturating_add(cached.bytes);
+            validated_entries.push(cached.validated);
+            for dep in cached.base_deps.iter() {
+                if !visited.contains(dep) {
+                    pending.push(dep.clone());
+                }
+            }
+        }
+        if validated_entries.is_empty() {
+            return Ok((retained.clone(), 0));
+        }
+        let added = u64::try_from(validated_entries.len()).unwrap_or(u64::MAX);
+        if added > limits.environment.max_constants {
+            return Err(format!(
+                "covering {added} base constants exceeds the checker constant budget {}",
+                limits.environment.max_constants
+            ));
+        }
+        let mut projected = retained.clone();
+        for validated in &validated_entries {
+            match projected.extend_validated(validated) {
+                Ok(environment) => projected = environment,
+                Err(dup_name) => {
+                    return Err(format!(
+                        "checker environment refused its projection: DuplicateConstant {{ name: {dup_name:?} }}"
+                    ));
+                }
+            }
+        }
+        return Ok((projected, covered_bytes));
+    }
+
     let mut entries = Vec::new();
     while let Some(name) = pending.pop() {
         if !visited.insert(name.clone()) {
@@ -9734,6 +9994,9 @@ fn checker_environment_covering(
     let outcome = match retained {
         None => CheckerConstantEnvironment::build(entries, limits.environment),
         Some(retained) => {
+            if entries.is_empty() {
+                return Ok((retained.clone(), 0));
+            }
             let added = u64::try_from(entries.len()).unwrap_or(u64::MAX);
             if added > limits.environment.max_constants {
                 return Err(format!(
@@ -9786,6 +10049,7 @@ fn review_mutual_with_independent_checker(
     definitions: &[DefinitionVal],
     limits: CheckerExecutionLimits,
     reading: ReadingCheck<'_>,
+    projection_cache: Option<&CheckerProjectionCache>,
 ) -> CheckerReview {
     let mut candidates = Vec::new();
     if candidates.try_reserve_exact(definitions.len()).is_err() {
@@ -9813,21 +10077,27 @@ fn review_mutual_with_independent_checker(
         .iter()
         .flat_map(|definition| [&definition.base.type_, &definition.value])
         .collect();
-    let (projected, covered_bytes) =
-        match checker_environment_covering(environment, retained_environment, &roots, limits) {
-            Ok(covered) => covered,
-            Err(detail) => {
-                return CheckerReview::no_answer(format!(
-                    "base projection into fln-checker failed: {detail}"
-                ))
-                .with_memory(0, candidate_bytes);
-            }
-        };
+    let (projected, covered_bytes) = match checker_environment_covering_cached(
+        environment,
+        retained_environment,
+        &roots,
+        limits,
+        projection_cache,
+    ) {
+        Ok(covered) => covered,
+        Err(detail) => {
+            return CheckerReview::no_answer(format!(
+                "base projection into fln-checker failed: {detail}"
+            ))
+            .with_memory(0, candidate_bytes);
+        }
+    };
 
-    let (verdict, work_env, hydrated_bytes) = match retry_with_theorem_hydration(
+    let (verdict, work_env, hydrated_bytes) = match retry_with_theorem_hydration_cached(
         environment,
         projected,
         limits,
+        projection_cache,
         |checker_env| fln_checker::admit::admit_block(checker_env, &candidates, limits.admission),
         |verdict| match verdict {
             CheckerBlockVerdict::MemberInconclusive { stop, .. } => stop.missing_theorem_body(),
@@ -9921,6 +10191,7 @@ fn review_quotient_with_independent_checker(
     declarations: &[QuotVal],
     limits: CheckerExecutionLimits,
     reading: ReadingCheck<'_>,
+    projection_cache: Option<&CheckerProjectionCache>,
 ) -> CheckerReview {
     let mut candidates = Vec::new();
     if candidates.try_reserve_exact(declarations.len()).is_err() {
@@ -9948,16 +10219,21 @@ fn review_quotient_with_independent_checker(
         .iter()
         .map(|declaration| &declaration.base.type_)
         .collect();
-    let (environment, covered_bytes) =
-        match checker_environment_covering(environment, retained_environment, &roots, limits) {
-            Ok(covered) => covered,
-            Err(detail) => {
-                return CheckerReview::no_answer(format!(
-                    "base projection into fln-checker failed: {detail}"
-                ))
-                .with_memory(0, candidate_bytes);
-            }
-        };
+    let (environment, covered_bytes) = match checker_environment_covering_cached(
+        environment,
+        retained_environment,
+        &roots,
+        limits,
+        projection_cache,
+    ) {
+        Ok(covered) => covered,
+        Err(detail) => {
+            return CheckerReview::no_answer(format!(
+                "base projection into fln-checker failed: {detail}"
+            ))
+            .with_memory(0, candidate_bytes);
+        }
+    };
 
     match fln_checker::admit::admit_quotient(&environment, &candidates, limits.admission) {
         CheckerQuotientVerdict::Admitted(admission) => {
@@ -10025,6 +10301,7 @@ fn review_inductive_with_independent_checker(
     block: &fln_kernel::InductiveBlock,
     limits: CheckerExecutionLimits,
     reading: ReadingCheck<'_>,
+    projection_cache: Option<&CheckerProjectionCache>,
 ) -> CheckerReview {
     let member_count = block
         .types
@@ -10087,21 +10364,27 @@ fn review_inductive_with_independent_checker(
         roots.push(&recursor.base.type_);
         roots.extend(recursor.rules.iter().map(|rule| &rule.rhs));
     }
-    let (projected, covered_bytes) =
-        match checker_environment_covering(environment, retained_environment, &roots, limits) {
-            Ok(covered) => covered,
-            Err(detail) => {
-                return CheckerReview::no_answer(format!(
-                    "base projection into fln-checker failed: {detail}"
-                ))
-                .with_memory(0, candidate_bytes);
-            }
-        };
+    let (projected, covered_bytes) = match checker_environment_covering_cached(
+        environment,
+        retained_environment,
+        &roots,
+        limits,
+        projection_cache,
+    ) {
+        Ok(covered) => covered,
+        Err(detail) => {
+            return CheckerReview::no_answer(format!(
+                "base projection into fln-checker failed: {detail}"
+            ))
+            .with_memory(0, candidate_bytes);
+        }
+    };
 
-    let (verdict, work_env, hydrated_bytes) = match retry_with_theorem_hydration(
+    let (verdict, work_env, hydrated_bytes) = match retry_with_theorem_hydration_cached(
         environment,
         projected,
         limits,
+        projection_cache,
         |checker_env| {
             fln_checker::admit::admit_inductive(
                 checker_env,
@@ -10202,6 +10485,7 @@ fn review_with_independent_checker(
     declaration: &Declaration,
     limits: CheckerExecutionLimits,
     reading: ReadingCheck<'_>,
+    projection_cache: Option<&CheckerProjectionCache>,
 ) -> CheckerReview {
     if let Declaration::Mutual(definitions) = declaration {
         return review_mutual_with_independent_checker(
@@ -10210,6 +10494,7 @@ fn review_with_independent_checker(
             definitions,
             limits,
             reading,
+            projection_cache,
         );
     }
     if let Declaration::Quotient(declarations) = declaration {
@@ -10219,6 +10504,7 @@ fn review_with_independent_checker(
             declarations,
             limits,
             reading,
+            projection_cache,
         );
     }
     if let Declaration::Inductive(block) = declaration {
@@ -10228,6 +10514,7 @@ fn review_with_independent_checker(
             block,
             limits,
             reading,
+            projection_cache,
         );
     }
 
@@ -10270,16 +10557,21 @@ fn review_with_independent_checker(
         Declaration::Opaque(opaque) => vec![&opaque.base.type_, &opaque.value],
         _ => Vec::new(),
     };
-    let (projected, covered_bytes) =
-        match checker_environment_covering(environment, retained_environment, &roots, limits) {
-            Ok(covered) => covered,
-            Err(detail) => {
-                return CheckerReview::no_answer(format!(
-                    "base projection into fln-checker failed: {detail}"
-                ))
-                .with_memory(0, candidate_bytes);
-            }
-        };
+    let (projected, covered_bytes) = match checker_environment_covering_cached(
+        environment,
+        retained_environment,
+        &roots,
+        limits,
+        projection_cache,
+    ) {
+        Ok(covered) => covered,
+        Err(detail) => {
+            return CheckerReview::no_answer(format!(
+                "base projection into fln-checker failed: {detail}"
+            ))
+            .with_memory(0, candidate_bytes);
+        }
+    };
     let retained_candidate_bytes = match declaration {
         Declaration::Thm(_) | Declaration::Opaque(_) => {
             // Retained base entries drop theorem/opaque bodies; only header type stays.
@@ -10290,10 +10582,11 @@ fn review_with_independent_checker(
         _ => candidate_bytes,
     };
 
-    let (verdict, work_env, hydrated_bytes) = match retry_with_theorem_hydration(
+    let (verdict, work_env, hydrated_bytes) = match retry_with_theorem_hydration_cached(
         environment,
         projected,
         limits,
+        projection_cache,
         |checker_env| fln_checker::admit::admit(checker_env, &candidate, limits.admission),
         |verdict| match verdict {
             CheckerVerdict::Inconclusive(stop) => stop.missing_theorem_body(),
@@ -10392,11 +10685,22 @@ fn wire_name_to_core(wire: &fln_checker::wire::WireName) -> Option<Name> {
     Some(name)
 }
 
+#[cfg(test)]
 fn hydrate_checker_theorem(
     source_environment: &Environment,
     work_env: &CheckerConstantEnvironment,
     missing: &fln_checker::wire::WireName,
     limits: CheckerExecutionLimits,
+) -> Result<(CheckerConstantEnvironment, u64), String> {
+    hydrate_checker_theorem_cached(source_environment, work_env, missing, limits, None)
+}
+
+fn hydrate_checker_theorem_cached(
+    source_environment: &Environment,
+    work_env: &CheckerConstantEnvironment,
+    missing: &fln_checker::wire::WireName,
+    limits: CheckerExecutionLimits,
+    projection_cache: Option<&CheckerProjectionCache>,
 ) -> Result<(CheckerConstantEnvironment, u64), String> {
     let core_name = wire_name_to_core(missing)
         .ok_or_else(|| format!("theorem name {missing:?} cannot be converted to a core Name"))?;
@@ -10408,8 +10712,13 @@ fn hydrate_checker_theorem(
             "hydration requested for non-theorem constant {core_name:?}"
         ));
     };
-    let (covered_env, dep_bytes) =
-        checker_environment_covering(source_environment, Some(work_env), &[&thm.value], limits)?;
+    let (covered_env, dep_bytes) = checker_environment_covering_cached(
+        source_environment,
+        Some(work_env),
+        &[&thm.value],
+        limits,
+        projection_cache,
+    )?;
     let full_entry = checker_entry(info, limits.decode)?;
     let entry_bytes = checker_entries_bytes(std::slice::from_ref(&full_entry));
     let outcome = if covered_env.find(missing).is_some() {
@@ -10426,10 +10735,29 @@ fn hydrate_checker_theorem(
     }
 }
 
+#[cfg(test)]
 fn retry_with_theorem_hydration<V>(
+    source_environment: &Environment,
+    work_env: CheckerConstantEnvironment,
+    limits: CheckerExecutionLimits,
+    run: impl FnMut(&CheckerConstantEnvironment) -> V,
+    missing_theorem: impl Fn(&V) -> Option<&fln_checker::wire::WireName>,
+) -> Result<(V, CheckerConstantEnvironment, u64), String> {
+    retry_with_theorem_hydration_cached(
+        source_environment,
+        work_env,
+        limits,
+        None,
+        run,
+        missing_theorem,
+    )
+}
+
+fn retry_with_theorem_hydration_cached<V>(
     source_environment: &Environment,
     mut work_env: CheckerConstantEnvironment,
     limits: CheckerExecutionLimits,
+    projection_cache: Option<&CheckerProjectionCache>,
     mut run: impl FnMut(&CheckerConstantEnvironment) -> V,
     missing_theorem: impl Fn(&V) -> Option<&fln_checker::wire::WireName>,
 ) -> Result<(V, CheckerConstantEnvironment, u64), String> {
@@ -10443,8 +10771,13 @@ fn retry_with_theorem_hydration<V>(
         if hydrated.len() >= MAX_ON_DEMAND_THEOREM_HYDRATIONS || !hydrated.insert(missing.clone()) {
             return Ok((verdict, work_env, extra_bytes));
         }
-        let (next_env, added_bytes) =
-            hydrate_checker_theorem(source_environment, &work_env, &missing, limits)?;
+        let (next_env, added_bytes) = hydrate_checker_theorem_cached(
+            source_environment,
+            &work_env,
+            &missing,
+            limits,
+            projection_cache,
+        )?;
         work_env = next_env;
         extra_bytes = extra_bytes.saturating_add(added_bytes);
     }
@@ -12354,5 +12687,99 @@ mod tests {
                     .has_elided_theorem_body()
             );
         }
+    }
+
+    #[test]
+    fn checker_projection_cache_matches_uncached_and_shares_declaration_arcs() {
+        use fln_core::expr::Expr;
+        use fln_core::level::Level;
+        use fln_core::options::KVMap;
+        use fln_core::outcome::Outcome;
+        use fln_env::constants::{
+            AxiomVal, ConstantVal, DefinitionSafety, DefinitionVal, ReducibilityHints,
+        };
+        use fln_kernel::Declaration;
+
+        let n = |text: &str| Name::from_components(text.split('.'));
+        let mut admitted = empty_admitted();
+        let options = KVMap::new();
+        let limits = super::EngineAdmissionLimits::for_stack_bytes(8 * 1024 * 1024);
+        let prop = Expr::sort(Level::zero());
+        let p = Expr::const_(n("CacheShare.P"), Vec::new());
+        let w = Expr::const_(n("CacheShare.w"), Vec::new());
+        for decl in [
+            Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("CacheShare.P"),
+                    level_params: Vec::new(),
+                    type_: prop,
+                },
+                is_unsafe: false,
+            }),
+            Declaration::Axiom(AxiomVal {
+                base: ConstantVal {
+                    name: n("CacheShare.w"),
+                    level_params: Vec::new(),
+                    type_: p.clone(),
+                },
+                is_unsafe: false,
+            }),
+            Declaration::Defn(DefinitionVal {
+                base: ConstantVal {
+                    name: n("CacheShare.d"),
+                    level_params: Vec::new(),
+                    type_: p,
+                },
+                value: w,
+                hints: ReducibilityHints::Abbrev,
+                safety: DefinitionSafety::Safe,
+                all: vec![n("CacheShare.d")],
+            }),
+        ] {
+            let Outcome::Complete(result) = admitted
+                .admit_declaration_unrooted(decl, &options, limits, super::ReadingCheck::Unread)
+                .expect("declaration admitted")
+            else {
+                panic!("declaration did not settle");
+            };
+            admitted = result.engine;
+        }
+        let root = Expr::const_(n("CacheShare.d"), Vec::new());
+        let empty = fln_checker::environment::ConstantEnvironment::empty();
+        let (uncached, _) = super::checker_environment_covering_cached(
+            &admitted.environment,
+            Some(&empty),
+            &[&root],
+            limits.checker,
+            None,
+        )
+        .expect("uncached projection succeeds");
+        let cache = super::CheckerProjectionCache::new();
+        let (first, _) = super::checker_environment_covering_cached(
+            &admitted.environment,
+            Some(&empty),
+            &[&root],
+            limits.checker,
+            Some(&cache),
+        )
+        .expect("first cached projection succeeds");
+        let (second, _) = super::checker_environment_covering_cached(
+            &admitted.environment,
+            Some(&empty),
+            &[&root],
+            limits.checker,
+            Some(&cache),
+        )
+        .expect("second cached projection succeeds");
+        assert_eq!(first, uncached);
+        assert_eq!(second, uncached);
+        let d_wire = super::decode_checker_name(&n("CacheShare.d"), limits.checker.decode)
+            .expect("wire name");
+        let ptr_first = std::ptr::from_ref(first.find(&d_wire).expect("d in first"));
+        let ptr_second = std::ptr::from_ref(second.find(&d_wire).expect("d in second"));
+        assert!(
+            std::ptr::eq(ptr_first, ptr_second),
+            "cache hits must share the exact Arc<ConstantDeclaration> allocation"
+        );
     }
 }
