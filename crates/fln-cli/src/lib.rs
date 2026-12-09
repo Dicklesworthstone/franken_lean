@@ -197,7 +197,7 @@ const MERGE_SORT_COMPANION_ONLY_UNSAFE_REC_RESIDUALS: [&str; 3] = [
 
 const USAGE: &str = concat!(
     "Usage:\n",
-    "  fln check-olean [--json] [--policy standard|release|paranoid|compat-bench] [--receipts PATH] [--continue [--provisional [--provisional-jobs N]] [--progress]] [--jobs N] [--max-bytes BYTES] [--max-steps N] PATH [ROOT...]\n",
+    "  fln check-olean [--json] [--olean-epoch TAG] [--policy standard|release|paranoid|compat-bench] [--receipts PATH] [--continue [--provisional [--provisional-jobs N]] [--progress]] [--jobs N] [--max-bytes BYTES] [--max-steps N] PATH [ROOT...]\n",
     "  fln check-source [--json] [--max-bytes BYTES] [--jobs N] [--import-posture P] [--imported-macros PARTITION.tsv [--macro-max-bytes BYTES] [--imported-syntax MODULE]...] PATH...\n",
     "    Check definitions and theorems without executing code. An import with no\n",
     "    source file under the entry's directory is read as an .olean from\n",
@@ -250,11 +250,11 @@ const USAGE: &str = concat!(
     "  fln ir inspect [--json] [--declarations] [--max-bytes BYTES] PATH\n",
     "  fln ir run (--entry NAME | --entry-key KEY) --partition PATH [--nat N | --string TEXT | --float64-bits HEX16 | --float32-bits HEX8 | --erased] [--user NAME | --user-key KEY] [--initialize-globals | --initialize-modules] [--capture-output BYTES] [--json] [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] IR_PATH...\n",
     "    Or replace IR_PATH... with --module NAME --search-path DIR (repeatable).\n",
-    "  fln audit --tcb [--json] [--max-bytes BYTES] PATH\n",
+    "  fln audit --tcb [--json] [--max-bytes BYTES] [--olean-epoch TAG] PATH\n",
     "  fln audit --receipt [--json] [--max-bytes BYTES] PATH\n",
     "  fln audit --transparency-log [--json] DIR\n",
     "  fln audit --audit-bundle [--json] [--max-bytes BYTES] PATH\n",
-    "  fln why-trusts [--json] [--max-bytes BYTES] [--max-nodes N] NAME PATH\n",
+    "  fln why-trusts [--json] [--max-bytes BYTES] [--max-nodes N] [--olean-epoch TAG] NAME PATH\n",
     "  fln identity [--json]\n",
     "  fln serve-lsp\n",
     "  fln doctor [--json]\n",
@@ -592,6 +592,7 @@ enum MultiplexerCommand {
         provisional: Option<std::num::NonZeroUsize>,
         progress: bool,
         jobs: std::num::NonZeroUsize,
+        olean_epoch: Option<String>,
     },
     SourceRun {
         paths: Vec<PathBuf>,
@@ -647,6 +648,7 @@ enum MultiplexerCommand {
         path: PathBuf,
         max_bytes: usize,
         json: bool,
+        olean_epoch: Option<String>,
     },
     AuditReceipt {
         path: PathBuf,
@@ -668,6 +670,7 @@ enum MultiplexerCommand {
         max_bytes: usize,
         max_nodes: usize,
         json: bool,
+        olean_epoch: Option<String>,
     },
     ServeLsp,
     Goals {
@@ -1254,9 +1257,26 @@ fn parse_verification_policy(value: &OsString) -> Result<fln::VerificationPolicy
     })
 }
 
+fn validate_olean_epoch_tag(value: &OsString) -> Result<String, UsageError> {
+    let text = value
+        .to_str()
+        .ok_or_else(|| UsageError("--olean-epoch must be valid UTF-8".to_owned()))?;
+    if fln::OleanDecodeLimits::new(1)
+        .with_olean_epoch_tag(text)
+        .is_none()
+    {
+        return Err(UsageError(format!(
+            "unrecognized --olean-epoch `{text}`; recognized epochs: {}",
+            fln::OleanDecodeLimits::recognized_olean_epoch_tags().join(", ")
+        )));
+    }
+    Ok(text.to_owned())
+}
+
 fn parse_check_olean(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageError> {
     let mut receipts = None;
     let mut policy: Option<fln::VerificationPolicy> = None;
+    let mut olean_epoch: Option<String> = None;
     let mut continue_on_failure = false;
     let mut provisional = false;
     let mut provisional_jobs = None;
@@ -1270,6 +1290,27 @@ fn parse_check_olean(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usa
         if options && argument == "--" {
             options = false;
             filtered.push(argument);
+            continue;
+        }
+        let epoch_value = if options && argument == "--olean-epoch" {
+            Some(arguments.next().ok_or_else(|| {
+                UsageError("--olean-epoch requires a recognized Lean 4 tag".to_owned())
+            })?)
+        } else if options {
+            argument
+                .to_str()
+                .and_then(|value| value.strip_prefix("--olean-epoch="))
+                .map(OsString::from)
+        } else {
+            None
+        };
+        if let Some(value) = epoch_value {
+            if olean_epoch.is_some() {
+                return Err(UsageError(
+                    "--olean-epoch may be supplied at most once".to_owned(),
+                ));
+            }
+            olean_epoch = Some(validate_olean_epoch_tag(&value)?);
             continue;
         }
         if options && argument == "--continue" {
@@ -1437,6 +1478,7 @@ fn parse_check_olean(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usa
         provisional: provisional.then_some(provisional_jobs.unwrap_or(jobs)),
         progress,
         jobs,
+        olean_epoch,
     })
 }
 
@@ -1453,15 +1495,36 @@ fn parse_audit(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageErro
         return Ok(MultiplexerCommand::Help);
     }
     let mut scope: Option<AuditScope> = None;
+    let mut olean_epoch: Option<String> = None;
     let mut filtered = Vec::new();
     let mut options = true;
-    for argument in arguments {
+    let mut args = arguments.into_iter();
+    while let Some(argument) = args.next() {
         if options && argument == "--" {
             options = false;
             filtered.push(argument);
             continue;
         }
         if options {
+            let epoch_value = if argument == "--olean-epoch" {
+                Some(args.next().ok_or_else(|| {
+                    UsageError("--olean-epoch requires a recognized Lean 4 tag".to_owned())
+                })?)
+            } else {
+                argument
+                    .to_str()
+                    .and_then(|value| value.strip_prefix("--olean-epoch="))
+                    .map(OsString::from)
+            };
+            if let Some(value) = epoch_value {
+                if olean_epoch.is_some() {
+                    return Err(UsageError(
+                        "--olean-epoch may be supplied at most once".to_owned(),
+                    ));
+                }
+                olean_epoch = Some(validate_olean_epoch_tag(&value)?);
+                continue;
+            }
             let parsed_scope = match argument.to_str() {
                 Some("--tcb") => Some(AuditScope::Tcb),
                 Some("--receipt") => Some(AuditScope::Receipt),
@@ -1489,6 +1552,11 @@ fn parse_audit(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageErro
             "audit requires --tcb, --receipt, --transparency-log, or --audit-bundle".to_owned(),
         ));
     };
+    if olean_epoch.is_some() && scope != AuditScope::Tcb {
+        return Err(UsageError(
+            "--olean-epoch is only supported with audit --tcb".to_owned(),
+        ));
+    }
     let (label, default_max_bytes) = match scope {
         AuditScope::Tcb => ("audit --tcb", OLEAN_INSPECT_DEFAULT_MAX_BYTES),
         AuditScope::Receipt => ("audit --receipt", 4 * 1024 * 1024),
@@ -1543,6 +1611,7 @@ fn parse_audit(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageErro
             path: path.clone(),
             max_bytes,
             json,
+            olean_epoch,
         },
         AuditScope::Receipt => MultiplexerCommand::AuditReceipt {
             path: path.clone(),
@@ -1563,6 +1632,7 @@ fn parse_why_trusts(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usag
     const MAX_NODES_CEILING: usize = 10_000_000;
     let mut max_nodes = DEFAULT_MAX_NODES;
     let mut max_nodes_seen = false;
+    let mut olean_epoch: Option<String> = None;
     let mut filtered = Vec::new();
     let mut options = true;
     let mut arguments = arguments.into_iter();
@@ -1570,6 +1640,27 @@ fn parse_why_trusts(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usag
         if options && argument == "--" {
             options = false;
             filtered.push(argument);
+            continue;
+        }
+        let epoch_value = if options && argument == "--olean-epoch" {
+            Some(arguments.next().ok_or_else(|| {
+                UsageError("--olean-epoch requires a recognized Lean 4 tag".to_owned())
+            })?)
+        } else if options {
+            argument
+                .to_str()
+                .and_then(|value| value.strip_prefix("--olean-epoch="))
+                .map(OsString::from)
+        } else {
+            None
+        };
+        if let Some(value) = epoch_value {
+            if olean_epoch.is_some() {
+                return Err(UsageError(
+                    "--olean-epoch may be supplied at most once".to_owned(),
+                ));
+            }
+            olean_epoch = Some(validate_olean_epoch_tag(&value)?);
             continue;
         }
         let value =
@@ -1625,6 +1716,7 @@ fn parse_why_trusts(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usag
         max_bytes,
         max_nodes,
         json,
+        olean_epoch,
     })
 }
 
@@ -10064,6 +10156,7 @@ fn check_olean_module_frontier(
     max_bytes: usize,
     max_steps: Option<u64>,
     policy: fln::VerificationPolicy,
+    olean_epoch: Option<String>,
     json: bool,
     provisional: Option<std::num::NonZeroUsize>,
     progress: bool,
@@ -10143,7 +10236,12 @@ fn check_olean_module_frontier(
                     let _ = stderr.flush();
                 }
             };
-            let limits = check_olean_limits(max_bytes, max_steps, policy);
+            let limits = check_olean_limits_with_epoch(
+                max_bytes,
+                max_steps,
+                policy,
+                olean_epoch.as_deref(),
+            );
             let frontier_jobs = check_olean_jobs(jobs);
             if let Some(cap) = provisional {
                 let mut phase2_stream = |completed: usize,
@@ -10982,16 +11080,32 @@ fn render_check_olean_provisional_frontier<E>(
     }
 }
 
+#[cfg(test)]
 fn check_olean_limits(
     max_bytes: usize,
     max_steps: Option<u64>,
     policy: fln::VerificationPolicy,
 ) -> fln::OleanCheckLimits {
+    check_olean_limits_with_epoch(max_bytes, max_steps, policy, None)
+}
+
+fn check_olean_limits_with_epoch(
+    max_bytes: usize,
+    max_steps: Option<u64>,
+    policy: fln::VerificationPolicy,
+    olean_epoch: Option<&str>,
+) -> fln::OleanCheckLimits {
     let mut budget = fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES);
     if let Some(steps) = max_steps {
         budget.steps = steps;
     }
-    fln::OleanCheckLimits::new(max_bytes, budget).with_policy(policy)
+    let limits = fln::OleanCheckLimits::new(max_bytes, budget).with_policy(policy);
+    match olean_epoch {
+        Some(tag) => limits
+            .with_olean_epoch_tag(tag)
+            .expect("validated olean epoch tag"),
+        None => limits,
+    }
 }
 
 fn check_olean_jobs(threads: std::num::NonZeroUsize) -> fln::OleanFrontierJobs {
@@ -11126,6 +11240,7 @@ fn check_olean(
     max_bytes: usize,
     max_steps: Option<u64>,
     policy: fln::VerificationPolicy,
+    olean_epoch: Option<String>,
     json: bool,
     receipts: Option<&Path>,
     continue_on_failure: bool,
@@ -11226,6 +11341,7 @@ fn check_olean(
                 max_bytes,
                 max_steps,
                 policy,
+                olean_epoch,
                 json,
                 provisional,
                 progress,
@@ -11234,7 +11350,7 @@ fn check_olean(
         }
         return check_olean_module_bytes(
             modules,
-            check_olean_limits(max_bytes, max_steps, policy),
+            check_olean_limits_with_epoch(max_bytes, max_steps, policy, olean_epoch.as_deref()),
             check_olean_jobs(jobs),
             json,
             receipts.map(Path::to_path_buf),
@@ -11318,7 +11434,7 @@ fn check_olean(
         bytes,
         server_bytes,
         private_bytes,
-        check_olean_limits(max_bytes, max_steps, policy),
+        check_olean_limits_with_epoch(max_bytes, max_steps, policy, olean_epoch.as_deref()),
         json,
     )
 }
@@ -12071,23 +12187,31 @@ struct DecodedTrustModule {
     decoded: fln::DecodedOlean,
 }
 
+fn trust_decode_limits(olean_epoch: Option<&str>) -> fln::OleanDecodeLimits {
+    let limits = fln::OleanDecodeLimits::new(usize::MAX);
+    match olean_epoch {
+        Some(tag) => limits
+            .with_olean_epoch_tag(tag)
+            .expect("validated olean epoch tag"),
+        None => limits,
+    }
+}
+
 fn decode_one_trust_module(
     module: &NamedOleanBytes,
+    olean_epoch: Option<&str>,
 ) -> Result<DecodedTrustModule, TrustSurfaceError> {
     let name = module.name.to_display_string();
+    let limits = trust_decode_limits(olean_epoch);
     let decoded = match (
         module.server_bytes.as_deref(),
         module.private_bytes.as_deref(),
     ) {
-        (Some(server), Some(private)) => fln::decode_olean_module_artifacts(
-            &module.bytes,
-            server,
-            private,
-            fln::OleanDecodeLimits::new(usize::MAX),
-        ),
+        (Some(server), Some(private)) => {
+            fln::decode_olean_module_artifacts(&module.bytes, server, private, limits)
+        }
         (server, private) => {
-            let decoded =
-                fln::decode_olean_artifact(&module.bytes, fln::OleanDecodeLimits::new(usize::MAX));
+            let decoded = fln::decode_olean_artifact(&module.bytes, limits);
             match decoded {
                 Ok(decoded) if decoded.module.is_module => {
                     return Err(TrustSurfaceError::MissingCompanionParts {
@@ -12120,6 +12244,7 @@ fn decode_one_trust_module(
 
 fn decode_trust_surface(
     modules: Vec<NamedOleanBytes>,
+    olean_epoch: Option<&str>,
 ) -> Result<Vec<DecodedTrustModule>, TrustSurfaceError> {
     if modules.is_empty() {
         return Err(TrustSurfaceError::EmptySet);
@@ -12131,7 +12256,7 @@ fn decode_trust_surface(
         if !seen.insert(name.clone()) {
             return Err(TrustSurfaceError::DuplicateModule(name));
         }
-        decoded_modules.push(decode_one_trust_module(module)?);
+        decoded_modules.push(decode_one_trust_module(module, olean_epoch)?);
     }
     for module in &decoded_modules {
         let mut missing: BTreeSet<String> = BTreeSet::new();
@@ -12215,20 +12340,44 @@ fn decode_why_trusts_directory(
     target_display: &str,
     root: &Path,
     max_bytes: usize,
+    olean_epoch: Option<&str>,
 ) -> Result<Vec<DecodedTrustModule>, TrustSurfaceError> {
     let module_limit = fln::OleanCheckLimits::new(
         max_bytes,
         fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
     )
     .max_modules;
-    decode_why_trusts_directory_with_limit(target_display, root, max_bytes, module_limit)
+    decode_why_trusts_directory_with_limit_and_epoch(
+        target_display,
+        root,
+        max_bytes,
+        module_limit,
+        olean_epoch,
+    )
 }
 
+#[cfg(test)]
 fn decode_why_trusts_directory_with_limit(
     target_display: &str,
     root: &Path,
     max_bytes: usize,
     module_limit: usize,
+) -> Result<Vec<DecodedTrustModule>, TrustSurfaceError> {
+    decode_why_trusts_directory_with_limit_and_epoch(
+        target_display,
+        root,
+        max_bytes,
+        module_limit,
+        None,
+    )
+}
+
+fn decode_why_trusts_directory_with_limit_and_epoch(
+    target_display: &str,
+    root: &Path,
+    max_bytes: usize,
+    module_limit: usize,
+    olean_epoch: Option<&str>,
 ) -> Result<Vec<DecodedTrustModule>, TrustSurfaceError> {
     const MAX_PROBE_CACHE: usize = 16;
 
@@ -12257,7 +12406,7 @@ fn decode_why_trusts_directory_with_limit(
         let entry = by_name[&candidate];
         let raw = read_olean_module_bytes(entry, &mut total_bytes, max_bytes)
             .map_err(TrustSurfaceError::Read)?;
-        let decoded = decode_one_trust_module(&raw)?;
+        let decoded = decode_one_trust_module(&raw, olean_epoch)?;
         let defines_target = decoded
             .decoded
             .constants
@@ -12314,7 +12463,7 @@ fn decode_why_trusts_directory_with_limit(
                 let entry = by_name[&imported];
                 let raw = read_olean_module_bytes(entry, &mut total_bytes, max_bytes)
                     .map_err(TrustSurfaceError::Read)?;
-                decode_one_trust_module(&raw)?
+                decode_one_trust_module(&raw, olean_epoch)?
             };
             queue.push_back(next);
         }
@@ -12466,10 +12615,15 @@ fn inventory_module(decoded: &DecodedTrustModule) -> (usize, Vec<TrustAxiomRow>,
     )
 }
 
-fn audit_tcb(path: &Path, max_bytes: usize, json: bool) -> MultiplexerOutput {
+fn audit_tcb(
+    path: &Path,
+    max_bytes: usize,
+    olean_epoch: Option<&str>,
+    json: bool,
+) -> MultiplexerOutput {
     let execution = || -> Result<MultiplexerOutput, TrustSurfaceError> {
         let modules = load_trust_modules(path, max_bytes).map_err(TrustSurfaceError::Read)?;
-        let decoded = decode_trust_surface(modules)?;
+        let decoded = decode_trust_surface(modules, olean_epoch)?;
         let mut total_axioms = 0_usize;
         let mut rows: Vec<(String, usize, Vec<TrustAxiomRow>, usize, usize)> =
             Vec::with_capacity(decoded.len());
@@ -12969,6 +13123,7 @@ fn why_trusts(
     path: &Path,
     max_bytes: usize,
     max_nodes: usize,
+    olean_epoch: Option<&str>,
     json: bool,
 ) -> MultiplexerOutput {
     let execution = || -> Result<MultiplexerOutput, TrustSurfaceError> {
@@ -12987,10 +13142,10 @@ fn why_trusts(
             }));
         }
         let decoded = if metadata.is_dir() {
-            decode_why_trusts_directory(&wanted_display, path, max_bytes)?
+            decode_why_trusts_directory(&wanted_display, path, max_bytes, olean_epoch)?
         } else {
             let modules = load_trust_modules(path, max_bytes).map_err(TrustSurfaceError::Read)?;
-            decode_trust_surface(modules)?
+            decode_trust_surface(modules, olean_epoch)?
         };
         let mut index: BTreeMap<String, (String, &fln::ConstantInfo)> = BTreeMap::new();
         for module in &decoded {
@@ -16759,11 +16914,13 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
             provisional,
             progress,
             jobs,
+            olean_epoch,
         }) => check_olean(
             &roots,
             max_bytes,
             max_steps,
             policy,
+            olean_epoch,
             json,
             receipts.as_deref(),
             continue_on_failure,
@@ -16776,7 +16933,8 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
             path,
             max_bytes,
             json,
-        }) => audit_tcb(&path, max_bytes, json),
+            olean_epoch,
+        }) => audit_tcb(&path, max_bytes, olean_epoch.as_deref(), json),
         Ok(MultiplexerCommand::AuditReceipt {
             path,
             max_bytes,
@@ -16796,7 +16954,15 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
             max_bytes,
             max_nodes,
             json,
-        }) => why_trusts(&name, &path, max_bytes, max_nodes, json),
+            olean_epoch,
+        }) => why_trusts(
+            &name,
+            &path,
+            max_bytes,
+            max_nodes,
+            olean_epoch.as_deref(),
+            json,
+        ),
         Ok(MultiplexerCommand::SourceCheck {
             paths,
             max_bytes,

@@ -103,6 +103,10 @@ const SELF_CLEANING: &[(&str, &str)] = &[
         "remove_dir_all",
     ),
     (
+        "crates/fln-cli/tests/compare_challenge_and_epochs.rs",
+        "remove_dir_all",
+    ),
+    (
         "tools/structure-guard/tests/agent_anchor_cli.rs",
         "remove_dir_all",
     ),

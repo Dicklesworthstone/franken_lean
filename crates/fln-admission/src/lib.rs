@@ -161,11 +161,13 @@ pub struct OleanDecodeLimits {
     pub graph: OleanWalkBudget,
     pub module: OleanWalkBudget,
     pub declarations: OleanWalkBudget,
+    pub header_pin: fln_olean::pin::OleanHeaderPin,
 }
 
 impl OleanDecodeLimits {
     /// Construct limits with an explicit whole-artifact ceiling and the
-    /// codec's conservative default object budgets.
+    /// codec's conservative default object budgets, holding the default
+    /// `SUITE.lock` `.olean` header pin (`v4.32.0`).
     pub fn new(max_bytes: usize) -> Self {
         let objects = OleanWalkBudget::default();
         Self {
@@ -173,7 +175,32 @@ impl OleanDecodeLimits {
             graph: objects,
             module: objects,
             declarations: objects,
+            header_pin: fln_olean::pin::OleanHeaderPin::Pinned,
         }
+    }
+
+    /// Select an explicit mechanically-verified Lean 4 `.olean` header epoch
+    /// (e.g. `"v4.32.0"`, `"v4.33.1"`, `"v4.34.0-rc2"`, `"v4.34.1"`, `"v4.35.0"`).
+    /// Returns `None` for any unrecognized tag.
+    pub fn with_olean_epoch_tag(mut self, tag: &str) -> Option<Self> {
+        self.header_pin = fln_olean::pin::OleanHeaderPin::from_tag(tag)?;
+        Some(self)
+    }
+
+    pub const fn olean_epoch_tag(&self) -> &'static str {
+        self.header_pin.identity().tag
+    }
+
+    pub const fn olean_epoch_commit(&self) -> &'static str {
+        self.header_pin.identity().githash
+    }
+
+    pub const fn is_default_olean_pin(&self) -> bool {
+        self.header_pin.is_default_pin()
+    }
+
+    pub const fn recognized_olean_epoch_tags() -> &'static [&'static str] {
+        fln_olean::pin::RECOGNIZED_EPOCH_TAGS
     }
 }
 
@@ -537,13 +564,14 @@ pub enum OleanDecodeError {
     },
 }
 
-/// Refuse a part whose header is not the pinned toolchain's, before any further
+/// Refuse a part whose header is not the expected toolchain's, before any further
 /// decoding: the pinned loader refuses such a file as an "incompatible header".
 fn require_pinned_header(
     file: &[u8],
     part: Option<OleanCompanionPart>,
+    header_pin: fln_olean::pin::OleanHeaderPin,
 ) -> Result<(), OleanDecodeError> {
-    fln_olean::pin::check_pinned_header(file)
+    fln_olean::pin::check_header_for_pin(file, header_pin)
         .map_err(|mismatch| OleanDecodeError::HeaderNotPinned { part, mismatch })
 }
 
@@ -888,7 +916,7 @@ fn decode_olean_artifact_with(
     }
 
     let view = OleanView::parse(artifact)?;
-    require_pinned_header(artifact, None)?;
+    require_pinned_header(artifact, None, limits.header_pin)?;
     view.shared_audit()?;
     let walk = view.walk(limits.graph)?;
     let module = view.module_data(limits.module)?;
@@ -915,7 +943,7 @@ fn olean_module_header_info(
         });
     }
     let view = OleanView::parse(artifact)?;
-    require_pinned_header(artifact, None)?;
+    require_pinned_header(artifact, None, limits.header_pin)?;
     let module = view.module_data(limits.module)?;
     Ok((
         module.is_module,
@@ -989,7 +1017,7 @@ fn decode_olean_module_artifacts_with(
     }
 
     let public_view = OleanView::parse(artifact)?;
-    require_pinned_header(artifact, None)?;
+    require_pinned_header(artifact, None, limits.header_pin)?;
     public_view.shared_audit()?;
     public_view.walk(limits.graph)?;
     let module = public_view.module_data(limits.module)?;
@@ -1014,7 +1042,7 @@ fn decode_olean_module_artifacts_with(
                 error,
             }
         })?;
-    require_pinned_header(server_artifact, Some(server_part))?;
+    require_pinned_header(server_artifact, Some(server_part), limits.header_pin)?;
     if !same_identity(&server_view.header) {
         return Err(OleanDecodeError::CompanionHeaderMismatch { part: server_part });
     }
@@ -1063,7 +1091,7 @@ fn decode_olean_module_artifacts_with(
                 part: private_part,
                 error,
             })?;
-    require_pinned_header(private_artifact, Some(private_part))?;
+    require_pinned_header(private_artifact, Some(private_part), limits.header_pin)?;
     if !same_identity(&private_view.header) {
         return Err(OleanDecodeError::CompanionHeaderMismatch { part: private_part });
     }
@@ -1156,6 +1184,29 @@ impl OleanCheckLimits {
             max_declarations: 1_000_000,
             max_dependency_presentations: 100_000_000,
         }
+    }
+
+    /// Configure an explicit mechanically-verified Lean 4 `.olean` header epoch
+    /// tag (default remains `v4.32.0`). Returns `None` for unrecognized tags.
+    pub fn with_olean_epoch_tag(mut self, tag: &str) -> Option<Self> {
+        self.decode = self.decode.with_olean_epoch_tag(tag)?;
+        Some(self)
+    }
+
+    pub const fn olean_epoch_tag(&self) -> &'static str {
+        self.decode.olean_epoch_tag()
+    }
+
+    pub const fn olean_epoch_commit(&self) -> &'static str {
+        self.decode.olean_epoch_commit()
+    }
+
+    pub const fn is_default_olean_pin(&self) -> bool {
+        self.decode.is_default_olean_pin()
+    }
+
+    pub const fn recognized_olean_epoch_tags() -> &'static [&'static str] {
+        OleanDecodeLimits::recognized_olean_epoch_tags()
     }
 
     /// Select the plan §8.3c council verification policy for this check.
