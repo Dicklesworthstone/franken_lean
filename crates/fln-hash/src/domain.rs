@@ -240,6 +240,40 @@ impl DomainHasher {
         ))
     }
 
+    #[inline]
+    pub(crate) fn hash_app_record(domain: Domain, tag: u8, fd: &Digest, ad: &Digest) -> Digest {
+        Digest(blake3::Hasher::hash_app_derived(
+            &domain.key_words(),
+            tag,
+            &fd.0,
+            &ad.0,
+        ))
+    }
+
+    #[inline]
+    pub(crate) fn hash_batch_app_records<const N: usize>(
+        domain: Domain,
+        tag: u8,
+        pairs: &[([u8; 32], [u8; 32]); N],
+    ) -> [Digest; N] {
+        let raw = blake3::Hasher::hash_batch_n_app_derived::<N>(&domain.key_words(), tag, pairs);
+        std::array::from_fn(|i| Digest(raw[i]))
+    }
+
+    #[inline]
+    pub(crate) fn hash_batch_single_block<const N: usize>(
+        domain: Domain,
+        blocks: &[[u8; 64]; N],
+        lens: &[u32; N],
+    ) -> [Digest; N] {
+        let raw = blake3::Hasher::hash_batch_n_single_block_derived::<N>(
+            &domain.key_words(),
+            blocks,
+            lens,
+        );
+        std::array::from_fn(|i| Digest(raw[i]))
+    }
+
     pub fn update(&mut self, bytes: &[u8]) -> &mut DomainHasher {
         self.inner.update(bytes);
         self

@@ -646,6 +646,175 @@ impl Hasher {
         digest
     }
 
+    #[inline(always)]
+    fn app_block1_words(tag: u8, fd: &[u8; 32], ad: &[u8; 32]) -> [u32; 16] {
+        [
+            u32::from_le_bytes([tag, fd[0], fd[1], fd[2]]),
+            u32::from_le_bytes([fd[3], fd[4], fd[5], fd[6]]),
+            u32::from_le_bytes([fd[7], fd[8], fd[9], fd[10]]),
+            u32::from_le_bytes([fd[11], fd[12], fd[13], fd[14]]),
+            u32::from_le_bytes([fd[15], fd[16], fd[17], fd[18]]),
+            u32::from_le_bytes([fd[19], fd[20], fd[21], fd[22]]),
+            u32::from_le_bytes([fd[23], fd[24], fd[25], fd[26]]),
+            u32::from_le_bytes([fd[27], fd[28], fd[29], fd[30]]),
+            u32::from_le_bytes([fd[31], ad[0], ad[1], ad[2]]),
+            u32::from_le_bytes([ad[3], ad[4], ad[5], ad[6]]),
+            u32::from_le_bytes([ad[7], ad[8], ad[9], ad[10]]),
+            u32::from_le_bytes([ad[11], ad[12], ad[13], ad[14]]),
+            u32::from_le_bytes([ad[15], ad[16], ad[17], ad[18]]),
+            u32::from_le_bytes([ad[19], ad[20], ad[21], ad[22]]),
+            u32::from_le_bytes([ad[23], ad[24], ad[25], ad[26]]),
+            u32::from_le_bytes([ad[27], ad[28], ad[29], ad[30]]),
+        ]
+    }
+
+    /// Specialized two-block derived-key hash for a 65-byte `[tag, fd(32), ad(32)]`
+    /// Merkle `App` record, avoiding stack buffer copies and loops.
+    #[inline]
+    pub(crate) fn hash_app_derived(
+        key_words: &[u32; 8],
+        tag: u8,
+        fd: &[u8; 32],
+        ad: &[u8; 32],
+    ) -> [u8; OUT_LEN] {
+        let w1 = Self::app_block1_words(tag, fd, ad);
+        let out1 = compress_simd(
+            key_words,
+            &w1,
+            0,
+            BLOCK_LEN as u32,
+            DERIVE_KEY_MATERIAL | CHUNK_START,
+        );
+        let cv = first_8_words(out1);
+        let mut w2 = [0u32; 16];
+        w2[0] = u32::from(ad[31]);
+        let out2 = compress_simd(&cv, &w2, 0, 1, DERIVE_KEY_MATERIAL | CHUNK_END | ROOT);
+        let mut digest = [0u8; OUT_LEN];
+        for (dst, &word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(&out2[..8]) {
+            *dst = word.to_le_bytes();
+        }
+        digest
+    }
+
+    /// Parallel `N`-lane portable-SIMD derived-key hash of `N` independent 65-byte
+    /// `[tag, fd(32), ad(32)]` Merkle `App` records (4-lane SSE/NEON, 8-lane AVX2).
+    #[inline]
+    pub(crate) fn hash_batch_n_app_derived<const N: usize>(
+        key_words: &[u32; 8],
+        tag: u8,
+        pairs: &[([u8; 32], [u8; 32]); N],
+    ) -> [[u8; OUT_LEN]; N] {
+        let lane_words: [[u32; 16]; N] =
+            std::array::from_fn(|i| Self::app_block1_words(tag, &pairs[i].0, &pairs[i].1));
+        let m1: [Simd<u32, N>; 16] =
+            std::array::from_fn(|w| Simd::from_array(std::array::from_fn(|i| lane_words[i][w])));
+        let zero: Simd<u32, N> = Simd::splat(0);
+        let iv0: Simd<u32, N> = Simd::splat(IV[0]);
+        let iv1: Simd<u32, N> = Simd::splat(IV[1]);
+        let iv2: Simd<u32, N> = Simd::splat(IV[2]);
+        let iv3: Simd<u32, N> = Simd::splat(IV[3]);
+
+        let mut state: [Simd<u32, N>; 16] = [
+            Simd::splat(key_words[0]),
+            Simd::splat(key_words[1]),
+            Simd::splat(key_words[2]),
+            Simd::splat(key_words[3]),
+            Simd::splat(key_words[4]),
+            Simd::splat(key_words[5]),
+            Simd::splat(key_words[6]),
+            Simd::splat(key_words[7]),
+            iv0,
+            iv1,
+            iv2,
+            iv3,
+            zero,
+            zero,
+            Simd::splat(BLOCK_LEN as u32),
+            Simd::splat(DERIVE_KEY_MATERIAL | CHUNK_START),
+        ];
+        for schedule in &MSG_SCHEDULE {
+            round_lanes(&mut state, &m1, schedule);
+        }
+
+        let mut state2: [Simd<u32, N>; 16] = [
+            state[0] ^ state[8],
+            state[1] ^ state[9],
+            state[2] ^ state[10],
+            state[3] ^ state[11],
+            state[4] ^ state[12],
+            state[5] ^ state[13],
+            state[6] ^ state[14],
+            state[7] ^ state[15],
+            iv0,
+            iv1,
+            iv2,
+            iv3,
+            zero,
+            zero,
+            Simd::splat(1),
+            Simd::splat(DERIVE_KEY_MATERIAL | CHUNK_END | ROOT),
+        ];
+        let mut m2: [Simd<u32, N>; 16] = [zero; 16];
+        m2[0] = Simd::from_array(std::array::from_fn(|i| u32::from(pairs[i].1[31])));
+        for schedule in &MSG_SCHEDULE {
+            round_lanes(&mut state2, &m2, schedule);
+        }
+
+        let words_out: [[u32; N]; 8] =
+            std::array::from_fn(|w| (state2[w] ^ state2[w + 8]).to_array());
+        std::array::from_fn(|lane| {
+            let mut digest = [0u8; OUT_LEN];
+            for (w, dst) in digest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *dst = words_out[w][lane].to_le_bytes();
+            }
+            digest
+        })
+    }
+
+    /// Parallel `N`-lane portable-SIMD derived-key hash of `N` independent single-block
+    /// (`<= 64`-byte, zero-padded) records.
+    #[inline]
+    pub(crate) fn hash_batch_n_single_block_derived<const N: usize>(
+        key_words: &[u32; 8],
+        blocks: &[[u8; BLOCK_LEN]; N],
+        lens: &[u32; N],
+    ) -> [[u8; OUT_LEN]; N] {
+        let lane_words: [[u32; 16]; N] = std::array::from_fn(|i| words_from_le_block(&blocks[i]));
+        let m: [Simd<u32, N>; 16] =
+            std::array::from_fn(|w| Simd::from_array(std::array::from_fn(|i| lane_words[i][w])));
+        let zero: Simd<u32, N> = Simd::splat(0);
+        let mut state: [Simd<u32, N>; 16] = [
+            Simd::splat(key_words[0]),
+            Simd::splat(key_words[1]),
+            Simd::splat(key_words[2]),
+            Simd::splat(key_words[3]),
+            Simd::splat(key_words[4]),
+            Simd::splat(key_words[5]),
+            Simd::splat(key_words[6]),
+            Simd::splat(key_words[7]),
+            Simd::splat(IV[0]),
+            Simd::splat(IV[1]),
+            Simd::splat(IV[2]),
+            Simd::splat(IV[3]),
+            zero,
+            zero,
+            Simd::from_array(*lens),
+            Simd::splat(DERIVE_KEY_MATERIAL | CHUNK_START | CHUNK_END | ROOT),
+        ];
+        for schedule in &MSG_SCHEDULE {
+            round_lanes(&mut state, &m, schedule);
+        }
+        let words_out: [[u32; N]; 8] =
+            std::array::from_fn(|w| (state[w] ^ state[w + 8]).to_array());
+        std::array::from_fn(|lane| {
+            let mut digest = [0u8; OUT_LEN];
+            for (w, dst) in digest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *dst = words_out[w][lane].to_le_bytes();
+            }
+            digest
+        })
+    }
+
     /// Regular hash mode: key words are the IV, no mode flag (spec §2.4).
     pub fn new() -> Hasher {
         Hasher::new_internal(IV, 0)
@@ -1428,5 +1597,57 @@ mod tests {
             fast_dt,
             scalar_dt.as_secs_f64() / fast_dt.as_secs_f64().max(1e-9),
         );
+    }
+
+    #[test]
+    fn batched_app_and_single_block_derived_match_reference_bit_for_bit() {
+        let key_words = super::derive_key_words_short("fln.expr_node/1");
+        let pairs: [([u8; 32], [u8; 32]); 8] = std::array::from_fn(|i| {
+            let a = std::array::from_fn(|j| ((i * 37 + j * 13 + 7) & 0xff) as u8);
+            let b = std::array::from_fn(|j| ((i * 53 + j * 29 + 19) & 0xff) as u8);
+            (a, b)
+        });
+        let batch8 = Hasher::hash_batch_n_app_derived::<8>(&key_words, 5, &pairs);
+        let pairs4: [([u8; 32], [u8; 32]); 4] = std::array::from_fn(|i| pairs[i]);
+        let batch4 = Hasher::hash_batch_n_app_derived::<4>(&key_words, 5, &pairs4);
+        for i in 0..8 {
+            let mut raw = [0u8; 65];
+            raw[0] = 5;
+            raw[1..33].copy_from_slice(&pairs[i].0);
+            raw[33..65].copy_from_slice(&pairs[i].1);
+            let mut h = Hasher::new_with_derived_key(key_words);
+            h.update(&raw);
+            let expected = h.finalize();
+            assert_eq!(batch8[i], expected, "app batch8 lane {i}");
+            assert_eq!(
+                Hasher::hash_app_derived(&key_words, 5, &pairs[i].0, &pairs[i].1),
+                expected,
+                "app scalar lane {i}"
+            );
+            if i < 4 {
+                assert_eq!(batch4[i], expected, "app batch4 lane {i}");
+            }
+        }
+
+        let mut blocks = [[0u8; super::BLOCK_LEN]; 8];
+        let lens: [u32; 8] = [0, 1, 5, 17, 32, 48, 63, 64];
+        for i in 0..8 {
+            for j in 0..(lens[i] as usize) {
+                blocks[i][j] = ((i * 41 + j * 17 + 3) & 0xff) as u8;
+            }
+        }
+        let s8 = Hasher::hash_batch_n_single_block_derived::<8>(&key_words, &blocks, &lens);
+        let blocks4: [[u8; super::BLOCK_LEN]; 4] = std::array::from_fn(|i| blocks[i]);
+        let lens4: [u32; 4] = std::array::from_fn(|i| lens[i]);
+        let s4 = Hasher::hash_batch_n_single_block_derived::<4>(&key_words, &blocks4, &lens4);
+        for i in 0..8 {
+            let mut h = Hasher::new_with_derived_key(key_words);
+            h.update(&blocks[i][..(lens[i] as usize)]);
+            let expected = h.finalize();
+            assert_eq!(s8[i], expected, "single-block batch8 lane {i}");
+            if i < 4 {
+                assert_eq!(s4[i], expected, "single-block batch4 lane {i}");
+            }
+        }
     }
 }

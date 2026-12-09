@@ -1682,6 +1682,11 @@ pub struct ExprMerkle<'roots> {
     hashed_nodes: u64,
     record: CanonWriter,
     pending: Vec<(&'roots Expr, bool)>,
+    heights: PtrMap<u32>,
+    order: Vec<(&'roots Expr, u32)>,
+    bucket_offsets: Vec<usize>,
+    bucket_cursors: Vec<usize>,
+    bucket_nodes: Vec<&'roots Expr>,
     roots: std::marker::PhantomData<&'roots Expr>,
 }
 
@@ -1711,6 +1716,11 @@ impl<'roots> ExprMerkle<'roots> {
             hashed_nodes: 0,
             record: CanonWriter::new(),
             pending: Vec::new(),
+            heights: PtrMap::default(),
+            order: Vec::new(),
+            bucket_offsets: Vec::new(),
+            bucket_cursors: Vec::new(),
+            bucket_nodes: Vec::new(),
             roots: std::marker::PhantomData,
         }
     }
@@ -1728,79 +1738,288 @@ impl<'roots> ExprMerkle<'roots> {
 
     /// The digest of `expr`, hashing each node not already memoized exactly once.
     ///
-    /// Iterative post-order, so a deep term cannot overflow the call stack.
+    /// Iterative post-order grouped by DAG height so independent nodes at each
+    /// level (especially `App` and single-block leaves) batch through 8-lane
+    /// AVX2 / 4-lane portable-SIMD BLAKE3 while producing bit-identical digests.
     pub fn root(&mut self, expr: &'roots Expr) -> crate::domain::Digest {
         let root_key = std::ptr::from_ref(expr.node());
         if let Some(&cached) = self.memo.get(&root_key) {
             return cached;
         }
+        if merkle_children(expr).iter().all(Option::is_none) {
+            let digest = self.node_digest(expr);
+            self.memo.insert(root_key, digest);
+            return digest;
+        }
         self.pending.clear();
+        self.heights.clear();
+        self.order.clear();
+        let mut max_height = 0_u32;
         self.pending.push((expr, false));
         while let Some((node, expanded)) = self.pending.pop() {
             let key = std::ptr::from_ref(node.node());
-            if self.memo.contains_key(&key) {
+            if self.memo.contains_key(&key) || self.heights.contains_key(&key) {
                 continue;
             }
             if expanded {
-                let digest = self.node_digest(node);
-                self.memo.insert(key, digest);
+                let mut h = 0_u32;
+                for child in merkle_children(node).into_iter().flatten() {
+                    if let Some(&ch) = self.heights.get(&std::ptr::from_ref(child.node())) {
+                        h = h.max(ch.saturating_add(1));
+                    }
+                }
+                self.heights.insert(key, h);
+                max_height = max_height.max(h);
+                self.order.push((node, h));
                 continue;
             }
             self.pending.push((node, true));
             for child in merkle_children(node).into_iter().flatten() {
-                if !self.memo.contains_key(&std::ptr::from_ref(child.node())) {
+                let ck = std::ptr::from_ref(child.node());
+                if !self.memo.contains_key(&ck) && !self.heights.contains_key(&ck) {
                     self.pending.push((child, false));
                 }
+            }
+        }
+        let n = self.order.len();
+        if n < 4 {
+            for i in 0..n {
+                let node = self.order[i].0;
+                let key = std::ptr::from_ref(node.node());
+                let digest = self.node_digest(node);
+                self.memo.insert(key, digest);
+            }
+            return self.memo[&root_key];
+        }
+
+        let num_buckets = (max_height as usize).saturating_add(1);
+        self.bucket_offsets.clear();
+        self.bucket_offsets.resize(num_buckets + 1, 0);
+        for &(_, h) in &self.order {
+            self.bucket_offsets[(h as usize) + 1] += 1;
+        }
+        for i in 0..num_buckets {
+            self.bucket_offsets[i + 1] += self.bucket_offsets[i];
+        }
+        self.bucket_cursors.clear();
+        self.bucket_cursors
+            .extend_from_slice(&self.bucket_offsets[..num_buckets]);
+        self.bucket_nodes.clear();
+        self.bucket_nodes.resize(n, expr);
+        for &(node, h) in &self.order {
+            let slot = self.bucket_cursors[h as usize];
+            self.bucket_nodes[slot] = node;
+            self.bucket_cursors[h as usize] = slot + 1;
+        }
+        self.memo.reserve(n);
+
+        let mut app_keys = [std::ptr::null::<ExprNode>(); 8];
+        let mut app_pairs = [([0u8; 32], [0u8; 32]); 8];
+        let mut app_len = 0_usize;
+
+        let mut short_keys = [std::ptr::null::<ExprNode>(); 8];
+        let mut short_blocks = [[0u8; 64]; 8];
+        let mut short_lens = [0_u32; 8];
+        let mut short_len = 0_usize;
+
+        for h in 0..num_buckets {
+            let start = self.bucket_offsets[h];
+            let end = self.bucket_offsets[h + 1];
+            for idx in start..end {
+                let node = self.bucket_nodes[idx];
+                let key = std::ptr::from_ref(node.node());
+                match node.node() {
+                    ExprNode::BVar { idx } if *idx < 64 => {
+                        self.hashed_nodes = self.hashed_nodes.saturating_add(1);
+                        let (digest, written) = bvar_digests()[*idx as usize];
+                        if self.track_distinct && self.distinct.insert(digest) {
+                            self.record_bytes = self.record_bytes.saturating_add(written);
+                        }
+                        self.memo.insert(key, digest);
+                    }
+                    ExprNode::Sort { level } if *level == fln_core::level::Level::zero() => {
+                        self.hashed_nodes = self.hashed_nodes.saturating_add(1);
+                        let (digest, written) = prop_sort_digest();
+                        if self.track_distinct && self.distinct.insert(digest) {
+                            self.record_bytes = self.record_bytes.saturating_add(written);
+                        }
+                        self.memo.insert(key, digest);
+                    }
+                    ExprNode::App { f, a } => {
+                        let fd = self.memo[&std::ptr::from_ref(f.node())];
+                        let ad = self.memo[&std::ptr::from_ref(a.node())];
+                        app_keys[app_len] = key;
+                        app_pairs[app_len] = (fd.0, ad.0);
+                        app_len += 1;
+                        if app_len == 8 {
+                            self.flush_app_batch_8(&app_keys, &app_pairs);
+                            app_len = 0;
+                        }
+                    }
+                    _ => {
+                        self.write_non_app_record(node);
+                        let bytes = self.record.stored();
+                        if bytes.len() <= 64 {
+                            let len = bytes.len();
+                            short_keys[short_len] = key;
+                            short_blocks[short_len].fill(0);
+                            short_blocks[short_len][..len].copy_from_slice(bytes);
+                            short_lens[short_len] = len as u32;
+                            short_len += 1;
+                            if short_len == 8 {
+                                self.flush_short_batch_8(&short_keys, &short_blocks, &short_lens);
+                                short_len = 0;
+                            }
+                        } else {
+                            self.hashed_nodes = self.hashed_nodes.saturating_add(1);
+                            let digest = crate::domain::DomainHasher::hash_one_shot(
+                                crate::domain::Domain::ExprNode,
+                                bytes,
+                            );
+                            if self.track_distinct && self.distinct.insert(digest) {
+                                self.record_bytes =
+                                    self.record_bytes.saturating_add(bytes.len() as u64);
+                            }
+                            self.memo.insert(key, digest);
+                        }
+                    }
+                }
+            }
+            if app_len > 0 {
+                self.flush_app_batch_tail(&app_keys[..app_len], &app_pairs[..app_len]);
+                app_len = 0;
+            }
+            if short_len > 0 {
+                self.flush_short_batch_tail(
+                    &short_keys[..short_len],
+                    &short_blocks[..short_len],
+                    &short_lens[..short_len],
+                );
+                short_len = 0;
             }
         }
         self.memo[&root_key]
     }
 
-    /// Hash one node whose children are all memoized.
-    fn node_digest(&mut self, node: &Expr) -> crate::domain::Digest {
-        let ExprMerkle {
-            memo,
-            distinct,
-            track_distinct,
-            record_bytes,
-            hashed_nodes,
-            record,
-            ..
-        } = self;
-        *hashed_nodes = hashed_nodes.saturating_add(1);
-        match node.node() {
-            ExprNode::BVar { idx } if *idx < 64 => {
-                let (digest, written) = bvar_digests()[*idx as usize];
-                if *track_distinct && distinct.insert(digest) {
-                    *record_bytes = record_bytes.saturating_add(written);
-                }
-                return digest;
+    #[inline]
+    fn flush_app_batch_8(
+        &mut self,
+        keys: &[*const ExprNode; 8],
+        pairs: &[([u8; 32], [u8; 32]); 8],
+    ) {
+        let digests = crate::domain::DomainHasher::hash_batch_app_records::<8>(
+            crate::domain::Domain::ExprNode,
+            EXPR_APP,
+            pairs,
+        );
+        self.hashed_nodes = self.hashed_nodes.saturating_add(8);
+        for i in 0..8 {
+            let d = digests[i];
+            if self.track_distinct && self.distinct.insert(d) {
+                self.record_bytes = self.record_bytes.saturating_add(65);
             }
-            ExprNode::Sort { level } if *level == fln_core::level::Level::zero() => {
-                let (digest, written) = prop_sort_digest();
-                if *track_distinct && distinct.insert(digest) {
-                    *record_bytes = record_bytes.saturating_add(written);
-                }
-                return digest;
-            }
-            ExprNode::App { f, a } => {
-                let fd = memo[&std::ptr::from_ref(f.node())];
-                let ad = memo[&std::ptr::from_ref(a.node())];
-                let mut buf = [0u8; 65];
-                buf[0] = EXPR_APP;
-                buf[1..33].copy_from_slice(&fd.0);
-                buf[33..65].copy_from_slice(&ad.0);
-                let digest = crate::domain::DomainHasher::hash_one_shot(
-                    crate::domain::Domain::ExprNode,
-                    &buf,
-                );
-                if *track_distinct && distinct.insert(digest) {
-                    *record_bytes = record_bytes.saturating_add(65);
-                }
-                return digest;
-            }
-            _ => {}
+            self.memo.insert(keys[i], d);
         }
+    }
+
+    #[inline]
+    fn flush_app_batch_tail(&mut self, keys: &[*const ExprNode], pairs: &[([u8; 32], [u8; 32])]) {
+        let mut offset = 0_usize;
+        if pairs.len() >= 4 {
+            let p4: [([u8; 32], [u8; 32]); 4] = std::array::from_fn(|i| pairs[i]);
+            let digests = crate::domain::DomainHasher::hash_batch_app_records::<4>(
+                crate::domain::Domain::ExprNode,
+                EXPR_APP,
+                &p4,
+            );
+            self.hashed_nodes = self.hashed_nodes.saturating_add(4);
+            for i in 0..4 {
+                let d = digests[i];
+                if self.track_distinct && self.distinct.insert(d) {
+                    self.record_bytes = self.record_bytes.saturating_add(65);
+                }
+                self.memo.insert(keys[i], d);
+            }
+            offset = 4;
+        }
+        for i in offset..pairs.len() {
+            self.hashed_nodes = self.hashed_nodes.saturating_add(1);
+            let d = crate::domain::DomainHasher::hash_app_record(
+                crate::domain::Domain::ExprNode,
+                EXPR_APP,
+                &crate::domain::Digest(pairs[i].0),
+                &crate::domain::Digest(pairs[i].1),
+            );
+            if self.track_distinct && self.distinct.insert(d) {
+                self.record_bytes = self.record_bytes.saturating_add(65);
+            }
+            self.memo.insert(keys[i], d);
+        }
+    }
+
+    #[inline]
+    fn flush_short_batch_8(
+        &mut self,
+        keys: &[*const ExprNode; 8],
+        blocks: &[[u8; 64]; 8],
+        lens: &[u32; 8],
+    ) {
+        let digests = crate::domain::DomainHasher::hash_batch_single_block::<8>(
+            crate::domain::Domain::ExprNode,
+            blocks,
+            lens,
+        );
+        self.hashed_nodes = self.hashed_nodes.saturating_add(8);
+        for i in 0..8 {
+            let d = digests[i];
+            if self.track_distinct && self.distinct.insert(d) {
+                self.record_bytes = self.record_bytes.saturating_add(u64::from(lens[i]));
+            }
+            self.memo.insert(keys[i], d);
+        }
+    }
+
+    #[inline]
+    fn flush_short_batch_tail(
+        &mut self,
+        keys: &[*const ExprNode],
+        blocks: &[[u8; 64]],
+        lens: &[u32],
+    ) {
+        let mut offset = 0_usize;
+        if blocks.len() >= 4 {
+            let b4: [[u8; 64]; 4] = std::array::from_fn(|i| blocks[i]);
+            let l4: [u32; 4] = std::array::from_fn(|i| lens[i]);
+            let digests = crate::domain::DomainHasher::hash_batch_single_block::<4>(
+                crate::domain::Domain::ExprNode,
+                &b4,
+                &l4,
+            );
+            self.hashed_nodes = self.hashed_nodes.saturating_add(4);
+            for i in 0..4 {
+                let d = digests[i];
+                if self.track_distinct && self.distinct.insert(d) {
+                    self.record_bytes = self.record_bytes.saturating_add(u64::from(lens[i]));
+                }
+                self.memo.insert(keys[i], d);
+            }
+            offset = 4;
+        }
+        for i in offset..blocks.len() {
+            self.hashed_nodes = self.hashed_nodes.saturating_add(1);
+            let d = crate::domain::DomainHasher::hash_one_shot(
+                crate::domain::Domain::ExprNode,
+                &blocks[i][..(lens[i] as usize)],
+            );
+            if self.track_distinct && self.distinct.insert(d) {
+                self.record_bytes = self.record_bytes.saturating_add(u64::from(lens[i]));
+            }
+            self.memo.insert(keys[i], d);
+        }
+    }
+
+    fn write_non_app_record(&mut self, node: &Expr) {
+        let ExprMerkle { memo, record, .. } = self;
         record.clear();
         let child = |e: &Expr| memo[&std::ptr::from_ref(e.node())];
         match node.node() {
@@ -1900,12 +2119,51 @@ impl<'roots> ExprMerkle<'roots> {
                 record.digest(&child(expr));
             }
         }
+    }
+
+    /// Hash one node whose children are all memoized.
+    fn node_digest(&mut self, node: &Expr) -> crate::domain::Digest {
+        self.hashed_nodes = self.hashed_nodes.saturating_add(1);
+        match node.node() {
+            ExprNode::BVar { idx } if *idx < 64 => {
+                let (digest, written) = bvar_digests()[*idx as usize];
+                if self.track_distinct && self.distinct.insert(digest) {
+                    self.record_bytes = self.record_bytes.saturating_add(written);
+                }
+                return digest;
+            }
+            ExprNode::Sort { level } if *level == fln_core::level::Level::zero() => {
+                let (digest, written) = prop_sort_digest();
+                if self.track_distinct && self.distinct.insert(digest) {
+                    self.record_bytes = self.record_bytes.saturating_add(written);
+                }
+                return digest;
+            }
+            ExprNode::App { f, a } => {
+                let fd = self.memo[&std::ptr::from_ref(f.node())];
+                let ad = self.memo[&std::ptr::from_ref(a.node())];
+                let digest = crate::domain::DomainHasher::hash_app_record(
+                    crate::domain::Domain::ExprNode,
+                    EXPR_APP,
+                    &fd,
+                    &ad,
+                );
+                if self.track_distinct && self.distinct.insert(digest) {
+                    self.record_bytes = self.record_bytes.saturating_add(65);
+                }
+                return digest;
+            }
+            _ => {}
+        }
+        self.write_non_app_record(node);
         let digest = crate::domain::DomainHasher::hash_one_shot(
             crate::domain::Domain::ExprNode,
-            record.stored(),
+            self.record.stored(),
         );
-        if *track_distinct && distinct.insert(digest) {
-            *record_bytes = record_bytes.saturating_add(record.written() as u64);
+        if self.track_distinct && self.distinct.insert(digest) {
+            self.record_bytes = self
+                .record_bytes
+                .saturating_add(self.record.written() as u64);
         }
         digest
     }
