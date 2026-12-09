@@ -315,6 +315,7 @@ fn find_olean_in_roots(roots: &[PathBuf], module: &Name) -> Option<PathBuf> {
 fn decode_module_from_roots(
     roots: &[PathBuf],
     module: &Name,
+    olean_epoch: Option<&str>,
 ) -> Result<(Vec<Name>, Vec<ConstantInfo>), String> {
     let path = find_olean_in_roots(roots, module).ok_or_else(|| {
         format!(
@@ -343,12 +344,24 @@ fn decode_module_from_roots(
     } else {
         None
     };
+    let apply_epoch = |limits: OleanDecodeLimits| -> Result<OleanDecodeLimits, String> {
+        match olean_epoch {
+            Some(tag) => limits
+                .with_olean_epoch_tag(tag)
+                .ok_or_else(|| format!("unsupported --olean-epoch `{tag}`")),
+            None => Ok(limits),
+        }
+    };
     let decoded = match (server.as_deref(), private.as_deref()) {
         (Some(s), Some(p)) => {
             let total = primary.len() + s.len() + p.len();
-            decode_olean_module_artifacts(&primary, s, p, OleanDecodeLimits::new(total))
+            let limits = apply_epoch(OleanDecodeLimits::new(total))?;
+            decode_olean_module_artifacts(&primary, s, p, limits)
         }
-        _ => decode_olean_artifact(&primary, OleanDecodeLimits::new(primary.len())),
+        _ => {
+            let limits = apply_epoch(OleanDecodeLimits::new(primary.len()))?;
+            decode_olean_artifact(&primary, limits)
+        }
     }
     .map_err(|e| format!("failed to decode {}: {e}", path.display()))?;
     let imports = decoded
@@ -513,15 +526,70 @@ pub struct LoadedOleanModule {
 impl LoadedOleanModule {
     /// Load `module` and its transitive `.olean` import closure from `roots`.
     pub fn load(roots: &[PathBuf], module: &str) -> Result<Self, String> {
-        let target_module = Name::from_components(module.split('.'));
+        Self::load_with_epoch(roots, module, None)
+    }
 
+    /// Load `module` and its transitive `.olean` import closure from `roots`,
+    /// accepting `.olean` artifacts from an explicit non-default `olean_epoch`
+    /// when `Some(tag)` is supplied.
+    pub fn load_with_epoch(
+        roots: &[PathBuf],
+        module: &str,
+        olean_epoch: Option<&str>,
+    ) -> Result<Self, String> {
+        let target_module = Name::from_components(module.split('.'));
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().min(32))
+            .unwrap_or(8);
+
+        type DecodedModuleParts = (Vec<Name>, Vec<ConstantInfo>);
+        let mut decoded_map: BTreeMap<Name, DecodedModuleParts> = BTreeMap::new();
+        let mut frontier: Vec<Name> = vec![target_module.clone()];
+        let mut seen_mods: BTreeSet<Name> = BTreeSet::from([target_module.clone()]);
+
+        while !frontier.is_empty() {
+            let batch = std::mem::take(&mut frontier);
+            let n = batch.len();
+            let slots: Vec<std::sync::Mutex<Option<Result<DecodedModuleParts, String>>>> =
+                (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let n_threads = workers.min(n).max(1);
+            std::thread::scope(|scope| {
+                for _ in 0..n_threads {
+                    let batch_ref = &batch;
+                    let slots_ref = &slots;
+                    let idx_ref = &next_idx;
+                    scope.spawn(move || {
+                        loop {
+                            let i = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= batch_ref.len() {
+                                break;
+                            }
+                            let res = decode_module_from_roots(roots, &batch_ref[i], olean_epoch);
+                            *slots_ref[i].lock().expect("decode slot") = Some(res);
+                        }
+                    });
+                }
+            });
+            for (mod_name, slot) in batch.into_iter().zip(slots) {
+                let (imports, constants) =
+                    slot.into_inner().expect("decode slot").expect("decoded")?;
+                for imp in &imports {
+                    if seen_mods.insert(imp.clone()) {
+                        frontier.push(imp.clone());
+                    }
+                }
+                decoded_map.insert(mod_name, (imports, constants));
+            }
+        }
+
+        // Deterministic post-order traversal matching the original DFS order.
         let mut visited: BTreeSet<Name> = BTreeSet::new();
         let mut topo_imports: Vec<Vec<ConstantInfo>> = Vec::new();
         let mut target_constants: Option<Vec<ConstantInfo>> = None;
-
         enum Frame {
             Enter(Name),
-            Exit(Name, Vec<ConstantInfo>),
+            Exit(Name),
         }
         let mut stack = vec![Frame::Enter(target_module.clone())];
         while let Some(frame) = stack.pop() {
@@ -530,19 +598,24 @@ impl LoadedOleanModule {
                     if !visited.insert(mod_name.clone()) {
                         continue;
                     }
-                    let (imports, constants) = decode_module_from_roots(roots, &mod_name)?;
-                    stack.push(Frame::Exit(mod_name, constants));
+                    let imports = decoded_map
+                        .get(&mod_name)
+                        .map(|(imps, _)| imps.clone())
+                        .unwrap_or_default();
+                    stack.push(Frame::Exit(mod_name));
                     for imp in imports.into_iter().rev() {
                         if !visited.contains(&imp) {
                             stack.push(Frame::Enter(imp));
                         }
                     }
                 }
-                Frame::Exit(mod_name, constants) => {
-                    if mod_name == target_module {
-                        target_constants = Some(constants);
-                    } else {
-                        topo_imports.push(constants);
+                Frame::Exit(mod_name) => {
+                    if let Some((_, constants)) = decoded_map.remove(&mod_name) {
+                        if mod_name == target_module {
+                            target_constants = Some(constants);
+                        } else {
+                            topo_imports.push(constants);
+                        }
                     }
                 }
             }

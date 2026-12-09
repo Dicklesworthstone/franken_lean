@@ -42,6 +42,7 @@ fn run(args: &[String]) -> Result<(), String> {
         return Err("expected subcommand `scan` or `diff`".to_owned());
     };
     let mut max_steps: Option<u64> = None;
+    let mut olean_epoch: Option<String> = None;
     let mut top: usize = 15;
     let mut module: Option<String> = None;
     let mut decls: Vec<String> = Vec::new();
@@ -60,6 +61,10 @@ fn run(args: &[String]) -> Result<(), String> {
                     raw.parse::<u64>()
                         .map_err(|e| format!("bad --max-steps: {e}"))?,
                 );
+            }
+            "--olean-epoch" => {
+                i += 1;
+                olean_epoch = Some(args.get(i).ok_or("--olean-epoch requires a value")?.clone());
             }
             "--top" => {
                 i += 1;
@@ -104,7 +109,7 @@ fn run(args: &[String]) -> Result<(), String> {
         budget.steps = steps;
     }
 
-    let loaded = LoadedOleanModule::load(&roots, &module)?;
+    let loaded = LoadedOleanModule::load_with_epoch(&roots, &module, olean_epoch.as_deref())?;
     match mode {
         "scan" => {
             let rows = loaded.scan_declarations(budget)?;
@@ -154,6 +159,28 @@ fn run(args: &[String]) -> Result<(), String> {
                 println!("CACHES {}", k1_run.observation.cache_summary);
             }
             print!("{}", report.render_top(top));
+            Ok(())
+        }
+        "observe" => {
+            let decl = decls.first().ok_or("--decl is required for `observe`")?;
+            let k1_run = loaded.observe_declaration(decl, budget, force_left_delta)?;
+            let k1_counts = k1_run.display_counts();
+            let mut rows: Vec<_> = k1_counts.into_iter().collect();
+            rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let total_unfolds: u64 = rows.iter().map(|(_, c)| *c).sum();
+            println!(
+                "OBSERVE module={module} decl={decl} k1_verdict={} k1_steps={} k1_ms={:.2} total_unfolds={total_unfolds} distinct={}",
+                k1_run.verdict_label(),
+                k1_run.observation.steps_used,
+                k1_run.wall.as_secs_f64() * 1e3,
+                rows.len(),
+            );
+            if !k1_run.observation.cache_summary.is_empty() {
+                println!("CACHES {}", k1_run.observation.cache_summary);
+            }
+            for (name, count) in rows.iter().take(top) {
+                println!("  {count:<12} {name}");
+            }
             Ok(())
         }
         "council" => {

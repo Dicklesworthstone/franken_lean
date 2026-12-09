@@ -5878,6 +5878,25 @@ impl<'a> TypeChecker<'a> {
         if s_args.len() != num_params + num_fields || !self.is_non_rec_structure(&induct) {
             return Ok(false);
         }
+        // Both sides are full applications of the sole constructor: congruence
+        // (or KR-310) already compared levels, params, and fields; re-checking
+        // via `t.i ≟ s_i` / `s.i ≟ t_i` causes 3^D blowup on nested structures.
+        let (mut t_head, mut t_arity) = (t, 0usize);
+        loop {
+            match t_head.node() {
+                ExprNode::App { f, .. } => {
+                    t_head = f;
+                    t_arity += 1;
+                }
+                ExprNode::MData { expr, .. } => t_head = expr,
+                _ => break,
+            }
+        }
+        if t_arity == num_params + num_fields
+            && matches!(t_head.node(), ExprNode::Const { name, .. } if name == ctor_name)
+        {
+            return Ok(false);
+        }
         let t_type = match self.infer_only(t, depth) {
             Ok(type_) => type_,
             Err(Stop::Reject(..)) => return Ok(false),
@@ -13594,6 +13613,121 @@ mod tests {
             !tc.def_eq_public(&let_local, &zero, 0)
                 .expect("position-shifted opaque gen-3 fvar must not equate to Prop"),
             "position-shifted def_eq must reject opaque gen-3 fvar == Prop"
+        );
+    }
+
+    #[test]
+    fn nested_same_constructor_inequality_avoids_exponential_eta_struct_rechecks() {
+        use fln_core::expr::BinderInfo;
+        use fln_env::constants::{ConstantVal, ConstructorVal, InductiveVal};
+        use fln_env::environment::ProvisionalEnvironment;
+
+        let u_name = Name::str(Name::anonymous(), "u");
+        let u_param = Level::param(u_name.clone());
+        let box_name = Name::str(Name::anonymous(), "Box");
+        let mk_name = Name::str(box_name.clone(), "mk");
+        let a_ty = Expr::sort(Level::succ(u_param.clone()).expect("level"));
+        let box_type = Expr::forall_e(
+            Name::str(Name::anonymous(), "α"),
+            a_ty.clone(),
+            a_ty.clone(),
+            BinderInfo::Default,
+        );
+        let mk_type = Expr::forall_e(
+            Name::str(Name::anonymous(), "α"),
+            a_ty,
+            Expr::forall_e(
+                Name::str(Name::anonymous(), "val"),
+                Expr::bvar(0).expect("bvar 0"),
+                Expr::app(
+                    Expr::const_(box_name.clone(), vec![u_param]),
+                    Expr::bvar(1).expect("bvar 1"),
+                ),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        );
+        let env = ProvisionalEnvironment::from_admitted(Environment::new())
+            .assume_constants(&[
+                ConstantInfo::Induct(InductiveVal {
+                    base: ConstantVal {
+                        name: box_name.clone(),
+                        level_params: vec![u_name.clone()],
+                        type_: box_type,
+                    },
+                    num_params: 1,
+                    num_indices: 0,
+                    all: vec![box_name.clone()],
+                    ctors: vec![mk_name.clone()],
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }),
+                ConstantInfo::Ctor(ConstructorVal {
+                    base: ConstantVal {
+                        name: mk_name.clone(),
+                        level_params: vec![u_name],
+                        type_: mk_type,
+                    },
+                    induct: box_name.clone(),
+                    cidx: 0,
+                    num_params: 1,
+                    num_fields: 1,
+                    is_unsafe: false,
+                }),
+            ])
+            .expect("register non-recursive Box structure");
+
+        let mut tc = TypeChecker::new(env.as_check_environment(), &[], Budget::DEFAULT);
+        let type0 = Expr::sort(Level::one());
+        let ty_id = FVarId(Name::str(Name::anonymous(), "T"));
+        let a_id = FVarId(Name::str(Name::anonymous(), "a"));
+        let b_id = FVarId(Name::str(Name::anonymous(), "b"));
+        let x_id = FVarId(Name::str(Name::anonymous(), "x"));
+        tc.adopt_local(ty_id.clone(), type0);
+        let ty_expr = Expr::fvar(ty_id);
+        tc.adopt_local(a_id.clone(), ty_expr.clone());
+        tc.adopt_local(b_id.clone(), ty_expr.clone());
+        let box_const = Expr::const_(box_name.clone(), vec![Level::one()]);
+        let mk_const = Expr::const_(mk_name, vec![Level::one()]);
+        let box_t = Expr::app(box_const.clone(), ty_expr.clone());
+        tc.adopt_local(x_id.clone(), box_t);
+        let x_expr = Expr::fvar(x_id);
+
+        // Control: one-sided structure eta (`x ≟ Box.mk T x.0`) still succeeds.
+        let eta_rhs = Expr::app(
+            Expr::app(mk_const.clone(), ty_expr.clone()),
+            Expr::proj(box_name, 0, x_expr.clone()),
+        );
+        assert!(
+            tc.def_eq_public(&x_expr, &eta_rhs, 0)
+                .expect("one-sided structure eta must complete"),
+            "genuine one-sided structure eta must remain true"
+        );
+
+        // Tower of depth 12: without the same-constructor guard, `3^12 = 531,441`
+        // redundant eta-struct re-checks blow up steps exponentially.
+        let mut lhs = Expr::fvar(a_id);
+        let mut rhs = Expr::fvar(b_id);
+        let mut cur_ty = ty_expr;
+        for _ in 0..12 {
+            lhs = Expr::app(Expr::app(mk_const.clone(), cur_ty.clone()), lhs);
+            rhs = Expr::app(Expr::app(mk_const.clone(), cur_ty.clone()), rhs);
+            cur_ty = Expr::app(box_const.clone(), cur_ty);
+        }
+        let before = tc.consumption().steps_used;
+        let equal = tc
+            .def_eq_public(&lhs, &rhs, 0)
+            .expect("nested structure inequality must finish linearly");
+        let spent = tc.consumption().steps_used - before;
+        assert!(
+            !equal,
+            "distinct leaves under nested Box.mk cannot be defeq"
+        );
+        assert!(
+            spent < 2_000,
+            "nested Box.mk inequality should stay linear in depth, spent {spent} steps"
         );
     }
 }
