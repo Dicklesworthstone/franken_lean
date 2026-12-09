@@ -3854,7 +3854,7 @@ pub(crate) enum UndecidedArguments {
 /// the query's whole budget was gone (42.6 s, no answer; the pin needs 2 ms).
 /// The shortcut only accelerates, so giving up on it decides nothing: the pair
 /// defers exactly as an undecided one does, and typed conversion takes it.
-const DEFERRED_SHORTCUT_ARGUMENT_WORK: u64 = 512;
+const DEFERRED_SHORTCUT_ARGUMENT_WORK: u64 = 100_000;
 
 /// Fast-path preflight cap for untyped conversion when the caller has a typed
 /// `proof_conversion` lane ready immediately behind it. Cheap structural /

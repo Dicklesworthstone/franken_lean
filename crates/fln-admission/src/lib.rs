@@ -2728,6 +2728,10 @@ pub struct OleanDeclarationUnit {
 pub struct OleanDeclarationPlan {
     pub units: Vec<OleanDeclarationUnit>,
     pub order: Vec<usize>,
+    /// Exact topological dependency waves over positions in `order`: every
+    /// unit in `waves[w]` depends only on units in earlier waves `< w`, and
+    /// positions inside each wave are strictly increasing `order` indices.
+    pub waves: Vec<Vec<usize>>,
     pub already_present: Vec<(Name, CheckerAgreement)>,
     /// Non-identical repeats of an admitted name that the Reference's import
     /// accepts (`subsumesInfo`); their own bodies still need a check.
@@ -3770,9 +3774,31 @@ pub fn plan_olean_declarations(
             .collect();
         return Err(OleanCheckError::DependencyCycle { declarations });
     }
+    let mut unit_level = vec![0_usize; units.len()];
+    let mut max_level = 0_usize;
+    for &unit_index in &order {
+        let next_level = unit_level[unit_index].saturating_add(1);
+        for &dependent in &dependents[unit_index] {
+            if unit_level[dependent] < next_level {
+                unit_level[dependent] = next_level;
+                if next_level > max_level {
+                    max_level = next_level;
+                }
+            }
+        }
+    }
+    let mut waves: Vec<Vec<usize>> = if order.is_empty() {
+        Vec::new()
+    } else {
+        vec![Vec::new(); max_level.saturating_add(1)]
+    };
+    for (order_pos, &unit_index) in order.iter().enumerate() {
+        waves[unit_level[unit_index]].push(order_pos);
+    }
     Ok(OleanDeclarationPlan {
         units,
         order,
+        waves,
         already_present,
         subsumed,
     })
@@ -5185,6 +5211,8 @@ impl Admitted {
             );
         }
         let threads = jobs.threads.get();
+        let intra_budget =
+            (threads > 1).then(|| IntraModuleBudget::new(threads, jobs.worker_stack_bytes));
         let mut accepted: Vec<Option<std::sync::Arc<FrontierAccepted>>> = vec![None; count];
         let mut engines = FrontierEngines::new(
             (0..count)
@@ -5202,7 +5230,9 @@ impl Admitted {
         let mut cancelled = false;
         let mut shed_retained_checker_entries = Self::host_memory_sheds_checker_projections();
         let base = self;
+        let intra_budget_ref = intra_budget.as_ref();
         let check = |job: ScheduledJob<'a>| {
+            let _module_guard = intra_budget_ref.map(IntraModuleBudget::enter_module);
             let started = std::time::Instant::now();
             let artifact = match job.artifact {
                 #[cfg(test)]
@@ -5228,7 +5258,7 @@ impl Admitted {
                     }
                 }
             };
-            base.frontier_check_module(
+            base.frontier_check_module_with_budget(
                 FrontierJob {
                     index: job.index,
                     position: job.index,
@@ -5241,6 +5271,7 @@ impl Admitted {
                 },
                 options,
                 limits,
+                intra_budget_ref,
             )
         };
         std::thread::scope(|scope| -> Result<(), OleanCheckError> {
@@ -5943,10 +5974,20 @@ impl Admitted {
         options: &KVMap,
         limits: OleanCheckLimits,
     ) -> FrontierDone {
+        self.frontier_check_module_with_budget(job, options, limits, None)
+    }
+
+    fn frontier_check_module_with_budget(
+        &self,
+        job: FrontierJob,
+        options: &KVMap,
+        limits: OleanCheckLimits,
+        intra_budget: Option<&IntraModuleBudget>,
+    ) -> FrontierDone {
         let started = std::time::Instant::now();
         let (index, retain) = (job.index, job.retain);
         frontier_guarded(index, retain, started, || {
-            self.frontier_check_module_unguarded(job, options, limits, started)
+            self.frontier_check_module_unguarded(job, options, limits, started, intra_budget)
         })
     }
 
@@ -5956,6 +5997,7 @@ impl Admitted {
         options: &KVMap,
         limits: OleanCheckLimits,
         started: std::time::Instant,
+        intra_budget: Option<&IntraModuleBudget>,
     ) -> FrontierDone {
         let index = job.index;
         let retain = job.retain;
@@ -6026,11 +6068,12 @@ impl Admitted {
         drop(closure);
         let start = engine.environment.clone();
         let mut checker_bytes = 0_u64;
-        match engine.into_check_decoded_olean_unrooted_measured(
+        match engine.into_check_decoded_olean_unrooted_measured_with_budget(
             artifact,
             options,
             limits,
             &mut checker_bytes,
+            intra_budget,
         ) {
             Ok(Outcome::Complete(checked)) => {
                 let declarations = checked.declarations.len();
@@ -6422,6 +6465,23 @@ impl Admitted {
         limits: OleanCheckLimits,
         checker_bytes: &mut u64,
     ) -> Result<Outcome<UnrootedOlean>, OleanCheckError> {
+        self.into_check_decoded_olean_unrooted_measured_with_budget(
+            decoded,
+            options,
+            limits,
+            checker_bytes,
+            None,
+        )
+    }
+
+    fn into_check_decoded_olean_unrooted_measured_with_budget(
+        self,
+        decoded: DecodedOlean,
+        options: &KVMap,
+        limits: OleanCheckLimits,
+        checker_bytes: &mut u64,
+        intra_budget: Option<&IntraModuleBudget>,
+    ) -> Result<Outcome<UnrootedOlean>, OleanCheckError> {
         let plan = plan_olean_declarations(&self.environment, &decoded.constants, limits)?;
         // The checker seat judges each declaration against its own reading of the
         // artifact (bead `franken_lean-z8j.1.14`); without one it has no
@@ -6486,35 +6546,50 @@ impl Admitted {
             }));
         }
 
-        let mut declarations = Vec::new();
-        declarations
-            .try_reserve_exact(plan.order.len())
-            .map_err(|_| OleanCheckError::AllocationFailure {
-                resource: ".olean declaration batch",
-                requested: plan.order.len(),
-            })?;
-        for index in &plan.order {
-            let Some(unit) = plan.units.get(*index) else {
-                return Err(OleanCheckError::InternalInvariant {
-                    detail: "planned declaration unit is outside the unit table",
-                });
-            };
-            declarations.push(unit.declaration.clone());
-        }
-        let (engine, checkers) = match self
-            .into_admit_declarations_unrooted_measured(
-                declarations.into_iter(),
+        let (engine, checkers) = if let Some(budget) = intra_budget {
+            match self.into_admit_planned_waves_unrooted_measured(
+                &plan,
                 options,
                 limits.admission,
                 reading,
                 checker_bytes,
-                None,
-            )
-            .map_err(OleanCheckError::Admission)?
-        {
-            Outcome::Complete(admitted) => admitted,
-            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                budget,
+            )? {
+                Outcome::Complete(admitted) => admitted,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        } else {
+            let mut declarations = Vec::new();
+            declarations
+                .try_reserve_exact(plan.order.len())
+                .map_err(|_| OleanCheckError::AllocationFailure {
+                    resource: ".olean declaration batch",
+                    requested: plan.order.len(),
+                })?;
+            for index in &plan.order {
+                let Some(unit) = plan.units.get(*index) else {
+                    return Err(OleanCheckError::InternalInvariant {
+                        detail: "planned declaration unit is outside the unit table",
+                    });
+                };
+                declarations.push(unit.declaration.clone());
+            }
+            match self
+                .into_admit_declarations_unrooted_measured(
+                    declarations.into_iter(),
+                    options,
+                    limits.admission,
+                    reading,
+                    checker_bytes,
+                    None,
+                )
+                .map_err(OleanCheckError::Admission)?
+            {
+                Outcome::Complete(admitted) => admitted,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
         };
         if checkers.len() != plan.order.len() {
             return Err(OleanCheckError::InternalInvariant {
@@ -7203,6 +7278,758 @@ impl Admitted {
             .max(peak_checker_bytes)
             .max(batch_bytes.0.saturating_add(batch_bytes.1));
         Ok(Outcome::Complete((self, checkers)))
+    }
+
+    /// Release-policy concurrent dual-seat admission for a single heavy
+    /// declaration: runs K1 (`admit`) on a scoped helper thread while the
+    /// current thread runs `review_with_independent_checker`, then joins and
+    /// checks K1 rejection/inconclusive/fault priority identically to serial.
+    fn admit_declaration_unrooted_concurrent_release(
+        &self,
+        declaration: Declaration,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        reading: ReadingCheck<'_>,
+        checker_bytes: &mut (u64, u64),
+        worker_stack_bytes: usize,
+    ) -> Result<Outcome<UnrootedAdmission>, EngineAdmissionError> {
+        if limits.policy != VerificationPolicy::Release
+            || !matches!(
+                declaration,
+                Declaration::Defn(_)
+                    | Declaration::Thm(_)
+                    | Declaration::Opaque(_)
+                    | Declaration::Mutual(_)
+                    | Declaration::Inductive(_)
+            )
+        {
+            return self.admit_declaration_unrooted_measured(
+                declaration,
+                options,
+                limits,
+                reading,
+                None,
+                checker_bytes,
+            );
+        }
+
+        let k1_decl = declaration.clone();
+        let env_ref = &self.environment;
+        let checker_env_ref = self.checker_environment.as_ref();
+        let (k1_result, checker_review) = std::thread::scope(|scope| {
+            let k1_handle = std::thread::Builder::new()
+                .name("fln-k1-seat".to_owned())
+                .stack_size(worker_stack_bytes)
+                .spawn_scoped(scope, move || admit(env_ref, k1_decl, limits.kernel));
+            match k1_handle {
+                Ok(handle) => {
+                    let review = review_with_independent_checker(
+                        env_ref,
+                        checker_env_ref,
+                        &declaration,
+                        limits.checker,
+                        reading,
+                    );
+                    let k1 = match handle.join() {
+                        Ok(outcome) => outcome,
+                        Err(_) => Outcome::InternalFault(fln_core::outcome::InternalFault::new(
+                            "FL-INV-07",
+                            "concurrent K1 seat panicked",
+                        )),
+                    };
+                    (k1, review)
+                }
+                Err(_) => {
+                    let k1 = admit(env_ref, declaration.clone(), limits.kernel);
+                    let review = review_with_independent_checker(
+                        env_ref,
+                        checker_env_ref,
+                        &declaration,
+                        limits.checker,
+                        reading,
+                    );
+                    (k1, review)
+                }
+            }
+        });
+
+        let admitted = match k1_result {
+            Outcome::Complete(admitted) => admitted,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        if let fln_kernel::capability::Admitted::Rejected { .. } = &admitted {
+            return match convene(&Council::nobody_was_asked(), admitted) {
+                CouncilOutcome::KernelRejected { class, message, .. } => {
+                    Err(EngineAdmissionError::KernelRejected { class, message })
+                }
+                _ => Err(EngineAdmissionError::CheckerBridge {
+                    detail: "rejected kernel verdict did not produce KernelRejected".to_owned(),
+                }),
+            };
+        }
+
+        checker_bytes.0 = checker_bytes
+            .0
+            .saturating_add(checker_review.retained_delta_bytes);
+        checker_bytes.1 = checker_bytes.1.max(checker_review.candidate_bytes);
+        let checked = match convene(&checker_review.council, admitted) {
+            CouncilOutcome::Agreed(checked) => checked,
+            CouncilOutcome::KernelRejected { class, message, .. } => {
+                return Err(EngineAdmissionError::KernelRejected { class, message });
+            }
+            CouncilOutcome::Halted(halt) if halt.is_purely_resource() => {
+                if let Some((resource, requested)) = checker_review.allocation_failure {
+                    return Err(EngineAdmissionError::AllocationFailure {
+                        resource,
+                        requested,
+                    });
+                }
+                return Err(EngineAdmissionError::CouncilNoAnswer {
+                    summary: halt.summary(),
+                });
+            }
+            CouncilOutcome::Halted(halt) => {
+                return Err(EngineAdmissionError::CouncilHalted {
+                    summary: halt.summary(),
+                });
+            }
+        };
+        let checker =
+            checker_review
+                .agreement
+                .ok_or_else(|| EngineAdmissionError::CheckerBridge {
+                    detail: "the checker council agreed without an admission record".to_owned(),
+                })?;
+        let checker_environment = checker_review.successor_environment.ok_or_else(|| {
+            EngineAdmissionError::CheckerBridge {
+                detail: "the checker council agreed without a retained successor environment"
+                    .to_owned(),
+            }
+        })?;
+
+        let expects_block = matches!(
+            declaration,
+            Declaration::Mutual(_) | Declaration::Inductive(_) | Declaration::Quotient(_)
+        );
+        let environment = match checked.publish(limits.declaration, limits.collisions, None) {
+            Outcome::Complete(Published::Committed(DeclarationCommitted::Published(
+                publication,
+            ))) => {
+                if expects_block {
+                    return Err(EngineAdmissionError::UnexpectedPublication {
+                        detail: "a block declaration published as one constant",
+                    });
+                }
+                publication.environment
+            }
+            Outcome::Complete(Published::Committed(DeclarationCommitted::DuplicateName {
+                name,
+            }))
+            | Outcome::Complete(Published::DuplicateName { name }) => {
+                return Err(EngineAdmissionError::DuplicateName { name });
+            }
+            Outcome::Complete(Published::BlockCommitted(publication)) => {
+                if !expects_block {
+                    return Err(EngineAdmissionError::UnexpectedPublication {
+                        detail: "a non-block declaration published as a block",
+                    });
+                }
+                publication.environment
+            }
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+
+        let policy_decision = CheckerPolicyV1.decide(
+            limits.policy,
+            published_declaration_content_digest(&environment, &declaration),
+            CheckerRiskProfile::none(),
+        );
+
+        Ok(Outcome::Complete(UnrootedAdmission {
+            engine: Admitted {
+                environment,
+                checker_environment: Some(checker_environment),
+                imported_modules: std::sync::Arc::clone(&self.imported_modules),
+                imported_environment: self.imported_environment.clone(),
+                imported_module_dependencies: std::sync::Arc::clone(
+                    &self.imported_module_dependencies,
+                ),
+                executable_opaques: std::sync::Arc::clone(&self.executable_opaques),
+                runtime_initializers: std::sync::Arc::clone(&self.runtime_initializers),
+                options: options.clone(),
+            },
+            declaration,
+            checker: Some(checker),
+            policy_decision,
+            k1_step_floor: false,
+        }))
+    }
+
+    /// Check one module's planned declaration DAG wave-by-wave, opportunistically
+    /// borrowing idle threads from the module-set pool for independent waves and
+    /// concurrent K1/checker execution while merging published `EnvironmentEntry`s
+    /// in exact canonical order (FL-INV-01).
+    fn into_admit_planned_waves_unrooted_measured(
+        mut self,
+        plan: &OleanDeclarationPlan,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        reading: ReadingCheck<'_>,
+        checker_bytes: &mut u64,
+        budget: &IntraModuleBudget,
+    ) -> Result<Outcome<(Admitted, Vec<DeclarationPolicyOutcome>)>, OleanCheckError> {
+        let total = plan.order.len();
+        if total == 0 {
+            return Err(OleanCheckError::Admission(EngineAdmissionError::EmptyBatch));
+        }
+        let mut outcomes: Vec<Option<DeclarationPolicyOutcome>> =
+            (0..total).map(|_| None).collect();
+        let mut batch_bytes = (0_u64, 0_u64);
+        let mut peak_checker_bytes = 0_u64;
+        let mut retained_bytes_since_rebuild = 0_u64;
+
+        for (wave_idx, wave) in plan.waves.iter().enumerate() {
+            if wave.is_empty() {
+                continue;
+            }
+            let sample = HostProcessMemorySource.sample();
+            let high_pressure = sample
+                .limit_bytes
+                .is_some_and(|limit| sample.rss_bytes >= (limit / 10).saturating_mul(7));
+            if self.checker_environment.is_some()
+                && ((wave_idx == 0
+                    && sample
+                        .limit_bytes
+                        .is_some_and(|limit| sample.rss_bytes >= (limit / 4).saturating_mul(3)))
+                    || should_shed_batch_checker_environment(
+                        sample,
+                        retained_bytes_since_rebuild,
+                        batch_bytes.0,
+                    ))
+            {
+                peak_checker_bytes =
+                    peak_checker_bytes.max(batch_bytes.0.saturating_add(batch_bytes.1));
+                self.checker_environment = None;
+                batch_bytes.0 = 0;
+                retained_bytes_since_rebuild = 0;
+            }
+
+            if wave.len() == 1 {
+                let order_pos = wave[0];
+                let Some(unit) = plan.units.get(plan.order[order_pos]) else {
+                    return Err(OleanCheckError::InternalInvariant {
+                        detail: "planned declaration unit is outside the unit table",
+                    });
+                };
+                let was_empty = self.checker_environment.is_none();
+                let prev_retained = batch_bytes.0;
+                let helper = if !high_pressure
+                    && limits.policy == VerificationPolicy::Release
+                    && !matches!(
+                        unit.declaration,
+                        Declaration::Axiom(_) | Declaration::Quotient(_)
+                    ) {
+                    budget.try_acquire_helpers(1)
+                } else {
+                    HelperPermits::none()
+                };
+                let result = if helper.count() == 1 {
+                    self.admit_declaration_unrooted_concurrent_release(
+                        unit.declaration.clone(),
+                        options,
+                        limits,
+                        reading,
+                        &mut batch_bytes,
+                        budget.worker_stack_bytes,
+                    )
+                } else {
+                    self.admit_declaration_unrooted_measured(
+                        unit.declaration.clone(),
+                        options,
+                        limits,
+                        reading,
+                        None,
+                        &mut batch_bytes,
+                    )
+                };
+                drop(helper);
+                let admitted = match result {
+                    Ok(Outcome::Complete(admitted)) => admitted,
+                    Ok(Outcome::Inconclusive(reason)) => {
+                        *checker_bytes = (*checker_bytes)
+                            .max(peak_checker_bytes)
+                            .max(batch_bytes.0.saturating_add(batch_bytes.1));
+                        return Ok(Outcome::Inconclusive(reason));
+                    }
+                    Ok(Outcome::InternalFault(fault)) => {
+                        *checker_bytes = (*checker_bytes)
+                            .max(peak_checker_bytes)
+                            .max(batch_bytes.0.saturating_add(batch_bytes.1));
+                        return Ok(Outcome::InternalFault(fault));
+                    }
+                    Err(error) => {
+                        *checker_bytes = (*checker_bytes)
+                            .max(peak_checker_bytes)
+                            .max(batch_bytes.0.saturating_add(batch_bytes.1));
+                        return Err(OleanCheckError::Admission(
+                            EngineAdmissionError::BatchDeclaration {
+                                index: order_pos,
+                                error: Box::new(error),
+                            },
+                        ));
+                    }
+                };
+                if !was_empty {
+                    retained_bytes_since_rebuild = retained_bytes_since_rebuild
+                        .saturating_add(batch_bytes.0.saturating_sub(prev_retained));
+                }
+                self = admitted.engine;
+                outcomes[order_pos] = Some(DeclarationPolicyOutcome {
+                    checker: admitted.checker,
+                    policy_decision: admitted.policy_decision,
+                    k1_step_floor: admitted.k1_step_floor,
+                });
+                continue;
+            }
+
+            let non_trivial = wave
+                .iter()
+                .filter(|&&pos| {
+                    plan.units.get(plan.order[pos]).is_some_and(|u| {
+                        !matches!(
+                            u.declaration,
+                            Declaration::Axiom(_) | Declaration::Quotient(_)
+                        )
+                    })
+                })
+                .count();
+
+            // Pre-cover the union of all wave roots into `self.checker_environment`
+            // ONCE before fanning out so every helper shares one transitively-closed
+            // projection (avoiding both redundant per-helper projection work and any
+            // transitive-closure gap when merging sibling checker entries).
+            let slice: &[usize] = wave.as_slice();
+            let mut pre_covered = false;
+            if !high_pressure && non_trivial >= 2 && slice.len() >= 2 {
+                let mut wave_roots: Vec<&Expr> = Vec::new();
+                for &order_pos in slice {
+                    if let Some(unit) = plan.units.get(plan.order[order_pos]) {
+                        match &unit.declaration {
+                            Declaration::Axiom(a) => wave_roots.push(&a.base.type_),
+                            Declaration::Defn(d) => {
+                                wave_roots.push(&d.base.type_);
+                                wave_roots.push(&d.value);
+                            }
+                            Declaration::Thm(t) => {
+                                wave_roots.push(&t.base.type_);
+                                wave_roots.push(&t.value);
+                            }
+                            Declaration::Opaque(o) => {
+                                wave_roots.push(&o.base.type_);
+                                wave_roots.push(&o.value);
+                            }
+                            Declaration::Mutual(ds) => {
+                                for d in ds {
+                                    wave_roots.push(&d.base.type_);
+                                    wave_roots.push(&d.value);
+                                }
+                            }
+                            Declaration::Inductive(b) => {
+                                for t in &b.types {
+                                    wave_roots.push(&t.base.type_);
+                                }
+                                for c in &b.ctors {
+                                    wave_roots.push(&c.base.type_);
+                                }
+                                for r in &b.recursors {
+                                    wave_roots.push(&r.base.type_);
+                                    for rule in &r.rules {
+                                        wave_roots.push(&rule.rhs);
+                                    }
+                                }
+                            }
+                            Declaration::Quotient(qs) => {
+                                for q in qs {
+                                    wave_roots.push(&q.base.type_);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok((covered, covered_bytes)) = checker_environment_covering(
+                    &self.environment,
+                    self.checker_environment.as_ref(),
+                    &wave_roots,
+                    limits.checker,
+                ) {
+                    self.checker_environment = Some(covered);
+                    batch_bytes.0 = batch_bytes.0.saturating_add(covered_bytes);
+                    retained_bytes_since_rebuild =
+                        retained_bytes_since_rebuild.saturating_add(covered_bytes);
+                    pre_covered = true;
+                }
+            }
+
+            let helpers = if pre_covered && slice.len() >= 2 {
+                budget.try_acquire_helpers(slice.len().saturating_sub(1))
+            } else {
+                HelperPermits::none()
+            };
+
+            if helpers.count() == 0 {
+                for &order_pos in slice {
+                    let Some(unit) = plan.units.get(plan.order[order_pos]) else {
+                        return Err(OleanCheckError::InternalInvariant {
+                            detail: "planned declaration unit is outside the unit table",
+                        });
+                    };
+                    let was_empty = self.checker_environment.is_none();
+                    let prev_retained = batch_bytes.0;
+                    let admitted = match self.admit_declaration_unrooted_measured(
+                        unit.declaration.clone(),
+                        options,
+                        limits,
+                        reading,
+                        None,
+                        &mut batch_bytes,
+                    ) {
+                        Ok(Outcome::Complete(admitted)) => admitted,
+                        Ok(Outcome::Inconclusive(reason)) => {
+                            *checker_bytes = (*checker_bytes)
+                                .max(peak_checker_bytes)
+                                .max(batch_bytes.0.saturating_add(batch_bytes.1));
+                            return Ok(Outcome::Inconclusive(reason));
+                        }
+                        Ok(Outcome::InternalFault(fault)) => {
+                            *checker_bytes = (*checker_bytes)
+                                .max(peak_checker_bytes)
+                                .max(batch_bytes.0.saturating_add(batch_bytes.1));
+                            return Ok(Outcome::InternalFault(fault));
+                        }
+                        Err(error) => {
+                            *checker_bytes = (*checker_bytes)
+                                .max(peak_checker_bytes)
+                                .max(batch_bytes.0.saturating_add(batch_bytes.1));
+                            return Err(OleanCheckError::Admission(
+                                EngineAdmissionError::BatchDeclaration {
+                                    index: order_pos,
+                                    error: Box::new(error),
+                                },
+                            ));
+                        }
+                    };
+                    if !was_empty {
+                        retained_bytes_since_rebuild = retained_bytes_since_rebuild
+                            .saturating_add(batch_bytes.0.saturating_sub(prev_retained));
+                    }
+                    self = admitted.engine;
+                    outcomes[order_pos] = Some(DeclarationPolicyOutcome {
+                        checker: admitted.checker,
+                        policy_decision: admitted.policy_decision,
+                        k1_step_floor: admitted.k1_step_floor,
+                    });
+                }
+                continue;
+            }
+
+            // Dynamic work-stealing across `helpers.count() + 1` threads against
+            // immutable `&self` (shared persistent `Environment` & checker base).
+            enum WaveSlotResult {
+                Accepted {
+                    env_entries: Vec<EnvironmentEntry>,
+                    checker_entries: Vec<CheckerConstantEntry>,
+                    first_checker_env: Option<CheckerConstantEnvironment>,
+                    outcome: DeclarationPolicyOutcome,
+                    bytes: (u64, u64),
+                },
+                Inconclusive(Inconclusive, (u64, u64)),
+                InternalFault(InternalFault, (u64, u64)),
+                Failed(EngineAdmissionError, (u64, u64)),
+            }
+
+            let base_ref = &self;
+            let cursor = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<WaveSlotResult>>> = (0..slice.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+
+            let run_worker = || {
+                loop {
+                    let slot_idx = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if slot_idx >= slice.len() {
+                        break;
+                    }
+                    let order_pos = slice[slot_idx];
+                    let unit = &plan.units[plan.order[order_pos]];
+                    let mut local_bytes = (0_u64, 0_u64);
+                    let res = match base_ref.admit_declaration_unrooted_measured(
+                        unit.declaration.clone(),
+                        options,
+                        limits,
+                        reading,
+                        None,
+                        &mut local_bytes,
+                    ) {
+                        Ok(Outcome::Complete(admitted)) => {
+                            let env_entries: Vec<EnvironmentEntry> = unit
+                                .names
+                                .iter()
+                                .filter_map(|name| admitted.engine.environment.entry(name))
+                                .collect();
+                            let (first_checker_env, checker_entries) = if slot_idx == 0 {
+                                (admitted.engine.checker_environment, Vec::new())
+                            } else {
+                                let entries = admitted
+                                    .engine
+                                    .checker_environment
+                                    .as_ref()
+                                    .map(|cenv| {
+                                        unit.names
+                                            .iter()
+                                            .filter_map(|name| {
+                                                let cname = decode_checker_name(
+                                                    name,
+                                                    limits.checker.decode,
+                                                )
+                                                .ok()?;
+                                                let decl = cenv.find(&cname)?;
+                                                Some(CheckerConstantEntry::new(cname, decl.clone()))
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                (None, entries)
+                            };
+                            WaveSlotResult::Accepted {
+                                env_entries,
+                                checker_entries,
+                                first_checker_env,
+                                outcome: DeclarationPolicyOutcome {
+                                    checker: admitted.checker,
+                                    policy_decision: admitted.policy_decision,
+                                    k1_step_floor: admitted.k1_step_floor,
+                                },
+                                bytes: local_bytes,
+                            }
+                        }
+                        Ok(Outcome::Inconclusive(reason)) => {
+                            WaveSlotResult::Inconclusive(reason, local_bytes)
+                        }
+                        Ok(Outcome::InternalFault(fault)) => {
+                            WaveSlotResult::InternalFault(fault, local_bytes)
+                        }
+                        Err(error) => WaveSlotResult::Failed(error, local_bytes),
+                    };
+                    if let Ok(mut guard) = slots[slot_idx].lock() {
+                        *guard = Some(res);
+                    }
+                }
+            };
+
+            std::thread::scope(|scope| {
+                let mut spawned = Vec::with_capacity(helpers.count());
+                for idx in 0..helpers.count() {
+                    if let Ok(handle) = std::thread::Builder::new()
+                        .name(format!("fln-wave-{idx}"))
+                        .stack_size(budget.worker_stack_bytes)
+                        .spawn_scoped(scope, run_worker)
+                    {
+                        spawned.push(handle);
+                    }
+                }
+                run_worker();
+                for handle in spawned {
+                    let _ = handle.join();
+                }
+            });
+            drop(helpers);
+
+            let prev_retained = batch_bytes.0;
+            for (slot_idx, &order_pos) in slice.iter().enumerate() {
+                let slot = slots[slot_idx]
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take())
+                    .ok_or(OleanCheckError::InternalInvariant {
+                        detail: "parallel declaration wave slot completed without a result",
+                    })?;
+                match slot {
+                    WaveSlotResult::Accepted {
+                        env_entries,
+                        checker_entries,
+                        first_checker_env,
+                        outcome,
+                        bytes,
+                    } => {
+                        batch_bytes.0 = batch_bytes.0.saturating_add(bytes.0);
+                        batch_bytes.1 = batch_bytes.1.max(bytes.1);
+                        for entry in &env_entries {
+                            self.environment = merge_frontier_entry(self.environment, entry)?;
+                        }
+                        if slot_idx == 0 {
+                            if let Some(cenv) = first_checker_env {
+                                self.checker_environment = Some(cenv);
+                            }
+                        } else if let Some(mut cenv) = self.checker_environment.take() {
+                            let mut ok = true;
+                            for centry in checker_entries {
+                                match cenv.extend(centry, limits.checker.environment) {
+                                    CheckerEnvironmentOutcome::Complete { environment, .. } => {
+                                        cenv = environment;
+                                    }
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok {
+                                self.checker_environment = Some(cenv);
+                            }
+                        }
+                        outcomes[order_pos] = Some(outcome);
+                    }
+                    WaveSlotResult::Inconclusive(reason, bytes) => {
+                        batch_bytes.0 = batch_bytes.0.saturating_add(bytes.0);
+                        batch_bytes.1 = batch_bytes.1.max(bytes.1);
+                        *checker_bytes = (*checker_bytes)
+                            .max(peak_checker_bytes)
+                            .max(batch_bytes.0.saturating_add(batch_bytes.1));
+                        return Ok(Outcome::Inconclusive(reason));
+                    }
+                    WaveSlotResult::InternalFault(fault, bytes) => {
+                        batch_bytes.0 = batch_bytes.0.saturating_add(bytes.0);
+                        batch_bytes.1 = batch_bytes.1.max(bytes.1);
+                        *checker_bytes = (*checker_bytes)
+                            .max(peak_checker_bytes)
+                            .max(batch_bytes.0.saturating_add(batch_bytes.1));
+                        return Ok(Outcome::InternalFault(fault));
+                    }
+                    WaveSlotResult::Failed(error, bytes) => {
+                        batch_bytes.0 = batch_bytes.0.saturating_add(bytes.0);
+                        batch_bytes.1 = batch_bytes.1.max(bytes.1);
+                        *checker_bytes = (*checker_bytes)
+                            .max(peak_checker_bytes)
+                            .max(batch_bytes.0.saturating_add(batch_bytes.1));
+                        return Err(OleanCheckError::Admission(
+                            EngineAdmissionError::BatchDeclaration {
+                                index: order_pos,
+                                error: Box::new(error),
+                            },
+                        ));
+                    }
+                }
+            }
+            retained_bytes_since_rebuild = retained_bytes_since_rebuild
+                .saturating_add(batch_bytes.0.saturating_sub(prev_retained));
+        }
+
+        self.options = options.clone();
+        *checker_bytes = (*checker_bytes)
+            .max(peak_checker_bytes)
+            .max(batch_bytes.0.saturating_add(batch_bytes.1));
+        let mut checkers = Vec::with_capacity(total);
+        for outcome in outcomes {
+            checkers.push(outcome.ok_or(OleanCheckError::InternalInvariant {
+                detail: "wave admission omitted an authority unit",
+            })?);
+        }
+        Ok(Outcome::Complete((self, checkers)))
+    }
+}
+
+/// Shared non-blocking permit counter coordinating module-level workers and
+/// intra-module declaration wave helpers so idle module threads automatically
+/// accelerate straggler modules without oversubscribing `--jobs`.
+struct IntraModuleBudget {
+    total_threads: usize,
+    busy_threads: std::sync::atomic::AtomicUsize,
+    worker_stack_bytes: usize,
+}
+
+struct ModulePermit<'a>(&'a IntraModuleBudget);
+
+impl Drop for ModulePermit<'_> {
+    fn drop(&mut self) {
+        self.0
+            .busy_threads
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+struct HelperPermits<'a> {
+    budget: Option<&'a IntraModuleBudget>,
+    count: usize,
+}
+
+impl HelperPermits<'_> {
+    const fn none() -> Self {
+        Self {
+            budget: None,
+            count: 0,
+        }
+    }
+
+    const fn count(&self) -> usize {
+        self.count
+    }
+}
+
+impl Drop for HelperPermits<'_> {
+    fn drop(&mut self) {
+        if self.count > 0
+            && let Some(budget) = self.budget
+        {
+            budget
+                .busy_threads
+                .fetch_sub(self.count, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+impl IntraModuleBudget {
+    const fn new(total_threads: usize, worker_stack_bytes: usize) -> Self {
+        Self {
+            total_threads,
+            busy_threads: std::sync::atomic::AtomicUsize::new(0),
+            worker_stack_bytes,
+        }
+    }
+
+    fn enter_module(&self) -> ModulePermit<'_> {
+        self.busy_threads
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        ModulePermit(self)
+    }
+
+    fn try_acquire_helpers(&self, wanted: usize) -> HelperPermits<'_> {
+        if wanted == 0 {
+            return HelperPermits::none();
+        }
+        let mut current = self.busy_threads.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            let free = self.total_threads.saturating_sub(current);
+            let grant = wanted.min(free);
+            if grant == 0 {
+                return HelperPermits::none();
+            }
+            match self.busy_threads.compare_exchange_weak(
+                current,
+                current + grant,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return HelperPermits {
+                        budget: Some(self),
+                        count: grant,
+                    };
+                }
+                Err(observed) => current = observed,
+            }
+        }
     }
 }
 
