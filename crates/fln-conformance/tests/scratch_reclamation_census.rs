@@ -107,6 +107,10 @@ const SELF_CLEANING: &[(&str, &str)] = &[
         "remove_dir_all",
     ),
     (
+        "crates/fln-cli/tests/docs_and_goals_tui_e2e.rs",
+        "remove_dir_all",
+    ),
+    (
         "crates/fln-cli/tests/compare_challenge_and_epochs.rs",
         "remove_dir_all",
     ),

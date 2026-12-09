@@ -91,6 +91,7 @@ edge fln -> fln-vm                 # canonical FLBC execution result facade (fra
 edge fln-cli -> fln                # executable multiplexer delegates to the embeddable engine
 edge fln-cli -> fln-bignum         # exact decimal Nat arguments for imported IR execution
 edge fln-cli -> fln-core           # CLI and robot diagnostic adapters (franken_lean-wlan)
+edge fln-cli -> fln-doc            # fln docs verb backed by Folio receipt-bound HTML/PDF renderer (§16.2, rank 21 -> 20)
 edge fln-cli -> fln-elab           # dev-only: actual imported metadata for bounded Lake execution diagnostics; not module-closure admission
 edge fln-cli -> fln-hash         # chained check-olean run receipts over the transparency-leaf domain
 edge fln-cli -> fln-hound        # serve-mcp lemma search via Bloodhound lexical+type-shape index (§16.1, rank 21 -> 20)
@@ -103,6 +104,7 @@ edge fln-cli -> fln-rt           # same activation path reaches Marrow objects (
 edge fln-cli -> fln-server       # serve-lsp verb routes stdio transport through the diagnostic projector (§14, rank 21 -> 17)
 edge fln-cli -> fln-syntax       # retain Lake field tokens and exact source spans for checked Lean elaboration (§13.3, rank 21 -> 7)
 edge fln-cli -> fln-trace        # fln replay verb backed by Palimpsest ReplayBundle & CausalProofGraph (§15, rank 21 -> 18)
+edge fln-cli -> fln-tui          # fln goals --tui/--robot-ndjson InfoView panel & ANSI-free NDJSON (§16.4, rank 21 -> 20)
 edge fln-server -> fln-core        # LSP diagnostic adapter (franken_lean-wlan)
 edge fln-hash -> fln-core          # canonical serialization of term-plane values (franken_lean-rps)
 edge fln-bench -> fln-hash         # canonical benchmark evidence records and roots (franken_lean-oy62)

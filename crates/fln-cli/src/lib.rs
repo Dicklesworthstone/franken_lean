@@ -11,6 +11,7 @@
 
 mod cache_cli;
 mod capsule;
+mod docs_cli;
 mod goal_traces;
 #[cfg(test)]
 mod guard_filter_tests;
@@ -247,7 +248,8 @@ const USAGE: &str = concat!(
     "  fln olean inspect [--json] [--constants] [--max-bytes BYTES] PATH\n",
     "  fln olean diff [--json] [--max-bytes BYTES] LEFT RIGHT\n",
     "  fln diff [--json] [--max-bytes BYTES] LEFT RIGHT\n",
-    "  fln goals [--json] [--max-bytes BYTES] [--offset OFFSET | --line LINE [--col COL]] PATH\n",
+    "  fln goals [--json | --tui [--no-color | --assistive] [--cols N] [--rows N] | --robot-ndjson] [--max-bytes BYTES] [--offset OFFSET | --line LINE [--col COL]] PATH\n",
+    "  fln docs [--out DIR] [--format html|pdf|both] [--title TITLE] [--incremental] [--no-graphs] [--no-source] [--max-bytes BYTES] [--json] FILE...\n",
     "  fln olean verify-rebuild [--json] [--max-bytes BYTES] PATH\n",
     "  fln ilean inspect [--json] [--max-bytes BYTES] PATH\n",
     "  fln ir inspect [--json] [--declarations] [--max-bytes BYTES] PATH\n",
@@ -271,7 +273,8 @@ const USAGE: &str = concat!(
     "  fln --version\n",
     "\n",
     "`diff` compares two pinned-format .oleans (alias for `olean diff`).\n",
-    "`goals` inspects proof goals at a specified source line/column or byte offset.\n",
+    "`goals` inspects proof goals at a specified source line/column or byte offset (with optional --tui / --robot-ndjson InfoView rendering).\n",
+    "`docs` elaborates and kernel-checks Lean source files and publishes receipt-bound Folio HTML/PDF documentation.\n",
     "`doctor` probes the local toolchain environment (pinned Reference toolchain,\n",
     "pin agreement, census shards, optional D2 tools, a live kernel admission) and\n",
     "names the planned subsystems that are not implemented yet.\n",
@@ -681,13 +684,14 @@ enum MultiplexerCommand {
     ServeMcp(mcp_server::McpServerConfig),
     Replay(replay_cli::ReplayCommand),
     Cache(cache_cli::CacheSubcommand),
+    Docs(docs_cli::DocsCommand),
     Goals {
         path: PathBuf,
         line: Option<usize>,
         col: Option<usize>,
         offset: Option<usize>,
         max_bytes: usize,
-        json: bool,
+        output_mode: source_check::GoalsOutputMode,
     },
     CapabilityNotice {
         command: String,
@@ -1961,6 +1965,12 @@ fn parse_goals(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageErro
     let mut offset: Option<usize> = None;
     let mut max_bytes = SOURCE_RUN_DEFAULT_MAX_BYTES;
     let mut json = false;
+    let mut tui = false;
+    let mut no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let mut assistive = false;
+    let mut robot_ndjson = false;
+    let mut cols: u16 = 80;
+    let mut rows: u16 = 40;
 
     let mut iter = arguments.into_iter();
     while let Some(arg) = iter.next() {
@@ -1969,6 +1979,44 @@ fn parse_goals(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageErro
         }
         if arg == "--json" {
             json = true;
+            continue;
+        }
+        if arg == "--tui" {
+            tui = true;
+            continue;
+        }
+        if arg == "--no-color" {
+            tui = true;
+            no_color = true;
+            continue;
+        }
+        if arg == "--assistive" {
+            tui = true;
+            assistive = true;
+            continue;
+        }
+        if arg == "--robot-ndjson" {
+            robot_ndjson = true;
+            continue;
+        }
+        if arg == "--cols" {
+            let Some(val) = iter.next() else {
+                return Err(UsageError("--cols requires an integer value".to_owned()));
+            };
+            let val_str = val.to_string_lossy();
+            cols = val_str
+                .parse::<u16>()
+                .map_err(|_| UsageError(format!("invalid --cols value {val_str:?}")))?;
+            continue;
+        }
+        if arg == "--rows" {
+            let Some(val) = iter.next() else {
+                return Err(UsageError("--rows requires an integer value".to_owned()));
+            };
+            let val_str = val.to_string_lossy();
+            rows = val_str
+                .parse::<u16>()
+                .map_err(|_| UsageError(format!("invalid --rows value {val_str:?}")))?;
             continue;
         }
         if arg == "--max-bytes" {
@@ -2053,13 +2101,36 @@ fn parse_goals(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageErro
         ));
     }
 
+    let modes_selected = usize::from(json) + usize::from(tui) + usize::from(robot_ndjson);
+    if modes_selected > 1 {
+        return Err(UsageError(
+            "cannot combine --json, --tui, and --robot-ndjson".to_owned(),
+        ));
+    }
+    let output_mode = if robot_ndjson {
+        source_check::GoalsOutputMode::RobotNdjson
+    } else if tui {
+        let mode = if assistive {
+            fln_tui::RenderMode::AssistivePlainText
+        } else if no_color {
+            fln_tui::RenderMode::NoColor
+        } else {
+            fln_tui::RenderMode::AnsiColor
+        };
+        source_check::GoalsOutputMode::Tui { mode, cols, rows }
+    } else if json {
+        source_check::GoalsOutputMode::Json
+    } else {
+        source_check::GoalsOutputMode::Plain
+    };
+
     Ok(MultiplexerCommand::Goals {
         path,
         line,
         col,
         offset,
         max_bytes,
-        json,
+        output_mode,
     })
 }
 
@@ -2275,6 +2346,9 @@ fn parse_command(
     }
     if command == "cache" {
         return cache_cli::parse(arguments.collect()).map(MultiplexerCommand::Cache);
+    }
+    if command == "docs" {
+        return docs_cli::parse(arguments.collect()).map(MultiplexerCommand::Docs);
     }
     if command == "build" {
         let mut rest: Vec<OsString> = arguments.collect();
@@ -17078,14 +17152,15 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
         Ok(MultiplexerCommand::ServeMcp(config)) => mcp_server::run(config),
         Ok(MultiplexerCommand::Replay(command)) => replay_cli::run(command),
         Ok(MultiplexerCommand::Cache(command)) => cache_cli::run(command),
+        Ok(MultiplexerCommand::Docs(command)) => docs_cli::run(command),
         Ok(MultiplexerCommand::Goals {
             path,
             line,
             col,
             offset,
             max_bytes,
-            json,
-        }) => source_check::run_goals(path, line, col, offset, max_bytes, json),
+            output_mode,
+        }) => source_check::run_goals(path, line, col, offset, max_bytes, output_mode),
         Ok(MultiplexerCommand::CapabilityNotice { command, json }) => {
             render_capability_notice(&command, json)
         }
