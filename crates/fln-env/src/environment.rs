@@ -1760,7 +1760,7 @@ impl Environment {
     /// fln-merkle-decl-digest-80ni), and materializing that encoding had made one
     /// digest a multi-gigabyte allocation (bead fln-frontier-oom-abort-w9dx).
     pub fn decl_content_digest(info: &ConstantInfo) -> Digest {
-        let mut merkle = ExprMerkle::new();
+        let mut merkle = ExprMerkle::new_digest_only();
         let mut w = CanonHasher::new(Domain::DeclContent);
         Environment::write_decl_content(info, &mut w, &mut merkle);
         w.finish()

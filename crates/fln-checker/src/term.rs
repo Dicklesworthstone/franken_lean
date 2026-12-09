@@ -741,22 +741,6 @@ enum Scopes {
 }
 
 impl Scopes {
-    fn for_subject(subject_root: ExprId) -> Self {
-        let slots = subject_root.index().saturating_add(1);
-        if slots <= DENSE_REWRITE_MAX_NODES {
-            Self::Small {
-                slots,
-                subject: Vec::new(),
-                overflow: ScopeMemo::default(),
-            }
-        } else {
-            Self::Sparse {
-                subject: SubjectScopeMemo::default(),
-                overflow: ScopeMemo::default(),
-            }
-        }
-    }
-
     #[inline]
     fn get(&self, input: ArenaSlot, id: ExprId) -> Option<RewriteScope> {
         match self {
@@ -859,36 +843,6 @@ enum Visited {
 }
 
 impl Visited {
-    fn for_plan(plan: &TransformPlan<'_>, subject_root: ExprId) -> Visited {
-        let pure_copy = plan.replacement.is_none()
-            && matches!(plan.operation, Operation::Raise)
-            && matches!(plan.root_mode, Mode::Rewrite { .. });
-        let slots = subject_root.index().saturating_add(1);
-        if pure_copy {
-            if slots <= DENSE_COPY_MAX_NODES {
-                Visited::Copy {
-                    slots,
-                    table: Vec::new(),
-                }
-            } else {
-                Visited::CopySparse(SparseCopyMemo::default())
-            }
-        } else if slots <= DENSE_REWRITE_MAX_NODES {
-            Visited::KeyedSmall {
-                slots,
-                subject_scope0: Vec::new(),
-                subject_copy: Vec::new(),
-                overflow: VisitMemo::default(),
-            }
-        } else {
-            Visited::Keyed {
-                subject_scope0: SparseCopyMemo::default(),
-                subject_copy: SparseCopyMemo::default(),
-                overflow: VisitMemo::default(),
-            }
-        }
-    }
-
     #[inline]
     fn get(&self, key: &VisitKey) -> Option<ExprId> {
         match self {
@@ -1085,6 +1039,59 @@ impl SmallExprIds {
     }
 }
 
+/// Reusable per-thread working buffers for [`Transformer`] so hot-path
+/// term substitutions avoid 7-10 heap `malloc`/`realloc`/`free` cycles per call.
+/// Capacities above `MAX_SCRATCH_CAP` are dropped on return to keep TLS RSS tiny.
+#[derive(Default)]
+struct TransformerScratch {
+    tasks: Vec<Task>,
+    level_stack: Vec<(LevelId, bool)>,
+    opened_names: Vec<Option<ExprId>>,
+    visit_u32_a: Vec<u32>,
+    visit_u32_b: Vec<u32>,
+    visit_overflow: VisitMemo,
+    visit_sparse_a: SparseCopyMemo,
+    visit_sparse_b: SparseCopyMemo,
+    scope_dense: Vec<RewriteScope>,
+    scope_subject: SubjectScopeMemo,
+    scope_overflow: ScopeMemo,
+}
+
+const MAX_SCRATCH_CAP: usize = 4096;
+
+thread_local! {
+    static TRANSFORMER_SCRATCH: std::cell::RefCell<Option<TransformerScratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn take_transformer_scratch() -> TransformerScratch {
+    TRANSFORMER_SCRATCH
+        .try_with(|cell| cell.borrow_mut().take())
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn clear_or_drop_vec<T>(mut v: Vec<T>) -> Vec<T> {
+    if v.capacity() > MAX_SCRATCH_CAP {
+        Vec::new()
+    } else {
+        v.clear();
+        v
+    }
+}
+
+fn clear_or_drop_map<K, V, S: Default>(
+    mut m: std::collections::HashMap<K, V, S>,
+) -> std::collections::HashMap<K, V, S> {
+    if m.capacity() > MAX_SCRATCH_CAP {
+        std::collections::HashMap::with_hasher(S::default())
+    } else {
+        m.clear();
+        m
+    }
+}
+
 struct Transformer<'a, 'c> {
     arenas: SmallArenas<'a>,
     subject_root: ExprId,
@@ -1110,6 +1117,71 @@ struct Transformer<'a, 'c> {
     /// across distinct bound occurrences, as single-binder substitution shares
     /// its replacement. Unused telescope positions need no cache entry.
     opened_names: Vec<Option<ExprId>>,
+    /// Unused scratch buffers parked during this run and reclaimed on drop.
+    parked_scratch: TransformerScratch,
+}
+
+impl Drop for Transformer<'_, '_> {
+    fn drop(&mut self) {
+        let mut scratch = std::mem::take(&mut self.parked_scratch);
+        scratch.tasks = clear_or_drop_vec(std::mem::take(&mut self.tasks));
+        scratch.level_stack = clear_or_drop_vec(std::mem::take(&mut self.level_stack));
+        scratch.opened_names = clear_or_drop_vec(std::mem::take(&mut self.opened_names));
+        let memo = std::mem::replace(
+            &mut self.memo,
+            Visited::Copy {
+                slots: 0,
+                table: Vec::new(),
+            },
+        );
+        match memo {
+            Visited::Copy { table, .. } => {
+                scratch.visit_u32_a = clear_or_drop_vec(table);
+            }
+            Visited::CopySparse(m) => {
+                scratch.visit_sparse_a = clear_or_drop_map(m);
+            }
+            Visited::KeyedSmall {
+                subject_scope0,
+                subject_copy,
+                overflow,
+                ..
+            } => {
+                scratch.visit_u32_a = clear_or_drop_vec(subject_scope0);
+                scratch.visit_u32_b = clear_or_drop_vec(subject_copy);
+                scratch.visit_overflow = clear_or_drop_map(overflow);
+            }
+            Visited::Keyed {
+                subject_scope0,
+                subject_copy,
+                overflow,
+            } => {
+                scratch.visit_sparse_a = clear_or_drop_map(subject_scope0);
+                scratch.visit_sparse_b = clear_or_drop_map(subject_copy);
+                scratch.visit_overflow = clear_or_drop_map(overflow);
+            }
+        }
+        if let Some(scopes) = self.scopes.take() {
+            match scopes {
+                Scopes::Small {
+                    subject, overflow, ..
+                } => {
+                    scratch.scope_dense = clear_or_drop_vec(subject);
+                    scratch.scope_overflow = clear_or_drop_map(overflow);
+                }
+                Scopes::Sparse { subject, overflow } => {
+                    scratch.scope_subject = clear_or_drop_map(subject);
+                    scratch.scope_overflow = clear_or_drop_map(overflow);
+                }
+            }
+        }
+        let _ = TRANSFORMER_SCRATCH.try_with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(scratch);
+            }
+        });
+    }
 }
 
 impl<'a, 'c> Transformer<'a, 'c> {
@@ -1121,6 +1193,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
         cancelled: &'c mut dyn FnMut() -> bool,
         track_closed_origins: bool,
     ) -> Transformer<'a, 'c> {
+        let mut scratch = take_transformer_scratch();
         let mut arenas = SmallArenas::new(subject);
         let replacement = plan
             .replacement
@@ -1133,14 +1206,58 @@ impl<'a, 'c> Transformer<'a, 'c> {
             _ => Vec::new(),
         };
         let arena_count = arenas.len();
-        let scopes = if track_closed_origins {
-            Some(Scopes::for_subject(subject_root))
-        } else {
-            (!(plan.replacement.is_none()
+        let need_scopes = track_closed_origins
+            || !(plan.replacement.is_none()
                 && matches!(plan.operation, Operation::Raise)
-                && matches!(plan.root_mode, Mode::Rewrite { .. })))
-            .then(|| Scopes::for_subject(subject_root))
+                && matches!(plan.root_mode, Mode::Rewrite { .. }));
+        let scopes = need_scopes.then(|| {
+            let slots = subject_root.index().saturating_add(1);
+            if slots <= DENSE_REWRITE_MAX_NODES {
+                Scopes::Small {
+                    slots,
+                    subject: std::mem::take(&mut scratch.scope_dense),
+                    overflow: std::mem::take(&mut scratch.scope_overflow),
+                }
+            } else {
+                Scopes::Sparse {
+                    subject: std::mem::take(&mut scratch.scope_subject),
+                    overflow: std::mem::take(&mut scratch.scope_overflow),
+                }
+            }
+        });
+        let pure_copy = plan.replacement.is_none()
+            && matches!(plan.operation, Operation::Raise)
+            && matches!(plan.root_mode, Mode::Rewrite { .. });
+        let slots = subject_root.index().saturating_add(1);
+        let memo = if pure_copy {
+            if slots <= DENSE_COPY_MAX_NODES {
+                Visited::Copy {
+                    slots,
+                    table: std::mem::take(&mut scratch.visit_u32_a),
+                }
+            } else {
+                Visited::CopySparse(std::mem::take(&mut scratch.visit_sparse_a))
+            }
+        } else if slots <= DENSE_REWRITE_MAX_NODES {
+            Visited::KeyedSmall {
+                slots,
+                subject_scope0: std::mem::take(&mut scratch.visit_u32_a),
+                subject_copy: std::mem::take(&mut scratch.visit_u32_b),
+                overflow: std::mem::take(&mut scratch.visit_overflow),
+            }
+        } else {
+            Visited::Keyed {
+                subject_scope0: std::mem::take(&mut scratch.visit_sparse_a),
+                subject_copy: std::mem::take(&mut scratch.visit_sparse_b),
+                overflow: std::mem::take(&mut scratch.visit_overflow),
+            }
         };
+        let mut tasks = std::mem::take(&mut scratch.tasks);
+        if tasks.capacity() < 64 {
+            tasks.reserve(64 - tasks.len());
+        }
+        let level_stack = std::mem::take(&mut scratch.level_stack);
+        let opened_names = std::mem::take(&mut scratch.opened_names);
         let initial_nodes = subject_root.index().saturating_add(1).min(256);
         Transformer {
             arenas,
@@ -1161,14 +1278,15 @@ impl<'a, 'c> Transformer<'a, 'c> {
             } else {
                 0
             }),
-            level_stack: Vec::new(),
+            level_stack,
             compact_levels: plan.compact_levels,
             values: SmallExprIds::new(),
-            tasks: Vec::with_capacity(64),
-            memo: Visited::for_plan(&plan, subject_root),
+            tasks,
+            memo,
             scopes,
             closed_origins: track_closed_origins.then(Vec::new),
-            opened_names: Vec::new(),
+            opened_names,
+            parked_scratch: scratch,
         }
     }
 
@@ -2123,13 +2241,16 @@ impl<'a, 'c> Transformer<'a, 'c> {
             origins.resize(self.nodes.len(), None);
         }
         let output_units = self.control.output_units;
+        let nodes = std::mem::take(&mut self.nodes);
+        let levels = std::mem::take(&mut self.levels);
+        let closed_origins = self.closed_origins.take();
         Ok((
             if self.compact_levels {
-                WireExpr::from_compact_parts_with_units(self.nodes, self.levels, root, output_units)
+                WireExpr::from_compact_parts_with_units(nodes, levels, root, output_units)
             } else {
-                WireExpr::from_parts_with_units(self.nodes, self.levels, root, output_units)
+                WireExpr::from_parts_with_units(nodes, levels, root, output_units)
             },
-            self.closed_origins,
+            closed_origins,
         ))
     }
 }

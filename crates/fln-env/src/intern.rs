@@ -206,13 +206,19 @@ impl Interner {
     /// has room. A public infallible entry point would be exactly the unbounded-growth path
     /// item 3 of `franken_lean-oh1j` rules out, and having one next door to the bounded one is how
     /// a caller ends up on it by accident.
+    #[cfg(test)]
     fn intern(&mut self, root: &Expr) -> Expr {
         let order = post_order(root);
+        self.intern_order(root, &order)
+    }
+
+    fn intern_order(&mut self, root: &Expr, order: &[Expr]) -> Expr {
         // Original node pointer -> the id it interned to. Keyed by pointer because the input may
         // already share, and re-interning a shared subterm must not re-walk it.
-        let mut done: HashMap<*const ExprNode, TermId> = HashMap::with_capacity(order.len());
+        let mut done: PtrMap<TermId> =
+            PtrMap::with_capacity_and_hasher(order.len(), Default::default());
         let mut last = TermId(0);
-        for expr in &order {
+        for expr in order {
             last = self.intern_one(expr, &done);
             done.insert(node_ptr(expr), last);
         }
@@ -251,11 +257,15 @@ impl Interner {
                 observed: projected,
             }));
         }
-        Outcome::Complete(self.intern(root))
+        Outcome::Complete(self.intern_order(root, &order))
     }
 
     /// Intern one node whose children are already interned.
-    fn intern_one(&mut self, expr: &Expr, done: &HashMap<*const ExprNode, TermId>) -> TermId {
+    fn intern_one<S: std::hash::BuildHasher>(
+        &mut self,
+        expr: &Expr,
+        done: &HashMap<*const ExprNode, TermId, S>,
+    ) -> TermId {
         self.stats.presented += 1;
         let rebuilt = rebuild(expr, done, &self.nodes);
         // Digested from the ORIGINAL node, not from `rebuilt`, and the two are provably the same
@@ -385,65 +395,108 @@ fn node_ptr(expr: &Expr) -> *const ExprNode {
 ///
 /// Distinct by pointer, so an input that already shares is walked once per stored node rather than
 /// once per path — which is what keeps a DAG from being traversed exponentially.
+#[derive(Default)]
+struct InternPtrHasher(u64);
+
+impl std::hash::Hasher for InternPtrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type PtrMap<V> = HashMap<*const ExprNode, V, std::hash::BuildHasherDefault<InternPtrHasher>>;
+
 fn post_order(root: &Expr) -> Vec<Expr> {
-    enum Step {
-        Enter(Expr),
-        Exit(Expr),
+    enum Step<'a> {
+        Enter(&'a Expr),
+        Exit(&'a Expr),
     }
     let mut order: Vec<Expr> = Vec::new();
-    let mut seen: HashMap<*const ExprNode, ()> = HashMap::new();
-    let mut stack = vec![Step::Enter(root.clone())];
+    let mut seen: PtrMap<()> = PtrMap::default();
+    let mut stack = vec![Step::Enter(root)];
     while let Some(step) = stack.pop() {
         match step {
             Step::Enter(expr) => {
-                if seen.insert(node_ptr(&expr), ()).is_some() {
+                if seen.insert(node_ptr(expr), ()).is_some() {
                     continue;
                 }
-                let kids = children_of(&expr);
+                let kids = children_of_refs(expr);
                 stack.push(Step::Exit(expr));
-                for child in kids.into_iter().rev() {
+                for child in kids.into_iter().rev().flatten() {
                     stack.push(Step::Enter(child));
                 }
             }
-            Step::Exit(expr) => order.push(expr),
+            Step::Exit(expr) => order.push(expr.clone()),
         }
     }
     order
 }
 
-/// The child `Expr`s of a node.
+/// The child `Expr`s of a node without heap allocation.
 ///
 /// **No wildcard arm.** A thirteenth `ExprNode` variant is a compile error here, which is the only
 /// reliable guard against an interner that is total for the shapes its author thought of.
-fn children_of(expr: &Expr) -> Vec<Expr> {
+#[inline]
+fn children_of_refs(expr: &Expr) -> [Option<&Expr>; 3] {
     match expr.node() {
         ExprNode::BVar { .. }
         | ExprNode::FVar { .. }
         | ExprNode::MVar { .. }
         | ExprNode::Sort { .. }
         | ExprNode::Const { .. }
-        | ExprNode::Lit { .. } => Vec::new(),
-        ExprNode::App { f, a } => vec![f.clone(), a.clone()],
+        | ExprNode::Lit { .. } => [None, None, None],
+        ExprNode::App { f, a } => [Some(f), Some(a), None],
         ExprNode::Lam {
             binder_type, body, ..
-        } => vec![binder_type.clone(), body.clone()],
+        } => [Some(binder_type), Some(body), None],
         ExprNode::ForallE {
             binder_type, body, ..
-        } => vec![binder_type.clone(), body.clone()],
+        } => [Some(binder_type), Some(body), None],
         ExprNode::LetE {
             type_, value, body, ..
-        } => vec![type_.clone(), value.clone(), body.clone()],
-        ExprNode::MData { expr, .. } => vec![expr.clone()],
-        ExprNode::Proj { expr, .. } => vec![expr.clone()],
+        } => [Some(type_), Some(value), Some(body)],
+        ExprNode::MData { expr, .. } => [Some(expr), None, None],
+        ExprNode::Proj { expr, .. } => [Some(expr), None, None],
     }
+}
+
+#[cfg(test)]
+fn children_of(expr: &Expr) -> Vec<Expr> {
+    children_of_refs(expr)
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect()
 }
 
 /// Rebuild a node with its children replaced by their canonical forms.
 ///
-/// **No wildcard arm**, for the same reason as [`children_of`]. Every own field is carried through
+/// **No wildcard arm**, for the same reason as [`children_of_refs`]. Every own field is carried through
 /// unchanged — `binder_name`, `decl_name`, `MData`, `binder_info`, `non_dep`, the literals, the
 /// levels, the de Bruijn indices — because they are part of identity here.
-fn rebuild(expr: &Expr, done: &HashMap<*const ExprNode, TermId>, nodes: &[Expr]) -> Expr {
+fn rebuild<S: std::hash::BuildHasher>(
+    expr: &Expr,
+    done: &HashMap<*const ExprNode, TermId, S>,
+    nodes: &[Expr],
+) -> Expr {
     let canonical = |child: &Expr| -> Expr {
         done.get(&node_ptr(child))
             .and_then(|id| nodes.get(id.0 as usize))
@@ -658,7 +711,10 @@ fn update_literal_leaf(hasher: &mut DomainHasher, leaf: &Expr) {
     hasher.update(&encoded);
 }
 
-fn identity_digest(expr: &Expr, done: &HashMap<*const ExprNode, TermId>) -> Digest {
+fn identity_digest<S: std::hash::BuildHasher>(
+    expr: &Expr,
+    done: &HashMap<*const ExprNode, TermId, S>,
+) -> Digest {
     let mut hasher = DomainHasher::new(Domain::DeclContent);
     hasher.update(INTERN_TAG);
     hasher.update(&[0]);

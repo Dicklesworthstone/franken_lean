@@ -1586,12 +1586,102 @@ impl Canonical for Expr {
 ///
 /// [`ExprMerkle::record_bytes`] counts each *distinct content* record once, keyed by
 /// its digest, so it too is a function of the terms alone.
+#[derive(Default)]
+struct PtrHasher(u64);
+
+impl std::hash::Hasher for PtrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = u64::try_from(i)
+            .unwrap_or(u64::MAX)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+/// Identity-style hasher for 32-byte BLAKE3 [`crate::domain::Digest`] keys:
+/// the digest bytes are already uniformly distributed cryptographic output.
+#[derive(Default)]
+struct DigestHasher(u64);
+
+impl std::hash::Hasher for DigestHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 8 {
+            self.0 = u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+        } else {
+            for &b in bytes {
+                self.0 = self.0.rotate_left(8) ^ u64::from(b);
+            }
+        }
+    }
+}
+
+type PtrMap<V> =
+    std::collections::HashMap<*const ExprNode, V, std::hash::BuildHasherDefault<PtrHasher>>;
+type DigestSet =
+    std::collections::HashSet<crate::domain::Digest, std::hash::BuildHasherDefault<DigestHasher>>;
+
+fn bvar_digests() -> &'static [(crate::domain::Digest, u64); 64] {
+    static TABLE: std::sync::OnceLock<[(crate::domain::Digest, u64); 64]> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let base = crate::domain::DomainHasher::new(crate::domain::Domain::ExprNode);
+        std::array::from_fn(|idx| {
+            let mut record = CanonWriter::new();
+            record.u8(EXPR_BVAR);
+            record.u32(idx as u32);
+            let mut h = base.clone();
+            h.update(record.stored());
+            (h.finalize(), record.written() as u64)
+        })
+    })
+}
+
+fn prop_sort_digest() -> (crate::domain::Digest, u64) {
+    static ENTRY: std::sync::OnceLock<(crate::domain::Digest, u64)> = std::sync::OnceLock::new();
+    *ENTRY.get_or_init(|| {
+        let base = crate::domain::DomainHasher::new(crate::domain::Domain::ExprNode);
+        let mut record = CanonWriter::new();
+        record.u8(EXPR_SORT);
+        fln_core::level::Level::zero().write_body(&mut record);
+        let mut h = base;
+        h.update(record.stored());
+        (h.finalize(), record.written() as u64)
+    })
+}
+
 pub struct ExprMerkle<'roots> {
-    memo: std::collections::HashMap<*const ExprNode, crate::domain::Digest>,
-    distinct: std::collections::HashSet<crate::domain::Digest>,
+    memo: PtrMap<crate::domain::Digest>,
+    distinct: DigestSet,
+    track_distinct: bool,
     record_bytes: u64,
     hashed_nodes: u64,
     record: CanonWriter,
+    pending: Vec<(&'roots Expr, bool)>,
     base: crate::domain::DomainHasher,
     roots: std::marker::PhantomData<&'roots Expr>,
 }
@@ -1604,12 +1694,24 @@ impl Default for ExprMerkle<'_> {
 
 impl<'roots> ExprMerkle<'roots> {
     pub fn new() -> ExprMerkle<'roots> {
+        Self::with_distinct_tracking(true)
+    }
+
+    /// Construct a Merkle hasher that skips `distinct` record-byte tracking
+    /// when the caller only needs root digests (e.g. `decl_content_digest`).
+    pub fn new_digest_only() -> ExprMerkle<'roots> {
+        Self::with_distinct_tracking(false)
+    }
+
+    fn with_distinct_tracking(track_distinct: bool) -> ExprMerkle<'roots> {
         ExprMerkle {
-            memo: std::collections::HashMap::new(),
-            distinct: std::collections::HashSet::new(),
+            memo: PtrMap::default(),
+            distinct: DigestSet::default(),
+            track_distinct,
             record_bytes: 0,
             hashed_nodes: 0,
             record: CanonWriter::new(),
+            pending: Vec::new(),
             // Derived once: `derive_key` hashes the context string, and a node's own
             // record is usually a single block.
             base: crate::domain::DomainHasher::new(crate::domain::Domain::ExprNode),
@@ -1632,8 +1734,13 @@ impl<'roots> ExprMerkle<'roots> {
     ///
     /// Iterative post-order, so a deep term cannot overflow the call stack.
     pub fn root(&mut self, expr: &'roots Expr) -> crate::domain::Digest {
-        let mut pending: Vec<(&'roots Expr, bool)> = vec![(expr, false)];
-        while let Some((node, expanded)) = pending.pop() {
+        let root_key = std::ptr::from_ref(expr.node());
+        if let Some(&cached) = self.memo.get(&root_key) {
+            return cached;
+        }
+        self.pending.clear();
+        self.pending.push((expr, false));
+        while let Some((node, expanded)) = self.pending.pop() {
             let key = std::ptr::from_ref(node.node());
             if self.memo.contains_key(&key) {
                 continue;
@@ -1643,14 +1750,14 @@ impl<'roots> ExprMerkle<'roots> {
                 self.memo.insert(key, digest);
                 continue;
             }
-            pending.push((node, true));
+            self.pending.push((node, true));
             for child in merkle_children(node).into_iter().flatten() {
                 if !self.memo.contains_key(&std::ptr::from_ref(child.node())) {
-                    pending.push((child, false));
+                    self.pending.push((child, false));
                 }
             }
         }
-        self.memo[&std::ptr::from_ref(expr.node())]
+        self.memo[&root_key]
     }
 
     /// Hash one node whose children are all memoized.
@@ -1658,6 +1765,7 @@ impl<'roots> ExprMerkle<'roots> {
         let ExprMerkle {
             memo,
             distinct,
+            track_distinct,
             record_bytes,
             hashed_nodes,
             record,
@@ -1665,6 +1773,38 @@ impl<'roots> ExprMerkle<'roots> {
             ..
         } = self;
         *hashed_nodes = hashed_nodes.saturating_add(1);
+        match node.node() {
+            ExprNode::BVar { idx } if *idx < 64 => {
+                let (digest, written) = bvar_digests()[*idx as usize];
+                if *track_distinct && distinct.insert(digest) {
+                    *record_bytes = record_bytes.saturating_add(written);
+                }
+                return digest;
+            }
+            ExprNode::Sort { level } if *level == fln_core::level::Level::zero() => {
+                let (digest, written) = prop_sort_digest();
+                if *track_distinct && distinct.insert(digest) {
+                    *record_bytes = record_bytes.saturating_add(written);
+                }
+                return digest;
+            }
+            ExprNode::App { f, a } => {
+                let fd = memo[&std::ptr::from_ref(f.node())];
+                let ad = memo[&std::ptr::from_ref(a.node())];
+                let mut buf = [0u8; 65];
+                buf[0] = EXPR_APP;
+                buf[1..33].copy_from_slice(&fd.0);
+                buf[33..65].copy_from_slice(&ad.0);
+                let mut hasher = base.clone();
+                hasher.update(&buf);
+                let digest = hasher.finalize();
+                if *track_distinct && distinct.insert(digest) {
+                    *record_bytes = record_bytes.saturating_add(65);
+                }
+                return digest;
+            }
+            _ => {}
+        }
         record.clear();
         let child = |e: &Expr| memo[&std::ptr::from_ref(e.node())];
         match node.node() {
@@ -1767,7 +1907,7 @@ impl<'roots> ExprMerkle<'roots> {
         let mut hasher = base.clone();
         hasher.update(record.stored());
         let digest = hasher.finalize();
-        if distinct.insert(digest) {
+        if *track_distinct && distinct.insert(digest) {
             *record_bytes = record_bytes.saturating_add(record.written() as u64);
         }
         digest
