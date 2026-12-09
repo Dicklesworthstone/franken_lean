@@ -2812,8 +2812,9 @@ impl Context {
             ProofGeneralize(
                 tactics::ProofState<'a>,
                 tactics::ProofGoal,
-                Name,
-                Option<Name>,
+                Vec<(Name, Option<Name>)>,
+                Vec<FVarId>,
+                usize,
             ),
             ProofBindingType(
                 tactics::ProofState<'a>,
@@ -4957,13 +4958,24 @@ impl Context {
                                 }
                                 tactics::ProofAction::Generalize {
                                     goal,
-                                    name,
-                                    equality,
-                                    expression,
+                                    arguments,
+                                    hypotheses,
                                 } => {
                                     self.txn.lctx = goal.lctx.clone();
-                                    tasks.push(Task::ProofGeneralize(proof, goal, name, equality));
-                                    tasks.push(Task::Visit(expression, None, true));
+                                    let names = arguments
+                                        .iter()
+                                        .map(|(name, eq, _)| (name.clone(), eq.clone()))
+                                        .collect();
+                                    tasks.push(Task::ProofGeneralize(
+                                        proof,
+                                        goal,
+                                        names,
+                                        hypotheses,
+                                        values.len(),
+                                    ));
+                                    for (_, _, expression) in arguments.into_iter().rev() {
+                                        tasks.push(Task::Visit(expression, None, true));
+                                    }
                                 }
                                 tactics::ProofAction::Rewrite {
                                     goal,
@@ -5097,9 +5109,19 @@ impl Context {
                                 self.split_decision_goal(&mut proof, goal, name, proposition)?;
                                 tasks.push(Task::Proof(proof));
                             }
-                            Task::ProofGeneralize(mut proof, goal, name, equality) => {
-                                let term = values.pop().expect("generalized expression visit");
-                                self.generalize_proof_term(&mut proof, goal, name, equality, term)?;
+                            Task::ProofGeneralize(mut proof, goal, names, hypotheses, start) => {
+                                let terms = values.split_off(start);
+                                assert_eq!(
+                                    names.len(),
+                                    terms.len(),
+                                    "generalized expression visits"
+                                );
+                                let targets = names
+                                    .into_iter()
+                                    .zip(terms)
+                                    .map(|((name, eq), term)| (name, eq, term))
+                                    .collect();
+                                self.generalize_proof_terms(&mut proof, goal, targets, hypotheses)?;
                                 tasks.push(Task::Proof(proof));
                             }
                             Task::ProofBindingType(proof, goal, binding, value) => {

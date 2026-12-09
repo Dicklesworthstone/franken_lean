@@ -798,9 +798,8 @@ pub(super) enum ProofAction<'a> {
     },
     Generalize {
         goal: ProofGoal,
-        name: Name,
-        equality: Option<Name>,
-        expression: &'a Syntax,
+        arguments: Vec<(Name, Option<Name>, &'a Syntax)>,
+        hypotheses: Vec<FVarId>,
     },
     Cases {
         goal: ProofGoal,
@@ -2213,43 +2212,46 @@ impl Context {
         } else if kind == &parser_kind(&["Tactic", "revert"]) {
             self.revert_proof_locals(proof, goal, args)?;
         } else if kind == &parser_kind(&["Tactic", "generalize"]) {
-            // `"generalize " generalizeArg,+ (location)?`: one argument, at the goal.
             let [keyword, arguments, location] = args.as_slice() else {
                 return Err(error(TacticError::MalformedScript));
             };
             expect_atom(keyword, "generalize", "generalize keyword")?;
-            expect_empty_null(location, "goal-only generalize location")?;
-            let [argument] = expect_null_args(arguments, "generalize arguments")? else {
+            let mut parsed = Vec::new();
+            for argument in rcases::separated(arguments, ",")? {
+                self.tick()?;
+                let [
+                    witness,
+                    expression,
+                    equality,
+                    Syntax::Ident { val: name, .. },
+                ] = expect_node(
+                    argument,
+                    &parser_kind(&["Tactic", "generalizeArg"]),
+                    4,
+                    "generalize argument",
+                )?
+                else {
+                    return Err(error(TacticError::MalformedScript));
+                };
+                expect_atom(equality, "=", "generalize equality")?;
+                let equation = match expect_null_args(witness, "generalize witness")? {
+                    [] => None,
+                    [Syntax::Ident { val, .. }, colon] => {
+                        expect_atom(colon, ":", "generalize witness colon")?;
+                        Some(val.clone())
+                    }
+                    _ => return Err(error(TacticError::MalformedScript)),
+                };
+                parsed.push((name.clone(), equation, expression));
+            }
+            if parsed.is_empty() {
                 return Err(error(TacticError::MalformedScript));
-            };
-            let [
-                witness,
-                expression,
-                equality,
-                Syntax::Ident { val: name, .. },
-            ] = expect_node(
-                argument,
-                &parser_kind(&["Tactic", "generalizeArg"]),
-                4,
-                "generalize argument",
-            )?
-            else {
-                return Err(error(TacticError::MalformedScript));
-            };
-            expect_atom(equality, "=", "generalize equality")?;
-            let equality = match expect_null_args(witness, "generalize witness")? {
-                [] => None,
-                [Syntax::Ident { val, .. }, colon] => {
-                    expect_atom(colon, ":", "generalize witness colon")?;
-                    Some(val.clone())
-                }
-                _ => return Err(error(TacticError::MalformedScript)),
-            };
+            }
+            let hypotheses = self.generalization_locations(location)?;
             return Ok(Some(ProofAction::Generalize {
                 goal,
-                name: name.clone(),
-                equality,
-                expression,
+                arguments: parsed,
+                hypotheses,
             }));
         } else if kind == &parser_kind(&["Tactic", "change"]) {
             let [keyword, target, location] = args.as_slice() else {

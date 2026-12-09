@@ -109,6 +109,9 @@ fn generalize_refuses_unproved_or_invalid_generalizations() {
     let options = KVMap::new();
     let root = engine.logical_root(&options);
     for bad in [
+        "theorem bad (F : Nat -> Type) (n : Nat) (v : F n) : v = v := by generalize n = m, v = w at v; rfl",
+        "theorem bad (P : Nat -> Prop) (n : Nat) (h : P n) : P n := by generalize n = m at missing; exact h",
+        "theorem bad (P : Nat -> Nat -> Prop) (a b : Nat) (h : P a b) : P a b := by generalize a = x, b = y; exact h",
         "theorem bad : 0 = 1 := by generalize 0 = x; rfl",
         "theorem bad : 0 = 1 := by generalize h : 0 = x; exact h",
         "theorem bad (P : Nat -> Prop) (n : Nat) (p : P n) : P n := by generalize n = m; exact p",
@@ -130,31 +133,27 @@ fn generalize_refuses_unproved_or_invalid_generalizations() {
     check("theorem t : 3 = 3 := by generalize 3 = x; rfl");
 }
 
-/// `generalize` parses as the pin's `generalizeArg,+ (location)?`. The pin accepts both files;
-/// this elaborator generalizes one argument at the goal, so a location or a second argument is
-/// refused rather than read as one goal-only generalization.
 #[test]
-fn generalize_refuses_locations_and_several_arguments() {
-    let limits = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
-    let engine = Engine::with_source_seed(limits)
-        .unwrap()
-        .into_complete()
-        .unwrap();
-    let options = KVMap::new();
-    for source in [
-        "theorem t (n : Nat) (h0 : n = n) : n = n := by\n  generalize n = m at h0\n  rfl",
-        "theorem t (a b : Nat) : a + b = a + b := by\n  generalize a = x, b = y\n  rfl",
-    ] {
-        let result = engine.check_source_files(
-            &[source.as_bytes()],
-            &options,
-            SourceCheckLimits::new(limits),
-        );
-        assert!(
-            !matches!(result, Ok(fln::Outcome::Complete(_))),
-            "accepted {source}"
-        );
-    }
+fn generalize_multiple_terms_together_in_the_original_context() {
+    check(
+        "theorem t (n : Nat) : n = n := by\n  generalize hn : n = x, hs : Nat.succ n = y\n  have a : n = x := hn\n  have b : Nat.succ n = y := hs\n  rfl",
+    );
+    check(
+        "theorem t (P : Nat -> Type) (n : Nat) (v : P n) : v = v := by\n  generalize n = m, hv : v = w\n  have h : HEq v w := hv\n  rfl",
+    );
+}
+
+#[test]
+fn generalize_locations_restore_selected_hypotheses_and_their_dependents() {
+    check(
+        "theorem t (P : Nat -> Prop) (n : Nat) (h : P n) : P n := by\n  generalize n = m at h\n  exact h",
+    );
+    check(
+        "theorem t (F : Nat -> Type) (n : Nat) (v : F n) (p : v = v) : v = v := by\n  generalize n = m at v\n  exact p",
+    );
+    check(
+        "theorem t (P : Nat -> Nat -> Prop) (a b : Nat) (h : P a b) : P a b := by\n  generalize a = x, b = y at *\n  exact h",
+    );
 }
 
 #[test]
