@@ -2794,11 +2794,17 @@ impl<'a, 'c> Reducer<'a, 'c> {
             return Ok(None);
         }
         let name = name.clone();
-        let rec = WireName::from_parts(vec![
-            NamePart::Text("Nat".into()),
-            NamePart::Text("rec".into()),
-        ]);
-        let Some(entry) = self.context.source.constants().find(&rec) else {
+        static NAT_REC_NAME: std::sync::OnceLock<WireName> = std::sync::OnceLock::new();
+        let rec = NAT_REC_NAME.get_or_init(|| {
+            WireName::from_parts(vec![
+                NamePart::Text("Nat".into()),
+                NamePart::Text("rec".into()),
+            ])
+        });
+        let Some(entry) = self
+            .constant_lookup
+            .find(self.context.source.constants(), rec)
+        else {
             return Ok(None);
         };
         if entry.safety() != crate::environment::ConstantSafety::Safe {
@@ -2934,7 +2940,10 @@ impl<'a, 'c> Reducer<'a, 'c> {
             ExprNode::Constant { name, levels } => (name.clone(), levels.clone()),
             _ => return Ok(None),
         };
-        let Some(inductive_entry) = self.context.source.constants().find(&inductive_name) else {
+        let Some(inductive_entry) = self
+            .constant_lookup
+            .find(self.context.source.constants(), &inductive_name)
+        else {
             return Ok(None);
         };
         let Some(inductive_metadata) = inductive_entry.inductive_metadata() else {
@@ -2943,7 +2952,9 @@ impl<'a, 'c> Reducer<'a, 'c> {
         let Some(constructor_name) = inductive_metadata.constructors().first().cloned() else {
             return Ok(None);
         };
-        let Some(constructor_entry) = self.context.source.constants().find(&constructor_name)
+        let Some(constructor_entry) = self
+            .constant_lookup
+            .find(self.context.source.constants(), &constructor_name)
         else {
             return Ok(None);
         };
@@ -3085,7 +3096,7 @@ impl<'a, 'c> Reducer<'a, 'c> {
     /// building the reduced major spine or instantiating the recursor type's universes.
     /// Returns `false` only when structure-eta is provably inapplicable.
     fn recursor_major_may_be_structure(
-        &self,
+        &mut self,
         recursor_type: &WireExpr,
         major_index: usize,
     ) -> bool {
@@ -3117,7 +3128,10 @@ impl<'a, 'c> Reducer<'a, 'c> {
                     head = *expression;
                 }
                 Some(ExprNode::Constant { name, .. }) => {
-                    let Some(inductive_entry) = self.context.source.constants().find(name) else {
+                    let Some(inductive_entry) = self
+                        .constant_lookup
+                        .find(self.context.source.constants(), name)
+                    else {
                         return false;
                     };
                     let Some(inductive_metadata) = inductive_entry.inductive_metadata() else {
@@ -3221,7 +3235,10 @@ impl<'a, 'c> Reducer<'a, 'c> {
             ExprNode::Constant { name, levels } => (name.clone(), levels.clone()),
             _ => return Ok(None),
         };
-        let Some(inductive_entry) = self.context.source.constants().find(&inductive_name) else {
+        let Some(inductive_entry) = self
+            .constant_lookup
+            .find_cloned(self.context.source.constants(), &inductive_name)
+        else {
             return Ok(None);
         };
         let Some(inductive_metadata) = inductive_entry.inductive_metadata() else {
@@ -3237,7 +3254,9 @@ impl<'a, 'c> Reducer<'a, 'c> {
         let Some(constructor_name) = inductive_metadata.constructors().first().cloned() else {
             return Ok(None);
         };
-        let Some(constructor_entry) = self.context.source.constants().find(&constructor_name)
+        let Some(constructor_entry) = self
+            .constant_lookup
+            .find(self.context.source.constants(), &constructor_name)
         else {
             return Ok(None);
         };

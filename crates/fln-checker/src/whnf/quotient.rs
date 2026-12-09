@@ -36,7 +36,10 @@ impl Reducer<'_, '_> {
         {
             return Ok(None);
         }
-        let Some(entry) = self.context.source.constants().find(name) else {
+        let Some(entry) = self
+            .constant_lookup
+            .find(self.context.source.constants(), name)
+        else {
             return Ok(None);
         };
         let (major, arity) = match entry.quotient_kind() {
@@ -48,23 +51,33 @@ impl Reducer<'_, '_> {
             return Ok(None);
         }
         // Require the registered quartet, not just the spelling of a constant.
-        for (suffix, kind, arity) in [
-            (None, QuotientKind::Type, 1),
-            (Some("mk"), QuotientKind::Constructor, 1),
-            (Some("lift"), QuotientKind::Lift, 2),
-            (Some("ind"), QuotientKind::Induction, 1),
-        ] {
+        static QUOT_QUARTET: std::sync::OnceLock<[(WireName, QuotientKind, usize); 4]> =
+            std::sync::OnceLock::new();
+        let quartet = QUOT_QUARTET.get_or_init(|| {
+            let mk = |suffix: Option<&str>| {
+                let mut parts = vec![NamePart::Text("Quot".to_owned())];
+                if let Some(s) = suffix {
+                    parts.push(NamePart::Text(s.to_owned()));
+                }
+                WireName::from_parts(parts)
+            };
+            [
+                (mk(None), QuotientKind::Type, 1),
+                (mk(Some("mk")), QuotientKind::Constructor, 1),
+                (mk(Some("lift")), QuotientKind::Lift, 2),
+                (mk(Some("ind")), QuotientKind::Induction, 1),
+            ]
+        });
+        for (qname, kind, arity) in quartet {
             self.control.step(current.root.index(), self.cancelled)?;
-            let mut parts = vec![NamePart::Text("Quot".to_owned())];
-            if let Some(suffix) = suffix {
-                parts.push(NamePart::Text(suffix.to_owned()));
-            }
-            let name = WireName::from_parts(parts);
-            let Some(entry) = self.context.source.constants().find(&name) else {
+            let Some(entry) = self
+                .constant_lookup
+                .find(self.context.source.constants(), qname)
+            else {
                 return Ok(None);
             };
-            if entry.quotient_kind() != Some(kind)
-                || entry.level_parameters().len() != arity
+            if entry.quotient_kind() != Some(*kind)
+                || entry.level_parameters().len() != *arity
                 || entry.safety() != ConstantSafety::Safe
             {
                 return Ok(None);

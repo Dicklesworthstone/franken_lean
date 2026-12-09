@@ -43,12 +43,60 @@
 //! would be the same DAG-bomb exposure the expanded-weight budget exists to refuse.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::hash::{BuildHasher, Hasher};
 
 use fln_core::diag::{ResourceReason, StructuralUnit};
 use fln_core::expr::{BinderInfo, Expr, ExprNode};
 use fln_core::outcome::{BoundedText, Inconclusive, InconclusiveCause, Outcome, ResourceUsage};
 use fln_hash::canon::{CanonWriter, Canonical};
 use fln_hash::domain::{Digest, Domain, DomainHasher};
+
+/// Fast non-cryptographic pointer hasher for ephemeral per-traversal DAG maps.
+/// Never escapes a single traversal and never influences canonical output order.
+#[derive(Default, Clone, Copy)]
+struct PtrBuildHasher;
+
+struct PtrHasher(u64);
+
+impl BuildHasher for PtrBuildHasher {
+    type Hasher = PtrHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> PtrHasher {
+        PtrHasher(0)
+    }
+}
+
+impl Hasher for PtrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let word = u64::from_ne_bytes(*chunk);
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+        for &b in remainder {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        // Shift out 3 alignment bits so low bits carry full pointer entropy.
+        let v = (i as u64).rotate_right(3);
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(K);
+    }
+}
 
 /// Domain-separation tag. Versioned: a change to what the digest strips or keeps is a
 /// new tag, never a redefinition of this one, because caches keyed on it would
@@ -117,20 +165,26 @@ fn children<'a>(node: &'a ExprNode, out: &mut Vec<&'a Expr>) {
 /// Total: the traversal is iterative, so depth is bounded by the heap rather than the
 /// stack, and every node shape is handled explicitly.
 pub fn alpha_canonical_digest(root: &Expr) -> Digest {
-    // Post-order over distinct nodes, iteratively.
+    // Post-order over distinct nodes, iteratively, assigning each node a dense
+    // post-order index so phase 2 writes directly to a flat Vec<Digest>.
     enum Step<'a> {
         Enter(&'a Expr),
         Exit(&'a Expr),
     }
+    const UNASSIGNED: usize = usize::MAX;
     let mut order: Vec<&Expr> = Vec::new();
-    let mut seen: HashMap<*const ExprNode, ()> = HashMap::new();
+    let mut node_ids: HashMap<*const ExprNode, usize, PtrBuildHasher> =
+        HashMap::with_hasher(PtrBuildHasher);
     let mut stack = vec![Step::Enter(root)];
     let mut kids: Vec<&Expr> = Vec::new();
     while let Some(step) = stack.pop() {
         match step {
             Step::Enter(expr) => {
-                if seen.insert(node_key(expr), ()).is_some() {
-                    continue;
+                match node_ids.entry(node_key(expr)) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(UNASSIGNED);
+                    }
+                    Entry::Occupied(_) => continue,
                 }
                 stack.push(Step::Exit(expr));
                 kids.clear();
@@ -139,79 +193,99 @@ pub fn alpha_canonical_digest(root: &Expr) -> Digest {
                     stack.push(Step::Enter(child));
                 }
             }
-            Step::Exit(expr) => order.push(expr),
+            Step::Exit(expr) => {
+                let idx = order.len();
+                node_ids.insert(node_key(expr), idx);
+                order.push(expr);
+            }
         }
     }
 
-    let mut digests: HashMap<*const ExprNode, Digest> = HashMap::with_capacity(order.len());
+    let mut digests: Vec<Digest> = Vec::with_capacity(order.len());
     for expr in &order {
         let mut hasher = DomainHasher::new(Domain::DeclContent);
         hasher.update(ALPHA_DIGEST_TAG);
         hasher.update(&[0]);
         let node = expr.node();
-        let mut payload = CanonWriter::new();
-        let kind = match node {
-            // Leaves carry no binder, so their frozen registered encoding is exactly
-            // right and there is no second encoder to drift from it.
-            ExprNode::BVar { .. }
-            | ExprNode::FVar { .. }
-            | ExprNode::MVar { .. }
-            | ExprNode::Sort { .. }
-            | ExprNode::Const { .. }
-            | ExprNode::Lit { .. } => {
-                payload.bytes(&expr.to_canonical_bytes());
-                KIND_LEAF
+        match node {
+            ExprNode::App { .. } => {
+                hasher.update(&[KIND_APP]);
+                hasher.update(&0_u64.to_le_bytes());
             }
-            ExprNode::App { .. } => KIND_APP,
             // The binder NAME is deliberately absent; binder_info is not, because a
             // change of implicitness is a different term, not a renaming.
             ExprNode::Lam { binder_info, .. } => {
-                payload.u8(binder_info_tag(*binder_info));
-                KIND_LAM
+                hasher.update(&[KIND_LAM]);
+                hasher.update(&1_u64.to_le_bytes());
+                hasher.update(&[binder_info_tag(*binder_info)]);
             }
             ExprNode::ForallE { binder_info, .. } => {
-                payload.u8(binder_info_tag(*binder_info));
-                KIND_FORALL
+                hasher.update(&[KIND_FORALL]);
+                hasher.update(&1_u64.to_le_bytes());
+                hasher.update(&[binder_info_tag(*binder_info)]);
             }
             // `decl_name` is a bound name and is stripped; `non_dep` is not.
             ExprNode::LetE { non_dep, .. } => {
-                payload.bool(*non_dep);
-                KIND_LET
+                hasher.update(&[KIND_LET]);
+                hasher.update(&1_u64.to_le_bytes());
+                hasher.update(&[u8::from(*non_dep)]);
             }
-            // Metadata is metaprogram-visible: every key and value stays.
-            ExprNode::MData { data, .. } => {
-                data.write_body(&mut payload);
-                KIND_MDATA
+            _ => {
+                let mut payload = CanonWriter::new();
+                let kind = match node {
+                    // Leaves carry no binder, so their frozen registered encoding is exactly
+                    // right and there is no second encoder to drift from it.
+                    ExprNode::BVar { .. }
+                    | ExprNode::FVar { .. }
+                    | ExprNode::MVar { .. }
+                    | ExprNode::Sort { .. }
+                    | ExprNode::Const { .. }
+                    | ExprNode::Lit { .. } => {
+                        payload.bytes(&expr.to_canonical_bytes());
+                        KIND_LEAF
+                    }
+                    // Metadata is metaprogram-visible: every key and value stays.
+                    ExprNode::MData { data, .. } => {
+                        data.write_body(&mut payload);
+                        KIND_MDATA
+                    }
+                    ExprNode::Proj {
+                        struct_name, idx, ..
+                    } => {
+                        struct_name.write_body(&mut payload);
+                        payload.u64(*idx);
+                        KIND_PROJ
+                    }
+                    ExprNode::App { .. }
+                    | ExprNode::Lam { .. }
+                    | ExprNode::ForallE { .. }
+                    | ExprNode::LetE { .. } => unreachable!("handled inline above"),
+                };
+                let payload = payload.into_bytes();
+                hasher.update(&[kind]);
+                hasher.update(&(payload.len() as u64).to_le_bytes());
+                hasher.update(&payload);
             }
-            ExprNode::Proj {
-                struct_name, idx, ..
-            } => {
-                struct_name.write_body(&mut payload);
-                payload.u64(*idx);
-                KIND_PROJ
-            }
-        };
-        let payload = payload.into_bytes();
-        hasher.update(&[kind]);
-        hasher.update(&(payload.len() as u64).to_le_bytes());
-        hasher.update(&payload);
+        }
 
         kids.clear();
         children(node, &mut kids);
         hasher.update(&(kids.len() as u64).to_le_bytes());
         for child in &kids {
-            let child_digest = digests
+            let child_digest = node_ids
                 .get(&node_key(child))
+                .and_then(|&idx| digests.get(idx))
                 .copied()
                 // Post-order guarantees this is populated.
                 .unwrap_or(Digest([0; 32]));
             hasher.update(&child_digest.0);
         }
-        digests.insert(node_key(expr), hasher.finalize());
+        digests.push(hasher.finalize());
     }
 
-    digests
+    node_ids
         .get(&node_key(root))
+        .and_then(|&idx| digests.get(idx))
         .copied()
         .unwrap_or(Digest([0; 32]))
 }
@@ -312,10 +386,12 @@ fn exhausted(unit: StructuralUnit, allowed: u64, observed: u64) -> Inconclusive 
 /// budget binds. It never rejects — a term over budget is not a term judged
 /// ill-formed — and the outcome's own `cache_admission` refuses to memoize it.
 pub fn expanded_weight(root: &Expr, budget: &WeightBudget) -> Outcome<WeightReport> {
-    // Phase 1: collect distinct nodes in post-order, iteratively. An explicit stack is
-    // what makes a deep term a measurement rather than a stack overflow.
-    let mut order: Vec<*const ExprNode> = Vec::new();
-    let mut seen: HashMap<*const ExprNode, ()> = HashMap::new();
+    // Phase 1: collect distinct nodes in post-order, iteratively, assigning a
+    // dense index so phase 2 stores weights and depths in flat vectors with a
+    // single non-cryptographic pointer map lookup per child edge.
+    const UNASSIGNED: usize = usize::MAX;
+    let mut node_ids: HashMap<*const ExprNode, usize, PtrBuildHasher> =
+        HashMap::with_hasher(PtrBuildHasher);
     let mut nodes: Vec<&Expr> = Vec::new();
     let mut edges: u64 = 0;
 
@@ -329,14 +405,17 @@ pub fn expanded_weight(root: &Expr, budget: &WeightBudget) -> Outcome<WeightRepo
         match step {
             Step::Enter(expr) => {
                 let key = node_key(expr);
-                if seen.insert(key, ()).is_some() {
-                    continue;
+                match node_ids.entry(key) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(UNASSIGNED);
+                    }
+                    Entry::Occupied(_) => continue,
                 }
-                if u64::try_from(seen.len()).unwrap_or(u64::MAX) > budget.max_distinct_nodes {
+                if u64::try_from(node_ids.len()).unwrap_or(u64::MAX) > budget.max_distinct_nodes {
                     return Outcome::Inconclusive(exhausted(
                         StructuralUnit::ProducedNodes,
                         budget.max_distinct_nodes,
-                        u64::try_from(seen.len()).unwrap_or(u64::MAX),
+                        u64::try_from(node_ids.len()).unwrap_or(u64::MAX),
                     ));
                 }
                 stack.push(Step::Exit(expr));
@@ -347,7 +426,8 @@ pub fn expanded_weight(root: &Expr, budget: &WeightBudget) -> Outcome<WeightRepo
                 }
             }
             Step::Exit(expr) => {
-                order.push(node_key(expr));
+                let idx = nodes.len();
+                node_ids.insert(node_key(expr), idx);
                 nodes.push(expr);
             }
         }
@@ -361,11 +441,11 @@ pub fn expanded_weight(root: &Expr, budget: &WeightBudget) -> Outcome<WeightRepo
     // (e.g. `cbv` proofs whose denoted tree exceeds 2^64) are not falsely refused.
     let unbounded_weight = budget.max_expanded_weight == u64::MAX;
     let allowed = u128::from(budget.max_expanded_weight);
-    let mut weights: HashMap<*const ExprNode, u128> = HashMap::with_capacity(order.len());
+    let mut weights: Vec<u128> = Vec::with_capacity(nodes.len());
     // Depth folds beside the weight, over the same post-order, so it costs one `u64` per
     // distinct node and no second traversal. `max` where the weight uses `+`: a node's
     // depth is one more than its DEEPEST child, not the sum of its children.
-    let mut depths: HashMap<*const ExprNode, u64> = HashMap::with_capacity(order.len());
+    let mut depths: Vec<u64> = Vec::with_capacity(nodes.len());
     for expr in &nodes {
         kids.clear();
         children(expr.node(), &mut kids);
@@ -373,8 +453,11 @@ pub fn expanded_weight(root: &Expr, budget: &WeightBudget) -> Outcome<WeightRepo
         let mut deepest_child: u64 = 0;
         for child in &kids {
             edges = edges.saturating_add(1);
-            deepest_child = deepest_child.max(depths.get(&node_key(child)).copied().unwrap_or(1));
-            let child_weight = weights.get(&node_key(child)).copied().unwrap_or(1);
+            let (child_weight, child_depth) = node_ids
+                .get(&node_key(child))
+                .and_then(|&idx| Some((*weights.get(idx)?, *depths.get(idx)?)))
+                .unwrap_or((1, 1));
+            deepest_child = deepest_child.max(child_depth);
             if unbounded_weight {
                 weight = weight.saturating_add(child_weight);
             } else {
@@ -397,19 +480,26 @@ pub fn expanded_weight(root: &Expr, budget: &WeightBudget) -> Outcome<WeightRepo
                 u64::try_from(weight).unwrap_or(u64::MAX),
             ));
         }
-        weights.insert(node_key(expr), weight);
+        weights.push(weight);
         // Saturating rather than checked, and that is not a shortcut: a path in a DAG
         // cannot revisit a node, so depth is bounded by `distinct_nodes`, which is itself
         // already refused above `budget.max_distinct_nodes`. The saturation is
         // unreachable; it is here so the arithmetic is total on its face.
-        depths.insert(node_key(expr), deepest_child.saturating_add(1));
+        depths.push(deepest_child.saturating_add(1));
     }
 
+    let root_idx = node_ids.get(&node_key(root)).copied();
     Outcome::Complete(WeightReport {
-        expanded_weight: weights.get(&node_key(root)).copied().unwrap_or(1),
-        distinct_nodes: u64::try_from(order.len()).unwrap_or(u64::MAX),
+        expanded_weight: root_idx
+            .and_then(|idx| weights.get(idx))
+            .copied()
+            .unwrap_or(1),
+        distinct_nodes: u64::try_from(nodes.len()).unwrap_or(u64::MAX),
         edges,
-        max_logical_depth: depths.get(&node_key(root)).copied().unwrap_or(1),
+        max_logical_depth: root_idx
+            .and_then(|idx| depths.get(idx))
+            .copied()
+            .unwrap_or(1),
     })
 }
 

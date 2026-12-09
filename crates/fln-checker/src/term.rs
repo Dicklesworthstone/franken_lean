@@ -621,20 +621,17 @@ enum FreeAction {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Frame {
-    Apply,
-    Node { input: ArenaSlot, id: ExprId },
-}
-
-#[derive(Debug, Clone, Copy)]
 enum Task {
     Visit {
         input: ArenaSlot,
         id: ExprId,
         mode: Mode,
     },
-    Build(Frame),
-    /// The visit keyed here has just left its one result on the value stack.
+    /// Build an `Apply` node from the top two values and record under `VisitKey`.
+    BuildApply(VisitKey),
+    /// Build a non-`Apply` interior node (`key.0`, `key.1`) and record under `VisitKey`.
+    BuildNode(VisitKey),
+    /// The redirected replacement visit keyed here has just left its result on the value stack.
     Record(VisitKey),
 }
 
@@ -1175,6 +1172,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
         }
     }
 
+    #[inline]
     fn canonical_mode(&self, input: ArenaSlot, id: ExprId, mode: Mode) -> Mode {
         match mode {
             Mode::Copy | Mode::Raise { amount: 0, .. } => return Mode::Copy,
@@ -1359,15 +1357,15 @@ impl<'a, 'c> Transformer<'a, 'c> {
         Ok(id)
     }
 
-    fn emit(&mut self, node: ExprNode, at: usize) -> Result<(), Halt> {
+    fn emit(&mut self, node: ExprNode, at: usize) -> Result<ExprId, Halt> {
         self.control.output(expression_owned_units(&node), at)?;
         self.retain_reserved(node, at)
     }
 
-    fn retain_reserved(&mut self, node: ExprNode, at: usize) -> Result<(), Halt> {
+    fn retain_reserved(&mut self, node: ExprNode, at: usize) -> Result<ExprId, Halt> {
         let id = self.push_reserved(node, at)?;
         self.values.push(id);
-        Ok(())
+        Ok(id)
     }
 
     fn mapped_level(&mut self, input: ArenaSlot, id: LevelId) -> Result<LevelId, Halt> {
@@ -1610,20 +1608,27 @@ impl<'a, 'c> Transformer<'a, 'c> {
         Ok(observed as u32)
     }
 
-    fn visit_bound(&mut self, index: u32, mode: Mode, at: usize) -> Result<(), Halt> {
+    fn visit_bound(
+        &mut self,
+        key: VisitKey,
+        index: u32,
+        mode: Mode,
+        at: usize,
+    ) -> Result<Option<ExprId>, Halt> {
         match mode {
-            Mode::Copy => self.emit(ExprNode::Bound { index }, at),
+            Mode::Copy => self.emit(ExprNode::Bound { index }, at).map(Some),
             Mode::Raise { amount, cutoff } => {
                 let index = Self::raised(index, amount, cutoff, at, &self.control)?;
-                self.emit(ExprNode::Bound { index }, at)
+                self.emit(ExprNode::Bound { index }, at).map(Some)
             }
             Mode::Rewrite { scope } => match self.operation {
-                Operation::Raise => self.emit(ExprNode::Bound { index }, at),
+                Operation::Raise => self.emit(ExprNode::Bound { index }, at).map(Some),
                 Operation::Bound { target } => {
                     let sought = u64::from(target).saturating_add(scope);
                     match u64::from(index).cmp(&sought) {
                         std::cmp::Ordering::Equal => {
                             let (slot, root) = self.replacement_target()?;
+                            self.tasks.push(Task::Record(key));
                             self.tasks.push(Task::Visit {
                                 input: slot,
                                 id: root,
@@ -1632,26 +1637,28 @@ impl<'a, 'c> Transformer<'a, 'c> {
                                     cutoff: 0,
                                 },
                             });
-                            Ok(())
+                            Ok(None)
                         }
-                        std::cmp::Ordering::Greater => {
-                            self.emit(ExprNode::Bound { index: index - 1 }, at)
+                        std::cmp::Ordering::Greater => self
+                            .emit(ExprNode::Bound { index: index - 1 }, at)
+                            .map(Some),
+                        std::cmp::Ordering::Less => {
+                            self.emit(ExprNode::Bound { index }, at).map(Some)
                         }
-                        std::cmp::Ordering::Less => self.emit(ExprNode::Bound { index }, at),
                     }
                 }
                 Operation::Close { .. } => {
                     let index = Self::raised(index, 1, scope, at, &self.control)?;
-                    self.emit(ExprNode::Bound { index }, at)
+                    self.emit(ExprNode::Bound { index }, at).map(Some)
                 }
                 Operation::CloseMany { binder_count, .. } => {
                     let index =
                         Self::raised(index, u64::from(binder_count), scope, at, &self.control)?;
-                    self.emit(ExprNode::Bound { index }, at)
+                    self.emit(ExprNode::Bound { index }, at).map(Some)
                 }
                 Operation::OpenMany { names } => {
                     let Some(external) = u64::from(index).checked_sub(scope) else {
-                        return self.emit(ExprNode::Bound { index }, at);
+                        return self.emit(ExprNode::Bound { index }, at).map(Some);
                     };
                     let count = usize_units(names.len());
                     if external < count {
@@ -1661,7 +1668,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
                         let ordinal = names.len() - 1 - external as usize;
                         if let Some(Some(done)) = self.opened_names.get(ordinal).copied() {
                             self.values.push(done);
-                            return Ok(());
+                            return Ok(Some(done));
                         }
                         let name = names[ordinal];
                         self.control
@@ -1672,7 +1679,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
                         }
                         self.opened_names[ordinal] = Some(done);
                         self.values.push(done);
-                        Ok(())
+                        Ok(Some(done))
                     } else {
                         // Every consumed position counts, even when no node
                         // referenced its local. The surviving index is still
@@ -1683,6 +1690,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
                             },
                             at,
                         )
+                        .map(Some)
                     }
                 }
                 Operation::SubstituteMany {
@@ -1691,7 +1699,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
                     forbid_loose,
                 } => {
                     let Some(external) = u64::from(index).checked_sub(scope) else {
-                        return self.emit(ExprNode::Bound { index }, at);
+                        return self.emit(ExprNode::Bound { index }, at).map(Some);
                     };
                     let count = usize_units(replacements.len());
                     if external < count {
@@ -1705,12 +1713,13 @@ impl<'a, 'c> Transformer<'a, 'c> {
                                 cutoff: 0,
                             }
                         };
+                        self.tasks.push(Task::Record(key));
                         self.tasks.push(Task::Visit {
                             input: slot,
                             id: root,
                             mode,
                         });
-                        Ok(())
+                        Ok(None)
                     } else if forbid_loose {
                         let external_bound_span =
                             u32::try_from(external.saturating_add(1)).unwrap_or(u32::MAX);
@@ -1724,9 +1733,10 @@ impl<'a, 'c> Transformer<'a, 'c> {
                             },
                             at,
                         )
+                        .map(Some)
                     }
                 }
-                Operation::Free { .. } => self.emit(ExprNode::Bound { index }, at),
+                Operation::Free { .. } => self.emit(ExprNode::Bound { index }, at).map(Some),
             },
         }
     }
@@ -1750,13 +1760,14 @@ impl<'a, 'c> Transformer<'a, 'c> {
         }
     }
 
-    fn visit(&mut self, input: ArenaSlot, id: ExprId, mode: Mode) -> Result<(), Halt> {
+    fn visit(&mut self, key: VisitKey) -> Result<Option<ExprId>, Halt> {
+        let (input, id, mode) = key;
         self.control.step(id.index())?;
         let node = self.expression(input, id)?;
         Self::validate_expression(input, id, node)?;
         match node {
             ExprNode::Bound { index } => {
-                return self.visit_bound(*index, mode, id.index());
+                return self.visit_bound(key, *index, mode, id.index());
             }
             ExprNode::Free { name } => {
                 let action = match mode {
@@ -1793,6 +1804,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
                         let output_units = expression_owned_units(node);
                         self.control.output(output_units, id.index())?;
                         self.retain_reserved(ExprNode::Free { name: name.clone() }, id.index())
+                            .map(Some)
                     }
                     FreeAction::Close { index } => {
                         if index > u64::from(MAX_BVAR_INDEX) {
@@ -1804,9 +1816,11 @@ impl<'a, 'c> Transformer<'a, 'c> {
                             },
                             id.index(),
                         )
+                        .map(Some)
                     }
                     FreeAction::Replace { scope } => {
                         let (slot, root) = self.replacement_target()?;
+                        self.tasks.push(Task::Record(key));
                         self.tasks.push(Task::Visit {
                             input: slot,
                             id: root,
@@ -1815,7 +1829,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
                                 cutoff: 0,
                             },
                         });
-                        Ok(())
+                        Ok(None)
                     }
                 };
             }
@@ -1830,7 +1844,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
             }
             ExprNode::Apply { function, argument } => {
                 let (function, argument) = (*function, *argument);
-                self.tasks.push(Task::Build(Frame::Apply));
+                self.tasks.push(Task::BuildApply(key));
                 self.tasks.push(Task::Visit {
                     input,
                     id: argument,
@@ -1841,11 +1855,12 @@ impl<'a, 'c> Transformer<'a, 'c> {
                     id: function,
                     mode,
                 });
-                Ok(())
+                Ok(None)
             }
             ExprNode::Sort { level } => {
                 let level = self.mapped_level(input, *level)?;
                 self.retain_reserved(ExprNode::Sort { level }, id.index())
+                    .map(Some)
             }
             ExprNode::Constant { name, levels } => {
                 let name = name.clone();
@@ -1860,10 +1875,12 @@ impl<'a, 'c> Transformer<'a, 'c> {
                     },
                     id.index(),
                 )
+                .map(Some)
             }
             ExprNode::Meta { name } => {
                 let name = name.clone();
                 self.retain_reserved(ExprNode::Meta { name }, id.index())
+                    .map(Some)
             }
             ExprNode::Lambda {
                 binder_type, body, ..
@@ -1873,7 +1890,7 @@ impl<'a, 'c> Transformer<'a, 'c> {
             } => {
                 let (binder_type, body) = (*binder_type, *body);
                 let (ordinary, body_mode) = Self::child_modes(mode);
-                self.tasks.push(Task::Build(Frame::Node { input, id }));
+                self.tasks.push(Task::BuildNode(key));
                 self.tasks.push(Task::Visit {
                     input,
                     id: body,
@@ -1884,14 +1901,14 @@ impl<'a, 'c> Transformer<'a, 'c> {
                     id: binder_type,
                     mode: ordinary,
                 });
-                Ok(())
+                Ok(None)
             }
             ExprNode::Let {
                 type_, value, body, ..
             } => {
                 let (type_, value, body) = (*type_, *value, *body);
                 let (ordinary, body_mode) = Self::child_modes(mode);
-                self.tasks.push(Task::Build(Frame::Node { input, id }));
+                self.tasks.push(Task::BuildNode(key));
                 self.tasks.push(Task::Visit {
                     input,
                     id: body,
@@ -1907,25 +1924,27 @@ impl<'a, 'c> Transformer<'a, 'c> {
                     id: type_,
                     mode: ordinary,
                 });
-                Ok(())
+                Ok(None)
             }
             ExprNode::NatLiteral { limbs_le } => {
                 let limbs_le = limbs_le.clone();
                 self.retain_reserved(ExprNode::NatLiteral { limbs_le }, id.index())
+                    .map(Some)
             }
             ExprNode::StringLiteral(text) => {
                 let text = text.clone();
                 self.retain_reserved(ExprNode::StringLiteral(text), id.index())
+                    .map(Some)
             }
             ExprNode::Metadata { expression, .. } | ExprNode::Projection { expression, .. } => {
                 let expression = *expression;
-                self.tasks.push(Task::Build(Frame::Node { input, id }));
+                self.tasks.push(Task::BuildNode(key));
                 self.tasks.push(Task::Visit {
                     input,
                     id: expression,
                     mode,
                 });
-                Ok(())
+                Ok(None)
             }
         }
     }
@@ -1936,90 +1955,116 @@ impl<'a, 'c> Transformer<'a, 'c> {
             .ok_or(Halt::Fault(TermFault::ValueStack { entries: 0 }))
     }
 
-    fn build(&mut self, frame: Frame) -> Result<(), Halt> {
-        let node = match frame {
-            Frame::Apply => {
-                let argument = self.pop_value()?;
-                let function = self.pop_value()?;
-                ExprNode::Apply { function, argument }
+    #[inline]
+    fn record(&mut self, key: VisitKey, done: ExprId) -> Result<(), Halt> {
+        self.memo.insert(key, done);
+        if key.2 != Mode::Copy {
+            self.remember_scope(key.0, key.1)?;
+            if self.canonical_mode(key.0, key.1, key.2) == Mode::Copy {
+                self.memo.insert((key.0, key.1, Mode::Copy), done);
             }
-            Frame::Node { input, id } => match self.expression(input, id)? {
+        } else if self.closed_origins.is_some() && key.0 == ArenaSlot::SUBJECT {
+            self.remember_scope(key.0, key.1)?;
+        }
+        if key.0 == ArenaSlot::SUBJECT
+            && self.closed_origins.is_some()
+            && self.subject_is_closed(key.1)
+            && let Some(origins) = self.closed_origins.as_mut()
+        {
+            if origins.len() <= done.index() {
+                origins.resize(done.index() + 1, None);
+            }
+            if origins[done.index()].is_none() {
+                origins[done.index()] = Some(key.1);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn subject_is_closed(&self, id: ExprId) -> bool {
+        self.scopes
+            .as_ref()
+            .and_then(|memo| memo.get(ArenaSlot::SUBJECT, id))
+            .is_some_and(|scope| scope.external == 0)
+    }
+
+    fn build_node(&mut self, input: ArenaSlot, id: ExprId) -> Result<ExprId, Halt> {
+        let node = match self.expression(input, id)? {
+            ExprNode::Lambda {
+                binder_name, style, ..
+            } => {
+                let (binder_name, style) = (binder_name.clone(), *style);
+                let body = self.pop_value()?;
+                let binder_type = self.pop_value()?;
                 ExprNode::Lambda {
-                    binder_name, style, ..
-                } => {
-                    let (binder_name, style) = (binder_name.clone(), *style);
-                    let body = self.pop_value()?;
-                    let binder_type = self.pop_value()?;
-                    ExprNode::Lambda {
-                        binder_name,
-                        binder_type,
-                        body,
-                        style,
-                    }
+                    binder_name,
+                    binder_type,
+                    body,
+                    style,
                 }
+            }
+            ExprNode::Forall {
+                binder_name, style, ..
+            } => {
+                let (binder_name, style) = (binder_name.clone(), *style);
+                let body = self.pop_value()?;
+                let binder_type = self.pop_value()?;
                 ExprNode::Forall {
-                    binder_name, style, ..
-                } => {
-                    let (binder_name, style) = (binder_name.clone(), *style);
-                    let body = self.pop_value()?;
-                    let binder_type = self.pop_value()?;
-                    ExprNode::Forall {
-                        binder_name,
-                        binder_type,
-                        body,
-                        style,
-                    }
+                    binder_name,
+                    binder_type,
+                    body,
+                    style,
                 }
+            }
+            ExprNode::Let {
+                declaration_name,
+                non_dependent,
+                ..
+            } => {
+                let (declaration_name, non_dependent) = (declaration_name.clone(), *non_dependent);
+                let body = self.pop_value()?;
+                let value = self.pop_value()?;
+                let type_ = self.pop_value()?;
                 ExprNode::Let {
                     declaration_name,
+                    type_,
+                    value,
+                    body,
                     non_dependent,
-                    ..
-                } => {
-                    let (declaration_name, non_dependent) =
-                        (declaration_name.clone(), *non_dependent);
-                    let body = self.pop_value()?;
-                    let value = self.pop_value()?;
-                    let type_ = self.pop_value()?;
-                    ExprNode::Let {
-                        declaration_name,
-                        type_,
-                        value,
-                        body,
-                        non_dependent,
-                    }
                 }
-                ExprNode::Metadata { entries, .. } => {
-                    let entries = entries.clone();
-                    let expression = self.pop_value()?;
-                    ExprNode::Metadata {
-                        entries,
-                        expression,
-                    }
+            }
+            ExprNode::Metadata { entries, .. } => {
+                let entries = entries.clone();
+                let expression = self.pop_value()?;
+                ExprNode::Metadata {
+                    entries,
+                    expression,
                 }
+            }
+            ExprNode::Projection {
+                structure_name,
+                index,
+                ..
+            } => {
+                let (structure_name, index) = (structure_name.clone(), *index);
+                let expression = self.pop_value()?;
                 ExprNode::Projection {
                     structure_name,
                     index,
-                    ..
-                } => {
-                    let (structure_name, index) = (structure_name.clone(), *index);
-                    let expression = self.pop_value()?;
-                    ExprNode::Projection {
-                        structure_name,
-                        index,
-                        expression,
-                    }
+                    expression,
                 }
-                _ => {
-                    return Err(Halt::Fault(TermFault::MissingExpression {
-                        input: input.to_term_input(),
-                        index: id.index(),
-                    }));
-                }
-            },
+            }
+            _ => {
+                return Err(Halt::Fault(TermFault::MissingExpression {
+                    input: input.to_term_input(),
+                    index: id.index(),
+                }));
+            }
         };
-        let id = self.push_reserved(node, self.nodes.len())?;
-        self.values.push(id);
-        Ok(())
+        let done = self.push_reserved(node, self.nodes.len())?;
+        self.values.push(done);
+        Ok(done)
     }
 
     fn run(mut self, root_mode: Mode) -> Result<(WireExpr, Option<ClosedOrigins>), Halt> {
@@ -2031,44 +2076,38 @@ impl<'a, 'c> Transformer<'a, 'c> {
         while let Some(task) = self.tasks.pop() {
             match task {
                 Task::Visit { input, id, mode } => {
-                    let mode = self.canonical_mode(input, id, mode);
-                    if let Some(done) = self.memo.get(&(input, id, mode)) {
+                    let mode = if mode == Mode::Copy {
+                        Mode::Copy
+                    } else {
+                        self.canonical_mode(input, id, mode)
+                    };
+                    let key = (input, id, mode);
+                    if let Some(done) = self.memo.get(&key) {
                         self.values.push(done);
                         continue;
                     }
-                    self.tasks.push(Task::Record((input, id, mode)));
-                    self.visit(input, id, mode)?;
+                    if let Some(done) = self.visit(key)? {
+                        self.record(key, done)?;
+                    }
                 }
-                Task::Build(frame) => self.build(frame)?,
+                Task::BuildApply(key) => {
+                    let argument = self.pop_value()?;
+                    let function = self.pop_value()?;
+                    let done = self
+                        .push_reserved(ExprNode::Apply { function, argument }, self.nodes.len())?;
+                    self.values.push(done);
+                    self.record(key, done)?;
+                }
+                Task::BuildNode(key) => {
+                    let done = self.build_node(key.0, key.1)?;
+                    self.record(key, done)?;
+                }
                 Task::Record(key) => {
                     let done = *self
                         .values
                         .last()
                         .ok_or(Halt::Fault(TermFault::ValueStack { entries: 0 }))?;
-                    self.memo.insert(key, done);
-                    if key.2 != Mode::Copy {
-                        self.remember_scope(key.0, key.1)?;
-                        if self.canonical_mode(key.0, key.1, key.2) == Mode::Copy {
-                            self.memo.insert((key.0, key.1, Mode::Copy), done);
-                        }
-                    } else if self.closed_origins.is_some() && key.0 == ArenaSlot::SUBJECT {
-                        self.remember_scope(key.0, key.1)?;
-                    }
-                    if key.0 == ArenaSlot::SUBJECT
-                        && self
-                            .scopes
-                            .as_ref()
-                            .and_then(|memo| memo.get(key.0, key.1))
-                            .is_some_and(|scope| scope.external == 0)
-                        && let Some(origins) = self.closed_origins.as_mut()
-                    {
-                        if origins.len() <= done.index() {
-                            origins.resize(done.index() + 1, None);
-                        }
-                        if origins[done.index()].is_none() {
-                            origins[done.index()] = Some(key.1);
-                        }
-                    }
+                    self.record(key, done)?;
                 }
             }
         }

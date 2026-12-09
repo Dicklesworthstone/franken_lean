@@ -1729,7 +1729,7 @@ impl Probe<'_> {
                 _ => return Ok(None),
             }
         };
-        let Some(constant) = context.constants().find(name) else {
+        let Some(constant) = self.constant_lookup.find_cloned(context.constants(), name) else {
             return Ok(None);
         };
         if !constant.level_parameters().is_empty()
@@ -2339,12 +2339,14 @@ impl Probe<'_> {
             left.node(left.root()),
             Some(ExprNode::Sort { .. } | ExprNode::Forall { .. })
         ) || head_constant(left).is_some_and(|name| {
-            context.constants().find(name).is_some_and(|constant| {
-                constant.inductive_metadata().is_some()
-                    || constant
-                        .constructor_metadata()
-                        .is_some_and(|ctor| ctor.num_fields() > 0)
-            })
+            self.constant_lookup
+                .find(context.constants(), name)
+                .is_some_and(|constant| {
+                    constant.inductive_metadata().is_some()
+                        || constant
+                            .constructor_metadata()
+                            .is_some_and(|ctor| ctor.num_fields() > 0)
+                })
         }) {
             return Ok(None);
         }
