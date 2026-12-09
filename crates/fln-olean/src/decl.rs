@@ -181,11 +181,41 @@ type DResult<T> = Result<T, DeclError>;
 
 /// Memoized decode context over one region. Sharing in the compacted graph is
 /// preserved as sharing of decoded values (`Arc` clones under the hood).
+#[derive(Default)]
+struct OleanOffsetHasher(u64);
+
+impl std::hash::Hasher for OleanOffsetHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        // `.olean` object addresses are 8-byte aligned; shift low zero bits out.
+        self.0 = (i >> 3).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = ((i as u64) >> 3).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type OffsetMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<OleanOffsetHasher>>;
+
 pub struct DeclDecoder<'a> {
     view: &'a OleanView<'a>,
-    names: HashMap<u64, Name>,
-    levels: HashMap<u64, Level>,
-    exprs: HashMap<u64, Expr>,
+    names: OffsetMap<Name>,
+    levels: OffsetMap<Level>,
+    exprs: OffsetMap<Expr>,
     visited: u64,
     budget: u64,
     /// When set (default), stored `Name.hash`/`Level.Data`/`Expr.Data` words
@@ -197,9 +227,9 @@ impl<'a> DeclDecoder<'a> {
     pub fn new(view: &'a OleanView<'a>, budget: WalkBudget) -> Self {
         Self {
             view,
-            names: HashMap::new(),
-            levels: HashMap::new(),
-            exprs: HashMap::new(),
+            names: OffsetMap::default(),
+            levels: OffsetMap::default(),
+            exprs: OffsetMap::default(),
             visited: 0,
             budget: budget.max_objects,
             cross_check: true,

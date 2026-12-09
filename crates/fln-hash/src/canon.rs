@@ -1682,7 +1682,6 @@ pub struct ExprMerkle<'roots> {
     hashed_nodes: u64,
     record: CanonWriter,
     pending: Vec<(&'roots Expr, bool)>,
-    base: crate::domain::DomainHasher,
     roots: std::marker::PhantomData<&'roots Expr>,
 }
 
@@ -1712,9 +1711,6 @@ impl<'roots> ExprMerkle<'roots> {
             hashed_nodes: 0,
             record: CanonWriter::new(),
             pending: Vec::new(),
-            // Derived once: `derive_key` hashes the context string, and a node's own
-            // record is usually a single block.
-            base: crate::domain::DomainHasher::new(crate::domain::Domain::ExprNode),
             roots: std::marker::PhantomData,
         }
     }
@@ -1769,7 +1765,6 @@ impl<'roots> ExprMerkle<'roots> {
             record_bytes,
             hashed_nodes,
             record,
-            base,
             ..
         } = self;
         *hashed_nodes = hashed_nodes.saturating_add(1);
@@ -1795,9 +1790,10 @@ impl<'roots> ExprMerkle<'roots> {
                 buf[0] = EXPR_APP;
                 buf[1..33].copy_from_slice(&fd.0);
                 buf[33..65].copy_from_slice(&ad.0);
-                let mut hasher = base.clone();
-                hasher.update(&buf);
-                let digest = hasher.finalize();
+                let digest = crate::domain::DomainHasher::hash_one_shot(
+                    crate::domain::Domain::ExprNode,
+                    &buf,
+                );
                 if *track_distinct && distinct.insert(digest) {
                     *record_bytes = record_bytes.saturating_add(65);
                 }
@@ -1904,9 +1900,10 @@ impl<'roots> ExprMerkle<'roots> {
                 record.digest(&child(expr));
             }
         }
-        let mut hasher = base.clone();
-        hasher.update(record.stored());
-        let digest = hasher.finalize();
+        let digest = crate::domain::DomainHasher::hash_one_shot(
+            crate::domain::Domain::ExprNode,
+            record.stored(),
+        );
         if *track_distinct && distinct.insert(digest) {
             *record_bytes = record_bytes.saturating_add(record.written() as u64);
         }

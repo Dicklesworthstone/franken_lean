@@ -232,6 +232,14 @@ impl DomainHasher {
         }
     }
 
+    #[inline]
+    pub(crate) fn hash_one_shot(domain: Domain, bytes: &[u8]) -> Digest {
+        Digest(blake3::Hasher::hash_one_shot_derived(
+            &domain.key_words(),
+            bytes,
+        ))
+    }
+
     pub fn update(&mut self, bytes: &[u8]) -> &mut DomainHasher {
         self.inner.update(bytes);
         self

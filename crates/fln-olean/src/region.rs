@@ -892,8 +892,27 @@ impl<'a> OleanView<'a> {
     /// header, string, and bignum. Iterative and budgeted: hostile depth or
     /// size becomes a typed error, never a stack fault.
     pub fn walk(&self, budget: WalkBudget) -> RResult<WalkReport> {
+        #[derive(Default)]
+        struct OffsetHasher(u64);
+        impl std::hash::Hasher for OffsetHasher {
+            #[inline]
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            #[inline]
+            fn write(&mut self, bytes: &[u8]) {
+                for &b in bytes {
+                    self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+                }
+            }
+            #[inline]
+            fn write_u64(&mut self, i: u64) {
+                self.0 = (i >> 3).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
+        }
         let mut report = WalkReport::default();
-        let mut seen: HashSet<u64> = HashSet::new();
+        let mut seen: HashSet<u64, std::hash::BuildHasherDefault<OffsetHasher>> =
+            HashSet::default();
         let mut stack: Vec<u64> = vec![self.root_ptr()?];
         while let Some(ptr) = stack.pop() {
             if ptr & 1 == 1 {

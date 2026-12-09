@@ -615,6 +615,37 @@ impl Hasher {
         Hasher::new_internal(key_words, DERIVE_KEY_MATERIAL)
     }
 
+    /// Zero-allocation one-shot derived-key hash optimized for short (`<= 1 KiB`)
+    /// inputs such as Merkle expression-node records.
+    #[inline]
+    pub(crate) fn hash_one_shot_derived(key_words: &[u32; 8], input: &[u8]) -> [u8; OUT_LEN] {
+        if input.len() > CHUNK_LEN {
+            let mut hasher = Hasher::new_with_derived_key(*key_words);
+            hasher.update(input);
+            return hasher.finalize();
+        }
+        let mut cv = *key_words;
+        let mut flags = DERIVE_KEY_MATERIAL | CHUNK_START;
+        let mut rest = input;
+        while rest.len() > BLOCK_LEN {
+            let (block, tail) = rest.split_at(BLOCK_LEN);
+            let words = words_from_le_block(block.try_into().expect("64 bytes"));
+            let out = compress_simd(&cv, &words, 0, BLOCK_LEN as u32, flags);
+            cv.copy_from_slice(&out[..8]);
+            flags = DERIVE_KEY_MATERIAL;
+            rest = tail;
+        }
+        let mut last_block = [0u8; BLOCK_LEN];
+        last_block[..rest.len()].copy_from_slice(rest);
+        let words = words_from_le_block(&last_block);
+        let out = compress_simd(&cv, &words, 0, rest.len() as u32, flags | CHUNK_END | ROOT);
+        let mut digest = [0u8; OUT_LEN];
+        for (dst, &word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(&out[..8]) {
+            *dst = word.to_le_bytes();
+        }
+        digest
+    }
+
     /// Regular hash mode: key words are the IV, no mode flag (spec §2.4).
     pub fn new() -> Hasher {
         Hasher::new_internal(IV, 0)

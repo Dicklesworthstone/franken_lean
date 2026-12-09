@@ -134,13 +134,42 @@ struct At {
 /// two declarations share is read once for each, exactly as the checker holds it;
 /// a module-wide count would refuse a module for sharing well. Names are immutable
 /// and shared module-wide.
+#[derive(Default)]
+struct OleanAddrHasher(u64);
+
+impl std::hash::Hasher for OleanAddrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (i >> 3).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = ((i as u64) >> 3).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type AddrMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<OleanAddrHasher>>;
+
 pub struct OleanReader<'a> {
     parts: Vec<Part<'a>>,
     max_objects: u64,
     visited: u64,
-    names: HashMap<u64, WireName>,
-    expr_memo: HashMap<u64, ExprId>,
-    level_memo: HashMap<u64, LevelId>,
+    names: AddrMap<WireName>,
+    expr_memo: AddrMap<ExprId>,
+    level_memo: AddrMap<LevelId>,
 }
 
 /// One direct import, read independently from `Lean.Import` (`Lean/Setup.lean`).
@@ -199,9 +228,9 @@ impl<'a> OleanReader<'a> {
             parts: read,
             max_objects,
             visited: 0,
-            names: HashMap::new(),
-            expr_memo: HashMap::new(),
-            level_memo: HashMap::new(),
+            names: AddrMap::default(),
+            expr_memo: AddrMap::default(),
+            level_memo: AddrMap::default(),
         })
     }
 
@@ -816,7 +845,7 @@ impl<'a> OleanReader<'a> {
         root: u64,
         arena: &mut Vec<LevelNode>,
         depths: &mut Vec<u32>,
-        memo: &mut HashMap<u64, LevelId>,
+        memo: &mut AddrMap<LevelId>,
     ) -> Read<LevelId> {
         let mut stack = vec![(root, false)];
         while let Some((pointer, expanded)) = stack.pop() {
