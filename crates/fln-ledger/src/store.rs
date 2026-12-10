@@ -451,6 +451,16 @@ impl DiskCasStore {
             store.touch_seq = decoded.touch_seq;
 
             for row in decoded.rows {
+                if row.plane == LedgerPlane::Trust && row.evidence.receipt_digest.is_none() {
+                    store.quarantine.push(QuarantineRecord {
+                        claimed_hash: row.hash,
+                        actual_hash: None,
+                        reason: "trust-plane manifest row missing receipt_digest during recovery"
+                            .to_owned(),
+                        generation: store.generation,
+                    });
+                    continue;
+                }
                 let blob_path = blob_path_for(&root, row.hash);
                 match fs::metadata(&blob_path) {
                     Ok(meta) if meta.len() > limits.max_bytes as u64 => {
@@ -934,4 +944,64 @@ pub const fn assess_hermeticity(facts: BuildEnvironmentFacts) -> HermeticityLeve
         return HermeticityLevel::EffectTracked;
     }
     HermeticityLevel::Reproducible
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_and_recover_quarantines_trust_plane_rows_without_receipt_digest() {
+        let dir = std::env::temp_dir().join(format!(
+            "fln_ledger_trust_recovery_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("blobs")).expect("blobs dir");
+        fs::create_dir_all(dir.join("staging")).expect("staging dir");
+
+        let payload = b"trust payload without receipt".to_vec();
+        let digest = hash(Domain::ArtifactProduct, &payload);
+        let blob_path = blob_path_for(&dir, digest);
+        fs::create_dir_all(blob_path.parent().expect("parent")).expect("prefix dir");
+        fs::write(&blob_path, &payload).expect("write blob");
+
+        let mut forged = CasStore::new();
+        forged.generation = 1;
+        forged.objects.insert(
+            digest,
+            StoredCasObject {
+                entry: CacheEntry {
+                    hash: digest,
+                    epoch: Epoch(432),
+                    verified: true,
+                    size_bytes: payload.len() as u64,
+                },
+                plane: LedgerPlane::Trust,
+                retention: RetentionTier::T0TrustedRoot,
+                mode: Mode::Sound,
+                recompute_cost: 10,
+                fan_out: 1,
+                last_touch_seq: 1,
+                evidence: ValidationEvidence {
+                    validator_id: "forged".to_owned(),
+                    receipt_digest: None,
+                },
+                bytes: payload,
+            },
+        );
+        fs::write(dir.join("manifest.flnldgr"), encode_manifest(&forged)).expect("write manifest");
+
+        let recovered =
+            DiskCasStore::open_and_recover(&dir, LedgerLimits::default()).expect("recover");
+        assert!(recovered.store().get(&digest).is_none());
+        assert_eq!(recovered.store().quarantine_records().len(), 1);
+        assert!(
+            recovered.store().quarantine_records()[0]
+                .reason
+                .contains("missing receipt_digest")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

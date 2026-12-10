@@ -694,6 +694,11 @@ fn render_prose_with_inline_math(text: &str) -> String {
     let mut rest = text;
     while let Some(pos) = rest.find(['$', '\\']) {
         out.push_str(&html_escape(&rest[..pos]));
+        if rest[pos..].starts_with("\\\\") {
+            out.push_str("\\\\");
+            rest = &rest[pos + 2..];
+            continue;
+        }
         if rest[pos..].starts_with("\\$") {
             out.push('$');
             rest = &rest[pos + 2..];
@@ -725,9 +730,9 @@ fn render_prose_with_inline_math(text: &str) -> String {
             rest = after_dd;
             continue;
         }
-        // Inline math `$...$` (non-empty).
+        // Inline math `$...$` (non-empty), respecting escaped `\$` and `\\` inside math.
         let after_open = &rest[pos + 1..];
-        if let Some(close) = after_open.find('$')
+        if let Some(close) = find_unescaped_dollar(after_open)
             && close > 0
         {
             let tex = &after_open[..close];
@@ -746,6 +751,26 @@ fn render_prose_with_inline_math(text: &str) -> String {
     }
     out.push_str(&html_escape(rest));
     out
+}
+
+fn find_unescaped_dollar(input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if matches!(bytes.get(i + 1), Some(b'\\' | b'$')) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'$' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 pub(crate) fn html_escape(input: &str) -> String {

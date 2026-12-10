@@ -368,7 +368,8 @@ fn strip_prefix(n: &Name, prefix: &Name) -> Name {
     }
     let n_parts = components(n);
     let p_parts = components(prefix);
-    if p_parts.len() > n_parts.len() || n_parts[p_parts.len() - 1] != *prefix {
+    if p_parts.is_empty() || p_parts.len() > n_parts.len() || n_parts[p_parts.len() - 1] != *prefix
+    {
         return n.clone();
     }
     let mut rebuilt = Name::anonymous();
@@ -3803,6 +3804,52 @@ mod tests {
             forged.is_unsafe = true;
             block.ctors.push(forged);
             assert_membership_rejection(&env, block);
+        }
+
+        #[test]
+        fn anonymous_inductive_prefix_never_panics_in_strip_prefix() {
+            assert_eq!(strip_prefix(&name("mk"), &Name::anonymous()), name("mk"));
+            assert_eq!(
+                strip_prefix(&Name::anonymous(), &Name::anonymous()),
+                Name::anonymous()
+            );
+            let env = Environment::new();
+            let ind = InductiveVal {
+                base: fln_env::constants::ConstantVal {
+                    name: Name::anonymous(),
+                    level_params: Vec::new(),
+                    type_: Expr::sort(Level::zero()),
+                },
+                num_params: 0,
+                num_indices: 0,
+                all: vec![Name::anonymous()],
+                ctors: vec![name("mk")],
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            };
+            let ctor = ConstructorVal {
+                base: fln_env::constants::ConstantVal {
+                    name: name("mk"),
+                    level_params: Vec::new(),
+                    type_: Expr::const_(Name::anonymous(), Vec::new()),
+                },
+                induct: Name::anonymous(),
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            };
+            let block = InductiveBlock {
+                types: vec![ind],
+                ctors: vec![ctor],
+                recursors: Vec::new(),
+            };
+            // Must return a typed verdict (never panic on strip_prefix underflow).
+            let outcome =
+                crate::check(&env, &crate::Declaration::Inductive(block), Budget::DEFAULT);
+            assert!(matches!(outcome, Outcome::Complete(_)), "{outcome:?}");
         }
     }
 }

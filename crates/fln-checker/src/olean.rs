@@ -284,7 +284,11 @@ impl<'a> OleanReader<'a> {
             let Ok(offset) = usize::try_from(offset) else {
                 continue;
             };
-            if offset >= region.data_start + 8 && offset + OBJECT_HEADER <= region.data_end {
+            if offset >= region.data_start + 8
+                && offset
+                    .checked_add(OBJECT_HEADER)
+                    .is_some_and(|end| end <= region.data_end)
+            {
                 return Ok(At { part, offset });
             }
         }
@@ -493,7 +497,7 @@ impl<'a> OleanReader<'a> {
         let count = size.unsigned_abs() as usize;
         let data = self.word(at, 16)?;
         // The compactor points `_mp_d` at the limbs it wrote right after the struct.
-        if data != self.address(at) + 24 {
+        if self.address(at).checked_add(24) != Some(data) {
             return Err(OleanReadError::Shape {
                 address: self.address(at),
                 what: "mpz limbs are not inline",
@@ -1510,6 +1514,49 @@ mod tests {
         assert!(matches!(
             read_constants(&[&two], 5),
             Err(OleanReadError::Budget { .. })
+        ));
+    }
+
+    #[test]
+    fn pointer_and_mpz_address_overflows_are_typed_errors_never_panics() {
+        // 1. base = 0 with pointer = u64::MAX - 7 (multiple of 8): `offset + 8` must not overflow.
+        let mut zero_base = Region::new().finish(0xffff_ffff_ffff_fff8);
+        zero_base[BASE_ADDR_AT..BASE_ADDR_AT + 8].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            read_constants(&[&zero_base], 1_000).err(),
+            Some(OleanReadError::Pointer(0xffff_ffff_ffff_fff8))
+        );
+
+        // 2. mpz near u64::MAX (`base` 8-byte aligned, `base + len == u64::MAX`,
+        // `address + 24 == 0xffff_ffff_ffff_fff8`): checked_add succeeds without overflow
+        // and refuses non-inline `_mp_d`.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        bytes.push(2);
+        bytes.push(1);
+        bytes.resize(BASE_ADDR_AT, 0);
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        let data_start = bytes.len();
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        let mpz_off = bytes.len();
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.push(0);
+        bytes.push(TAG_MPZ);
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.resize(bytes.len() + 7, 0); // so `u64::MAX - len` is 8-byte aligned
+        let base = u64::MAX - (bytes.len() as u64);
+        bytes[BASE_ADDR_AT..BASE_ADDR_AT + 8].copy_from_slice(&base.to_le_bytes());
+        let mpz_addr = base + mpz_off as u64;
+        bytes[data_start..data_start + 8].copy_from_slice(&mpz_addr.to_le_bytes());
+        let mut reader = OleanReader::new(&[&bytes], 1_000).expect("valid near-u64::MAX header");
+        assert!(matches!(
+            reader.mpz(mpz_addr),
+            Err(OleanReadError::Shape {
+                what: "mpz limbs are not inline",
+                ..
+            })
         ));
     }
 }

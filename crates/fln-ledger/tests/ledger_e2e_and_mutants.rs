@@ -1024,3 +1024,159 @@ fn fresh_eyes_regressions_transitive_option_propagation_and_oversized_recovery_b
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multi_edge_change_class_escalation_and_option_epoch_cutoff_never_skip_required_rebuilds() {
+    // 1. Multi-edge escalation: `A` (Definition, Body change) -> `B` via BOTH `ReadsValue`
+    //    (weaker: propagates `Body`) AND `Unfolds` (stronger: propagates `Interface`), and
+    //    `C` depends on `B` via `ReadsType`. Because `ReadsValue < Unfolds` in BTreeSet order,
+    //    visiting `B` only once with `Body` would silently drop `C`.
+    let mut graph = LedgerGraph::new();
+    let a = graph
+        .insert_input(
+            base_input(&["Esc", "a"], "sa", Some("va"), BodyClass::Definition),
+            Some(n(&["Esc"])),
+        )
+        .unwrap();
+    let mut b_in = base_input(&["Esc", "b"], "sb", Some("vb"), BodyClass::Definition);
+    b_in.dep_edges.push(DeclDepEdge {
+        dependency: a,
+        kind: DependencyEdgeKind::ReadsValue,
+    });
+    b_in.dep_edges.push(DeclDepEdge {
+        dependency: a,
+        kind: DependencyEdgeKind::Unfolds,
+    });
+    let b = graph.insert_input(b_in, Some(n(&["Esc"]))).unwrap();
+    let mut c_in = base_input(&["Esc", "c"], "sc", Some("vc"), BodyClass::Theorem);
+    c_in.dep_edges.push(DeclDepEdge {
+        dependency: b,
+        kind: DependencyEdgeKind::ReadsType,
+    });
+    let c = graph.insert_input(c_in, Some(n(&["Esc"]))).unwrap();
+
+    let cone = graph
+        .compute_invalidation_cone(
+            a,
+            ChangeClass::Body,
+            None,
+            LedgerLimits::default(),
+            &mut || false,
+        )
+        .unwrap();
+    assert_eq!(
+        cone.affected,
+        vec![a, b, c],
+        "stronger Unfolds->Interface edge must re-propagate out of B to C"
+    );
+
+    // 2. Options early cutoff: `root` cuts off (same statement+value hash), while downstream
+    //    `opt_child` directly reads the changed option `pp.all`. `opt_child` MUST still be
+    //    recomputed instead of skipped by cutoff.
+    let mut opt_graph = LedgerGraph::new();
+    let mut root_in = base_input(&["OptCut", "root"], "sr", Some("vr"), BodyClass::Definition);
+    root_in.read_options.push(n(&["pp", "all"]));
+    let root = opt_graph.insert_input(root_in, None).unwrap();
+
+    let mut child_in = base_input(
+        &["OptCut", "opt_child"],
+        "sc",
+        Some("vc"),
+        BodyClass::Theorem,
+    );
+    child_in.dep_edges.push(DeclDepEdge {
+        dependency: root,
+        kind: DependencyEdgeKind::ReadsType,
+    });
+    child_in.read_options.push(n(&["pp", "all"]));
+    let child = opt_graph.insert_input(child_in, None).unwrap();
+
+    let mut grand_in = base_input(&["OptCut", "grand"], "sg", Some("vg"), BodyClass::Theorem);
+    grand_in.dep_edges.push(DeclDepEdge {
+        dependency: child,
+        kind: DependencyEdgeKind::ReadsType,
+    });
+    let _grand = opt_graph.insert_input(grand_in, None).unwrap();
+
+    let report = opt_graph
+        .recompute_with_early_cutoff(
+            root,
+            ChangeClass::Options,
+            Some(&n(&["pp", "all"])),
+            None,
+            LedgerLimits::default(),
+            &mut || false,
+            |entry, _map| {
+                // `root` produces identical hashes (cuts off!), while `opt_child` changes under the option.
+                let mut rebuilt = base_input(
+                    &[
+                        "OptCut",
+                        &entry.record.name.to_display_string()["OptCut.".len()..],
+                    ],
+                    if entry.record.name == n(&["OptCut", "opt_child"]) {
+                        "sc_changed"
+                    } else if entry.record.name == n(&["OptCut", "root"]) {
+                        "sr"
+                    } else {
+                        "sg"
+                    },
+                    entry.value_hash.map(|_| {
+                        if entry.record.name == n(&["OptCut", "root"]) {
+                            "vr"
+                        } else {
+                            "v_rebuilt"
+                        }
+                    }),
+                    entry.record.body_class,
+                );
+                rebuilt.dep_edges = entry.dep_edges.clone();
+                rebuilt.read_options = entry.read_options.clone();
+                Ok(rebuilt)
+            },
+        )
+        .unwrap();
+    assert!(
+        report.cut_off.contains(&n(&["OptCut", "root"])),
+        "root itself cut off"
+    );
+    assert!(
+        report.recomputed.contains(&n(&["OptCut", "opt_child"])),
+        "opt_child directly reads the changed option and must not be skipped by root cutoff"
+    );
+    assert!(
+        report.recomputed.contains(&n(&["OptCut", "grand"])),
+        "grand depends on changed opt_child and must also recompute"
+    );
+
+    // 3. EpochBump early cutoff: even when `root` keeps identical hashes, downstream nodes
+    //    still sit on the old epoch and must be recomputed.
+    let epoch_report = opt_graph
+        .recompute_with_early_cutoff(
+            root,
+            ChangeClass::EpochBump,
+            None,
+            None,
+            LedgerLimits::default(),
+            &mut || false,
+            |entry, _map| {
+                let mut rebuilt = base_input(
+                    &[
+                        "OptCut",
+                        &entry.record.name.to_display_string()["OptCut.".len()..],
+                    ],
+                    "sr",
+                    None,
+                    entry.record.body_class,
+                );
+                rebuilt.epoch = Epoch(433);
+                rebuilt.statement_hash = entry.record.statement_hash;
+                rebuilt.value_hash = entry.value_hash;
+                rebuilt.dep_edges = entry.dep_edges.clone();
+                rebuilt.read_options = entry.read_options.clone();
+                Ok(rebuilt)
+            },
+        )
+        .unwrap();
+    assert!(epoch_report.skipped_by_cutoff.is_empty());
+    assert_eq!(epoch_report.recomputed.len(), 3);
+}

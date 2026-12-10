@@ -368,3 +368,46 @@ fn incremental_atomic_site_publication_cancellation_and_thread_determinism() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn prose_escaped_backslash_before_inline_math_preserves_math_span() {
+    let page = DocPage {
+        name: n(&["MathEscape"]),
+        kind: DocPageKind::Module,
+        logical_root: [0x11; 32],
+        stale: false,
+        sections: vec![DocSection {
+            heading: "Escapes".to_owned(),
+            blocks: vec![DocBlock::Prose(
+                r"Double backslash \\$\alpha$ vs escaped \$notmath vs triple \\\$lit vs math $a + \$b$"
+                    .to_owned(),
+            )],
+        }],
+    };
+    let cfg = RenderConfig {
+        format: OutputFormat::Html,
+        output_dir: PathBuf::from("unused"),
+        include_graphs: false,
+        include_source: false,
+        incremental: false,
+    };
+    let html = render_page_html(&page, None, &cfg, FolioLimits::default()).unwrap();
+    assert!(
+        html.contains(
+            "\\\\<span class=\"fln-math-inline\" data-tex=\"\\alpha\" role=\"math\">α</span>"
+        ),
+        "escaped backslash before $...$ must still render inline math: {html}"
+    );
+    assert!(
+        html.contains("escaped $notmath "),
+        "single backslash before $ must escape literal dollar: {html}"
+    );
+    assert!(
+        html.contains("triple \\\\$lit "),
+        "triple backslash before $ must emit double backslash + literal dollar: {html}"
+    );
+    assert!(
+        html.contains("data-tex=\"a + \\$b\""),
+        "escaped \\$ inside inline math must not prematurely close the math span: {html}"
+    );
+}

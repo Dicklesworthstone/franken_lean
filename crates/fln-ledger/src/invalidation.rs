@@ -206,10 +206,15 @@ impl LedgerGraph {
 
         // BFS over active reverse dependency edges (keyed by declaration Name so
         // early-cutoff skipped nodes remain reachable across upstream updates).
+        // Track the bitmask of propagated ChangeClasses per digest so a node
+        // reached first via a weaker Body edge (`ReadsValue`) is STILL re-visited
+        // if another edge reaches it with a stronger `Interface`/`EpochBump` class.
         let active_set: BTreeSet<Digest> = self.active_by_name.values().copied().collect();
         let mut affected_set: BTreeSet<Digest> = BTreeSet::new();
+        let mut seen_changes: BTreeMap<Digest, u8> = BTreeMap::new();
         let mut queue: VecDeque<(Name, ChangeClass, BodyClass)> = VecDeque::new();
         affected_set.insert(root);
+        seen_changes.insert(root, change_class_bit(change));
         queue.push_back((
             root_entry.record.name.clone(),
             change,
@@ -238,23 +243,26 @@ impl LedgerGraph {
                 ) {
                     continue;
                 }
-                if affected_set.insert(dep_digest) {
-                    if affected_set.len() > limits.max_nodes {
-                        return Err(LedgerInconclusive::NodeLimit.into());
+                if affected_set.insert(dep_digest) && affected_set.len() > limits.max_nodes {
+                    return Err(LedgerInconclusive::NodeLimit.into());
+                }
+                // Conservative transitive propagation once a downstream node
+                // is invalidated (unless cut off early during recomputation).
+                // In particular, once a node is invalidated by an option
+                // change, its own elaborated output may change, so its
+                // downstream dependents must propagate conservatively as
+                // `Interface` even if they did not directly read that option.
+                let next_change = match cur_change {
+                    ChangeClass::Body if *edge_kind == DependencyEdgeKind::ReadsValue => {
+                        ChangeClass::Body
                     }
-                    // Conservative transitive propagation once a downstream node
-                    // is invalidated (unless cut off early during recomputation).
-                    // In particular, once a node is invalidated by an option
-                    // change, its own elaborated output may change, so its
-                    // downstream dependents must propagate conservatively as
-                    // `Interface` even if they did not directly read that option.
-                    let next_change = match cur_change {
-                        ChangeClass::Body if *edge_kind == DependencyEdgeKind::ReadsValue => {
-                            ChangeClass::Body
-                        }
-                        ChangeClass::EpochBump => ChangeClass::EpochBump,
-                        _ => ChangeClass::Interface,
-                    };
+                    ChangeClass::EpochBump => ChangeClass::EpochBump,
+                    _ => ChangeClass::Interface,
+                };
+                let bit = change_class_bit(next_change);
+                let mask = seen_changes.entry(dep_digest).or_insert(0);
+                if (*mask & bit) == 0 {
+                    *mask |= bit;
                     queue.push_back((dep_name.clone(), next_change, dep_entry.record.body_class));
                 }
             }
@@ -314,8 +322,16 @@ impl LedgerGraph {
                     .get(&e.dependency)
                     .is_some_and(|up| semantically_changed_names.contains(&up.record.name))
             });
+            let directly_affected_by_env = match change {
+                ChangeClass::Options => match changed_option {
+                    Some(opt) => old_entry.read_options.iter().any(|o| o == opt),
+                    None => true,
+                },
+                ChangeClass::EpochBump => true,
+                _ => false,
+            };
 
-            if !is_root && !any_upstream_changed {
+            if !is_root && !any_upstream_changed && !directly_affected_by_env {
                 skipped_by_cutoff.push(old_entry.record.name.clone());
                 continue;
             }
@@ -591,6 +607,16 @@ impl LedgerGraph {
 
 /// The §13.2 invalidation-matrix propagation law: conservative everywhere
 /// (anything not proven irrelevant propagates; `OpaqueBarrier` always propagates).
+const fn change_class_bit(change: ChangeClass) -> u8 {
+    match change {
+        ChangeClass::Proof => 1 << 0,
+        ChangeClass::Body => 1 << 1,
+        ChangeClass::Interface => 1 << 2,
+        ChangeClass::Options => 1 << 3,
+        ChangeClass::EpochBump => 1 << 4,
+    }
+}
+
 fn edge_propagates_change(
     change: ChangeClass,
     source_body_class: BodyClass,
