@@ -1507,17 +1507,62 @@ fn read_capture_prefix(path: &Path, max_bytes: u64) -> io::Result<(Vec<u8>, u64)
     Ok((out, total))
 }
 
-/// Strip userinfo (`user:pass@`), query strings, and fragments from URLs before
-/// writing them into provenance records.
+/// Strip userinfo (`user:pass@`), query strings, and fragments from every URL
+/// embedded in `text` before writing it into provenance records or error output.
 pub fn redact_url_credentials(text: &str) -> String {
-    if let Some((scheme, rest)) = text.split_once("://") {
-        let rest = rest.split(['?', '#']).next().unwrap_or(rest);
-        let boundary = rest.find('/').unwrap_or(rest.len());
-        let (authority, path) = rest.split_at(boundary);
+    if !text.contains("://") {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(sep) = rest.find("://") {
+        out.push_str(&rest[..sep + 3]);
+        let after_sep = &rest[sep + 3..];
+        let token_end = after_sep
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '\'' | '"' | '<' | '>' | '`' | '(' | ')' | '[' | ']')
+            })
+            .unwrap_or(after_sep.len());
+        let url_tail = &after_sep[..token_end];
+        let clean_tail = url_tail.split(['?', '#']).next().unwrap_or(url_tail);
+        let auth_end = clean_tail.find('/').unwrap_or(clean_tail.len());
+        let (authority, path) = clean_tail.split_at(auth_end);
         let authority = authority
             .rsplit_once('@')
             .map_or(authority, |(_, host)| host);
-        return format!("{scheme}://{authority}{path}");
+        out.push_str(authority);
+        out.push_str(path);
+        rest = &after_sep[token_end..];
     }
-    text.to_owned()
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::redact_url_credentials;
+
+    #[test]
+    fn redacts_single_embedded_and_multiple_urls_without_dropping_context() {
+        assert_eq!(
+            redact_url_credentials("https://user:secret@github.com/org/repo.git?token=abc#frag"),
+            "https://github.com/org/repo.git"
+        );
+        assert_eq!(
+            redact_url_credentials("--url=https://user:pass@example.com/a/b"),
+            "--url=https://example.com/a/b"
+        );
+        assert_eq!(
+            redact_url_credentials(
+                "fatal: repository 'https://user:secret@github.com/org/repo/' not found\n"
+            ),
+            "fatal: repository 'https://github.com/org/repo/' not found\n"
+        );
+        assert_eq!(
+            redact_url_credentials("a=http://u1:p1@h1/x?k=1 b=https://u2:p2@h2/y#z"),
+            "a=http://h1/x b=https://h2/y"
+        );
+        assert_eq!(redact_url_credentials("no url here"), "no url here");
+    }
 }

@@ -401,6 +401,10 @@ impl Intrinsic {
         if self.operation == Operation::ToString {
             return super::value_kind(value) == super::ValueKind::String;
         }
+        if self.operation == Operation::FrExp {
+            return super::value_kind(value) == super::ValueKind::Ctor(0)
+                && value.header().other == 2;
+        }
         let boxed = match self.operation {
             Operation::Eq
             | Operation::Le
@@ -615,4 +619,32 @@ fn string_result(value: impl Into<f64>) -> IntrinsicResult {
         format!("{value:.6}")
     };
     IntrinsicResult::owned(Obj::mk_string(&text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frexp_result_kind_matches_prod_pair_and_rejects_scalar_boxes() {
+        for (row, input) in [
+            ("extern:Float.frExp", binary64_result(1.5).into_object()),
+            ("extern:Float32.frExp", binary32_result(1.5).into_object()),
+        ] {
+            let intrinsic = Intrinsic::for_row(row).expect("frExp row");
+            let pair = intrinsic
+                .invoke(row, &[input.clone_ref()])
+                .ok()
+                .expect("frExp invocation")
+                .into_object();
+            assert!(
+                intrinsic.result_kind_matches(&pair),
+                "{row} must accept its Prod pair result"
+            );
+            assert!(
+                !intrinsic.result_kind_matches(&input),
+                "{row} must reject a plain scalar box"
+            );
+        }
+    }
 }

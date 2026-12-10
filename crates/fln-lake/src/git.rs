@@ -198,16 +198,7 @@ pub(super) fn executable() -> Result<PathBuf, LakeFetchError> {
 }
 
 fn redacted(text: &str) -> String {
-    if let Some((scheme, address)) = text.split_once("://") {
-        let address = address.split(['?', '#']).next().unwrap_or(address);
-        let boundary = address.find('/').unwrap_or(address.len());
-        let (authority, path) = address.split_at(boundary);
-        let authority = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, host)| host);
-        return format!("{scheme}://{authority}{path}");
-    }
-    text.to_owned()
+    super::d2_capsule::redact_url_credentials(text)
 }
 
 struct Runner {
@@ -410,7 +401,7 @@ impl Runner {
             )));
         }
         if !status.success() {
-            let mut detail = String::from_utf8_lossy(&stderr).into_owned();
+            let mut detail = redacted(&String::from_utf8_lossy(&stderr));
             for argument in arguments {
                 let argument = argument.to_string_lossy();
                 if argument.contains("://") {

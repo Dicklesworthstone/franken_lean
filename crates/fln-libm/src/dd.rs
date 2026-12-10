@@ -231,11 +231,18 @@ pub(crate) fn exp_core(x: Dd) -> (Dd, i32) {
 /// Evaluate `2^x` for a double-double `x` with single final `scalbn` rounding
 /// (~105-bit precision before final rounding; exact on integer `x`).
 pub(crate) fn exp2_to_f64(x: Dd) -> f64 {
-    if x.hi >= 1024.0 {
+    // Respect `x.lo` at the exact overflow/underflow boundaries: e.g.,
+    // `pow(2^-1074, -1024/1074)` has `x.hi == 1024.0` with `x.lo < 0.0`
+    // and is finite (~42 ULPs below `f64::MAX`), while `x.hi == -1075.0`
+    // with `x.lo > 0.0` is strictly above half the smallest subnormal.
+    if x.hi > 1024.0 || (x.hi == 1024.0 && x.lo >= 0.0) {
         return f64::INFINITY;
     }
-    if x.hi <= -1075.0 {
+    if x.hi < -1075.0 || (x.hi == -1075.0 && x.lo <= 0.0) {
         return 0.0;
+    }
+    if x.hi == -1075.0 && x.lo > 0.0 && x.lo < 0.5 {
+        return f64::from_bits(1);
     }
     if x.lo == 0.0 && crate::trunc(x.hi) == x.hi {
         return crate::scalbn(1.0, x.hi as i32);

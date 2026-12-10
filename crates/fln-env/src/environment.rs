@@ -1046,7 +1046,7 @@ impl PartialEq for NamedDigest {
 }
 
 /// The environment. `Clone` IS `snapshot`: O(1), fully isolated.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Environment {
     constants: PMap<Name, Arc<ConstantInfo>>,
     /// `decl_content_digest` of every constant, computed once when it is inserted.
@@ -1065,6 +1065,24 @@ pub struct Environment {
     /// every successor preserves this poison so receipt, reuse-record, and `.olean`
     /// writers refuse it unconditionally.
     assumptions: Option<Arc<BTreeSet<Name>>>,
+}
+
+impl std::fmt::Debug for Environment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Summarize in O(1): formatting every ConstantInfo Expr tree in a
+        // loaded stdlib Environment produces hundreds of megabytes of output
+        // and can hang assertion panics for hours.
+        f.debug_struct("Environment")
+            .field("constants", &self.constants.len())
+            .field("digests", &self.digests.len())
+            .field("extensions", &self.extensions.len())
+            .field(
+                "has_metadata_validation",
+                &self.metadata_validation.is_some(),
+            )
+            .field("assumed", &self.assumed_count())
+            .finish()
+    }
 }
 
 impl Drop for Environment {
@@ -7457,5 +7475,22 @@ mod tests {
             AdmissionLimit::ALL.len(),
             AdmissionLimit::ALL.len() - dimension_rows,
         );
+    }
+
+    #[test]
+    fn environment_debug_formatting_is_compact_o1_summary() {
+        let mut env = Environment::new();
+        for i in 0..500u64 {
+            env = env
+                .add_decl(axiom(&format!("DebugBench.ax_{i}")))
+                .expect("admit axiom");
+        }
+        let rendered = format!("{env:?}");
+        assert!(
+            rendered.len() < 256,
+            "Environment Debug must stay compact O(1), got {} bytes: {rendered}",
+            rendered.len()
+        );
+        assert!(rendered.contains("constants: 500"), "{rendered}");
     }
 }

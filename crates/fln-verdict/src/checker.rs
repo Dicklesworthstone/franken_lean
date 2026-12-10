@@ -7,6 +7,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read};
 
+/// Bound initial Vec pre-allocation from untrusted wire counts so a tiny
+/// truncated stream claiming hundreds of millions of literals/antecedents
+/// returns `ProofRefusal::Truncated` instead of aborting the allocator (FL-INV-07).
+const MAX_PREALLOC_ITEMS: usize = 4096;
+
 const CHECKER_WIRE_MAGIC: [u8; 8] = *b"FLNVRDCT";
 const CHECKER_SCHEMA_VERSION: u16 = 1;
 const CNF_KIND: u8 = 1;
@@ -699,7 +704,7 @@ where
                             ProofCheckResource::Dependencies,
                             limits.max_dependencies,
                         )?;
-                        let mut antecedents = Vec::with_capacity(capacity);
+                        let mut antecedents = Vec::with_capacity(capacity.min(MAX_PREALLOC_ITEMS));
                         let mut previous = None;
                         for _ in 0..count {
                             work.spend(1)?;
@@ -858,7 +863,7 @@ fn read_clause<R: Read>(
         ProofCheckResource::ClauseLiterals,
         limits.max_clause_literals,
     )?;
-    let mut clause = Vec::with_capacity(capacity);
+    let mut clause = Vec::with_capacity(capacity.min(MAX_PREALLOC_ITEMS));
     let mut previous: Option<CheckLiteral> = None;
     for _ in 0..count {
         work.spend(1)?;
@@ -1351,6 +1356,72 @@ mod receipt_serialization_guard {
         assert_eq!(
             require_content_binding(content_bound, display_mutant),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn truncated_streams_with_huge_counts_do_not_preallocate_gigabytes() {
+        use super::*;
+
+        // Truncated CNF claiming 16_000_000 literals in a 1-clause header (~38 bytes).
+        let mut cnf = Vec::new();
+        cnf.extend_from_slice(&CHECKER_WIRE_MAGIC);
+        cnf.push(CNF_KIND);
+        cnf.extend_from_slice(&CHECKER_SCHEMA_VERSION.to_le_bytes());
+        cnf.extend_from_slice(&0u16.to_le_bytes());
+        cnf.extend_from_slice(&1u32.to_le_bytes()); // variable_count
+        cnf.extend_from_slice(&1u64.to_le_bytes()); // input_clauses
+        cnf.extend_from_slice(&1u64.to_le_bytes()); // clause_id
+        cnf.extend_from_slice(&16_000_000u64.to_le_bytes()); // huge literal count, then EOF
+        let outcome =
+            check_unsat_streams(cnf.as_slice(), [].as_slice(), ProofCheckLimits::default());
+        assert!(
+            matches!(
+                outcome,
+                ProofCheckOutcome::Refused(ProofRefusal::Truncated {
+                    stream: ProofStream::Cnf,
+                    ..
+                })
+            ),
+            "unexpected outcome: {outcome:?}"
+        );
+
+        // Valid empty CNF + truncated UNSAT proof with a RUP step claiming 512_000_000
+        // antecedents (would previously try to allocate 4 GiB via Vec::with_capacity).
+        let mut valid_cnf = Vec::new();
+        valid_cnf.extend_from_slice(&CHECKER_WIRE_MAGIC);
+        valid_cnf.push(CNF_KIND);
+        valid_cnf.extend_from_slice(&CHECKER_SCHEMA_VERSION.to_le_bytes());
+        valid_cnf.extend_from_slice(&0u16.to_le_bytes());
+        valid_cnf.extend_from_slice(&1u32.to_le_bytes());
+        valid_cnf.extend_from_slice(&0u64.to_le_bytes());
+
+        let mut proof = Vec::new();
+        proof.extend_from_slice(&CHECKER_WIRE_MAGIC);
+        proof.push(UNSAT_PROOF_KIND);
+        proof.extend_from_slice(&CHECKER_SCHEMA_VERSION.to_le_bytes());
+        proof.extend_from_slice(&0u16.to_le_bytes());
+        proof.extend_from_slice(&1u64.to_le_bytes()); // proof_steps
+        proof.push(1); // derive step
+        proof.extend_from_slice(&1u64.to_le_bytes()); // clause id
+        proof.extend_from_slice(&0u64.to_le_bytes()); // 0 literals (empty clause)
+        proof.push(2); // RUP rule
+        proof.extend_from_slice(&512_000_000u64.to_le_bytes()); // huge antecedent count, then EOF
+
+        let outcome = check_unsat_streams(
+            valid_cnf.as_slice(),
+            proof.as_slice(),
+            ProofCheckLimits::default(),
+        );
+        assert!(
+            matches!(
+                outcome,
+                ProofCheckOutcome::Refused(ProofRefusal::Truncated {
+                    stream: ProofStream::Proof,
+                    ..
+                })
+            ),
+            "unexpected outcome: {outcome:?}"
         );
     }
 }

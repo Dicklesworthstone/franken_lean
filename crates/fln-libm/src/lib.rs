@@ -735,14 +735,16 @@ fn odd_integer(x: f64) -> bool {
 /// Power with specified negative-base, integer-exponent, and double-double
 /// precision behavior (<= 1 ULP across the finite domain).
 pub fn pow(x: f64, y: f64) -> f64 {
-    if invalid(x) || invalid(y) {
-        return canonical_nan();
-    }
+    // IEEE-754 / C99 / Lean 4 `Float.pow` identities hold even when the
+    // other operand is NaN: `x^0 = 1` and `1^y = 1`.
     if y == 0.0 {
         return 1.0;
     }
     if x == 1.0 {
         return 1.0;
+    }
+    if invalid(x) || invalid(y) {
+        return canonical_nan();
     }
     if x == -1.0 && y.is_infinite() {
         return 1.0;
@@ -1486,5 +1488,43 @@ mod tests {
                 "actual={actual:?}"
             );
         }
+    }
+
+    #[test]
+    fn pow_ieee_nan_identities_and_power_of_two_boundaries_match_reference() {
+        let nan = f64::from_bits(CANONICAL_NAN_BITS);
+        same_bits(pow(1.0, nan), 1.0);
+        same_bits(pow(nan, 0.0), 1.0);
+        same_bits(pow(nan, -0.0), 1.0);
+        assert_eq!(pow(-1.0, nan).to_bits(), CANONICAL_NAN_BITS);
+        assert_eq!(pow(nan, 1.0).to_bits(), CANONICAL_NAN_BITS);
+
+        let nan32 = f32::from_bits(0x7fc0_0000);
+        assert_eq!(f32::pow(1.0, nan32).to_bits(), 1.0_f32.to_bits());
+        assert_eq!(f32::pow(nan32, 0.0).to_bits(), 1.0_f32.to_bits());
+        assert_eq!(f32::pow(nan32, -0.0).to_bits(), 1.0_f32.to_bits());
+
+        // `pow(2^-1074, -1024/1074)` has `two_prod(-1074.0, -1024.0/1074.0).hi == 1024.0`
+        // with `lo < 0.0`; exact value is 42 ULPs below `f64::MAX`, never `+Inf`.
+        assert_eq!(
+            pow(f64::from_bits(1), -1024.0 / 1074.0).to_bits(),
+            0x7fef_ffff_ffff_ffd5
+        );
+        // Lower subnormal boundary: `x.hi == -1075.0` with `x.lo > 0.0` is strictly
+        // above `2^-1075` (exact tie-to-even midpoint) and must round up to `2^-1074`.
+        assert_eq!(pow(f64::from_bits(1), 1075.0 / 1074.0).to_bits(), 0);
+        assert_eq!(
+            pow(
+                f64::from_bits(1),
+                f64::from_bits((1075.0_f64 / 1074.0_f64).to_bits() - 1)
+            )
+            .to_bits(),
+            1
+        );
+        assert_eq!(dd::exp2_to_f64(Dd::new(-1075.0, 1.0e-25)).to_bits(), 1);
+        assert_eq!(dd::exp2_to_f64(Dd::new(-1075.0, 0.0)).to_bits(), 0);
+        assert_eq!(dd::exp2_to_f64(Dd::new(-1075.0, -1.0e-25)).to_bits(), 0);
+        assert!(dd::exp2_to_f64(Dd::new(1024.0, -3.0e-15)).is_finite());
+        assert!(dd::exp2_to_f64(Dd::new(1024.0, 0.0)).is_infinite());
     }
 }
