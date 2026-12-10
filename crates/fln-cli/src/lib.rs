@@ -12147,18 +12147,14 @@ fn render_capability_notice(command: &str, json: bool) -> MultiplexerOutput {
     if command == "doctor" {
         return render_doctor(json);
     }
+    // Plain `doctor` returns above; only `doctor --sql` and `build` without `explain` reach this
+    // notice. Every other verb has its own parser and implementation.
     let (gate, description) = match command {
-        "serve-mcp" => ("G6", "Envoy Model Context Protocol server (plan §16.3)"),
-        "replay" => (
-            "G5",
-            "Palimpsest deterministic elaboration replay (plan §15)",
-        ),
-        "cache" => ("G2", "Ledger content-addressed artifact cache (plan §13.2)"),
         "doctor --sql" => (
             "G5",
             "SQL surface over the build database (plan §15.5; bead franken_lean-05g)",
         ),
-        "build" | "build explain" => (
+        "build" => (
             "G2",
             "Ledger build fabric and dependency planner (plan §13)",
         ),
