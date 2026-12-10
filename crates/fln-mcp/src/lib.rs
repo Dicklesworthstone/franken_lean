@@ -3,7 +3,8 @@
 //! certificate retrieval, and Ledger/trace queries (plan §16.3).
 //!
 //! Envoy is the **agent door**: MCP tools over Lantern's session API, scoped
-//! by macaroon-based capability tokens from asupersync. Read tools are `sound`;
+//! by macaroon-style capability tokens implemented in this crate
+//! ([`capability`]). Read tools are `sound`;
 //! write-to-file tools are explicit and default-off. Every tool result carries
 //! provenance. The server framework is `fastmcp_rust`.
 //!
