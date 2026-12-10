@@ -25,6 +25,8 @@ pub mod mcp_server;
 mod output;
 mod replay_cli;
 pub mod runtime_plane;
+mod search_cli;
+mod semantic_diff_cli;
 mod source_check;
 mod source_evaluation;
 mod source_main;
@@ -248,6 +250,9 @@ const USAGE: &str = concat!(
     "  fln olean inspect [--json] [--constants] [--max-bytes BYTES] PATH\n",
     "  fln olean diff [--json] [--max-bytes BYTES] LEFT RIGHT\n",
     "  fln diff [--json] [--max-bytes BYTES] LEFT RIGHT\n",
+    "  fln diff --source [--json] [--max-bytes BYTES] LEFT.lean RIGHT.lean\n",
+    "  fln diff --merge [--json] [--max-bytes BYTES] BASE.lean LEFT.lean RIGHT.lean\n",
+    "  fln search [--text | --pattern] [--limit N] [--max-bytes BYTES] [--json] QUERY FILE...\n",
     "  fln goals [--json | --tui [--no-color | --assistive] [--cols N] [--rows N] | --robot-ndjson] [--max-bytes BYTES] [--offset OFFSET | --line LINE [--col COL]] PATH\n",
     "  fln docs [--out DIR] [--format html|pdf|both] [--title TITLE] [--incremental] [--no-graphs] [--no-source] [--max-bytes BYTES] [--json] FILE...\n",
     "  fln olean verify-rebuild [--json] [--max-bytes BYTES] PATH\n",
@@ -272,7 +277,8 @@ const USAGE: &str = concat!(
     "  fln --help\n",
     "  fln --version\n",
     "\n",
-    "`diff` compares two pinned-format .oleans (alias for `olean diff`).\n",
+    "`diff` compares two pinned-format .oleans (alias for `olean diff`), or with `--source` / `--merge` runs Palimpsest multi-level semantic diff / 3-way conflict-aware semantic merge over kernel-checked Lean source files.\n",
+    "`search` indexes declarations from Lean `.lean` files and/or `.olean` artifacts into Bloodhound for lexical or Loogle-style `--pattern` type-shape search.\n",
     "`goals` inspects proof goals at a specified source line/column or byte offset (with optional --tui / --robot-ndjson InfoView rendering).\n",
     "`docs` elaborates and kernel-checks Lean source files and publishes receipt-bound Folio HTML/PDF documentation.\n",
     "`doctor` probes the local toolchain environment (pinned Reference toolchain,\n",
@@ -685,6 +691,8 @@ enum MultiplexerCommand {
     Replay(replay_cli::ReplayCommand),
     Cache(cache_cli::CacheSubcommand),
     Docs(docs_cli::DocsCommand),
+    SemanticDiff(semantic_diff_cli::SemanticDiffCommand),
+    Search(search_cli::SearchCommand),
     Goals {
         path: PathBuf,
         line: Option<usize>,
@@ -2324,7 +2332,14 @@ fn parse_command(
         )));
     }
     if command == "diff" {
-        return parse_olean_diff(arguments.collect());
+        let rest: Vec<OsString> = arguments.collect();
+        if semantic_diff_cli::requests_semantic_mode(&rest) {
+            return semantic_diff_cli::parse(rest).map(MultiplexerCommand::SemanticDiff);
+        }
+        return parse_olean_diff(rest);
+    }
+    if command == "search" {
+        return search_cli::parse(arguments.collect()).map(MultiplexerCommand::Search);
     }
     if command == "goals" {
         return parse_goals(arguments.collect());
@@ -17153,6 +17168,8 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
         Ok(MultiplexerCommand::Replay(command)) => replay_cli::run(command),
         Ok(MultiplexerCommand::Cache(command)) => cache_cli::run(command),
         Ok(MultiplexerCommand::Docs(command)) => docs_cli::run(command),
+        Ok(MultiplexerCommand::SemanticDiff(command)) => semantic_diff_cli::run(command),
+        Ok(MultiplexerCommand::Search(command)) => search_cli::run(command),
         Ok(MultiplexerCommand::Goals {
             path,
             line,
