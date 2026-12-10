@@ -1105,19 +1105,20 @@ impl<'a> OleanReader<'a> {
                 (4, 1) => MetadataValue::Int(self.int(self.field(at, 0)?)?),
                 (5, 1) => {
                     // Syntax is not interpreted by either seat; it crosses as the
-                    // location of its object: a boxed value's payload, the offset
-                    // within the part being read, or the absolute address of an
-                    // object in an earlier part.
+                    // location of its object: a boxed value's payload, or the
+                    // offset within the part that owns the object. The owning
+                    // part's file offset is the canonical form both seats
+                    // agree on: the primary decoder (fln-olean) normalizes
+                    // dependency addresses to the owning part's offset, and
+                    // the exported/private views of one declaration must
+                    // compare equal here (Lean >= 4.33 stores syntax pointers
+                    // of private declarations in the exported region, whose
+                    // absolute address differs from every file offset).
                     let syntax = self.field(at, 0)?;
                     MetadataValue::Syntax(if Self::is_scalar(syntax) {
                         Self::unbox(syntax)
                     } else {
-                        let found = self.locate(syntax)?;
-                        if found.part == self.parts.len() - 1 {
-                            found.offset as u64
-                        } else {
-                            syntax
-                        }
+                        self.locate(syntax)?.offset as u64
                     })
                 }
                 _ => {
