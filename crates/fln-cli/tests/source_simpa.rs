@@ -31,8 +31,11 @@ fn installed_simpas_preserve_proofs_and_failed_batches_publish_nothing() {
             );
             if success {
                 let json = String::from_utf8(output.stdout).unwrap();
+                // Six written theorems and `unwrap._simp_1 : ∀ P, wrap P = P`, the
+                // auxiliary the pin declares for the `@[simp]` iff `unwrap` (pinned
+                // v4.32.0 `#print unwrap._simp_1`: `fun P => propext (unwrap P)`).
                 for field in [
-                    "\"theorems\":6",
+                    "\"theorems\":7",
                     "\"executed\":false",
                     "\"outcome\":\"complete\"",
                 ] {
