@@ -4105,12 +4105,23 @@ impl Admitted {
                             decoded.push(Some(FrontierDecodeSlot::OnDemand));
                         } else {
                             dependencies[index].clear();
-                            decoded.push(Some(FrontierDecodeSlot::Error(
-                                OleanCheckError::MissingModuleImports {
-                                    module: modules[index].name.clone(),
-                                    imports: missing.into_iter().collect(),
-                                },
-                            )));
+                            // An incomplete module-system chain is the more
+                            // fundamental input fault: the imports look was
+                            // made without the companion parts, so let the
+                            // authoritative decode name that refusal (the
+                            // standalone path already does) instead of
+                            // reporting its absent imports first.
+                            let error =
+                                match decode_olean_module_input(&modules[index], limits) {
+                                    Err(
+                                        e @ OleanCheckError::MissingCompanionParts { .. },
+                                    ) => e,
+                                    _ => OleanCheckError::MissingModuleImports {
+                                        module: modules[index].name.clone(),
+                                        imports: missing.into_iter().collect(),
+                                    },
+                                };
+                            decoded.push(Some(FrontierDecodeSlot::Error(error)));
                         }
                     }
                     Err(error) => {
@@ -4145,12 +4156,23 @@ impl Admitted {
                             decoded.push(Some(FrontierDecodeSlot::Upfront(Box::new(artifact))));
                         } else {
                             dependencies[index].clear();
-                            decoded.push(Some(FrontierDecodeSlot::Error(
-                                OleanCheckError::MissingModuleImports {
-                                    module: modules[index].name.clone(),
-                                    imports: missing.into_iter().collect(),
-                                },
-                            )));
+                            // An incomplete module-system chain is the more
+                            // fundamental input fault: the imports look was
+                            // made without the companion parts, so let the
+                            // authoritative decode name that refusal (the
+                            // standalone path already does) instead of
+                            // reporting its absent imports first.
+                            let error =
+                                match decode_olean_module_input(&modules[index], limits) {
+                                    Err(
+                                        e @ OleanCheckError::MissingCompanionParts { .. },
+                                    ) => e,
+                                    _ => OleanCheckError::MissingModuleImports {
+                                        module: modules[index].name.clone(),
+                                        imports: missing.into_iter().collect(),
+                                    },
+                                };
+                            decoded.push(Some(FrontierDecodeSlot::Error(error)));
                         }
                     }
                     Err(error) => {
@@ -4938,6 +4960,14 @@ impl Admitted {
                 }
             }
             if !missing.is_empty() {
+                // As in the frontier planner: an incomplete module-system
+                // chain is the more fundamental input fault than the
+                // imports its header-only look could not resolve.
+                if let Err(e @ OleanCheckError::MissingCompanionParts { .. }) =
+                    decode_olean_module_input(module, limits)
+                {
+                    return Err(e);
+                }
                 return Err(OleanCheckError::MissingModuleImports {
                     module: module.name.clone(),
                     imports: missing.into_iter().collect(),
