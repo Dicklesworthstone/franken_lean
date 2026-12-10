@@ -1406,12 +1406,14 @@ impl Context {
     ) -> Result<InitialBody, NatDefinitionElabError> {
         let locals = self.txn.lctx.clone();
         let previous = self.predefinition.clone();
+        let mut omitted_result = None;
         let result = (|| {
             // Even written lambda domains see a typed auxiliary self. Its
             // result hole precedes that local, so inference cannot capture it.
             let omitted = if expected.is_none() {
                 let omitted = self.omitted_result_type(parameters)?;
                 self.omitted_results.push(omitted.clone());
+                omitted_result = Some(omitted.body.clone());
                 // Share the actual header's type with self before the body.
                 // Written lambdas can then constrain its function shape before
                 // an eagerly executed tactic calls the definition.
@@ -1451,6 +1453,19 @@ impl Context {
         })();
         self.predefinition = previous;
         self.txn.lctx = locals;
+        // An unannotated lambda can leave its domain hole in a branch's context, so settling
+        // the omitted result refuses that capture. The pin reports the definition's still-unknown
+        // type first (`ensureNoUnassignedMVarsAtPreDef`: "Failed to infer type of definition"), as
+        // the well-founded attempt does; a resolved type keeps the original error.
+        if let (Err(problem), Some(result_type)) = (&result, &omitted_result)
+            && matches!(problem,
+                NatDefinitionElabError::Inference(SourceInferenceError::Unification(error))
+                    if matches!(error.as_ref(), UnificationError::Deferred(
+                        UnificationDeferred::EscapingLocal(_))))
+        {
+            let result_type = self.instantiate(result_type)?;
+            self.require_resolved_terms(std::slice::from_ref(&result_type))?;
+        }
         result
     }
 
