@@ -232,6 +232,45 @@ fn fln_cache_put_stats_inspect_verify_corrupt_quarantine_and_t0_protected_clear(
     assert!(stats_out.contains("\"entries\":2"), "{stats_out}");
     assert!(stats_out.contains("\"quarantined\":0"), "{stats_out}");
 
+    // 3a. The read verbs change nothing on disk: a leftover of an interrupted write (or a live
+    // writer's in-flight file) in `staging/` is counted and left for the next writer, and a
+    // directory that holds no cache reads as empty without being created.
+    let leftover = cache_dir.join("staging").join("blob-interrupted.tmp");
+    fs::write(&leftover, b"half-written").expect("plant staging leftover");
+    for verb in ["stats", "verify"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_fln"))
+            .args(["cache", verb, "--dir"])
+            .arg(&cache_dir)
+            .arg("--json")
+            .output()
+            .expect("read verb");
+        assert_eq!(out.status.code(), Some(0), "{verb}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("\"stagingFiles\":1"), "{verb}: {stdout}");
+        assert!(
+            stdout.contains("\"schema\":\"fln.cache/2\""),
+            "{verb}: {stdout}"
+        );
+        assert_eq!(
+            fs::read(&leftover).expect("the staging leftover survives a read verb"),
+            b"half-written",
+            "{verb}"
+        );
+    }
+    let absent = scratch.path().join("no-cache-here");
+    let absent_stats = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args(["cache", "stats", "--dir"])
+        .arg(&absent)
+        .arg("--json")
+        .output()
+        .expect("stats of an absent cache");
+    assert_eq!(absent_stats.status.code(), Some(0), "{absent_stats:?}");
+    assert!(
+        String::from_utf8_lossy(&absent_stats.stdout).contains("\"entries\":0"),
+        "{absent_stats:?}"
+    );
+    assert!(!absent.exists(), "a read verb created the cache directory");
+
     let inspect = Command::new(env!("CARGO_BIN_EXE_fln"))
         .args(["cache", "inspect", "--dir"])
         .arg(&cache_dir)
@@ -268,6 +307,27 @@ fn fln_cache_put_stats_inspect_verify_corrupt_quarantine_and_t0_protected_clear(
     let clear_out = String::from_utf8(clear.stdout).expect("utf8");
     assert!(clear_out.contains("\"evictedEntries\":1"), "{clear_out}");
     assert!(clear_out.contains("\"retainedEntries\":1"), "{clear_out}");
+    // Eviction frees the disk: the evicted T4 blob file is deleted, the T0 blob is not, and the
+    // writer swept the staging leftover the read verbs left alone.
+    assert!(
+        clear_out.contains("\"reclaimedBlobFiles\":1"),
+        "{clear_out}"
+    );
+    let blob_file = |hash: &str| {
+        cache_dir
+            .join("blobs")
+            .join(&hash[..2])
+            .join(format!("{hash}.blob"))
+    };
+    assert!(
+        !blob_file(&t4_hash).exists(),
+        "the evicted blob is still on disk"
+    );
+    assert!(
+        blob_file(&extract_json_str(&put_t0_out, "\"hash\":\"")).exists(),
+        "the protected T0 blob was deleted"
+    );
+    assert!(!leftover.exists(), "the writer did not sweep staging");
 
     // 5. Mutant: corrupt the remaining T0 blob on disk -> verify MUST fail closed & quarantine!
     let t0_hash = extract_json_str(&put_t0_out, "\"hash\":\"");

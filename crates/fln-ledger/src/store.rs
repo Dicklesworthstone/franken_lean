@@ -403,18 +403,42 @@ impl CasStore {
 /// directory without one has never committed an entry.
 pub const MANIFEST_FILE_NAME: &str = "manifest.flnldgr";
 
+/// The writer lock of a [`DiskCasStore`] directory, `<root>/writer.lock`. A writer holds an
+/// exclusive advisory lock on it for its whole lifetime, so two processes never sweep, stage or
+/// publish into one directory at once. Its contents are never read or written.
+pub const WRITER_LOCK_FILE_NAME: &str = "writer.lock";
+
+/// How many times a [`DiskCasView`] reads a manifest that changed under it before it reports
+/// [`LedgerInconclusive::Contended`].
+const VIEW_READ_ATTEMPTS: usize = 4;
+
 /// Crash-safe, generation-bound disk CAS store using atomic staging + rename
 /// (`<root>/blobs/<xx>/<hex>.blob`, `<root>/staging/*.tmp`, `<root>/manifest.flnldgr`).
+///
+/// A `DiskCasStore` is its directory's only writer while it exists: opening one takes the
+/// exclusive lock on [`WRITER_LOCK_FILE_NAME`], waiting for any other writer to finish, and
+/// dropping it releases the lock. A reader that must neither wait nor write uses [`DiskCasView`].
 #[derive(Debug)]
 pub struct DiskCasStore {
     root: PathBuf,
     store: CasStore,
     swept_staging_files: usize,
+    /// Never read: the open handle that carries the exclusive writer lock.
+    _writer_lock: File,
+}
+
+/// What [`DiskCasStore::flush_manifest_and_reclaim`] deleted from `<root>/blobs/`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReclaimReport {
+    pub blob_files: usize,
+    pub bytes: u64,
 }
 
 impl DiskCasStore {
-    /// Open or create a durable CAS directory and run full crash recovery:
-    /// 1. sweep any incomplete `<root>/staging/*.tmp` files left by crashes;
+    /// Open or create a durable CAS directory, take its exclusive writer lock (waiting for any
+    /// other writer), and run full crash recovery:
+    /// 1. sweep any incomplete `<root>/staging/*.tmp` files left by crashes, which is safe
+    ///    because no other writer can be mid-write while the lock is held;
     /// 2. decode the committed canonical `manifest.flnldgr` (if present);
     /// 3. re-hash every referenced blob on disk under [`Domain::ArtifactProduct`];
     ///    any missing, truncated, or corrupted blob is quarantined rather than
@@ -428,6 +452,16 @@ impl DiskCasStore {
         let staging_dir = root.join("staging");
         fs::create_dir_all(&blobs_dir).map_err(|e| LedgerError::Io(e.to_string()))?;
         fs::create_dir_all(&staging_dir).map_err(|e| LedgerError::Io(e.to_string()))?;
+        let writer_lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join(WRITER_LOCK_FILE_NAME))
+            .map_err(|e| LedgerError::Io(e.to_string()))?;
+        writer_lock
+            .lock()
+            .map_err(|e| LedgerError::Io(format!("cannot take the ledger writer lock: {e}")))?;
 
         // Sweep incomplete staging files left behind by interrupted writes.
         let mut swept_staging_files = 0usize;
@@ -440,105 +474,12 @@ impl DiskCasStore {
             }
         }
 
-        let mut store = CasStore::new();
-        let manifest_path = root.join(MANIFEST_FILE_NAME);
-        if manifest_path.is_file() {
-            let manifest_meta =
-                fs::metadata(&manifest_path).map_err(|e| LedgerError::Io(e.to_string()))?;
-            if manifest_meta.len() > limits.max_bytes as u64 {
-                return Err(LedgerInconclusive::ByteLimit.into());
-            }
-            let manifest_bytes =
-                fs::read(&manifest_path).map_err(|e| LedgerError::Io(e.to_string()))?;
-            let decoded = decode_manifest(&manifest_bytes, limits)?;
-            store.generation = decoded.generation;
-            store.touch_seq = decoded.touch_seq;
-
-            for row in decoded.rows {
-                if row.plane == LedgerPlane::Trust && row.evidence.receipt_digest.is_none() {
-                    store.quarantine.push(QuarantineRecord {
-                        claimed_hash: row.hash,
-                        actual_hash: None,
-                        reason: "trust-plane manifest row missing receipt_digest during recovery"
-                            .to_owned(),
-                        generation: store.generation,
-                    });
-                    continue;
-                }
-                let blob_path = blob_path_for(&root, row.hash);
-                match fs::metadata(&blob_path) {
-                    Ok(meta) if meta.len() > limits.max_bytes as u64 => {
-                        store.quarantine.push(QuarantineRecord {
-                            claimed_hash: row.hash,
-                            actual_hash: None,
-                            reason: format!(
-                                "disk blob size {} exceeds byte limit {} during recovery",
-                                meta.len(),
-                                limits.max_bytes
-                            ),
-                            generation: store.generation,
-                        });
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        store.quarantine.push(QuarantineRecord {
-                            claimed_hash: row.hash,
-                            actual_hash: None,
-                            reason: format!("disk blob missing/unreadable during recovery: {err}"),
-                            generation: store.generation,
-                        });
-                        continue;
-                    }
-                }
-                match fs::read(&blob_path) {
-                    Ok(bytes) => {
-                        let actual = hash(Domain::ArtifactProduct, &bytes);
-                        if actual != row.hash {
-                            store.quarantine.push(QuarantineRecord {
-                                claimed_hash: row.hash,
-                                actual_hash: Some(actual),
-                                reason: "disk blob hash mismatch during recovery".to_owned(),
-                                generation: store.generation,
-                            });
-                            continue;
-                        }
-                        store.objects.insert(
-                            actual,
-                            StoredCasObject {
-                                entry: CacheEntry {
-                                    hash: actual,
-                                    epoch: row.epoch,
-                                    verified: true,
-                                    size_bytes: bytes.len() as u64,
-                                },
-                                plane: row.plane,
-                                retention: row.retention,
-                                mode: row.mode,
-                                recompute_cost: row.recompute_cost,
-                                fan_out: row.fan_out,
-                                last_touch_seq: row.last_touch_seq,
-                                evidence: row.evidence,
-                                bytes,
-                            },
-                        );
-                    }
-                    Err(err) => {
-                        store.quarantine.push(QuarantineRecord {
-                            claimed_hash: row.hash,
-                            actual_hash: None,
-                            reason: format!("disk blob missing/unreadable during recovery: {err}"),
-                            generation: store.generation,
-                        });
-                    }
-                }
-            }
-        }
-
+        let (store, _) = load_committed(&root, limits)?;
         Ok(Self {
             root,
             store,
             swept_staging_files,
+            _writer_lock: writer_lock,
         })
     }
 
@@ -625,6 +566,257 @@ impl DiskCasStore {
         let target = self.root.join(MANIFEST_FILE_NAME);
         atomic_write_file(&tmp, &target, &bytes)
     }
+
+    /// Persist the current manifest atomically, then delete every blob under `<root>/blobs/`
+    /// that it does not name: entries evicted from this store and blobs orphaned by an
+    /// interrupted write. A blob quarantined while this store was open is kept, so its bytes
+    /// stay inspectable; the next writer, whose manifest no longer names it, reclaims it. Files
+    /// not named `<64 lowercase hex>.blob` in their own shard are never touched.
+    ///
+    /// Publishing first is what keeps a concurrent [`DiskCasView`] consistent: no manifest a
+    /// view can read ever names a blob this deletes.
+    pub fn flush_manifest_and_reclaim(&self) -> Result<ReclaimReport, LedgerError> {
+        self.flush_manifest()?;
+        let quarantined: BTreeSet<Digest> = self
+            .store
+            .quarantine
+            .iter()
+            .map(|q| q.claimed_hash)
+            .collect();
+        let io = |e: std::io::Error| LedgerError::Io(e.to_string());
+        let mut report = ReclaimReport::default();
+        for shard in fs::read_dir(self.root.join("blobs")).map_err(io)? {
+            let shard = shard.map_err(io)?;
+            if !shard.file_type().map_err(io)?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(shard.path()).map_err(io)? {
+                let entry = entry.map_err(io)?;
+                let Some(digest) = entry.file_name().to_str().and_then(blob_file_digest) else {
+                    continue;
+                };
+                if self.store.objects.contains_key(&digest)
+                    || quarantined.contains(&digest)
+                    || entry.path() != blob_path_for(&self.root, digest)
+                {
+                    continue;
+                }
+                let meta = entry.metadata().map_err(io)?;
+                if !meta.is_file() {
+                    continue;
+                }
+                fs::remove_file(entry.path()).map_err(io)?;
+                report.blob_files += 1;
+                report.bytes = report.bytes.saturating_add(meta.len());
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// A read-only, verified view of a [`DiskCasStore`] directory.
+///
+/// Opening a view never creates a directory, never sweeps `staging/`, never takes the writer
+/// lock and never opens a file for writing, so it cannot disturb a writer in another process.
+/// It stays consistent without a lock because a writer publishes a blob before any manifest
+/// names it, replaces the manifest by atomic rename, and deletes a blob only after publishing a
+/// manifest that no longer names it. A view therefore reads the manifest again after verifying
+/// the blobs and starts over when it changed, so a blob deleted under it is never reported as
+/// quarantined. A directory with no manifest is an empty ledger.
+#[derive(Debug)]
+pub struct DiskCasView {
+    root: PathBuf,
+    store: CasStore,
+    staging_files: usize,
+}
+
+impl DiskCasView {
+    /// Verify every committed entry under `root` without changing anything on disk. Reports
+    /// [`LedgerInconclusive::Contended`] when the manifest changed during each of
+    /// `VIEW_READ_ATTEMPTS` reads.
+    pub fn open_read_only(
+        root: impl AsRef<Path>,
+        limits: LedgerLimits,
+    ) -> Result<Self, LedgerError> {
+        let root = root.as_ref().to_path_buf();
+        for _ in 0..VIEW_READ_ATTEMPTS {
+            let (store, manifest) = load_committed(&root, limits)?;
+            if read_manifest(&root, limits)? == manifest {
+                let staging_files = count_staging_files(&root)?;
+                return Ok(Self {
+                    root,
+                    store,
+                    staging_files,
+                });
+            }
+        }
+        Err(LedgerInconclusive::Contended.into())
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.store.generation()
+    }
+
+    pub fn store(&self) -> &CasStore {
+        &self.store
+    }
+
+    /// Files in `staging/` when the view was taken: leftovers of interrupted writes, which the
+    /// next writer sweeps, or a live writer's in-flight file. The view leaves them alone.
+    pub fn staging_files(&self) -> usize {
+        self.staging_files
+    }
+}
+
+fn count_staging_files(root: &Path) -> Result<usize, LedgerError> {
+    let entries = match fs::read_dir(root.join("staging")) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(LedgerError::Io(err.to_string())),
+    };
+    let mut count = 0;
+    for entry in entries {
+        let entry = entry.map_err(|e| LedgerError::Io(e.to_string()))?;
+        if entry.path().is_file() {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// The digest a blob file name `<64 lowercase hex>.blob` stands for; `None` for any other name.
+fn blob_file_digest(name: &str) -> Option<Digest> {
+    let hex = name.strip_suffix(".blob")?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let mut bytes = [0u8; 32];
+    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+    for (slot, &[hi, lo]) in bytes.iter_mut().zip(pairs) {
+        *slot = (nibble(hi)? << 4) | nibble(lo)?;
+    }
+    Some(Digest(bytes))
+}
+
+/// The bytes of `<root>/manifest.flnldgr`, or `None` when the directory has none. Reads only.
+fn read_manifest(root: &Path, limits: LedgerLimits) -> Result<Option<Vec<u8>>, LedgerError> {
+    let manifest_path = root.join(MANIFEST_FILE_NAME);
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+    let manifest_meta = fs::metadata(&manifest_path).map_err(|e| LedgerError::Io(e.to_string()))?;
+    if manifest_meta.len() > limits.max_bytes as u64 {
+        return Err(LedgerInconclusive::ByteLimit.into());
+    }
+    fs::read(&manifest_path)
+        .map(Some)
+        .map_err(|e| LedgerError::Io(e.to_string()))
+}
+
+/// Decode the committed manifest, if any, and re-hash every blob it names; a missing,
+/// oversized, truncated or corrupt blob is quarantined, never exposed as an entry. Reads only.
+/// Also returns the manifest bytes it decoded, `None` when there is no manifest.
+fn load_committed(
+    root: &Path,
+    limits: LedgerLimits,
+) -> Result<(CasStore, Option<Vec<u8>>), LedgerError> {
+    let mut store = CasStore::new();
+    let Some(manifest_bytes) = read_manifest(root, limits)? else {
+        return Ok((store, None));
+    };
+    let decoded = decode_manifest(&manifest_bytes, limits)?;
+    store.generation = decoded.generation;
+    store.touch_seq = decoded.touch_seq;
+
+    for row in decoded.rows {
+        if row.plane == LedgerPlane::Trust && row.evidence.receipt_digest.is_none() {
+            store.quarantine.push(QuarantineRecord {
+                claimed_hash: row.hash,
+                actual_hash: None,
+                reason: "trust-plane manifest row missing receipt_digest during recovery"
+                    .to_owned(),
+                generation: store.generation,
+            });
+            continue;
+        }
+        let blob_path = blob_path_for(root, row.hash);
+        match fs::metadata(&blob_path) {
+            Ok(meta) if meta.len() > limits.max_bytes as u64 => {
+                store.quarantine.push(QuarantineRecord {
+                    claimed_hash: row.hash,
+                    actual_hash: None,
+                    reason: format!(
+                        "disk blob size {} exceeds byte limit {} during recovery",
+                        meta.len(),
+                        limits.max_bytes
+                    ),
+                    generation: store.generation,
+                });
+                continue;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                store.quarantine.push(QuarantineRecord {
+                    claimed_hash: row.hash,
+                    actual_hash: None,
+                    reason: format!("disk blob missing/unreadable during recovery: {err}"),
+                    generation: store.generation,
+                });
+                continue;
+            }
+        }
+        match fs::read(&blob_path) {
+            Ok(bytes) => {
+                let actual = hash(Domain::ArtifactProduct, &bytes);
+                if actual != row.hash {
+                    store.quarantine.push(QuarantineRecord {
+                        claimed_hash: row.hash,
+                        actual_hash: Some(actual),
+                        reason: "disk blob hash mismatch during recovery".to_owned(),
+                        generation: store.generation,
+                    });
+                    continue;
+                }
+                store.objects.insert(
+                    actual,
+                    StoredCasObject {
+                        entry: CacheEntry {
+                            hash: actual,
+                            epoch: row.epoch,
+                            verified: true,
+                            size_bytes: bytes.len() as u64,
+                        },
+                        plane: row.plane,
+                        retention: row.retention,
+                        mode: row.mode,
+                        recompute_cost: row.recompute_cost,
+                        fan_out: row.fan_out,
+                        last_touch_seq: row.last_touch_seq,
+                        evidence: row.evidence,
+                        bytes,
+                    },
+                );
+            }
+            Err(err) => {
+                store.quarantine.push(QuarantineRecord {
+                    claimed_hash: row.hash,
+                    actual_hash: None,
+                    reason: format!("disk blob missing/unreadable during recovery: {err}"),
+                    generation: store.generation,
+                });
+            }
+        }
+    }
+    Ok((store, Some(manifest_bytes)))
 }
 
 fn blob_path_for(root: &Path, digest: Digest) -> PathBuf {

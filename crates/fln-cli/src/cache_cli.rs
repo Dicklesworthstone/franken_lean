@@ -4,15 +4,17 @@ use crate::{MultiplexerOutput, UsageError, read_bounded};
 use fln_core::mode::Mode;
 use fln_hash::domain::Digest;
 use fln_ledger::{
-    CasCandidate, DiskCasStore, Epoch, LedgerError, LedgerLimits, LedgerPlane, RetentionTier,
-    ValidationEvidence,
+    CasCandidate, DiskCasStore, DiskCasView, Epoch, LedgerError, LedgerLimits, LedgerPlane,
+    RetentionTier, ValidationEvidence,
 };
 use fln_server::json_string;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-const CACHE_SCHEMA: &str = "fln.cache/1";
+// /2: `stats` and `verify` report `stagingFiles` (left in place) instead of `sweptStagingFiles`,
+// because they no longer write, and `clear` reports the blob files and bytes it reclaimed.
+const CACHE_SCHEMA: &str = "fln.cache/2";
 const DEFAULT_MAX_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_CACHE_DIR_NAME: &str = ".fln-cache";
 
@@ -25,7 +27,9 @@ pub(crate) const CACHE_USAGE: &str = concat!(
     "  fln cache clear [--dir DIR] [--budget BYTES] [--plane source|language|build|service|trust] [--max-bytes BYTES] [--json]\n",
     "\n",
     "Backed by fln-ledger crash-safe DiskCasStore (FL-INV-05 content-addressed verification,\n",
-    "five-plane T0..T4 retention; T0 trusted roots are never evicted by `clear`).\n",
+    "five-plane T0..T4 retention; T0 trusted roots are never evicted by `clear`, which deletes\n",
+    "the blob files of the entries it evicts). `stats`, `inspect` and `verify` only read: they\n",
+    "create nothing and never wait for a writer. `put` and `clear` take the store's writer lock.\n",
     "Default cache directory: $FLN_CACHE_DIR or ./.fln-cache.\n",
 );
 
@@ -403,12 +407,22 @@ fn ledger_err_to_output(action: &str, err: LedgerError, json: bool) -> Multiplex
     cache_error(action, class, &err.to_string(), code, json)
 }
 
-fn open_store(dir: &Path, max_bytes: usize) -> Result<DiskCasStore, LedgerError> {
-    let limits = LedgerLimits {
+fn limits(max_bytes: usize) -> LedgerLimits {
+    LedgerLimits {
         max_bytes,
         ..LedgerLimits::default()
-    };
-    DiskCasStore::open_and_recover(dir, limits)
+    }
+}
+
+/// The writer path, for `put` and `clear`: creates the store, takes its writer lock and sweeps
+/// leftovers of interrupted writes.
+fn open_store(dir: &Path, max_bytes: usize) -> Result<DiskCasStore, LedgerError> {
+    DiskCasStore::open_and_recover(dir, limits(max_bytes))
+}
+
+/// The reader path, for `stats`, `inspect` and `verify`: changes nothing on disk.
+fn open_view(dir: &Path, max_bytes: usize) -> Result<DiskCasView, LedgerError> {
+    DiskCasView::open_read_only(dir, limits(max_bytes))
 }
 
 pub(crate) fn run(command: CacheSubcommand) -> MultiplexerOutput {
@@ -466,7 +480,7 @@ fn run_stats(dir: Option<PathBuf>, max_bytes: usize, json: bool) -> MultiplexerO
         Ok(r) => r,
         Err(e) => return cache_error("stats", "io", &e, 1, json),
     };
-    let disk = match open_store(&root, max_bytes) {
+    let disk = match open_view(&root, max_bytes) {
         Ok(d) => d,
         Err(e) => return ledger_err_to_output("stats", e, json),
     };
@@ -491,27 +505,27 @@ fn run_stats(dir: Option<PathBuf>, max_bytes: usize, json: bool) -> MultiplexerO
             .map(|(k, (c, b))| format!("{}:{{\"entries\":{c},\"bytes\":{b}}}", json_string(k)))
             .collect();
         let out = format!(
-            "{{\"schema\":{},\"action\":\"stats\",\"outcome\":\"ok\",\"dir\":{},\"generation\":{},\"entries\":{},\"totalBytes\":{},\"quarantined\":{},\"sweptStagingFiles\":{},\"byPlane\":{{{}}},\"byTier\":{{{}}}}}\n",
+            "{{\"schema\":{},\"action\":\"stats\",\"outcome\":\"ok\",\"dir\":{},\"generation\":{},\"entries\":{},\"totalBytes\":{},\"quarantined\":{},\"stagingFiles\":{},\"byPlane\":{{{}}},\"byTier\":{{{}}}}}\n",
             json_string(CACHE_SCHEMA),
             json_string(&root.display().to_string()),
             disk.generation(),
             store.len(),
             store.total_bytes(),
             store.quarantine_records().len(),
-            disk.swept_staging_files(),
+            disk.staging_files(),
             planes_json.join(","),
             tiers_json.join(","),
         );
         MultiplexerOutput::success(out)
     } else {
         let mut out = format!(
-            "fln cache stats ({})\n  generation: {}\n  entries: {}\n  total bytes: {}\n  quarantined: {}\n  swept staging files: {}\n",
+            "fln cache stats ({})\n  generation: {}\n  entries: {}\n  total bytes: {}\n  quarantined: {}\n  staging files (left for the next writer): {}\n",
             root.display(),
             disk.generation(),
             store.len(),
             store.total_bytes(),
             store.quarantine_records().len(),
-            disk.swept_staging_files(),
+            disk.staging_files(),
         );
         for (p, (c, b)) in &by_plane {
             out.push_str(&format!("  plane {p}: {c} entries, {b} bytes\n"));
@@ -530,7 +544,7 @@ fn run_inspect(
         Ok(r) => r,
         Err(e) => return cache_error("inspect", "io", &e, 1, json),
     };
-    let disk = match open_store(&root, max_bytes) {
+    let disk = match open_view(&root, max_bytes) {
         Ok(d) => d,
         Err(e) => return ledger_err_to_output("inspect", e, json),
     };
@@ -726,7 +740,7 @@ fn run_verify(dir: Option<PathBuf>, max_bytes: usize, json: bool) -> Multiplexer
         Ok(r) => r,
         Err(e) => return cache_error("verify", "io", &e, 1, json),
     };
-    let disk = match open_store(&root, max_bytes) {
+    let disk = match open_view(&root, max_bytes) {
         Ok(d) => d,
         Err(e) => return ledger_err_to_output("verify", e, json),
     };
@@ -746,7 +760,7 @@ fn run_verify(dir: Option<PathBuf>, max_bytes: usize, json: bool) -> Multiplexer
             })
             .collect();
         let out = format!(
-            "{{\"schema\":{},\"action\":\"verify\",\"outcome\":{},\"dir\":{},\"generation\":{},\"verifiedEntries\":{},\"totalBytes\":{},\"quarantined\":{},\"sweptStagingFiles\":{},\"quarantine\":[{}]}}\n",
+            "{{\"schema\":{},\"action\":\"verify\",\"outcome\":{},\"dir\":{},\"generation\":{},\"verifiedEntries\":{},\"totalBytes\":{},\"quarantined\":{},\"stagingFiles\":{},\"quarantine\":[{}]}}\n",
             json_string(CACHE_SCHEMA),
             json_string(if ok { "verified" } else { "corrupted" }),
             json_string(&root.display().to_string()),
@@ -754,7 +768,7 @@ fn run_verify(dir: Option<PathBuf>, max_bytes: usize, json: bool) -> Multiplexer
             store.len(),
             store.total_bytes(),
             quarantined,
-            disk.swept_staging_files(),
+            disk.staging_files(),
             q_json.join(","),
         );
         MultiplexerOutput {
@@ -814,28 +828,33 @@ fn run_clear(
             report.protected_t0_bytes,
         )
     };
-    if let Err(e) = disk.flush_manifest() {
-        return ledger_err_to_output("clear", e, json);
-    }
+    let reclaimed = match disk.flush_manifest_and_reclaim() {
+        Ok(r) => r,
+        Err(e) => return ledger_err_to_output("clear", e, json),
+    };
     if json {
         let out = format!(
-            "{{\"schema\":{},\"action\":\"clear\",\"outcome\":\"ok\",\"dir\":{},\"evictedEntries\":{},\"retainedEntries\":{},\"retainedBytes\":{},\"protectedT0Bytes\":{}}}\n",
+            "{{\"schema\":{},\"action\":\"clear\",\"outcome\":\"ok\",\"dir\":{},\"evictedEntries\":{},\"retainedEntries\":{},\"retainedBytes\":{},\"protectedT0Bytes\":{},\"reclaimedBlobFiles\":{},\"reclaimedBytes\":{}}}\n",
             json_string(CACHE_SCHEMA),
             json_string(&root.display().to_string()),
             evicted.len(),
             disk.store().len(),
             retained_bytes,
             protected_t0_bytes,
+            reclaimed.blob_files,
+            reclaimed.bytes,
         );
         MultiplexerOutput::success(out)
     } else {
         MultiplexerOutput::success(format!(
-            "fln cache clear ({}): evicted {} entries, retained {} entries ({} bytes, {} T0 protected bytes)\n",
+            "fln cache clear ({}): evicted {} entries, retained {} entries ({} bytes, {} T0 protected bytes); deleted {} blob files ({} bytes)\n",
             root.display(),
             evicted.len(),
             disk.store().len(),
             retained_bytes,
             protected_t0_bytes,
+            reclaimed.blob_files,
+            reclaimed.bytes,
         ))
     }
 }

@@ -15,10 +15,10 @@ use fln_hash::root::LogicalRoot;
 use fln_ledger::{
     BodyClass, BuildEnvironmentFacts, CacheOutcome, CacheSyncOutcome, CasCandidate, CasStore,
     ChangeClass, DeclDepEdge, DeclRecordInput, DemandKind, DemandNodeInput, DependencyEdgeKind,
-    DeterminismClass, DiskCasStore, Epoch, EpochDeltaCensus, HermeticityLevel, LEDGER_WIRE_MAGIC,
-    LedgerError, LedgerGraph, LedgerInconclusive, LedgerLimits, LedgerPlane, RetentionTier,
-    RewriteIndexKey, ValidationEvidence, assess_hermeticity, compute_epoch_bridge,
-    decode_ledger_record, encode_ledger_record,
+    DeterminismClass, DiskCasStore, DiskCasView, Epoch, EpochDeltaCensus, HermeticityLevel,
+    LEDGER_WIRE_MAGIC, LedgerError, LedgerGraph, LedgerInconclusive, LedgerLimits, LedgerPlane,
+    RetentionTier, RewriteIndexKey, ValidationEvidence, WRITER_LOCK_FILE_NAME, assess_hermeticity,
+    compute_epoch_bridge, decode_ledger_record, encode_ledger_record,
 };
 
 fn n(parts: &[&str]) -> Name {
@@ -1179,4 +1179,133 @@ fn multi_edge_change_class_escalation_and_option_epoch_cutoff_never_skip_require
         .unwrap();
     assert!(epoch_report.skipped_by_cutoff.is_empty());
     assert_eq!(epoch_report.recomputed.len(), 3);
+}
+
+#[test]
+fn disk_cas_writer_lock_read_only_view_and_reclaiming_flush() {
+    let dir = unique_temp_dir("view_lock_reclaim");
+    let limits = LedgerLimits::default();
+    let evidence = |_: &CasCandidate| -> Result<ValidationEvidence, String> {
+        Ok(ValidationEvidence {
+            validator_id: "test".to_owned(),
+            receipt_digest: None,
+        })
+    };
+    let blob = |digest: Digest| {
+        let hex = digest.to_hex();
+        dir.join("blobs")
+            .join(&hex[..2])
+            .join(format!("{hex}.blob"))
+    };
+
+    // A view of a directory that holds no cache is an empty ledger, and creates nothing.
+    let absent = dir.join("absent");
+    let empty = DiskCasView::open_read_only(&absent, limits).unwrap();
+    assert_eq!((empty.store().len(), empty.generation()), (0, 0));
+    assert!(!absent.exists(), "a read-only view created a directory");
+
+    // The writer holds the exclusive lock for as long as the store is open.
+    let mut disk = DiskCasStore::open_and_recover(&dir, limits).unwrap();
+    let probe = fs::File::open(dir.join(WRITER_LOCK_FILE_NAME)).unwrap();
+    assert!(
+        matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "a second writer could take the lock while the first is open"
+    );
+    let keep = disk
+        .promote_and_commit(
+            CasCandidate::from_bytes(
+                LedgerPlane::Build,
+                RetentionTier::T1ExpensiveReusable,
+                Epoch(1),
+                Mode::Sound,
+                10,
+                1,
+                b"kept-build-product".to_vec(),
+            ),
+            0,
+            evidence,
+        )
+        .unwrap();
+    let evict = disk
+        .promote_and_commit(
+            CasCandidate::from_bytes(
+                LedgerPlane::Service,
+                RetentionTier::T4Observational,
+                Epoch(1),
+                Mode::Sound,
+                1,
+                0,
+                b"evictable-telemetry".to_vec(),
+            ),
+            1,
+            evidence,
+        )
+        .unwrap();
+
+    // An interrupted put's blob that no manifest names, a file that is not a blob, and a
+    // staging leftover.
+    let orphan_bytes = b"blob-of-an-interrupted-put".to_vec();
+    let orphan = blob(hash(Domain::ArtifactProduct, &orphan_bytes));
+    fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+    fs::write(&orphan, &orphan_bytes).unwrap();
+    let stranger = orphan.with_file_name("notes.txt");
+    fs::write(&stranger, b"not a blob").unwrap();
+    let leftover = dir.join("staging").join("blob-interrupted.tmp");
+    fs::write(&leftover, b"half-written").unwrap();
+
+    // A view reads while the writer is open (no waiting), verifies the committed entries,
+    // counts the staging leftover, and changes nothing.
+    let view = DiskCasView::open_read_only(&dir, limits).unwrap();
+    assert_eq!(view.generation(), disk.generation());
+    assert_eq!(view.store().len(), 2);
+    assert_eq!(view.staging_files(), 1);
+    assert!(leftover.exists() && orphan.exists() && stranger.exists());
+
+    // Evicting and then flushing deletes the evicted blob and the orphan, nothing else.
+    assert_eq!(
+        disk.store_mut().evict_plane(LedgerPlane::Service),
+        vec![evict.hash]
+    );
+    let report = disk.flush_manifest_and_reclaim().unwrap();
+    assert_eq!(report.blob_files, 2, "{report:?}");
+    assert_eq!(
+        report.bytes,
+        evict.size_bytes + orphan_bytes.len() as u64,
+        "{report:?}"
+    );
+    assert!(!blob(evict.hash).exists() && !orphan.exists());
+    assert!(blob(keep.hash).exists(), "a live blob was reclaimed");
+    assert!(stranger.exists(), "a file that is not a blob was deleted");
+    let after = DiskCasView::open_read_only(&dir, limits).unwrap();
+    assert_eq!(after.store().len(), 1);
+    assert!(after.store().quarantine_records().is_empty());
+
+    // Dropping the store releases the lock; the next writer sweeps the staging leftover.
+    drop(disk);
+    probe
+        .try_lock()
+        .expect("dropping the store releases the writer lock");
+    probe.unlock().unwrap();
+    drop(DiskCasStore::open_and_recover(&dir, limits).unwrap());
+    assert!(!leftover.exists(), "the next writer did not sweep staging");
+
+    // A corrupt blob is quarantined by recovery and kept by the reclaim of the store that
+    // quarantined it, so its bytes stay inspectable; the following writer reclaims it.
+    fs::write(blob(keep.hash), b"corrupted bytes").unwrap();
+    let quarantining = DiskCasStore::open_and_recover(&dir, limits).unwrap();
+    assert_eq!(quarantining.store().quarantine_records().len(), 1);
+    assert_eq!(
+        quarantining
+            .flush_manifest_and_reclaim()
+            .unwrap()
+            .blob_files,
+        0
+    );
+    assert!(blob(keep.hash).exists(), "a quarantined blob was deleted");
+    drop(quarantining);
+    let next = DiskCasStore::open_and_recover(&dir, limits).unwrap();
+    assert_eq!(next.flush_manifest_and_reclaim().unwrap().blob_files, 1);
+    assert!(!blob(keep.hash).exists());
+    drop(next);
+    let _ = fs::remove_dir_all(&dir);
 }

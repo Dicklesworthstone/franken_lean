@@ -40,9 +40,9 @@ pub use record::{
     RewriteIndexKey, compute_decl_hash, decode_ledger_record, encode_ledger_record,
 };
 pub use store::{
-    BuildEnvironmentFacts, CasCandidate, CasStore, DiskCasStore, EpochDeltaCensus, EvictionReport,
-    MANIFEST_FILE_NAME, QuarantineRecord, StoredCasObject, ValidationEvidence, assess_hermeticity,
-    compute_epoch_bridge,
+    BuildEnvironmentFacts, CasCandidate, CasStore, DiskCasStore, DiskCasView, EpochDeltaCensus,
+    EvictionReport, MANIFEST_FILE_NAME, QuarantineRecord, ReclaimReport, StoredCasObject,
+    ValidationEvidence, WRITER_LOCK_FILE_NAME, assess_hermeticity, compute_epoch_bridge,
 };
 
 // ---------------------------------------------------------------------------

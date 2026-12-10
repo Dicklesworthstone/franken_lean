@@ -5,7 +5,7 @@
 //! JSON-RPC framing over native stdio pipes, request cancellation, input-schema admission and
 //! bounded output. This module owns only the Envoy tools, which run on `fln_mcp`'s macaroon
 //! capability dispatcher and O(1) `SnapshotStore`, `fln_hound`'s Bloodhound index, `fln_ledger`'s
-//! `DiskCasStore`, `fln_trace`'s Palimpsest replay, and `fln::Engine`.
+//! read-only `DiskCasView`, `fln_trace`'s Palimpsest replay, and `fln::Engine`.
 //!
 //! Tool work is synchronous and kernel-heavy, so every tool runs through fastmcp's
 //! `BlockingTool` on the runtime's blocking pool, whose threads get the source-run kernel stack.
@@ -30,7 +30,7 @@ use fln_hound::{
     BloodhoundIndex, CandidateGrade, HoundError, HoundInconclusive, HoundLimits,
     IndexedDeclaration, SearchQuery, SearchQueryKind, search_with_pipeline,
 };
-use fln_ledger::{DiskCasStore, LedgerLimits, MANIFEST_FILE_NAME};
+use fln_ledger::{DiskCasView, LedgerLimits, MANIFEST_FILE_NAME};
 use fln_mcp::{
     CapabilityScope, CapabilityToken, ConsensusPolicy, DataGrade, EnvoyDispatcher, Goal,
     HandlerOutput, MacaroonSecret, McpError, McpTool, ProofStateSnapshot, ResourceFacts,
@@ -706,10 +706,10 @@ impl McpSession {
                         ConsensusPolicy::Standard,
                         |_cap| {
                             let started = Instant::now();
-                            // Opening a store runs its crash recovery, which creates `blobs/`
-                            // and `staging/` and deletes the files in `staging/`. A query
-                            // must not do that to a directory the client merely named, so only
-                            // a directory that already holds a committed ledger is opened.
+                            // A read-only view: it creates nothing, sweeps nothing and never
+                            // waits on a writer. A directory without a manifest would read as an
+                            // empty ledger, which for a directory the client merely named is the
+                            // wrong answer, so it is refused instead.
                             if !dir_arg.join(MANIFEST_FILE_NAME).is_file() {
                                 return Err(McpError::PreconditionFailed(format!(
                                     "`{}` holds no ledger ({MANIFEST_FILE_NAME} is absent); \
@@ -717,7 +717,7 @@ impl McpSession {
                                     dir_arg.display()
                                 )));
                             }
-                            let disk = DiskCasStore::open_and_recover(
+                            let disk = DiskCasView::open_read_only(
                                 &dir_arg,
                                 LedgerLimits {
                                     max_bytes,

@@ -53,6 +53,8 @@ pub enum LedgerInconclusive {
     NodeLimit,
     EdgeLimit,
     StepLimit,
+    /// A read-only view found the committed manifest changed under every read attempt.
+    Contended,
 }
 
 impl fmt::Display for LedgerInconclusive {
@@ -63,6 +65,10 @@ impl fmt::Display for LedgerInconclusive {
             Self::NodeLimit => write!(f, "node limit exceeded"),
             Self::EdgeLimit => write!(f, "edge limit exceeded"),
             Self::StepLimit => write!(f, "step limit exceeded"),
+            Self::Contended => write!(
+                f,
+                "the ledger manifest changed during every read attempt; concurrent writers kept it moving"
+            ),
         }
     }
 }
