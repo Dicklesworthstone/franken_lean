@@ -1,4 +1,5 @@
 import {
+  capital,
   checkers,
   cli,
   code,
@@ -8,6 +9,7 @@ import {
   landmarks,
   matrix,
   n,
+  parallelStockPeakGiB,
   paths,
   pin,
   reality,
@@ -93,7 +95,7 @@ const race = () => `
 <div class="lane fln"><i style="--w:${((100 * l.fln) / longest).toFixed(2)}%"></i><span class="num">${hms(l.fln)}</span><b class="gain num">${x(l.speedup)}</b></div></li>`,
   )
   .join("")}</ol>
-<footer class="race-foot"><span class="key stock"><i aria-hidden="true"></i>Lean's <code>leanchecker</code></span><span class="key fln"><i aria-hidden="true"></i>FrankenLean, two kernels</span>
+<footer class="race-foot"><span class="key stock"><i aria-hidden="true"></i>Lean's <code>leanchecker --fresh</code></span><span class="key fln"><i aria-hidden="true"></i>FrankenLean, two kernels, ${scorecard.jobs} jobs</span>
 <span class="race-total"><span class="num">${hms(scorecard.stock)}</span>${icon("right")}<b class="num">${hms(scorecard.fln)}</b></span></footer></figure>`;
 
 const hero = () => `
@@ -102,12 +104,12 @@ const hero = () => `
 <p class="pill"><span class="pill-dot" aria-hidden="true"></span>Lean 4 toolchain<span aria-hidden="true">·</span>memory-safe Rust<span aria-hidden="true">·</span>open source</p>
 <h1 class="d1" id="hero-title">${title(`Lean's landmark proofs, *verified ${scorecard.speedup.toFixed(1)}× faster*.`)}</h1>
 <p class="lede">${copy(
-  "FrankenLean is the Lean 4 toolchain rebuilt from scratch in Rust, reading and writing Lean's own files. Its two independent kernels re-verified six landmark formalizations, from Navier–Stokes blowup to the Generalized Riemann Hypothesis, and reached the same verdict as Lean's own checker on every one.",
+  `FrankenLean is the Lean 4 toolchain rebuilt from scratch in Rust, reading and writing Lean's own files. Its two independent kernels re-verified ${scorecard.targetsWord} landmark formalizations, from Navier–Stokes blowup to the Generalized Riemann Hypothesis, and reached the same verdict as Lean's own checker on every one.`,
 )}</p>
 <div class="cta"><a class="btn go" href="#scorecard">See the scorecard${icon("down")}</a><a class="btn" href="#try">Run it in your browser${icon("right")}</a><a class="btn ghost" href="${repoUrl}" rel="noopener">${icon("star")}Star on GitHub</a></div></div>
 ${race()}</div>
 <div class="wrap"><div class="strip reveal">
-<div class="strip-cell"><p class="micro">Re-verified</p><p class="strip-v num">${million(scorecard.declarations)}</p><p class="strip-l">declarations across ${scorecard.targets} landmarks</p></div>
+<div class="strip-cell"><p class="micro">Re-verified</p><p class="strip-v num">${million(scorecard.declarations)}</p><p class="strip-l">declaration checks across the ${scorecard.targets} runs</p></div>
 <div class="strip-cell"><p class="micro">Checked by</p><p class="strip-v num">2 kernels</p><p class="strip-l">written independently, on every declaration</p></div>
 <div class="strip-cell"><p class="micro">Axioms used</p><p class="strip-v num">${axiomsUsed.length}</p><p class="strip-l">${axiomsUsed.map((a) => `<code>${escape(a)}</code>`).join(" ")}</p></div>
 <div class="strip-cell"><p class="micro">Faster than leanchecker</p><p class="strip-v num g">${scorecard.min.toFixed(1)}–${scorecard.max.toFixed(1)}×</p><p class="strip-l">on every target, ${x(scorecard.speedup)} in total</p></div>
@@ -133,9 +135,9 @@ const scoreTable = () => `<details class="full reveal"><summary>${icon("terminal
     (l) =>
       `<tr><th scope="row">${escape(label(l))}</th><td>${escape(l.epoch)}</td><td class="num">${hms(l.stock)}</td><td class="num">${hms(l.fln)}</td><td class="num g">${x(l.speedup)}</td><td class="num">${n(l.modules)}</td><td class="num">${n(l.declarations)}</td></tr>`,
   )
-  .join("")}<tr class="sum"><th scope="row">All six</th><td></td><td class="num">${hms(scorecard.stock)}</td><td class="num">${hms(scorecard.fln)}</td><td class="num g">${x(scorecard.speedup)}</td><td></td><td class="num">${n(scorecard.declarations)}</td></tr></tbody></table></div>
+  .join("")}<tr class="sum"><th scope="row">All ${scorecard.targetsWord}</th><td></td><td class="num">${hms(scorecard.stock)}</td><td class="num">${hms(scorecard.fln)}</td><td class="num g">${x(scorecard.speedup)}</td><td></td><td class="num">${n(scorecard.declarations)}</td></tr></tbody></table></div>
 <p class="full-note">${copy(
-  `${scorecard.method} At this scale Lean's parallel checker, which loads every module at once, needs more memory than the host's ${scorecard.ramGiB} GiB, so the stock runs use its sequential \`--fresh\` mode. FrankenLean's ${scorecard.jobs} jobs stay within the host's memory. Recorded ${scorecard.recorded} on one host (${scorecard.host}); the evidence file has each run's CPU use and peak memory next to its time. Source: `,
+  `${scorecard.method} Times are wall clock. Lean's parallel checker starts every module at once and peaked at ${parallelStockPeakGiB.toFixed(1)} GiB on the standard library alone, so it was not run over these Mathlib-scale closures; the stock runs use its sequential \`--fresh\` mode. FrankenLean ran ${scorecard.jobs} jobs, peaked at ${scorecard.flnPeakGiB.toFixed(0)} GiB of the host's ${scorecard.ramGiB} GiB, and used ${scorecard.cpuRatio.toFixed(1)}× the stock runs' CPU time to finish ${scorecard.speedup.toFixed(1)}× sooner. Recorded ${scorecard.recorded} on one host (${scorecard.host}); the evidence file has each run's CPU share and peak memory next to its time. Source: `,
 )}${source(paths.landmarks, "web/evidence/landmarks.json")}</p></details>`;
 
 const scoreSection = () =>
@@ -145,8 +147,8 @@ const scoreSection = () =>
     `${opener({
       id: "scorecard",
       eyebrow: "The landmark scorecard",
-      heading: "Six landmark formalizations. *All six verified.*",
-      lede: `Each proof is checked end to end: every declaration by both of FrankenLean's kernels, each theorem matched against the statement its authors published, and the axioms limited to Lean's standard three. Lean's own \`leanchecker\` accepted the same files. FrankenLean took ${hms(scorecard.fln)} for all six, against ${hms(scorecard.stock)}.`,
+      heading: `${capital(scorecard.targetsWord)} landmark formalizations. *All ${scorecard.targetsWord} verified.*`,
+      lede: `Each proof is checked end to end: every declaration by both of FrankenLean's kernels, ${scorecard.matched} of the ${scorecard.theorems} theorems matched against the statement file their authors published, and the axioms limited to Lean's standard three. Lean's own \`leanchecker\` accepted the same files. FrankenLean took ${hms(scorecard.fln)} for all ${scorecard.targetsWord}, against ${hms(scorecard.stock)} for \`leanchecker --fresh\`.`,
     })}
 <div class="lm-grid">${landmarks.map(card).join("")}</div>${scoreTable()}`,
   );
@@ -203,7 +205,7 @@ const playground = (live: Live) => `
 <div class="play-grid"><div class="editor"><div class="editor-bar">${seg("example", "Example", EXAMPLES.map(([id, l]) => [id, l]), "numbers")}</div>
 <label class="sr" for="play-src">Lean source</label><textarea id="play-src" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off">${escape(EXAMPLES[0]![2])}</textarea>
 <div class="editor-foot"><button type="button" class="btn go sm" data-run>${icon("play")}<span>Check</span></button><span class="kbd" aria-hidden="true">Ctrl ↵</span><p class="engine-state" data-state role="status">The engine (${mb(live.engineBytes)}) loads on the first check.</p></div></div>
-<div class="results" data-results aria-live="polite"><div class="results-empty"><p class="micro">Output</p><p>Press <b>Check</b>. Each command gets its own verdict, the kernel term it became, the syntax tree Vellum built, and the time each stage took.</p></div></div></div>
+<div class="results" data-results><div class="results-empty"><p class="micro">Output</p><p>Press <b>Check</b>. Each command gets its own verdict, the kernel term it became, the syntax tree Vellum built, and the time each stage took.</p></div></div></div>
 <template id="examples">${EXAMPLES.map(([id, , s]) => `<pre data-example="${id}">${escape(s)}</pre>`).join("")}</template>
 <figcaption class="fig-foot">${copy(
   "The playground starts from the elaborator's seed environment: natural numbers, strings, booleans, equality, `And`, `Or` and their operations. Each declaration it accepts joins the environment for the next one.",
@@ -232,11 +234,11 @@ const judgeFig = (live: Live) => `
 <header class="fig-head"><div><p class="micro">The WebAssembly Judge</p><p class="todo">Re-verify the core of Lean's standard library here, then ask any of its declarations what it rests on.</p></div>${chip("live", "fln-wasm, as shipped")}</header>
 <div class="judge-grid"><div class="judge-run"><p class="judge-what"><b class="num">${n(live.declarations)}</b> declarations from <b class="num">${live.modules}</b> modules of Lean ${escape(pin.reference)}: <code>Init.Core</code> and everything it imports, sealed into one ${mb(live.capsuleBytes)} capsule.</p>
 <div class="judge-actions"><button type="button" class="btn go" data-verify>${icon("shield")}<span>Re-verify all ${n(live.declarations)}</span></button><button type="button" class="btn ghost" data-tamper disabled>${icon("alert")}<span>Flip one byte</span></button></div>
-<ol class="judge-steps" data-steps><li data-step="fetch"><span>Download the Judge and the capsule</span><span class="num" data-v>${mb(live.downloadBytes)}</span></li><li data-step="check"><span>Check every declaration</span><span class="num" data-v></span></li><li data-step="verdict"><span>Verdict</span><span data-v></span></li></ol>
+<ol class="judge-steps" data-steps><li data-step="fetch"><span>Download the Judge and the capsule</span><span class="num" data-v>${mb(live.downloadBytes)}</span></li><li data-step="check"><span>Check every declaration</span><span class="num" data-v></span></li><li data-step="verdict"><span>Verdict</span><span data-v role="status"></span></li></ol>
 <div class="kinds">${kinds(live)}</div></div>
 <div class="trust-q"><p class="micro">What does it trust?</p><form class="ask" data-ask><label class="sr" for="ask-name">Declaration name</label><input id="ask-name" list="ask-list" placeholder="funext" autocomplete="off" spellcheck="false" autocapitalize="off"><datalist id="ask-list"></datalist><button type="submit" class="btn sm">${icon("search")}<span>Trace</span></button></form>
 <p class="ask-try"><span>Try</span>${["and_comm", "iff_iff_eq", "funext", "Pi.instNonempty"].map((name) => `<button type="button" class="tok" data-name="${name}">${name}</button>`).join("")}</p>
-<div class="ask-out" data-ask-out aria-live="polite"><p class="ask-hint">The Judge re-checks the whole capsule, then follows the name's dependencies all the way down to the axioms.</p></div></div></div>
+<p class="sr" role="status" data-ask-status></p><div class="ask-out" data-ask-out><p class="ask-hint">The Judge re-checks the whole capsule, then follows the name's dependencies all the way down to the axioms.</p></div></div></div>
 <figcaption class="fig-foot">${copy(
   "The Judge is `crates/fln-wasm` built for the browser, running the independent checker. The capsule was sealed by `fln seal-capsule` from the pinned toolchain's own `.olean` files. Nothing leaves your browser.",
 )}</figcaption></figure>`;
@@ -387,9 +389,9 @@ ${box("wide", 160, 90)}${box("tall", 80, 100)}
 
 const STAGES: [name: string, crates: string, fact: string][] = [
   ["Parse", "Vellum", `${parserShare.toFixed(2)}% of ${n(reality.parserTotal)} commands in ${n(reality.parserFiles)} files parse to Lean's exact tree`],
-  ["Elaborate", "Athanor", `${t2.verdictsAgree} of ${t2.files} differential files reach Lean's verdict; ${t2.primaryIdentical} match its terms exactly`],
-  ["Kernel check", "Crucible", `${scorecard.targets} landmarks, ${million(scorecard.declarations)} declarations, two kernels, one verdict`],
-  ["Write .olean", "Grimoire", `Lean's Prelude rebuilt byte for byte: all ${n(reality.rebuildBytes)} bytes`],
+  ["Elaborate", "Athanor", `${t2.verdictsAgree} of ${t2.files} differential files reach Lean's verdict; in ${t2.primaryIdentical}, every declaration matches Lean's by name and type`],
+  ["Kernel check", "Crucible", `${scorecard.targets} landmarks, ${million(scorecard.declarations)} declaration checks, two kernels, one verdict`],
+  ["Write .olean", "Grimoire", `Lean's Prelude decoded and re-encoded byte for byte: all ${n(reality.rebuildBytes)} bytes`],
   ["Build", "Ledger", "`lake build +My.Module:olean` writes .olean files that Lean itself imports"],
   ["Serve", "Lantern · Envoy", `A language server, and ${cli.mcpTools.length} MCP tools for agents`],
 ];
@@ -435,10 +437,13 @@ const lcf = () => `<figure class="lcf reveal" aria-labelledby="lcf-cap">
 <figcaption class="lcf-cap" id="lcf-cap">Everything outside the core can be as clever as it likes. Its output counts only when the kernel accepts it, and in Release mode the independent checker too.</figcaption></figure>`;
 
 const trustFacts: [value: string, text: string][] = [
-  [`≤${n(kernel.budget)}`, `lines in the trusted kernel, counted on every change. ${n(kernelLines)} in use.`],
+  [
+    `≤${n(kernel.budget)}`,
+    `lines in the trusted kernel, counted on every change. ${n(kernelLines)} in use${kernel.loc === undefined ? ` at the status check of ${reality.date}` : ""}.`,
+  ],
   ["0", "lines of `unsafe` in either checker: both crates `forbid(unsafe_code)`."],
   ["0", `third-party crates anywhere beneath either checker. The kernel builds on ${checkers.kernelClosure.length} of the project's own: ${checkers.kernelClosure.join(", ")}.`],
-  ["1 · 8 · 32", `threads, one answer: ${n(matrix.units)} verdicts over Lean's standard library hash to the same digest at every width.`],
+  [matrix.widths.join(" · "), `threads, one answer: ${n(matrix.units)} verdicts over Lean's standard library hashed to the same digest at every width, in each of ${matrix.runs} recorded runs.`],
 ];
 const trustSection = () =>
   band(
@@ -467,7 +472,7 @@ const field = (data: { stdlib: string }) => `
 <figure class="fig field-fig reveal" id="fig-field" data-fig="field" data-stdlib="${data.stdlib}">
 <header class="fig-head"><div><p class="micro">One square per module</p><p class="todo">Hover or tap a square to see the module and its verdict.</p></div><span data-chip="stdlib">${chip("measured", "Authoritative run")}</span></header>
 <div class="fig-tools"><p class="fig-run">Lean ${escape(pin.reference)}: <code>Init</code>, <code>Std</code>, <code>Lean</code> and <code>Lake</code></p><button type="button" class="btn sm ghost replay" data-replay>${icon("redo")}<span>Replay</span></button></div>
-<div class="field-stage"><canvas aria-hidden="true"></canvas><div class="field-tip" role="status" aria-live="polite"></div>
+<div class="field-stage"><canvas aria-hidden="true"></canvas><div class="field-tip"></div><p class="sr" role="status" data-field-status></p>
 <noscript><p class="noscript">The module map needs JavaScript. The counts below are the same either way.</p></noscript></div>
 ${tally({ id: "stdlib", modules: stdlib.modules, decls: stdlib.declarations, rows: [["Accepted", stdlib.accepted, "v-accepted"], ["Failed", stdlib.failed, "v-failed"]] })}
 <figcaption class="fig-foot" data-foot="stdlib">${copy(
@@ -485,8 +490,8 @@ const scaleSection = (data: { stdlib: string }) =>
       heading: `From Lean's own library *to ${n(biggest.modules)}-module proofs.*`,
       lede: `FrankenLean re-checks compiled libraries module by module, in parallel, and keeps a receipt for every run. Lean's standard library: ${n(stdlib.modules)} modules and ${n(stdlib.declarations)} declarations, every one accepted by both checkers. At Mathlib scale, each landmark above is one run over its whole import closure, Mathlib included. The largest, ${biggest.title.replace(/^An? /, "the ")}, spans ${n(biggest.modules)} modules and ${n(biggest.declarations)} declarations.`,
     })}${field(data)}
-<div class="threads reveal"><div><p class="micro">Same answer at any width</p><p class="threads-t">${copy(
-      `Re-checking is parallel and deterministic: the run over Lean's standard library produced the same digest at 1, 8 and 32 threads, in each of ${matrix.runs} recorded runs.`,
+<div class="threads reveal"><div><p class="micro">Same answer at every width tested</p><p class="threads-t">${copy(
+      `Re-checking is parallel, and the thread count did not change the answer: the run over Lean's standard library produced the same digest at ${matrix.widths.slice(0, -1).join(", ")} and ${matrix.widths.at(-1)} threads, in each of ${matrix.runs} recorded runs.`,
     )}</p></div><ol>${matrix.widths
       .map(
         (w, i) =>
@@ -496,8 +501,11 @@ const scaleSection = (data: { stdlib: string }) =>
   );
 
 /* ---------- Agents ---------- */
+/** The run the agents section quotes and labels as the GRH run. */
+const grh = landmarks.find((l) => l.id === "grh");
+if (!grh) throw new Error("The landmark evidence no longer has the GRH run the agents section quotes.");
 const excerpt = () => {
-  const g = landmarks.find((l) => l.id === "grh") ?? landmarks[0]!;
+  const g = grh;
   const lines = [
     `{`,
     `  "outcome": "verified",`,
@@ -523,7 +531,9 @@ const agentsSection = () =>
       heading: "AI writes the proofs. *FrankenLean checks them.*",
       lede: "Formal proofs at this scale are increasingly written with AI models, and `fln compare-challenge` runs the check such a proof needs: does it prove the statement that was asked, using only the allowed axioms, with both kernels agreeing? Every answer is JSON with a typed outcome, and agents can drive the toolchain over MCP.",
     })}<div class="agent-grid"><div class="term-wrap reveal">${terminal("Judge an AI-written proof", [
-      "$ fln compare-challenge --config comparator.json --jobs 48 --json <library paths>",
+      `$ LIB=~/.elan/toolchains/leanprover--lean4---${grh.epoch}/lib/lean`,
+      `$ fln compare-challenge --config comparator.json --olean-epoch ${grh.epoch} --jobs ${scorecard.jobs} --json \\`,
+      "    $LIB .lake/build/lib/lean .lake/packages/*/.lake/build/lib/lean",
     ])}<div class="json-wrap"><p class="micro">The GRH run's output, abridged</p>${excerpt()}</div></div>
 <div class="agent-side"><div class="mcp reveal"><p class="micro">MCP tools, tested end to end over stdio</p><ul>${cli.mcpTools.map((t) => `<li><code>${escape(t)}</code></li>`).join("")}</ul></div>
 <div class="capsule reveal"><p class="micro">Proof capsules</p><p>${copy(
@@ -541,6 +551,7 @@ ${terminal("Re-check Lean's Prelude", [
   `$ git clone ${repoUrl} && cd franken_lean`,
   "$ bash scripts/ci/checkout_asupersync.sh",
   "$ cargo build --release --locked -p fln-cli --bins",
+  `$ elan toolchain install leanprover/lean4:${pin.reference}`,
   `$ target/release/fln check-module --json Init.Prelude ~/.elan/toolchains/leanprover--lean4---${pin.reference}/lib/lean`,
 ])}</div></section>`;
 

@@ -69,9 +69,9 @@ export const paths = {
   lock: "SUITE.lock",
   epochs: "crates/fln-olean/src/pin.rs",
   status: "IMPLEMENTATION_STATUS.md",
-  verbsTest: "crates/fln-cli/tests/cli_personalities_and_verbs.rs",
   mcpTest: "crates/fln-cli/tests/cache_replay_mcp_e2e.rs",
   landmarks: "web/evidence/landmarks.json",
+  pg1: `${EVIDENCE}/pg1_baseline/v4.32.0.json`,
 };
 
 interface FrontierResult {
@@ -93,6 +93,7 @@ const stdlibReceipt = json<{
   limits: string;
   exit: string;
   host: { cpus: number; captured_utc: string };
+  identity: { reference: { tag: string } };
   result: FrontierResult;
   not_established: string;
 }>(paths.stdlibReceipt);
@@ -152,6 +153,11 @@ function packRows(rows: Row[]) {
 }
 const stdlibRows = json<{ rows: Row[] }>(paths.stdlibRows).rows;
 if (stdlibRows.length !== stdlib.modules) throw new Error("The stdlib frontier result file and its receipt disagree on the module count.");
+/** Init.Prelude's accepted declarations in the stdlib run; it imports nothing, so this is its whole check. */
+export const preludeDeclarations = need(
+  stdlibRows.find((r) => r.module === "Init.Prelude" && r.verdict === "accepted")?.declarations,
+  "the accepted Init.Prelude row",
+);
 export const mapData = {
   verdicts: VERDICTS,
   stdlib: packRows(stdlibRows),
@@ -172,6 +178,8 @@ const matrixRuns = read(paths.matrix)
         per_width_ms: number[];
         class: string;
         modules: number;
+        pin: string;
+        unmatrixed_modules: number;
       },
   );
 const lastRun = need(matrixRuns.at(-1), "a thread-matrix observation");
@@ -205,7 +213,10 @@ export const t2 = {
   primaryIdentical: bothAccept.filter((r) => r[4] === "identical").length,
   /** Every declaration, including the equations, matchers and other auxiliaries Lean generates. */
   fullIdentical: bothAccept.filter((r) => r[5] === "identical").length,
+  /** When the ledger last changed at `rev`. */
+  date: git("log", "-1", "--format=%cs", rev, "--", paths.t2),
 };
+if (!t2.date) throw new Error("The T2 ledger has no history at this commit.");
 
 /* ---------- Ledgers ---------- */
 export const unsafeSites = [...read(paths.unsafe).matchAll(/^row FLN-UL-/gm)].length;
@@ -220,6 +231,14 @@ export const subsystems = [...read(paths.registry).matchAll(/^row ([^|]+)\|([^|]
   }))
   .filter((s) => s.owner === "franken_lean" && s.status === "active");
 
+/* ---------- Lean's parallel checker on the standard library ---------- */
+const pg1 = json<{ reference_baselines: { leanchecker_full_stdlib_parallel_tripartite: { command: string; peak_rss_kib: number } } }>(paths.pg1);
+const parallelRun = pg1.reference_baselines.leanchecker_full_stdlib_parallel_tripartite;
+// The page says this is leanchecker's parallel mode (no --fresh) over the whole standard library.
+if (!/ leanchecker Init Std Lean$/.test(parallelRun.command)) throw new Error(`${paths.pg1}: the parallel leanchecker baseline is no longer the whole-stdlib run.`);
+/** Peak memory of `leanchecker Init Std Lean` (parallel mode), in GiB. */
+export const parallelStockPeakGiB = need(parallelRun.peak_rss_kib, "the parallel leanchecker peak memory") / 1024 ** 2;
+
 /* ---------- Pins ---------- */
 const lock = read(paths.lock);
 export const pin = {
@@ -227,11 +246,28 @@ export const pin = {
   corpus: need(lock.match(/^corpus \S+ tag=(\S+)/m)?.[1], "the Corpus pin"),
   rust: need(lock.match(/^rust-nightly (\S+)/m)?.[1], "the Rust pin"),
 };
+// The evidence files are keyed by pin; the pages label them with SUITE.lock's. A pin bump must move both.
+const pinned = [paths.stdlibReceipt, paths.stdlibRows, paths.matrix, paths.pg1];
+if (stdlibReceipt.identity.reference.tag !== pin.reference || matrixRuns.some((r) => r.pin !== pin.reference) || pinned.some((p) => !p.includes(`/${pin.reference}.`)))
+  throw new Error(`The stdlib evidence, thread matrix or PG-1 baseline was recorded at another pin than SUITE.lock's ${pin.reference}.`);
+// "The run over Lean's standard library", "in each of N recorded runs": every run covers every
+// module, at the same widths and over the same units, or the sentence names only the last one.
+if (matrixRuns.some((r) => r.unmatrixed_modules !== 0 || r.modules !== stdlib.modules))
+  throw new Error("A thread-matrix run does not cover the whole standard library.");
+if (matrixRuns.some((r) => r.widths.join() !== lastRun.widths.join() || r.units_compared !== lastRun.units_compared))
+  throw new Error("The thread-matrix runs differ in widths or units compared; the determinism sentence describes only the last.");
 /** Where elan installs the pinned release's compiled library. */
 export const pinLib = `~/.elan/toolchains/leanprover--lean4---${pin.reference}/lib/lean`;
 const epochSource = read(paths.epochs);
 const recognized = epochSource.slice(epochSource.indexOf("pub const RECOGNIZED_EPOCHS"));
 export const epochs = [pin.reference, ...[...recognized.slice(0, recognized.indexOf("];")).matchAll(/tag: "(v[^"]+)"/g)].map((m) => m[1]!)];
+// The pages call the last of these the latest, so they must climb.
+const version = (tag: string) => need(tag.match(/^v(\d+)\.(\d+)\.(\d+)/), `a version in ${tag}`).slice(1).map(Number);
+for (let i = 1; i < epochs.length; i++) {
+  const [a, b] = [version(epochs[i - 1]!), version(epochs[i]!)];
+  const later = a[0]! !== b[0]! ? b[0]! > a[0]! : a[1]! !== b[1]! ? b[1]! > a[1]! : b[2]! > a[2]!;
+  if (!later) throw new Error(`${paths.epochs}: the recognized epochs are not in ascending order (${epochs[i - 1]} before ${epochs[i]}).`);
+}
 
 /* ---------- The code itself ---------- */
 const tracked = git("ls-tree", "-r", "-z", "--name-only", rev, "--", "crates", "tools", "tribunal")
@@ -241,7 +277,8 @@ let rustLines = 0;
 let tests = 0;
 const crateLines = new Map<string, number>();
 for (const [path, text] of readMany(tracked)) {
-  const lines = text.split("\n").length;
+  // Newline-terminated lines, plus a final line that lacks its newline.
+  const lines = (text.match(/\n/g)?.length ?? 0) + (text.length > 0 && !text.endsWith("\n") ? 1 : 0);
   rustLines += lines;
   tests += text.match(/^\s*#\[test\]/gm)?.length ?? 0;
   const crate = path.match(/^(?:crates|tools)\/([^/]+)\//)?.[1];
@@ -314,6 +351,21 @@ function publication(): { published: boolean; notOnGitHub: number } {
   if (ancestor > 1) throw new Error("git merge-base --is-ancestor failed");
   return { published: ancestor === 0, notOnGitHub: Number(git("rev-list", "--count", `${tip}..${rev}`)) };
 }
+const onGitHubCache = new Map<string, boolean>();
+const knowsGitHub = Bun.spawnSync(["git", "-C", repoRoot, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+/**
+ * Whether GitHub's main (as of the last fetch) has `path`, so a link to it there resolves; undefined
+ * when this checkout has no record of GitHub's main at all.
+ */
+export function onGitHub(path: string): boolean | undefined {
+  if (!knowsGitHub) return undefined;
+  let has = onGitHubCache.get(path);
+  if (has === undefined) {
+    has = Bun.spawnSync(["git", "-C", repoRoot, "cat-file", "-e", `refs/remotes/origin/main:${path}`], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+    onGitHubCache.set(path, has);
+  }
+  return has;
+}
 export const history = {
   ...publication(),
   commits: Number(git("rev-list", "--count", rev)),
@@ -335,33 +387,30 @@ export const unpublished = history.published
     : "This checkout has no record of GitHub's main, so whether a fresh clone has every command described here is unknown.";
 
 /*
- * ---------- The command line as its own tests describe it ----------
- * The status check is dated, and commands land after it. These two facts come from the tests that
- * assert them at `rev`, so a verb that starts working, or stops, moves the page with it.
+ * ---------- The MCP tools, as the CLI's end-to-end test drives them ----------
+ * A tool the test calls only as a labelled negative control (the default-off write tool, which
+ * must answer "disabled") is not a working tool. A working tool may also have control calls.
  */
-const unimplemented = need(
-  read(paths.verbsTest).match(/fn unimplemented_verbs_exit_five_with_a_typed_notice\(\) \{\s*for \(args, expected_gate\) in \[(.*)\] \{/)?.[1],
-  "the list of verbs that exit 5",
-);
-const mcpCalls = [...read(paths.mcpTest).matchAll(/"tools\/call","params":\{+"name":"(fln_[a-z_]+)"/g)].map((m) => m[1]!);
+const mcpSource = read(paths.mcpTest);
+const callMatches = [...mcpSource.matchAll(/"tools\/call","params":\{+"name":"(fln_[a-z_]+)"/g)];
+const mcpCalls = callMatches.map((m, i) => {
+  const lineStart = mcpSource.lastIndexOf("\n", m.index!);
+  const previous = mcpSource.slice(mcpSource.lastIndexOf("\n", lineStart - 1) + 1, lineStart);
+  const control = /negative control/i.test(previous) || /negative control/i.test(mcpSource.slice(lineStart, m.index!));
+  // What the test asserts about this call: the source up to the next call.
+  const asserts = mcpSource.slice(m.index!, callMatches[i + 1]?.index ?? mcpSource.length);
+  return { tool: m[1]!, control, asserts };
+});
 export const cli = {
-  /** Each verb the tests require to exit 5 with a not-implemented notice, e.g. "doctor --sql". */
-  exit5: [...unimplemented.matchAll(/vec!\[([^\]]*)\]/g)].map((m) => (JSON.parse(`[${m[1]}]`) as string[]).join(" ")),
-  /** The MCP tools the end-to-end test calls over stdio, in the order it first calls them. */
-  mcpTools: [...new Set(mcpCalls)],
-  mcpSince: git("log", "--diff-filter=A", "--format=%cs", rev, "--", paths.mcpTest).split("\n").at(-1)!,
+  /** The MCP tools the end-to-end test calls over stdio and expects to work, in the order it first calls them. */
+  mcpTools: [...new Set(mcpCalls.filter((c) => !c.control).map((c) => c.tool))],
 };
-// The page says nothing records elaboration traces yet; at `rev` only the CLI (a reader) depends on fln-trace.
-const traceUsers = git("grep", "-l", "-e", "^fln-trace", rev, "--", "crates/*/Cargo.toml")
-  .split("\n")
-  .map((l) => l.slice(rev.length + 1))
-  .filter((p) => p !== "crates/fln-trace/Cargo.toml");
-if (traceUsers.join() !== "crates/fln-cli/Cargo.toml")
-  throw new Error(`fln-trace now has other consumers (${traceUsers.join(", ")}); recheck the site's replay item.`);
-// The page names these four tools.
+const controlOnly = [...new Set(mcpCalls.map((c) => c.tool))].filter((t) => !cli.mcpTools.includes(t));
+// The page names these four tools; a tool called only as a control must still be asserted disabled.
 const named = ["fln_check_source", "fln_goal_state", "fln_fork_snapshot", "fln_search_lemmas"];
-if (cli.exit5.length === 0 || !cli.mcpSince || named.some((t) => !cli.mcpTools.includes(t)))
-  throw new Error("The CLI tests no longer say what the site says about the command line.");
+const assertedDisabled = (t: string) => mcpCalls.some((c) => c.tool === t && c.control && /disabled/.test(c.asserts));
+if (named.some((t) => !cli.mcpTools.includes(t)) || !controlOnly.every(assertedDisabled))
+  throw new Error("The MCP end-to-end test no longer says what the site says about the agent tools.");
 
 /* ---------- The latest reality check in IMPLEMENTATION_STATUS.md ---------- */
 const statusText = read(paths.status);
@@ -436,6 +485,9 @@ interface LandmarkFile {
         forbiddenAxiomsFound: unknown[];
         unsafeDepsFound: unknown[];
         resultLogicalRoot: string;
+        solutionModule: string;
+        /** The published statement file the theorems were matched against; null when none was supplied. */
+        challengeModule: string | null;
         verifiedTargets: { name: string; axioms: string[] }[];
       };
       time: Record<string, string>;
@@ -451,6 +503,8 @@ const wall = (s: string | undefined, what: string) => {
   return parts.reduce((total, p) => total * 60 + p, 0);
 };
 const landmarkFile = json<LandmarkFile>(paths.landmarks);
+/** The landmark runs exactly as recorded at `rev`, for anything that quotes a run verbatim. */
+export const landmarkRuns = landmarkFile.targets as unknown as { id: string; frankenlean: { result: Record<string, unknown>; time: Record<string, string> } }[];
 export const landmarks = landmarkFile.targets.map((t) => {
   const r = t.frankenlean.result;
   const ok =
@@ -461,10 +515,17 @@ export const landmarks = landmarkFile.targets.map((t) => {
     r.unsafeDepsFound.length === 0 &&
     t.frankenlean.time["Exit status"] === "0" &&
     t.leanchecker.time["Exit status"] === "0" &&
-    r.usedAxioms.every((a) => r.permittedAxioms.includes(a));
+    // The page says only Lean's standard three were permitted, and that leanchecker checked the same module.
+    [...r.permittedAxioms].sort().join() === "Classical.choice,Quot.sound,propext" &&
+    r.usedAxioms.every((a) => r.permittedAxioms.includes(a)) &&
+    (t.leanchecker.time["Command being timed"] ?? "").endsWith(` --fresh ${r.solutionModule}`);
   if (!ok) throw new Error(`${paths.landmarks}: ${t.id} no longer records a verified, dual-checked run that matches leanchecker.`);
   const fln = wall(t.frankenlean.time[WALL], `${t.id} FrankenLean wall time`);
   const stock = wall(t.leanchecker.time[WALL], `${t.id} leanchecker wall time`);
+  /** CPU-seconds from GNU time's share of one CPU over the wall clock. */
+  const cpu = (time: Record<string, string>, what: string) =>
+    (Number(need(time["Percent of CPU this job got"]?.match(/^(\d+)%$/)?.[1], `${t.id} ${what} CPU share`)) / 100) * wall(time[WALL], what);
+  const rssKiB = (time: Record<string, string>, what: string) => Number(need(time["Maximum resident set size (kbytes)"], `${t.id} ${what} peak memory`));
   return {
     id: t.id,
     title: t.title,
@@ -477,7 +538,12 @@ export const landmarks = landmarkFile.targets.map((t) => {
     bytes: r.artifactBytes,
     axioms: r.usedAxioms,
     theorems: r.verifiedTargets.map((v) => v.name),
+    /** Whether the theorems were matched against a published statement file. */
+    challenged: r.challengeModule !== null,
     root: r.resultLogicalRoot,
+    flnCpu: cpu(t.frankenlean.time, "FrankenLean"),
+    stockCpu: cpu(t.leanchecker.time, "leanchecker"),
+    flnPeakKiB: rssKiB(t.frankenlean.time, "FrankenLean"),
     fln,
     stock,
     speedup: stock / fln,
@@ -494,6 +560,8 @@ export const scorecard = {
   jobs: Number([...jobs][0]),
   ramGiB: Number(need(landmarkFile.host.match(/(\d+) GiB RAM/)?.[1], "the landmark host's memory")),
   targets: landmarks.length,
+  /** The landmark count as prose spells it: "six". */
+  targetsWord: need(["two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"][landmarks.length - 2], "the landmark count in words"),
   stock: totalStock,
   fln: totalFln,
   speedup: totalStock / totalFln,
@@ -502,10 +570,18 @@ export const scorecard = {
   declarations: landmarks.reduce((s, l) => s + l.declarations, 0),
   bytes: landmarks.reduce((s, l) => s + l.bytes, 0),
   theorems: landmarks.reduce((s, l) => s + l.theorems.length, 0),
+  /** Theorems matched against a statement file their authors published. */
+  matched: landmarks.reduce((s, l) => s + (l.challenged ? l.theorems.length : 0), 0),
+  /** Total CPU time over total CPU time: FrankenLean spends more CPU to finish sooner. */
+  cpuRatio: landmarks.reduce((s, l) => s + l.flnCpu, 0) / landmarks.reduce((s, l) => s + l.stockCpu, 0),
+  /** FrankenLean's largest peak resident memory across the runs, in GiB. */
+  flnPeakGiB: Math.max(...landmarks.map((l) => l.flnPeakKiB)) / 1024 ** 2,
   recorded: landmarkFile.recorded,
   host: landmarkFile.host,
   method: landmarkFile.method,
 };
+/** "six" → "Six". */
+export const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 /** 29,320 s → "8h 08m 40s". */
 export const hms = (s: number) => {
   const t = Math.round(s);
@@ -520,15 +596,24 @@ const deps = (crate: string) => {
   const manifest = read(`crates/${crate}/Cargo.toml`);
   if (/^\[(?:target\..*\.)?(?:build-)?dependencies\./m.test(manifest) || /^\[target\./m.test(manifest))
     throw new Error(`crates/${crate}/Cargo.toml declares dependencies in a form this reader does not follow.`);
-  const start = manifest.indexOf("\n[dependencies]\n");
-  if (start < 0) return [];
-  const body = manifest.slice(start + "\n[dependencies]\n".length);
-  const block = body.slice(0, body.search(/^\[/m) < 0 ? undefined : body.search(/^\[/m));
+  // A header with trailing space, a comment or CRLF still counts; a table the reader cannot find
+  // while the text names one is refused rather than read as "no dependencies".
+  const text = manifest.replace(/\r\n/g, "\n");
+  const header = /^\[dependencies\][ \t]*(?:#.*)?$/m.exec(text);
+  if (!header) {
+    if (/\[dependencies\]/.test(text)) throw new Error(`crates/${crate}/Cargo.toml has a [dependencies] table this reader cannot find.`);
+    return [];
+  }
+  const body = text.slice(header.index + header[0].length + 1);
+  const end = body.search(/^\[/m);
+  const block = end < 0 ? body : body.slice(0, end);
   return [...block.matchAll(/^([a-z0-9_-]+)(?:\.[a-z-]+)?\s*=/gm)].map((m) => m[1]!);
 };
 const forbids = (crate: string) => /^#!\[forbid\(unsafe_code\)\]/m.test(read(`crates/${crate}/src/lib.rs`));
 const kernelDeps = deps("fln-kernel");
 const checkerDeps = deps("fln-checker");
+// Both checkers build on fln-core; an empty list means the reader failed, not that they have none.
+if (!kernelDeps.length || !checkerDeps.length) throw new Error("A checker's [dependencies] read as empty; the guards below would pass vacuously.");
 /** Every crate a crate depends on, transitively, through [dependencies] tables only. */
 const closure = (crate: string, seen = new Set<string>()): Set<string> => {
   for (const d of deps(crate)) {

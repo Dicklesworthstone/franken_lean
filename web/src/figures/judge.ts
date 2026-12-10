@@ -37,6 +37,8 @@ const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: 
 const mb = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MB`;
 const secs = (ms: number) => (ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`);
 const count = (k: number, one: string, many = `${one}s`) => `${k.toLocaleString("en-US")} ${k === 1 ? one : many}`;
+/** How many names one level of a traced slice lists before summarizing the rest. */
+const SHOWN_PER_STEP = 120;
 
 export default function judge(root: HTMLElement) {
   const wasm = root.dataset.judge!;
@@ -51,6 +53,12 @@ export default function judge(root: HTMLElement) {
   const input = form.querySelector<HTMLInputElement>("input")!;
   const list = root.querySelector<HTMLDataListElement>("datalist")!;
   const out = root.querySelector<HTMLElement>("[data-ask-out]")!;
+  // The trace panel holds whole dependency columns, so it is not a live region; this line says the gist.
+  const status = root.querySelector<HTMLElement>("[data-ask-status]")!;
+  const hint = (text: string) => {
+    out.replaceChildren(el("p", "ask-hint", text));
+    status.textContent = text;
+  };
 
   // The Judge and the capsule download once, together, and every run reuses them.
   let bytes: Promise<Uint8Array> | undefined;
@@ -60,18 +68,23 @@ export default function judge(root: HTMLElement) {
   function assets() {
     bytes ??= (async () => {
       step("fetch").dataset.s = "run";
-      const [capsule] = await Promise.all([
-        fetchGzip(capsuleUrl, (n) => {
-          gotCapsule = n;
-          showBytes();
-        }),
-        loadEngine(wasm, (n) => {
-          gotJudge = n;
-          showBytes();
-        }),
-      ]);
-      step("fetch").dataset.s = "ok";
-      return capsule;
+      try {
+        const [capsule] = await Promise.all([
+          fetchGzip(capsuleUrl, (n) => {
+            gotCapsule = n;
+            showBytes();
+          }),
+          loadEngine(wasm, (n) => {
+            gotJudge = n;
+            showBytes();
+          }),
+        ]);
+        step("fetch").dataset.s = "ok";
+        return capsule;
+      } catch (error) {
+        step("fetch").dataset.s = "no";
+        throw error;
+      }
     })();
     bytes.catch(() => (bytes = undefined));
     return bytes;
@@ -105,7 +118,8 @@ export default function judge(root: HTMLElement) {
     const why = root.querySelector<HTMLElement>(".judge-note") ?? el("p", "judge-note");
     why.textContent = note ?? "";
     why.hidden = !note;
-    step("verdict").after(why);
+    // After the list, not inside it: an <ol> holds only list items.
+    step("verdict").closest("ol")!.after(why);
   }
 
   let running = false;
@@ -113,21 +127,35 @@ export default function judge(root: HTMLElement) {
     step("verdict").dataset.s = "no";
     value("verdict").textContent = `The Judge stopped: ${message}`;
   };
+  // While a run is in progress every control refuses. aria-disabled rather than disabled, so the
+  // button just pressed keeps keyboard focus; the handlers check `running` themselves.
+  const controls = () => [verify, tamper, ...root.querySelectorAll<HTMLButtonElement>("[data-name], [data-ask] button")];
+  function lock(on: boolean) {
+    for (const b of controls()) {
+      if (on) b.setAttribute("aria-disabled", "true");
+      else b.removeAttribute("aria-disabled");
+    }
+    input.readOnly = on;
+    root.classList.toggle("busy", on);
+  }
   async function guard(task: () => Promise<void>, fail: (message: string) => void = stopped) {
     if (running) return;
     running = true;
-    verify.disabled = true;
-    tamper.disabled = true;
-    root.classList.add("busy");
+    lock(true);
     try {
       await task();
     } catch (error) {
+      // A step left mid-run would read as still running; it stopped with the run.
+      for (const s of ["fetch", "check"]) {
+        if (step(s).dataset.s !== "run") continue;
+        step(s).dataset.s = "no";
+        if (s === "check") value(s).textContent = "";
+      }
       fail((error as Error).message);
     } finally {
       running = false;
-      verify.disabled = false;
+      lock(false);
       tamper.disabled = false;
-      root.classList.remove("busy");
     }
   }
 
@@ -167,13 +195,20 @@ export default function judge(root: HTMLElement) {
   /* ---------- What does it trust? ---------- */
   let index: Promise<Index> | undefined;
   const names = () => {
-    index ??= fetch(indexUrl).then((r) => {
-      if (!r.ok) throw new Error(`the index did not load (${r.status})`);
-      return r.json() as Promise<Index>;
-    });
+    if (!index) {
+      const loading = fetch(indexUrl).then((r) => {
+        if (!r.ok) throw new Error(`the index did not load (${r.status})`);
+        return r.json() as Promise<Index>;
+      });
+      // A failed load is forgotten, so the next keystroke or trace tries again.
+      loading.catch(() => {
+        if (index === loading) index = undefined;
+      });
+      index = loading;
+    }
     return index;
   };
-  input.addEventListener("focus", () => void names().catch(() => (index = undefined)), { once: true });
+  input.addEventListener("focus", () => void names().catch(() => undefined), { once: true });
   input.addEventListener("input", async () => {
     const q = input.value.trim().toLowerCase();
     if (q.length < 2) return list.replaceChildren();
@@ -203,18 +238,21 @@ export default function judge(root: HTMLElement) {
       lead.append(".");
     }
     out.append(lead);
+    status.textContent = lead.textContent ?? "";
     const cols = el("div", "slice");
     for (let d = 0; d <= s.max_depth_reached; d++) {
       const at = s.nodes.filter((x) => x.depth === d);
       const col = el("div", "slice-col");
       col.append(el("p", "micro", d === 0 ? "The declaration" : `${d} ${d === 1 ? "step" : "steps"} · ${at.length}`));
       const ul = el("ul");
-      for (const x of at) {
+      // A wide level is summarized past its first entries; the count above it stays exact.
+      for (const x of at.slice(0, SHOWN_PER_STEP)) {
         const li = el("li", `k-${x.kind}`);
         li.title = `${x.kind} in ${x.module}`;
         li.append(el("code", undefined, x.name));
         ul.append(li);
       }
+      if (at.length > SHOWN_PER_STEP) ul.append(el("li", "more", `and ${count(at.length - SHOWN_PER_STEP, "more", "more")}`));
       col.append(ul);
       cols.append(col);
     }
@@ -222,23 +260,44 @@ export default function judge(root: HTMLElement) {
     out.append(el("p", "slice-meta", `Capsule re-verified and the slice traced in ${secs(ms)}, in your browser.`));
   }
 
+  /**
+   * The size and depth of `target`'s dependency closure, walked over the index's edges exactly as
+   * the Judge walks them (breadth first, names outside the capsule counted but not expanded), so
+   * the trace can ask for the budget it needs instead of the Judge's default.
+   */
+  function closure(ix: Index, target: string) {
+    const deps = new Map(ix.rows.map((r) => [r[0], r[3]]));
+    const depth = new Map([[target, 0]]);
+    const queue = [target];
+    let deepest = 0;
+    for (let i = 0; i < queue.length; i++) {
+      const at = depth.get(queue[i]!)!;
+      deepest = Math.max(deepest, at);
+      for (const d of deps.get(queue[i]!) ?? []) {
+        if (depth.has(d)) continue;
+        depth.set(d, at + 1);
+        queue.push(d);
+      }
+    }
+    return { nodes: depth.size, depth: deepest };
+  }
+
   async function ask(name: string) {
     const target = name.trim();
-    if (!target) return;
+    if (!target || running) return;
     input.value = target;
-    const told = (message: string) => out.replaceChildren(el("p", "ask-hint", `The trace stopped: ${message}`));
+    const told = (message: string) => hint(`The trace stopped: ${message}`);
     await guard(async () => {
-      const ix = await names().catch((e: Error) => {
-        index = undefined;
-        throw e;
-      });
+      const ix = await names();
       if (!ix.rows.some((r) => r[0] === target)) {
-        out.replaceChildren(el("p", "ask-hint", `There is no declaration named ${target} in the capsule. Names are case-sensitive; the suggestions list the ones that exist.`));
+        hint(`There is no declaration named ${target} in the capsule. Names are case-sensitive; the suggestions list the ones that exist.`);
         return;
       }
-      out.replaceChildren(el("p", "ask-hint", `Tracing ${target}…`));
+      hint(`Tracing ${target}…`);
       const capsule = await assets();
-      const { answer, code, ms } = await judgeRun<Slice>(["--flnpack", "--deps", target], capsule);
+      const need = closure(ix, target);
+      const budget = ["--max-nodes", String(need.nodes), "--max-depth", String(Math.max(need.depth, 1))];
+      const { answer, code, ms } = await judgeRun<Slice>(["--flnpack", "--deps", target, ...budget], capsule);
       if (code !== 0) throw new Error(`the Judge exited ${code}`);
       slice(answer, ms);
     }, told);

@@ -58,7 +58,8 @@ for (const [page, html] of pages) {
     }
   }
 
-  for (const [, src] of html.matchAll(/\s(?:src|content)="(?:https?:\/\/[^/"]+)?(\/[^"]+\.(?:js|css|svg|jpg|png|woff2|json))(?:\?[^"]*)?"/g))
+  // Assets named by src, meta content, or a data-* attribute the client scripts fetch (engines, capsule, maps).
+  for (const [, src] of html.matchAll(/\s(?:src|content|data-[a-z-]+)="(?:https?:\/\/[^/"]+)?(\/[^"]+\.(?:js|css|svg|jpg|png|woff2|json|gz|wasm))(?:\?[^"]*)?"/g))
     if (!existsSync(join(out, src!))) problems.push(`asset ${src} is missing`);
 
   const image = html.match(/property="og:image" content="([^"]+)"/)?.[1];
@@ -67,6 +68,9 @@ for (const [page, html] of pages) {
 
   // Text that only appears when a template or a number went wrong.
   const text = html.replace(/<script[\s\S]*?<\/script>/g, "").replace(/<[^>]+>/g, " ");
+  // The same leaks inside attribute values: inline styles, data-* payloads, meta content.
+  for (const [, value] of html.replace(/<script[\s\S]*?<\/script>/g, "").matchAll(/\s[a-z-]+="([^"]*)"/g))
+    if (/\b(?:undefined|NaN)\b|\[object Object\]/.test(value!)) problems.push(`an attribute holds a broken value: "${value!.slice(0, 80)}"`);
   for (const leak of ["undefined", "NaN", "[object Object]", "null "])
     if (text.includes(leak)) problems.push(`the page text contains "${leak.trim()}"`);
   if (/\*[^*\s][^*]*\*/.test(text.replace(/\$ [^\n]*/g, ""))) problems.push("unrendered *emphasis* markers in the text");

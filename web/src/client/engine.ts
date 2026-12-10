@@ -4,18 +4,44 @@
 export type EngineResult = { code: number; stdout: string; stderr: string; ms: number };
 
 const THREADS = 6;
-// The module's shared-memory import: at least 48 pages, at most 16,384 (1 GiB), as linked.
-const MEMORY = { initial: 256, maximum: 16384, shared: true } as const;
+// The module's shared-memory import: at least 159 pages (its 8 MiB stack and data), at most 16,384
+// (1 GiB), as linked. A smaller maximum still links; browsers that cannot reserve 1 GiB of address
+// space (some phones) get the next size down.
+const INITIAL_PAGES = 256;
+const MAXIMUM_PAGES = [16384, 8192, 4096];
 
 const compiled = new Map<string, Promise<WebAssembly.Module>>();
 const args0 = (wasm: string) => wasm.split("/").pop()!.replace(/\.wasm.*$/, "");
 
-export const engineAvailable = () => typeof SharedArrayBuffer !== "undefined" && self.crossOriginIsolated === true;
+/** Why the threaded engine cannot run in this page, or "" when it can. */
+export function engineUnavailable() {
+  if (typeof DecompressionStream !== "function") return "This browser cannot unpack the engine (it lacks DecompressionStream). Recent Chrome, Edge, Firefox and Safari can.";
+  if (typeof SharedArrayBuffer === "undefined" || self.crossOriginIsolated !== true)
+    return "The engine needs shared memory, which this page was not given here. Recent Chrome, Edge, Firefox and Safari provide it on frankenlean.com.";
+  return "";
+}
+
+function sharedMemory() {
+  for (const maximum of MAXIMUM_PAGES) {
+    try {
+      return new WebAssembly.Memory({ initial: INITIAL_PAGES, maximum, shared: true });
+    } catch (error) {
+      // Engines differ in what they throw when the reservation fails (RangeError in Chromium);
+      // a TypeError would mean the descriptor itself is wrong, which no smaller size fixes.
+      if (error instanceof TypeError || maximum === MAXIMUM_PAGES.at(-1)) throw error;
+    }
+  }
+  throw new Error("unreachable");
+}
 
 /** Fetch a gzip-compressed asset and inflate it in the browser, reporting bytes as they arrive. */
 export async function fetchGzip(url: string, progress?: (received: number) => void) {
-  const response = await fetch(url);
-  if (!response.ok || !response.body) throw new Error(`${url.split("?")[0]} did not load (${response.status})`);
+  if (typeof DecompressionStream !== "function") throw new Error("this browser cannot unpack gzip files (it lacks DecompressionStream)");
+  const file = url.split("?")[0]!.split("/").pop();
+  const response = await fetch(url).catch((error: Error) => {
+    throw new Error(`${file} did not download (${error.message})`);
+  });
+  if (!response.ok || !response.body) throw new Error(`${file} did not load (${response.status})`);
   let received = 0;
   const counted = response.body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
@@ -52,40 +78,57 @@ export async function runEngine(
 ): Promise<EngineResult> {
   const module = await loadEngine(wasm);
   const pool = threads ? THREADS : 0;
-  const memory = threads ? new WebAssembly.Memory(MEMORY) : undefined;
+  const memory = threads ? sharedMemory() : undefined;
   const control = threads ? new SharedArrayBuffer(4 * (4 + THREADS * 4)) : new ArrayBuffer(16);
   const workers: Worker[] = [];
-  const stop = () => workers.forEach((w) => w.terminate());
   try {
-    const ready = Array.from({ length: pool }, (_, slot) => {
-      const w = new Worker(worker, { type: "module", name: `fln-thread-${slot}` });
-      workers.push(w);
-      return new Promise<void>((resolve, reject) => {
-        w.onmessage = (e) => (e.data?.type === "ready" ? resolve() : reject(new Error(e.data?.message ?? "thread fault")));
-        w.onerror = (e) => reject(new Error(e.message));
-        w.postMessage({ type: "init", role: "thread", module, memory, control, slot, slots: pool, args: [] });
-      });
-    });
-    await Promise.all(ready);
+    // One deadline covers the whole request, thread start-up included: a worker that never
+    // answers still ends the run.
     return await new Promise<EngineResult>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("the engine ran past its time limit")), timeoutMs);
-      const fail = (message: string) => {
+      let settled = false;
+      const timer = setTimeout(() => fail("the engine ran past its time limit"), timeoutMs);
+      function fail(message: string) {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         reject(new Error(message));
-      };
-      // A thread that traps cannot be joined, so its fault ends the whole request.
-      for (const w of workers) w.onmessage = (e) => e.data?.type === "fault" && fail(`${e.data.message}\n${e.data.stderr ?? ""}`.trim());
-      const main = new Worker(worker, { type: "module", name: "fln-process" });
-      workers.push(main);
-      main.onerror = (e) => fail(e.message);
-      main.onmessage = (e) => {
-        clearTimeout(timer);
-        if (e.data?.type === "done") resolve(e.data as EngineResult);
-        else reject(new Error(`${e.data?.message ?? "engine fault"}\n${e.data?.stderr ?? ""}`.trim()));
-      };
-      main.postMessage({ type: "init", role: "process", module, memory, control, slot: -1, slots: pool, args: [args0(wasm), ...args], input });
+      }
+      const faulted = (data: { message?: string; stderr?: string } | undefined, fallback: string) =>
+        fail(`${data?.message || fallback}\n${data?.stderr ?? ""}`.trim());
+      // A worker script that fails to load fires a plain Event with no message.
+      const died = (e: Event, who: string) => fail((e as ErrorEvent).message || `the ${who} worker did not start`);
+      function startProcess() {
+        if (settled) return; // a late "ready" after a failure starts nothing
+        const main = new Worker(worker, { type: "module", name: "fln-process" });
+        workers.push(main);
+        main.onerror = (e) => died(e, "engine's");
+        main.onmessageerror = () => fail("the engine's worker could not read its message");
+        main.onmessage = (e) => {
+          if (e.data?.type !== "done") return faulted(e.data, "engine fault");
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(e.data as EngineResult);
+        };
+        main.postMessage({ type: "init", role: "process", module, memory, control, slot: -1, slots: pool, args: [args0(wasm), ...args], input });
+      }
+      let ready = 0;
+      for (let slot = 0; slot < pool; slot++) {
+        const w = new Worker(worker, { type: "module", name: `fln-thread-${slot}` });
+        workers.push(w);
+        // The process starts once every thread is waiting; a thread that traps cannot be joined,
+        // so its fault, before or after that, ends the whole request.
+        w.onmessage = (e) => {
+          if (e.data?.type !== "ready") return faulted(e.data, "thread fault");
+          if (++ready === pool) startProcess();
+        };
+        w.onerror = (e) => died(e, "thread");
+        w.onmessageerror = () => fail("a thread worker could not read its message");
+        w.postMessage({ type: "init", role: "thread", module, memory, control, slot, slots: pool, args: [] });
+      }
+      if (pool === 0) startProcess();
     });
   } finally {
-    stop();
+    for (const w of workers) w.terminate();
   }
 }

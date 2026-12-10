@@ -10,15 +10,15 @@ const IMPLEMENTATION_STATUS = "IMPLEMENTATION_STATUS.md";
 const MILESTONES: [value: string, what: string, detail: string, date: string, path: string][] = [
   [
     `${scorecard.speedup.toFixed(2)}×`,
-    "faster than Lean's checker on six landmark proofs",
-    `${hms(scorecard.stock)} of \`leanchecker\` in ${hms(scorecard.fln)}, ${n(scorecard.declarations)} declarations through both kernels.`,
+    `faster than Lean's checker on ${scorecard.targetsWord} landmark proofs`,
+    `${hms(scorecard.stock)} of \`leanchecker --fresh\` in ${hms(scorecard.fln)} of wall clock with ${scorecard.jobs} jobs, ${n(scorecard.declarations)} declaration checks through both kernels.`,
     scorecard.recorded,
     paths.landmarks,
   ],
   [
-    String(scorecard.theorems),
+    String(scorecard.matched),
     "landmark theorems matched to their published statements",
-    "`fln compare-challenge` checked each one against the challenge file its authors released, with only `propext`, `Quot.sound` and `Classical.choice` allowed.",
+    `\`fln compare-challenge\` checked each one against the challenge file its authors released. All ${scorecard.theorems} landmark theorems were verified with only \`propext\`, \`Quot.sound\` and \`Classical.choice\` allowed.`,
     scorecard.recorded,
     paths.landmarks,
   ],
@@ -39,15 +39,15 @@ const MILESTONES: [value: string, what: string, detail: string, date: string, pa
   [
     n(reality.rebuildBytes),
     "bytes of Lean's Prelude rebuilt identically",
-    "FrankenLean writes all three `.olean` parts of `Init.Prelude` byte for byte as Lean writes them.",
+    "`fln olean verify-rebuild` decodes Lean's own `Init.Prelude` files and re-encodes all three `.olean` parts byte for byte.",
     reality.date,
     IMPLEMENTATION_STATUS,
   ],
   [
     `${t2.verdictsAgree} / ${t2.files}`,
     "source files reach Lean's verdict",
-    `Elaborated from source by both toolchains and compared declaration by declaration; ${t2.primaryIdentical} produce identical terms.`,
-    "rolling",
+    `Elaborated from source by both toolchains and compared declaration by declaration; in ${t2.primaryIdentical}, every declaration matches Lean's by name and type.`,
+    t2.date,
     paths.t2,
   ],
   [
@@ -80,7 +80,7 @@ const MILESTONES: [value: string, what: string, detail: string, date: string, pa
 export const status = () => `
 <section class="page-head"><div class="wrap"><p class="kick">Roadmap</p><h1 class="d2">${title("From landmark proofs *to all of Lean*.")}</h1>
 <p class="lede">${copy(
-  `FrankenLean already re-verifies six landmark Lean formalizations ${scorecard.speedup.toFixed(1)}× faster than Lean's own checker, rebuilds Lean's Prelude byte for byte, and builds modules that Lean itself imports. The design plan makes ${reality.vision.length} commitments in all. Here is what has landed, with the file behind each number, and the next milestone for every part of the plan.`,
+  `FrankenLean already re-verifies ${scorecard.targetsWord} landmark Lean formalizations ${scorecard.speedup.toFixed(1)}× faster than Lean's own checker, re-encodes Lean's Prelude byte for byte, and builds modules that Lean itself imports. The design plan makes ${reality.vision.length} commitments in all. Here is what has landed, with the file behind each number, and the next milestone for every part of the plan.`,
 )}</p>
 <p class="page-note">${copy(
   `Generated from [${IMPLEMENTATION_STATUS}](${repoUrl}/blob/main/${IMPLEMENTATION_STATUS}) and the evidence files it cites, at commit \`${history.head}\`.${unpublished ? ` ${unpublished}` : ""}`,

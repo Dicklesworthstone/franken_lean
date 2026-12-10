@@ -26,11 +26,14 @@ async function judge(args) {
 }
 
 const items = [];
-for (let offset = 0; ; offset += 256) {
+for (let offset = 0; ; ) {
   const page = await judge(["--flnpack", "--browse", "--offset", String(offset), "--page-size", "256"]);
   if (!page.accepted) throw new Error(`the Judge did not accept the capsule: ${JSON.stringify(page)}`);
   items.push(...page.items);
   if (!page.has_more) break;
+  // A page that claims more but advances nothing would loop forever.
+  if (page.items.length === 0) throw new Error(`the Judge reported more declarations after offset ${offset} but returned none`);
+  offset += page.items.length;
 }
 const modules = [...new Set(items.map((d) => d.module))].sort();
 const kinds = [...new Set(items.map((d) => d.kind))].sort();

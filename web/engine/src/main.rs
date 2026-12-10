@@ -402,13 +402,22 @@ fn brackets(info: BinderInfo) -> (&'static str, &'static str) {
     }
 }
 
-fn binder(name: &Name, depth: usize) -> String {
+/// The name a new binder is printed with. A name already in scope gets a `_1`, `_2`, … suffix, so a
+/// variable never reads as a different, shadowed one.
+fn binder(name: &Name, names: &[String]) -> String {
     let shown = name.to_display_string();
-    if shown.is_empty() || shown.contains("_@") || shown.contains('.') {
-        format!("x{depth}")
+    let base = if shown.is_empty() || shown.contains("_@") || shown.contains('.') {
+        String::from("x")
     } else {
         shown
+    };
+    if !names.contains(&base) {
+        return base;
     }
+    (1..)
+        .map(|k| format!("{base}_{k}"))
+        .find(|candidate| !names.contains(candidate))
+        .unwrap_or(base)
 }
 
 /// Precedence: 0 = top (binders allowed), 1 = function position, 2 = argument.
@@ -427,7 +436,7 @@ fn print_expr(expr: &Expr, names: &mut Vec<String>, prec: u8, out: &mut String) 
             }
         }
         ExprNode::FVar { .. } | ExprNode::MVar { .. } => out.push('?'),
-        ExprNode::Sort { level } => print_sort(level, out),
+        ExprNode::Sort { level } => print_sort(level, prec >= 2, out),
         ExprNode::Const { name, .. } => out.push_str(&name.to_display_string()),
         ExprNode::App { .. } => {
             let mut args = Vec::new();
@@ -459,7 +468,7 @@ fn print_expr(expr: &Expr, names: &mut Vec<String>, prec: u8, out: &mut String) 
             if prec > 0 {
                 out.push('(');
             }
-            let n = binder(binder_name, names.len());
+            let n = binder(binder_name, names);
             let (open, close) = brackets(*binder_info);
             out.push_str("fun ");
             out.push_str(open);
@@ -484,9 +493,10 @@ fn print_expr(expr: &Expr, names: &mut Vec<String>, prec: u8, out: &mut String) 
             if prec > 0 {
                 out.push('(');
             }
-            let n = binder(binder_name, names.len());
+            let n = binder(binder_name, names);
             // An explicit binder the body never mentions is an arrow; any other binder is named.
-            if body.has_loose_bvar(0) || *binder_info != BinderInfo::Default {
+            let named = body.has_loose_bvar(0) || *binder_info != BinderInfo::Default;
+            if named {
                 let (open, close) = brackets(*binder_info);
                 out.push_str("∀ ");
                 out.push_str(open);
@@ -499,7 +509,9 @@ fn print_expr(expr: &Expr, names: &mut Vec<String>, prec: u8, out: &mut String) 
                 print_expr(binder_type, names, 1, out);
                 out.push_str(" → ");
             }
-            names.push(n);
+            // An arrow's binder is never printed, so it reserves no name: the empty placeholder
+            // can't collide with one, as binder() never returns an empty name.
+            names.push(if named { n } else { String::new() });
             print_expr(body, names, 0, out);
             names.pop();
             if prec > 0 {
@@ -516,7 +528,7 @@ fn print_expr(expr: &Expr, names: &mut Vec<String>, prec: u8, out: &mut String) 
             if prec > 0 {
                 out.push('(');
             }
-            let n = binder(decl_name, names.len());
+            let n = binder(decl_name, names);
             out.push_str("let ");
             out.push_str(&n);
             out.push_str(" : ");
@@ -545,18 +557,26 @@ fn print_expr(expr: &Expr, names: &mut Vec<String>, prec: u8, out: &mut String) 
     }
 }
 
-/// `Prop`, `Type`, `Type 1`, `Type u`, `Sort (max u v)`: the sort as Lean writes it.
-fn print_sort(level: &Level, out: &mut String) {
+/// `Prop`, `Type`, `Type 1`, `Type u`, `Sort (max u v)`: the sort as Lean writes it. As an argument,
+/// a sort with a level is parenthesized: `List (Type u)`.
+fn print_sort(level: &Level, argument: bool, out: &mut String) {
     match level.view() {
         LevelView::Zero => out.push_str("Prop"),
         LevelView::Succ(inner) if matches!(inner.view(), LevelView::Zero) => out.push_str("Type"),
-        LevelView::Succ(inner) => {
-            out.push_str("Type ");
-            print_level(inner, true, out);
-        }
-        _ => {
-            out.push_str("Sort ");
-            print_level(level, true, out);
+        view => {
+            if argument {
+                out.push('(');
+            }
+            if let LevelView::Succ(inner) = view {
+                out.push_str("Type ");
+                print_level(inner, true, out);
+            } else {
+                out.push_str("Sort ");
+                print_level(level, true, out);
+            }
+            if argument {
+                out.push(')');
+            }
         }
     }
 }

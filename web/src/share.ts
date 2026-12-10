@@ -4,10 +4,11 @@
  * the measured milestones. Run with `bun run share` after the numbers change.
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { chromium } from "playwright-core";
-import { hms, landmarks, matrix, n, reality, scorecard, stdlib, t2 } from "./data";
+import { capital, hms, landmarkRuns, landmarks, matrix, n, reality, scorecard, stdlib, t2 } from "./data";
 import { label } from "./home";
 
 const root = resolve(import.meta.dir, "..");
@@ -60,7 +61,7 @@ h1{font-size:68px}
 .key i{display:inline-block;width:14px;height:8px;border-radius:4px;margin-right:8px;vertical-align:1px}
 `,
   `<div class="copy" data-block><h1>Lean's landmark proofs, verified <em>${scorecard.speedup.toFixed(1)}× faster.</em></h1>
-<p class="sub">Six landmark formalizations, <b>${(scorecard.declarations / 1e6).toFixed(1)} million</b> declarations, re-verified by <b>two independent kernels</b> written in memory-safe Rust.</p></div>
+<p class="sub">${capital(scorecard.targetsWord)} landmark formalizations, <b>${(scorecard.declarations / 1e6).toFixed(1)} million</b> declaration checks by <b>two independent kernels</b> written in memory-safe Rust.</p></div>
 <div class="race" data-block><div class="rhead"><span>Wall clock, same machine</span><b class="num">${hms(scorecard.stock)} → ${hms(scorecard.fln)}</b></div>
 ${landmarks
   .map(
@@ -68,20 +69,22 @@ ${landmarks
 <div class="bar stock" style="width:${((100 * l.stock) / longest).toFixed(1)}%"></div><div class="bar fln" style="width:${((100 * l.fln) / longest).toFixed(1)}%"></div></div>`,
   )
   .join("")}
-<p class="key"><span><i class="stock"></i>Lean's leanchecker</span><span><i class="fln"></i>FrankenLean</span></p></div>
-<div class="foot"><span>frankenlean.com</span><span>Open source · two kernels · one verdict</span></div>`,
+<p class="key"><span><i class="stock"></i>leanchecker --fresh</span><span><i class="fln"></i>FrankenLean, ${scorecard.jobs} jobs</span></p></div>
+<div class="foot"><span>frankenlean.com</span><span>Two kernels · one verdict</span></div>`,
 );
 
 /* ---------- Get started: a proof being judged ---------- */
-// The terminal prints the recorded GRH run: its real command (paths shortened) and real result fields.
-type Run = { id: string; frankenlean: { result: Record<string, unknown>; time: Record<string, string> } };
-const runs = (JSON.parse(readFileSync(join(root, "evidence/landmarks.json"), "utf8")) as { targets: Run[] }).targets;
-const grh = runs.find((t) => t.id === "grh");
-if (!grh) throw new Error("evidence/landmarks.json no longer records the GRH run the start card prints");
+// The terminal prints the recorded GRH run: its real command (the config's file name only, the memory
+// cap and the import roots elided) and fields copied from its recorded result.
+// Read at the same commit as every other number on the cards, not from the working tree.
+const grh = landmarkRuns.find((t) => t.id === "grh");
+if (!grh) throw new Error("web/evidence/landmarks.json no longer records the GRH run the start card prints");
 const argv = grh.frankenlean.time["Command being timed"] ?? "";
 const config = argv.match(/ --config (\S+)/)?.[1]?.split("/").pop();
+const epoch = argv.match(/ --olean-epoch (\S+)/)?.[1];
 const jobs = argv.match(/ --jobs (\d+)/)?.[1];
-if (!config || !jobs || !/ --json /.test(argv)) throw new Error("the GRH run's recorded command is not the compare-challenge --config … --jobs N --json form");
+if (!/\/fln compare-challenge /.test(argv) || !config || !epoch || !jobs || !/ --json /.test(argv))
+  throw new Error("the GRH run's recorded command is not the fln compare-challenge --config … --olean-epoch … --jobs N --json form");
 const FIELDS = ["outcome", "authority", "checkers", "solutionDeclarations", "usedAxioms", "forbiddenAxiomsFound"];
 const json = (v: unknown): string =>
   Array.isArray(v) ? `[${v.map(json).join(", ")}]` : `<span class="s">${esc(JSON.stringify(v))}</span>`;
@@ -102,10 +105,10 @@ pre{padding:18px 20px 22px;font:500 15px/1.62 Mono;color:#c9c7de;white-space:pre
 .p{color:#a78bfa}.k{color:#93c5fd}.s{color:#4ade80}.c{color:#85839f}
 `,
   `<div class="copy" data-block><h1>Run it on <span class="v">your own proofs.</span></h1>
-<p class="sub">Check a theorem with <b>no Lean installed</b>, re-check a compiled library, judge a proof against its published statement, or seal it into one file anyone can verify.</p></div>
+<p class="sub">Check a theorem with <b>no Lean installed</b>, re&#8209;check a compiled library, judge a proof against its published statement, or seal it into one file anyone can verify.</p></div>
 <div class="term" data-block><p class="tbar"><i></i><i></i><i></i><span>Judging the GRH formalization</span></p>
 <pre><span class="p">$</span> fln compare-challenge --config ${esc(config)} \\
-    --jobs ${jobs} --json lib/lean …
+    --olean-epoch ${esc(epoch)} --jobs ${jobs} --json …
 <span class="c">{</span>
 ${fields.join(",\n")},
   <span class="c">…</span>
@@ -115,7 +118,7 @@ ${fields.join(",\n")},
 
 /* ---------- Roadmap: the measured milestones ---------- */
 const TILES: [value: string, text: string][] = [
-  [`${scorecard.speedup.toFixed(2)}×`, "faster than leanchecker on six landmark proofs"],
+  [`${scorecard.speedup.toFixed(2)}×`, `faster than leanchecker on ${scorecard.targetsWord} landmark proofs`],
   [n(stdlib.declarations), "standard-library declarations, both checkers, 0 failures"],
   [matrix.widths.join(" · "), "threads, one answer: the same digest at every width"],
   [n(reality.rebuildBytes), "bytes of Lean's Prelude, rebuilt identically"],
@@ -136,17 +139,25 @@ h1{position:absolute;left:64px;top:124px;font-size:62px}
 <div class="foot"><span>frankenlean.com/status</span><span>Every number read from the repository</span></div>`,
 );
 
+/** Each card's HTML; the build compares its digest with the one recorded when the JPEG was rendered. */
+export const CARDS = { home, start, roadmap } as const;
+/** Where `bun run share` records the digest of the HTML each JPEG was rendered from. */
+export const STAMPS = join(root, "media/share.stamps.json");
+export const cardDigest = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex");
+/** Per card: the digest of the HTML it was rendered from, and of the JPEG that rendering produced. */
+export type Stamp = { html: string; jpeg: string };
+
+if (import.meta.main) await render();
+
+async function render() {
 const browser = await chromium.launch({
   executablePath: process.env.CHROME ?? join(homedir(), ".cache/ms-playwright/chromium-1255/chrome-linux64/chrome"),
 });
+const stamps: Record<string, Stamp> = {};
 try {
   const tab = await browser.newPage({ viewport: { width: 1200, height: 630 }, deviceScaleFactor: 1 });
   mkdirSync(join(root, "media/share"), { recursive: true });
-  for (const [name, html] of [
-    ["home", home],
-    ["start", start],
-    ["roadmap", roadmap],
-  ] as const) {
+  for (const [name, html] of Object.entries(CARDS)) {
     await tab.setContent(html, { waitUntil: "load" });
     await tab.evaluate(() => document.fonts.ready);
     // Content that spills past 1200×630 is cropped in every preview; blocks that touch each other
@@ -166,8 +177,11 @@ try {
     if (fault) throw new Error(`media/share/${name}.jpg: ${fault}`);
     const jpeg = await tab.screenshot({ type: "jpeg", quality: 90 });
     writeFileSync(join(root, `media/share/${name}.jpg`), jpeg);
+    stamps[name] = { html: cardDigest(html), jpeg: cardDigest(jpeg) };
     console.log(`Wrote media/share/${name}.jpg (${(jpeg.length / 1024).toFixed(0)} KB)`);
   }
+  writeFileSync(STAMPS, `${JSON.stringify(stamps, null, 2)}\n`);
 } finally {
   await browser.close();
+}
 }

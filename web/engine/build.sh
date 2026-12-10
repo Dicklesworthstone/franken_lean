@@ -10,27 +10,56 @@
 #   init-core.index.json    every declaration in that capsule, as the shipped Judge lists it
 #
 # The site build copies them from here. Set FLN_SITE_CARGO to a cargo that builds locally,
-# FLN_SITE_FLN to a native `fln` binary, and CARGO_TARGET_DIR as usual.
+# FLN_SITE_FLN to a native `fln` binary (default: release/fln under CARGO_TARGET_DIR, else
+# under the repository's target/), and CARGO_TARGET_DIR as usual.
+#
+# Every output is written to dist/.next/ first and moved into dist/ only once all of them
+# built, so a failure part-way leaves the previous set intact rather than a mix of two.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
+# rustup picks the toolchain from the working directory's rust-toolchain.toml, not from
+# --manifest-path, so run from the repository to get the pinned channel.
+cd "$repo"
 out="$here/dist"
-mkdir -p "$out"
+next="$out/.next"
+mkdir -p "$next"
 
-# The repository's rust-toolchain.toml pins the channel for any cargo run under it.
+# The site build refuses an engine built from other sources than the engine directory now holds.
+# This records them (the engine's own files; the repository crates it depends on are not covered),
+# once before the build and once after, so an edit made while cargo ran is refused too.
+sources() {
+  local sep="" f
+  printf '{\n'
+  while IFS= read -r f; do
+    printf '%s  "%s": "%s"' "$sep" "$f" "$(sha256sum <"$here/$f" | cut -d' ' -f1)"
+    sep=$',\n'
+  done < <(cd "$here" && { printf '%s\n' Cargo.toml Cargo.lock build.rs; find src -type f; } | LC_ALL=C sort)
+  printf '\n}\n'
+}
+sources >"$next/engine.sources.json"
+
 cargo_bin="${FLN_SITE_CARGO:-cargo}"
 target_dir="${CARGO_TARGET_DIR:-$here/target}"
-CARGO_TARGET_DIR="$target_dir" "$cargo_bin" build --offline --release \
+CARGO_TARGET_DIR="$target_dir" "$cargo_bin" build --offline --locked --release \
   --manifest-path "$here/Cargo.toml" --target wasm32-wasip1-threads
-CARGO_TARGET_DIR="$target_dir" "$cargo_bin" build --offline --release \
+if ! sources | cmp -s - "$next/engine.sources.json"; then
+  echo "build.sh: the engine's sources changed while it was being built; build again" >&2
+  exit 1
+fi
+CARGO_TARGET_DIR="$target_dir" "$cargo_bin" build --offline --locked --release \
   --manifest-path "$repo/Cargo.toml" -p fln-wasm --bin fln-wasm-judge --target wasm32-wasip1
-gzip -9 -n -c "$target_dir/wasm32-wasip1-threads/release/fln-site-engine.wasm" >"$out/fln-engine.wasm.gz"
-cp "$target_dir/wasm32-wasip1/release/fln-wasm-judge.wasm" "$out/fln-wasm-judge.wasm"
-gzip -9 -n -c "$out/fln-wasm-judge.wasm" >"$out/fln-wasm-judge.wasm.gz"
+gzip -9 -n -c "$target_dir/wasm32-wasip1-threads/release/fln-site-engine.wasm" >"$next/fln-engine.wasm.gz"
+cp "$target_dir/wasm32-wasip1/release/fln-wasm-judge.wasm" "$next/fln-wasm-judge.wasm"
+gzip -9 -n -c "$next/fln-wasm-judge.wasm" >"$next/fln-wasm-judge.wasm.gz"
 
 pin="$(sed -n 's/^reference leanprover\/lean4 tag=\([^ ]*\) .*/\1/p' "$repo/SUITE.lock")"
 lib="${FLN_SITE_LEAN_LIB:-$HOME/.elan/toolchains/leanprover--lean4---$pin/lib/lean}"
-fln="${FLN_SITE_FLN:-$repo/target/release/fln}"
+fln="${FLN_SITE_FLN:-${CARGO_TARGET_DIR:-$repo/target}/release/fln}"
+if [ ! -x "$fln" ]; then
+  echo "build.sh: no fln binary at $fln; build it (cargo build --release -p fln-cli --bins) or set FLN_SITE_FLN" >&2
+  exit 1
+fi
 stage="$out/init-core"
 mkdir -p "$stage/Init"
 modules=(Prelude Coe Notation SizeOf Tactics Core)
@@ -45,7 +74,11 @@ if [ "$staged" -ne $((${#modules[@]} * 3)) ]; then
   echo "build.sh: $stage holds $staged files, expected $((${#modules[@]} * 3)); move the extras aside first" >&2
   exit 1
 fi
-"$fln" seal-capsule --json --output "$out/init-core.flnpack" "$stage" >"$out/init-core.seal.json"
-gzip -9 -n -c "$out/init-core.flnpack" >"$out/init-core.flnpack.gz"
-node --no-warnings "$here/index.mjs" "$out/fln-wasm-judge.wasm" "$out/init-core.flnpack" "$out/init-core.index.json"
+"$fln" seal-capsule --json --output "$next/init-core.flnpack" "$stage" >"$next/init-core.seal.json"
+gzip -9 -n -c "$next/init-core.flnpack" >"$next/init-core.flnpack.gz"
+node --no-warnings "$here/index.mjs" "$next/fln-wasm-judge.wasm" "$next/init-core.flnpack" "$next/init-core.index.json"
+
+for file in engine.sources.json fln-engine.wasm.gz fln-wasm-judge.wasm fln-wasm-judge.wasm.gz init-core.flnpack init-core.seal.json init-core.flnpack.gz init-core.index.json; do
+  mv "$next/$file" "$out/$file"
+done
 echo "engine: $(wc -c <"$out/fln-engine.wasm.gz") gz bytes; judge: $(wc -c <"$out/fln-wasm-judge.wasm.gz"); capsule: $(wc -c <"$out/init-core.flnpack.gz") (Init.Core closure, $pin)"

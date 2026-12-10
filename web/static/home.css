@@ -506,14 +506,15 @@
   background: color-mix(in srgb, var(--chapter) 22%, rgb(255 255 255 / 0.04));
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--chapter) 45%, transparent) inset;
 }
-/* Controls do nothing without scripts, so they are not offered. */
-html:not(.js) .seg,
-html:not(.js) .replay,
-html:not(.js) .race [data-replay],
-html:not(.js) .judge-actions,
-html:not(.js) .ask,
-html:not(.js) .ask-try,
-html:not(.js) .editor-foot {
+/* Controls do nothing without scripts, so they are not offered: not before scripts are expected
+   (js), and not once they are known to run (live, which a bundle arriving after the watchdog sets). */
+html:not(.js):not(.live) .seg,
+html:not(.js):not(.live) .replay,
+html:not(.js):not(.live) .race [data-replay],
+html:not(.js):not(.live) .judge-actions,
+html:not(.js):not(.live) .ask,
+html:not(.js):not(.live) .ask-try,
+html:not(.js):not(.live) .editor-foot {
   display: none;
 }
 .noscript {
@@ -848,6 +849,17 @@ html:not(.js) .editor-foot {
     transform: rotate(1turn);
   }
 }
+@media (prefers-reduced-motion: reduce) {
+  .pc,
+  .racing li.stock-done .gain {
+    animation: none;
+  }
+  /* The ring stays as a busy mark; it turns slowly instead of spinning. */
+  .busy .engine-state::before,
+  .busy [data-s="run"] [data-v]::before {
+    animation-duration: 3s;
+  }
+}
 .results {
   display: grid;
   gap: 0.6rem;
@@ -891,7 +903,8 @@ html:not(.js) .editor-foot {
   background: linear-gradient(120deg, color-mix(in srgb, var(--c) 7%, transparent), transparent 60%);
   min-width: 0;
   animation: rise 0.45s var(--ease) both;
-  animation-delay: calc(var(--i) * 60ms);
+  /* The stagger stops growing after the eighth card, so a long answer is not slow to finish. */
+  animation-delay: calc(min(var(--i), 8) * 60ms);
 }
 .pc.no {
   --c: var(--reject);
@@ -1122,6 +1135,8 @@ html:not(.js) .editor-foot {
   color: var(--reject);
 }
 .judge-note {
+  /* Sits right after the step list, at the list's own spacing rather than the column's. */
+  margin-top: -0.5rem;
   color: var(--muted);
   font-size: 0.8rem;
   line-height: 1.55;
@@ -1273,6 +1288,11 @@ html:not(.js) .editor-foot {
 .slice-col li code {
   background: none;
   padding: 0;
+}
+.slice-col li.more {
+  border-left-style: dashed;
+  background: none;
+  color: var(--muted);
 }
 .slice-col li.k-theorem {
   --c: #4ade80;

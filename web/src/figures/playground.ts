@@ -2,7 +2,7 @@
  * The playground: Lean source in, one verdict per command out, computed by FrankenLean's own
  * parser, elaborator and kernel compiled to WebAssembly and running in this tab.
  */
-import { engineAvailable, loadEngine, runEngine } from "../client/engine";
+import { engineUnavailable, loadEngine, runEngine } from "../client/engine";
 import { wireSeg } from "./seg";
 
 interface Tree {
@@ -180,9 +180,10 @@ export default function playground(root: HTMLElement) {
     ]),
   );
 
-  if (!engineAvailable()) {
+  const unavailable = engineUnavailable();
+  if (unavailable) {
     run.disabled = true;
-    state.textContent = "This browser does not allow the shared memory the engine needs here. Recent Chrome, Edge, Firefox and Safari all do.";
+    state.textContent = unavailable;
     return;
   }
 
@@ -204,12 +205,19 @@ export default function playground(root: HTMLElement) {
       return;
     }
     busy = true;
-    run.disabled = true;
+    // aria-disabled, not disabled: the button keeps keyboard focus while the check runs.
+    run.setAttribute("aria-disabled", "true");
     root.classList.add("busy");
     try {
       if (!loaded) {
         state.textContent = "Downloading the engine…";
-        await loadEngine(engine, (n) => (state.textContent = `Downloading the engine: ${mb(n)}`));
+        // The byte count climbs on screen; a screen reader hears the line once, not per chunk.
+        state.setAttribute("aria-busy", "true");
+        try {
+          await loadEngine(engine, (n) => (state.textContent = `Downloading the engine: ${mb(n)}`));
+        } finally {
+          state.removeAttribute("aria-busy");
+        }
         loaded = true;
       }
       state.textContent = "Checking…";
@@ -227,13 +235,16 @@ export default function playground(root: HTMLElement) {
       );
       results.append(sum);
       out.commands.forEach((c, i) => results.append(card(c, i)));
-      state.textContent = `Checked in your browser in ${Math.round(performance.now() - started)} ms.`;
+      // The results panel is not a live region (it holds whole term trees); this line carries the verdict.
+      state.replaceChildren(el("span", "sr", `${accepted} of ${out.commands.length} accepted. `), `Checked in your browser in ${Math.round(performance.now() - started)} ms.`);
     } catch (error) {
-      results.replaceChildren(el("p", "res-error", `The engine stopped: ${(error as Error).message}`));
-      state.textContent = "Press Check to try again.";
+      const stopped = `The engine stopped: ${(error as Error).message}`;
+      results.replaceChildren(el("p", "res-error", stopped));
+      // The status line is the live one, so it carries the reason too.
+      state.replaceChildren(el("span", "sr", `${stopped} `), "Press Check to try again.");
     } finally {
       busy = false;
-      run.disabled = false;
+      run.removeAttribute("aria-disabled");
       root.classList.remove("busy");
     }
     if (again) {
@@ -242,7 +253,9 @@ export default function playground(root: HTMLElement) {
     }
   }
 
-  run.addEventListener("click", () => void check());
+  run.addEventListener("click", () => {
+    if (!busy) void check();
+  });
   source.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();

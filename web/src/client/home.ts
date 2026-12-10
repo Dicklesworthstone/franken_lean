@@ -1,5 +1,11 @@
 /** The home page's behaviour: entrances, the chapter marker, and figures that start as they come near. */
 
+// The bundle parsed and runs: entrances may wait for it (the page's watchdog checks this class),
+// and the controls show (home.css). If it started so late that the watchdog already removed `js`,
+// the controls still come back, while content that has been showing stays put rather than
+// fading in again.
+document.documentElement.classList.add("live");
+
 const figures: Record<string, () => Promise<{ default: (root: HTMLElement) => void }>> = {
   race: () => import("../figures/race"),
   playground: () => import("../figures/playground"),

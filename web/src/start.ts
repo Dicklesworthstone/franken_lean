@@ -1,4 +1,4 @@
-import { n, pin, pinLib, reality, stdlib, unpublished } from "./data";
+import { epochs, n, pin, pinLib, preludeDeclarations, reality, stdlib, unpublished } from "./data";
 import { chip, copy, escape, icon, paras, repoUrl, terminal, title, type State } from "./parts";
 
 
@@ -8,6 +8,9 @@ interface Step {
   state: State;
   body: string;
 }
+
+/** The newest Lean release whose .olean files FrankenLean reads. */
+const latestEpoch = epochs.at(-1)!;
 
 const STEPS: Step[] = [
   {
@@ -50,7 +53,7 @@ const STEPS: Step[] = [
       terminal("shell", [
         `$ elan toolchain install leanprover/lean4:${pin.reference}`,
         `$ target/release/fln check-module --json --jobs 2 Init.Prelude ${pinLib}`,
-        '# exit 0, "authority": true, "trust": "recheck", 2,314 declarations',
+        `# exit 0, "authority": true, "trust": "recheck", ${n(preludeDeclarations)} declarations`,
       ]) +
       paras("The report names every module it checked and the content hash of each file it read."),
   },
@@ -60,7 +63,7 @@ const STEPS: Step[] = [
     state: "live",
     body:
       paras(
-        `This is the command behind the standard-library receipt: ${n(stdlib.modules)} modules and ${n(stdlib.declarations)} declarations, through both checkers. Point it at your own build output (for example \`.lake/build/lib/lean\`) to re-check your library and its imports. Add \`--receipts FILE\` to also write a hash-chained receipt set with a row per module. The rows carry no clock values, so the same inputs reproduce the file byte for byte.`,
+        `This is the command behind the standard-library receipt: ${n(stdlib.modules)} modules and ${n(stdlib.declarations)} declarations, through both checkers, in ${Math.round(stdlib.seconds / 60)} minutes on a ${stdlib.cpus}-CPU host under a ${Math.round(stdlib.memoryGiB)} GiB memory limit. Point it at your own build output (for example \`.lake/build/lib/lean\`) to re-check your library and its imports. Add \`--receipts FILE\` to also write a hash-chained receipt set with a row per module. The rows carry no clock values, so the same inputs reproduce the file byte for byte.`,
       ) + terminal("shell", [`$ target/release/fln ${stdlib.command.replace(/^fln /, "")}`]),
   },
   {
@@ -69,12 +72,14 @@ const STEPS: Step[] = [
     state: "live",
     body:
       paras(
-        "Give it the challenge module that states the problem, the solution module, the theorem names and the build directory. Options can also come from a `comparator.json` manifest.",
+        `Give it the challenge module that states the problem, the solution module and the theorem names, then every directory the import closure lives in: your toolchain's \`lib/lean\`, your project's build output and each package's. It reads nothing else. \`--olean-epoch\` names the Lean release that built the files (${epochs.map((e) => `\`${e}\``).join(", ")}). Options can also come from a \`comparator.json\` manifest.`,
       ) +
       terminal("shell", [
+        `$ LIB=~/.elan/toolchains/leanprover--lean4---${latestEpoch}/lib/lean`,
         "$ target/release/fln compare-challenge --challenge-module Challenge --solution-module Solution \\",
-        "    --theorem main --json .lake/build/lib/lean",
-        "# or: target/release/fln compare-challenge --config comparator.json .lake/build/lib/lean",
+        `    --theorem main --olean-epoch ${latestEpoch} --json \\`,
+        "    $LIB .lake/build/lib/lean .lake/packages/*/.lake/build/lib/lean",
+        `# or: target/release/fln compare-challenge --config comparator.json --olean-epoch ${latestEpoch} --json <the same directories>`,
       ]) +
       paras(
         "Exit 0 means the solution's whole import closure checked through both checkers, every target is a theorem matching the challenge, and its axioms stay within `propext`, `Quot.sound` and `Classical.choice`. `--permitted-axiom NAME` widens that list explicitly.",

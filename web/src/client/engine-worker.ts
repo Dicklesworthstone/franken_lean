@@ -33,8 +33,10 @@ const ERRNO_BADF = 8;
 const ERRNO_NOSYS = 52;
 const ERRNO_AGAIN = 6;
 
-class Exit {
-  constructor(readonly code: number) {}
+class Exit extends Error {
+  constructor(readonly code: number) {
+    super(`the engine exited with code ${code}`);
+  }
 }
 
 function host(init: Init, stdout: Uint8Array[], stderr: Uint8Array[]) {
@@ -48,7 +50,9 @@ function host(init: Init, stdout: Uint8Array[], stderr: Uint8Array[]) {
   let stdin = init.input ?? new Uint8Array(0);
   const u8 = () => new Uint8Array(memory().buffer);
   const view = () => new DataView(memory().buffer);
-  const origin = performance.now();
+  // One monotonic clock for the process and its threads: each worker has its own timeOrigin, but
+  // timeOrigin + now() lands on the same timeline in all of them.
+  const monotonicMs = () => performance.timeOrigin + performance.now();
 
   const wasi = {
     args_sizes_get(argc: number, bufSize: number) {
@@ -85,7 +89,7 @@ function host(init: Init, stdout: Uint8Array[], stderr: Uint8Array[]) {
       return ERRNO_SUCCESS;
     },
     clock_time_get(id: number, _precision: bigint, out: number) {
-      const ns = id === 0 ? BigInt(Date.now()) * 1_000_000n : BigInt(Math.round((performance.now() - origin) * 1e6));
+      const ns = id === 0 ? BigInt(Date.now()) * 1_000_000n : BigInt(Math.round(monotonicMs() * 1e6));
       view().setBigUint64(out, ns, true);
       return ERRNO_SUCCESS;
     },
@@ -191,7 +195,16 @@ scope.onmessage = async (event: MessageEvent<Init>) => {
         await waitFor(ctl, base, IDLE);
         if (Atomics.load(ctl, base) !== ASSIGNED) continue;
         Atomics.store(ctl, base, RUNNING);
-        exports.wasi_thread_start(Atomics.load(ctl, base + 1), Atomics.load(ctl, base + 2));
+        // proc_exit on a helper thread ends the whole process. The process's own output lives in
+        // the process worker, out of reach here, so this ends the request as a fault naming the
+        // exit code, with only what this thread wrote. The site's engines never exit this way.
+        try {
+          exports.wasi_thread_start(Atomics.load(ctl, base + 1), Atomics.load(ctl, base + 2));
+        } catch (e) {
+          if (!(e instanceof Exit)) throw e;
+          scope.postMessage({ type: "fault", message: `${e.message} on a helper thread`, stderr: join(stderr) });
+          return;
+        }
         Atomics.store(ctl, base, IDLE);
         Atomics.notify(ctl, base);
       }

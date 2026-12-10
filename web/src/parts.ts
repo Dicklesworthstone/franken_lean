@@ -1,3 +1,4 @@
+import { onGitHub } from "./data";
 export const escape = (s: string) =>
   s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
@@ -38,19 +39,21 @@ export type IconName = keyof typeof ICONS;
 export const title = (s: string) => escape(s).replace(/\*(.+?)\*/g, '<em class="g">$1</em>');
 
 /** Inline copy: `code`, **bold** and [links](url). The text is ours, and is escaped all the same. */
-export const copy = (s: string) =>
-  escape(s)
+export const copy = (s: string) => {
+  // Code spans are set aside first, so bold, link and date rewriting never reach inside them.
+  const spans: string[] = [];
+  const marked = escape(s)
     // A short code span such as `--permitted-axiom NAME` stays on one line instead of breaking at its hyphens.
-    .replace(/`(.+?)`/g, (_, c: string) => `<code${c.length <= 28 ? ' class="nw"' : ""}>${c}</code>`)
+    .replace(/`(.+?)`/g, (_, c: string) => `\u0000${spans.push(`<code${c.length <= 28 ? ' class="nw"' : ""}>${c}</code>`) - 1}\u0000`)
     .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
     .replace(/\[(.+?)\]\((.+?)\)/g, (_, text: string, to: string) => {
       const external = /^https?:/.test(to);
       return `<a class="txt" href="${to}"${external ? ' rel="noopener"' : ""}>${text}</a>`;
     })
-    // Dates in running text never break at a hyphen. Code and tags are left exactly as written.
-    .replace(/<code[^>]*>.*?<\/code>|<[^>]+>|\b(\d{4})-(\d{2})-(\d{2})\b/g, (m, y?: string, mo?: string, d?: string) =>
-      y ? `${y}‑${mo}‑${d}` : m,
-    );
+    // Dates in running text never break at a hyphen. Tags are left exactly as written.
+    .replace(/<[^>]+>|\b(\d{4})-(\d{2})-(\d{2})\b/g, (m, y?: string, mo?: string, d?: string) => (y ? `${y}‑${mo}‑${d}` : m));
+  return marked.replace(/\u0000(\d+)\u0000/g, (_, i: string) => spans[Number(i)]!);
+};
 
 /** "a", "a and b", "a, b and c". */
 export const and = (xs: string[]) => (xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`);
@@ -122,20 +125,34 @@ export const seg = (name: string, label: string, options: [value: string, text: 
 
 /** A shell transcript or code sample. Lines starting with `$ ` are commands; `#` lines are comments. */
 export function terminal(label: string, lines: string[], className = "") {
+  // A command ending in a backslash continues on the next line: those lines belong to the
+  // command, both in how they look and in what the Copy button copies.
+  const kinds: ("cmd" | "more" | "cmt" | "out")[] = [];
+  lines.forEach((l, i) => {
+    const continued = i > 0 && (kinds[i - 1] === "cmd" || kinds[i - 1] === "more") && lines[i - 1]!.endsWith("\\");
+    kinds.push(continued ? "more" : l.startsWith("$ ") ? "cmd" : l.startsWith("#") ? "cmt" : "out");
+  });
   const body = lines
-    .map((l) => {
-      if (l.startsWith("$ ")) return `<span class="cmd"><span class="ps" aria-hidden="true">$ </span>${escape(l.slice(2))}</span>`;
-      if (l.startsWith("#")) return `<span class="cmt">${escape(l)}</span>`;
+    .map((l, i) => {
+      if (kinds[i] === "cmd") return `<span class="cmd"><span class="ps" aria-hidden="true">$ </span>${escape(l.slice(2))}</span>`;
+      if (kinds[i] === "more") return `<span class="cmd">${escape(l)}</span>`;
+      if (kinds[i] === "cmt") return `<span class="cmt">${escape(l)}</span>`;
       return `<span class="outl">${escape(l)}</span>`;
     })
     .join("\n");
-  const commands = lines.filter((l) => l.startsWith("$ ")).map((l) => l.slice(2)).join("\n");
+  const commands = lines
+    .flatMap((l, i) => (kinds[i] === "cmd" ? [l.slice(2)] : kinds[i] === "more" ? [l] : []))
+    .join("\n");
   return `<div class="term ${className}"><div class="term-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="term-label">${escape(label)}</span>${
     commands ? `<button type="button" class="copy" data-copy="${escape(commands)}" aria-label="Copy the commands">${icon("copy")}<span>Copy</span></button>` : ""
   }</div><pre tabindex="0"><code>${body}</code></pre></div>`;
 }
 
-/** A link to a file or directory in the repository on GitHub. */
-export const source = (path: string, text = path) =>
-  `<a class="src" href="${repoUrl}/blob/main/${path}" rel="noopener">${icon("file")}<span>${escape(text)}</span></a>`;
+/** A link to a file or directory in the repository on GitHub, or just its name while GitHub's main lacks it. */
+export const source = (path: string, text = path) => {
+  const there = onGitHub(path);
+  if (there) return `<a class="src" href="${repoUrl}/blob/main/${path}" rel="noopener">${icon("file")}<span>${escape(text)}</span></a>`;
+  const why = there === false ? "Not on GitHub's main yet" : "Whether GitHub's main has this file is unknown here";
+  return `<span class="src plain" title="${why}">${icon("file")}<span>${escape(text)}</span></span>`;
+};
 export const repoUrl = "https://github.com/Dicklesworthstone/franken_lean";

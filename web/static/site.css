@@ -321,6 +321,14 @@ strong {
   color: #fff;
   border-color: var(--line-2);
 }
+/* A control waiting on a run in progress: it keeps focus, but visibly does nothing until the run ends. */
+button[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: progress;
+}
+button[aria-disabled="true"]:is(:hover, :active) {
+  transform: none;
+}
 .btn.sm {
   min-height: 2.5rem;
   padding: 0.4rem 0.9rem;
@@ -790,6 +798,12 @@ a:hover > .joint,
 }
 .src:hover span {
   text-decoration-color: var(--life-2);
+}
+.src.plain {
+  color: var(--soft);
+}
+.src.plain span {
+  text-decoration: none;
 }
 .ticks {
   display: grid;
