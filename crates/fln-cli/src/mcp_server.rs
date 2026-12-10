@@ -1,17 +1,36 @@
-//! Real `fln serve-mcp` stdio JSON-RPC 2.0 Model Context Protocol server
-//! backed by `fln_mcp` (Envoy macaroon capability dispatcher + O(1) SnapshotStore),
-//! `fln_hound` (Bloodhound lexical/type-shape lemma index), `fln_ledger` (DiskCasStore),
-//! `fln_trace` (Palimpsest replay bundles), and `fln::Engine` (plan §16.3).
+//! `fln serve-mcp`: the Envoy Model Context Protocol server (plan §16.3).
+//!
+//! The protocol layer is `fastmcp_rust` (`fastmcp-server`): it owns MCP lifecycle and version
+//! negotiation (2024-11-05 through its exact legacy adapter, and the current revision),
+//! JSON-RPC framing over native stdio pipes, request cancellation, input-schema admission and
+//! bounded output. This module owns only the Envoy tools, which run on `fln_mcp`'s macaroon
+//! capability dispatcher and O(1) `SnapshotStore`, `fln_hound`'s Bloodhound index, `fln_ledger`'s
+//! `DiskCasStore`, `fln_trace`'s Palimpsest replay, and `fln::Engine`.
+//!
+//! Tool work is synchronous and kernel-heavy, so every tool runs through fastmcp's
+//! `BlockingTool` on the runtime's blocking pool, whose threads get the source-run kernel stack.
+//! The protocol driver keeps reading, delivering cancellation, and answering pings while a tool
+//! runs. The tools share one session, so they execute one at a time.
 
 use crate::{MultiplexerOutput, SOURCE_RUN_KERNEL_STACK_BYTES, UsageError, read_bounded};
+use asupersync::Cx;
+use asupersync::runtime::RuntimeBuilder;
+use asupersync::runtime::reactor::create_reactor;
+use fastmcp_core::{McpContext, McpError as ProtocolError, McpErrorCode, McpResult};
+use fastmcp_protocol::protocol_policy::ProtocolPolicy;
+use fastmcp_protocol::serde_json::{self, Map, Value, json};
+use fastmcp_protocol::{CompleteResult, Content, FinalCallToolResult, ResultMeta, Tool};
+use fastmcp_server::providers::{BlockingHandlerLane, BlockingTool};
+use fastmcp_server::{Server, ToolHandler};
+use fastmcp_transport::{NativePipeReader, NativePipeWriter};
 use fln::{Engine, EngineExecutionLimits, Environment, KVMap, Outcome};
 use fln_core::expr::Expr;
 use fln_core::level::Level;
 use fln_hound::{
-    BloodhoundIndex, CandidateGrade, HoundLimits, IndexedDeclaration, SearchQuery, SearchQueryKind,
-    search_with_pipeline,
+    BloodhoundIndex, CandidateGrade, HoundError, HoundInconclusive, HoundLimits,
+    IndexedDeclaration, SearchQuery, SearchQueryKind, search_with_pipeline,
 };
-use fln_ledger::{DiskCasStore, LedgerLimits};
+use fln_ledger::{DiskCasStore, LedgerLimits, MANIFEST_FILE_NAME};
 use fln_mcp::{
     CapabilityScope, CapabilityToken, ConsensusPolicy, DataGrade, EnvoyDispatcher, Goal,
     HandlerOutput, MacaroonSecret, McpError, McpTool, ProofStateSnapshot, ResourceFacts,
@@ -22,25 +41,28 @@ use fln_trace::{
     CausalProofGraph, REPLAY_BUNDLE_MAGIC, TRACE_WIRE_MAGIC, TraceLimits, decode_events,
     decode_replay_bundle, journal_digest,
 };
-use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_MAX_BYTES: usize = 32 * 1024 * 1024;
-const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
-const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
-const MAX_HEADER_COUNT: usize = 64;
+/// Bound on tool calls admitted at once (running or queued). The tools share one session and run
+/// one at a time; the bound keeps a client from queueing unbounded kernel work.
+const MAX_TOOL_CALLS_IN_FLIGHT: usize = 8;
+/// How long process exit waits for the runtime's regions to settle after serving ends.
+const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(6);
 
 pub(crate) const SERVE_MCP_USAGE: &str = concat!(
     "Usage:\n",
     "  fln serve-mcp [--cache-dir DIR] [--max-bytes BYTES] [--allow-write-tools]\n",
     "\n",
-    "Runs the Envoy MCP JSON-RPC 2.0 server on stdin/stdout (supporting both\n",
-    "newline-delimited JSON-RPC and Content-Length framed messages).\n",
-    "Write-to-file tools are disabled by default (§16.3).\n",
+    "Runs the Envoy MCP server on stdin/stdout, as an MCP host launches it: both\n",
+    "streams must be pipes (a terminal or a regular file is refused). Speaks MCP\n",
+    "2024-11-05 (opened by initialize) and the current revision (per-request\n",
+    "protocol metadata).\n",
+    "The session ends when stdin closes. Logs go to stderr.\n",
+    "Write-to-file tools are disabled unless --allow-write-tools is given (§16.3).\n",
 );
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,12 +82,6 @@ impl Default for McpServerConfig {
             allow_write_tools: false,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McpServerOutcome {
-    pub requests_handled: u64,
-    pub clean_shutdown: bool,
 }
 
 fn take_opt(
@@ -125,411 +141,99 @@ pub(crate) fn run(config: McpServerConfig) -> MultiplexerOutput {
     if config.help {
         return MultiplexerOutput::success(SERVE_MCP_USAGE.to_owned());
     }
-    let worker = std::thread::Builder::new()
-        .name("fln-serve-mcp".to_owned())
-        .stack_size(SOURCE_RUN_KERNEL_STACK_BYTES)
-        .spawn(move || {
-            let reader = BufReader::new(std::io::stdin());
-            let stdout = std::io::stdout();
-            let mut writer = BufWriter::new(stdout.lock());
-            let res = serve_mcp_with_streams(reader, &mut writer, config);
-            let _ = writer.flush();
-            res
-        });
-    match worker {
-        Ok(handle) => match handle.join() {
-            Ok(Ok(_)) => MultiplexerOutput::success(String::new()),
-            Ok(Err(e)) => MultiplexerOutput::failure(format!("fln serve-mcp: {e}\n"), 1),
-            Err(_) => {
-                MultiplexerOutput::failure("fln serve-mcp: server worker panicked\n".to_owned(), 4)
+    match serve_process_stdio(config) {
+        Ok(()) => MultiplexerOutput::success(String::new()),
+        Err(ServeFailure::Startup(detail)) => {
+            MultiplexerOutput::failure(format!("fln serve-mcp: {detail}\n"), 3)
+        }
+        Err(ServeFailure::Serve(detail)) => {
+            MultiplexerOutput::failure(format!("fln serve-mcp: {detail}\n"), 1)
+        }
+    }
+}
+
+enum ServeFailure {
+    /// The runtime, the server or the stdio pipes could not be set up; nothing was served.
+    Startup(String),
+    /// Serving began and then failed (transport fault, protocol-direction failure, drain bound).
+    Serve(String),
+}
+
+/// Build the runtime, register the Envoy tools, claim stdin/stdout as native pipes, and serve
+/// until stdin closes.
+fn serve_process_stdio(config: McpServerConfig) -> Result<(), ServeFailure> {
+    let reactor = create_reactor().map_err(|error| {
+        ServeFailure::Startup(format!("could not create the I/O reactor: {error}"))
+    })?;
+    let runtime = RuntimeBuilder::current_thread()
+        .with_reactor(reactor)
+        .blocking_threads(1, 1)
+        .blocking_thread_stack_size(SOURCE_RUN_KERNEL_STACK_BYTES)
+        .thread_name_prefix("fln-serve-mcp")
+        .build()
+        .map_err(|error| ServeFailure::Startup(format!("could not build the runtime: {error}")))?;
+    let result = runtime.block_on(async move {
+        let cx = Cx::current()
+            .ok_or_else(|| ServeFailure::Startup("the runtime supplied no context".to_owned()))?;
+        let server = envoy_server(config).map_err(ServeFailure::Startup)?;
+        let mut input = NativePipeReader::from_stdin(&cx).map_err(|error| {
+            ServeFailure::Startup(format!(
+                "stdin is not a usable pipe ({error}); an MCP host must launch this command with \
+                 piped stdin and stdout"
+            ))
+        })?;
+        let output = match NativePipeWriter::from_stdout(&cx) {
+            Ok(output) => output,
+            Err(error) => {
+                let restore = input.close();
+                return Err(ServeFailure::Startup(match restore {
+                    Ok(()) => format!(
+                        "stdout is not a usable pipe ({error}); an MCP host must launch this \
+                         command with piped stdin and stdout"
+                    ),
+                    Err(restore) => format!(
+                        "stdout is not a usable pipe ({error}), and restoring stdin failed: \
+                         {restore}"
+                    ),
+                }));
             }
-        },
-        Err(e) => MultiplexerOutput::failure(
-            format!("fln serve-mcp: could not start server thread: {e}\n"),
-            3,
-        ),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Minimal bounded D1-clean JSON value parser (max depth 32, zero external deps)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq)]
-enum JsonVal {
-    Null,
-    Bool(bool),
-    Num(i64),
-    Str(String),
-    Arr(Vec<JsonVal>),
-    Obj(BTreeMap<String, JsonVal>),
-}
-
-impl JsonVal {
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    fn as_u64(&self) -> Option<u64> {
-        match self {
-            Self::Num(n) if *n >= 0 => Some(*n as u64),
-            _ => None,
-        }
-    }
-
-    fn as_obj(&self) -> Option<&BTreeMap<String, JsonVal>> {
-        match self {
-            Self::Obj(m) => Some(m),
-            _ => None,
-        }
-    }
-
-    fn to_raw_id(&self) -> String {
-        match self {
-            Self::Null => "null".to_owned(),
-            Self::Bool(b) => b.to_string(),
-            Self::Num(n) => n.to_string(),
-            Self::Str(s) => json_string(s),
-            _ => "null".to_owned(),
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    text: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn parse(text: &'a str) -> Result<JsonVal, String> {
-        let mut p = Self {
-            text,
-            bytes: text.as_bytes(),
-            pos: 0,
         };
-        let v = p.parse_val(0)?;
-        p.skip_ws();
-        if p.pos != p.bytes.len() {
-            return Err("trailing characters after JSON value".to_owned());
-        }
-        Ok(v)
+        server
+            .serve_stdio_io(&cx, input, output)
+            .await
+            .map_err(|error| ServeFailure::Serve(error.to_string()))
+    });
+    // The runtime belongs to this command: settle it before reporting, even after a failure.
+    if !runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE) {
+        return Err(result.err().unwrap_or_else(|| {
+            ServeFailure::Serve("the runtime did not settle after serving ended".to_owned())
+        }));
     }
-
-    fn skip_ws(&mut self) {
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        self.skip_ws();
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_val(&mut self, depth: usize) -> Result<JsonVal, String> {
-        if depth > 32 {
-            return Err("JSON nesting depth exceeded".to_owned());
-        }
-        match self.peek() {
-            Some(b'"') => self.parse_str().map(JsonVal::Str),
-            Some(b'{') => self.parse_obj(depth + 1),
-            Some(b'[') => self.parse_arr(depth + 1),
-            Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
-                self.pos += 4;
-                Ok(JsonVal::Bool(true))
-            }
-            Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
-                self.pos += 5;
-                Ok(JsonVal::Bool(false))
-            }
-            Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
-                self.pos += 4;
-                Ok(JsonVal::Null)
-            }
-            Some(b'-' | b'0'..=b'9') => self.parse_num(),
-            _ => Err(format!("unexpected JSON token at byte {}", self.pos)),
-        }
-    }
-
-    fn parse_str(&mut self) -> Result<String, String> {
-        self.skip_ws();
-        if self.bytes.get(self.pos) != Some(&b'"') {
-            return Err(format!("expected '\"' at byte {}", self.pos));
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            // Fast O(N) scan of unescaped UTF-8 runs (self.text is already valid UTF-8).
-            let run_start = self.pos;
-            while let Some(&b) = self.bytes.get(self.pos) {
-                if b == b'"' || b == b'\\' || b < 0x20 {
-                    break;
-                }
-                self.pos += 1;
-            }
-            if self.pos > run_start {
-                out.push_str(&self.text[run_start..self.pos]);
-            }
-            let Some(&b) = self.bytes.get(self.pos) else {
-                break;
-            };
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let esc = *self
-                        .bytes
-                        .get(self.pos)
-                        .ok_or_else(|| "unterminated escape".to_owned())?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\x08'),
-                        b'f' => out.push('\x0c'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_u16_hex()?;
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                // UTF-16 high surrogate: must be followed by \uDC00..\uDFFF.
-                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                    return Err("unpaired high surrogate \\uXXXX".to_owned());
-                                }
-                                self.pos += 2;
-                                let low = self.parse_u16_hex()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err("invalid low surrogate \\uXXXX".to_owned());
-                                }
-                                let cp = 0x10000
-                                    + (((u32::from(code) - 0xD800) << 10)
-                                        | (u32::from(low) - 0xDC00));
-                                let ch = char::from_u32(cp)
-                                    .ok_or_else(|| "invalid surrogate scalar".to_owned())?;
-                                out.push(ch);
-                            } else {
-                                let ch = char::from_u32(u32::from(code))
-                                    .ok_or_else(|| "unpaired low surrogate \\uXXXX".to_owned())?;
-                                out.push(ch);
-                            }
-                        }
-                        _ => return Err("unsupported JSON escape".to_owned()),
-                    }
-                }
-                _ => return Err("unescaped control character in string".to_owned()),
-            }
-        }
-        Err("unterminated JSON string".to_owned())
-    }
-
-    fn parse_u16_hex(&mut self) -> Result<u16, String> {
-        let hex = self
-            .bytes
-            .get(self.pos..self.pos + 4)
-            .and_then(|s| std::str::from_utf8(s).ok())
-            .ok_or_else(|| "truncated \\uXXXX escape".to_owned())?;
-        let code = u16::from_str_radix(hex, 16).map_err(|_| "invalid \\uXXXX escape".to_owned())?;
-        self.pos += 4;
-        Ok(code)
-    }
-
-    fn parse_num(&mut self) -> Result<JsonVal, String> {
-        let start = self.pos;
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if matches!(b, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        let slice = &self.text[start..self.pos];
-        if let Ok(n) = slice.parse::<i64>() {
-            Ok(JsonVal::Num(n))
-        } else if let Ok(f) = slice.parse::<f64>()
-            && f.is_finite()
-        {
-            Ok(JsonVal::Num(f as i64))
-        } else {
-            Err(format!("invalid JSON number `{slice}`"))
-        }
-    }
-
-    fn parse_arr(&mut self, depth: usize) -> Result<JsonVal, String> {
-        self.pos += 1;
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonVal::Arr(items));
-        }
-        loop {
-            items.push(self.parse_val(depth)?);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Arr(items));
-                }
-                _ => return Err(format!("malformed JSON array at byte {}", self.pos)),
-            }
-        }
-    }
-
-    fn parse_obj(&mut self, depth: usize) -> Result<JsonVal, String> {
-        self.pos += 1;
-        let mut map = BTreeMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonVal::Obj(map));
-        }
-        loop {
-            let key = self.parse_str()?;
-            self.skip_ws();
-            if self.bytes.get(self.pos) != Some(&b':') {
-                return Err(format!("expected ':' at byte {}", self.pos));
-            }
-            self.pos += 1;
-            let val = self.parse_val(depth)?;
-            map.insert(key, val);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Obj(map));
-                }
-                _ => return Err(format!("malformed JSON object at byte {}", self.pos)),
-            }
-        }
-    }
+    result
 }
 
-// ---------------------------------------------------------------------------
-// Framing: supports BOTH newline-delimited JSON-RPC (MCP stdio) & Content-Length
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FramingMode {
-    Newline,
-    ContentLength,
-}
-
-fn read_bounded_line<R: BufRead>(
-    reader: &mut R,
-    line: &mut String,
-    max_bytes: usize,
-    err_msg: &'static str,
-) -> std::io::Result<usize> {
-    line.clear();
-    let n = reader
-        .by_ref()
-        .take((max_bytes + 1) as u64)
-        .read_line(line)?;
-    if n > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            err_msg,
-        ));
-    }
-    Ok(n)
-}
-
-fn read_frame<R: BufRead>(reader: &mut R) -> std::io::Result<Option<(String, FramingMode)>> {
-    let mut line = String::new();
-    loop {
-        let n = read_bounded_line(
-            reader,
-            &mut line,
-            MAX_FRAME_BYTES,
-            "MCP JSON-RPC line exceeds maximum frame size",
-        )?;
-        if n == 0 {
-            return Ok(None);
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.starts_with('{') || trimmed.starts_with('[') {
-            return Ok(Some((trimmed.to_owned(), FramingMode::Newline)));
-        }
-        // Header-framed (`Content-Length: N\r\n...\r\n\r\n<payload>`).
-        let mut content_len: Option<usize> = parse_content_length(trimmed);
-        let mut header_count = 1usize;
-        loop {
-            let h = read_bounded_line(
-                reader,
-                &mut line,
-                MAX_HEADER_LINE_BYTES,
-                "MCP header line exceeds maximum size",
-            )?;
-            if h == 0 {
-                return Ok(None);
-            }
-            let htrim = line.trim();
-            if htrim.is_empty() {
-                break;
-            }
-            header_count += 1;
-            if header_count > MAX_HEADER_COUNT {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "MCP message exceeds maximum header count",
-                ));
-            }
-            if let Some(len) = parse_content_length(htrim) {
-                content_len = Some(len);
-            }
-        }
-        let Some(len) = content_len else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "missing Content-Length header in framed MCP message",
-            ));
+/// The Envoy MCP server: every tool in [`ENVOY_TOOLS`], sharing one session, each offloaded to
+/// the blocking pool through one bounded lane.
+fn envoy_server(config: McpServerConfig) -> Result<Server, String> {
+    let session = Arc::new(Mutex::new(McpSession::new(config)));
+    let lane = BlockingHandlerLane::new(MAX_TOOL_CALLS_IN_FLIGHT)
+        .map_err(|error| format!("could not create the tool lane: {}", error.message))?;
+    let mut builder = Server::new("fln-envoy", env!("CARGO_PKG_VERSION"))
+        .protocol_policy(ProtocolPolicy::Auto)
+        .map_err(|error| format!("protocol policy refused: {error}"))?
+        // No server-owned ceiling: a kernel check runs to the engine's own execution limits.
+        // A ceiling cannot preempt synchronous work; it would only discard a late answer.
+        .request_timeout(0);
+    for spec in ENVOY_TOOLS {
+        let tool = EnvoyTool {
+            spec: *spec,
+            session: Arc::clone(&session),
         };
-        if len > MAX_FRAME_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "MCP Content-Length exceeds maximum frame size",
-            ));
-        }
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf)?;
-        let body = String::from_utf8(buf)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        return Ok(Some((body, FramingMode::ContentLength)));
+        let blocking = BlockingTool::new(tool, lane.clone())
+            .map_err(|error| format!("could not register `{}`: {}", spec.name, error.message))?;
+        builder = builder.tool(blocking);
     }
-}
-
-fn parse_content_length(header_line: &str) -> Option<usize> {
-    let (k, v) = header_line.split_once(':')?;
-    if k.trim().eq_ignore_ascii_case("content-length") {
-        v.trim().parse::<usize>().ok()
-    } else {
-        None
-    }
-}
-
-fn write_frame<W: Write>(writer: &mut W, payload: &str, mode: FramingMode) -> std::io::Result<()> {
-    match mode {
-        FramingMode::Newline => {
-            writer.write_all(payload.as_bytes())?;
-            writer.write_all(b"\n")?;
-        }
-        FramingMode::ContentLength => {
-            write!(writer, "Content-Length: {}\r\n\r\n", payload.len())?;
-            writer.write_all(payload.as_bytes())?;
-        }
-    }
-    writer.flush()
+    Ok(builder.build())
 }
 
 // ---------------------------------------------------------------------------
@@ -565,21 +269,25 @@ impl McpSession {
         }
     }
 
+    /// Run one Envoy tool. `still_wanted` reports whether the client still wants the answer; it
+    /// turns false when the request is cancelled. Kernel and LSP work cannot be interrupted, so a
+    /// mutating arm asks [`commit_gate`] before its first write to the session.
     fn handle_tool_call(
         &mut self,
         tool_name: &str,
-        args: &BTreeMap<String, JsonVal>,
+        args: &Map<String, Value>,
+        still_wanted: &dyn Fn() -> bool,
     ) -> Result<String, (i64, String)> {
         let idempotency_key = args
             .get("idempotency_key")
-            .and_then(JsonVal::as_str)
+            .and_then(Value::as_str)
             .map(ToOwned::to_owned);
 
         match tool_name {
             "fln_check_source" => {
                 let source = args
                     .get("source")
-                    .and_then(JsonVal::as_str)
+                    .and_then(Value::as_str)
                     .ok_or_else(|| {
                         (
                             -32602,
@@ -593,6 +301,7 @@ impl McpSession {
                     budget: ToolBudget::default(),
                     snapshot_id: None,
                 };
+                let budget = req.budget;
                 let max_bytes = self.config.max_bytes;
                 let bloodhound = &mut self.bloodhound;
                 let current_root = &mut self.current_env_root;
@@ -618,8 +327,16 @@ impl McpSession {
                                     limits,
                                 );
                             let elapsed_ms = started.elapsed().as_millis() as u64;
+                            let resources = ResourceFacts {
+                                wall_ms: elapsed_ms,
+                                memory_bytes: source.len() as u64,
+                                heartbeats: 1,
+                            };
                             match check_outcome {
                                 Ok(Outcome::Complete(exec)) => {
+                                    // The admitted root and its declarations become searchable
+                                    // only when this answer will be delivered as accepted.
+                                    commit_gate(budget, resources, still_wanted)?;
                                     let root = exec.batch.result_logical_root.0.0;
                                     *current_root = root;
                                     bloodhound.set_index_logical_root(root);
@@ -649,11 +366,7 @@ impl McpSession {
                                     );
                                     Ok(HandlerOutput {
                                         payload,
-                                        resources: ResourceFacts {
-                                            wall_ms: elapsed_ms,
-                                            memory_bytes: source.len() as u64,
-                                            heartbeats: 1,
-                                        },
+                                        resources,
                                         receipt_digest: Some(root),
                                         resulting_snapshot_id: None,
                                     })
@@ -665,11 +378,7 @@ impl McpSession {
                                     );
                                     Ok(HandlerOutput {
                                         payload,
-                                        resources: ResourceFacts {
-                                            wall_ms: elapsed_ms,
-                                            memory_bytes: source.len() as u64,
-                                            heartbeats: 1,
-                                        },
+                                        resources,
                                         receipt_digest: None,
                                         resulting_snapshot_id: None,
                                     })
@@ -681,11 +390,7 @@ impl McpSession {
                                     );
                                     Ok(HandlerOutput {
                                         payload,
-                                        resources: ResourceFacts {
-                                            wall_ms: elapsed_ms,
-                                            memory_bytes: source.len() as u64,
-                                            heartbeats: 1,
-                                        },
+                                        resources,
                                         receipt_digest: None,
                                         resulting_snapshot_id: None,
                                     })
@@ -697,11 +402,7 @@ impl McpSession {
                                     );
                                     Ok(HandlerOutput {
                                         payload,
-                                        resources: ResourceFacts {
-                                            wall_ms: elapsed_ms,
-                                            memory_bytes: source.len() as u64,
-                                            heartbeats: 1,
-                                        },
+                                        resources,
                                         receipt_digest: None,
                                         resulting_snapshot_id: None,
                                     })
@@ -715,12 +416,12 @@ impl McpSession {
             "fln_goal_state" => {
                 let source = args
                     .get("source")
-                    .and_then(JsonVal::as_str)
+                    .and_then(Value::as_str)
                     .ok_or_else(|| (-32602, "fln_goal_state requires string `source`".to_owned()))?
                     .to_owned();
                 let mut offset = args
                     .get("offset")
-                    .and_then(JsonVal::as_u64)
+                    .and_then(Value::as_u64)
                     .map(|n| (n as usize).min(source.len()))
                     .unwrap_or_else(|| source.trim_end().len());
                 while offset > 0 && !source.is_char_boundary(offset) {
@@ -733,6 +434,7 @@ impl McpSession {
                     budget: ToolBudget::default(),
                     snapshot_id: None,
                 };
+                let budget = req.budget;
                 let env_root = self.current_env_root;
                 let snapshots = &mut self.snapshots;
                 let res = self
@@ -776,6 +478,14 @@ impl McpSession {
                                     tag: Some(text.clone()),
                                 })
                                 .collect();
+                            let resources = ResourceFacts {
+                                wall_ms: started.elapsed().as_millis() as u64,
+                                memory_bytes: source.len() as u64,
+                                heartbeats: 1,
+                            };
+                            // A snapshot is stored, and its id spent, only for an answer that
+                            // will be delivered.
+                            commit_gate(budget, resources, still_wanted)?;
                             let snap_id =
                                 snapshots.insert_root(SnapshotEnvelope::from_snapshot(
                                     ProofStateSnapshot {
@@ -794,11 +504,7 @@ impl McpSession {
                             );
                             Ok(HandlerOutput {
                                 payload,
-                                resources: ResourceFacts {
-                                    wall_ms: started.elapsed().as_millis() as u64,
-                                    memory_bytes: source.len() as u64,
-                                    heartbeats: 1,
-                                },
+                                resources,
                                 receipt_digest: None,
                                 resulting_snapshot_id: Some(snap_id),
                             })
@@ -808,18 +514,18 @@ impl McpSession {
                 Ok(format_robot_result(&res))
             }
             "fln_fork_snapshot" => {
-                let parent_id = args
-                    .get("snapshot_id")
-                    .and_then(JsonVal::as_u64)
-                    .ok_or_else(|| {
-                        (
-                            -32602,
-                            "fln_fork_snapshot requires integer `snapshot_id`".to_owned(),
-                        )
-                    })?;
+                let parent_id =
+                    args.get("snapshot_id")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            (
+                                -32602,
+                                "fln_fork_snapshot requires integer `snapshot_id`".to_owned(),
+                            )
+                        })?;
                 let tag = args
                     .get("tag")
-                    .and_then(JsonVal::as_str)
+                    .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
                 let req = ToolRequest {
                     tool: McpTool::ApplyTactic,
@@ -827,6 +533,7 @@ impl McpSession {
                     budget: ToolBudget::default(),
                     snapshot_id: Some(parent_id),
                 };
+                let budget = req.budget;
                 let env_root = self.current_env_root;
                 let snapshots = &mut self.snapshots;
                 let res = self
@@ -837,6 +544,14 @@ impl McpSession {
                         env_root,
                         ConsensusPolicy::Standard,
                         |_cap| {
+                            let resources = ResourceFacts {
+                                wall_ms: 0,
+                                memory_bytes: 0,
+                                heartbeats: 1,
+                            };
+                            // The fork stores a snapshot and spends an id, so it commits only
+                            // an answer that will be delivered.
+                            commit_gate(budget, resources, still_wanted)?;
                             let child_id = snapshots.fork(parent_id, |env| {
                                 env.snapshot.journal_position =
                                     env.snapshot.journal_position.saturating_add(1);
@@ -856,11 +571,7 @@ impl McpSession {
                             );
                             Ok(HandlerOutput {
                                 payload,
-                                resources: ResourceFacts {
-                                    wall_ms: 0,
-                                    memory_bytes: 0,
-                                    heartbeats: 1,
-                                },
+                                resources,
                                 receipt_digest: None,
                                 resulting_snapshot_id: Some(child_id),
                             })
@@ -872,7 +583,7 @@ impl McpSession {
             "fln_search_lemmas" => {
                 let query_str = args
                     .get("query")
-                    .and_then(JsonVal::as_str)
+                    .and_then(Value::as_str)
                     .ok_or_else(|| {
                         (
                             -32602,
@@ -882,12 +593,12 @@ impl McpSession {
                     .to_owned();
                 let mode = args
                     .get("mode")
-                    .and_then(JsonVal::as_str)
+                    .and_then(Value::as_str)
                     .unwrap_or("text")
                     .to_owned();
                 let limit = args
                     .get("limit")
-                    .and_then(JsonVal::as_u64)
+                    .and_then(Value::as_u64)
                     .unwrap_or(10)
                     .clamp(1, 100) as u32;
                 let req = ToolRequest {
@@ -918,7 +629,8 @@ impl McpSession {
                                 min_grade: CandidateGrade::Initial,
                                 verify: false,
                             };
-                            let mut never_cancel = || false;
+                            // Search reads the session and stops when the client cancels.
+                            let mut abandoned = || !still_wanted();
                             let report = search_with_pipeline(
                                 bloodhound,
                                 &query,
@@ -926,11 +638,11 @@ impl McpSession {
                                 Some(env_root),
                                 None,
                                 HoundLimits::default(),
-                                &mut never_cancel,
+                                &mut abandoned,
                                 None::<fn(&fln_hound::CandidateCard) -> Result<fln_hound::RefinementScore, String>>,
                                 None::<fn(&fln_hound::CandidateCard) -> fln_hound::CandidateVerification>,
                             )
-                            .map_err(|e| McpError::PreconditionFailed(e.to_string()))?;
+                            .map_err(hound_err_to_mcp)?;
                             let cards: Vec<String> = report
                                 .outcome
                                 .candidates
@@ -973,7 +685,7 @@ impl McpSession {
             "fln_ledger_stats" => {
                 let dir_arg = args
                     .get("dir")
-                    .and_then(JsonVal::as_str)
+                    .and_then(Value::as_str)
                     .map(PathBuf::from)
                     .or_else(|| self.config.cache_dir.clone())
                     .unwrap_or_else(|| PathBuf::from(".fln-cache"));
@@ -994,6 +706,17 @@ impl McpSession {
                         ConsensusPolicy::Standard,
                         |_cap| {
                             let started = Instant::now();
+                            // Opening a store runs its crash recovery, which creates `blobs/`
+                            // and `staging/` and deletes the files in `staging/`. A query
+                            // must not do that to a directory the client merely named, so only
+                            // a directory that already holds a committed ledger is opened.
+                            if !dir_arg.join(MANIFEST_FILE_NAME).is_file() {
+                                return Err(McpError::PreconditionFailed(format!(
+                                    "`{}` holds no ledger ({MANIFEST_FILE_NAME} is absent); \
+                                     fln_ledger_stats reads an existing cache and creates nothing",
+                                    dir_arg.display()
+                                )));
+                            }
                             let disk = DiskCasStore::open_and_recover(
                                 &dir_arg,
                                 LedgerLimits {
@@ -1029,7 +752,7 @@ impl McpSession {
             "fln_replay_trace" => {
                 let path_str = args
                     .get("path")
-                    .and_then(JsonVal::as_str)
+                    .and_then(Value::as_str)
                     .ok_or_else(|| (-32602, "fln_replay_trace requires string `path`".to_owned()))?
                     .to_owned();
                 let max_bytes = self.config.max_bytes;
@@ -1063,8 +786,10 @@ impl McpSession {
                                 decode_events(&bytes, limits)
                                     .map_err(|e| McpError::PreconditionFailed(e.to_string()))?
                             } else {
-                                return Err(McpError::Encoding(
-                                    "trace does not start with FLNRPLY1 or FLNTRCE1",
+                                // The client named a file that is no trace: bad input, like a
+                                // corrupt trace body, never an internal fault.
+                                return Err(McpError::PreconditionFailed(
+                                    "trace does not start with FLNRPLY1 or FLNTRCE1".to_owned(),
                                 ));
                             };
                             let digest = journal_digest(&events);
@@ -1097,7 +822,7 @@ impl McpSession {
             "fln_write_file" => {
                 let path = args
                     .get("path")
-                    .and_then(JsonVal::as_str)
+                    .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
                 let key = idempotency_key.unwrap_or_default();
@@ -1124,6 +849,24 @@ impl McpSession {
                 Err((-32603, "unexpected write completion".to_owned()))
             }
             _ => Err((-32602, format!("unknown MCP tool `{tool_name}`"))),
+        }
+    }
+}
+
+/// A Bloodhound stop is an inconclusive outcome (FL-INV-07), so it answers -32003 like every other
+/// resource or cancellation stop; only a malformed pattern or input is the client's error.
+fn hound_err_to_mcp(error: HoundError) -> McpError {
+    use fln_mcp::McpInconclusive;
+    match error {
+        HoundError::Inconclusive(stop) => McpError::Inconclusive(match stop {
+            HoundInconclusive::Cancelled => McpInconclusive::Cancelled,
+            HoundInconclusive::ExprNodeLimit => McpInconclusive::ExprNodeLimit,
+            HoundInconclusive::StepLimit => McpInconclusive::StepLimit,
+            // Envoy has no declaration-count stop; this is the search exceeding its budget.
+            HoundInconclusive::DeclarationLimit => McpInconclusive::BudgetExceeded,
+        }),
+        HoundError::InvalidPattern(_) | HoundError::UnverifiedMinimizationInput(_) => {
+            McpError::PreconditionFailed(error.to_string())
         }
     }
 }
@@ -1161,21 +904,6 @@ fn format_robot_result(res: &fln_mcp::RobotToolResult<String>) -> String {
     )
 }
 
-fn tools_list_json() -> String {
-    concat!(
-        "{\"tools\":[",
-        "{\"name\":\"fln_check_source\",\"description\":\"Elaborate and kernel-check inline Lean source; indexes admitted declarations into Bloodhound and returns DataGrade::Verified with logical root on acceptance.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"},\"idempotency_key\":{\"type\":\"string\"}},\"required\":[\"source\"]}},",
-        "{\"name\":\"fln_goal_state\",\"description\":\"Inspect proof goals at a byte offset in inline Lean source and store a ProofStateSnapshot in Envoy SnapshotStore.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"}},\"required\":[\"source\"]}},",
-        "{\"name\":\"fln_fork_snapshot\",\"description\":\"O(1) fork a stored ProofStateSnapshot in Envoy SnapshotStore.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"snapshot_id\":{\"type\":\"integer\"},\"tag\":{\"type\":\"string\"}},\"required\":[\"snapshot_id\"]}},",
-        "{\"name\":\"fln_search_lemmas\",\"description\":\"Search indexed declarations via Bloodhound lexical or Loogle-style type-shape pattern retrieval.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}},",
-        "{\"name\":\"fln_ledger_stats\",\"description\":\"Query FL-INV-05 DiskCasStore cache statistics and quarantine counts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"}}}},",
-        "{\"name\":\"fln_replay_trace\",\"description\":\"Verify and replay a Palimpsest FLNRPLY1 bundle or FLNTRCE1 trace stream into CausalProofGraph.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},",
-        "{\"name\":\"fln_write_file\",\"description\":\"Explicit write-to-file tool (default-off per plan §16.3).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"idempotency_key\":{\"type\":\"string\"}},\"required\":[\"path\",\"idempotency_key\"]}}",
-        "]}"
-    )
-    .to_owned()
-}
-
 fn hex32(bytes: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
@@ -1186,109 +914,524 @@ fn hex32(bytes: &[u8; 32]) -> String {
     out
 }
 
-fn rpc_result(id_raw: &str, result_json: &str) -> String {
-    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":{result_json}}}")
+// ---------------------------------------------------------------------------
+// fastmcp tool adapter
+// ---------------------------------------------------------------------------
+
+/// One Envoy tool's catalog entry. The input schema is admitted by fastmcp's router before the
+/// tool runs, so a call missing a required argument is refused without reaching the session.
+#[derive(Clone, Copy)]
+struct ToolSpec {
+    name: &'static str,
+    description: &'static str,
+    input_schema: fn() -> Value,
 }
 
-fn rpc_error(id_raw: &str, code: i64, message: &str) -> String {
-    format!(
-        "{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"error\":{{\"code\":{code},\"message\":{}}}}}",
-        json_string(message),
-    )
-}
-
-/// Serve Envoy MCP JSON-RPC 2.0 requests over arbitrary `BufRead`/`Write` streams.
-pub fn serve_mcp_with_streams<R: BufRead, W: Write>(
-    mut reader: R,
-    writer: &mut W,
-    config: McpServerConfig,
-) -> std::io::Result<McpServerOutcome> {
-    let mut session = McpSession::new(config);
-    let mut requests_handled = 0u64;
-    let mut clean_shutdown = false;
-
-    while let Some((raw, framing)) = read_frame(&mut reader)? {
-        let parsed = match JsonParser::parse(&raw) {
-            Ok(v) => v,
-            Err(e) => {
-                let err = rpc_error("null", -32700, &format!("parse error: {e}"));
-                write_frame(writer, &err, framing)?;
-                continue;
-            }
-        };
-        let Some(obj) = parsed.as_obj() else {
-            let err = rpc_error("null", -32600, "JSON-RPC request must be an object");
-            write_frame(writer, &err, framing)?;
-            continue;
-        };
-        let id_opt = obj.get("id");
-        let id_raw = id_opt.map(JsonVal::to_raw_id);
-        let Some(method) = obj.get("method").and_then(JsonVal::as_str) else {
-            if let Some(id) = id_raw {
-                let err = rpc_error(&id, -32600, "missing string `method`");
-                write_frame(writer, &err, framing)?;
-            }
-            continue;
-        };
-        requests_handled = requests_handled.saturating_add(1);
-
-        // Notifications have no `id` and receive no response.
-        if id_opt.is_none() {
-            if method == "exit" {
-                clean_shutdown = true;
-                break;
-            }
-            continue;
-        }
-        let id = id_raw.unwrap_or_else(|| "null".to_owned());
-
-        let reply = match method {
-            "initialize" => {
-                let result = format!(
-                    "{{\"protocolVersion\":{},\"capabilities\":{{\"tools\":{{\"listChanged\":false}}}},\"serverInfo\":{{\"name\":\"fln-envoy\",\"version\":{}}}}}",
-                    json_string(MCP_PROTOCOL_VERSION),
-                    json_string(env!("CARGO_PKG_VERSION")),
-                );
-                rpc_result(&id, &result)
-            }
-            "ping" => rpc_result(&id, "{}"),
-            "shutdown" => {
-                clean_shutdown = true;
-                rpc_result(&id, "null")
-            }
-            "tools/list" => rpc_result(&id, &tools_list_json()),
-            "tools/call" => {
-                let params = obj.get("params").and_then(JsonVal::as_obj);
-                let tool_name = params.and_then(|p| p.get("name")).and_then(JsonVal::as_str);
-                let empty_args = BTreeMap::new();
-                let args = params
-                    .and_then(|p| p.get("arguments"))
-                    .and_then(JsonVal::as_obj)
-                    .unwrap_or(&empty_args);
-                match tool_name {
-                    Some(name) => match session.handle_tool_call(name, args) {
-                        Ok(structured) => {
-                            let result = format!(
-                                "{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"structuredContent\":{structured},\"isError\":false}}",
-                                json_string(&structured),
-                            );
-                            rpc_result(&id, &result)
-                        }
-                        Err((code, msg)) => rpc_error(&id, code, &msg),
-                    },
-                    None => rpc_error(&id, -32602, "tools/call requires params.name"),
+/// The Envoy tools, in the order `tools/list` reports them.
+const ENVOY_TOOLS: &[ToolSpec] = &[
+    ToolSpec {
+        name: "fln_check_source",
+        description: "Elaborate and kernel-check inline Lean source; indexes admitted declarations into Bloodhound and returns DataGrade::Verified with logical root on acceptance.",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "Lean source text to elaborate and kernel-check."},
+                    "idempotency_key": {"type": "string", "description": "A repeated key must carry the same request: reusing one with different arguments is refused."}
+                },
+                "required": ["source"]
+            })
+        },
+    },
+    ToolSpec {
+        name: "fln_goal_state",
+        description: "Inspect proof goals at a byte offset in inline Lean source and store a ProofStateSnapshot in Envoy SnapshotStore.",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "Lean source text."},
+                    "offset": {"type": "integer", "description": "UTF-8 byte offset; defaults to the end of the trimmed source. A mid-character offset moves back to a character boundary."}
+                },
+                "required": ["source"]
+            })
+        },
+    },
+    ToolSpec {
+        name: "fln_fork_snapshot",
+        description: "O(1) fork a stored ProofStateSnapshot in Envoy SnapshotStore.",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "snapshot_id": {"type": "integer", "description": "The snapshot to fork."},
+                    "tag": {"type": "string", "description": "Optional tag for the fork's first goal."}
+                },
+                "required": ["snapshot_id"]
+            })
+        },
+    },
+    ToolSpec {
+        name: "fln_search_lemmas",
+        description: "Search indexed declarations via Bloodhound lexical or Loogle-style type-shape pattern retrieval.",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Text, or a type-shape pattern when mode is `pattern`."},
+                    "mode": {"type": "string", "description": "`text` (default) or `pattern`."},
+                    "limit": {"type": "integer", "description": "Maximum candidates, clamped to 1..=100; default 10."}
+                },
+                "required": ["query"]
+            })
+        },
+    },
+    ToolSpec {
+        name: "fln_ledger_stats",
+        description: "Query FL-INV-05 DiskCasStore cache statistics and quarantine counts of an existing ledger. A directory holding no ledger is refused, never created.",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "dir": {"type": "string", "description": "Ledger directory; defaults to --cache-dir, then .fln-cache. It must already hold a committed ledger."}
                 }
-            }
-            _ => rpc_error(&id, -32601, &format!("method not found: `{method}`")),
+            })
+        },
+    },
+    ToolSpec {
+        name: "fln_replay_trace",
+        description: "Verify and replay a Palimpsest FLNRPLY1 bundle or FLNTRCE1 trace stream into CausalProofGraph.",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path of the replay bundle or trace stream."}
+                },
+                "required": ["path"]
+            })
+        },
+    },
+    ToolSpec {
+        name: "fln_write_file",
+        description: "Explicit write-to-file tool, off by default (plan §16.3): refused unless the server runs with --allow-write-tools, and refused even then until a patch transport exists.",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Workspace-relative path to write."},
+                    "idempotency_key": {"type": "string", "description": "Required for every mutating call."}
+                },
+                "required": ["path", "idempotency_key"]
+            })
+        },
+    },
+];
+
+/// An Envoy tool bound to the shared session. Registered through [`BlockingTool`], so both hooks
+/// below run on the blocking pool, never on the protocol driver.
+struct EnvoyTool {
+    spec: ToolSpec,
+    session: Arc<Mutex<McpSession>>,
+}
+
+impl EnvoyTool {
+    /// Run this tool against the shared session. The outer error is a protocol failure
+    /// (cancellation, a poisoned session); the inner one is a typed Envoy failure, which MCP
+    /// reports as a tool error result rather than a JSON-RPC error.
+    ///
+    /// A call cancelled while it waits for the blocking pool never gets here: [`BlockingTool`]
+    /// checks the request's cancellation on the pool thread before it invokes the tool. A cancel
+    /// that lands during the work is honoured at the session's [`commit_gate`].
+    fn run(&self, ctx: &McpContext, arguments: &Value) -> McpResult<Result<String, (i64, String)>> {
+        let no_arguments = Map::new();
+        let args = match arguments {
+            Value::Object(map) => map,
+            Value::Null => &no_arguments,
+            _ => return Ok(Err((-32602, "tool arguments must be an object".to_owned()))),
         };
-        write_frame(writer, &reply, framing)?;
-        if method == "shutdown" {
-            break;
+        let mut session = self.session.lock().map_err(|_| {
+            // A tool panicked while holding the session, so its state is unknown. Every later
+            // call fails closed (FL-INV-07) instead of serving from that state.
+            eprintln!(
+                "fln serve-mcp: the Envoy session is poisoned by an earlier tool panic; \
+                 refusing `{}`",
+                self.spec.name
+            );
+            ProtocolError::internal_error(
+                "the Envoy session is unavailable after an internal fault",
+            )
+        })?;
+        Ok(session.handle_tool_call(self.spec.name, args, &|| ctx.checkpoint().is_ok()))
+    }
+}
+
+impl ToolHandler for EnvoyTool {
+    fn definition(&self) -> Tool {
+        Tool {
+            name: self.spec.name.to_owned(),
+            description: Some(self.spec.description.to_owned()),
+            input_schema: (self.spec.input_schema)(),
+            output_schema: None,
+            icon: None,
+            version: None,
+            tags: Vec::new(),
+            annotations: None,
         }
     }
 
-    Ok(McpServerOutcome {
-        requests_handled,
-        clean_shutdown,
-    })
+    /// MCP 2024-11-05. The robot result is the text content. An Envoy failure becomes a tool
+    /// error result (`isError: true`) whose text is [`envoy_error_json`].
+    fn call(&self, ctx: &McpContext, arguments: Value) -> McpResult<Vec<Content>> {
+        match self.run(ctx, &arguments)? {
+            Ok(robot) => Ok(vec![Content::Text { text: robot }]),
+            Err((code, message)) => Err(ProtocolError::new(
+                McpErrorCode::ToolExecutionError,
+                envoy_error_json(code, &message),
+            )),
+        }
+    }
+
+    /// The current MCP revision. The same text, with the same JSON as `structuredContent`.
+    fn call_final(
+        &self,
+        ctx: &McpContext,
+        arguments: Value,
+    ) -> McpResult<CompleteResult<FinalCallToolResult>> {
+        let (text, is_error) = match self.run(ctx, &arguments)? {
+            Ok(robot) => (robot, false),
+            Err((code, message)) => (envoy_error_json(code, &message), true),
+        };
+        let structured: Value = serde_json::from_str(&text).map_err(|error| {
+            ProtocolError::internal_error(format!("an Envoy result is not JSON: {error}"))
+        })?;
+        let payload: FinalCallToolResult = serde_json::from_value(json!({
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": structured,
+            "isError": is_error,
+        }))
+        .map_err(|error| {
+            ProtocolError::internal_error(format!("an Envoy result did not encode: {error}"))
+        })?;
+        Ok(CompleteResult::new(payload, ResultMeta::empty()))
+    }
+}
+
+/// The one commit point of a tool that writes session state, asked after its uninterruptible
+/// work and before its first write. A result over budget (the dispatcher's own predicate,
+/// [`ToolBudget::admits`]) or a call the client cancelled is refused with the typed inconclusive
+/// the client sees, and leaves the session as it found it (FL-INV-07). A cancel landing after
+/// this point finds the work committed: MCP cancellation is advisory, the call completed, and
+/// fastmcp drops its response.
+fn commit_gate(
+    budget: ToolBudget,
+    used: ResourceFacts,
+    still_wanted: &dyn Fn() -> bool,
+) -> Result<(), McpError> {
+    if !budget.admits(used) {
+        return Err(fln_mcp::McpInconclusive::BudgetExceeded.into());
+    }
+    if !still_wanted() {
+        return Err(fln_mcp::McpInconclusive::Cancelled.into());
+    }
+    Ok(())
+}
+
+/// The text of an Envoy tool error: the typed Envoy code (`-32001` capability denial, `-32602`
+/// invalid argument or unknown snapshot, `-32003` inconclusive, `-32603` internal) and message.
+fn envoy_error_json(code: i64, message: &str) -> String {
+    format!(
+        "{{\"error\":{{\"code\":{code},\"message\":{}}}}}",
+        json_string(message)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_catalog_names_each_envoy_tool_once_with_an_object_schema() {
+        let names: Vec<&str> = ENVOY_TOOLS.iter().map(|spec| spec.name).collect();
+        assert_eq!(
+            names,
+            [
+                "fln_check_source",
+                "fln_goal_state",
+                "fln_fork_snapshot",
+                "fln_search_lemmas",
+                "fln_ledger_stats",
+                "fln_replay_trace",
+                "fln_write_file",
+            ]
+        );
+        for spec in ENVOY_TOOLS {
+            let schema = (spec.input_schema)();
+            assert_eq!(schema["type"], "object", "{}", spec.name);
+            let properties = schema["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{} declares no properties", spec.name));
+            for required in schema["required"].as_array().into_iter().flatten() {
+                let required = required.as_str().expect("required names are strings");
+                assert!(
+                    properties.contains_key(required),
+                    "{} requires `{required}` without declaring it",
+                    spec.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_tool_dispatches_to_a_session_arm() {
+        let mut session = McpSession::new(McpServerConfig::default());
+        for spec in ENVOY_TOOLS {
+            let mut args = Map::new();
+            if spec.name == "fln_ledger_stats" {
+                // A directory that cannot exist, so the arm runs and fails without creating one.
+                args.insert("dir".to_owned(), json!("/dev/null/fln-serve-mcp-test"));
+            }
+            if let Err((_, message)) = session.handle_tool_call(spec.name, &args, &|| true) {
+                assert!(
+                    !message.starts_with("unknown MCP tool"),
+                    "`{}` is in the catalog but the session has no arm for it",
+                    spec.name
+                );
+            }
+        }
+        let unknown = session.handle_tool_call("fln_not_a_tool", &Map::new(), &|| true);
+        assert!(
+            matches!(&unknown, Err((-32602, message)) if message.starts_with("unknown MCP tool")),
+            "{unknown:?}"
+        );
+    }
+
+    #[test]
+    fn an_envoy_error_is_a_typed_json_object() {
+        let text = envoy_error_json(-32001, "write-to-file tools are disabled \"here\"");
+        let value: Value = serde_json::from_str(&text).expect("envoy error text is JSON");
+        assert_eq!(value["error"]["code"], -32001);
+        assert_eq!(
+            value["error"]["message"],
+            "write-to-file tools are disabled \"here\""
+        );
+    }
+
+    fn indexed_names(session: &mut McpSession, query: &str) -> Vec<String> {
+        let mut args = Map::new();
+        args.insert("query".to_owned(), json!(query));
+        let robot = session
+            .handle_tool_call("fln_search_lemmas", &args, &|| true)
+            .expect("search runs");
+        let robot: Value = serde_json::from_str(&robot).expect("search result is JSON");
+        robot["data"]["candidates"]
+            .as_array()
+            .expect("candidates")
+            .iter()
+            .filter_map(|c| c["name"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// A check whose answer the client no longer wants commits nothing: no logical root, no
+    /// searchable declaration. The same call, wanted, is the control that commits both.
+    #[test]
+    fn an_unwanted_check_leaves_the_session_untouched() {
+        let mut session = McpSession::new(McpServerConfig::default());
+        let mut args = Map::new();
+        args.insert(
+            "source".to_owned(),
+            json!("def gateProbe (P : Prop) (h : P) : P := h\n"),
+        );
+        let refused = session.handle_tool_call("fln_check_source", &args, &|| false);
+        assert_eq!(
+            refused,
+            Err((-32003, "envoy operation inconclusive: cancelled".to_owned()))
+        );
+        assert_eq!(session.current_env_root, [0u8; 32]);
+        assert!(indexed_names(&mut session, "gateProbe").is_empty());
+
+        let wanted = session.handle_tool_call("fln_check_source", &args, &|| true);
+        assert!(wanted.is_ok(), "{wanted:?}");
+        assert_ne!(session.current_env_root, [0u8; 32]);
+        assert_eq!(indexed_names(&mut session, "gateProbe"), ["gateProbe"]);
+    }
+
+    /// A goal query whose answer the client no longer wants stores no snapshot and spends no id.
+    #[test]
+    fn an_unwanted_goal_query_stores_no_snapshot() {
+        let mut session = McpSession::new(McpServerConfig::default());
+        let mut args = Map::new();
+        args.insert(
+            "source".to_owned(),
+            json!("theorem g (P : Prop) (h : P) : P := by exact h\n"),
+        );
+        let refused = session.handle_tool_call("fln_goal_state", &args, &|| false);
+        assert_eq!(
+            refused,
+            Err((-32003, "envoy operation inconclusive: cancelled".to_owned()))
+        );
+        assert_eq!(session.snapshots.len(), 0);
+
+        let wanted = session
+            .handle_tool_call("fln_goal_state", &args, &|| true)
+            .expect("goal query runs");
+        let wanted: Value = serde_json::from_str(&wanted).expect("goal result is JSON");
+        assert_eq!(wanted["data"]["snapshotId"], 1, "{wanted}");
+        assert_eq!(session.snapshots.len(), 1);
+    }
+
+    /// A fork whose answer the client no longer wants stores no child snapshot.
+    #[test]
+    fn an_unwanted_fork_stores_no_snapshot() {
+        let mut session = McpSession::new(McpServerConfig::default());
+        let mut goal = Map::new();
+        goal.insert(
+            "source".to_owned(),
+            json!("theorem g (P : Prop) (h : P) : P := by exact h\n"),
+        );
+        session
+            .handle_tool_call("fln_goal_state", &goal, &|| true)
+            .expect("goal query runs");
+        assert_eq!(session.snapshots.len(), 1);
+
+        let mut fork = Map::new();
+        fork.insert("snapshot_id".to_owned(), json!(1));
+        let refused = session.handle_tool_call("fln_fork_snapshot", &fork, &|| false);
+        assert_eq!(
+            refused,
+            Err((-32003, "envoy operation inconclusive: cancelled".to_owned()))
+        );
+        assert_eq!(session.snapshots.len(), 1);
+
+        let wanted = session
+            .handle_tool_call("fln_fork_snapshot", &fork, &|| true)
+            .expect("fork runs");
+        let wanted: Value = serde_json::from_str(&wanted).expect("fork result is JSON");
+        assert_eq!(wanted["data"]["snapshotId"], 2, "{wanted}");
+        assert_eq!(session.snapshots.len(), 2);
+    }
+
+    /// Search stops when the client cancels and says so with the typed inconclusive, not as an
+    /// invalid-argument error. The wanted search over the same index is the control.
+    #[test]
+    fn a_cancelled_search_is_the_typed_inconclusive() {
+        let mut session = McpSession::new(McpServerConfig::default());
+        let mut check = Map::new();
+        check.insert(
+            "source".to_owned(),
+            json!("def searchProbe (P : Prop) (h : P) : P := h\n"),
+        );
+        session
+            .handle_tool_call("fln_check_source", &check, &|| true)
+            .expect("check runs");
+
+        let mut query = Map::new();
+        query.insert("query".to_owned(), json!("searchProbe"));
+        assert_eq!(
+            session.handle_tool_call("fln_search_lemmas", &query, &|| false),
+            Err((-32003, "envoy operation inconclusive: cancelled".to_owned()))
+        );
+        assert_eq!(indexed_names(&mut session, "searchProbe"), ["searchProbe"]);
+    }
+
+    /// Every Bloodhound resource stop answers -32003 like the cancel, and only a malformed pattern
+    /// or input is -32602. The empty pattern reaches the client-error arm through a real search.
+    #[test]
+    fn bloodhound_stops_are_inconclusive_and_only_bad_input_is_the_clients_error() {
+        for stop in [
+            HoundInconclusive::Cancelled,
+            HoundInconclusive::DeclarationLimit,
+            HoundInconclusive::ExprNodeLimit,
+            HoundInconclusive::StepLimit,
+        ] {
+            let (code, message) = mcp_err_to_rpc(hound_err_to_mcp(HoundError::Inconclusive(stop)));
+            assert_eq!(code, -32003, "{stop:?}: {message}");
+        }
+        let (code, _) = mcp_err_to_rpc(hound_err_to_mcp(HoundError::InvalidPattern(
+            "empty pattern".to_owned(),
+        )));
+        assert_eq!(code, -32602);
+
+        let mut session = McpSession::new(McpServerConfig::default());
+        let mut query = Map::new();
+        query.insert("query".to_owned(), json!(""));
+        query.insert("mode".to_owned(), json!("pattern"));
+        let refused = session.handle_tool_call("fln_search_lemmas", &query, &|| true);
+        assert!(
+            matches!(&refused, Err((-32602, message)) if message.contains("empty pattern")),
+            "{refused:?}"
+        );
+    }
+
+    /// The stats query names the missing manifest instead of opening, and so creating, a store.
+    /// The end-to-end test shows the same refusal leaving a real directory untouched.
+    #[test]
+    fn ledger_stats_refuses_a_directory_holding_no_ledger() {
+        let mut session = McpSession::new(McpServerConfig::default());
+        let mut args = Map::new();
+        args.insert("dir".to_owned(), json!("/dev/null/fln-serve-mcp-test"));
+        let refused = session.handle_tool_call("fln_ledger_stats", &args, &|| true);
+        assert!(
+            matches!(&refused, Err((-32602, message))
+                if message.contains(MANIFEST_FILE_NAME) && message.contains("creates nothing")),
+            "{refused:?}"
+        );
+    }
+
+    /// A file that is no trace is the client's bad input (-32602), as a corrupt trace body is,
+    /// not an internal fault. Cargo runs unit tests from the package root, so this source file is
+    /// a small regular file that the replay reads in full and then refuses by its magic.
+    #[test]
+    fn replaying_a_file_that_is_no_trace_is_the_clients_error() {
+        let mut session = McpSession::new(McpServerConfig::default());
+        let mut args = Map::new();
+        args.insert("path".to_owned(), json!("src/mcp_server.rs"));
+        let refused = session.handle_tool_call("fln_replay_trace", &args, &|| true);
+        assert!(
+            matches!(&refused, Err((-32602, message)) if message.contains("does not start with")),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn the_commit_gate_refuses_over_budget_and_unwanted_results() {
+        let budget = ToolBudget::default();
+        let within = ResourceFacts {
+            wall_ms: budget.wall_ms,
+            memory_bytes: budget.memory_bytes,
+            heartbeats: budget.heartbeats,
+        };
+        assert!(commit_gate(budget, within, &|| true).is_ok());
+        for over in [
+            ResourceFacts {
+                wall_ms: budget.wall_ms + 1,
+                ..within
+            },
+            ResourceFacts {
+                memory_bytes: budget.memory_bytes + 1,
+                ..within
+            },
+            ResourceFacts {
+                heartbeats: budget.heartbeats + 1,
+                ..within
+            },
+        ] {
+            assert_eq!(
+                commit_gate(budget, over, &|| true).map_err(mcp_err_to_rpc),
+                Err((
+                    -32003,
+                    "envoy operation inconclusive: tool budget exceeded".to_owned()
+                )),
+                "{over:?}"
+            );
+        }
+        assert_eq!(
+            commit_gate(budget, within, &|| false).map_err(mcp_err_to_rpc),
+            Err((-32003, "envoy operation inconclusive: cancelled".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_server_registers_every_tool() {
+        envoy_server(McpServerConfig::default()).expect("every Envoy tool registers");
+    }
 }

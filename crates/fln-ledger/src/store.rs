@@ -399,6 +399,10 @@ impl CasStore {
 // Crash-safe atomic disk-backed CAS store (§13.1, §13.5, FL-INV-05)
 // ---------------------------------------------------------------------------
 
+/// The committed manifest of a [`DiskCasStore`] directory, `<root>/manifest.flnldgr`. A
+/// directory without one has never committed an entry.
+pub const MANIFEST_FILE_NAME: &str = "manifest.flnldgr";
+
 /// Crash-safe, generation-bound disk CAS store using atomic staging + rename
 /// (`<root>/blobs/<xx>/<hex>.blob`, `<root>/staging/*.tmp`, `<root>/manifest.flnldgr`).
 #[derive(Debug)]
@@ -437,7 +441,7 @@ impl DiskCasStore {
         }
 
         let mut store = CasStore::new();
-        let manifest_path = root.join("manifest.flnldgr");
+        let manifest_path = root.join(MANIFEST_FILE_NAME);
         if manifest_path.is_file() {
             let manifest_meta =
                 fs::metadata(&manifest_path).map_err(|e| LedgerError::Io(e.to_string()))?;
@@ -603,7 +607,7 @@ impl DiskCasStore {
             .root
             .join("staging")
             .join(format!("manifest-{}.tmp", staged.generation()));
-        let manifest_dest = self.root.join("manifest.flnldgr");
+        let manifest_dest = self.root.join(MANIFEST_FILE_NAME);
         atomic_write_file(&manifest_tmp, &manifest_dest, &manifest_bytes)?;
 
         // 3. Disk publication succeeded atomically -> commit in-memory state.
@@ -618,7 +622,7 @@ impl DiskCasStore {
             .root
             .join("staging")
             .join(format!("manifest-{}.tmp", self.store.generation()));
-        let target = self.root.join("manifest.flnldgr");
+        let target = self.root.join(MANIFEST_FILE_NAME);
         atomic_write_file(&tmp, &target, &bytes)
     }
 }

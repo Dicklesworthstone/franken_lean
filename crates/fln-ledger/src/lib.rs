@@ -41,7 +41,7 @@ pub use record::{
 };
 pub use store::{
     BuildEnvironmentFacts, CasCandidate, CasStore, DiskCasStore, EpochDeltaCensus, EvictionReport,
-    QuarantineRecord, StoredCasObject, ValidationEvidence, assess_hermeticity,
+    MANIFEST_FILE_NAME, QuarantineRecord, StoredCasObject, ValidationEvidence, assess_hermeticity,
     compute_epoch_bridge,
 };
 

@@ -2,6 +2,9 @@
 //! End-to-end no-mock integration & adversarial-mutant tests for the wired
 //! `fln cache`, `fln replay`, and `fln serve-mcp` CLI verbs.
 
+// The JSON type of fastmcp's own wire values, through fastmcp-protocol's re-export: no fln-*
+// manifest declares serde_json (D1).
+use fastmcp_protocol::serde_json::{self, Value};
 use fln_core::name::Name;
 use fln_trace::{
     CompletenessClass, EdgeFamily, EdgeMetadata, JournalEvent, JournalEventPayload, ProofGraphEdge,
@@ -9,10 +12,12 @@ use fln_trace::{
     pack_replay_bundle,
 };
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 struct ScratchDir(PathBuf);
 
@@ -363,6 +368,173 @@ fn fln_replay_verifies_bundles_enforces_welding_law_and_kills_tamper_mutant() {
     );
 }
 
+/// A live `fln serve-mcp` child, driven over its real stdio pipes one NDJSON line at a time.
+/// stdout is read on its own thread so a response deadline can be enforced, and stderr is
+/// collected on another so a chatty server can never block on a full pipe.
+struct McpChild {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    lines: mpsc::Receiver<String>,
+    stderr: Option<std::thread::JoinHandle<String>>,
+    /// Responses read while waiting for another id, kept for a later `response` call.
+    early: Vec<Value>,
+}
+
+/// Generous: an unoptimised build elaborating and kernel-checking a source can take seconds.
+const RESPONSE_DEADLINE: Duration = Duration::from_secs(300);
+/// stdin EOF permits fastmcp a bounded response drain; the process must exit soon after.
+const EXIT_DEADLINE: Duration = Duration::from_secs(60);
+
+impl McpChild {
+    fn spawn(extra: &[&std::ffi::OsStr]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fln"))
+            .arg("serve-mcp")
+            .args(extra)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fln serve-mcp");
+        let stdout = child.stdout.take().expect("child stdout");
+        let (send, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut stderr_pipe = child.stderr.take().expect("child stderr");
+        let stderr = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr_pipe.read_to_string(&mut text);
+            text
+        });
+        Self {
+            stdin: child.stdin.take(),
+            child,
+            lines,
+            stderr: Some(stderr),
+            early: Vec::new(),
+        }
+    }
+
+    fn send(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("stdin is open");
+        writeln!(stdin, "{line}").expect("write MCP line");
+        stdin.flush().expect("flush MCP line");
+    }
+
+    /// The next response carrying `id`, skipping notifications. Responses to other ids that
+    /// arrive first are kept, so a caller can also check the order in which they arrived.
+    fn response(&mut self, id: u64) -> Value {
+        if let Some(at) = self.early.iter().position(|m| m["id"] == id) {
+            return self.early.remove(at);
+        }
+        loop {
+            let raw = match self.lines.recv_timeout(RESPONSE_DEADLINE) {
+                Ok(raw) => raw,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("no response to request {id} within {RESPONSE_DEADLINE:?}")
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("fln serve-mcp closed stdout before answering request {id}")
+                }
+            };
+            let message: Value = serde_json::from_str(&raw)
+                .unwrap_or_else(|error| panic!("stdout line is not JSON ({error}): {raw}"));
+            assert_eq!(message["jsonrpc"], "2.0", "{raw}");
+            match message.get("id") {
+                None => continue,
+                Some(found) if *found == id => return message,
+                Some(_) => self.early.push(message),
+            }
+        }
+    }
+
+    fn request(&mut self, id: u64, line: &str) -> Value {
+        self.send(line);
+        self.response(id)
+    }
+
+    /// End the session the way MCP stdio does, by closing stdin, and wait for the exit.
+    /// Returns the exit code, stderr, and every response that was never asked for.
+    fn finish(mut self) -> (Option<i32>, String, Vec<Value>) {
+        drop(self.stdin.take());
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = self.child.try_wait().expect("poll fln serve-mcp") {
+                break status;
+            }
+            if started.elapsed() > EXIT_DEADLINE {
+                let _ = self.child.kill();
+                panic!("fln serve-mcp did not exit within {EXIT_DEADLINE:?} of stdin closing");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let stderr = self
+            .stderr
+            .take()
+            .expect("stderr reader")
+            .join()
+            .expect("stderr reader thread");
+        let mut unclaimed = std::mem::take(&mut self.early);
+        // Read stdout to its end: the reader thread disconnects the channel at EOF, so a line
+        // still in flight after the exit is collected rather than missed.
+        loop {
+            let raw = match self.lines.recv_timeout(EXIT_DEADLINE) {
+                Ok(raw) => raw,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("fln serve-mcp's stdout stayed open after it exited")
+                }
+            };
+            // stdout carries JSON-RPC only, to the last line.
+            let message: Value = serde_json::from_str(&raw)
+                .unwrap_or_else(|error| panic!("stdout line is not JSON ({error}): {raw}"));
+            if message.get("id").is_some() {
+                unclaimed.push(message);
+            }
+        }
+        (status.code(), stderr, unclaimed)
+    }
+}
+
+/// A tool result's text content, parsed: the Envoy robot result, or its typed error object.
+fn tool_payload(response: &Value) -> (bool, Value) {
+    let result = &response["result"];
+    assert!(result.is_object(), "not a tool result: {response}");
+    let is_error = result["isError"].as_bool().unwrap_or(false);
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("tool result has no text content: {response}"));
+    let payload = serde_json::from_str(text)
+        .unwrap_or_else(|error| panic!("tool text is not JSON ({error}): {text}"));
+    (is_error, payload)
+}
+
+fn tool_names(response: &Value) -> Vec<String> {
+    response["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tools/list returned no tools: {response}"))
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name").to_owned())
+        .collect()
+}
+
+const ENVOY_TOOLS: [&str; 7] = [
+    "fln_check_source",
+    "fln_goal_state",
+    "fln_fork_snapshot",
+    "fln_search_lemmas",
+    "fln_ledger_stats",
+    "fln_replay_trace",
+    "fln_write_file",
+];
+
+/// MCP 2024-11-05, the revision current clients open with: the full lifecycle, every Envoy tool,
+/// and the negative controls, against the real binary over its real pipes.
 #[test]
 fn fln_serve_mcp_e2e_stdio_jsonrpc_and_security_controls() {
     let scratch = ScratchDir::new("mcp");
@@ -375,92 +547,184 @@ fn fln_serve_mcp_e2e_stdio_jsonrpc_and_security_controls() {
     )
     .expect("write mcp bundle");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fln"))
-        .args(["serve-mcp", "--cache-dir"])
+    // A committed ledger for fln_ledger_stats to read, written by the real `fln cache put`.
+    let blob = scratch.path().join("blob.bin");
+    fs::write(&blob, b"mcp-ledger-stats-blob").expect("write ledger blob");
+    let put = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args(["cache", "put", "--dir"])
         .arg(&cache_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn fln serve-mcp");
+        .args(["--plane", "service", "--tier", "t4", "--json"])
+        .arg(&blob)
+        .output()
+        .expect("run cache put");
+    assert_eq!(put.status.code(), Some(0), "{put:?}");
+    // A directory that holds no ledger but does hold a `staging/` file, which opening a store
+    // would sweep. The stats query must leave it exactly as it found it.
+    let not_a_ledger = scratch.path().join("project");
+    let draft = not_a_ledger.join("staging").join("draft.txt");
+    fs::create_dir_all(not_a_ledger.join("staging")).expect("create project staging");
+    fs::write(&draft, b"keep me").expect("write project draft");
 
-    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut mcp = McpChild::spawn(&["--cache-dir".as_ref(), cache_dir.as_os_str()]);
+
+    let init = mcp.request(
+        1,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"fln-e2e","version":"0"}}}"#,
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2024-11-05", "{init}");
+    assert_eq!(init["result"]["serverInfo"]["name"], "fln-envoy", "{init}");
+    assert!(
+        init["result"]["capabilities"]["tools"].is_object(),
+        "{init}"
+    );
+    mcp.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+
+    let list = mcp.request(
+        2,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+    );
+    assert_eq!(tool_names(&list), ENVOY_TOOLS, "{list}");
+
+    // An admitted source: DataGrade::Verified, and its declarations indexed into Bloodhound.
+    let accepted = mcp.request(
+        3,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fln_check_source","arguments":{"source":"def mcpAnswer (P : Prop) (h : P) : P := h\ntheorem mcpProof (P : Prop) (h : P) : P := mcpAnswer P h\n"}}}"#,
+    );
+    let (is_error, robot) = tool_payload(&accepted);
+    assert!(!is_error, "{accepted}");
+    assert_eq!(robot["grade"], "verified", "{robot}");
+    assert_eq!(robot["data"]["accepted"], true, "{robot}");
+    assert_eq!(robot["provenance"]["schemaVersion"], 1, "{robot}");
+
+    // A rejected source is a provisional answer, never laundered into a verified one.
+    let rejected = mcp.request(
+        4,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fln_check_source","arguments":{"source":"def broken (P : Prop) (Q : Prop) (h : P) : Q := h\n"}}}"#,
+    );
+    let (is_error, robot) = tool_payload(&rejected);
+    assert!(!is_error, "{rejected}");
+    assert_eq!(robot["grade"], "provisional", "{robot}");
+    assert_eq!(robot["data"]["accepted"], false, "{robot}");
+
+    let search = mcp.request(
+        5,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fln_search_lemmas","arguments":{"query":"mcpAnswer"}}}"#,
+    );
+    let (is_error, robot) = tool_payload(&search);
+    assert!(!is_error, "{search}");
+    let candidates = robot["data"]["candidates"].as_array().expect("candidates");
+    assert!(
+        candidates.iter().any(|c| c["name"] == "mcpAnswer"),
+        "{robot}"
+    );
+
+    let goal = mcp.request(
+        6,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fln_goal_state","arguments":{"source":"theorem g (P : Prop) (h : P) : P := by exact h\n"}}}"#,
+    );
+    let (is_error, robot) = tool_payload(&goal);
+    assert!(!is_error, "{goal}");
+    assert_eq!(robot["data"]["snapshotId"], 1, "{robot}");
+
+    let fork = mcp.request(
+        7,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fln_fork_snapshot","arguments":{"snapshot_id":1,"tag":"branch-a"}}}"#,
+    );
+    let (is_error, robot) = tool_payload(&fork);
+    assert!(!is_error, "{fork}");
+    assert_eq!(robot["data"]["parentSnapshotId"], 1, "{robot}");
+    assert_eq!(robot["data"]["snapshotId"], 2, "{robot}");
+
+    // The site (web/src/data.ts) reads this file: a negative control's comment must sit on the
+    // line directly above its request, or the site counts the call as a working tool.
+    let unknown_snapshot = mcp.request(
+        8,
+        // Negative control: an unknown snapshot is a tool error carrying the typed Envoy code.
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"fln_fork_snapshot","arguments":{"snapshot_id":999}}}"#,
+    );
+    let (is_error, payload) = tool_payload(&unknown_snapshot);
+    assert!(is_error, "{unknown_snapshot}");
+    assert_eq!(payload["error"]["code"], -32602, "{payload}");
+
+    let ledger = mcp.request(
+        9,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"fln_ledger_stats","arguments":{}}}"#,
+    );
+    let (is_error, robot) = tool_payload(&ledger);
+    assert!(!is_error, "{ledger}");
+    assert_eq!(robot["data"]["entries"], 1, "{robot}");
+
+    let project_escaped = not_a_ledger.display().to_string().replace('\\', "\\\\");
+    let refused_ledger = mcp.request(
+        14,
+        &format!(
+            // Negative control: a directory holding no ledger is refused, and nothing in it moves.
+            r#"{{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{{"name":"fln_ledger_stats","arguments":{{"dir":"{project_escaped}"}}}}}}"#
+        ),
+    );
+    let (is_error, payload) = tool_payload(&refused_ledger);
+    assert!(is_error, "{refused_ledger}");
+    assert_eq!(payload["error"]["code"], -32602, "{payload}");
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("holds no ledger")),
+        "{payload}"
+    );
+    assert_eq!(
+        fs::read(&draft).expect("the staging file survives"),
+        b"keep me"
+    );
+    assert!(!not_a_ledger.join("blobs").exists(), "a store was created");
+
     let bundle_escaped = bundle_path.display().to_string().replace('\\', "\\\\");
-    let requests = [
-        // 1. initialize
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_owned(),
-        // 2. tools/list
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#.to_owned(),
-        // 3. valid fln_check_source -> DataGrade::Verified + Bloodhound indexed
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fln_check_source","arguments":{"source":"def mcpAnswer (P : Prop) (h : P) : P := h\ntheorem mcpProof (P : Prop) (h : P) : P := mcpAnswer P h\n"}}}"#.to_owned(),
-        // 4. invalid fln_check_source -> anti-laundering DataGrade::Provisional, accepted:false
-        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fln_check_source","arguments":{"source":"def broken (P : Prop) (Q : Prop) (h : P) : Q := h\n"}}}"#.to_owned(),
-        // 5. Bloodhound lemma search finds mcpAnswer indexed in step 3
-        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fln_search_lemmas","arguments":{"query":"mcpAnswer"}}}"#.to_owned(),
-        // 6. Goal state inspection + SnapshotStore root creation
-        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"fln_goal_state","arguments":{"source":"theorem g (P : Prop) (h : P) : P := by exact h\n"}}}"#.to_owned(),
-        // 7. O(1) SnapshotStore fork from snapshot 1 -> snapshot 2
-        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"fln_fork_snapshot","arguments":{"snapshot_id":1,"tag":"branch-a"}}}"#.to_owned(),
-        // 8. Negative control: fork unknown snapshot 999 -> error -32602
-        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"fln_fork_snapshot","arguments":{"snapshot_id":999}}}"#.to_owned(),
-        // 9. Ledger CAS stats query
-        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"fln_ledger_stats","arguments":{}}}"#.to_owned(),
-        // 10. Trace replay query
-        format!(
+    let replay = mcp.request(
+        10,
+        &format!(
             r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"name":"fln_replay_trace","arguments":{{"path":"{bundle_escaped}"}}}}}}"#
         ),
-        // 11. Default-off write-tool negative control -> error -32001
-        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"fln_write_file","arguments":{"path":"Foo.lean","idempotency_key":"k1"}}}"#.to_owned(),
-        // 12. Clean shutdown
-        r#"{"jsonrpc":"2.0","id":12,"method":"shutdown","params":{}}"#.to_owned(),
-    ];
-
-    for req in &requests {
-        writeln!(stdin, "{req}").expect("write mcp req");
-    }
-    drop(stdin);
-
-    let output = child.wait_with_output().expect("wait fln serve-mcp");
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), requests.len(), "stdout:\n{stdout}");
+    let (is_error, robot) = tool_payload(&replay);
+    assert!(!is_error, "{replay}");
+    assert_eq!(robot["data"]["authoritativeEdges"], 2, "{robot}");
 
+    let write = mcp.request(
+        11,
+        // Negative control: the default-off write tool must answer that it is disabled.
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"fln_write_file","arguments":{"path":"Foo.lean","idempotency_key":"k1"}}}"#,
+    );
+    let (is_error, payload) = tool_payload(&write);
+    assert!(is_error, "{write}");
+    assert_eq!(payload["error"]["code"], -32001, "{payload}");
     assert!(
-        lines[0].contains("\"protocolVersion\":\"2024-11-05\""),
-        "{}",
-        lines[0]
+        payload["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("disabled")),
+        "{payload}"
     );
-    assert!(lines[1].contains("\"fln_search_lemmas\""), "{}", lines[1]);
-    assert!(lines[2].contains("\"grade\":\"verified\""), "{}", lines[2]);
-    assert!(lines[2].contains("\"accepted\":true"), "{}", lines[2]);
-    assert!(
-        lines[3].contains("\"grade\":\"provisional\""),
-        "{}",
-        lines[3]
-    );
-    assert!(lines[3].contains("\"accepted\":false"), "{}", lines[3]);
-    assert!(lines[4].contains("\"name\":\"mcpAnswer\""), "{}", lines[4]);
-    assert!(lines[5].contains("\"snapshotId\":1"), "{}", lines[5]);
-    assert!(lines[6].contains("\"parentSnapshotId\":1"), "{}", lines[6]);
-    assert!(lines[6].contains("\"snapshotId\":2"), "{}", lines[6]);
-    assert!(lines[7].contains("\"code\":-32602"), "{}", lines[7]);
-    assert!(lines[8].contains("\"entries\":0"), "{}", lines[8]);
-    assert!(
-        lines[9].contains("\"authoritativeEdges\":2"),
-        "{}",
-        lines[9]
-    );
-    assert!(lines[10].contains("\"code\":-32001"), "{}", lines[10]);
-    assert!(lines[10].contains("disabled"), "{}", lines[10]);
-    assert!(lines[11].contains("\"result\":null"), "{}", lines[11]);
 
-    // 13. Negative control: --trust-cone with empty dot-separated component must exit 2 (usage error).
+    // Negative control: a tool the server does not have is a JSON-RPC error, not a tool result.
+    let unknown_tool = mcp.request(
+        12,
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}"#,
+    );
+    assert!(unknown_tool.get("result").is_none(), "{unknown_tool}");
+    assert!(unknown_tool["error"]["code"].is_i64(), "{unknown_tool}");
+
+    // Negative control: a call missing a required argument is refused by the input schema
+    // before the session runs, so it neither checks anything nor indexes anything.
+    let missing = mcp.request(
+        13,
+        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"fln_check_source","arguments":{}}}"#,
+    );
+    assert_eq!(missing["error"]["code"], -32602, "{missing}");
+
+    let (code, stderr, unclaimed) = mcp.finish();
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert!(!stderr.contains("panicked"), "stderr={stderr}");
+    assert!(unclaimed.is_empty(), "unexpected responses: {unclaimed:?}");
+
+    // Negative control: --trust-cone with empty dot-separated component must exit 2 (usage error).
     let bad_cone = Command::new(env!("CARGO_BIN_EXE_fln"))
         .args(["replay", "--trust-cone", "Demo..B"])
         .arg(&bundle_path)
@@ -469,49 +733,284 @@ fn fln_serve_mcp_e2e_stdio_jsonrpc_and_security_controls() {
     assert_eq!(bad_cone.status.code(), Some(2), "{bad_cone:?}");
 }
 
+/// The current MCP revision: no initialize, a per-request protocol `_meta`, and tool results that
+/// carry the robot JSON as `structuredContent` as well as text. The goal call keeps the old
+/// framing test's inputs: a non-BMP surrogate escape (𝕏) in the source and a byte
+/// offset (20) that lands inside the 3-byte `∀`.
 #[test]
-fn fln_serve_mcp_content_length_framing_surrogates_and_mid_utf8_offset() {
-    use fln_cli::mcp_server::{McpServerConfig, serve_mcp_with_streams};
-    use std::io::Cursor;
+fn fln_serve_mcp_modern_revision_structured_content_surrogates_and_mid_utf8_offset() {
+    let mut mcp = McpChild::spawn(&[]);
 
-    // 1. Content-Length framed request with non-BMP surrogate escape (\uD835\uDD4F = 𝕏)
-    //    and mid-UTF-8 byte offset inside `∀` (3 bytes).
-    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
-    let goal = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fln_goal_state","arguments":{"source":"-- \uD835\uDD4F\ntheorem u : \u2200 (P : Prop), P -> P := fun _ h => h\n","offset":20}}}"#;
-    let shutdown = r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":{}}"#;
+    let discover = mcp.request(
+        1,
+        r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+    );
+    assert_eq!(discover["result"]["resultType"], "complete", "{discover}");
 
-    let mut wire = String::new();
-    for msg in [init, goal, shutdown] {
-        wire.push_str(&format!("Content-Length: {}\r\n\r\n{msg}", msg.len()));
+    let list = mcp.request(
+        2,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+    );
+    assert_eq!(tool_names(&list), ENVOY_TOOLS, "{list}");
+
+    let goal = mcp.request(
+        3,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fln_goal_state","arguments":{"source":"-- 𝕏\ntheorem u : ∀ (P : Prop), P -> P := fun _ h => h\n","offset":20},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+    );
+    assert_eq!(goal["result"]["resultType"], "complete", "{goal}");
+    let (is_error, robot) = tool_payload(&goal);
+    assert!(!is_error, "{goal}");
+    assert_eq!(robot["data"]["snapshotId"], 1, "{robot}");
+    // The offset moved back to a character boundary at or before byte 20.
+    assert!(
+        robot["data"]["offset"].as_u64().is_some_and(|o| o <= 20),
+        "{robot}"
+    );
+    assert_eq!(goal["result"]["structuredContent"], robot, "{goal}");
+
+    let write = mcp.request(
+        4,
+        // Negative control: the default-off write tool is disabled, structurally as well as in text.
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fln_write_file","arguments":{"path":"Foo.lean","idempotency_key":"k1"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+    );
+    let (is_error, payload) = tool_payload(&write);
+    assert!(is_error, "{write}");
+    assert_eq!(write["result"]["structuredContent"], payload, "{write}");
+    assert_eq!(payload["error"]["code"], -32001, "{payload}");
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("disabled")),
+        "{payload}"
+    );
+
+    let (code, stderr, unclaimed) = mcp.finish();
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert!(unclaimed.is_empty(), "unexpected responses: {unclaimed:?}");
+}
+
+/// Kernel work runs on the blocking pool, so the protocol driver keeps answering while a check
+/// runs, and a call cancelled while it waits for the pool never runs and never produces a
+/// response. A check that ran indexes its declarations, so "never runs" is observable: the
+/// cancelled call's `cancelled` is absent from search while a later call's `ranAfter` is present.
+#[test]
+fn fln_serve_mcp_answers_during_a_check_and_drops_a_cancelled_call() {
+    // Seconds of kernel work in a debug build: long against a catalog round trip, short against
+    // the 30 s tool budget on an idle host. A loaded host may still cross that budget, so the
+    // check's outcome is either accepted or exactly the typed budget inconclusive (FL-INV-07).
+    let mut source = String::new();
+    for i in 0..300 {
+        source.push_str(&format!("theorem slow{i} (P : Prop) (h : P) : P := h\\n"));
     }
-    let mut out = Vec::new();
-    let outcome = serve_mcp_with_streams(
-        Cursor::new(wire.as_bytes()),
-        &mut out,
-        McpServerConfig::default(),
-    )
-    .expect("serve Content-Length framed MCP");
-    assert_eq!(outcome.requests_handled, 3);
-    assert!(outcome.clean_shutdown);
-    let out_str = String::from_utf8(out).expect("utf8 response");
-    assert!(out_str.contains("Content-Length:"), "{out_str}");
-    assert!(out_str.contains("\"snapshotId\":1"), "{out_str}");
-    assert!(out_str.contains("\"result\":null"), "{out_str}");
+    let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
+    let mut mcp = McpChild::spawn(&[]);
+    let discover = mcp.request(
+        1,
+        &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{{{meta}}}}}"#),
+    );
+    assert_eq!(discover["result"]["resultType"], "complete", "{discover}");
 
-    // 2. Adversarial framing: >MAX_HEADER_COUNT headers must fail closed with InvalidData.
-    let mut spam_headers = String::new();
-    for i in 0..70 {
-        spam_headers.push_str(&format!("X-Spam-{i}: 1\r\n"));
+    // 2: a check of three hundred theorems holds the blocking pool. 3: a second call queued
+    // behind it, then cancelled. 4: a catalog request the driver answers without the pool.
+    mcp.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"fln_check_source","arguments":{{"source":"{source}"}},{meta}}}}}"#
+    ));
+    mcp.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"fln_check_source","arguments":{{"source":"def cancelled (P : Prop) (h : P) : P := h\n"}},{meta}}}}}"#
+    ));
+    mcp.send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}"#);
+    mcp.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{{{meta}}}}}"#
+    ));
+
+    let list = mcp.response(4);
+    assert_eq!(tool_names(&list), ENVOY_TOOLS, "{list}");
+    // The catalog answer did not wait for the check: the check's response had not arrived yet.
+    assert!(
+        mcp.early.iter().all(|m| m["id"] != 2),
+        "the check answered before the catalog: the driver waited on the blocking pool"
+    );
+    let check = mcp.response(2);
+    let (is_error, payload) = tool_payload(&check);
+    if is_error {
+        assert_eq!(payload["error"]["code"], -32003, "{check}");
+        assert_eq!(
+            payload["error"]["message"], "envoy operation inconclusive: tool budget exceeded",
+            "{check}"
+        );
+    } else {
+        assert_eq!(payload["data"]["accepted"], true, "{check}");
     }
-    spam_headers.push_str("\r\n");
-    let mut out2 = Vec::new();
-    let err = serve_mcp_with_streams(
-        Cursor::new(spam_headers.as_bytes()),
-        &mut out2,
-        McpServerConfig::default(),
+
+    // The positive control: a call that does run indexes its declaration.
+    let ran = mcp.request(
+        5,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"fln_check_source","arguments":{{"source":"def ranAfter (P : Prop) (h : P) : P := h\n"}},{meta}}}}}"#
+        ),
+    );
+    let (is_error, robot) = tool_payload(&ran);
+    assert!(!is_error, "{ran}");
+    assert_eq!(robot["data"]["accepted"], true, "{robot}");
+    let names = |id: u64, query: &str, mcp: &mut McpChild| -> Vec<String> {
+        let found = mcp.request(
+            id,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"fln_search_lemmas","arguments":{{"query":"{query}"}},{meta}}}}}"#
+            ),
+        );
+        let (is_error, robot) = tool_payload(&found);
+        assert!(!is_error, "{found}");
+        robot["data"]["candidates"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no candidates array: {found}"))
+            .iter()
+            .filter_map(|c| c["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let after = names(6, "ranAfter", &mut mcp);
+    assert!(after.iter().any(|n| n == "ranAfter"), "{after:?}");
+    let cancelled = names(7, "cancelled", &mut mcp);
+    assert!(
+        cancelled.iter().all(|n| n != "cancelled"),
+        "the cancelled call ran and indexed its declaration: {cancelled:?}"
+    );
+
+    let (code, stderr, unclaimed) = mcp.finish();
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert!(
+        unclaimed.iter().all(|m| m["id"] != 3),
+        "the cancelled call produced a response: {unclaimed:?}"
+    );
+    assert!(unclaimed.is_empty(), "unexpected responses: {unclaimed:?}");
+}
+
+/// The kernel cannot be interrupted, so a check cancelled while it runs completes on the pool;
+/// what it must not do is commit. Its declarations never become searchable and it produces no
+/// response. The pool has one thread, so a later call answers only after the check has finished,
+/// which is what makes the absence below an observation rather than a race.
+///
+/// Where the cancel lands is a matter of timing. A build fast enough to finish the check before
+/// the cancel arrives makes that attempt prove nothing, but it is visible: the check is answered.
+/// Such an attempt is retried with a check four times longer, so a fast build neither fails this
+/// test nor passes it without placing a cancel inside a running check.
+#[test]
+fn fln_serve_mcp_a_check_cancelled_mid_flight_commits_nothing() {
+    let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
+    let mut mcp = McpChild::spawn(&[]);
+    let discover = mcp.request(
+        1,
+        &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{{{meta}}}}}"#),
+    );
+    assert_eq!(discover["result"]["resultType"], "complete", "{discover}");
+
+    let mut next_id = 2u64;
+    let mut ids = || {
+        next_id += 1;
+        next_id - 1
+    };
+    for (attempt, theorems) in [300usize, 1_200, 4_800].into_iter().enumerate() {
+        let prefix = format!("midflight{attempt}t");
+        let mut source = String::new();
+        for i in 0..theorems {
+            source.push_str(&format!(
+                "theorem {prefix}{i} (P : Prop) (h : P) : P := h\\n"
+            ));
+        }
+        let check_id = ids();
+        mcp.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":{check_id},"method":"tools/call","params":{{"name":"fln_check_source","arguments":{{"source":"{source}"}},{meta}}}}}"#
+        ));
+        // The driver has read the call once it answers the next request; the pause puts the
+        // cancel inside a check that takes seconds in a debug build.
+        let list_id = ids();
+        let list = mcp.request(
+            list_id,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":{list_id},"method":"tools/list","params":{{{meta}}}}}"#
+            ),
+        );
+        assert_eq!(tool_names(&list), ENVOY_TOOLS, "{list}");
+        std::thread::sleep(Duration::from_millis(300));
+        mcp.send(&format!(
+            r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":{check_id}}}}}"#
+        ));
+
+        let ran_name = format!("ranAfter{attempt}");
+        let ran_id = ids();
+        let ran = mcp.request(
+            ran_id,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":{ran_id},"method":"tools/call","params":{{"name":"fln_check_source","arguments":{{"source":"def {ran_name} (P : Prop) (h : P) : P := h\n"}},{meta}}}}}"#
+            ),
+        );
+        let (is_error, robot) = tool_payload(&ran);
+        assert!(!is_error, "{ran}");
+        assert_eq!(robot["data"]["accepted"], true, "{robot}");
+
+        // One pool thread: the check finished before that call ran, so an answer to the check
+        // has arrived by now if there is one. If there is, the cancel came too late.
+        if let Some(at) = mcp.early.iter().position(|m| m["id"] == check_id) {
+            mcp.early.remove(at);
+            continue;
+        }
+
+        for (query, expect_present) in [(ran_name.clone(), true), (format!("{prefix}0"), false)] {
+            let id = ids();
+            let found = mcp.request(
+                id,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"fln_search_lemmas","arguments":{{"query":"{query}"}},{meta}}}}}"#
+                ),
+            );
+            let (is_error, robot) = tool_payload(&found);
+            assert!(!is_error, "{found}");
+            let present = robot["data"]["candidates"]
+                .as_array()
+                .unwrap_or_else(|| panic!("no candidates array: {found}"))
+                .iter()
+                .any(|c| c["name"] == query.as_str());
+            assert_eq!(
+                present, expect_present,
+                "`{query}` searchable={present}: a check cancelled mid-flight must commit nothing ({found})"
+            );
+        }
+
+        let (code, stderr, unclaimed) = mcp.finish();
+        assert_eq!(code, Some(0), "stderr={stderr}");
+        assert!(
+            unclaimed.iter().all(|m| m["id"] != check_id),
+            "the cancelled check produced a response: {unclaimed:?}"
+        );
+        assert!(unclaimed.is_empty(), "unexpected responses: {unclaimed:?}");
+        return;
+    }
+    panic!("every check finished before its cancel arrived, even at 4,800 theorems");
+}
+
+/// stdin that is a regular file is refused at startup with exit 3, naming the requirement, and
+/// nothing is written to stdout.
+#[test]
+fn fln_serve_mcp_refuses_stdin_that_is_not_a_pipe() {
+    let scratch = ScratchDir::new("mcp-file-stdin");
+    let input = scratch.path().join("requests.jsonl");
+    fs::write(
+        &input,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n",
     )
-    .expect_err("header flood must be rejected");
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    .expect("write request file");
+    let output = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .arg("serve-mcp")
+        .stdin(fs::File::open(&input).expect("open request file"))
+        .output()
+        .expect("run fln serve-mcp");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "stderr={stderr}");
+    assert!(
+        stderr.contains("stdin is not a usable pipe"),
+        "stderr={stderr}"
+    );
+    assert!(output.stdout.is_empty(), "{output:?}");
 }
 
 fn extract_json_str(haystack: &str, needle: &str) -> String {

@@ -16,6 +16,14 @@ default-run = "fln"
 # `deny(dead_code)` (two helpers whose callers are gated on `process` / `service-protocols`),
 # so both are requested; neither adds a package to the closure at this pin.
 asupersync = { path = "../../../franken_lean-suite/asupersync", default-features = false, features = ["slim-runtime-profile", "full-runtime", "process", "service-protocols"] }
+# Envoy's MCP framework (`fln serve-mcp`), from the SUITE.lock-pinned fastmcp_rust checkout. It
+# serves stdio only, so both crates' TLS default (rustls, ring) is off, as is the server's terminal
+# console; of the server's defaults only the 2024-11-05 adapter that current MCP hosts open with is
+# kept.
+fastmcp-core = { path = "../../../franken_lean-suite/fastmcp_rust/crates/fastmcp-core" }
+fastmcp-protocol = { path = "../../../franken_lean-suite/fastmcp_rust/crates/fastmcp-protocol" }
+fastmcp-server = { path = "../../../franken_lean-suite/fastmcp_rust/crates/fastmcp-server", default-features = false, features = ["legacy-2024-11-05"] }
+fastmcp-transport = { path = "../../../franken_lean-suite/fastmcp_rust/crates/fastmcp-transport", default-features = false }
 fln = { path = "../fln" }
 fln-bignum = { path = "../fln-bignum" }
 fln-core = { path = "../fln-core" }

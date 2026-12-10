@@ -8,6 +8,12 @@
 //! remain bound to the snapshot returned beside them.
 
 #![forbid(unsafe_code)]
+// `fln serve-mcp` drives fastmcp_server's stdio loop over `NativePipeWriter`. Proving the queued
+// write future `Send` (for its `Pin<Box<dyn Future + Send>>` coercion) walks the output queue's
+// auto-trait chain deeper than the default limit of 128 once the writer is concrete, which the
+// compiler reports as the future-incompatible `recursion_depth_exceeding_limit` lint. fastmcp_rust's
+// own stdio binaries raise the limit the same way.
+#![recursion_limit = "256"]
 
 mod cache_cli;
 mod capsule;

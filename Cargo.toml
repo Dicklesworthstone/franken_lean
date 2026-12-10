@@ -4,3 +4,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "tools/*"]
+
+# fastmcp_rust names asupersync by registry version (=0.7.0); this unifies it with the
+# SUITE.lock-pinned checkout fln-cli already path-depends on, so one asupersync is built.
+# structure-guard admits a patch only for a SUITE.lock suite package at its pinned path.
+[patch.crates-io]
+asupersync = { path = "../franken_lean-suite/asupersync" }

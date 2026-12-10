@@ -614,10 +614,7 @@ impl EnvoyDispatcher {
 }
 
 fn check_resources_within_budget(used: ResourceFacts, budget: ToolBudget) -> Result<(), McpError> {
-    if used.wall_ms > budget.wall_ms
-        || used.memory_bytes > budget.memory_bytes
-        || used.heartbeats > budget.heartbeats
-    {
+    if !budget.admits(used) {
         return Err(McpInconclusive::BudgetExceeded.into());
     }
     Ok(())

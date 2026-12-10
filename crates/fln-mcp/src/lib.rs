@@ -122,6 +122,18 @@ pub struct ToolBudget {
     pub heartbeats: u64,
 }
 
+impl ToolBudget {
+    /// Whether `used` stays within this budget in every dimension. The dispatcher refuses a
+    /// result that fails this after its handler returns; a handler that mutates session state
+    /// asks the same question first, so a refused result never leaves its effects behind.
+    #[must_use]
+    pub fn admits(&self, used: ResourceFacts) -> bool {
+        used.wall_ms <= self.wall_ms
+            && used.memory_bytes <= self.memory_bytes
+            && used.heartbeats <= self.heartbeats
+    }
+}
+
 impl Default for ToolBudget {
     fn default() -> Self {
         Self {
