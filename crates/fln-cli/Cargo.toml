@@ -9,7 +9,13 @@ default-run = "fln"
 # fln-mode-provenance: sound
 
 [dependencies]
-asupersync = { path = "../../../asupersync", default-features = false, features = ["slim-runtime-profile"] }
+# The SUITE.lock-pinned asupersync checkout (scripts/ci/checkout_asupersync.sh), never the
+# live developer checkout. `full-runtime` carries `asupersync::lab`, which the lab-runtime
+# determinism test (tests/asupersync_lab_determinism.rs) drives; at the 0.7.0 pin `lab` is
+# gated on it. Under `slim-runtime-profile`, `full-runtime` alone fails asupersync's own
+# `deny(dead_code)` (two helpers whose callers are gated on `process` / `service-protocols`),
+# so both are requested; neither adds a package to the closure at this pin.
+asupersync = { path = "../../../franken_lean-suite/asupersync", default-features = false, features = ["slim-runtime-profile", "full-runtime", "process", "service-protocols"] }
 fln = { path = "../fln" }
 fln-bignum = { path = "../fln-bignum" }
 fln-core = { path = "../fln-core" }

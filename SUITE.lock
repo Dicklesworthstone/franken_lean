@@ -26,7 +26,11 @@ rust-commit 90850177249efe0321573c569aec5d12b257f8d6
 target x86_64-unknown-linux-gnu
 
 # ---- the FrankenSuite (D1 closed universe), pinned at exact commits --------------------
-suite asupersync       commit=b32c5ba663156bb6ee1888f86dfddffa8e8570c5 path=/data/projects/asupersync
+# A linked suite repo is built from a DEDICATED checkout under franken_lean-suite/, detached
+# at its pinned commit (scripts/ci/checkout_asupersync.sh provisions it), never from the
+# live developer checkout: other agents commit there continuously, and structure-guard
+# requires the bound checkout's HEAD to equal the pin.
+suite asupersync       commit=6a434c402d1a80bb82be7df58cef6b1cd0bde8f3 path=/data/projects/franken_lean-suite/asupersync
 suite frankensqlite    commit=bc189a5429bc153cd2160a8ff002544f63bfcda6 path=/dp/frankensqlite
 suite franken_networkx commit=9d710b1c33e99412c94de7fa4de2f7ce4954110f path=/dp/franken_networkx
 suite frankensearch    commit=4302c377169c97d52296efa77fc37e66429aad44 path=/dp/frankensearch
