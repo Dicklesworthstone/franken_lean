@@ -46,9 +46,13 @@ use crate::{object, rc, tagged};
 // UNSAFE-LEDGER: FLN-UL-0267
 #[allow(unsafe_code)]
 unsafe extern "C" {
-    /// glibc's `FILE *stdin/stdout/stderr` data symbols.
+    /// glibc's `FILE *stdin/stdout/stderr` data symbols (Darwin patch:
+    /// macOS exposes them as __stdinp/__stdoutp/__stderrp).
+    #[cfg_attr(target_os = "macos", link_name = "__stdinp")]
     static stdin: *mut c_void;
+    #[cfg_attr(target_os = "macos", link_name = "__stdoutp")]
     static stdout: *mut c_void;
+    #[cfg_attr(target_os = "macos", link_name = "__stderrp")]
     static stderr: *mut c_void;
     // C's `open` is variadic (the mode is present only with O_CREAT); the
     // pinned nightly's `invalid_runtime_symbol_definitions` denies a fixed
@@ -82,6 +86,7 @@ unsafe extern "C" {
     /// termination, no atexit handlers, no stdio flush).
     fn _Exit(code: c_int) -> !;
     /// glibc's thread-local `errno` accessor (what the `errno` macro reads).
+    #[cfg_attr(target_os = "macos", link_name = "__error")]
     fn __errno_location() -> *mut c_int;
 }
 
