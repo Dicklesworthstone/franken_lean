@@ -229,9 +229,18 @@ structure Foo (α : Type) extends Bar α, Baz α
 "#,
         "Field type mismatch",
     );
+    // An elaboration refusal is a message on stdout, as at the pin.
     let (code, stdout, stderr) = ours(&lib, &root, program);
-    assert_ne!(code, Some(0), "{program}\nstdout: {stdout}");
-    assert!(stderr.contains(refusal), "{program}\nstderr: {stderr}");
+    assert_eq!(
+        code,
+        Some(1),
+        "{program}\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains(&format!(": error: {refusal}")),
+        "{program}\nstdout: {stdout}"
+    );
+    assert!(stderr.is_empty(), "{program}\nstderr: {stderr}");
 }
 
 #[test]
@@ -277,7 +286,8 @@ fn empty_braces_are_ambiguous_where_an_empty_collection_exists() {
     let ambiguous = "prelude\nimport Init.Core\nstructure A where\n  x : Nat := 0\ndef foo : A := {}\ninstance : EmptyCollection A := ⟨{ x := 10 }⟩\ndef boo : A := {}\n";
     let (code, stdout, stderr) = ours(&lib, &root, ambiguous);
     assert_eq!(code, Some(1), "stdout: {stdout}\nstderr: {stderr}");
-    assert!(stderr.contains("Ambiguous term"), "{stderr}");
+    assert!(stdout.contains(": error: Ambiguous term"), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
     if let Some((code, _)) = pinned(&lib, &root.join("Diamonds.lean")) {
         assert_eq!(code, 1, "the pin moved");
     }
@@ -320,22 +330,24 @@ example : Semiring Nat where
   zero := 0
   one := 1
 "#;
-    let expected = "class Semiring.{u} (R : Type u) : Type u\n\
-number of parameters: 1\n\
-parents:\n\
-  Semiring.toAddCommMonoid : AddCommMonoid R\n\
-  Semiring.toMonoidWithZero : MonoidWithZero R\n\
-  Semiring.toOne : One R\n\
-fields:\n\
-  Add.add : R → R → R\n\
-  Zero.zero : R\n\
-  Mul.mul : R → R → R\n\
-  One.one : R\n\
-  Monoid.mul_one : ∀ (m : R), m * 1 = m\n\
-constructor:\n\
-  Semiring.mk.{u} {R : Type u} [toAddCommMonoid : AddCommMonoid R] [toMonoid : Monoid R] : Semiring R\n\
-field notation resolution order:\n\
-  Semiring, AddCommMonoid, MonoidWithZero, Add, Monoid, Zero, Mul, One\n";
+    // A plain literal: a `\` continuation would strip the pin's two-space indents.
+    let expected = "class Semiring.{u} (R : Type u) : Type u
+number of parameters: 1
+parents:
+  Semiring.toAddCommMonoid : AddCommMonoid R
+  Semiring.toMonoidWithZero : MonoidWithZero R
+  Semiring.toOne : One R
+fields:
+  Add.add : R → R → R
+  Zero.zero : R
+  Mul.mul : R → R → R
+  One.one : R
+  Monoid.mul_one : ∀ (m : R), m * 1 = m
+constructor:
+  Semiring.mk.{u} {R : Type u} [toAddCommMonoid : AddCommMonoid R] [toMonoid : Monoid R] : Semiring R
+field notation resolution order:
+  Semiring, AddCommMonoid, MonoidWithZero, Add, Monoid, Zero, Mul, One
+";
     let (code, stdout, stderr) = ours(&lib, &root, program);
     assert_eq!(code, Some(0), "stderr: {stderr}");
     assert_eq!(stdout, expected);
