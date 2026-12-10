@@ -173,6 +173,38 @@ fn injected_equalities_feed_dependent_substitution() {
 }
 
 #[test]
+fn injected_equations_are_hypotheses_that_subst_eliminates() {
+    // The pin's `injection` `intro`s each new equation as an ordinary hypothesis, an `HEq`
+    // where the field's two types differ (`injectionIntro`, `heqToEq`), so `subst` eliminates
+    // its right-hand variable instead of unfolding a local definition. Every program here was
+    // run at the pin (lean v4.32.0) on 2026-12-10: the refused ones fail there with "Unknown
+    // identifier `y`" and an application type mismatch (`a ≍ b` against `a ≍ a`).
+    check(
+        "theorem successors (x y : Nat) (h : Nat.succ x = Nat.succ y) (hy : y = 0) : x = 0 := by\n  injection h with same\n  subst same\n  exact hy",
+    );
+    check(
+        "structure Pair where\n  first : Nat\n  second : Nat\n theorem fields (a b c d : Nat) (P : Nat -> Nat -> Prop) (p : P a b) (h : Pair.mk a b = Pair.mk c d) : P c d := by\n  injection h with first second\n  subst first second\n  exact p",
+    );
+    check(
+        "structure Package where\n  carrier : Type\n  value : carrier\n theorem values (A B : Type) (a : A) (b : B) (h : Package.mk A a = Package.mk B b) : HEq b a := by\n  injection h with types values\n  subst types\n  exact HEq.symm values",
+    );
+    // Beside a field whose types differ, a dependent field whose types agree is an `Eq`, so
+    // the closing assumption finds it; the other stays an `HEq`.
+    check(
+        "structure Two where\n  A : Type\n  B : Type\n  a : A\n  b : B\n theorem mixed (A B C : Type) (a a' : A) (b : B) (c : C) (h : Two.mk A B a b = Two.mk A C a' c) : a = a' := by\n  injection h with e1 e2 e3 e4",
+    );
+    check(
+        "structure Two where\n  A : Type\n  B : Type\n  a : A\n  b : B\n theorem mixed (A B C : Type) (a a' : A) (b : B) (c : C) (h : Two.mk A B a b = Two.mk A C a' c) : HEq c b := by\n  injection h with e1 e2 e3 e4\n  exact HEq.symm e4",
+    );
+    refuse(
+        "theorem eliminated (A : Type) (x y : A) (h : Inhabited.mk x = Inhabited.mk y) : y = y := by\n  injection h with same\n  subst same\n  exact Eq.refl y",
+    );
+    refuse(
+        "structure Package where\n  carrier : Type\n  value : carrier\n theorem values (A B : Type) (a : A) (b : B) (h : Package.mk A a = Package.mk B b) : a = a := by\n  injection h with types values\n  exact eq_of_heq values",
+    );
+}
+
+#[test]
 fn dependent_record_payloads_are_injected_through_checked_type_transport() {
     check(
         "structure Package where\n  carrier : Type\n  value : carrier\n theorem values (A : Type) (x y : A) (h : Package.mk A x = Package.mk A y) : y = x := by injection h with types values; exact eq_of_heq (HEq.symm (heq_of_eq values))",

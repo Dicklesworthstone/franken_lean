@@ -578,16 +578,62 @@ impl Context {
         if evidence.relations.is_empty() {
             return Err(error(TacticError::ConstructorEquality));
         }
+        // `injectionIntro` passes each introduced equation through `heqToEq` (vendored
+        // src/Lean/Meta/Tactic/Injection.lean:88,92; Subst.lean:122-138): an `HEq` whose two
+        // types are definitionally equal is replaced by its `eq_of_heq` equation, keeping the
+        // name. The continuation the evidence expects receives the `HEq`s and hands the
+        // converted equations on to the goal's own binders.
         let mut next = labels.iter();
+        let mut binders = Vec::new();
+        let mut arguments = Vec::new();
         let mut locals = Vec::new();
+        let mut converted = false;
         for type_ in evidence.relations {
             let proof = super::equality::proof_equation(&type_);
-            let mut local = self.equality_local(type_)?;
+            let binder = self.equality_local(type_.clone())?;
+            let introduced = if super::equality::heterogeneous_target(&type_).is_some() {
+                self.homogeneous_equality_evidence(&Typed {
+                    value: fv(&binder),
+                    type_: type_.clone(),
+                })?
+            } else {
+                None
+            };
+            converted |= introduced.is_some();
+            let introduced = introduced.unwrap_or_else(|| Typed {
+                value: fv(&binder),
+                type_,
+            });
+            let mut local = self.equality_local(introduced.type_)?;
             if !proof && let Some(label) = next.next() {
                 local.user_name = label.clone();
             }
+            binders.push(binder);
+            arguments.push(introduced.value);
             locals.push(local);
         }
+        let (hole, child) = self.injected_equations_goal(&goal, locals)?;
+        let continuation = if converted {
+            self.close_constructor_locals(&binders, apps(hole, arguments), true)?
+        } else {
+            hole
+        };
+        proof
+            .work
+            .push(Work::Close(goal, Expr::app(evidence.proof, continuation)));
+        proof.work.push(Work::Goal(child));
+        Ok(())
+    }
+
+    /// The goal `injectionCore` leaves (vendored src/Lean/Meta/Tactic/Injection.lean:52-56):
+    /// a fresh hole of type `locals -> target` with the goal's tag, whose `locals`
+    /// `injectionIntro` introduces as ordinary hypotheses (Injection.lean:82-95). The caller
+    /// closes `goal` by applying its checked evidence to the hole.
+    pub(super) fn injected_equations_goal(
+        &mut self,
+        goal: &ProofGoal,
+        locals: Vec<LocalDecl>,
+    ) -> Result<(Expr, ProofGoal), NatDefinitionElabError> {
         let continuation_type =
             self.close_constructor_locals(&locals, goal.target.clone(), false)?;
         let (hole, mut child) = self.proof_goal(continuation_type)?;
@@ -597,12 +643,12 @@ impl Context {
             child.introduced.push(local);
         }
         child.target = goal.target.clone();
+        child.no_implicit_lambda = goal.no_implicit_lambda;
         child.lctx = self.txn.lctx.clone();
-        proof
-            .work
-            .push(Work::Close(goal, Expr::app(evidence.proof, hole)));
-        proof.work.push(Work::Goal(child));
-        Ok(())
+        if let Some(tag) = self.goal_tags.get(&goal.id).cloned() {
+            self.goal_tags.insert(child.id.clone(), tag);
+        }
+        Ok((hole, child))
     }
 }
 

@@ -995,7 +995,7 @@ impl Context {
     pub(super) fn inject_local_proof_goal(
         &mut self,
         proof: &mut ProofState<'_>,
-        mut goal: ProofGoal,
+        goal: ProofGoal,
         local: LocalDecl,
         names: &[Name],
     ) -> Result<(), NatDefinitionElabError> {
@@ -1027,6 +1027,17 @@ impl Context {
                 .ok_or_else(|| error(TacticError::ConstructorEquality))?;
             return self.close_proof_goal(goal, value);
         }
+        // The pin's `injectionIntro` makes a field's `HEq` an `Eq` only when its two types
+        // are definitionally equal (`heqToEq`, vendored src/Lean/Meta/Tactic/Subst.lean:122-138,
+        // called at Injection.lean:88,92). Where they differ the equation stays an `HEq`,
+        // which the dependent continuation provides; a cast equation instead would mention
+        // `h`, so a later `subst` of its right-hand variable would be cyclic.
+        for (field, other) in left.fields.iter().zip(&right.fields) {
+            self.tick()?;
+            if !self.proof_types_match(&field.type_, &other.type_)? {
+                return self.inject_dependent_proof_goal(proof, goal, &equality, names);
+            }
+        }
         let mut equalities = Vec::new();
         for i in 0..left.fields.len() {
             self.tick()?;
@@ -1055,23 +1066,32 @@ impl Context {
                 unused: names[named..].to_vec(),
             }));
         }
+        // The pin's `injectionCore` assigns the goal `noConfusion h ?new` and `injectionIntro`
+        // then `intro`s each equation of `?new`'s target (vendored
+        // src/Lean/Meta/Tactic/Injection.lean:52-56,82-95): every equation is an ordinary
+        // hypothesis, never a local definition, and `?new` keeps the goal's tag. A `let` would
+        // make `subst` zeta-reduce it (`evalSubst`, vendored
+        // src/Lean/Elab/Tactic/BuiltinTactic.lean:481-491) instead of eliminating a variable.
+        // So the equations are binders of a continuation the checked proofs are applied to.
+        self.txn.lctx = goal.lctx.clone();
         let mut next = names.iter();
+        let mut locals = Vec::new();
+        let mut proofs = Vec::new();
         for equality in equalities {
-            let id = FVarId(self.fresh_name()?);
-            let given = if super::equality::proof_equation(&equality.type_) {
-                None
-            } else {
-                next.next().cloned()
-            };
-            let name = given.unwrap_or_else(|| id.0.clone());
-            self.txn
-                .lctx
-                .add_let(id.clone(), name, equality.type_, equality.value);
-            goal.introduced
-                .push(self.txn.lctx.find(&id).expect("inserted equality").clone());
+            let mut local = self.equality_local(equality.type_)?;
+            if !super::equality::proof_equation(&local.type_)
+                && let Some(name) = next.next()
+            {
+                local.user_name = name.clone();
+            }
+            locals.push(local);
+            proofs.push(equality.value);
         }
-        goal.lctx = self.txn.lctx.clone();
-        proof.work.push(Work::Goal(goal));
+        let (hole, child) = self.injected_equations_goal(&goal, locals)?;
+        proof
+            .work
+            .push(Work::Close(goal, proofs.into_iter().fold(hole, Expr::app)));
+        proof.work.push(Work::Goal(child));
         Ok(())
     }
 }
