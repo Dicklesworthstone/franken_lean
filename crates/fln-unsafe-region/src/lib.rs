@@ -24,7 +24,7 @@
 // and Windows have separate ledgered mapping primitives; other operating
 // systems need an implementation with the same CoW and sealing guarantees.
 #[cfg(not(all(
-    any(target_os = "linux", target_os = "windows"),
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
     target_pointer_width = "64",
     target_endian = "little",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -35,7 +35,7 @@ compile_error!(
 );
 
 pub mod mapping;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod sys;
 #[cfg(target_os = "windows")]
 mod windows;
