@@ -12,7 +12,7 @@ use std::io::Read;
 use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
 
-const STACK_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const STACK_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ROOTS: usize = 64;
 const MAX_NAME_BYTES: usize = 16 * 1024;
@@ -26,33 +26,33 @@ struct Config {
     jobs: NonZeroUsize,
     json: bool,
 }
-struct Failure {
-    code: u8,
-    class: &'static str,
-    detail: String,
+pub(super) struct Failure {
+    pub(super) code: u8,
+    pub(super) class: &'static str,
+    pub(super) detail: String,
 }
 type Result<T> = std::result::Result<T, Failure>;
 impl Failure {
-    fn new(code: u8, class: &'static str, detail: impl Into<String>) -> Self {
+    pub(super) fn new(code: u8, class: &'static str, detail: impl Into<String>) -> Self {
         Self {
             code,
             class,
             detail: detail.into(),
         }
     }
-    fn input(detail: impl Into<String>) -> Self {
+    pub(super) fn input(detail: impl Into<String>) -> Self {
         Self::new(1, "input", detail)
     }
     fn resource(detail: impl Into<String>) -> Self {
         Self::new(3, "resource", detail)
     }
-    fn usage(detail: impl Into<String>) -> Self {
+    pub(super) fn usage(detail: impl Into<String>) -> Self {
         Self::new(2, "usage", detail)
     }
     fn io(path: &Path, error: std::io::Error) -> Self {
         Self::input(format!("{}: {error}", path.display()))
     }
-    fn render(self, json: bool) -> MultiplexerOutput {
+    pub(super) fn render(self, json: bool) -> MultiplexerOutput {
         let detail = fln_core::outcome::BoundedText::new(self.detail);
         let outcome = match self.code {
             2 => "usage-error",
@@ -221,7 +221,7 @@ fn module_path(name: &Name) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn roots(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+pub(super) fn roots(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut result = BTreeSet::new();
     for path in paths {
         let metadata = std::fs::symlink_metadata(path).map_err(|e| Failure::io(path, e))?;
@@ -275,12 +275,12 @@ fn present(root: &Path, relative: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-struct Module {
-    name: Name,
-    parts: [Option<Vec<u8>>; 3],
+pub(super) struct Module {
+    pub(super) name: Name,
+    pub(super) parts: [Option<Vec<u8>>; 3],
 }
 impl Module {
-    fn input(&self) -> OleanModuleInput<'_> {
+    pub(super) fn input(&self) -> OleanModuleInput<'_> {
         OleanModuleInput {
             name: &self.name,
             artifact: self.parts[0].as_deref().expect("captured public part"),
@@ -319,10 +319,18 @@ fn capture_file(path: &Path, remaining: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 fn capture(config: &Config, search: &[PathBuf]) -> Result<(Vec<Module>, usize)> {
-    let mut pending = BTreeSet::from([config.module.clone()]);
+    capture_modules(&[config.module.clone()], search, config.max_bytes)
+}
+
+pub(super) fn capture_modules(
+    initial: &[Name],
+    search: &[PathBuf],
+    max_bytes: usize,
+) -> Result<(Vec<Module>, usize)> {
+    let mut pending: BTreeSet<Name> = initial.iter().cloned().collect();
     let mut loaded = BTreeMap::new();
     let mut used = 0usize;
-    let limits = OleanCheckLimits::new(config.max_bytes, Budget::for_stack_bytes(STACK_BYTES));
+    let limits = OleanCheckLimits::new(max_bytes, Budget::for_stack_bytes(STACK_BYTES));
     while let Some(name) = pending.pop_first() {
         if loaded.contains_key(&name) {
             continue;
@@ -362,7 +370,7 @@ fn capture(config: &Config, search: &[PathBuf]) -> Result<(Vec<Module>, usize)> 
         let mut parts: [Option<Vec<u8>>; 3] = Default::default();
         for (slot, path) in parts.iter_mut().zip(paths) {
             if let Some(path) = path {
-                let bytes = capture_file(&path, config.max_bytes.saturating_sub(used))?;
+                let bytes = capture_file(&path, max_bytes.saturating_sub(used))?;
                 used = used
                     .checked_add(bytes.len())
                     .ok_or_else(|| Failure::resource("closure byte accounting overflow"))?;
@@ -393,7 +401,7 @@ fn capture(config: &Config, search: &[PathBuf]) -> Result<(Vec<Module>, usize)> 
     Ok((loaded.into_values().collect(), used))
 }
 
-fn checking_failure(error: fln::OleanCheckError) -> Failure {
+pub(super) fn checking_failure(error: fln::OleanCheckError) -> Failure {
     use fln::{EngineAdmissionError as A, OleanCheckError as E};
     fn admission(error: &A) -> (u8, &'static str) {
         match error {
@@ -569,6 +577,9 @@ pub(super) fn dispatch(arguments: Vec<OsString>) -> MultiplexerOutput {
     let first = arguments.next();
     if first.as_deref() == Some(std::ffi::OsStr::new("check-module")) {
         return run(arguments.collect());
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("compare-challenge")) {
+        return crate::compare_challenge::run(arguments.collect());
     }
     let help = first.as_deref().is_some_and(|s| s == "--help" || s == "-h");
     let mut output = fln_cli::run(first.into_iter().chain(arguments));

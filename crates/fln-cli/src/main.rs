@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod compare_challenge;
 mod module_check;
 
 fn main() -> std::process::ExitCode {
