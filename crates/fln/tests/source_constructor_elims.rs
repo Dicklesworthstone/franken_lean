@@ -368,12 +368,21 @@ fn the_real_prelude_bool_target_and_late_command_generate_the_enum_auxiliaries()
     assert!(prelude.contains(command));
     // Keep the actual early Prelude target unchanged. Supply ordinary checked
     // support definitions before replaying its real late attribute; unrelated
-    // intervening Prelude commands are outside this focused source test.
+    // intervening Prelude commands are outside this focused source test. The
+    // support keeps the Prelude's order: `PULift.noConfusion` eliminates its
+    // field's `HEq` with `eq_of_heq`, as the pin's does.
     let support = "\n\
+        @[match_pattern] def rfl {α : Sort u} {a : α} : Eq a a := Eq.refl a\n\
+        @[macro_inline] def cast {α β : Sort u} (h : Eq α β) (a : α) : β :=\n\
+          h.rec a\n\
+        theorem eq_of_heq {α : Sort u} {a a' : α} (h : HEq a a') : Eq a a' :=\n\
+          have : (α β : Sort u) → (a : α) → (b : β) → HEq a b → (h : Eq α β) → Eq (cast h a) b :=\n\
+            fun _ _ _ _ h₁ =>\n\
+              h₁.rec (fun _ => rfl)\n\
+          this α α a a' h rfl\n\
         structure PULift.{r, s} (α : Sort s) : Sort (max s r 1) where\n\
           up ::\n\
           down : α\n\
-        @[match_pattern] def rfl {α : Sort u} {a : α} : Eq a a := Eq.refl a\n\
         @[symm] theorem Eq.symm {α : Sort u} {a b : α} (h : Eq a b) : Eq b a := h ▸ rfl\n\
         set_option genCtorIdx false in\n\
         inductive Nat where | zero : Nat | succ (n : Nat) : Nat\n\
