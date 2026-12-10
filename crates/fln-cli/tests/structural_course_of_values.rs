@@ -278,11 +278,16 @@ fn termination_by_structural_still_refuses_a_call_on_no_subterm() {
                 "the pin moved: {stdout}"
             );
         }
+        // The refusal is on stdout at the declaration's position, as the pin's is (bcd94a02e).
         let (code, stdout, stderr) = ours(&lib, root, &file);
         assert_eq!(code, 1, "{name}: {stdout}{stderr}");
+        assert!(stdout.starts_with(&format!("{file}:")), "{name}: {stdout}");
         assert!(
-            stderr.contains("recursive call is not on an immediate recursive constructor field"),
-            "{name}: {stderr}"
+            stdout.contains(": error")
+                && stdout
+                    .contains("recursive call is not on an immediate recursive constructor field"),
+            "{name}: {stdout}{stderr}"
         );
+        assert!(stderr.is_empty(), "{name}: {stderr}");
     }
 }
