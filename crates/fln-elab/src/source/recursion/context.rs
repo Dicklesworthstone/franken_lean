@@ -129,14 +129,11 @@ impl Context {
         let context_type = original_type
             .abstract_fvar(&capture.local.id, 0)
             .map_err(|_| failure(SourceInferenceError::Scope))?;
+        // The original body is the written context around the selected match, `C[match]`: the
+        // pin's pre-definition body, which `_sunfold` and the executable companion read from
+        // the obligation. The bare match would drop `C`.
         let witness_type = self.substitute(&context_type, &slot_value)?;
-        let witness = Expr::let_e(
-            Name::anonymous(),
-            slot_type.clone(),
-            slot_value,
-            context_body.clone(),
-            false,
-        );
+        let witness = self.substitute(&context_body, &slot_value)?;
         let value = witness
             .abstract_fvar(&recursion.marker, 0)
             .map_err(|_| failure(SourceInferenceError::Scope))?;
@@ -144,15 +141,7 @@ impl Context {
             .abstract_fvar(&recursion.marker, 0)
             .map_err(|_| failure(SourceInferenceError::Scope))?;
         let domain = self.instantiate(&recursion.reference.type_)?;
-        let obligation = Typed {
-            value: Expr::lam(
-                Name::anonymous(),
-                domain.clone(),
-                value,
-                BinderInfo::Default,
-            ),
-            type_: Expr::forall_e(Name::anonymous(), domain, type_, BinderInfo::Default),
-        };
+        let obligation = self.original_body_obligation(domain, value, type_)?;
         let mut helper_value = Expr::lam(
             Name::anonymous(),
             slot_type.clone(),

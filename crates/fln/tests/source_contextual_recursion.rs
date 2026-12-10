@@ -91,6 +91,47 @@ fn whole_body_induction_hypotheses_prove_and_execute_contextual_recursion() {
 }
 
 #[test]
+fn smart_unfolding_keeps_the_surrounding_context() {
+    // Pinned Lean v4.32.0 (2026-12-10) prints `loop._sunfold` as
+    // `fun n => (match n with | Nat.zero => 0 | k.succ => loop k) + 1` and accepts both
+    // theorems below by `rfl`; `loop._sunfold 3 = 3 := rfl` is "Not a definitional equality".
+    // Reading the bare selected match instead of its context gives 3 for `loop`, and a
+    // function-typed `_sunfold` for `throughFunction`.
+    const SOURCES: &str = "def loop (n : Nat) : Nat := (match n with | .zero => 0 | .succ k => loop k) + 1\n\
+        def throughFunction (n : Nat) : Nat := (match n with | .zero => fun x => x | .succ k => fun x => throughFunction k + x) 7\n";
+    let base = engine();
+    let accepted = format!(
+        "{SOURCES}theorem loopSunfold : loop._sunfold 3 = 4 := rfl\n\
+         theorem throughSunfold : throughFunction._sunfold 3 = 28 := rfl\n"
+    );
+    base.check_source_files(
+        &[accepted.as_bytes()],
+        &KVMap::new(),
+        SourceCheckLimits::new(limits().admission()),
+    )
+    .unwrap_or_else(|error| panic!("{accepted}\n{error:?}"))
+    .into_complete()
+    .unwrap();
+    let refused = format!("{SOURCES}theorem bad : loop._sunfold 3 = 3 := rfl\n");
+    let root = base.logical_root(&KVMap::new());
+    let error = base
+        .check_source_files(
+            &[refused.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits().admission()),
+        )
+        .expect_err("`loop._sunfold 3` reduces to 4, as `loop 3` does");
+    // An elaboration refusal, as the pin's; never a resource stop or an internal fault.
+    let disposition = error.disposition();
+    assert_eq!(
+        (disposition.0, disposition.2),
+        ("elaboration", 1),
+        "{error:?}"
+    );
+    assert_eq!(base.logical_root(&KVMap::new()), root);
+}
+
+#[test]
 fn pattern_aliases_do_not_capture_outer_arguments_or_the_current_major() {
     for (source, expected) in [
         (

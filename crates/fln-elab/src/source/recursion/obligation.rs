@@ -60,7 +60,20 @@ impl Context {
         let domain = self.instantiate(&recursion.reference.type_)?;
         self.txn.lctx = locals;
         self.recursion = Some(recursion);
+        self.original_body_obligation(domain, value, type_)
+    }
 
+    /// `fun self => let _ : type_ := value; proof`, where `value` is the definition's original
+    /// body over the abstract self `#0`. Every reader of `_fln_structural.<h>` (the executable
+    /// companion, `_sunfold`, source smart unfolding) takes that `let` value as the original body,
+    /// so a contextual match's obligation has this same shape over `C[match]`.
+    pub(super) fn original_body_obligation(
+        &mut self,
+        domain: Expr,
+        value: Expr,
+        type_: Expr,
+    ) -> Result<Typed, NatDefinitionElabError> {
+        self.tick()?;
         // No declaration of True, Eq, or another seed constant is required.
         // The closed proposition is (P : Prop) -> P -> P. Under the proof
         // binder, #1 denotes P and #0 denotes its proof. The value below uses
