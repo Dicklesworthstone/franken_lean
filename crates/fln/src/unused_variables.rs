@@ -173,10 +173,12 @@ pub(crate) fn has_sorry(command: &Syntax) -> bool {
 }
 
 /// Whether a structure instance in `command` leaves out a field whose default is a proof, and
-/// `value` builds that structure. A field `h : P := by tac` is the pin's `autoParam`, filled by
-/// running its tactic while the body elaborates, so the pin then reads the body only through
-/// its elaborated term ([`runs_tactics`]). Read conservatively: any default whose type is a
-/// proposition counts, a tactic's or not, which can only withhold a warning.
+/// `value` builds that structure. A field `h : P := by tac` is the pin's `autoParam`: the
+/// constructor's binder reads `autoParam P C.h._autoParam` and no `C.h._default` exists. Its
+/// tactic runs while the body elaborates, so the pin then reads the body only through its
+/// elaborated term ([`runs_tactics`]). Read conservatively: an `autoParam` binder counts, and so
+/// does any `_default` whose type is a proposition, a tactic's or not, which can only withhold a
+/// warning.
 pub(crate) fn omits_tactic_field(
     command: &Syntax,
     value: &Expr,
@@ -215,16 +217,20 @@ pub(crate) fn omits_tactic_field(
             let mut type_ = &ctor.base.type_;
             for index in 0..(ctor.num_params + ctor.num_fields) {
                 let ExprNode::ForallE {
-                    binder_name, body, ..
+                    binder_name,
+                    binder_type,
+                    body,
+                    ..
                 } = type_.node()
                 else {
                     break;
                 };
                 let default = Name::str(ctor.induct.append_core(binder_name), "_default");
                 if index >= ctor.num_params
-                    && env
-                        .find(&default)
-                        .is_some_and(|info| proof_type(&info.constant_val().type_, env))
+                    && (auto_param(binder_type)
+                        || env
+                            .find(&default)
+                            .is_some_and(|info| proof_type(&info.constant_val().type_, env)))
                     && instances
                         .iter()
                         .any(|fields| !fields.contains(&root(binder_name)))
@@ -250,6 +256,19 @@ pub(crate) fn omits_tactic_field(
         }
     }
     false
+}
+
+/// Whether a constructor binder's type is `autoParam T tac`: a field filled by its tactic.
+fn auto_param(type_: &Expr) -> bool {
+    let mut head = type_;
+    let mut arguments = 0usize;
+    while let ExprNode::App { f, .. } = head.node() {
+        head = f;
+        arguments += 1;
+    }
+    arguments == 2
+        && matches!(head.node(), ExprNode::Const { name, .. }
+            if *name == Name::from_components(["autoParam"]))
 }
 
 /// Whether `value` applies a well-founded fixpoint (`WellFounded.fix`, `WellFounded.Nat.fix`):
