@@ -1357,6 +1357,21 @@ impl<'a> Printer<'a> {
     /// printed term that is not atomic is `⋯`, unless the term itself is a proof (the
     /// delaborator then sets `pp.proofs`, vendored `PrettyPrinter/Delaborator/Basic.lean:510-514`).
     pub fn doc(&mut self, e: &Expr, outer: u32) -> Doc {
+        self.doc_rooted(e, outer, None)
+    }
+
+    /// `e` as the pin prints the left-hand side of a conv goal: the delaborator reaches it
+    /// beneath the annotated `@Eq α e rhs` (`delabMData`, vendored
+    /// `PrettyPrinter/Delaborator/Builtins.lean:895-896`), so `pp.proofs` is decided by that
+    /// root, a proposition and never a proof, and a proof `e` that is not atomic is `⋯`
+    /// (`shouldOmitProof`, `Basic.lean:407-418`).
+    pub fn doc_beneath_proposition(&mut self, e: &Expr, outer: u32) -> Doc {
+        self.doc_rooted(e, outer, Some(false))
+    }
+
+    /// `doc` with the root's proof status given when the printed term is not the delaborator's
+    /// root, or computed from the term when it is.
+    fn doc_rooted(&mut self, e: &Expr, outer: u32, root_is_proof: Option<bool>) -> Doc {
         if self.nested {
             if !self.proofs && !atomic(strip_mdata(e)) && self.is_proof(e) {
                 return Ok(Format::text("⋯"));
@@ -1388,7 +1403,8 @@ impl<'a> Printer<'a> {
         self.nested = true;
         // `pp.proofs` as set, or, when it is not set, on for a term that is itself a proof.
         // Set off, a proof at the root is omitted like any other (`shouldOmitProof`).
-        self.proofs = self.pp.proofs || (!self.pp.proofs_set && self.is_proof(root));
+        self.proofs = self.pp.proofs
+            || (!self.pp.proofs_set && root_is_proof.unwrap_or_else(|| self.is_proof(root)));
         if !self.proofs && !atomic(strip_mdata(e)) && self.is_proof(e) {
             self.nested = false;
             return Ok(Format::text("⋯"));

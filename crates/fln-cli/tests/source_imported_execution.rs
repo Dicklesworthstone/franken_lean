@@ -1161,7 +1161,9 @@ fn sorry_is_admitted_with_the_pins_warnings() {
     );
     let refused = lean_door(&workspace, &distinct, &lib);
     assert_eq!(refused.code, 1, "{refused:?}");
-    assert!(refused.stdout.is_empty(), "{refused:?}");
+    assert!(refused.stdout.contains("Distinct.lean:3:"), "{refused:?}");
+    assert!(refused.stdout.contains(": error: "), "{refused:?}");
+    assert!(refused.stderr.is_empty(), "{refused:?}");
 }
 
 /// The tactic `sorry` is `macro "sorry" : tactic => `(tactic| exact sorry)` in
@@ -1208,8 +1210,9 @@ fn the_sorry_tactic_exists_where_init_tactics_is_imported() {
     let refused = lean_door(&workspace, &unreached, &lib);
     assert_eq!(refused.code, 1, "{refused:?}");
     assert!(refused.stdout.is_empty(), "{refused:?}");
+    // Byte 53 is the first `sorry`, where the pin reports "unexpected token 'sorry'" (3:25).
     assert!(
-        refused.stderr.contains("Lean.Parser.Tactic.tacticSorry"),
+        refused.stderr.contains("parse refused source") && refused.stderr.contains("byte 53"),
         "{refused:?}"
     );
 }
@@ -1320,7 +1323,12 @@ fn decidable_propositions_coerce_to_bool() {
     );
     let refused = lean_door(&workspace, &opaque, &lib);
     assert_eq!(refused.code, 1, "{refused:?}");
-    assert!(refused.stderr.contains("Type mismatch"), "{refused:?}");
+    assert!(refused.stdout.contains("Opaque.lean:4:"), "{refused:?}");
+    assert!(
+        refused.stdout.contains(": error: Type mismatch"),
+        "{refused:?}"
+    );
+    assert!(refused.stderr.is_empty(), "{refused:?}");
     // An overloaded `foo` against `Bool`: `A.foo 2 : Prop`, whose numeral still waits for its
     // default instance, is no interpretation, as at the pin (it accepts, through `B.foo`). The
     // pin keeps a delayed coercion only as a sole success, so an overload trial does not

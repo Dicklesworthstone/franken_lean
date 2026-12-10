@@ -1,4 +1,4 @@
-{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":755,"projection_hash":"19864ebc803238ae74456d3dbbdb112792f8770dbd2c363cdadf81bd5662276f"}
+{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":757,"projection_hash":"9772dcd8dadb1c17cc0dfdbdfcab957556a5de77147c80950e0caa8d6920343c"}
 {"id":"fln-0bw5"}
 {"id":"fln-0eq8"}
 {"id":"fln-0rxm"}
@@ -265,6 +265,7 @@
 {"id":"fln-lake-door-library-journal-writers-44fg"}
 {"id":"fln-laxj"}
 {"id":"fln-layout-column-false-accepts-cbfm"}
+{"id":"fln-lean-door-stale-expectations-conv-proof-lhs-alyi"}
 {"id":"fln-library-elab-inconclusive-typing-yj3w"}
 {"id":"fln-lld"}
 {"id":"fln-llg3"}
@@ -405,6 +406,7 @@
 {"id":"fln-structure-diamond-copied-parents-3ttt"}
 {"id":"fln-sv7x"}
 {"id":"fln-t705"}
+{"id":"fln-tactic-gaps-split-between-exit-1-and-5-wesv"}
 {"id":"fln-td9"}
 {"id":"fln-term-plane-population-differential-wv4u"}
 {"id":"fln-test-safety-boundaries-o8zu"}

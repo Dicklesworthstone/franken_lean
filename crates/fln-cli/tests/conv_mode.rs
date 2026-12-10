@@ -183,9 +183,13 @@ fn conv_reduce_cannot_expose_opaque_bodies_or_turn_false_goals_into_proofs() {
         let (code, stdout, stderr) = ours(&lib, &root, name);
         assert_eq!(code, 1, "{name}: {stdout}{stderr}");
         assert!(
-            stderr.contains("proof script left 1 unsolved goals"),
+            stdout
+                .trim_end()
+                .ends_with(": error: proof script left 1 unsolved goals"),
             "{name}: {stdout}{stderr}"
         );
+        assert!(stdout.starts_with(&format!("{name}:")), "{stdout}");
+        assert!(stderr.is_empty(), "{name}: {stderr}");
     }
 }
 
@@ -228,7 +232,12 @@ fn conv_delta_cannot_expose_opaque_values_or_ignore_unknown_names() {
         }
         let (code, stdout, stderr) = ours(&lib, &root, name);
         assert_eq!(code, 1, "{name}: {stdout}{stderr}");
-        assert!(stderr.contains(native_message), "{name}: {stdout}{stderr}");
+        assert!(
+            stdout.contains(": error") && stdout.contains(native_message),
+            "{name}: {stdout}{stderr}"
+        );
+        assert!(stdout.starts_with(&format!("{name}:")), "{stdout}");
+        assert!(stderr.is_empty(), "{name}: {stderr}");
     }
 }
 
@@ -386,16 +395,28 @@ example : hidden = 4 := by
   with_unfolding_all conv => lhs; reduce; trace_state
 example : sealed = sealed := by
   conv => lhs; reduce; trace_state
-example (A : Type) : wrap A = A := by
-  conv => lhs; reduce; trace_state
 example (P : Prop) (h : P) : wrap h = h := by
   conv => lhs; reduce; trace_state
 "#,
-        "| hidden\n| 4\n| sealed\nA : Type\n| wrap A\nP : Prop\nh : P\n| wrap h\n",
+        // The proof lhs is `⋯`: the pin prints it beneath the proposition `wrap h = ?rhs`.
+        "| hidden\n| 4\n| sealed\nP : Prop\nh : P\n| ⋯\n",
     ),
 ];
 
 const REDUCE_REFUSED: &[(&str, &str)] = &[
+    (
+        // `reduce` keeps the type `wrap A` (`evalReduce` calls `Meta.reduce` with
+        // `skipTypes := true`, vendored `Meta/Reduce.lean:16-20`), so conv's closing `rfl`
+        // leaves `wrap A = A` unsolved (measured against the pinned `lean`, 2026-12-10: exit 1,
+        // `unsolved goals`).
+        "ReduceTypeArgument.lean",
+        r#"prelude
+import Init.Conv
+def wrap.{u} {A : Sort u} (a : A) : A := a
+example (A : Type) : wrap A = A := by
+  conv => lhs; reduce; trace_state
+"#,
+    ),
     (
         "ReduceIrreducible.lean",
         r#"prelude
@@ -1482,10 +1503,15 @@ fn conv_goal_combinators_preserve_failures_and_obligations() {
         }
         let (code, stdout, stderr) = ours(&lib, &root, name);
         assert_eq!(code, 1, "{name}: {stdout}{stderr}");
-        assert!(stderr.contains(native_message), "{name}: {stdout}{stderr}");
         assert!(
-            !stderr.contains("unsupported tactic") && !stderr.contains("parse refused"),
-            "{name}: {stderr}"
+            stdout.contains(": error") && stdout.contains(native_message),
+            "{name}: {stdout}{stderr}"
+        );
+        assert!(stdout.starts_with(&format!("{name}:")), "{stdout}");
+        assert!(stderr.is_empty(), "{name}: {stderr}");
+        assert!(
+            !stdout.contains("unsupported tactic") && !stdout.contains("parse refused"),
+            "{name}: {stdout}"
         );
     }
 }
@@ -1881,14 +1907,26 @@ fn conv_guards_check_the_focus_and_live_locals_as_the_pin_does() {
     for (name, body) in CONV_GUARD_ACCEPTED {
         let source = format!("prelude\nimport Init.Guard\n{body}");
         std::fs::write(root.join(name), source).unwrap();
+        let expected = CONV_GUARD_ACCEPTED_LINTS
+            .iter()
+            .find(|(lint_name, _)| lint_name == name)
+            .map_or("", |(_, lints)| lints);
         if let Some((code, stdout)) = pinned(&lib, &root, name) {
-            assert_eq!((code, stdout.as_str()), (0, ""), "{name}: {stdout}");
+            assert_eq!((code, stdout.as_str()), (0, expected), "{name}: {stdout}");
         }
         let (code, stdout, stderr) = ours(&lib, &root, name);
         assert_eq!(code, 0, "{name}: {stdout}{stderr}");
-        assert!(stdout.is_empty(), "{name}: {stdout}{stderr}");
+        assert_eq!(stdout, expected, "{name}: {stdout}{stderr}");
     }
 }
+
+/// The pin's own stdout for an accepted guard program that is not silent: its unused-variables
+/// linter reports the parameter `h` the `let` shadows and `y`, which only a failed `first`
+/// alternative and a `fail_if_success` mention (measured against the pinned `lean`, 2026-12-10).
+const CONV_GUARD_ACCEPTED_LINTS: &[(&str, &str)] = &[(
+    "GuardScopesAndRecovery.lean",
+    "GuardScopesAndRecovery.lean:3:11: warning: Variable name `h` is not explicitly referenced.\n\nThe binding can be removed (if unused) or named `_` (if used implicitly).\n\nNote: This linter can be disabled with `set_option linter.unusedVariables false`\nGuardScopesAndRecovery.lean:9:11: warning: Variable name `y` is not explicitly referenced.\n\nThe binding can be removed (if unused) or named `_` (if used implicitly).\n\nNote: This linter can be disabled with `set_option linter.unusedVariables false`\n",
+)];
 
 #[test]
 fn conv_guards_keep_mismatches_and_import_scope_visible() {

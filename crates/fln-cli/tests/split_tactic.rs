@@ -887,8 +887,9 @@ fn split_indexed_matches_matches_the_pin() {
         let (code, stdout, stderr) = ours(&lib, &root, name);
         assert_eq!(code, 1, "{name}: {stdout}{stderr}");
         assert!(
-            !stderr.contains("split on a `match` expression is not implemented"),
-            "{name} must reach its constructor proof obligations: {stderr}"
+            !format!("{stdout}{stderr}")
+                .contains("split on a `match` expression is not implemented"),
+            "{name} must reach its constructor proof obligations: {stdout}{stderr}"
         );
     }
 }
@@ -951,8 +952,9 @@ fn split_computed_discriminants_matches_the_pin() {
         assert_eq!(code, 1, "{name}: {stdout}{stderr}");
         if *must_split {
             assert!(
-                !stderr.contains("split on a `match` expression is not implemented"),
-                "{stderr}"
+                !format!("{stdout}{stderr}")
+                    .contains("split on a `match` expression is not implemented"),
+                "{stdout}{stderr}"
             );
         }
     }
@@ -982,8 +984,9 @@ fn split_constructor_matches_keeps_every_branch_as_a_checked_obligation() {
         let (code, stdout, stderr) = ours(&lib, &root, name);
         assert_eq!(code, 1, "{name}: {stdout}{stderr}");
         assert!(
-            !stderr.contains("split on a `match` expression is not implemented"),
-            "{stderr}"
+            !format!("{stdout}{stderr}")
+                .contains("split on a `match` expression is not implemented"),
+            "{stdout}{stderr}"
         );
     }
 }
@@ -1110,8 +1113,10 @@ fn split_on_a_match_is_refused_typed() {
     }
     let (code, stdout, stderr) = ours(&lib, &root, "Match.lean");
     assert_eq!(code, 1, "{stdout}{stderr}");
+    assert!(stdout.starts_with("Match.lean:"), "{stdout}{stderr}");
     assert!(
-        stderr.contains("split on a `match` expression is not implemented"),
-        "{stderr}"
+        stdout.contains(": error: split on a `match` expression is not implemented"),
+        "{stdout}{stderr}"
     );
+    assert!(stderr.is_empty(), "{stderr}");
 }

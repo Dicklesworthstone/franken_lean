@@ -319,10 +319,12 @@ fn a_call_outside_the_fragment_is_a_typed_refusal() {
     assert_eq!(pinned.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&pinned.stdout).contains("Try this:"));
     assert_ne!(ours.status.code(), Some(0));
-    assert!(ours.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&ours.stderr);
+    // The refusal is this engine's reason as a Lean error, and no suggestion escapes it.
+    let stdout = String::from_utf8_lossy(&ours.stdout);
     assert!(
-        stderr.contains("simp suggestion outside the fragment this engine reproduces"),
-        "{stderr}"
+        stdout.contains(": error: simp suggestion outside the fragment this engine reproduces"),
+        "{stdout}"
     );
+    assert!(!stdout.contains("Try this:"), "{stdout}");
+    assert!(ours.stderr.is_empty(), "{ours:?}");
 }

@@ -334,13 +334,19 @@ pub fn render_with_notations(
             );
         }
         // A conv goal `lhs = ?rhs`, annotated (`isLHSGoal?`), shows as `| lhs` (the pin's
-        // `getGoalPrefix` and the annotation's delaborator).
-        let (prefix, target) = match conv_lhs(&goal.target) {
-            Some(lhs) => ("| ", lhs),
-            None => ("⊢ ", &goal.target),
+        // `getGoalPrefix` and the annotation's delaborator). That delaborator prints the lhs
+        // beneath the proposition `lhs = ?rhs`, so a proof lhs is omitted as `⋯`.
+        let (prefix, target, beneath_proposition) = match conv_lhs(&goal.target) {
+            Some(lhs) => ("| ", lhs, true),
+            None => ("⊢ ", &goal.target, false),
         };
         let target = close(target, locals)?;
-        lines.push(Format::text(prefix).then(printer.doc(&target, 0)?.nest(2)));
+        let target = if beneath_proposition {
+            printer.doc_beneath_proposition(&target, 0)?
+        } else {
+            printer.doc(&target, 0)?
+        };
+        lines.push(Format::text(prefix).then(target.nest(2)));
         let document = lines
             .into_iter()
             .reduce(|all, line| all.then(Format::text("\n")).then(line))
