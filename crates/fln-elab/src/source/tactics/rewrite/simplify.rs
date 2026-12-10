@@ -724,6 +724,20 @@ impl Context {
         })?;
         let env = &self.txn.env;
         let (head, args) = simp_key_spine(node);
+        // A let variable is the pin's `.fvar` key, or, where `whnfCore` reduces it (zeta-delta,
+        // or the call's zeta-delta set), its value's key (`DiscrTree.reduce`). Only global
+        // declarations are keyed here and none names a local, so the value's index admits every
+        // rule either key retrieves. Unindexed, every pre-order rule counted as admitted at a
+        // named let variable, which refused `simp_all? [x]` at `x`.
+        if let ExprNode::FVar { id } = head.node()
+            && let Some(value) = self.txn.lctx.find(id).and_then(|local| local.value.clone())
+        {
+            let unfolded = args.iter().fold(value, |function, argument| {
+                Expr::app(function, (*argument).clone())
+            });
+            let unfolded = self.head_beta(unfolded)?;
+            return self.simp_root_index(&unfolded);
+        }
         // A raw numeral (the `2` inside `OfNat.ofNat Nat 2 _`) is a literal key at the pin,
         // which no constant-rooted rule retrieves. Matching `Nat.succ ?n` there rewrote it
         // to `1 + 1`, building `OfNat.ofNat Nat (1 + 1) _`, which the pin never does.
