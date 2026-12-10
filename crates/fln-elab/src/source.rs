@@ -521,9 +521,17 @@ impl std::fmt::Display for SourceInferenceError {
             Self::TypeObligation(outcome) => {
                 write!(f, "source type obligation failed: {outcome:?}")
             }
-            Self::ConversionRefused(verdict) => {
-                write!(f, "source conversion refused: {verdict:?}")
-            }
+            // The checker's class and message, never its consumption: what conversion cost
+            // is this engine's accounting, it moves with every kernel optimization, and the
+            // typed verdict still carries it for any caller that needs it.
+            Self::ConversionRefused(verdict) => match verdict.as_ref() {
+                Verdict::Rejected { class, message, .. } => write!(
+                    f,
+                    "source conversion refused: {message} ({})",
+                    class.as_str()
+                ),
+                Verdict::Accepted { .. } => write!(f, "source conversion refused: {verdict:?}"),
+            },
             Self::RecordTerm(error) => write!(f, "{error}"),
             Self::ExpectedType => write!(f, "source annotation requires a type"),
             Self::UnresolvedHoles { count } => write!(

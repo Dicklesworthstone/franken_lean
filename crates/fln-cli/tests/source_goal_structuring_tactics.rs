@@ -497,7 +497,7 @@ example (hp : p) (hq : q) : p ∧ q := by
   exact hq
   exact hp
 "#,
-        r#"elaboration refused source: source conversion refused: Rejected { class: NotDefEq, message: "terms are not definitionally equal", consumption: Consumption { steps_used: 21, max_depth: 4 } }"#,
+        r#"elaboration refused source: source conversion refused: terms are not definitionally equal (not_def_eq)"#,
     ),
     (
         r#"RenameRefused.lean"#,
@@ -541,7 +541,7 @@ example (hp : p) (hq : q) : p ∧ q := by
   exact hp
   exact hq
 "#,
-        r#"elaboration refused source: source conversion refused: Rejected { class: NotDefEq, message: "terms are not definitionally equal", consumption: Consumption { steps_used: 21, max_depth: 4 } }"#,
+        r#"elaboration refused source: source conversion refused: terms are not definitionally equal (not_def_eq)"#,
     ),
     (
         r#"Injections.lean"#,

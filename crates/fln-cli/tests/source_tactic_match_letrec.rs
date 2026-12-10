@@ -602,7 +602,7 @@ example (n : Nat) : n = 0 := by
   | 0 => rfl
   | k + 1 => rfl
 "#,
-        r#"elaboration refused source: source conversion refused: Rejected { class: NotDefEq, message: "terms are not definitionally equal", consumption: Consumption { steps_used: 74, max_depth: 8 } }"#,
+        r#"elaboration refused source: source conversion refused: terms are not definitionally equal (not_def_eq)"#,
     ),
     (
         r#"MatchOpenRefused.lean"#,

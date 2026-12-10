@@ -253,7 +253,7 @@ example : (default : Nat) = 5 := by with_reducible rfl
 import Init.Core
 example (p q : Prop) : p ↔ q := by rfl
 "#,
-        r#"elaboration refused source: source conversion refused: Rejected { class: NotDefEq, message: "terms are not definitionally equal", consumption: Consumption { steps_used: 21, max_depth: 4 } }"#,
+        r#"elaboration refused source: source conversion refused: terms are not definitionally equal (not_def_eq)"#,
     ),
     (
         r#"NestedScope.lean"#,
@@ -416,7 +416,12 @@ example : hiddenNat = 7 := by
         if accepted {
             assert!(stdout.is_empty(), "{name}: {stdout}{stderr}");
         } else {
-            assert!(stderr.contains("refused"), "{name}: {stderr}");
+            // A refusal is an error message on stdout, as the pin prints its own.
+            assert!(
+                stdout.starts_with(&format!("{name}:")) && stdout.contains(": error: "),
+                "{name}: {stdout}{stderr}"
+            );
+            assert!(stderr.is_empty(), "{name}: {stderr}");
         }
     }
 }
