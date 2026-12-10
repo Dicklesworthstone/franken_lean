@@ -53,6 +53,16 @@ const TALLY_CLASS: Record<string, string> = {
   failed: "v-failed",
 };
 
+/**
+ * `n.toLocaleString("en-US")` for the whole numbers this figure shows. The page's first Intl call
+ * starts the browser's locale data, 12 ms on desktop and 50 ms on a throttled phone, and without this
+ * it landed inside the map's first draw. A non-negative safe integer is grouped in threes by hand,
+ * exactly as en-US groups it; anything else still goes to Intl.
+ */
+const THOUSANDS = /\B(?=(\d{3})+(?!\d))/g;
+const grouped = (n: number) =>
+  Number.isSafeInteger(n) && (n > 0 || Object.is(n, 0)) ? String(n).replace(THOUSANDS, ",") : n.toLocaleString("en-US");
+
 async function load(url: string): Promise<Dataset> {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`${url}: ${response.status}`);
@@ -178,7 +188,7 @@ export default function field(root: HTMLElement) {
       if (g.h >= 26) {
         ctx.font = `500 ${small ? 9 : 10}px 'JetBrains Mono', ui-monospace, monospace`;
         ctx.fillStyle = "rgba(160,158,186,0.9)";
-        ctx.fillText(g.modules.length.toLocaleString("en-US"), PAD, g.y + 23, room);
+        ctx.fillText(grouped(g.modules.length), PAD, g.y + 23, room);
       }
     });
     const done = new Set(data.byRecord.slice(0, shown));
@@ -211,12 +221,12 @@ export default function field(root: HTMLElement) {
       if (v === "accepted" || v === "accepted-under-assumptions") decls += m.decls;
     }
     const [mods, dec, ...rest] = tallyState.dd;
-    mods!.textContent = k.toLocaleString("en-US");
-    dec!.textContent = decls.toLocaleString("en-US");
+    mods!.textContent = grouped(k);
+    dec!.textContent = grouped(decls);
     const rows = [...tallyState.box.querySelectorAll<HTMLElement>(":scope > div")].slice(2);
     rows.forEach((row, i) => {
       const v = Object.keys(TALLY_CLASS).find((key) => row.classList.contains(TALLY_CLASS[key]!));
-      rest[i]!.textContent = (v ? (by.get(v) ?? 0) : 0).toLocaleString("en-US");
+      rest[i]!.textContent = grouped(v ? (by.get(v) ?? 0) : 0);
     });
   }
   function finish() {
@@ -318,7 +328,7 @@ export default function field(root: HTMLElement) {
     verdict.textContent = LABELS[v] ?? v;
     const decls = document.createElement("span");
     decls.className = "d";
-    decls.textContent = `${m.decls.toLocaleString("en-US")} declaration${m.decls === 1 ? "" : "s"}`;
+    decls.textContent = `${grouped(m.decls)} declaration${m.decls === 1 ? "" : "s"}`;
     tip.append(code, verdict, decls);
     tip.classList.add("on");
   }
