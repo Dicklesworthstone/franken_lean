@@ -23,6 +23,12 @@ const MAX_ROUNDS: usize = 5;
 pub(super) enum PatternKind {
     Local,
     Default,
+    /// An unmodified global parameter, `grind [thm]`: the pin's `.infer` route
+    /// (`mkEMatchTheoremAndSuggest (isParam := true)`). It tries the default places with
+    /// minimal indexable subterms first and keeps that theorem, so each trigger is the
+    /// innermost relevant candidate covering its variables. A term parameter, `[(thm)]`,
+    /// keeps [`PatternKind::Default`].
+    Parameter,
     /// An equation selected through its owning definition. This also permits
     /// ground left-hand sides, as `mkEMatchEqTheorem` does at the pin.
     Definition,
@@ -254,6 +260,7 @@ fn collect_group(
     context: &mut Context,
     parameters: &[Parameter],
     places: &[Expr],
+    minimal: bool,
 ) -> Result<Option<Vec<Expr>>, Error> {
     let mut covered = vec![false; parameters.len()];
     let mut group = Vec::new();
@@ -267,6 +274,11 @@ fn collect_group(
             {
                 continue;
             }
+            // Candidates come parent first, so a skipped candidate's subsuming argument
+            // follows it, as the pin's collector descends into that argument.
+            if minimal && subsumed_by_argument(context, parameters, &term, &found, &covered)? {
+                continue;
+            }
             for (covered, found) in covered.iter_mut().zip(found) {
                 *covered |= found;
             }
@@ -277,6 +289,207 @@ fn collect_group(
         }
     }
     Ok(None)
+}
+
+/// How the pin's `NormalizePattern.getPatternArgKinds` treats one argument.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgumentKind {
+    Relevant,
+    Support,
+}
+
+/// `getPatternArgKinds` over the head's own telescope, opened with locals as
+/// `forallBoundedTelescope` opens it. A proposition is relevant; a proof is support;
+/// a type former is support when a later argument's type depends on it (`hasFwdDeps`);
+/// an instance-implicit, class-typed or `outParam` binder is support. `None` when the
+/// head's type does not expose every argument as a binder.
+fn argument_kinds(
+    context: &mut Context,
+    head: &Expr,
+    count: usize,
+) -> Result<Option<Vec<ArgumentKind>>, Error> {
+    let Some(type_) = context.known_type(head)? else {
+        return Ok(None);
+    };
+    let saved = context.txn.lctx.clone();
+    let result = (|| {
+        let mut type_ = type_;
+        let mut binders = Vec::with_capacity(count);
+        for _ in 0..count {
+            context.tick()?;
+            type_ = context.whnf(&type_)?;
+            let ExprNode::ForallE {
+                binder_type,
+                body,
+                binder_info,
+                ..
+            } = type_.node()
+            else {
+                return Ok(None);
+            };
+            let local = context.equality_local(binder_type.clone())?;
+            context.txn.lctx.add_param(
+                local.id.clone(),
+                local.user_name,
+                binder_type.clone(),
+                *binder_info,
+            );
+            binders.push((local.id.clone(), binder_type.clone(), *binder_info));
+            type_ = context.substitute(body, &Expr::fvar(local.id))?;
+        }
+        let registry = context.instance_registry()?;
+        let mut kinds = Vec::with_capacity(count);
+        for (index, (id, binder_type, binder_info)) in binders.iter().enumerate() {
+            context.tick()?;
+            let domain = context.whnf(binder_type)?;
+            let kind = if matches!(domain.node(), ExprNode::Sort { level } if level.normalize_fixpoint().is_zero())
+            {
+                ArgumentKind::Relevant
+            } else if is_prop(context, binder_type)? {
+                ArgumentKind::Support
+            } else if type_former_type(&domain) {
+                let mut forward = false;
+                for (_, later, _) in &binders[index + 1..] {
+                    context.tick()?;
+                    if later
+                        .abstract_fvar(id, 0)
+                        .map_err(|_| resource())?
+                        .has_loose_bvars()
+                    {
+                        forward = true;
+                        break;
+                    }
+                }
+                if forward {
+                    ArgumentKind::Support
+                } else {
+                    ArgumentKind::Relevant
+                }
+            } else if *binder_info == BinderInfo::InstImplicit
+                || class_head(&registry, &domain)
+                || out_parameter(binder_type)
+            {
+                ArgumentKind::Support
+            } else {
+                ArgumentKind::Relevant
+            };
+            kinds.push(kind);
+        }
+        Ok(Some(kinds))
+    })();
+    context.txn.lctx = saved;
+    result
+}
+
+/// `isTypeFormerType` of an already reduced binder type.
+fn type_former_type(domain: &Expr) -> bool {
+    let mut term = domain;
+    loop {
+        match term.node() {
+            ExprNode::Sort { .. } => return true,
+            ExprNode::ForallE { body, .. } => term = body,
+            _ => return false,
+        }
+    }
+}
+
+/// `isClass?`: the head of the binder type's conclusion is a class.
+fn class_head(registry: &crate::instances::InstanceRegistry, domain: &Expr) -> bool {
+    let mut term = domain;
+    while let ExprNode::ForallE { body, .. } = term.node() {
+        term = body;
+    }
+    while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = term.node() {
+        term = f;
+    }
+    matches!(term.node(), ExprNode::Const { name, .. } if registry.is_class(name))
+}
+
+/// `Expr.isOutParam` of the binder type as written.
+fn out_parameter(binder_type: &Expr) -> bool {
+    let mut term = binder_type;
+    while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = term.node() {
+        term = f;
+    }
+    matches!(term.node(), ExprNode::Const { name: head, .. } if *head == name("outParam"))
+}
+
+/// The pin's `minIndexable` condition (`normalizePattern?`): a candidate is not minimal
+/// when one of its relevant arguments, itself a candidate and neither a variable nor an
+/// offset, covers the same number of new pattern variables. The pin then descends into
+/// the arguments. It never visits support arguments, which this fragment's candidate
+/// order does, so a support argument carrying a new variable under a non-minimal
+/// candidate refuses instead of choosing a different trigger. An offset needs the pin's
+/// pattern normalization, which this fragment does not run, and refuses too.
+fn subsumed_by_argument(
+    context: &mut Context,
+    parameters: &[Parameter],
+    term: &Expr,
+    found: &[bool],
+    covered: &[bool],
+) -> Result<bool, Error> {
+    let fresh = |variables: &[bool]| {
+        variables
+            .iter()
+            .zip(covered)
+            .filter(|(found, covered)| **found && !**covered)
+            .count()
+    };
+    let new = fresh(found);
+    let mut arguments = Vec::new();
+    let mut head = term;
+    loop {
+        context.tick()?;
+        match head.node() {
+            ExprNode::App { f, a } => {
+                arguments.push(a.clone());
+                head = f;
+            }
+            ExprNode::MData { expr, .. } => head = expr,
+            _ => break,
+        }
+    }
+    arguments.reverse();
+    let Some(kinds) = argument_kinds(context, head, arguments.len())? else {
+        return Err(unsupported());
+    };
+    let mut subsumed = false;
+    let mut support_variables = false;
+    for (argument, kind) in arguments.iter().zip(kinds) {
+        let Some(argument_found) = variables(context, parameters, argument)? else {
+            return Err(unsupported());
+        };
+        let argument_new = fresh(&argument_found);
+        if argument_new == 0 {
+            continue;
+        }
+        if kind == ArgumentKind::Support {
+            support_variables = true;
+            continue;
+        }
+        if argument_new != new
+            || !matches!(
+                argument.node(),
+                ExprNode::App { .. } | ExprNode::Const { .. }
+            )
+            || !pattern_head(context, parameters, argument)?
+        {
+            continue;
+        }
+        let mut argument_head = argument;
+        while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = argument_head.node() {
+            argument_head = f;
+        }
+        if matches!(argument_head.node(), ExprNode::Const { name: head, .. } if *head == name("Nat.succ"))
+        {
+            return Err(unsupported());
+        }
+        subsumed = true;
+    }
+    if subsumed && support_variables {
+        return Err(unsupported());
+    }
+    Ok(subsumed)
 }
 
 /// Equality modifiers use the selected side itself, not an arbitrary child
@@ -373,7 +586,7 @@ impl Theorem {
                 }
                 let mut forwards = premises.clone();
                 forwards.push(conclusion.clone());
-                if let Some(group) = collect_group(context, &parameters, &forwards)?
+                if let Some(group) = collect_group(context, &parameters, &forwards, false)?
                     && !patterns.contains(&group)
                 {
                     patterns.push(group);
@@ -424,7 +637,7 @@ impl Theorem {
                         premises.push(conclusion);
                         premises
                     }
-                    PatternKind::Default | PatternKind::RightLeft => {
+                    PatternKind::Default | PatternKind::Parameter | PatternKind::RightLeft => {
                         if kind == PatternKind::RightLeft {
                             premises.reverse();
                         }
@@ -436,8 +649,12 @@ impl Theorem {
                     PatternKind::User => return Err(unsupported()),
                 }
             };
-            if let Some(group) = collect_group(context, &parameters, &places)?
-                && !patterns.contains(&group)
+            if let Some(group) = collect_group(
+                context,
+                &parameters,
+                &places,
+                kind == PatternKind::Parameter,
+            )? && !patterns.contains(&group)
             {
                 patterns.push(group);
             }
@@ -655,11 +872,28 @@ impl Quantifiers {
         let Some(theorem) = Theorem::prepare(context, evidence, level_params, kind)? else {
             return Ok(false);
         };
-        if self.theorems.len() >= MAX_THEOREMS {
+        self.push(theorem)?;
+        Ok(true)
+    }
+
+    /// Captured registry rows activate only when all their symbols occur, as the pin's
+    /// theorem activation does, so [`MAX_THEOREMS`] bounds what one round can match
+    /// ([`Self::instantiate`]), not the registry: a non-`only` grind registers every
+    /// imported row. A theorem without captured symbols is active in every round and
+    /// counts here.
+    fn push(&mut self, theorem: Theorem) -> Result<(), Error> {
+        if !theorem.captured
+            && self
+                .theorems
+                .iter()
+                .filter(|theorem| !theorem.captured)
+                .count()
+                >= MAX_THEOREMS
+        {
             return Err(resource());
         }
         self.theorems.push(theorem);
-        Ok(true)
+        Ok(())
     }
 
     pub fn register_explicit(
@@ -669,12 +903,8 @@ impl Quantifiers {
         level_params: &[Name],
         row: &crate::grind_patterns::GrindPattern,
     ) -> Result<(), Error> {
-        if self.theorems.len() >= MAX_THEOREMS {
-            return Err(resource());
-        }
         let theorem = Theorem::prepare_explicit(context, evidence, level_params, row)?;
-        self.theorems.push(theorem);
-        Ok(())
+        self.push(theorem)
     }
 
     fn tick(&mut self, context: &mut Context) -> Result<(), Error> {
@@ -794,6 +1024,30 @@ impl Quantifiers {
                 self.tick(context)?;
                 pattern = expr;
             }
+        }
+        // A pattern's function symbol matches the same constant syntactically, as the pin's
+        // e-matcher compares symbols. Normalizing first would unfold a reducible one, such as a
+        // structure projection function, and then no constant could match it.
+        if let (
+            ExprNode::Const {
+                name: left,
+                levels: a,
+            },
+            ExprNode::Const {
+                name: right,
+                levels: b,
+            },
+        ) = (pattern.node(), ground.node())
+            && left == right
+            && a.len() == b.len()
+        {
+            let mut substitution = substitution;
+            for (a, b) in a.iter().zip(b) {
+                if !self.match_level(context, &theorem.level_params, a, b, &mut substitution)? {
+                    return Ok(Vec::new());
+                }
+            }
+            return Ok(vec![substitution]);
         }
         // Keep the ground spelling for theorem application: reducing a
         // dictionary projection can hide arithmetic from the theory hook.
@@ -959,13 +1213,24 @@ impl Quantifiers {
                 }
             }
         }
-        for (index, theorem) in self.theorems.clone().into_iter().enumerate() {
-            if theorem.captured
-                && !theorem
+        let active = |theorem: &Theorem| {
+            !theorem.captured
+                || theorem
                     .symbols
                     .iter()
                     .all(|symbol| symbols.contains(symbol))
-            {
+        };
+        if self
+            .theorems
+            .iter()
+            .filter(|theorem| active(theorem))
+            .count()
+            > MAX_THEOREMS
+        {
+            return Err(resource());
+        }
+        for (index, theorem) in self.theorems.clone().into_iter().enumerate() {
+            if !active(&theorem) {
                 continue;
             }
             for patterns in &theorem.patterns {

@@ -102,10 +102,6 @@ const REFUSE: &[(&str, &str)] = &[
         "@[reducible] def strip (n : Nat) : Nat := n\nexample (n : Nat) : strip n = n := by grind only [strip]",
     ),
     (
-        "unsafe_definition",
-        "unsafe def strip (n : Nat) : Nat := n\nexample : True := by grind only [strip]",
-    ),
-    (
         "opaque_definition",
         "opaque strip : Nat → Nat := fun n => n\nexample : True := by grind only [strip]",
     ),
@@ -155,6 +151,14 @@ const REFUSE: &[(&str, &str)] = &[
     ),
 ];
 
+/// The pin accepts these and the native engine refuses them as unsupported, never as a
+/// semantic verdict. For an unsafe definition the pin realizes `strip.eq_1` inside the tactic
+/// (`trace.grind.ematch`: "activated `strip.eq_1`") and the goal never uses it.
+const CAPABILITY_BOUNDARY: &[(&str, &str)] = &[(
+    "unsafe_definition",
+    "unsafe def strip (n : Nat) : Nat := n\nexample : True := by grind only [strip]",
+)];
+
 const GOALS: &[(&str, &str, &str, &str)] = &[
     (
         "definition_closes_before_next_tactic",
@@ -203,6 +207,11 @@ fn definition_equations_match_pinned_lean() {
                         REFUSE
                             .iter()
                             .map(|(label, source)| (*label, *source, false, None)),
+                    )
+                    .chain(
+                        CAPABILITY_BOUNDARY
+                            .iter()
+                            .map(|(label, source)| (*label, *source, true, None)),
                     )
                     .chain(GOALS.iter().map(|(label, source, expected, _)| {
                         (*label, *source, false, Some(*expected))
@@ -281,6 +290,17 @@ fn definition_equations_match_pinned_lean() {
                         if error.disposition().0 == "elaboration" && error.disposition().2 == 1 => {
                     }
                     result => record_failure(&mut failures, label, format!("{result:?}")),
+                }
+                assert_eq!(engine.logical_root(&options), before, "{label}");
+            }
+            for (label, source) in CAPABILITY_BOUNDARY {
+                match engine.check_source_files(&[source.as_bytes()], &options, limits()) {
+                    Err(error) if format!("{error:?}").contains("UnsupportedTactic") => {}
+                    result => record_failure(
+                        &mut failures,
+                        label,
+                        format!("explicit unsupported refusal required: {result:?}"),
+                    ),
                 }
                 assert_eq!(engine.logical_root(&options), before, "{label}");
             }

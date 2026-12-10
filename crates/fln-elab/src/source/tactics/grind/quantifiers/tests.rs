@@ -3,7 +3,10 @@
 use super::*;
 use fln_core::expr::NatLit;
 use fln_core::outcome::Outcome;
-use fln_env::constants::{AxiomVal, ConstantVal, OpaqueVal, TheoremVal};
+use fln_env::constants::{
+    AxiomVal, ConstantVal, DefinitionSafety, DefinitionVal, OpaqueVal, ReducibilityHints,
+    TheoremVal,
+};
 use fln_env::environment::{DeclarationBudget, DeclarationCommitted};
 use fln_env::pmap::CollisionBudget;
 use fln_kernel::capability::{Published, admit};
@@ -86,6 +89,88 @@ fn fixture() -> (Context, crate::grind_patterns::GrindPattern) {
             captured: None,
         },
     )
+}
+
+fn is_resource_limit<T>(result: Result<T, Error>) -> bool {
+    matches!(
+        result,
+        Err(NatDefinitionElabError::Inference(
+            SourceInferenceError::ResourceLimit
+        ))
+    )
+}
+
+/// A non-`only` grind registers the whole imported registry. A captured row
+/// fires only once every symbol it names occurs, so the bound counts the
+/// theorems one round can match; always-active theorems count at registration.
+#[test]
+fn the_theorem_bound_counts_a_rounds_active_theorems() {
+    use crate::grind_patterns::CapturedPatterns;
+    let (mut context, row) = fixture();
+    let (evidence, levels) = context.grind_global_lemma(&row.declaration).unwrap();
+    let captured = crate::grind_patterns::GrindPattern {
+        captured: Some(CapturedPatterns {
+            patterns: row.patterns.clone(),
+            symbols: vec![name("R"), name("S")],
+        }),
+        ..row.clone()
+    };
+    let first = relation("R", number(0), number(1));
+    let second = relation("S", number(1), number(0));
+
+    // Exactly the bound may be active in one round.
+    let mut quantifiers = Quantifiers::default();
+    for _ in 0..MAX_THEOREMS {
+        quantifiers
+            .register_explicit(&mut context, &evidence, &levels, &captured)
+            .unwrap();
+    }
+    let mut graph = Equalities::default();
+    graph.intern(&mut context, &first).unwrap();
+    graph.intern(&mut context, &second).unwrap();
+    assert!(
+        !quantifiers
+            .instantiate(&mut context, &graph)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Registering past the bound is not itself a failure while the rows are inactive.
+    quantifiers
+        .register_explicit(&mut context, &evidence, &levels, &captured)
+        .unwrap();
+    quantifiers
+        .register_explicit(&mut context, &evidence, &levels, &row)
+        .unwrap();
+    let mut partial = Equalities::default();
+    partial.intern(&mut context, &first).unwrap();
+    assert!(
+        quantifiers
+            .instantiate(&mut context, &partial)
+            .unwrap()
+            .is_empty()
+    );
+    // Once every symbol occurs they are all active together, past the bound.
+    assert!(is_resource_limit(
+        quantifiers.instantiate(&mut context, &graph)
+    ));
+
+    // Always-active theorems are bounded where they are registered.
+    let mut quantifiers = Quantifiers::default();
+    for _ in 0..MAX_THEOREMS {
+        quantifiers
+            .register_explicit(&mut context, &evidence, &levels, &row)
+            .unwrap();
+    }
+    assert!(is_resource_limit(quantifiers.register_explicit(
+        &mut context,
+        &evidence,
+        &levels,
+        &row
+    )));
+    quantifiers
+        .register_explicit(&mut context, &evidence, &levels, &captured)
+        .unwrap();
 }
 
 #[test]
@@ -355,4 +440,65 @@ fn captured_ground_annotations_test_the_argument_instead_of_matching_metadata_as
     assert_eq!(instances.len(), 1);
     assert_eq!(instances[0].value, constant("proof"));
     assert_eq!(instances[0].type_, constant("P"));
+}
+
+/// A pattern's function symbol matches the same constant syntactically, even a reducible one
+/// that ground normalization unfolds: a structure projection function folded back from a raw
+/// projection (`x.value` as `Box.value x`) is exactly that symbol, and normalizing it first left
+/// no constant to match. The row is captured, as a source `grind_pattern` row is, so the
+/// convertibility shortcut for variable-free patterns does not apply.
+#[test]
+fn a_reducible_function_symbol_matches_itself_before_normalization() {
+    let environment = crate::seed::bootstrap_nat_environment(budget()).unwrap();
+    let environment = publish(
+        &environment,
+        Declaration::Defn(DefinitionVal {
+            base: ConstantVal {
+                name: name("value"),
+                level_params: Vec::new(),
+                type_: arrow(constant("Nat"), constant("Nat")),
+            },
+            value: Expr::lam(name("x"), constant("Nat"), bv(0), BinderInfo::Default),
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: vec![name("value")],
+        }),
+    );
+    let environment = crate::reducibility::register(
+        &environment,
+        &name("value"),
+        crate::reducibility::Reducibility::Reducible,
+    )
+    .unwrap();
+    let mut context = Context::new(&environment, budget());
+    // The precondition: the ground normalization does unfold this symbol.
+    assert_ne!(
+        normalize(&mut context, &constant("value")).unwrap(),
+        constant("value")
+    );
+    let theorem = Theorem {
+        evidence: Typed {
+            value: constant("value"),
+            type_: arrow(constant("Nat"), constant("Nat")),
+        },
+        level_params: Vec::new(),
+        parameters: Vec::new(),
+        patterns: vec![vec![constant("value")]],
+        captured: true,
+        symbols: vec![name("value")],
+    };
+    let answers = Quantifiers::default()
+        .match_term(
+            &mut context,
+            &Equalities::default(),
+            &theorem,
+            (&constant("value"), &constant("value")),
+            Substitution {
+                terms: Vec::new(),
+                levels: Vec::new(),
+            },
+            0,
+        )
+        .unwrap();
+    assert_eq!(answers.len(), 1);
 }

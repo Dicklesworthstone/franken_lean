@@ -4,8 +4,21 @@
 
 use super::*;
 
-const LOGICAL_ROOTS: &[&str] = &["Init.Grind.Tactics", "Init.Classical"];
-const PATTERN_HEADER: &str = "prelude\nimport Init.Grind.Tactics\nimport Init.Classical\n";
+// The pinned grind elaborates against its support closure: with only the tactic and
+// `Classical` imported it stops at `Unknown constant Lean.Grind.ToInt`, and without
+// `Init.Grind.Lemmas` at `Lean.Grind.imp_eq_of_eq_true_left`. The program imports the closure the
+// other grind suites use (`ROOTS`), plus `Classical`.
+const LOGICAL_ROOTS: &[&str] = &[
+    "Init.Grind.Tactics",
+    "Init.Grind.Lemmas",
+    "Init.Grind.ToInt",
+    "Init.Grind.Norm",
+    "Init.Grind.Cases",
+    "Init.Data.Int.OfNat",
+    "Init.Data.Ord.Basic",
+    "Init.Classical",
+];
+const PATTERN_HEADER: &str = "prelude\nimport Init.Grind.Tactics\nimport Init.Grind.Lemmas\nimport Init.Grind.ToInt\nimport Init.Grind.Norm\nimport Init.Grind.Cases\nimport Init.Data.Int.OfNat\nimport Init.Data.Ord.Basic\nimport Init.Classical\n";
 
 const ACCEPT: &[(&str, &str)] = &[
     (
@@ -64,6 +77,13 @@ const ACCEPT: &[(&str, &str)] = &[
         "repeated_pattern_variable_respects_equality",
         "opaque R : Nat → Nat → Prop := fun _ _ => True\nopaque P : Nat → Prop := fun _ => True\naxiom diagonal (x : Nat) : R x x → P x\ngrind_pattern diagonal => R x x\nexample (a b : Nat) (hab : a = b) (hr : R a b) : P b := by grind",
     ),
+    // An unmodified name takes the pin's `.infer` route, which infers the minimal
+    // indexable trigger `f x` (`trace.grind.ematch`: "activated `inverse`, [f #0]"),
+    // not the registered pattern and not the larger default `g (f x)`.
+    (
+        "ordinary_selection_infers_minimal_patterns",
+        "opaque f : Nat → Nat := fun x => x\nopaque g : Nat → Nat := fun x => x\naxiom inverse (x : Nat) : g (f x) = x\ngrind_pattern inverse => f x\nexample (a b c : Nat) (hb : f b = a) (hc : f c = a) : b = c := by grind only [inverse]",
+    ),
 ];
 
 const REFUSE: &[(&str, &str)] = &[
@@ -74,10 +94,6 @@ const REFUSE: &[(&str, &str)] = &[
     (
         "only_excludes_registered_patterns",
         "opaque f : Nat → Nat := fun x => x\nopaque g : Nat → Nat := fun x => x\naxiom inverse (x : Nat) : g (f x) = x\ngrind_pattern inverse => f x\nexample (a b c : Nat) (hb : f b = a) (hc : f c = a) : b = c := by grind only",
-    ),
-    (
-        "ordinary_selection_infers_patterns",
-        "opaque f : Nat → Nat := fun x => x\nopaque g : Nat → Nat := fun x => x\naxiom inverse (x : Nat) : g (f x) = x\ngrind_pattern inverse => f x\nexample (a b c : Nat) (hb : f b = a) (hc : f c = a) : b = c := by grind only [inverse]",
     ),
     (
         "usr_requires_only",
@@ -102,6 +118,12 @@ const REFUSE: &[(&str, &str)] = &[
     (
         "repeated_pattern_variable_cannot_match_distinct_arguments",
         "opaque R : Nat → Nat → Prop := fun _ _ => True\nopaque P : Nat → Prop := fun _ => True\naxiom diagonal (x : Nat) : R x x → P x\ngrind_pattern diagonal => R x x\nexample (a b : Nat) (hr : R a b) : P a := by grind",
+    ),
+    // The same theorem as a term parameter keeps the default trigger `g (f x)`
+    // ("activated `(inverse)`, [g (f #0)]"), which no hypothesis instantiates.
+    (
+        "term_selection_infers_default_patterns",
+        "opaque f : Nat → Nat := fun x => x\nopaque g : Nat → Nat := fun x => x\naxiom inverse (x : Nat) : g (f x) = x\ngrind_pattern inverse => f x\nexample (a b c : Nat) (hb : f b = a) (hc : f c = a) : b = c := by grind only [(inverse)]",
     ),
 ];
 

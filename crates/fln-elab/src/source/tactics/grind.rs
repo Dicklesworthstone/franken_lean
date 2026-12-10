@@ -1230,12 +1230,17 @@ impl Context {
                 }
                 let (evidence, level_params) = self.grind_lemma(parameter)?;
                 if matches!(evidence.type_.node(), ExprNode::ForallE { .. }) {
-                    if !state.quantifiers.register(
-                        self,
-                        &evidence,
-                        &level_params,
-                        modifier.unwrap_or(PatternKind::Default),
-                    )? {
+                    // An unmodified global name takes the pin's `.infer` route, which
+                    // prefers minimal indexable triggers; a term parameter does not.
+                    let kind = modifier.unwrap_or(if matches!(parameter, Syntax::Ident { .. }) {
+                        PatternKind::Parameter
+                    } else {
+                        PatternKind::Default
+                    });
+                    if !state
+                        .quantifiers
+                        .register(self, &evidence, &level_params, kind)?
+                    {
                         return Err(unsupported());
                     }
                 } else {
