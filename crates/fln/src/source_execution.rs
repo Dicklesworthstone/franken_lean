@@ -347,13 +347,18 @@ pub(super) fn verify_declarations(
 pub(super) struct NativeCaptureBuffer {
     pub(super) text: String,
     pub(super) used_bytes: usize,
+    pub(super) follows_output: bool,
 }
 
 impl NativeCaptureBuffer {
-    pub(super) fn new(used_bytes: usize) -> std::sync::Arc<std::sync::Mutex<Self>> {
+    pub(super) fn new(
+        used_bytes: usize,
+        follows_output: bool,
+    ) -> std::sync::Arc<std::sync::Mutex<Self>> {
         std::sync::Arc::new(std::sync::Mutex::new(Self {
             text: String::new(),
             used_bytes,
+            follows_output,
         }))
     }
 }
@@ -443,6 +448,9 @@ impl fln_elab::native::NativeEvaluator for CommandEvaluator {
             Ok(Outcome::Complete(execution)) => execution,
             Ok(Outcome::Inconclusive(reason)) => return NativeEvaluation::Inconclusive(reason),
             Ok(Outcome::InternalFault(fault)) => return NativeEvaluation::InternalFault(fault),
+            Err(EngineExecutionError::Ingress(IngressError::NoncomputableDependency { name })) => {
+                return NativeEvaluation::NoncomputableDependency(name);
+            }
             // This engine's compiler covers a subset of the pin's: a refusal here is its own
             // limit, never the pin's `addAndCompile` error.
             Err(error) if source_check::classify(&error).0 == "internal-fault" => {

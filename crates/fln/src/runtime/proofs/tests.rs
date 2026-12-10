@@ -130,9 +130,8 @@ fn dead_source_initializers_still_validate_noncomputable_dependencies() {
         let mut preparation = Preparation::new(&engine.environment, IngressLimits::default());
         assert!(matches!(
             preparation.erase_proofs(&source, None),
-            Err(IngressError::UnsupportedNode {
-                kind: "noncomputable runtime dependency"
-            })
+            Err(IngressError::NoncomputableDependency { name: dependency })
+                if dependency == name("unavailableValue")
         ));
         assert!(preparation.lambdas.is_empty());
     }

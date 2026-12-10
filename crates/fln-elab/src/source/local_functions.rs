@@ -63,6 +63,12 @@ pub(super) struct Build<'a> {
     pub omitted: Option<recursion::OmittedResult>,
 }
 
+impl Build<'_> {
+    pub(super) fn parameters(&self) -> &[LocalDecl] {
+        &self.parameters
+    }
+}
+
 /// Like tactic choices, structural candidates live on the driver's flat stack.
 /// Restoring a candidate restores semantic state, never spent work. The first
 /// candidate is an ordinary (possibly nonrecursive) local function; only an
@@ -73,6 +79,7 @@ pub(super) struct Checkpoint<'a> {
     candidates: Vec<Candidate>,
     next: usize,
     generalized_parameters: HashSet<usize>,
+    source_body_complete: bool,
     pub tasks: usize,
     pub values: usize,
 }
@@ -140,6 +147,7 @@ impl<'a> Checkpoint<'a> {
                 candidates,
                 next: 0,
                 generalized_parameters: HashSet::new(),
+                source_body_complete: false,
                 tasks,
                 values,
             });
@@ -195,6 +203,7 @@ impl<'a> Checkpoint<'a> {
             candidates,
             next: 0,
             generalized_parameters: HashSet::new(),
+            source_body_complete: false,
             tasks,
             values,
         })
@@ -220,6 +229,22 @@ impl<'a> Checkpoint<'a> {
         *context = (*self.context).clone();
         context.txn.budget.heartbeats_consumed = spent;
     }
+
+    pub fn complete_source_body(&mut self) {
+        self.source_body_complete |= self.next == 1;
+    }
+
+    /// The pin elaborates the local body's tactics before checking its recursion.
+    /// An internal candidate replay can open a different telescope for that same
+    /// body after the source pass has already recorded its raw observations.
+    pub fn start_trace_replay(&self, context: &mut Context) {
+        context.trace_local_function_replay |= self.source_body_complete;
+    }
+
+    pub fn end_trace_replay(&self, context: &mut Context) {
+        context.trace_local_function_replay = self.context.trace_local_function_replay;
+    }
+
     pub fn retry(&mut self, problem: &NatDefinitionElabError) -> bool {
         if let NatDefinitionElabError::Inference(SourceInferenceError::Recursion(
             recursion::RecursionError::GeneralizeParameter { owner, position },
@@ -661,6 +686,7 @@ impl Context {
         let ExprNode::FVar { id } = marker.value.node() else {
             return Err(failure(SourceInferenceError::Scope));
         };
+        self.remember_trace_auxiliary(id);
         build.marker = Some(id.clone());
         if build.partial && build.checkpoint.is_some() {
             self.register_partial_local(
@@ -746,6 +772,11 @@ impl Context {
         for local in parameters.iter().rev() {
             self.tick()?;
             let domain = self.instantiate(&local.type_)?;
+            let value_domain = if build.binding.recursive {
+                domain.clone()
+            } else {
+                operators::cleanup_annotations(domain.clone())
+            };
             value.value = value
                 .value
                 .abstract_fvar(&local.id, 0)
@@ -756,7 +787,7 @@ impl Context {
                 .map_err(|_| failure(SourceInferenceError::Scope))?;
             value.value = Expr::lam(
                 local.user_name.clone(),
-                domain.clone(),
+                value_domain,
                 value.value,
                 local.binder_info,
             );

@@ -1811,6 +1811,7 @@ impl Context {
             self.tick()?;
             target = self.whnf(&target)?;
             let ExprNode::ForallE {
+                binder_name,
                 binder_type,
                 binder_info,
                 body,
@@ -1829,6 +1830,11 @@ impl Context {
                 Name::anonymous()
             };
             let id = FVarId(self.fresh_name()?);
+            if branch.fields.is_some() && name.is_anonymous() {
+                // A constructor wildcard has the field's inaccessible name
+                // in the goal display. Keep the actual local unnameable.
+                self.trace_hygienic_name(&id, binder_name);
+            }
             if recursive_field {
                 recursive_fields.push(id.clone());
             }

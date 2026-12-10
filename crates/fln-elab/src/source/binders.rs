@@ -586,7 +586,9 @@ impl Context {
                     ..
                 }) => (
                     Some(binder_name.clone()),
-                    Some(binder_type.clone()),
+                    // A written lambda receives the expected domain after the
+                    // pin's `FunBinders.propagateExpectedType` annotation cleanup.
+                    Some(operators::cleanup_annotations(binder_type.clone())),
                     Some(body.clone()),
                 ),
                 _ => (None, None, None),
@@ -668,6 +670,7 @@ impl Context {
         state: &Telescope<'_>,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
         if state.lambda {
+            self.remember_trace_body_binders(&state.locals);
             if state.expected_body.is_none()
                 && self.predefinition.is_some()
                 && let Some(expected) = &state.expected

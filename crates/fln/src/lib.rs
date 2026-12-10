@@ -2871,15 +2871,15 @@ impl Engine {
         command_index: usize,
         scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<SourceCheck>, EngineExecutionError> {
+        use fln_elab::source::ElaboratedCheck;
+
         let mut scope = scope.clone();
         if scope.source_site.is_none() {
             scope.source_site = Some(source_check::source_site(&parsed.reconstruct_original())?);
         }
         let scope = &scope;
         let name = fresh_generated_command_name(self.environment(), command_index)?;
-        // The ordered auxiliary candidates selected while elaborating an example.
-        let mut auxiliary_declarations = Vec::new();
-        let declaration = source_records::elaboration_outcome(match parsed.kind() {
+        let elaborated = source_records::elaboration_outcome(match parsed.kind() {
             SourceCommandKind::Example => {
                 fln_elab::source::scope::elaborate_example_with_auxiliaries(
                     parsed.syntax(),
@@ -2888,15 +2888,14 @@ impl Engine {
                     limits.kernel,
                     scope,
                 )
-                .map(|(declaration, axioms)| {
-                    auxiliary_declarations = axioms;
-                    (declaration, Vec::new())
+                .map(|(declaration, auxiliary_declarations)| ElaboratedCheck {
+                    declaration,
+                    auxiliary_declarations,
+                    section_variables: Vec::new(),
                 })
             }
-            SourceCommandKind::Check
-                if scope != &fln_elab::source::scope::SourceScope::default() =>
-            {
-                fln_elab::elaborate_check_in_scope_with_budget(
+            SourceCommandKind::Check => {
+                fln_elab::elaborate_check_with_auxiliaries_in_scope_with_budget(
                     parsed.syntax(),
                     name,
                     self.environment(),
@@ -2904,16 +2903,13 @@ impl Engine {
                     scope,
                 )
             }
-            SourceCommandKind::Check => fln_elab::elaborate_check_in_with_budget(
-                parsed.syntax(),
-                name,
-                self.environment(),
-                limits.kernel,
-            )
-            .map(|declaration| (declaration, Vec::new())),
             _ => return Err(EngineExecutionError::StandaloneCheckRequired),
         })?;
-        let (declaration, section_variables) = match declaration {
+        let ElaboratedCheck {
+            declaration,
+            section_variables,
+            auxiliary_declarations,
+        } = match elaborated {
             Outcome::Complete(declaration) => declaration,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
@@ -2926,8 +2922,7 @@ impl Engine {
                 });
             }
         };
-        // Each auxiliary crosses both checkers before the example citing it.
-        // This entire scratch successor is discarded when the query completes.
+        // Admit the auxiliaries before the scratch owner that cites them.
         let environment_root = self.logical_root(options);
         let scratch = if auxiliary_declarations.is_empty() {
             None
@@ -2941,6 +2936,13 @@ impl Engine {
         // The check keeps the scope it was elaborated in, without the command's evaluator.
         let mut scope = scope.clone();
         scope.native = None;
+        let rendering_environment = if parsed.kind() == SourceCommandKind::Check {
+            scratch
+                .as_ref()
+                .map(|engine| Box::new(engine.environment().clone()))
+        } else {
+            None
+        };
         Ok(
             match scratch.as_ref().unwrap_or(self).admit_declaration(
                 declaration,
@@ -2960,6 +2962,7 @@ impl Engine {
                     scope,
                     section_variables,
                     notations: Default::default(),
+                    rendering_environment,
                 }),
                 Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
                 Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
@@ -3180,6 +3183,7 @@ impl Engine {
         let mut guards: Vec<SourceGuard> = Vec::new();
         // Errors of guarded commands whose `#guard_msgs` checks errors, in command order.
         let mut guarded_errors: Vec<SourceWarning> = Vec::new();
+        let mut recovered_instance_commands = BTreeSet::new();
         let mut trace_messages = Vec::new();
         let mut trace_bytes = 0usize;
         // Where each declaration command would warn, and whether `warn.sorry` is on for it. A
@@ -4204,10 +4208,14 @@ impl Engine {
                     // world, including implementations behind public headers.
                     // Logical elaboration still uses the selected public/private
                     // scopes, and its resulting auxiliaries pass both checkers.
-                    let native_capture =
-                        (presentation == EvaluationPresentation::Lean && isolate_stderr).then(
-                            || source_execution::NativeCaptureBuffer::new(evaluation_output_bytes),
-                        );
+                    let native_capture = (presentation == EvaluationPresentation::Lean
+                        && isolate_stderr)
+                        .then(|| {
+                            source_execution::NativeCaptureBuffer::new(
+                                evaluation_output_bytes,
+                                false,
+                            )
+                        });
                     let is_theorem = grammar.enter(|| match expanded.as_ref() {
                         Some(ProgramCommandSyntax::Single(parsed)) => {
                             fln_elab::source::is_theorem(parsed.syntax())
@@ -4538,13 +4546,13 @@ impl Engine {
                         _ => {}
                     }
                 }
-                let guarded_decision_theorem = guarded_error
+                let guarded_recovery_definition = guarded_error
                     && scope.private_module.is_none()
                     && !scope.noncomputable_section
-                    && fln_elab::source::is_direct_decision_theorem(parsed.syntax());
+                    && fln_elab::source::is_guarded_recovery_definition(parsed.syntax());
                 if guarded_error
                     && guarded_compile_error.is_none()
-                    && !guarded_decision_theorem
+                    && !guarded_recovery_definition
                     && !(matches!(
                         parsed.kind(),
                         SourceCommandKind::Check | SourceCommandKind::Example
@@ -4647,11 +4655,13 @@ impl Engine {
                             at: Some(original_offset),
                         });
                     }
-                    let native_capture = (is_example
-                        && presentation == EvaluationPresentation::Lean
+                    let native_capture = (presentation == EvaluationPresentation::Lean
                         && isolate_stderr)
                         .then(|| {
-                            source_execution::NativeCaptureBuffer::new(evaluation_output_bytes)
+                            source_execution::NativeCaptureBuffer::new(
+                                evaluation_output_bytes,
+                                !is_example,
+                            )
                         });
                     let observed = if is_example
                         && fln_elab::source::trace::contains_trace(parsed.syntax())
@@ -4664,13 +4674,9 @@ impl Engine {
                             &scope,
                         )
                     } else {
-                        // An example's check admits the axioms `native_decide` adds into its
-                        // scratch successor, so the command's engine is its evaluator.
-                        let scope = if is_example {
-                            native_scope(&scope, &engine, options, limits, native_capture.clone())
-                        } else {
-                            scope.clone()
-                        };
+                        // Both commands admit native decision axioms into their scratch successor.
+                        let scope =
+                            native_scope(&scope, &engine, options, limits, native_capture.clone());
                         engine
                             .check_parsed_source_command_in_scope(
                                 parsed,
@@ -5022,12 +5028,13 @@ impl Engine {
                                 .then(|| {
                                     source_execution::NativeCaptureBuffer::new(
                                         evaluation_output_bytes,
+                                        false,
                                     )
                                 });
                             native_capture = capture.clone();
                             let scope = native_scope(&scope, &engine, options, limits, capture);
-                            if guarded_decision_theorem {
-                                fln_elab::source::elaborate_guarded_decision_theorem(
+                            if guarded_recovery_definition {
+                                fln_elab::source::elaborate_guarded_recovery_definition(
                                     parsed.syntax(),
                                     engine.environment(),
                                     limits.kernel,
@@ -5057,16 +5064,16 @@ impl Engine {
                     .map(|outcome| outcome.map_complete(|declaration| (declaration, None, None)))
                 }
                 .map_err(|error| {
-                    let error = if guarded_decision_theorem && source_check::classify(&error).2 == 1
-                    {
-                        // The scoped recovery handles a single typed false decision.
-                        // Header and auxiliary-name failures still lack pin recovery.
-                        EngineExecutionError::NotImplemented {
-                            feature: "`#guard_msgs` expecting an error or warning message",
-                        }
-                    } else {
-                        error
-                    };
+                    let error =
+                        if guarded_recovery_definition && source_check::classify(&error).2 == 1 {
+                            // A different elaboration error cannot stand in for the
+                            // diagnostic that the guarded body recovered.
+                            EngineExecutionError::NotImplemented {
+                                feature: "`#guard_msgs` expecting an error or warning message",
+                            }
+                        } else {
+                            error
+                        };
                     batch_command_error(
                         command_index,
                         original_offset,
@@ -5082,14 +5089,28 @@ impl Engine {
                     Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                 };
                 if let Some(error) = guarded_body_error {
+                    if matches!(
+                        &error,
+                        fln_elab::NatDefinitionElabError::Inference(
+                            fln_elab::source::SourceInferenceError::InstanceSynthesisRequired(_)
+                        )
+                    ) {
+                        recovered_instance_commands.insert(command_index);
+                    }
                     let error =
                         EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(error));
+                    let mut diagnostic_scope = scope.clone();
+                    if let Some(name) = source_records::declared_name(&elaborated.declaration) {
+                        // The body elaborates in the namespace of its qualified declaration.
+                        diagnostic_scope.namespace =
+                            scope.user_name(name).erase_macro_scopes().parent();
+                    }
                     let message = guarded_elaboration_error(
                         guards.last(),
                         command_index,
                         &error,
                         engine.environment(),
-                        &scope,
+                        &diagnostic_scope,
                         Some(&grammar.notations()),
                     )
                     .ok_or_else(|| EngineExecutionError::BatchCommand {
@@ -5904,6 +5925,14 @@ impl Engine {
             // `sorry` warning (reported with the kernel's check) and its linters.
             // Deprecation warnings are logged while a command elaborates, ahead of its attributes'.
             let mut warnings: Vec<SourceWarning> = deprecations;
+            // A recovered dictionary diagnostic is logged by term elaboration,
+            // before the enclosing class declaration's reducibility warning.
+            warnings.extend(
+                guarded_errors
+                    .iter()
+                    .filter(|warning| recovered_instance_commands.contains(&warning.command_index))
+                    .cloned(),
+            );
             if pin_world {
                 warnings.extend(instance_attribute_warnings);
                 warnings.extend(declaration_reducibility_warnings(
@@ -6197,7 +6226,11 @@ impl Engine {
                 warnings.sort_by_key(|warning| warning.command_index);
             }
             // A guarded command's error follows its traces and precedes later commands' warnings.
-            warnings.extend(guarded_errors);
+            warnings.extend(
+                guarded_errors.into_iter().filter(|warning| {
+                    !recovered_instance_commands.contains(&warning.command_index)
+                }),
+            );
             warnings.sort_by_key(|warning| warning.command_index);
             // The last command, so the order by command stays.
             warnings.extend(exit_warning);
@@ -8904,10 +8937,10 @@ pub struct DefinitionExecution {
 
 /// One bounded `#check` query or anonymous example validated by both checker seats.
 ///
-/// The generated declaration is admitted only into a scratch successor. That
-/// successor is deliberately not retained here: a check query observes the
-/// current environment and cannot publish a source-visible or generated row.
-/// Its body is never compiled or executed.
+/// The generated declaration is admitted only into a scratch successor.
+/// Checked prerequisites can be retained privately for printing the query.
+/// The command stream keeps the queried environment. Tactics can run their own bounded native
+/// decisions during elaboration, but the query body itself is never compiled or executed.
 #[derive(Debug)]
 pub struct SourceCheck {
     /// The canonical parsed check command and its source-covered term.
@@ -8930,6 +8963,7 @@ pub struct SourceCheck {
     /// The notations active at the command: the pin's delaborator prints an application of a
     /// notation's constant through the notation.
     pub notations: fln_parse::extensions::Notations,
+    rendering_environment: Option<Box<Environment>>,
 }
 
 /// One completed definition-only source prefix followed by a terminal check.
@@ -9093,8 +9127,11 @@ impl<'a> SourceCommandObservation<'a> {
     }
 
     pub fn printer_for(&self, checked: &'a SourceCheck) -> pretty::Printer<'a> {
-        pretty::Printer::in_scope(self.engine.environment(), &checked.scope)
-            .with_notations(&checked.notations)
+        let environment = checked
+            .rendering_environment
+            .as_deref()
+            .unwrap_or_else(|| self.engine.environment());
+        pretty::Printer::in_scope(environment, &checked.scope).with_notations(&checked.notations)
     }
 
     pub fn constant_type(&self, name: &Name) -> Option<&'a Expr> {
@@ -9293,6 +9330,7 @@ fn guarded_elaboration_error(
                 Inference(Tactic(TacticError::NativeDecideFalse {
                     tactic,
                     proposition,
+                    ..
                 })) => (tactic.to_display_string(), "evaluated", proposition),
                 Inference(Tactic(TacticError::KernelDecideFalse { proposition, .. })) => {
                     ("decide".to_owned(), "proved", proposition)
@@ -9390,12 +9428,34 @@ pub(crate) fn attach_lean_elaboration_diagnostics_with_notations(
                     fln_elab::source::TacticError::KernelDecideFalse {
                         proposition,
                         lean_message,
+                        ..
                     },
                 ),
             ),
         )) if lean_message.is_none() => {
             *lean_message =
                 decision_false_message(env, scope, notations, "decide", "proved", proposition);
+        }
+        EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
+            fln_elab::NatDefinitionElabError::Inference(
+                fln_elab::source::SourceInferenceError::Tactic(
+                    fln_elab::source::TacticError::NativeDecideFalse {
+                        tactic,
+                        proposition,
+                        lean_message,
+                        ..
+                    },
+                ),
+            ),
+        )) if lean_message.is_none() => {
+            *lean_message = decision_false_message(
+                env,
+                scope,
+                notations,
+                &tactic.to_display_string(),
+                "evaluated",
+                proposition,
+            );
         }
         _ => {}
     }
@@ -9554,14 +9614,18 @@ fn flush_native_capture(
     let Some(capture) = capture else {
         return Ok(());
     };
-    let (used_bytes, text) = {
+    let (used_bytes, text, follows_output) = {
         let mut guard =
             capture
                 .lock()
                 .map_err(|_| EngineExecutionError::UnexpectedPublication {
                     detail: "native capture buffer mutex poisoned",
                 })?;
-        (guard.used_bytes, std::mem::take(&mut guard.text))
+        (
+            guard.used_bytes,
+            std::mem::take(&mut guard.text),
+            guard.follows_output,
+        )
     };
     *evaluation_output_bytes = used_bytes;
     source_records::traces::append_captured_info(
@@ -9571,6 +9635,7 @@ fn flush_native_capture(
         command_index,
         offset,
         bypass_guard,
+        follows_output,
     )
 }
 
@@ -10507,7 +10572,8 @@ impl EngineExecutionError {
             Self::Frontend(NatDefinitionFrontendError::Elaborate(
                 fln_elab::NatDefinitionElabError::Inference(
                     fln_elab::source::SourceInferenceError::Tactic(
-                        fln_elab::source::TacticError::KernelDecideFalse { lean_message, .. },
+                        fln_elab::source::TacticError::KernelDecideFalse { lean_message, .. }
+                        | fln_elab::source::TacticError::NativeDecideFalse { lean_message, .. },
                     ),
                 ),
             )) => lean_message.as_deref().map(|message| ("error", message)),

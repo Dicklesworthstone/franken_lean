@@ -139,9 +139,7 @@ fn executable_factory_selection_rechecks_noncomputable_metadata_cache_entries() 
     );
     assert!(matches!(
         preparation.scoped_instance_factory_value(&input),
-        Err(IngressError::UnsupportedNode {
-            kind: "noncomputable runtime dependency"
-        })
+        Err(IngressError::NoncomputableDependency { name: dependency }) if dependency == name("hidden")
     ));
     assert_eq!(
         preparation

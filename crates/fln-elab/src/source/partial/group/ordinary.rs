@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 /// are cached; candidate contexts and their proof assignments are discarded.
 struct MutualMeasureCandidate {
     measures: Vec<Expr>,
+    function: Option<usize>,
     after_complex: bool,
     plan: Option<std::sync::Arc<recursion::WellFoundedPlan>>,
     measure_sum: Option<Expr>,
@@ -23,10 +24,22 @@ impl MutualMeasureCandidate {
         let calls = vec![BTreeMap::new(); measures.len()];
         Self {
             measures,
+            function: None,
             after_complex,
             plan: None,
             measure_sum: None,
             calls,
+        }
+    }
+
+    fn function(index: usize, members: usize) -> Self {
+        Self {
+            measures: Vec::new(),
+            function: Some(index),
+            after_complex: true,
+            plan: None,
+            measure_sum: None,
+            calls: vec![BTreeMap::new(); members],
         }
     }
 }
@@ -1060,6 +1073,12 @@ fn mutual_well_founded(
             combination.iter().any(|index| index != &combination[0]),
         ));
     }
+    if inferred {
+        for position in 0..component.len() {
+            meter.tick()?;
+            candidates.push(MutualMeasureCandidate::function(position, component.len()));
+        }
+    }
     let make_plan = |meter: &mut Context, measures: &[Expr]| {
         let mut planner = fork_scoped_with_caches(meter, environment, kernel, scope)?;
         let planned = planner.mutual_well_founded_plan(
@@ -1113,14 +1132,10 @@ fn mutual_well_founded(
                 chosen = Some(slot);
                 break;
             }
-            if candidate.measure_sum.is_none() {
+            if candidate.function.is_none() && candidate.measure_sum.is_none() {
                 candidate.measure_sum = Some(make_measure(meter, &candidate.measures)?);
             }
-            let measure_sum = candidate
-                .measure_sum
-                .as_ref()
-                .expect("prepared candidate measure")
-                .clone();
+            let measure_sum = candidate.measure_sum.clone();
             let mut disqualified = false;
             for (position, &index) in component.iter().enumerate() {
                 let needed_calls = if disqualified {
@@ -1194,19 +1209,25 @@ fn mutual_well_founded(
                     continue;
                 }
                 let (ctx, snapshot) = captured[position].as_mut().expect("captured member probe");
-                ctx.txn.budget = meter.txn.budget.clone();
-                ctx.txn.nat_sub_model_cache = meter.txn.nat_sub_model_cache.clone();
-                ctx.registry_cache = meter.registry_cache.clone();
-                ctx.txn.registry_cache = meter.registry_cache.clone();
-                ctx.alias_cache = meter.alias_cache.clone();
-                ctx.protected_cache = meter.protected_cache.clone();
-                ctx.auxiliary_cache = meter.auxiliary_cache.clone();
-                ctx.deprecation_cache = meter.deprecation_cache.clone();
-                ctx.simp_key_cache = meter.simp_key_cache.clone();
-                let probed = ctx.probe_mutual_calls(snapshot, &measure_sum, &missing);
-                absorb_child_caches(meter, ctx);
+                let probed = if let Some(function) = candidate.function {
+                    meter.probe_mutual_function_order(snapshot, position, function, &missing)?
+                } else {
+                    ctx.txn.budget = meter.txn.budget.clone();
+                    ctx.txn.nat_sub_model_cache = meter.txn.nat_sub_model_cache.clone();
+                    ctx.registry_cache = meter.registry_cache.clone();
+                    ctx.txn.registry_cache = meter.registry_cache.clone();
+                    ctx.alias_cache = meter.alias_cache.clone();
+                    ctx.protected_cache = meter.protected_cache.clone();
+                    ctx.auxiliary_cache = meter.auxiliary_cache.clone();
+                    ctx.deprecation_cache = meter.deprecation_cache.clone();
+                    ctx.simp_key_cache = meter.simp_key_cache.clone();
+                    let measure = measure_sum.as_ref().expect("prepared argument measure");
+                    let result = ctx.probe_mutual_calls(snapshot, measure, &missing);
+                    absorb_child_caches(meter, ctx);
+                    result?
+                };
                 let total = counts[position].expect("captured total");
-                for (call, relation) in probed? {
+                for (call, relation) in probed {
                     meter.tick()?;
                     disqualified |= relation == recursion::MutualMeasureRelation::Unknown;
                     if call >= total
@@ -1258,6 +1279,16 @@ fn mutual_well_founded(
                 .as_ref()
                 .expect("selected plan")
                 .clone();
+        }
+        if let Some(function) = candidates[slot].function {
+            let mut planner = fork_scoped_with_caches(meter, environment, kernel, scope)?;
+            planner.level_params = levels.clone();
+            planner.explicit_levels = levels.len();
+            for (position, (type_, &arity)) in types.iter().zip(&arities).enumerate() {
+                let measure = planner.mutual_function_measure(type_, arity, position == function);
+                absorb_child_caches(meter, &planner);
+                candidates[slot].measures.push(measure?);
+            }
         }
         order.push(slot);
         for (position, calls) in remaining.iter_mut().enumerate() {

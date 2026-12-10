@@ -299,7 +299,7 @@ struct Analysis {
 
 /// `Expr.cleanupAnnotations`: metadata and `optParam`/`autoParam`/
 /// `outParam`/`semiOutParam` wrappers do not change a leaf's type.
-fn cleanup_annotations(mut e: Expr) -> Expr {
+pub(super) fn cleanup_annotations(mut e: Expr) -> Expr {
     loop {
         if let ExprNode::MData { expr, .. } = e.node() {
             e = expr.clone();

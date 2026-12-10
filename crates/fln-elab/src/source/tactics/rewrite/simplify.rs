@@ -69,7 +69,7 @@ pub(in crate::source) enum SimpRule<'a> {
     Conditional {
         depth: usize,
     },
-    /// The default `Nat` simplification procedures the call runs (`simproc.rs`), after every
+    /// The default numeral simplification procedures the call runs (`simproc.rs`), after every
     /// theorem and before `+arith`'s normalization: the pin's `userPostSimprocs` follows
     /// `rewritePost` and precedes `simpArith` (`Rewrite.lean:542-546`).
     Simprocs(NatSimprocs),

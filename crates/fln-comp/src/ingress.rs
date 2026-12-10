@@ -145,6 +145,10 @@ pub enum IngressError {
     UnsupportedNode {
         kind: &'static str,
     },
+    /// Runtime preparation reached a dependency declared noncomputable.
+    NoncomputableDependency {
+        name: Name,
+    },
     /// A constant no runtime catalog binds. The name is carried so a refusal says which
     /// constant it is; `name_hash` is its observable `Name.hash`.
     UnknownConstant {
@@ -495,6 +499,11 @@ impl fmt::Display for IngressError {
                     "core Expr node {kind} is outside the executable subset"
                 )
             }
+            Self::NoncomputableDependency { name } => write!(
+                formatter,
+                "noncomputable runtime dependency `{}`",
+                name.to_display_string()
+            ),
             Self::UnknownConstant { name, name_hash } => write!(
                 formatter,
                 "core Expr constant `{}` (observable name hash {name_hash}) is not in the runtime catalogs",

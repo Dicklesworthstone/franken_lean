@@ -14,7 +14,10 @@
 
 use std::sync::Arc;
 
-use fln_core::outcome::{Inconclusive, InternalFault};
+use fln_core::{
+    name::Name,
+    outcome::{Inconclusive, InternalFault},
+};
 use fln_env::constants::DefinitionVal;
 
 /// What running one closed `Bool` definition produced.
@@ -22,6 +25,8 @@ use fln_env::constants::DefinitionVal;
 pub enum NativeEvaluation {
     /// The definition ran to completion and returned this Boolean.
     Value(bool),
+    /// The compiler reached a dependency declared noncomputable.
+    NoncomputableDependency(Name),
     /// This engine's compiler or VM does not implement something the evaluation needs,
     /// or the run took a path whose pin behaviour this engine does not reproduce (a
     /// `panic!`, which the pin reports and then continues past with the default value).

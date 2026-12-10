@@ -161,11 +161,19 @@ pub fn term_in_locals_with_notations(
     term: &Expr,
     notations: Option<&fln_parse::extensions::Notations>,
 ) -> Result<String, Unsupported> {
-    let names = shown_names(locals)?;
     let mut printer = Printer::in_scope(env, scope);
     if let Some(notations) = notations {
         printer = printer.with_notations(notations);
     }
+    let fallback;
+    let (locals, names) = match shown_names(locals) {
+        Ok(names) => (locals, names),
+        Err(_) => {
+            let (needed, names) = message_locals(&mut printer, locals, term)?;
+            fallback = needed;
+            (fallback.as_slice(), names)
+        }
+    };
     for (index, local) in locals.iter().enumerate() {
         printer.tick()?;
         let type_ = close(&local.type_, &locals[..index])?;
@@ -182,6 +190,63 @@ pub fn term_in_locals_with_notations(
             },
         )
         .map_err(|_| Unsupported("message term rendering resource limit"))
+}
+
+/// An inline diagnostic needs only its free variables and their types. Keep
+/// name disambiguation from the visible context, including unused names.
+fn message_locals(
+    printer: &mut Printer<'_>,
+    locals: &[LocalDecl],
+    term: &Expr,
+) -> Result<(Vec<LocalDecl>, Vec<String>), Unsupported> {
+    let indexed: std::collections::HashMap<_, _> =
+        locals.iter().map(|local| (&local.id, local)).collect();
+    let mut required = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![term];
+    while let Some(expr) = pending.pop() {
+        printer.tick()?;
+        if !expr.has_fvar() || !seen.insert(expr.allocation_identity()) {
+            continue;
+        }
+        match expr.node() {
+            ExprNode::FVar { id } if required.insert(id) => {
+                let local = indexed
+                    .get(id)
+                    .ok_or(Unsupported("unknown free variable in message"))?;
+                pending.push(&local.type_);
+            }
+            ExprNode::App { f, a } => pending.extend([f, a]),
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => pending.extend([binder_type, body]),
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => pending.extend([type_, value, body]),
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
+            _ => {}
+        }
+    }
+    let visible: Vec<_> = locals
+        .iter()
+        .filter(|local| local.user_name.has_macro_scopes() || accessible(&local.user_name))
+        .cloned()
+        .collect();
+    let names = shown_names(&visible)?;
+    let (needed, names): (Vec<_>, Vec<_>) = visible
+        .into_iter()
+        .zip(names)
+        .filter(|(local, _)| required.contains(&local.id))
+        .unzip();
+    if needed.len() != required.len() {
+        return Err(Unsupported(
+            "the original inaccessible goal name is unavailable",
+        ));
+    }
+    Ok((needed, names))
 }
 
 /// Render a raw trace without changing goals, definitions or metavariables.
@@ -222,6 +287,10 @@ pub fn render_with_notations(
             printer.tick()?;
             let type_ = close(&local.type_, &locals[..index])?;
             let shown = &names[index];
+            if goal.auxiliary_locals.contains(&local.id) {
+                printer.bind(shown.clone(), &type_);
+                continue;
+            }
             if local.value.is_some() || group_type.as_ref() != Some(&local.type_) {
                 if !group.is_empty() {
                     lines.push(

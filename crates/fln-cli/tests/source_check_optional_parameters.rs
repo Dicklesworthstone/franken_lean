@@ -341,6 +341,30 @@ fn implicit_and_defaulted_parameters_choose_the_pins_application_mode() {
 }
 
 #[test]
+fn defaults_are_inserted_before_inferred_application_results_are_constrained() {
+    prints_as_the_pin(
+        r#"prelude
+import Init.Core
+
+def inferredRec :=
+  let rec go (n : Nat) (x := true) := match n with
+    | 0 => 0
+    | n + 1 => by exact go n + 1
+  go 3
+
+example : inferredRec = 3 := rfl
+
+def namedDefault (n : Nat) (chooseFirst := true) : Nat := if chooseFirst then n else n + 1
+def out := namedDefault (n := 3)
+def explicitOut := @namedDefault 3
+example : out = 3 := rfl
+example : explicitOut false = 4 := rfl
+"#,
+        "",
+    );
+}
+
+#[test]
 fn constructor_structure_and_class_defaults_print_as_at_the_pin() {
     prints_as_the_pin(DATA, DATA_EXPECTED);
 }

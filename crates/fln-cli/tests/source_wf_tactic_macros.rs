@@ -114,6 +114,50 @@ decreasing_by simp_wf; decreasing_trivial_pre_omega
 "#,
         r#""#,
     ),
+    (
+        r#"ExplicitPhaseMutualEval.lean"#,
+        r#"prelude
+import Init.Tactics
+import Init.WFTactics
+import Init.Omega
+mutual
+def d2 (b : Nat) (c : Bool) : Bool :=
+  if c then
+    match b with
+    | 0 => true
+    | b' + 1 => d3 b'
+  else
+    true
+termination_by (b, 0)
+def d3 (b : Nat) : Bool := d2 b true
+termination_by (b, 1)
+end
+#check d2
+#check d3
+#eval d3 3
+"#,
+        "d2 (b : Nat) (c : Bool) : Bool\nd3 (b : Nat) : Bool\ntrue\n",
+    ),
+    (
+        r#"InferThreePhases.lean"#,
+        r#"prelude
+import Init.Tactics
+import Init.WFTactics
+import Init.Omega
+mutual
+def first (n : Nat) : Nat := second n + 1
+def second (n : Nat) : Nat := third n + 1
+def third (n : Nat) : Nat :=
+  match n with
+  | 0 => 0
+  | k + 1 => first k + 1
+end
+#eval first 3
+#eval second 3
+#eval third 3
+"#,
+        "11\n10\n9\n",
+    ),
 ];
 
 /// Each program the pin accepts, run as `name`: the pin's output, which ours must equal.
@@ -209,9 +253,19 @@ decreasing_by omega
     assert_eq!(code, 0, "{stdout}{stderr}");
     assert_eq!(stdout, "4\n4\n4\n4\n4\n4\n4\n", "{stderr}");
 
-    for (name, tactic) in [
-        ("NoSourceAssumption.lean", "assumption"),
-        ("NoSourceOmega.lean", "omega"),
+    for (name, tactic, pinned_reason, reason) in [
+        (
+            "NoSourceAssumption.lean",
+            "assumption",
+            "Tactic `assumption` failed",
+            "no local assumption matches the goal",
+        ),
+        (
+            "NoSourceOmega.lean",
+            "omega",
+            "omega could not prove the goal",
+            "omega could not prove the goal",
+        ),
     ] {
         let program = format!(
             r#"prelude
@@ -229,23 +283,47 @@ decreasing_by omega
         std::fs::write(root.join(name), program).unwrap();
         if let Some((code, stdout)) = pinned(&lib, &root, name) {
             assert_eq!(code, 1, "{name}: the pin moved: {stdout}");
+            assert!(stdout.contains(pinned_reason), "{name}: {stdout}");
         }
         let (code, stdout, stderr) = ours(&lib, &root, name);
         assert_eq!(code, 1, "{name}: {stdout}{stderr}");
-        assert!(stdout.is_empty(), "{name}: {stdout}");
+        assert!(stdout.starts_with(&format!("{name}:")), "{stdout}");
+        assert!(
+            stdout.trim_end().ends_with(&format!(": error: {reason}")),
+            "{name}: {stdout}"
+        );
+        assert!(stderr.is_empty(), "{name}: {stderr}");
     }
 }
 
 /// `(file, program, this engine's reason)`: programs the pin rejects.
-const REFUSED: &[(&str, &str, &str)] = &[(
-    r#"DecTacRefused.lean"#,
-    r#"prelude
+const REFUSED: &[(&str, &str, &str)] = &[
+    (
+        r#"DecTacRefused.lean"#,
+        r#"prelude
 import Init.WFTactics
 def bad (n : Nat) : Nat := bad (n + 1)
 decreasing_by decreasing_tactic
 "#,
-    r#"elaboration refused source: omega requires its native provider and checked Init.Omega declarations"#,
-)];
+        r#"elaboration refused source: omega requires its native provider and checked Init.Omega declarations"#,
+    ),
+    (
+        r#"NondecreasingMutualVarying.lean"#,
+        r#"prelude
+import Init.Tactics
+import Init.WFTactics
+import Init.Omega
+mutual
+def spinL (n : Nat) : Nat :=
+  match n with
+  | 0 => spinR n
+  | k + 1 => spinR k
+def spinR (n : Nat) : Nat := spinL n
+end
+"#,
+        r#"elaboration refused source: could not find a Nat parameter decreasing on every recursive call; provide termination_by or decreasing_by"#,
+    ),
+];
 
 /// A recursion the pin's `decreasing_tactic` cannot prove: refused here.
 #[test]

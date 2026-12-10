@@ -15,6 +15,8 @@ pub struct PpOptions {
     pub explicit: bool,
     /// `getPPUniverses`: a constant's universe levels, `List.map.{0, 0}`.
     pub universes: bool,
+    /// `getPPMVars`: use names rather than placeholders for metavariables.
+    pub mvars: bool,
     /// `getPPProofs`: proofs inside a term shown rather than `⋯`.
     pub proofs: bool,
     /// Whether `pp.proofs` is set at all: `delabCore` turns it on for a term that is itself a
@@ -82,6 +84,7 @@ impl PpOptions {
             all,
             explicit: get("pp.explicit", all),
             universes: get("pp.universes", all),
+            mvars: get("pp.mvars", true),
             proofs: get("pp.proofs", all),
             proofs_set: options.contains(&Name::from_components(["pp", "proofs"])),
             coercions: get("pp.coercions", !all),

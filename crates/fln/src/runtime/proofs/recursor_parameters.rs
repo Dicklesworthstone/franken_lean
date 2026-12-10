@@ -66,13 +66,11 @@ fn identity() -> Expr {
     lambda(constant("Nat"), Expr::bvar(0).unwrap())
 }
 
-fn refuses(environment: &Environment, input: &Expr) {
+fn refuses(environment: &Environment, input: &Expr, expected: &str) {
     let mut preparation = Preparation::new(environment, IngressLimits::default());
     assert!(matches!(
         preparation.erase_proofs(input, Some(constant("Nat"))),
-        Err(IngressError::UnsupportedNode {
-            kind: "noncomputable runtime dependency"
-        })
+        Err(IngressError::NoncomputableDependency { name: dependency }) if dependency == name(expected)
     ));
 }
 
@@ -164,11 +162,12 @@ fn shared_parameter_syntax_does_not_exempt_minors_or_constructor_fields() {
                 constructor("ParamMatch", &parameters, field),
             ),
         );
-        refuses(&engine.environment, &input);
+        refuses(&engine.environment, &input, "hiddenRecursorParameter");
     }
     refuses(
         &engine.environment,
         &application(constant("OrdinaryRecursor.rec"), [secret, nat::literal(42)]),
+        "hiddenRecursorParameter",
     );
 }
 
@@ -201,7 +200,7 @@ fn value_indices_are_not_mistaken_for_datatype_parameters() {
         recursor("IndexedMatch"),
         [motive, minor, constant("hiddenRecursorParameter"), major],
     );
-    refuses(&engine.environment, &input);
+    refuses(&engine.environment, &input, "hiddenRecursorParameter");
 }
 
 #[test]
@@ -220,7 +219,7 @@ fn recursor_authority_and_malformed_metadata_are_checked_before_erased_arguments
     // Analysis-only negative controls do not grant any execution authority.
     let unavailable =
         fln_elab::noncomputable::register(&engine.environment, &name("ParamMatch.rec")).unwrap();
-    refuses(&unavailable, &input);
+    refuses(&unavailable, &input, "ParamMatch.rec");
     let corrupt = engine
         .environment
         .push_extension_entry(&fln_elab::noncomputable::journal_name(), b"broken".to_vec())

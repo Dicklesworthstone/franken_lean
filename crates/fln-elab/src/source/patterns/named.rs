@@ -43,6 +43,7 @@ impl Context {
             while let Pattern::Named { name, pattern } = &arena[*column] {
                 self.tick()?;
                 row.bindings.push((name.clone(), subject.clone()));
+                row.named_pattern_columns.insert(subject.clone());
                 *column = *pattern;
             }
         }
@@ -120,6 +121,7 @@ mod tests {
                     rows: vec![Row {
                         patterns: vec![root],
                         bindings: vec![],
+                        named_pattern_columns: HashSet::new(),
                         body: &body,
                         witness: Name::anonymous(),
                     }],
@@ -174,6 +176,7 @@ mod tests {
             rows: vec![Row {
                 patterns: vec![root],
                 bindings: vec![],
+                named_pattern_columns: HashSet::new(),
                 body: &body,
                 witness: Name::anonymous(),
             }],

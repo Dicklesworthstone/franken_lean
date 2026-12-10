@@ -151,6 +151,7 @@ pub(in crate::source) fn recoverable(problem: &NatDefinitionElabError) -> bool {
                 reason,
                 TacticError::MalformedScript
                     | TacticError::UnsupportedTactic(_)
+                    | TacticError::ClearNamedPatternEquality
                     | TacticError::AuxLemmaUnsupported(_)
                     | TacticError::ConvUnsupported(_)
                     | TacticError::UnfoldStuckMatch(_)

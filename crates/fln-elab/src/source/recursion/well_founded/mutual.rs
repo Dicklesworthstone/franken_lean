@@ -101,6 +101,7 @@ pub(in crate::source) struct MemberProbeSnapshot {
     pub fixed_values: Vec<Expr>,
     pub goals: Vec<tactics::ProofGoal>,
     pub packed: Vec<(Expr, Expr)>,
+    callees: Vec<usize>,
     pub prepared: Syntax,
     pub default_tactic: bool,
     pub complex: bool,
@@ -460,6 +461,25 @@ impl Context {
                 return Err(error(RecursionError::WellFoundedMeasureRequired));
             }
             Ok(measures)
+        })();
+        self.txn.lctx = saved;
+        result
+    }
+
+    /// GuessLex numbers one member 1 and every other member 0. Close the
+    /// selected coordinate over this member's full parameter telescope.
+    pub(in crate::source) fn mutual_function_measure(
+        &mut self,
+        type_: &Expr,
+        arity: usize,
+        selected: bool,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let saved = self.txn.lctx.clone();
+        let result = (|| {
+            self.txn.lctx = LocalContext::new();
+            let parameters = self.open_mutual_fixed(type_, arity)?;
+            let phase = fln_core::expr::NatLit::from_u64(u64::from(selected));
+            self.close_mutual_fixed(&Expr::lit(Literal::Nat(phase)), &parameters, true)
         })();
         self.txn.lctx = saved;
         result
@@ -1317,6 +1337,32 @@ impl Context {
         Ok(relations)
     }
 
+    /// Function-order columns compare callee and caller identities directly.
+    /// Only the final, selected measure is replayed through the proof tactics.
+    pub(in crate::source) fn probe_mutual_function_order(
+        &mut self,
+        snapshot: &MemberProbeSnapshot,
+        caller: usize,
+        function: usize,
+        calls: &[usize],
+    ) -> Result<Vec<(usize, MutualMeasureRelation)>, NatDefinitionElabError> {
+        let mut relations = Vec::new();
+        for &call in calls {
+            self.tick()?;
+            let callee = *snapshot.callees.get(call).ok_or_else(scope)?;
+            let relation = match (caller == function, callee == function) {
+                (true, false) => MutualMeasureRelation::Lt,
+                (false, true) => MutualMeasureRelation::Unknown,
+                _ => MutualMeasureRelation::Eq,
+            };
+            relations.push((call, relation));
+            if relation == MutualMeasureRelation::Unknown {
+                break;
+            }
+        }
+        Ok(relations)
+    }
+
     /// Reopen the checked fixpoint prefix and its type in a member's own fixed
     /// context. The relation was selected once for the entire component.
     fn mutual_fix(&mut self, plan: &Plan, fixed: &[Expr]) -> Result<Typed, NatDefinitionElabError> {
@@ -1747,17 +1793,20 @@ impl Context {
                     let varying: Vec<_> = (plan.fixed..parameters.len()).collect();
                     let complex = self.complex_measure_possible(&goals, &parameters, &varying)?;
                     let mut packed = Vec::with_capacity(obligations.len());
+                    let mut callees = Vec::with_capacity(obligations.len());
                     for obligation in &obligations {
                         self.tick()?;
                         let raw_target = self.instantiate(&obligation.raw_target)?;
                         let (_, _, next, current) = self.decreasing_relation_parts(&raw_target)?;
                         packed.push((next, current));
+                        callees.push(obligation.mutual_callee.ok_or_else(scope)?);
                     }
                     let total = goals.len();
                     let snapshot = MemberProbeSnapshot {
                         fixed_values: fixed_values.clone(),
                         goals,
                         packed,
+                        callees,
                         prepared: prepared.into_owned(),
                         default_tactic: hint.decreasing.is_none(),
                         complex,
@@ -1784,6 +1833,7 @@ impl Context {
                         fixed_values: fixed_values.clone(),
                         goals: Vec::new(),
                         packed: Vec::new(),
+                        callees: Vec::new(),
                         prepared: automatic_decreasing_proof(),
                         default_tactic: hint.decreasing.is_none(),
                         complex: false,
@@ -1847,6 +1897,8 @@ impl Context {
 
     /// `<first>._mutual := fun fixed => fix D C relation
     /// (fun x a => PSum.casesOn (motive := fun x => FT x → C x) x alt₀ … a)`.
+    /// This auxiliary is the logical fixpoint. The checked source pre-definitions
+    /// supply the separately admitted executable companions (`addAndCompilePartialRec`).
     pub(in crate::source) fn assemble_mutual_well_founded(
         &mut self,
         plan: &Plan,
@@ -1952,15 +2004,6 @@ impl Context {
             self.require_resolved_terms(&[value.clone(), type_.clone()])?;
             if value.has_fvar() || type_.has_fvar() || value.has_level_mvar() {
                 return Err(scope());
-            }
-            let term = Typed {
-                value: value.clone(),
-                type_: type_.clone(),
-            };
-            if self.check_definition_codegen(&term)? {
-                return Err(NatDefinitionElabError::UnexpectedSyntax {
-                    expected: "computable ordinary mutual definition",
-                });
             }
             Ok(DefinitionVal {
                 base: ConstantVal {

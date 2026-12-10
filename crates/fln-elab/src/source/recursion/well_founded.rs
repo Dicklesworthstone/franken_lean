@@ -131,6 +131,7 @@ struct Obligation {
     transport: MVarId,
     captures: Vec<LocalDecl>,
     arguments: Vec<Expr>,
+    mutual_callee: Option<usize>,
 }
 
 enum Attempt {
@@ -2951,7 +2952,7 @@ impl Context {
         let state = self.well_founded.as_ref().expect("active recursive call");
         // A mutual group's call names one member's entry: its arity, its own
         // varying suffix and its packed domain, injected into the shared PSum.
-        let (marker, arity, target) = match &state.mutual {
+        let (marker, arity, mutual_callee) = match &state.mutual {
             Some(mutual) => match mutual.find(head) {
                 Some(target) => (head.clone(), mutual.arity(target), Some(target)),
                 None => return Ok(value.clone()),
@@ -2970,7 +2971,7 @@ impl Context {
         // Only an actual saturated self call needs these small snapshots.
         let fixed = state.fixed.clone();
         let measure_captures = state.measure_captures.clone();
-        let varying = match (&state.mutual, target) {
+        let varying = match (&state.mutual, mutual_callee) {
             (Some(mutual), Some(target)) => mutual.varying(target),
             _ => state.varying.clone(),
         };
@@ -3034,7 +3035,7 @@ impl Context {
             self.tick()?;
             next_arguments.push(self.instantiate(&arguments[index])?);
         }
-        let next = match (&mutual, target) {
+        let next = match (&mutual, mutual_callee) {
             (Some(mutual), Some(target)) => {
                 let packed = self
                     .pack_well_founded_arguments(&mutual.domain(target), &next_arguments)?
@@ -3162,6 +3163,7 @@ impl Context {
             transport,
             captures,
             arguments: call_arguments,
+            mutual_callee,
         });
         let branch_scope = active.branch_scopes.last().cloned();
         active.calls.insert(

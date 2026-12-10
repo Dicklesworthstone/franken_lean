@@ -663,9 +663,12 @@ pub fn registration(
         Syntax::Node { kind, .. } if kind == &parser_kind(&["Command", "theorem"]) => {
             expect_node(&declaration[1], kind, 4, "theorem")?
         }
+        Syntax::Node { kind, .. } if kind == &parser_kind(&["Command", "axiom"]) => {
+            expect_node(&declaration[1], kind, 3, "axiom")?
+        }
         _ => {
             return Err(NatDefinitionElabError::UnexpectedSyntax {
-                expected: "simp definition, abbreviation, theorem or instance",
+                expected: "simp definition, abbreviation, theorem, axiom or instance",
             });
         }
     };

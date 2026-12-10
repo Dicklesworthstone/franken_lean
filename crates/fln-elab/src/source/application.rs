@@ -290,6 +290,7 @@ impl Context {
                     && !state.ellipsis
                     && !codomain.has_loose_bvar(0)
                     && let Some(expected) = &state.result_expected
+                    && (state.explicit || !self.has_optional_or_auto_parameter(&codomain)?)
                     && self
                         .application_result_out_param(&state.function, state.explicit)?
                         .is_none()

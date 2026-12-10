@@ -432,7 +432,7 @@ fn string_literal(text: &str) -> String {
 }
 
 /// A level as the pin prints it, at application-argument precedence when `argument`.
-fn level(level: &Level, argument: bool) -> Printed {
+fn level(level: &Level, argument: bool, mvars: bool) -> Printed {
     // `u + k` and `k` are the offset forms.
     let mut base = level;
     let mut offset = 0u64;
@@ -456,8 +456,8 @@ fn level(level: &Level, argument: bool) -> Printed {
             };
             let inner = format!(
                 "{keyword} {} {}",
-                self::level(a, true)?,
-                self::level(b, true)?
+                self::level(a, true, mvars)?,
+                self::level(b, true, mvars)?
             );
             if offset == 0 {
                 inner
@@ -465,13 +465,19 @@ fn level(level: &Level, argument: bool) -> Printed {
                 format!("({inner}) + {offset}")
             }
         }
+        LevelView::MVar(_) if !mvars => {
+            if offset == 0 {
+                return Ok("_".to_owned());
+            }
+            format!("_ + {offset}")
+        }
         LevelView::MVar(_) => return Err(Unsupported("a universe metavariable")),
         LevelView::Succ(_) => unreachable!("offsets were peeled"),
     };
     Ok(if argument { format!("({text})") } else { text })
 }
 
-fn sort(level_: &Level) -> Printed {
+fn sort(level_: &Level, mvars: bool) -> Printed {
     // The pin prints inferred sorts normalized (`Sort (imax 1 0)` is `Prop`).
     let normalized = level_.normalize();
     let level_ = &normalized;
@@ -482,10 +488,10 @@ fn sort(level_: &Level) -> Printed {
         return Ok(if inner.is_zero() {
             "Type".to_owned()
         } else {
-            format!("Type {}", level(inner, true)?)
+            format!("Type {}", level(inner, true, mvars)?)
         });
     }
-    Ok(format!("Sort {}", level(level_, true)?))
+    Ok(format!("Sort {}", level(level_, true, mvars)?))
 }
 
 /// Whether a name prints as itself (the pin shows other binder names as `x✝`).
@@ -1087,7 +1093,7 @@ impl<'a> Printer<'a> {
         }
         let levels = levels
             .iter()
-            .map(|l| level(l, false))
+            .map(|l| level(l, false, self.pp.mvars))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(format!("{shown}.{{{}}}", levels.join(", ")))
     }
@@ -1263,14 +1269,10 @@ impl<'a> Printer<'a> {
                     local.push(binder_type.clone());
                     e = body;
                 }
-                // An ascription's anonymous `let` is its value, the pin's term (`(v : T)`).
-                ExprNode::LetE {
-                    decl_name,
-                    value,
-                    body,
-                    ..
-                } if decl_name.is_anonymous()
-                    && matches!(body.node(), ExprNode::BVar { idx: 0 }) =>
+                // An identity let returns its value whether its binder is
+                // anonymous or named, as in `show T from v`.
+                ExprNode::LetE { value, body, .. }
+                    if matches!(body.node(), ExprNode::BVar { idx: 0 }) =>
                 {
                     e = value;
                 }
@@ -1419,9 +1421,10 @@ impl<'a> Printer<'a> {
                     .ok_or(Unsupported("a loose bound variable"))
             }
             ExprNode::FVar { .. } => Err(Unsupported("a free variable")),
+            ExprNode::MVar { .. } if !self.pp.mvars => Ok(Format::text("?_")),
             ExprNode::MVar { .. } => Err(Unsupported("a metavariable")),
             ExprNode::Sort { level } => {
-                let text = sort(level)?;
+                let text = sort(level, self.pp.mvars)?;
                 let atomic = !text.contains(' ');
                 let doc = Format::text(text);
                 Ok(if atomic {
@@ -2391,39 +2394,21 @@ impl<'a> Printer<'a> {
                     &nat_decimal(exponent),
                 )));
             }
-            // `[a, b, …]` (the `List.cons`/`List.nil` unexpanders); an open tail is `::`.
-            if text == "List.cons"
-                && args.len() == 3
-                && unexpanding
-                && self.registered("List.cons")
-                && self.registered("List.nil")
-            {
-                let mut elements = vec![args[1].clone()];
-                let mut tail = args[2].clone();
-                loop {
-                    self.tick()?;
-                    let (tail_head, tail_args) = spine(&tail);
-                    let ExprNode::Const { name, .. } = tail_head.node() else {
-                        break;
-                    };
-                    let name = name.to_display_string();
-                    if name == "List.cons" && tail_args.len() == 3 {
-                        elements.push(tail_args[1].clone());
-                        tail = tail_args[2].clone();
-                        continue;
-                    }
-                    if name == "List.nil" && tail_args.len() == 1 {
-                        // `"[" sepBy term ", " "]"`: a line after each comma.
-                        let mut shown = Format::Nil;
-                        for (index, element) in elements.iter().enumerate() {
-                            if index > 0 {
-                                shown = shown.then(Format::text(",")).then(Format::Line);
-                            }
-                            shown = shown.then(self.doc(element, 0)?);
-                        }
-                        return Ok(node(Format::text("[").then(shown).then(Format::text("]"))));
-                    }
-                    break;
+            // `unexpandListToArray` applies when the argument unexpands to a list literal
+            // (`Init/NotationExtra.lean`). An open list tail still prints as `::`.
+            if unexpanding {
+                if text == "List.cons"
+                    && args.len() == 3
+                    && let Some(elements) = self.list_literal_elements(e)?
+                {
+                    return self.collection_literal("[", &elements);
+                }
+                if text == "List.toArray"
+                    && args.len() == 2
+                    && self.registered("List.toArray")
+                    && let Some(elements) = self.list_literal_elements(&args[1])?
+                {
+                    return self.collection_literal("#[", &elements);
                 }
             }
             if text == "List.nil" && args.len() == 1 && unexpanding && self.registered("List.nil") {
@@ -2677,6 +2662,40 @@ impl<'a> Printer<'a> {
                     .is_none_or(|scope| scope.instance_scopes.is_active(namespace))
             })
         })
+    }
+
+    fn list_literal_elements(&mut self, list: &Expr) -> Result<Option<Vec<Expr>>, Unsupported> {
+        if !self.registered("List.cons") || !self.registered("List.nil") {
+            return Ok(None);
+        }
+        let mut elements = Vec::new();
+        let mut tail = list.clone();
+        loop {
+            self.tick()?;
+            let (head, args) = spine(&tail);
+            let ExprNode::Const { name, .. } = head.node() else {
+                return Ok(None);
+            };
+            match (name.to_display_string().as_str(), args.as_slice()) {
+                ("List.cons", [_, element, rest]) => {
+                    elements.push(element.clone());
+                    tail = rest.clone();
+                }
+                ("List.nil", [_]) => return Ok(Some(elements)),
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    fn collection_literal(&mut self, open: &'static str, elements: &[Expr]) -> Doc {
+        let mut shown = Format::text(open);
+        for (index, element) in elements.iter().enumerate() {
+            if index > 0 {
+                shown = shown.then(Format::text(",")).then(Format::Line);
+            }
+            shown = shown.then(self.doc(element, 0)?);
+        }
+        Ok(node(shown.then(Format::text("]"))))
     }
 
     /// `unexpandProdMk` (`Init/NotationExtra.lean:168-171`): `Prod.mk x y` is `(x, y)`, and a

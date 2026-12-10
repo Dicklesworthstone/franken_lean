@@ -3,7 +3,10 @@
 //! The pin's Term.SavedState.restore retains raw traces across backtracking.
 //! A command-local shared log mirrors that rule without process-global state.
 use super::*;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+};
 
 /// The metadata key of a conv goal's target in a trace (`mkLHSGoalRaw e = mkAnnotation
 /// `_lhsGoal e`, vendored src/Lean/Elab/Tactic/Conv/Basic.lean): a display shows the goal's
@@ -14,11 +17,32 @@ const MAX_GOALS: usize = 256;
 const MAX_LOCALS: usize = 4096;
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Clone)]
+pub(super) struct PatternCase {
+    pub(super) after: Option<FVarId>,
+    pub(super) original: FVarId,
+    pub(super) user_name: Name,
+    pub(super) type_: Expr,
+    pub(super) binder_info: BinderInfo,
+    pub(super) inputs: HashSet<FVarId>,
+    pub(super) reintroduced: Vec<(FVarId, FVarId)>,
+    pub(super) display: Option<PatternCaseDisplay>,
+}
+
+#[derive(Clone)]
+pub(super) struct PatternCaseDisplay {
+    target: (Expr, Expr),
+    types: HashMap<FVarId, Expr>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraceGoal {
     pub tag: Name,
     pub target: Expr,
     pub locals: LocalContext,
+    /// Keep auxiliary locals in scope for the target and later hypotheses.
+    /// The goal display omits their own rows.
+    pub auxiliary_locals: HashSet<FVarId>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -165,6 +189,93 @@ pub(super) fn append_tag(parent: &Name, child: &Name) -> Name {
 }
 
 impl Context {
+    /// The matrix compiles numeric patterns to constructors. A tactic trace keeps the
+    /// written spelling where that constructor specialized the original goal.
+    pub(super) fn remember_tactic_pattern_display(
+        &mut self,
+        parent: &tactics::ProofGoal,
+        goal: &tactics::ProofGoal,
+        pattern: &Syntax,
+    ) -> Result<(), NatDefinitionElabError> {
+        let mut cases = goal.lctx.decls().iter().filter_map(|local| {
+            self.trace_pattern_cases
+                .get(&local.id)
+                .map(|case| (local, case))
+        });
+        let (Some((local, case)), None) = (cases.next(), cases.next()) else {
+            return Ok(());
+        };
+        let Some(value) = &local.value else {
+            return Ok(());
+        };
+        let mut trial = self.clone();
+        trial.traces = TraceLog::default();
+        trial.txn.lctx = goal.lctx.clone();
+        let written = trial.term_without_implicit_lambda(pattern, Some(case.type_.clone()))?;
+        trial.resolve_instances_with_defaults()?;
+        trial.flush(true)?;
+        let spelling = trial.instantiate(&written.value)?;
+        if spelling.has_expr_mvar()
+            || spelling.has_level_mvar()
+            || !trial.coercion_eq(&spelling, value)?
+        {
+            return Ok(());
+        }
+        let mut replacements = vec![(case.original.clone(), value.clone())];
+        replacements.extend(
+            case.reintroduced
+                .iter()
+                .map(|(old, new)| (old.clone(), Expr::fvar(new.clone()))),
+        );
+        let target = trial.instantiate(&goal.target)?;
+        if trial.instantiate_trace_term(&parent.target, &replacements)? != target {
+            return Ok(());
+        }
+        replacements[0].1 = spelling;
+        let display_target = trial.instantiate_trace_term(&parent.target, &replacements)?;
+        let mut types = HashMap::new();
+        for (old, new) in &case.reintroduced {
+            if let Some(original) = parent.lctx.find(old) {
+                types.insert(
+                    new.clone(),
+                    trial.instantiate_trace_term(&original.type_, &replacements)?,
+                );
+            }
+        }
+        let id = local.id.clone();
+        self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+        if let Some(case) = self.trace_pattern_cases.get_mut(&id) {
+            case.display = Some(PatternCaseDisplay {
+                target: (target, display_target),
+                types,
+            });
+        }
+        Ok(())
+    }
+
+    /// Rewrite display terms through compiler-only lets and aliases in reverse
+    /// order. Their values can only refer to earlier locals.
+    fn instantiate_trace_term(
+        &mut self,
+        term: &Expr,
+        replacements: &[(FVarId, Expr)],
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let mut term = self.instantiate(term)?;
+        if !term.has_fvar() {
+            return Ok(term);
+        }
+        for (id, value) in replacements.iter().rev() {
+            self.tick()?;
+            let abstracted = term
+                .abstract_fvar(id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            if abstracted.has_loose_bvar(0) {
+                term = self.substitute(&abstracted, value)?;
+            }
+        }
+        Ok(term)
+    }
+
     /// The information messages this elaboration logged, then its raw traces: the pin logs an
     /// information message when its tactic runs and adds the traces as messages at the end of
     /// the command (`addTraceAsMessages`).
@@ -205,6 +316,22 @@ impl Context {
     pub(super) fn trace_introduced_name(&mut self, id: &FVarId, name: &Name, binder: &Name) {
         if name.parent() == Name::from_components(["_fln_source"]) {
             self.trace_hygienic_name(id, binder);
+        }
+    }
+
+    /// `Lean.Elab.Term.elabLetRec` introduces its local with `withAuxDecl`.
+    pub(super) fn remember_trace_auxiliary(&mut self, id: &FVarId) {
+        if self.traces.enabled() {
+            self.trace_auxiliary_locals.insert(id.clone());
+        }
+    }
+
+    /// The pin cleans the opened declaration and lambda domains for body
+    /// elaboration. Remember their identities for the diagnostic projection.
+    pub(super) fn remember_trace_body_binders(&mut self, parameters: &[LocalDecl]) {
+        if self.traces.enabled() {
+            self.trace_body_binders
+                .extend(parameters.iter().map(|parameter| parameter.id.clone()));
         }
     }
 
@@ -264,6 +391,9 @@ impl Context {
                 tactics::TacticError::MalformedScript,
             )));
         };
+        if self.trace_local_function_replay && self.traces.enabled() {
+            return Ok(());
+        }
         self.traces.append(SourceTrace {
             at: args[0].info().pos(true).map_or(0, |p| p.0),
             content: TraceContent::Message(message),
@@ -290,6 +420,9 @@ impl Context {
         if goals.len() > MAX_GOALS {
             return Err(failure(SourceInferenceError::ResourceLimit));
         }
+        if self.trace_local_function_replay && self.traces.enabled() {
+            return Ok(());
+        }
         let mut observed = Vec::new();
         for goal in goals {
             self.tick()?;
@@ -297,25 +430,138 @@ impl Context {
                 return Err(failure(SourceInferenceError::ResourceLimit));
             }
             let mut locals = LocalContext::new();
+            let mut auxiliary_locals = HashSet::new();
+            let mut field_aliases = HashMap::new();
             for local in goal.lctx.decls() {
+                self.tick()?;
+                if !self.trace_pattern_aliases.contains(&local.id) {
+                    continue;
+                }
+                if let Some(ExprNode::FVar { id }) = local.value.as_ref().map(Expr::node)
+                    && let Some(field) = goal.lctx.find(id)
+                    && field.is_param()
+                    && matches!(field.user_name.leaf_view(), LeafView::Num(_))
+                {
+                    // A shared field with two source aliases needs both rows.
+                    // Keep its existing refusal until both names can be shown.
+                    field_aliases
+                        .entry(id.clone())
+                        .and_modify(|alias| *alias = None)
+                        .or_insert(Some(local));
+                }
+            }
+            // A displayed dependent hypothesis can mention the pattern's source alias
+            // even when the matrix introduced that alias after the hypothesis. Its field
+            // is already in scope. Resolve the exact collapsed aliases before rendering.
+            let mut replacements: Vec<_> = field_aliases
+                .values()
+                .flatten()
+                .filter_map(|local| {
+                    local
+                        .value
+                        .as_ref()
+                        .map(|value| (local.id.clone(), value.clone()))
+                })
+                .collect();
+            replacements.sort_by(|(left, _), (right, _)| left.0.cmp(&right.0));
+            let mut ordered: Vec<_> = goal.lctx.decls().iter().collect();
+            let mut source_cases = ordered.iter().filter_map(|local| {
+                self.trace_pattern_cases
+                    .get(&local.id)
+                    .map(|case| (*local, case))
+            });
+            let source_case = match (source_cases.next(), source_cases.next()) {
+                (Some((local, case)), None)
+                    if case.display.is_some()
+                        && case.after.as_ref().is_none_or(|id| goal.lctx.contains(id)) =>
+                {
+                    let local = ordered.remove(local.index);
+                    let before = case
+                        .after
+                        .as_ref()
+                        .and_then(|id| ordered.iter().position(|anchor| anchor.id == *id))
+                        .map_or(0, |index| index + 1);
+                    ordered.insert(before, local);
+                    Some((local, case.clone()))
+                }
+                _ => None,
+            };
+            for local in ordered {
                 self.tick()?;
                 if self.is_matrix_hypothesis(local) {
                     continue;
                 }
-                let user_name = self
-                    .trace_local_names
-                    .get(&local.id)
-                    .unwrap_or(&local.user_name)
-                    .clone();
-                let type_ = self.instantiate(&local.type_)?;
+                if let Some((major, case)) = &source_case {
+                    if local.id == major.id {
+                        let type_ = self.instantiate_trace_term(&case.type_, &replacements)?;
+                        locals.add_param(
+                            local.id.clone(),
+                            case.user_name.clone(),
+                            type_,
+                            case.binder_info,
+                        );
+                        continue;
+                    }
+                    if case.inputs.contains(&local.id)
+                        && let Some(value) = &local.value
+                    {
+                        replacements.push((local.id.clone(), value.clone()));
+                        continue;
+                    }
+                }
                 if let Some(value) = &local.value {
-                    let value = self.instantiate(value)?;
+                    if self.trace_pattern_inputs.contains(&local.user_name)
+                        && let ExprNode::FVar { id } = value.node()
+                        && goal.lctx.find(id).is_some_and(LocalDecl::is_param)
+                    {
+                        replacements.push((local.id.clone(), value.clone()));
+                        continue;
+                    }
+                    if let ExprNode::FVar { id } = value.node()
+                        && field_aliases
+                            .get(id)
+                            .and_then(|alias| *alias)
+                            .is_some_and(|alias| alias.id == local.id)
+                    {
+                        continue;
+                    }
+                }
+                if self.trace_auxiliary_locals.contains(&local.id) {
+                    auxiliary_locals.insert(local.id.clone());
+                }
+                let user_name = if let Some(Some(alias)) = field_aliases.get(&local.id) {
+                    alias.user_name.clone()
+                } else {
+                    self.trace_local_names
+                        .get(&local.id)
+                        .unwrap_or(&local.user_name)
+                        .clone()
+                };
+                let type_ = source_case
+                    .as_ref()
+                    .and_then(|(_, case)| case.display.as_ref())
+                    .and_then(|display| display.types.get(&local.id))
+                    .unwrap_or(&local.type_);
+                let type_ = self.instantiate_trace_term(type_, &replacements)?;
+                let type_ = if self.trace_body_binders.contains(&local.id) {
+                    operators::cleanup_annotations(type_)
+                } else {
+                    type_
+                };
+                if let Some(value) = &local.value {
+                    let value = self.instantiate_trace_term(value, &replacements)?;
                     locals.add_let(local.id.clone(), user_name, type_, value);
                 } else {
                     locals.add_param(local.id.clone(), user_name, type_, local.binder_info);
                 }
             }
-            let mut target = self.instantiate(&goal.target)?;
+            let target = self.instantiate(&goal.target)?;
+            let target = source_case
+                .as_ref()
+                .and_then(|(_, case)| case.display.as_ref())
+                .filter(|display| display.target.0 == target)
+                .map_or(&target, |display| &display.target.1);
+            let mut target = self.instantiate_trace_term(target, &replacements)?;
             if self.conv_goals.contains(&goal.id) {
                 // The pin's conv goal annotation (`mkLHSGoalRaw`): a display shows `| lhs`.
                 target = Expr::mdata(
@@ -334,6 +580,7 @@ impl Context {
                     .unwrap_or_else(Name::anonymous),
                 target,
                 locals,
+                auxiliary_locals,
             });
         }
         // The goals print under the options in force at the trace, a `set_option … in` around

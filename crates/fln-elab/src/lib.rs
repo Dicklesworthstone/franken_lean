@@ -150,14 +150,17 @@ impl NatDefinitionFrontendError {
     /// user-facing position is available.
     ///
     /// Parse refusals delegate to [`NatDefinitionParseError::primary_offset`].
-    /// A no-goals tactic refusal retains the offending instruction's original
-    /// position. Other elaboration refusals still return `None` when their
-    /// error does not carry a source position.
+    /// Tactic refusals with a recorded instruction position use that position.
     pub fn primary_offset(&self) -> Option<BytePos> {
         match self {
             Self::Parse(error) => error.primary_offset(),
             Self::Elaborate(NatDefinitionElabError::Inference(
-                source::SourceInferenceError::Tactic(source::TacticError::NoGoals { offset }),
+                source::SourceInferenceError::Tactic(
+                    source::TacticError::NoGoals { offset }
+                    | source::TacticError::NativeDecideFalse { offset, .. }
+                    | source::TacticError::NativeDecideNoncomputable { offset, .. }
+                    | source::TacticError::KernelDecideFalse { offset, .. },
+                ),
             )) => *offset,
             Self::Elaborate(NatDefinitionElabError::Inference(
                 source::SourceInferenceError::InstanceSynthesisRequired(Some(failure)),
@@ -547,6 +550,19 @@ pub fn elaborate_check_in_scope_with_budget(
 ) -> Result<(Declaration, Vec<usize>), NatDefinitionElabError> {
     // An unknown name is the pin's "Unknown identifier `x`" here too, as for a definition.
     source::scope::elaborate_check(syntax, generated_name, environment, budget, scope)
+        .map_err(|error| with_pin_unknown_name_wording(error, environment))
+}
+
+/// Elaborate a `#check` with its scratch prerequisites. Admit those in order
+/// before admitting the query candidate, and discard the resulting successor.
+pub fn elaborate_check_with_auxiliaries_in_scope_with_budget(
+    syntax: &Syntax,
+    generated_name: Name,
+    environment: &Environment,
+    budget: Budget,
+    scope: &source::scope::SourceScope,
+) -> Result<source::ElaboratedCheck, NatDefinitionElabError> {
+    source::check_with_auxiliaries(syntax, generated_name, environment, budget, scope)
         .map_err(|error| with_pin_unknown_name_wording(error, environment))
 }
 

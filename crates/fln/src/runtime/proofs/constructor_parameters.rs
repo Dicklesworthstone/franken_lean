@@ -38,13 +38,11 @@ fn call(text: &str, arguments: Vec<Expr>) -> Expr {
     arguments.into_iter().fold(constant(text), Expr::app)
 }
 
-fn noncomputable_refusal(environment: &Environment, input: &Expr) {
+fn noncomputable_refusal(environment: &Environment, input: &Expr, expected: &str) {
     let mut preparation = Preparation::new(environment, IngressLimits::default());
     assert!(matches!(
         preparation.erase_proofs(input, None),
-        Err(IngressError::UnsupportedNode {
-            kind: "noncomputable runtime dependency"
-        })
+        Err(IngressError::NoncomputableDependency { name: dependency }) if dependency == name(expected)
     ));
 }
 
@@ -105,6 +103,7 @@ fn shared_parameter_and_runtime_field_never_share_a_false_executable_cache_entry
         noncomputable_refusal(
             &engine.environment,
             &call("ErasureCarrier.mk", vec![secret.clone(), field]),
+            "hiddenParameter",
         );
     }
     // An ordinary function, even one named mk, has no constructor parameter
@@ -112,6 +111,7 @@ fn shared_parameter_and_runtime_field_never_share_a_false_executable_cache_entry
     noncomputable_refusal(
         &engine.environment,
         &call("OrdinaryFactory.mk", vec![secret, nat::literal(42)]),
+        "hiddenParameter",
     );
     noncomputable_refusal(
         &engine.environment,
@@ -119,6 +119,7 @@ fn shared_parameter_and_runtime_field_never_share_a_false_executable_cache_entry
             "ErasureCarrier.mk",
             vec![nat::literal(5), constant("hiddenParameter")],
         ),
+        "hiddenParameter",
     );
 }
 
@@ -153,7 +154,7 @@ fn static_parameters_do_not_exempt_the_constructor_head_or_corrupt_metadata() {
     // supplies no checked declaration and is never submitted for execution.
     let unavailable =
         fln_elab::noncomputable::register(&engine.environment, &name("ErasureCarrier.mk")).unwrap();
-    noncomputable_refusal(&unavailable, &input);
+    noncomputable_refusal(&unavailable, &input, "ErasureCarrier.mk");
     let corrupt = engine
         .environment
         .push_extension_entry(&fln_elab::noncomputable::journal_name(), b"broken".to_vec())

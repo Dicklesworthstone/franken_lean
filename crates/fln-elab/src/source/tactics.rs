@@ -83,11 +83,20 @@ pub enum TacticError {
     NativeDecideFalse {
         tactic: Name,
         proposition: Expr,
+        lean_message: Option<String>,
+        offset: Option<BytePos>,
+    },
+    /// Compilation reached a dependency declared noncomputable.
+    NativeDecideNoncomputable {
+        tactic: Name,
+        dependency: Name,
+        offset: Option<BytePos>,
     },
     /// A rejected kernel decision whose instance computes `false`.
     KernelDecideFalse {
         proposition: Expr,
         lean_message: Option<String>,
+        offset: Option<BytePos>,
     },
     /// `nativeEqTrue`'s refusal of a decision that still mentions a local or a metavariable,
     /// as an instance found in the local context does (vendored Lean/Meta/Native.lean:38-41).
@@ -219,6 +228,7 @@ pub enum TacticError {
         local: Name,
         dependent: Option<Name>,
     },
+    ClearNamedPatternEquality,
     /// `specialize e` whose head is not a local hypothesis (`evalSpecialize`, vendored
     /// src/Lean/Elab/Tactic/ElabTerm.lean).
     SpecializeRequiresLocal,
@@ -339,6 +349,14 @@ impl std::fmt::Display for TacticError {
                 f,
                 "Tactic `{}` evaluated that the proposition is false",
                 tactic.to_display_string()
+            ),
+            Self::NativeDecideNoncomputable {
+                tactic, dependency, ..
+            } => write!(
+                f,
+                "Tactic `{}` failed. Error: {}",
+                tactic.to_display_string(),
+                SourceInferenceError::NoncomputableDependency(dependency.clone())
             ),
             Self::KernelDecideFalse { .. } => {
                 write!(f, "Tactic `decide` proved that the proposition is false")
@@ -574,6 +592,9 @@ impl std::fmt::Display for TacticError {
             Self::RenameTooManyNames => write!(f, "too many variable names provided"),
             // The pin's words, without the type it prints after them.
             Self::RenameNoHypothesis => write!(f, "Failed to find a hypothesis with type"),
+            Self::ClearNamedPatternEquality => {
+                f.write_str("clearing a named pattern binder requires its equality witness")
+            }
             Self::ClearDependency {
                 local,
                 dependent: Some(dependent),
@@ -724,7 +745,7 @@ pub(super) struct LocalBinding {
 
 /// A `have`/`let`/`replace` declaration's single `letIdDecl`, with no binders: its name
 /// (`this` for an anonymous `have`), its optional type and its value.
-fn local_declaration(
+pub(super) fn local_declaration(
     declaration: &Syntax,
     opaque: bool,
 ) -> Result<(Name, Option<&Syntax>, &Syntax), NatDefinitionElabError> {
@@ -1734,8 +1755,8 @@ impl Context {
         } else if kind == &parser_kind(&["Tactic", "tacticHave__"])
             || kind == &parser_kind(&["Tactic", "tacticLet__"])
         {
-            // `"have" letConfig letDecl` and `"let" letConfig letDecl`: one `letIdDecl`
-            // with no binders and the default configuration.
+            // The default configuration of `"have" letConfig letDecl` and
+            // `"let" letConfig letDecl`.
             let opaque = kind == &parser_kind(&["Tactic", "tacticHave__"]);
             let [keyword, config, declaration] = args.as_slice() else {
                 return Err(error(TacticError::MalformedScript));
@@ -1745,13 +1766,22 @@ impl Context {
                 if opaque { "have" } else { "let" },
                 "local tactic declaration",
             )?;
-            let config = expect_node(
+            let options = expect_node(
                 config,
                 &parser_kind(&["Term", "letConfig"]),
                 1,
                 "local tactic configuration",
             )?;
-            expect_empty_null(&config[0], "default local configuration")?;
+            expect_empty_null(&options[0], "default local configuration")?;
+            if !opaque
+                && matches!(declaration, Syntax::Node { kind, args, .. }
+                    if kind == &parser_kind(&["Term", "letDecl"])
+                        && matches!(args.as_slice(), [pattern]
+                            if pattern.kind() == Some(&parser_kind(&["Term", "letPatDecl"]))))
+            {
+                self.pattern_let_proof_goal(proof, goal, keyword, config, declaration)?;
+                return Ok(None);
+            }
             let (name, annotation, value) = local_declaration(declaration, opaque)?;
             return Ok(Some(ProofAction::Binding {
                 goal,
@@ -1921,18 +1951,7 @@ impl Context {
                     return Err(failure(SourceInferenceError::UnknownConstant(syntax)));
                 }
             }
-            match self.decide_mode(config, native_tactic)? {
-                decision::DecideMode::Elaboration => self.decide_proof_goal(goal)?,
-                decision::DecideMode::Kernel => self.kernel_decide_proof_goal(goal)?,
-                decision::DecideMode::Native => self.native_decide_proof_goal(
-                    goal,
-                    if native_tactic {
-                        "native_decide"
-                    } else {
-                        "decide"
-                    },
-                )?,
-            }
+            self.decision_instruction(goal, instruction, keyword, config, native_tactic)?;
         } else if kind == &parser_kind(&["Tactic", "constructor"])
             || kind == &parser_kind(&["Tactic", "left"])
             || kind == &parser_kind(&["Tactic", "right"])

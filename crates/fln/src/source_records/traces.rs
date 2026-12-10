@@ -19,6 +19,8 @@ pub struct SourceTraceMessage {
     /// Captured by the outer command-driver `withIsolatedStreams` (`Lean/Language/Lean.lean:765`)
     /// outside `#guard_msgs`, rather than inside an async snapshot task (`Command.lean:321`).
     pub bypass_guard: bool,
+    /// The outer driver logs a query's captured native output after the query's result.
+    pub follows_output: bool,
 }
 
 const MAX_MESSAGES: usize = 4096;
@@ -31,6 +33,7 @@ pub(crate) fn append_captured_info(
     command_index: usize,
     offset: fln_parse::BytePos,
     bypass_guard: bool,
+    follows_output: bool,
 ) -> Result<(), EngineExecutionError> {
     if message.is_empty() {
         return Ok(());
@@ -56,6 +59,7 @@ pub(crate) fn append_captured_info(
         is_goal_state: false,
         is_info: true,
         bypass_guard,
+        follows_output,
     });
     Ok(())
 }
@@ -114,6 +118,7 @@ pub(crate) fn append(
                 fln_elab::source::trace::TraceContent::Info(_)
             ),
             bypass_guard: false,
+            follows_output: false,
         });
     }
     Ok(())
@@ -223,6 +228,7 @@ impl Engine {
                         scope: scope.clone(),
                         section_variables: Vec::new(),
                         notations: Default::default(),
+                        rendering_environment: None,
                     },
                     traces,
                 )

@@ -65,6 +65,12 @@ const ACCEPTED: &[(&str, &str)] = &[
          fail_if_success simp -failIfUnchanged (config := { decide := false }) only\n  \
          simp +decide only\n",
     ),
+    (
+        "conditional_simp_axiom",
+        "opaque probe : Nat → Nat\n\
+         @[simp] axiom rule (n : Nat) (h : n ≠ 0) : probe n = n\n\
+         example (n : Nat) (h : n ≠ 0) : probe n = n := by simp (discharger := assumption)\n",
+    ),
 ];
 
 /// Rejected at the pin and here.
@@ -82,6 +88,12 @@ const REJECTED: &[(&str, &str)] = &[
     ),
     // Without `decide`, `simp only` cannot close it.
     ("undecided", "example : 0 < 4 := by simp only\n"),
+    (
+        "conditional_simp_axiom_without_premise",
+        "opaque probe : Nat → Nat\n\
+         @[simp] axiom rule (n : Nat) (h : n ≠ 0) : probe n = n\n\
+         example (n : Nat) : probe n = n := by simp (discharger := assumption)\n",
+    ),
 ];
 
 /// Refused here as unsupported: a field this engine does not honour set away from its default,

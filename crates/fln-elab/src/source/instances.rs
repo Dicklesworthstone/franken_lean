@@ -721,8 +721,56 @@ impl Context {
                 offset,
                 numeral,
                 lean_message: None,
+                recovery_goal: None,
             })),
         )))
+    }
+
+    fn failed_instance_search(&mut self, id: &MVarId) -> Result<(), NatDefinitionElabError> {
+        let mut problem = self.instance_synthesis_failure(id)?;
+        let Some(recovery) = self
+            .guarded_instance
+            .as_ref()
+            .filter(|recovery| recovery.in_body)
+        else {
+            return Err(problem);
+        };
+        let NatDefinitionElabError::Inference(SourceInferenceError::InstanceSynthesisRequired(
+            Some(diagnostic),
+        )) = &mut problem
+        else {
+            return Err(problem);
+        };
+        if self.attempt_depth != 0
+            || diagnostic.goal.has_expr_mvar()
+            || diagnostic.goal.has_level_mvar()
+        {
+            return Err(problem);
+        }
+        if recovery.target.as_ref() != Some(id) {
+            diagnostic.recovery_goal = Some(id.clone());
+            return Err(problem);
+        }
+        let saved = std::mem::replace(&mut self.txn.lctx, diagnostic.locals.clone());
+        let sorry = self.labeled_sorry(&Syntax::Missing, diagnostic.goal.clone(), true);
+        self.txn.lctx = saved;
+        self.txn
+            .assign_mvar(
+                id.clone(),
+                sorry?.value,
+                AssignmentJustification::SyntheticHole,
+            )
+            .map_err(|error| {
+                failure(SourceInferenceError::Unification(Box::new(
+                    UnificationError::Metavariable(error),
+                )))
+            })?;
+        self.guarded_instance
+            .as_mut()
+            .expect("active recovery")
+            .target = None;
+        self.settle_bound_metavars()?;
+        Ok(())
     }
 
     /// The pin's `checkBinderAnnotations` gates both annotation checks
@@ -833,7 +881,7 @@ impl Context {
                     }
                     Ok(SearchResult::Stuck) => {}
                     Ok(SearchResult::Failed) => {
-                        return Err(self.instance_synthesis_failure(&id)?);
+                        self.failed_instance_search(&id)?;
                     }
                     Err(error) => return Err(error),
                 }

@@ -164,7 +164,9 @@ pub(crate) fn tokens(view: &SourceView) -> Result<Vec<LexedToken>, DefinitionPar
 pub fn declaration_warning_offset(source: &[u8]) -> Option<usize> {
     let original = SourceText::from_utf8(source).ok()?;
     let view = SourceView::of(&original);
-    let tokens = tokens(&view).ok()?;
+    // The declaration has already been parsed in its file grammar. A notation in its
+    // signature or body can be unknown to this later scan of the original bytes.
+    let (tokens, refused) = partition_tokens(&view).ok()?;
     let symbol = |index: usize| match tokens.get(index).map(|token| &token.kind) {
         Some(TokenKind::Symbol(symbol)) => Some(symbol.as_str()),
         _ => None,
@@ -196,7 +198,6 @@ pub fn declaration_warning_offset(source: &[u8]) -> Option<usize> {
                 )
             )
     })?;
-    let at = |index: usize| view.to_original(tokens[index].extent.start()).0;
     let named = matches!(
         symbol(keyword),
         Some("def" | "theorem" | "abbrev" | "opaque" | "axiom" | "instance")
@@ -204,7 +205,12 @@ pub fn declaration_warning_offset(source: &[u8]) -> Option<usize> {
         tokens.get(keyword + 1).map(|token| &token.kind),
         Some(TokenKind::Ident(_))
     );
-    Some(if named { at(keyword + 1) } else { at(keyword) })
+    let reference_index = if named { keyword + 1 } else { keyword };
+    let reference = tokens[reference_index].extent.start();
+    if refused.iter().any(|(_, at)| *at < reference) {
+        return None;
+    }
+    Some(view.to_original(reference).0)
 }
 
 /// The non-trivia command substring used by the pin's `elabCommandTopLevel`

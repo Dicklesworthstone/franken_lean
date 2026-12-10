@@ -59,9 +59,38 @@ impl<'a> Checkpoint<'a> {
             return Err(failure(SourceInferenceError::Scope));
         }
         if build.result_type.is_none() {
+            // The pin's `elabLetDeclAux` elaborates the body against this plain hole in the
+            // binders' context. Only `mkForallFVars` abstracts a hole the body left unsolved
+            // (`elimMVarDeps`), which `close_local_function` does with `capture_bound_metavars`.
+            // A `by` body is the exception that this engine must anticipate: the pin postpones
+            // it as a synthetic goal, so nothing in the body constrains the hole and its tactics
+            // run only after the abstraction, against `?T x₁ … xₙ`. Here they run inside the
+            // value, so that body alone meets the abstracted hole. Every other body keeps the
+            // plain hole, whose equations the abstraction would otherwise defer.
             let sort = context.type_expected()?;
-            build.result_type = Some(context.hole(sort)?);
+            let mut result = Typed {
+                value: context.hole(sort.clone())?,
+                type_: sort,
+            };
+            if build.binding.value.kind() == Some(&parser_kind(&["Term", "byTactic"])) {
+                context.capture_bound_metavars(&build.parameters, &build.saved, &mut result)?;
+            }
+            build.result_type = Some(result.value);
         }
+        // The checked signature retains its annotations. In the value context
+        // the pin's `elabLetDecl` uses the same binders with plain domains.
+        let mut value_context = build.saved.clone();
+        for parameter in &build.parameters {
+            context.tick()?;
+            let domain = context.instantiate(&parameter.type_)?;
+            value_context.add_param(
+                parameter.id.clone(),
+                parameter.user_name.clone(),
+                operators::cleanup_annotations(domain),
+                parameter.binder_info,
+            );
+        }
+        context.txn.lctx = value_context;
         let mut incomplete = context
             .instantiate(build.result_type.as_ref().expect("local result"))?
             .has_expr_mvar();

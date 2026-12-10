@@ -76,6 +76,7 @@ struct EliminationContext<'a> {
     equations: Option<&'a index_equations::IndexEquations>,
     recursive_source: bool,
     source_match: bool,
+    trace_pattern: Option<&'a (Option<FVarId>, HashSet<FVarId>)>,
     empty_fields: Option<&'a [Name]>,
     track_substitutions: bool,
 }
@@ -388,6 +389,7 @@ impl Context {
             equations,
             recursive_source,
             source_match,
+            trace_pattern,
             empty_fields,
             track_substitutions,
         } = context;
@@ -473,6 +475,8 @@ impl Context {
             .map(|(local, value)| (local.id.clone(), value))
             .collect();
         replacements.push((major.id.clone(), ctor.clone()));
+        let mut trace_inputs = HashSet::new();
+        let mut trace_reintroduced = Vec::new();
         for old in reverted {
             self.tick()?;
             let type_ = self.specialize_locals(&old.type_, &replacements)?;
@@ -482,6 +486,11 @@ impl Context {
                 .map(|value| self.specialize_locals(value, &replacements))
                 .transpose()?;
             let id = FVarId(self.fresh_name()?);
+            if trace_pattern.is_some_and(|(_, inputs)| inputs.contains(&old.id)) {
+                trace_inputs.insert(id.clone());
+            } else if trace_pattern.is_some() {
+                trace_reintroduced.push((old.id.clone(), id.clone()));
+            }
             let name = if names.contains(&old.user_name) {
                 Name::anonymous()
             } else {
@@ -524,6 +533,25 @@ impl Context {
                 binder_info: BinderInfo::Default,
                 index: self.txn.lctx.len(),
             };
+            if let Some((after, _)) = trace_pattern {
+                self.trace_pattern_cases.insert(
+                    local.id.clone(),
+                    crate::source::trace::PatternCase {
+                        after: after.clone(),
+                        original: major.id.clone(),
+                        user_name: self
+                            .trace_local_names
+                            .get(&major.id)
+                            .unwrap_or(&major.user_name)
+                            .clone(),
+                        type_: major.type_.clone(),
+                        binder_info: major.binder_info,
+                        inputs: trace_inputs,
+                        reintroduced: trace_reintroduced,
+                        display: None,
+                    },
+                );
+            }
             add_local(&mut self.txn.lctx, &local);
             branch.introduced.push(local);
         }
@@ -1356,6 +1384,45 @@ impl Context {
             input,
             EliminationSyntax::Match(_) | EliminationSyntax::RecursiveMatch(_)
         );
+        let mut trace_pattern = None;
+        if self.traces.enabled()
+            && matches!(input, EliminationSyntax::Match(_))
+            && indices.is_empty()
+            && major.is_param()
+            && matches!(
+                major.user_name.leaf_view(),
+                fln_core::name::LeafView::Str(_)
+            )
+        {
+            // `generalize` keeps the written discriminant, then specializes the target and
+            // dependent hypotheses. Our recursor instead reconstructs the major as a let.
+            // Remember that source row when the only changed lets are exact matrix aliases.
+            let mut inputs = HashSet::new();
+            for old in &reverted {
+                if old.is_param() {
+                    continue;
+                }
+                if self.trace_pattern_inputs.contains(&old.user_name)
+                    && matches!(old.value.as_ref().map(Expr::node), Some(ExprNode::FVar { id }) if id == &major.id || inputs.contains(id))
+                {
+                    inputs.insert(old.id.clone());
+                } else {
+                    inputs.clear();
+                    break;
+                }
+            }
+            if !inputs.is_empty() {
+                let after = goal
+                    .lctx
+                    .decls()
+                    .iter()
+                    .take_while(|local| local.id != major.id)
+                    .filter(|local| retained.contains(&local.id))
+                    .last()
+                    .map(|local| local.id.clone());
+                trace_pattern = Some((after, inputs));
+            }
+        }
         if scoped
             && !is_source_match
             && pre_tactic.is_none()
@@ -1438,6 +1505,7 @@ impl Context {
                     induction,
                     equations,
                     recursive_source,
+                    trace_pattern: trace_pattern.as_ref(),
                     source_match: !matches!(
                         input,
                         EliminationSyntax::Tactic(_)

@@ -69,7 +69,7 @@ impl Preparation<'_> {
         {
             return Ok(());
         }
-        Err(unsupported("noncomputable runtime dependency"))
+        Err(IngressError::NoncomputableDependency { name: name.clone() })
     }
 }
 
@@ -114,9 +114,7 @@ mod tests {
         let mut retry = Preparation::new(&env, IngressLimits::default());
         assert!(matches!(
             retry.check_noncomputable_head(&head),
-            Err(IngressError::UnsupportedNode {
-                kind: "noncomputable runtime dependency"
-            })
+            Err(IngressError::NoncomputableDependency { name: dependency }) if dependency == name("secret")
         ));
         assert!(
             retry

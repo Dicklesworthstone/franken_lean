@@ -214,6 +214,7 @@ impl Context {
                         return Err(error(TacticError::KernelDecideFalse {
                             proposition,
                             lean_message: None,
+                            offset: None,
                         }));
                     }
                     result => result?,
@@ -389,10 +390,19 @@ impl Context {
         };
         match provider.0.evaluate_bool(&definition) {
             NativeEvaluation::Value(true) => {}
+            NativeEvaluation::NoncomputableDependency(dependency) => {
+                return Err(error(TacticError::NativeDecideNoncomputable {
+                    tactic: tactic_name,
+                    dependency,
+                    offset: None,
+                }));
+            }
             NativeEvaluation::Value(false) => {
                 return Err(error(TacticError::NativeDecideFalse {
                     tactic: tactic_name,
                     proposition,
+                    lean_message: None,
+                    offset: None,
                 }));
             }
             NativeEvaluation::Unsupported(reason) => {
@@ -550,7 +560,71 @@ impl Context {
     }
 
     /// Select the proof mode from `Lean.Parser.Tactic.DecideConfig`.
-    pub(super) fn decide_mode(
+    #[inline(never)]
+    pub(super) fn decision_instruction(
+        &mut self,
+        goal: ProofGoal,
+        instruction: &Syntax,
+        keyword: &Syntax,
+        config: &Syntax,
+        native_tactic: bool,
+    ) -> Result<(), NatDefinitionElabError> {
+        let mode = self.decide_mode(config, native_tactic)?;
+        let checkpoint = match self.guarded_binding_decision.as_ref() {
+            Some(GuardedBindingDecision::Pending(at))
+                if deprecated::syntax_span(instruction).is_some_and(|(start, _)| start == at.0) =>
+            {
+                Some((self.clone(), goal.clone()))
+            }
+            _ => None,
+        };
+        let Err(mut problem) = (match mode {
+            DecideMode::Elaboration => self.decide_proof_goal(goal),
+            DecideMode::Kernel => self.kernel_decide_proof_goal(goal),
+            DecideMode::Native => self.native_decide_proof_goal(
+                goal,
+                if native_tactic {
+                    "native_decide"
+                } else {
+                    "decide"
+                },
+            ),
+        }) else {
+            return Ok(());
+        };
+        let NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+            TacticError::NativeDecideFalse { offset, .. }
+            | TacticError::NativeDecideNoncomputable { offset, .. }
+            | TacticError::KernelDecideFalse { offset, .. },
+        )) = &mut problem
+        else {
+            return Err(problem);
+        };
+        *offset = deprecated::syntax_span(keyword).and_then(|(start, _)| {
+            let local = BytePos(start);
+            let Some(site) = &self.source_scope.source_site else {
+                return Some(local);
+            };
+            // Syntax spans use normalized bytes; the diagnostic adds the raw command start.
+            let at = site.view.to_original(site.syntax_offset(local)?);
+            at.0.checked_sub(site.offset.0).map(BytePos)
+        });
+        let Some((snapshot, goal)) = checkpoint else {
+            return Err(problem);
+        };
+        // Restore the proof state before the failed decision and retain its work charge.
+        // Close only the hypothesis's goal so its enclosing proof still has to check.
+        let spent = self.txn.budget.heartbeats_consumed;
+        *self = snapshot;
+        self.txn.budget.heartbeats_consumed = spent;
+        self.txn.lctx = goal.lctx.clone();
+        let sorry = self.labeled_sorry(instruction, goal.target.clone(), true)?;
+        self.close_proof_goal(goal, sorry.value)?;
+        self.guarded_binding_decision = Some(GuardedBindingDecision::Recovered(Box::new(problem)));
+        Ok(())
+    }
+
+    fn decide_mode(
         &mut self,
         config: &Syntax,
         native_tactic: bool,

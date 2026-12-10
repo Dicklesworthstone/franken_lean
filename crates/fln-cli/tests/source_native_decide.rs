@@ -82,6 +82,17 @@ const ACCEPTED: &[(&str, &str, &str)] = &[
         "'guardedFalse' depends on axioms: [sorryAx]\n'following' depends on axioms: [sorryAx]\n",
     ),
     (
+        "guarded_false_hypothesis",
+        concat!(
+            "/--\nerror: Tactic `native_decide` evaluated that the proposition\n  1 = 2\nis false\n-/\n",
+            "#guard_msgs in\ntheorem nestedGuard : (1 = 2) ∧ (3 = 3) := by\n",
+            "  have bad : 1 = 2 := by native_decide\n  exact ⟨bad, rfl⟩\n",
+            "#print axioms nestedGuard\ntheorem following : 1 = 2 := nestedGuard.1\n",
+            "#print axioms following\n",
+        ),
+        "'nestedGuard' depends on axioms: [sorryAx]\n'following' depends on axioms: [sorryAx]\n",
+    ),
+    (
         "compiled_definition",
         "def d2 : Fin 10 := ⟨3, by native_decide⟩\n#print axioms d2\n",
         "'d2' depends on axioms: [d2._native.native_decide.ax_1]\n",
@@ -90,6 +101,32 @@ const ACCEPTED: &[(&str, &str, &str)] = &[
 
 /// Accepted by the pin and here over a larger import, printing exactly what the pin prints.
 const ACCEPTED_IMPORTS: &[(&str, &str, &str, &str)] = &[
+    (
+        "guarded_noncomputable_theorem",
+        "prelude\nimport Init.Tactics\nimport Init.Classical\n",
+        concat!(
+            "open scoped Classical\n/--\n",
+            "error: Tactic `native_decide` failed. Error: failed to compile definition, ",
+            "consider marking it as 'noncomputable' because it depends on ",
+            "'Classical.propDecidable', which is 'noncomputable'\n-/\n",
+            "#guard_msgs in\n",
+            "theorem guardedNoncomputable : ∃ k : Nat, 2 = 2 * k := by native_decide\n",
+            "#print axioms guardedNoncomputable\n",
+            "theorem following : ∃ k : Nat, 2 = 2 * k := guardedNoncomputable\n",
+            "#print axioms following\n",
+            "/--\n",
+            "error: Tactic `native_decide` failed. Error: failed to compile definition, ",
+            "consider marking it as 'noncomputable' because it depends on ",
+            "'Classical.propDecidable', which is 'noncomputable'\n-/\n",
+            "#guard_msgs in\n",
+            "theorem nested : ∃ k : Nat, 2 = 2 * k := by\n",
+            "  have h : ∃ k : Nat, 2 = 2 * k := by native_decide;\n",
+            "  exact h\n",
+            "#print axioms nested\n",
+        ),
+        "'guardedNoncomputable' depends on axioms: [sorryAx]\n\
+         'following' depends on axioms: [sorryAx]\n'nested' depends on axioms: [sorryAx]\n",
+    ),
     (
         "list_range",
         "prelude\nimport Init.Data.List.Basic\n",
@@ -104,35 +141,65 @@ const ACCEPTED_IMPORTS: &[(&str, &str, &str, &str)] = &[
         "'u' depends on axioms: [u._native.native_decide.ax_1_1]\n",
     ),
     (
+        "guarded_uint_conversion",
+        "prelude\nimport Init.Tactics\nimport Init.Data.UInt.Basic\nimport Init.Data.Repr\n",
+        concat!(
+            "/--\nerror: Tactic `native_decide` evaluated that the proposition\n",
+            "  (Nat.toUInt64 123456789012345678901).toNat = 123456789012345678901\n",
+            "is false\n-/\n#guard_msgs in\n",
+            "theorem guardedConversion : False := by\n",
+            "  have : (123456789012345678901).toUInt64.toNat = 123456789012345678901 := by native_decide\n",
+            "  simp [Nat.toUInt64] at this\n",
+            "#print axioms guardedConversion\n",
+        ),
+        "'guardedConversion' depends on axioms: [propext, sorryAx]\n",
+    ),
+    (
         "compiled_definition_evaluated",
         "prelude\nimport Init.Tactics\nimport Init.Data.Repr\n",
         "def d2 : Fin 10 := ⟨3, by native_decide⟩\n#print axioms d2\n#eval d2.val\n",
         "'d2' depends on axioms: [d2._native.native_decide.ax_1]\n3\n",
     ),
+    (
+        "array_native_map_true",
+        "prelude\nimport Init.Data.Array.Basic\n",
+        "theorem a : (#[1, 2, 3].map (· + 1)).size = 3 := by native_decide\n#print axioms a\n",
+        "'a' depends on axioms: [propext, a._native.native_decide.ax_1_1]\n",
+    ),
 ];
 
 /// Rejected by the pin and here, with the pin's words (its first line).
-const REJECTED: &[(&str, &str, &str)] = &[
+const REJECTED: &[(&str, &str, &str, &str)] = &[
     (
         "false",
+        TACTICS,
         "example : 2 + 2 = 5 := by native_decide\n",
         "Tactic `native_decide` evaluated that the proposition",
     ),
     (
         "decide_native_false",
+        TACTICS,
         "example : 2 + 2 = 5 := by decide +native\n",
         "Tactic `decide` evaluated that the proposition",
     ),
     (
         "free_variable",
+        TACTICS,
         "example (n : Nat) : n + 0 = n := by native_decide\n",
         "Expected type must not contain free variables",
     ),
     // The instance is the local one, so the decision mentions a local.
     (
         "local_instance",
+        TACTICS,
         "example [inst : Decidable (1 = 1)] : 1 = 1 := by native_decide\n",
         "Tactic `native_decide` failed: Cannot native decide proposition with free variables",
+    ),
+    (
+        "array_native_map_false",
+        "prelude\nimport Init.Data.Array.Basic\n",
+        "example : (#[1, 2, 3].map (· + 1)).size = 4 := by native_decide\n",
+        "Tactic `native_decide` evaluated that the proposition",
     ),
 ];
 
@@ -152,13 +219,6 @@ const REFUSED: &[(&str, &str, &str, &str)] = &[
          `+revert` option to automatically clean up and revert free variables\n-/\n#guard_msgs in\n\
          theorem openDecision (n : Nat) : n = 0 := by native_decide\n",
         "not implemented: `#guard_msgs`",
-    ),
-    // `Array.map` runs code this engine's compiler does not cover.
-    (
-        "outside_the_compiled_subset",
-        "prelude\nimport Init.Data.Array.Basic\n",
-        "theorem a : (#[1, 2, 3].map (· + 1)).size = 3 := by native_decide\n",
-        "native evaluation is not supported here",
     ),
     // An instance's route does not carry the axiom to admission.
     (
@@ -337,6 +397,203 @@ fn kernel_decide_matches_the_pin() {
 }
 
 #[test]
+fn check_prints_checked_auxiliaries_from_its_own_scratch_environment() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace();
+    let program = "#check (by decide +kernel : 1 = 1)\n\
+        #check (show 2 + 2 = 4 from by decide +kernel)\n\
+        #check (show 1 = 1 from rfl)\n\
+        #check (by (as_aux_lemma => rfl) : 3 = 3)\n\
+        theorem _check._proof_1 : 4 = 4 := rfl\n\
+        #check (by decide +kernel : 5 = 5)\n\
+        #check _check._proof_1\n";
+    let expected = "_check._proof_1 : 1 = 1\n\
+        have this := _check._proof_1;\nthis : 2 + 2 = 4\n\
+        have this := rfl;\nthis : 1 = 1\n\
+        _check._proof_1 : 3 = 3\n\
+        _check._proof_2 : 5 = 5\n\
+        _check._proof_1 : 4 = 4\n";
+    let ((code, stdout, stderr), pinned) =
+        check(&lib, &root, "check_scratch_aux", TACTICS, program);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert_eq!(stdout, expected);
+    assert!(stderr.is_empty(), "{stderr}");
+    if let Some((code, stdout)) = pinned {
+        assert_eq!(code, Some(0), "{stdout}");
+        assert_eq!(stdout, expected);
+    }
+}
+
+#[test]
+fn check_runs_native_decisions_in_its_own_scratch_environment() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace();
+    let program = "#check (by native_decide : 1 = 1)\n\
+        #check (by decide +native : 2 + 2 = 4)\n\
+        #check (by first | (native_decide; fail) | native_decide : 3 = 3)\n\
+        /--\nerror: Tactic `native_decide` evaluated that the proposition\n  1 = 2\nis false\n-/\n\
+        #guard_msgs in\n#check (by native_decide : 1 = 2)\n\
+        theorem _check._native.native_decide.ax_1 : 4 = 4 := rfl\n\
+        #check (by native_decide : 5 = 5)\n\
+        #check _check._native.native_decide.ax_1\n";
+    let expected = "of_decide_eq_true _check._native.native_decide.ax_1 : 1 = 1\n\
+        of_decide_eq_true _check._native.decide.ax_1 : 2 + 2 = 4\n\
+        of_decide_eq_true _check._native.native_decide.ax_2 : 3 = 3\n\
+        of_decide_eq_true _check._native.native_decide.ax_2 : 5 = 5\n\
+        _check._native.native_decide.ax_1 : 4 = 4\n";
+    let ((code, stdout, stderr), pinned) =
+        check(&lib, &root, "check_native_scratch", TACTICS, program);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert_eq!(stdout, expected);
+    assert!(stderr.is_empty(), "{stderr}");
+    if let Some((code, stdout)) = pinned {
+        assert_eq!(code, Some(0), "{stdout}");
+        assert_eq!(stdout, expected);
+    }
+
+    for (name, source, position, description) in [
+        (
+            "native_at",
+            "#check (by /- λ -/ native_decide : 1 = 2)\n",
+            "3:19",
+            "`native_decide` evaluated",
+        ),
+        (
+            "configured_at",
+            "#check (by\n  decide +native : 1 = 2)\n",
+            "4:2",
+            "`decide` evaluated",
+        ),
+        (
+            "crlf_at",
+            "#check (by\r\n  decide +native : 1 = 2)\r\n",
+            "4:2",
+            "`decide` evaluated",
+        ),
+        (
+            "kernel_at",
+            "theorem f : 1 = 2 := by\n  decide +kernel\n",
+            "4:2",
+            "`decide` proved",
+        ),
+    ] {
+        let expected = format!(
+            "{name}.lean:{position}: error: Tactic {description} that the proposition\n  1 = 2\nis false\n"
+        );
+        let ((code, stdout, stderr), pinned) = check(&lib, &root, name, TACTICS, source);
+        assert_eq!(code, Some(1), "{stdout}{stderr}");
+        assert_eq!(stdout, expected);
+        assert!(stderr.is_empty(), "{stderr}");
+        if let Some((code, stdout)) = pinned {
+            assert_eq!(code, Some(1), "{stdout}");
+            assert_eq!(stdout, expected);
+        }
+    }
+}
+
+#[test]
+fn check_prints_captured_native_output_after_the_query_result() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace();
+    let program = "def traced : Nat := dbgTrace \"scratch native proof\" (fun _ => 7)\n\
+        #check (by native_decide : traced = 7)\n\
+        #check traced\n";
+    let expected = "of_decide_eq_true _check._native.native_decide.ax_1 : traced = 7\n\
+        scratch native proof\ntraced : Nat\n";
+    let ((code, stdout, stderr), pinned) = check(
+        &lib,
+        &root,
+        "check_native_capture",
+        "prelude\nimport Init.Tactics\nimport Init.Util\n",
+        program,
+    );
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert_eq!(stdout, expected);
+    assert!(stderr.is_empty(), "{stderr}");
+    if let Some((code, stdout)) = pinned {
+        assert_eq!(code, Some(0), "{stdout}");
+        assert_eq!(stdout, expected);
+    }
+}
+
+#[test]
+fn fixed_width_numeral_equality_simplifies_with_checked_proofs() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace();
+    let header = "prelude\nimport Init.Tactics\nimport Init.Data.UInt.Basic\n";
+    let program = "theorem distinct8 (h : (256 : UInt8) = 1) : False := by simp at h\n\
+        theorem distinct16 (h : (65536 : UInt16) = 1) : False := by simp at h\n\
+        theorem distinct32 (h : (4294967296 : UInt32) = 1) : False := by simp at h\n\
+        theorem distinct64 (h : (18446744073709551615 : UInt64) = 1) : False := by simpa using h.symm.symm\n\
+        theorem wrapped : (18446744073709551617 : UInt64) = 1 := by simp\n\
+        abbrev Byte := UInt8\n\
+        theorem aliasProof (h : (256 : Byte) = 1) : False := by simp at h\n\
+        example (h : (UInt8.ofNat 257).toNat = 0) : False := by simp at h\n\
+        example (h : (UInt16.ofNat 65537).toNat = 0) : False := by simp at h\n\
+        example (h : (UInt32.ofNat 4294967297).toNat = 0) : False := by simp at h\n\
+        example (h : (UInt64.ofNat 18446744073709551617).toNat = 0) : False := by simp at h\n\
+        axiom UnrelatedConversionProp : Prop\n\
+        axiom UInt64.reduceOfNat : UnrelatedConversionProp\n\
+        example : (UInt64.ofNat 18446744073709551617).toNat = 1 := by\n  simp only [UInt64.reduceOfNat, UInt64.reduceToNat]\n\
+        #print axioms distinct8\n#print axioms distinct16\n#print axioms distinct32\n\
+        #print axioms distinct64\n#print axioms wrapped\n#print axioms aliasProof\n";
+    let expected = "'distinct8' depends on axioms: [propext]\n\
+        'distinct16' depends on axioms: [propext]\n\
+        'distinct32' depends on axioms: [propext]\n\
+        'distinct64' depends on axioms: [propext]\n\
+        'wrapped' depends on axioms: [propext]\n\
+        'aliasProof' depends on axioms: [propext]\n";
+    let ((code, stdout, stderr), pinned) =
+        check(&lib, &root, "fixed_width_defaults", header, program);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert_eq!(stdout, expected);
+    assert!(stderr.is_empty(), "{stderr}");
+    if let Some((code, stdout)) = pinned {
+        assert_eq!(code, Some(0), "{stdout}");
+        assert_eq!(stdout, expected);
+    }
+
+    let ((code, stdout, stderr), pinned) = check(
+        &lib,
+        &root,
+        "unimported_uint_simproc_name",
+        header,
+        "example (h : (256 : UInt8) = 1) : False := by simpa only [UInt8.reduceEq] using h\n",
+    );
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("UInt8.reduceEq"), "{stdout}{stderr}");
+    if let Some((code, stdout)) = pinned {
+        assert_eq!(code, Some(1), "{stdout}");
+        assert!(stdout.contains("UInt8.reduceEq"), "{stdout}");
+    }
+
+    let ((code, stdout, stderr), pinned) = check(
+        &lib,
+        &root,
+        "shadowed_uint_name",
+        header,
+        "axiom P : Prop\naxiom UInt8.reduceEq : P\n\
+         theorem usesTheorem : P := by simp only [UInt8.reduceEq]\n#print axioms usesTheorem\n",
+    );
+    let expected = "'usesTheorem' depends on axioms: [P, propext, UInt8.reduceEq]\n";
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert_eq!(stdout, expected);
+    assert!(stderr.is_empty(), "{stderr}");
+    if let Some((code, stdout)) = pinned {
+        assert_eq!(code, Some(0), "{stdout}");
+        assert_eq!(stdout, expected);
+    }
+}
+
+#[test]
 fn native_decide_matches_the_pin() {
     let Some(lib) = pinned_lib() else {
         return;
@@ -356,8 +613,8 @@ fn native_decide_matches_the_pin() {
             assert_eq!(stdout, expected, "{name}: the pinned lean prints otherwise");
         }
     }
-    for &(name, program, message) in REJECTED {
-        let ((code, stdout, stderr), pinned) = check(&lib, &root, name, TACTICS, program);
+    for &(name, header, program, message) in REJECTED {
+        let ((code, stdout, stderr), pinned) = check(&lib, &root, name, header, program);
         assert_eq!(code, Some(1), "{name}: {program}\n{stdout}{stderr}");
         assert!(
             stdout.contains(message),
@@ -376,6 +633,48 @@ fn native_decide_matches_the_pin() {
         if let Some((code, _)) = pinned {
             assert_eq!(code, Some(0), "{name}: the pinned lean rejects it");
         }
+    }
+}
+
+#[test]
+fn a_failed_array_fold_reports_the_checked_proposition_after_local_bindings() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace();
+    let header = "prelude\nimport Init.Tactics\nimport Init.NotationExtra\n\
+                  import Init.Data.Array.Basic\nimport Init.Data.List.Control\n";
+    let program = r#"#check (#[] : Array Nat)
+#check #[1, 2, 3]
+#check ((· + ·) : Nat → Nat → Nat)
+#check fun (x : Nat) => ((x + ·) : Nat → Nat)
+
+/--
+error: Tactic `native_decide` evaluated that the proposition
+  foldl (fun x1 x2 => x1 + x2) 0 #[1, 2, 3] 0 5 = 0
+is false
+-/
+#guard_msgs in
+theorem Array.foldRefuses : False := by
+  let x := #[1,2,3].foldl (. + .) 0 (stop := 5)
+  have : x = 6 := by rfl
+  have : x = 0 := by native_decide
+  contradiction
+
+#print axioms Array.foldRefuses
+"#;
+    let expected = "#[] : Array Nat\n#[1, 2, 3] : Array Nat\n\
+                    fun x1 x2 => x1 + x2 : Nat → Nat → Nat\n\
+                    fun x x_1 => x + x_1 : Nat → Nat → Nat\n\
+                    'Array.foldRefuses' depends on axioms: [sorryAx]\n";
+    let ((code, stdout, stderr), pinned) =
+        check(&lib, &root, "guarded_array_fold", header, program);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert_eq!(stdout, expected);
+    assert!(stderr.is_empty(), "{stderr}");
+    if let Some((code, stdout)) = pinned {
+        assert_eq!(code, Some(0), "{stdout}");
+        assert_eq!(stdout, expected);
     }
 }
 

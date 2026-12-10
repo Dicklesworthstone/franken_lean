@@ -7,7 +7,8 @@
 //! `Nat.reduceEqDiff`, `reduceBeqDiff`, `reduceBneDiff`, `reduceLeDiff` and `reduceSubDiff`, which
 //! cancel numeral offsets between two sides (`x + 2 = 5` is `x = 3`) through the `Nat.Simproc`
 //! lemmas (`src/Init/Data/Nat/Simproc.lean`), with `Nat.reduceDvd`. `Nat.isValue` is `seval`'s
-//! only and is not here. Beside them runs the core procedure `reduceCtorEq`
+//! only and is not here. The fixed-width UInt procedures (`UInt.lean`) convert and compare
+//! numeral values modulo their width. Beside them runs the core procedure `reduceCtorEq`
 //! (`BuiltinSimprocs/Core.lean:81-91`), which makes an equation between two different
 //! constructors `False`.
 //!
@@ -43,7 +44,7 @@ use fln_bignum::nat::BigNat;
 /// `exponentiation.threshold`'s default, read by `Nat.reducePow`'s `checkExponent`.
 const EXPONENT_THRESHOLD: u64 = 256;
 
-/// One of the pin's default `Nat` procedures, or `reduceCtorEq`.
+/// One of the pin's default numeral procedures, or `reduceCtorEq`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NatSimproc {
     Succ,
@@ -70,10 +71,22 @@ pub(super) enum NatSimproc {
     SubDiff,
     Dvd,
     CtorEq,
+    UInt8Eq,
+    UInt16Eq,
+    UInt32Eq,
+    UInt64Eq,
+    UInt8OfNat,
+    UInt16OfNat,
+    UInt32OfNat,
+    UInt64OfNat,
+    UInt8ToNat,
+    UInt16ToNat,
+    UInt32ToNat,
+    UInt64ToNat,
 }
 
 /// Each procedure with its declaration name, in the enumeration's order.
-const PROCEDURES: [(NatSimproc, &str); 24] = [
+const PROCEDURES: [(NatSimproc, &str); 36] = [
     (NatSimproc::Succ, "Nat.reduceSucc"),
     (NatSimproc::Add, "Nat.reduceAdd"),
     (NatSimproc::Mul, "Nat.reduceMul"),
@@ -98,7 +111,31 @@ const PROCEDURES: [(NatSimproc, &str); 24] = [
     (NatSimproc::SubDiff, "Nat.reduceSubDiff"),
     (NatSimproc::Dvd, "Nat.reduceDvd"),
     (NatSimproc::CtorEq, "reduceCtorEq"),
+    (NatSimproc::UInt8Eq, "UInt8.reduceEq"),
+    (NatSimproc::UInt16Eq, "UInt16.reduceEq"),
+    (NatSimproc::UInt32Eq, "UInt32.reduceEq"),
+    (NatSimproc::UInt64Eq, "UInt64.reduceEq"),
+    (NatSimproc::UInt8OfNat, "UInt8.reduceOfNat"),
+    (NatSimproc::UInt16OfNat, "UInt16.reduceOfNat"),
+    (NatSimproc::UInt32OfNat, "UInt32.reduceOfNat"),
+    (NatSimproc::UInt64OfNat, "UInt64.reduceOfNat"),
+    (NatSimproc::UInt8ToNat, "UInt8.reduceToNat"),
+    (NatSimproc::UInt16ToNat, "UInt16.reduceToNat"),
+    (NatSimproc::UInt32ToNat, "UInt32.reduceToNat"),
+    (NatSimproc::UInt64ToNat, "UInt64.reduceToNat"),
 ];
+
+/// The candidate list for an equality keyed on a fixed-width unsigned carrier.
+fn uint_eq_candidates(carrier: &Expr) -> Option<&'static [NatSimproc]> {
+    use NatSimproc::*;
+    match carrier {
+        t if is_constant(t, "UInt8") => Some(&[UInt8Eq, CtorEq]),
+        t if is_constant(t, "UInt16") => Some(&[UInt16Eq, CtorEq]),
+        t if is_constant(t, "UInt32") => Some(&[UInt32Eq, CtorEq]),
+        t if is_constant(t, "UInt64") => Some(&[UInt64Eq, CtorEq]),
+        _ => None,
+    }
+}
 
 /// The declarations every procedure's result or proof is built from, all in `Init.Prelude`. An
 /// environment lacking one (the source seed) runs none of them.
@@ -132,7 +169,7 @@ const BUILDING_BLOCKS: &[&str] = &[
 ];
 
 impl NatSimproc {
-    fn bit(self) -> u32 {
+    fn bit(self) -> u64 {
         1 << self as u32
     }
 
@@ -142,6 +179,13 @@ impl NatSimproc {
             .iter()
             .find(|(_, text)| *declaration == name(text))
             .map(|(procedure, _)| *procedure)
+    }
+
+    fn uint_equality(self) -> bool {
+        matches!(
+            self,
+            Self::UInt8Eq | Self::UInt16Eq | Self::UInt32Eq | Self::UInt64Eq
+        )
     }
 
     /// A `dsimproc`: it runs where `dsimp` runs, and its result has no proof.
@@ -157,13 +201,17 @@ impl NatSimproc {
                 | Self::SubDiff
                 | Self::Dvd
                 | Self::CtorEq
+                | Self::UInt8Eq
+                | Self::UInt16Eq
+                | Self::UInt32Eq
+                | Self::UInt64Eq
         )
     }
 }
 
 /// The procedures one call runs, as its `SimprocsArray` holds them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::source) struct NatSimprocs(u32);
+pub(in crate::source) struct NatSimprocs(u64);
 
 impl NatSimprocs {
     /// The default set: every procedure (`Simp.getSimprocs`).
@@ -358,6 +406,10 @@ fn nat_step(value: BigNat) -> ProcedureStep {
     }
 }
 
+fn uint_low_bits(value: &BigNat, mask: u64) -> u64 {
+    value.limbs_le().first().copied().unwrap_or_default() & mask
+}
+
 fn lemma(lemma: &'static str, arguments: Vec<Argument>) -> Proof {
     Proof::Lemma { lemma, arguments }
 }
@@ -392,8 +444,17 @@ impl Context {
             return Ok(None);
         }
         match self.resolve_source_name(identifier) {
-            Ok(Some(resolved)) => Ok(NatSimproc::named(&resolved)),
-            Ok(None) => Ok(NatSimproc::named(&identifier.erase_macro_scopes())),
+            // The pin checks the builtin registry even for a resolved declaration.
+            // UInt equality has a hygienic registration distinct from a source theorem.
+            Ok(Some(resolved)) => Ok(NatSimproc::named(&resolved).filter(|procedure| {
+                !procedure.uint_equality()
+                    || self.txn.env.find(&resolved).is_some_and(|entry| {
+                        is_constant(&entry.constant_val().type_, "Lean.Meta.Simp.Simproc")
+                    })
+            })),
+            // The pin also resolves builtin simproc names after ordinary lookup fails.
+            Ok(None) => Ok(NatSimproc::named(&identifier.erase_macro_scopes())
+                .filter(|procedure| !procedure.uint_equality())),
             // An ambiguous name is the theorem path's to report.
             Err(_) => Ok(None),
         }
@@ -711,6 +772,14 @@ impl Context {
         let candidates: &[NatSimproc] = match (head.to_display_string().as_str(), args.len()) {
             ("Nat.succ", 1) => &[Succ],
             ("Nat.gcd", 2) => &[Gcd],
+            ("UInt8.ofNat", 1) => &[UInt8OfNat],
+            ("UInt16.ofNat", 1) => &[UInt16OfNat],
+            ("UInt32.ofNat", 1) => &[UInt32OfNat],
+            ("UInt64.ofNat", 1) => &[UInt64OfNat],
+            ("UInt8.toNat", 1) => &[UInt8ToNat],
+            ("UInt16.toNat", 1) => &[UInt16ToNat],
+            ("UInt32.toNat", 1) => &[UInt32ToNat],
+            ("UInt64.toNat", 1) => &[UInt64ToNat],
             ("HAdd.hAdd", 6) if nat(3) => &[Add],
             ("HMul.hMul", 6) if nat(3) => &[Mul],
             ("HSub.hSub", 6) if nat(3) => &[Sub, SubDiff],
@@ -727,7 +796,29 @@ impl Context {
             ("BEq.beq", 4) if nat(1) => &[BEq, BeqDiff],
             ("bne", 4) if nat(1) => &[BNe, BneDiff],
             ("Eq", 3) if nat(1) => &[EqDiff, CtorEq],
-            ("Eq", 3) => &[CtorEq],
+            ("Eq", 3) => match uint_eq_candidates(args[0]) {
+                Some(candidates) => candidates,
+                None if visit == Visit::Simp
+                    && [UInt8Eq, UInt16Eq, UInt32Eq, UInt64Eq]
+                        .into_iter()
+                        .any(|procedure| set.contains(procedure))
+                    && !args[0].has_loose_bvars()
+                    && !args[0].has_expr_mvar()
+                    && args[1..]
+                        .iter()
+                        .all(|operand| application(operand, "OfNat.ofNat", 3).is_some()) =>
+                {
+                    // The pin's discrimination tree also retrieves these procedures
+                    // through reducible aliases, such as `abbrev Byte := UInt8`.
+                    let carrier = self.whnf_with_transparency(
+                        args[0],
+                        UnificationTransparency::Abbreviations,
+                        false,
+                    )?;
+                    uint_eq_candidates(&carrier).unwrap_or(&[CtorEq])
+                }
+                None => &[CtorEq],
+            },
             ("LE.le", 4) if nat(1) => &[LeDiff],
             ("Dvd.dvd", 4) if nat(1) => &[Dvd],
             _ => &[],
@@ -868,6 +959,19 @@ impl Context {
                     carrier: constant("Bool"),
                 }))
             }
+            // `reduceBinPred` (`UInt.lean`) with `evalPropStep`.
+            UInt8Eq => self.simp_procedure_uint_eq(node, args, "UInt8", u64::from(u8::MAX)),
+            UInt16Eq => self.simp_procedure_uint_eq(node, args, "UInt16", u64::from(u16::MAX)),
+            UInt32Eq => self.simp_procedure_uint_eq(node, args, "UInt32", u64::from(u32::MAX)),
+            UInt64Eq => self.simp_procedure_uint_eq(node, args, "UInt64", u64::MAX),
+            UInt8OfNat => self.simp_procedure_uint_of_nat(args[0], "UInt8", u64::from(u8::MAX)),
+            UInt16OfNat => self.simp_procedure_uint_of_nat(args[0], "UInt16", u64::from(u16::MAX)),
+            UInt32OfNat => self.simp_procedure_uint_of_nat(args[0], "UInt32", u64::from(u32::MAX)),
+            UInt64OfNat => self.simp_procedure_uint_of_nat(args[0], "UInt64", u64::MAX),
+            UInt8ToNat => self.simp_procedure_uint_to_nat(args[0], "UInt8", u64::from(u8::MAX)),
+            UInt16ToNat => self.simp_procedure_uint_to_nat(args[0], "UInt16", u64::from(u16::MAX)),
+            UInt32ToNat => self.simp_procedure_uint_to_nat(args[0], "UInt32", u64::from(u32::MAX)),
+            UInt64ToNat => self.simp_procedure_uint_to_nat(args[0], "UInt64", u64::MAX),
             // `reduceEqDiff` (`Nat.lean:228-247`).
             EqDiff => Ok(match self.simp_procedure_nat_eq(args[1], args[2])? {
                 None => None,
@@ -1081,6 +1185,75 @@ impl Context {
         };
         let arity = value.num_params as usize + value.num_fields as usize;
         Ok((count == arity).then(|| constructor.clone()))
+    }
+
+    fn simp_procedure_uint_eq(
+        &mut self,
+        node: &Expr,
+        args: &[&Expr],
+        type_name: &str,
+        mask: u64,
+    ) -> Result<Option<ProcedureStep>, NatDefinitionElabError> {
+        let Some(left) = self.simp_procedure_numeral(args[1], type_name)? else {
+            return Ok(None);
+        };
+        let Some(right) = self.simp_procedure_numeral(args[2], type_name)? else {
+            return Ok(None);
+        };
+        // `ofNat` keeps the low bits of the value at the target width, even
+        // when the source numeral exceeds u64.
+        let value = uint_low_bits(&left, mask) == uint_low_bits(&right, mask);
+        Ok(Some(ProcedureStep {
+            replacement: truth(value),
+            proof: Proof::Decide {
+                proposition: node.clone(),
+                value,
+            },
+            carrier: proposition(),
+        }))
+    }
+
+    /// `reduceOfNat` in the pinned UInt simproc table: introduce the canonical numeral.
+    fn simp_procedure_uint_of_nat(
+        &mut self,
+        arg: &Expr,
+        type_name: &str,
+        mask: u64,
+    ) -> Result<Option<ProcedureStep>, NatDefinitionElabError> {
+        let instance = Name::from_components([type_name, "instOfNat"]);
+        if !self.txn.env.contains(&instance) {
+            return Ok(None);
+        }
+        let Some(value) = self.simp_procedure_literal(arg)? else {
+            return Ok(None);
+        };
+        // The numeral index is a raw literal inside the carrier's `OfNat`.
+        let numeral = Expr::lit(Literal::Nat(fln_core::expr::NatLit::from_u64(
+            uint_low_bits(&value, mask),
+        )));
+        let carrier = constant(type_name);
+        let dictionary = Expr::app(Expr::const_(instance, Vec::new()), numeral.clone());
+        let replacement = apply(
+            Expr::const_(name("OfNat.ofNat"), vec![Level::zero()]),
+            [carrier.clone(), numeral, dictionary],
+        );
+        Ok(Some(ProcedureStep {
+            replacement,
+            proof: Proof::Definitional,
+            carrier,
+        }))
+    }
+
+    /// `reduceToNat` sees the numeral produced by `reduceOfNat` or written in source.
+    fn simp_procedure_uint_to_nat(
+        &mut self,
+        arg: &Expr,
+        type_name: &str,
+        mask: u64,
+    ) -> Result<Option<ProcedureStep>, NatDefinitionElabError> {
+        Ok(self
+            .simp_procedure_numeral(arg, type_name)?
+            .map(|value| nat_step(BigNat::from_u64(uint_low_bits(&value, mask)))))
     }
 
     /// `Nat.fromExpr?` (`getNatValue?`, `src/Lean/Meta/LitValues.lean:36-41`): a raw numeral, or

@@ -469,7 +469,7 @@ impl Context {
             .unwrap_or_else(Name::anonymous);
         let mut alternatives_out = Vec::new();
         // The tactic alternatives' holes, in order, and the `_` holes' tags.
-        let mut scripts: Vec<(Name, &'a Syntax)> = Vec::new();
+        let mut scripts = Vec::new();
         let mut placeholders: Vec<(Name, Name)> = Vec::new();
         let mut next_placeholder = 1;
         for row in rows {
@@ -506,7 +506,20 @@ impl Context {
                     hole(&name)
                 } else {
                     let name = format!("_fln_rhs_{}", self.fresh_name()?.to_display_string());
-                    scripts.push((Name::from_components([name.as_str()]), body));
+                    let spelling = if self.traces.enabled()
+                        && crate::source::trace::contains_trace(body)
+                        && let [pattern] = expect_null_args(group, "match branch patterns")?
+                        && (pattern.kind() == Some(&Name::from_components(["num"]))
+                            || matches!(pattern, Syntax::Node { kind, args, .. }
+                                if kind == &Name::from_components(["term_+_"])
+                                    && matches!(args.as_slice(), [Syntax::Ident { .. }, _, right]
+                                        if right.kind() == Some(&Name::from_components(["num"])))))
+                    {
+                        Some(pattern)
+                    } else {
+                        None
+                    };
+                    scripts.push((Name::from_components([name.as_str()]), body, spelling));
                     hole(&name)
                 };
                 alternatives_out.push(Syntax::node(
@@ -540,11 +553,15 @@ impl Context {
         self.txn.lctx = goal.lctx.clone();
         let depth = self.begin_refinement();
         let term = self.term_without_implicit_lambda(&syntax, Some(goal.target.clone()))?;
+        let trace_parent = scripts
+            .iter()
+            .any(|(_, _, spelling)| spelling.is_some())
+            .then(|| goal.clone());
         self.finish_refinement(proof, goal, term, depth)?;
         // Each tactic alternative's goal, out of the refinement's goals, runs its block first,
         // in order, as the `case`s after the `refine` do; every other goal keeps its place.
         let mut runs = Vec::new();
-        for (name, body) in scripts {
+        for (name, body, spelling) in scripts {
             self.tick()?;
             let position = proof.work.iter().rposition(|work| {
                 matches!(work, Work::Goal(hole) if self.goal_tags.get(&hole.id) == Some(&name))
@@ -557,6 +574,9 @@ impl Context {
                 return Err(error(TacticError::MalformedScript));
             };
             self.goal_tags.remove(&hole.id);
+            if let (Some(parent), Some(pattern)) = (&trace_parent, spelling) {
+                self.remember_tactic_pattern_display(parent, &hole, pattern)?;
+            }
             // Each alternative's type is the motive's, made from the annotated expected type.
             hole.no_implicit_lambda = true;
             runs.push(Work::Script(hole, self.proof_instructions(body)?));
@@ -579,6 +599,33 @@ impl Context {
         }
         proof.work.extend(runs.into_iter().rev());
         Ok(())
+    }
+
+    /// A tactic `let` pattern uses the term pattern compiler through
+    /// `refine_lift let p := e; ?_` (vendored src/Init/Tactics.lean).
+    pub(super) fn pattern_let_proof_goal(
+        &mut self,
+        proof: &mut ProofState<'_>,
+        goal: ProofGoal,
+        keyword: &Syntax,
+        config: &Syntax,
+        declaration: &Syntax,
+    ) -> Result<(), NatDefinitionElabError> {
+        let atom = |text: &str| Syntax::atom(fln_syntax::source::SourceInfo::None, text);
+        let syntax = Syntax::node(
+            parser_kind(&["Term", "let"]),
+            vec![
+                keyword.clone(),
+                config.clone(),
+                declaration.clone(),
+                Syntax::node(Name::from_components(["null"]), Vec::new()),
+                Syntax::node(
+                    parser_kind(&["Term", "syntheticHole"]),
+                    vec![atom("?"), atom("_")],
+                ),
+            ],
+        );
+        self.refine_lift_term(proof, goal, &syntax)
     }
 
     /// Tactic `let rec d`, the pin's `refine_lift let rec d; ?_` (vendored
@@ -612,9 +659,18 @@ impl Context {
                 ),
             ],
         );
+        self.refine_lift_term(proof, goal, &syntax)
+    }
+
+    fn refine_lift_term(
+        &mut self,
+        proof: &mut ProofState<'_>,
+        goal: ProofGoal,
+        syntax: &Syntax,
+    ) -> Result<(), NatDefinitionElabError> {
         self.txn.lctx = goal.lctx.clone();
         let depth = self.begin_refinement();
-        let term = self.term_without_implicit_lambda(&syntax, Some(goal.target.clone()))?;
+        let term = self.term_without_implicit_lambda(syntax, Some(goal.target.clone()))?;
         let start = proof.work.len();
         self.finish_refinement(proof, goal, term, depth)?;
         // `rotate_right` among the refinement's goals: the last becomes the first.

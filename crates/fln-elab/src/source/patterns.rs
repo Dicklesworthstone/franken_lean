@@ -43,6 +43,7 @@ enum Pattern<'a> {
 struct Row<'a> {
     patterns: Vec<usize>,
     bindings: Vec<(Name, Name)>,
+    named_pattern_columns: HashSet<Name>,
     body: &'a Syntax,
     witness: Name,
 }
@@ -1228,6 +1229,7 @@ impl Context {
                 patterns,
                 body: &alt[3],
                 bindings: Vec::new(),
+                named_pattern_columns: HashSet::new(),
                 witness,
             });
         }
@@ -1268,6 +1270,9 @@ impl Context {
             )?;
             expect_empty_null(&parts[0], "discriminant equality annotation")?;
             let fresh = self.matrix_name()?;
+            if self.traces.enabled() {
+                self.trace_pattern_inputs.insert(fresh.clone());
+            }
             // Retain every original expression, even a wildcard-only column.
             // Every column has a private identity, including global constants.
             // Elimination follows exact local aliases when abstracting motives;
@@ -1451,8 +1456,13 @@ impl Context {
                         // source aliases is simultaneous even for swapped names.
                         for (name, subject) in row.bindings.into_iter().rev() {
                             self.tick()?;
+                            let kind = if row.named_pattern_columns.contains(&subject) {
+                                "matrixAliasWithEquality"
+                            } else {
+                                "matrixAlias"
+                            };
                             body = Syntax::node(
-                                parser_kind(&["Term", "matrixAlias"]),
+                                parser_kind(&["Term", kind]),
                                 vec![identifier(name), identifier(subject), body],
                             );
                         }
@@ -1623,6 +1633,12 @@ impl Context {
                                     }
                                     copy.patterns
                                         .splice(..0, std::iter::repeat_n(0, fields.len()));
+                                }
+                            }
+                            if copy.named_pattern_columns.contains(&subject) {
+                                for field in &fields {
+                                    self.tick()?;
+                                    copy.named_pattern_columns.insert(field.clone());
                                 }
                             }
                             rows.push(copy);

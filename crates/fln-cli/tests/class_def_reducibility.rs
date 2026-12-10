@@ -232,6 +232,42 @@ fn guards_expecting_the_warnings_are_judged() {
 }
 
 #[test]
+fn a_guard_recovers_a_missing_record_dictionary_before_the_class_warning() {
+    let Some(lib) = pinned_toolchain() else {
+        return;
+    };
+    let root = workspace();
+    let program = r#"
+class Missing (α : Type) where
+  value : Nat
+
+class RecordClass where
+  count : Nat
+  prop : Prop
+
+/--
+error: failed to synthesize instance of type class
+  Missing Nat
+
+Hint: Type class instance resolution failures can be inspected with the `set_option trace.Meta.synthInstance true` command.
+---
+warning: Definition `withMissing` of class type must be marked with `@[reducible]` or `@[implicit_reducible]`
+-/
+#guard_msgs in
+def withMissing : RecordClass where
+  count := 7
+  prop := by
+    exact (@Missing.value Nat _) = 0
+
+example : withMissing.count = 7 := rfl
+#print axioms withMissing
+"#;
+    let (ours, pinned) = outputs(&lib, &root, "guarded_missing_dictionary", program);
+    assert_eq!(pinned, "'withMissing' depends on axioms: [sorryAx]\n");
+    assert_eq!(ours, pinned);
+}
+
+#[test]
 fn reducibility_warnings_match_the_pin() {
     let Some(lib) = pinned_toolchain() else {
         return;

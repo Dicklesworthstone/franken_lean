@@ -65,14 +65,6 @@ fn matches_hygiene(syntax: &Syntax, hygiene: &Name) -> Result<bool, NatDefinitio
     Ok(hygiene_info_name(&parts[1])? == hygiene)
 }
 
-/// A fresh binder name: the atomic numeric name do-notation's generated binders use
-/// (`do_control_name`). No source identifier can spell a numeric name, escaped or not, so it
-/// never captures one; it stands in for the pin's macro-scoped `x` / `x1`, … , which differ
-/// only in how they print.
-fn hygienic(serial: u64) -> Name {
-    Name::num(Name::anonymous(), serial)
-}
-
 impl Context {
     /// The pin's `expandParen` / `expandTuple` / `expandTypeAscription` cdot step on one rebuilt
     /// node; any other node, or one with no `·` in its scope, is returned unchanged.
@@ -99,10 +91,25 @@ impl Context {
         }
         let hygiene = hygiene.ok_or_else(|| failure(SourceInferenceError::Scope))?;
         let mut names = Vec::with_capacity(count);
-        for _ in 0..count {
+        // Keep the pin's display stems under a fresh scope. Use a numeric
+        // context reserved for this expansion, outside source module names.
+        let context = Name::num(Name::anonymous(), 0);
+        for index in 1..=count {
             let serial = self.next;
             self.fresh_name()?;
-            names.push(hygienic(serial));
+            let stem = if count == 1 {
+                "x".to_owned()
+            } else {
+                format!("x{index}")
+            };
+            names.push(
+                fln_syntax::hygiene::add_macro_scope(
+                    &context,
+                    &Name::str(Name::anonymous(), stem),
+                    serial,
+                )
+                .map_err(|_| failure(SourceInferenceError::Scope))?,
+            );
         }
         let scope = std::mem::replace(&mut args[1], null(Vec::new()));
         let scope = self.replace_cdots(scope, &names, &hygiene)?;

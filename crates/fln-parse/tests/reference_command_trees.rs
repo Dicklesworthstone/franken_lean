@@ -4661,6 +4661,10 @@ fn a_declarations_warning_sits_where_the_pin_puts_it() {
             "/-- doc -/\nprotected def Foo.bar : Nat := sorry",
             "Foo.bar",
         ),
+        (
+            "/-- doc -/\ntheorem advertised (x : Nat) : x ≃ x := by sorry",
+            "advertised",
+        ),
         ("instance named : C := sorry", "named"),
         ("@[instance] def g : C := sorry", "g : C"),
         ("example : Eq 1 2 := sorry", "example"),
@@ -4674,6 +4678,10 @@ fn a_declarations_warning_sits_where_the_pin_puts_it() {
         );
     }
     assert_eq!(declaration_warning_offset(b"#eval 1"), None);
+    assert_eq!(
+        declaration_warning_offset("def ≃ advertised : Nat := sorry".as_bytes()),
+        None
+    );
 }
 
 #[test]

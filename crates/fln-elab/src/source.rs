@@ -102,6 +102,7 @@ pub struct InstanceSynthesisFailure {
     pub offset: Option<BytePos>,
     pub numeral: Option<(fln_core::expr::NatLit, Expr)>,
     pub lean_message: Option<String>,
+    recovery_goal: Option<MVarId>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -716,6 +717,18 @@ impl SourceEquation {
 }
 
 #[derive(Clone)]
+enum GuardedBindingDecision {
+    Pending(BytePos),
+    Recovered(Box<NatDefinitionElabError>),
+}
+
+#[derive(Clone)]
+struct GuardedInstanceRecovery {
+    target: Option<MVarId>,
+    in_body: bool,
+}
+
+#[derive(Clone)]
 struct Context {
     inspection: Option<inspect::Probe>,
     references: Option<inspect::ReferenceCollector>,
@@ -731,6 +744,12 @@ struct Context {
     // reads leaves the term (and with it every use of the hypothesis it rewrote).
     discarded_lets: std::collections::HashSet<FVarId>,
     trace_local_names: std::collections::HashMap<FVarId, Name>,
+    trace_auxiliary_locals: std::collections::HashSet<FVarId>,
+    trace_pattern_inputs: std::collections::HashSet<Name>,
+    trace_pattern_aliases: std::collections::HashSet<FVarId>,
+    trace_pattern_cases: std::collections::HashMap<FVarId, trace::PatternCase>,
+    trace_body_binders: std::collections::HashSet<FVarId>,
+    trace_local_function_replay: bool,
     // Declared Pi binder names for equation-column and opened-lambda locals whose
     // `lctx` names are inaccessible or renamed (`| 0 => ...`, `fun y => ...`).
     // Recursive self-references consult this table so named calls `(n := ...)`
@@ -766,6 +785,8 @@ struct Context {
     source_scope: SourceScope,
     /// The pin's `getDeclName?`, independent of recursion's temporary owner.
     diagnostic_declaration: Option<Name>,
+    guarded_binding_decision: Option<GuardedBindingDecision>,
+    guarded_instance: Option<GuardedInstanceRecovery>,
     // Speculative tactics must observe rigid typing failures before choosing
     // their successful alternative. Outside speculation, ordinary final K1
     // admission retains its existing error boundary.
@@ -827,6 +848,7 @@ struct Context {
     inaccessible_columns: std::collections::HashSet<Name>,
     // Only compiler-generated aliases may expose their already checked referent.
     matrix_aliases: std::collections::HashMap<FVarId, Expr>,
+    pattern_equality_aliases: std::collections::HashSet<FVarId>,
     // Distinct symbolic columns can select one constructor field. Only the typed matcher
     // creates these aliases, and both names are unspellable generated column identities.
     matrix_field_aliases: std::collections::HashMap<Name, Name>,
@@ -1032,6 +1054,12 @@ impl Context {
             conv_goals: std::collections::HashSet::new(),
             discarded_lets: std::collections::HashSet::new(),
             trace_local_names: std::collections::HashMap::new(),
+            trace_auxiliary_locals: std::collections::HashSet::new(),
+            trace_pattern_inputs: std::collections::HashSet::new(),
+            trace_pattern_aliases: std::collections::HashSet::new(),
+            trace_pattern_cases: std::collections::HashMap::new(),
+            trace_body_binders: std::collections::HashSet::new(),
+            trace_local_function_replay: false,
             declared_binder_names: std::collections::HashMap::new(),
             unnamed_fields: std::collections::HashSet::new(),
             private_proof_body: None,
@@ -1046,6 +1074,8 @@ impl Context {
             declaration_header_probe: None,
             source_scope: SourceScope::default(),
             diagnostic_declaration: None,
+            guarded_binding_decision: None,
+            guarded_instance: None,
             attempt_depth: 0,
             simp_discharge_depth: 0,
             tactic_macro_depth: 0,
@@ -1074,6 +1104,7 @@ impl Context {
             matrix_rows: std::collections::HashSet::new(),
             inaccessible_columns: std::collections::HashSet::new(),
             matrix_aliases: std::collections::HashMap::new(),
+            pattern_equality_aliases: std::collections::HashSet::new(),
             matrix_field_aliases: std::collections::HashMap::new(),
             matrix_record_projections: std::collections::HashMap::new(),
             matrix_shared_columns: std::collections::HashSet::new(),
@@ -3611,7 +3642,11 @@ impl Context {
                                         tasks.push(Task::Visit(body, expected, finish));
                                         continue;
                                     }
-                                    if kind == &parser_kind(&["Term", "matrixAlias"]) {
+                                    let pattern_equality =
+                                        kind == &parser_kind(&["Term", "matrixAliasWithEquality"]);
+                                    if pattern_equality
+                                        || kind == &parser_kind(&["Term", "matrixAlias"])
+                                    {
                                         let [Syntax::Ident { val: name, .. }, subject, body] =
                                             args.as_slice()
                                         else {
@@ -3639,6 +3674,13 @@ impl Context {
                                             value.value.clone(),
                                         );
                                         self.matrix_aliases.insert(id.clone(), value.value.clone());
+                                        if pattern_equality {
+                                            self.pattern_equality_aliases.insert(id.clone());
+                                        } else if self.traces.enabled() {
+                                            // A tactic alternative can observe this local after
+                                            // elaboration has exited the matrix alias's scope.
+                                            self.trace_pattern_aliases.insert(id.clone());
+                                        }
                                         tasks.push(Task::LetBody(
                                             saved,
                                             id,
@@ -4616,7 +4658,7 @@ impl Context {
                                     values.pop().expect("ascribed term follows its annotation");
                                 // Pinned `elabTypeAscription` (`Lean/Elab/BuiltinNotation.lean:133-146`)
                                 // elaborates `(e : T)` without wrapping in an identity `let`, whereas
-                                // `show T from e` (`BuiltinNotation.lean:428-432`) emits
+                                // `show T from e` (`BuiltinNotation.lean`, `elabShow`) emits
                                 // `have this : T := e; this`. Drop the wrapper for `(e : T)` once
                                 // `term.type_` is verified equal to `annotation`; retain it when
                                 // unverified or mismatched so K1 still checks the written annotation
@@ -4641,7 +4683,11 @@ impl Context {
                                 } else {
                                     Typed {
                                         value: Expr::let_e(
-                                            Name::anonymous(),
+                                            if show {
+                                                Name::from_components(["this"])
+                                            } else {
+                                                Name::anonymous()
+                                            },
                                             annotation.clone(),
                                             term.value,
                                             Expr::bvar(0)
@@ -5545,11 +5591,15 @@ impl Context {
                                     // on that argument (e.g. Inhabited.mk (fun x => ...)),
                                     // unless it is an instance's output, which the pin
                                     // leaves to the instance (`resultIsOutParamSupport`),
-                                    // or Prop, which may need a Boolean result coercion.
+                                    // Prop, which may need a Boolean result coercion, or
+                                    // an application that still has defaults to insert
+                                    // (`getResultingTypeCore?`).
                                     if rest.is_empty()
                                         && propagates
                                         && !codomain.has_loose_bvar(0)
                                         && let Some(expected) = &expected
+                                        && (explicit
+                                            || !self.has_optional_or_auto_parameter(&codomain)?)
                                         && self
                                             .application_result_out_param(&function, explicit)?
                                             .is_none()
@@ -5817,6 +5867,7 @@ impl Context {
                                 }
                             }
                             Task::LocalFunctionCheck(mut build) => {
+                                self.remember_trace_body_binders(build.parameters());
                                 let mut active = 0;
                                 for attempt in &attempts {
                                     self.tick()?;
@@ -5854,6 +5905,7 @@ impl Context {
                             }
                             Task::LocalFunctionStart(mut build, column) => {
                                 self.start_local_function_value(&mut build, column)?;
+                                self.remember_trace_body_binders(build.parameters());
                                 let value = build.value_syntax;
                                 let expected = build.result_type.clone();
                                 let postponed_start = self.postponed_application_errors.len();
@@ -5901,6 +5953,12 @@ impl Context {
                                 if let Some(omitted) = &build.omitted {
                                     self.settle_omitted_result(omitted)?;
                                 }
+                                if let Some(index) = build.checkpoint
+                                    && let Some(Attempt::LocalFunction(checkpoint, _)) =
+                                        attempts.get_mut(index)
+                                {
+                                    checkpoint.complete_source_body();
+                                }
                                 let value = self.close_local_function(&build, value)?;
                                 if let Some(index) = build.checkpoint {
                                     if index + 1 != attempts.len() {
@@ -5908,6 +5966,7 @@ impl Context {
                                     }
                                     let (saved_tasks, saved_values) = match attempts.pop() {
                                         Some(Attempt::LocalFunction(checkpoint, _)) => {
+                                            checkpoint.end_trace_replay(self);
                                             (checkpoint.tasks, checkpoint.values)
                                         }
                                         Some(Attempt::LocalInference(checkpoint, _)) => {
@@ -6108,6 +6167,7 @@ impl Context {
                                 let id = FVarId(self.fresh_name()?);
                                 if matches!(binding_kind, LetKind::LetRec) {
                                     self.register_partial_local_alias(&id, &value.value)?;
+                                    self.remember_trace_auxiliary(&id);
                                 }
                                 if binding_kind.opaque() {
                                     // A `have` witness is checked, but cannot unfold in
@@ -6683,6 +6743,7 @@ impl Context {
                                 pending = queue;
                                 self.tick()?;
                                 if checkpoint.retry(&problem) {
+                                    checkpoint.start_trace_replay(self);
                                     let (build, column) = checkpoint.begin(attempts.len());
                                     attempts
                                         .push(Attempt::LocalFunction(checkpoint, pending.clone()));
@@ -7228,11 +7289,46 @@ pub fn is_instance(syntax: &Syntax) -> bool {
             && args[1].kind() == Some(&parser_kind(&["Command", "instance"])))
 }
 
-/// The guarded source route can recover a theorem consisting of one decision
-/// tactic that reports a known false result. A longer proof could leave
-/// earlier diagnostics or auxiliaries.
-pub fn is_direct_decision_theorem(syntax: &Syntax) -> bool {
-    fn matches(syntax: &Syntax) -> Result<bool, NatDefinitionElabError> {
+enum GuardedRecoverySite {
+    DecisionBody,
+    DecisionBinding(BytePos),
+    StructureBody,
+}
+
+/// Whether the guard supports recovery inside this declaration's body.
+pub fn is_guarded_recovery_definition(syntax: &Syntax) -> bool {
+    guarded_recovery_site(syntax).is_some()
+}
+
+fn guarded_recovery_site(syntax: &Syntax) -> Option<GuardedRecoverySite> {
+    if let Ok([modifiers, definition]) = expect_node(
+        syntax,
+        &parser_kind(&["Command", "declaration"]),
+        2,
+        "declaration",
+    ) && let Ok(modifiers) = expect_node(
+        modifiers,
+        &parser_kind(&["Command", "declModifiers"]),
+        7,
+        "definition modifiers",
+    ) && modifiers[1..]
+        .iter()
+        .all(|modifier| expect_empty_null(modifier, "absent definition modifier").is_ok())
+        && let Ok([_, _, _, value, _]) = expect_node(
+            definition,
+            &parser_kind(&["Command", "definition"]),
+            5,
+            "definition",
+        )
+        && value.kind() == Some(&parser_kind(&["Command", "whereStructInst"]))
+    {
+        return Some(GuardedRecoverySite::StructureBody);
+    }
+    guarded_decision_site(syntax)
+}
+
+fn guarded_decision_site(syntax: &Syntax) -> Option<GuardedRecoverySite> {
+    fn theorem_body(syntax: &Syntax) -> Result<&Syntax, NatDefinitionElabError> {
         let command = expect_node(
             syntax,
             &parser_kind(&["Command", "declaration"]),
@@ -7269,12 +7365,11 @@ pub fn is_direct_decision_theorem(syntax: &Syntax) -> bool {
         expect_empty_null(&suffix[0], "absent termination hint")?;
         expect_empty_null(&suffix[1], "absent decreasing proof")?;
         expect_empty_null(&value[3], "absent where clause")?;
-        let proof = expect_node(
-            &value[1],
-            &parser_kind(&["Term", "byTactic"]),
-            2,
-            "by proof",
-        )?;
+        Ok(&value[1])
+    }
+
+    fn tactic_rows(syntax: &Syntax) -> Result<&[Syntax], NatDefinitionElabError> {
+        let proof = expect_node(syntax, &parser_kind(&["Term", "byTactic"]), 2, "by proof")?;
         let sequence = expect_node(
             &proof[1],
             &parser_kind(&["Tactic", "tacticSeq"]),
@@ -7287,15 +7382,48 @@ pub fn is_direct_decision_theorem(syntax: &Syntax) -> bool {
             1,
             "indented tactics",
         )?;
-        let [tactic] = expect_null_args(&indented[0], "tactic sequence rows")? else {
-            return Ok(false);
-        };
-        Ok(
-            tactic.kind() == Some(&parser_kind(&["Tactic", "nativeDecide"]))
-                || tactic.kind() == Some(&parser_kind(&["Tactic", "decide"])),
-        )
+        let rows = expect_null_args(&indented[0], "tactic sequence rows")?;
+        // A final semicolon belongs to this sequence, including when the next
+        // outer tactic dedents out of a nested `by`. It introduces no tactic.
+        match rows.split_last() {
+            Some((Syntax::Atom { val, .. }, tactics)) if val == ";" => Ok(tactics),
+            _ => Ok(rows),
+        }
     }
-    matches(syntax).unwrap_or(false)
+
+    let is_decision = |tactic: &Syntax| {
+        tactic.kind() == Some(&parser_kind(&["Tactic", "nativeDecide"]))
+            || tactic.kind() == Some(&parser_kind(&["Tactic", "decide"]))
+    };
+    let rows = tactic_rows(theorem_body(syntax).ok()?).ok()?;
+    if let [tactic] = rows
+        && is_decision(tactic)
+    {
+        return Some(GuardedRecoverySite::DecisionBody);
+    }
+    // The tactic sequence stores its line breaks and semicolons between rows.
+    // Leave the final instruction for the proof's continuation.
+    let mut prefix = rows.iter().step_by(2);
+    prefix.next_back()?;
+    let have = parser_kind(&["Tactic", "tacticHave__"]);
+    let let_ = parser_kind(&["Tactic", "tacticLet__"]);
+    // Straight-line local bindings before the decision run normally. The
+    // enclosing proof must still have a continuation after the failed binding.
+    for instruction in prefix {
+        if instruction.kind() == Some(&let_) {
+            continue;
+        }
+        let parts = expect_node(instruction, &have, 3, "have tactic").ok()?;
+        let (_, type_, value) = tactics::local_declaration(&parts[2], true).ok()?;
+        if type_.is_some()
+            && let Ok([tactic]) = tactic_rows(value)
+            && is_decision(tactic)
+        {
+            let (start, _) = deprecated::syntax_span(tactic)?;
+            return Some(GuardedRecoverySite::DecisionBinding(BytePos(start)));
+        }
+    }
+    None
 }
 
 /// An untrusted instance candidate and the header-selected body visibility.
@@ -7600,20 +7728,20 @@ fn definition_scoped_with_effects(
     definition_scoped_elaboration(syntax, environment, kernel, scope, true, None)
 }
 
-/// Elaborate a guarded theorem, returning the original proven-false body
-/// diagnostic alongside its candidate with a synthetic `sorryAx` proof.
+/// Elaborate a guarded declaration, returning its recovered body diagnostic
+/// alongside the candidate with the synthetic `sorryAx` term.
 /// The caller compares the diagnostic and admits the candidate normally.
-pub fn elaborate_guarded_decision_theorem(
+pub fn elaborate_guarded_recovery_definition(
     syntax: &Syntax,
     environment: &Environment,
     kernel: Budget,
     scope: &SourceScope,
 ) -> Result<(ElaboratedDeclaration, Option<NatDefinitionElabError>), NatDefinitionElabError> {
-    if scope.exports_declaration() || !is_direct_decision_theorem(syntax) {
+    let Some(site) = guarded_recovery_site(syntax).filter(|_| !scope.exports_declaration()) else {
         return Err(NatDefinitionElabError::UnexpectedSyntax {
-            expected: "a local theorem with a single decision tactic",
+            expected: "a supported local declaration for guarded body recovery",
         });
-    }
+    };
     let mut recovered = None;
     let elaborated = definition_scoped_elaboration(
         syntax,
@@ -7621,7 +7749,7 @@ pub fn elaborate_guarded_decision_theorem(
         kernel,
         scope,
         true,
-        Some(&mut recovered),
+        Some((site, &mut recovered)),
     )?;
     Ok((elaborated, recovered))
 }
@@ -7632,7 +7760,7 @@ fn definition_scoped_elaboration(
     kernel: Budget,
     scope: &SourceScope,
     native: bool,
-    recovered: Option<&mut Option<NatDefinitionElabError>>,
+    recovery: Option<(GuardedRecoverySite, &mut Option<NatDefinitionElabError>)>,
 ) -> Result<ElaboratedDeclaration, NatDefinitionElabError> {
     let scope = scope.for_declaration(syntax)?;
     let mut context = Context::scoped(environment, kernel, &scope)?;
@@ -7640,7 +7768,25 @@ fn definition_scoped_elaboration(
     if native {
         context.native = scope.native.clone();
     }
-    let declaration = definition_in_context_named(syntax, &mut context, None, recovered)?;
+    let declaration = match recovery {
+        Some((GuardedRecoverySite::DecisionBody, recovered)) => {
+            definition_in_context_named(syntax, &mut context, None, Some(recovered))?
+        }
+        Some((GuardedRecoverySite::DecisionBinding(at), recovered)) => {
+            context.guarded_binding_decision = Some(GuardedBindingDecision::Pending(at));
+            let declaration = definition_in_context_named(syntax, &mut context, None, None)?;
+            if let Some(GuardedBindingDecision::Recovered(problem)) =
+                context.guarded_binding_decision.take()
+            {
+                *recovered = Some(*problem);
+            }
+            declaration
+        }
+        Some((GuardedRecoverySite::StructureBody, recovered)) => {
+            recover_structure_instance(syntax, &mut context, recovered)?
+        }
+        None => definition_in_context_named(syntax, &mut context, None, None)?,
+    };
     let local_functions = context.lift_local_functions(&declaration)?;
     Ok(ElaboratedDeclaration {
         declaration,
@@ -7651,6 +7797,53 @@ fn definition_scoped_elaboration(
         irreducible: context.well_founded_definition,
         noncomputable: context.noncomputable_definition,
     })
+}
+
+fn recover_structure_instance(
+    syntax: &Syntax,
+    context: &mut Context,
+    recovered: &mut Option<NatDefinitionElabError>,
+) -> Result<Declaration, NatDefinitionElabError> {
+    // Neither pass can execute native tactics. Replay may repeat elaboration
+    // but must never repeat native output or effects.
+    context.native = None;
+    let before = context.clone();
+    context.guarded_instance = Some(GuardedInstanceRecovery {
+        target: None,
+        in_body: false,
+    });
+    let problem = match definition_in_context_named(syntax, context, None, None) {
+        Ok(declaration) => return Ok(declaration),
+        Err(problem) => problem,
+    };
+    let NatDefinitionElabError::Inference(SourceInferenceError::InstanceSynthesisRequired(Some(
+        failure,
+    ))) = &problem
+    else {
+        return Err(problem);
+    };
+    let Some(target) = failure.recovery_goal.clone() else {
+        return Err(problem);
+    };
+    // Retry only the dictionary whose definitive failure escaped the first
+    // pass. Speculative candidates still see their ordinary search failures.
+    let spent = context.txn.budget.heartbeats_consumed;
+    *context = before;
+    context.txn.budget.heartbeats_consumed = spent;
+    context.guarded_instance = Some(GuardedInstanceRecovery {
+        target: Some(target),
+        in_body: false,
+    });
+    let declaration = definition_in_context_named(syntax, context, None, None)?;
+    if context
+        .guarded_instance
+        .take()
+        .is_none_or(|recovery| recovery.target.is_some())
+    {
+        return Err(problem);
+    }
+    *recovered = Some(problem);
+    Ok(declaration)
 }
 
 /// The pin's `checkValidAutoBoundImplicitName` (Lean/Elab/AutoBound.lean): only
@@ -8737,6 +8930,17 @@ fn definition_elaboration(
         body
     };
     context.watch_equation_patterns(body);
+    // The pin cleans the ambient section locals as well as the freshly opened
+    // header domains when it enters the declaration's value (MutualDef.lean).
+    if context.traces.enabled() {
+        let locals = context.txn.lctx.decls();
+        context
+            .trace_body_binders
+            .extend(locals.iter().map(|local| local.id.clone()));
+    }
+    if let Some(recovery) = &mut context.guarded_instance {
+        recovery.in_body = true;
+    }
     let body_result = context.definition_body(
         name,
         &parameters,
@@ -8745,12 +8949,17 @@ fn definition_elaboration(
         termination.as_ref(),
         header_parameters,
     );
+    if let Some(recovery) = &mut context.guarded_instance {
+        recovery.in_body = false;
+    }
     let mut term = match body_result {
         Err(problem)
             if matches!(
                 &problem,
                 NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
-                    TacticError::NativeDecideFalse { .. } | TacticError::KernelDecideFalse { .. },
+                    TacticError::NativeDecideFalse { .. }
+                        | TacticError::NativeDecideNoncomputable { .. }
+                        | TacticError::KernelDecideFalse { .. },
                 ))
             ) =>
         {
@@ -9165,8 +9374,13 @@ pub(super) fn query(
     kernel: Budget,
     evaluate: bool,
 ) -> Result<Declaration, NatDefinitionElabError> {
-    query_in(syntax, name, Context::new(environment, kernel), evaluate)
-        .map(|(declaration, _)| declaration)
+    query_in(
+        syntax,
+        name,
+        &mut Context::new(environment, kernel),
+        evaluate,
+    )
+    .map(|(declaration, _)| declaration)
 }
 
 /// [`query`] with names resolved in a source scope (namespaces, `open`). With the candidate
@@ -9183,18 +9397,51 @@ pub(super) fn query_scoped(
     query_in(
         syntax,
         name,
-        Context::scoped(environment, kernel, scope)?,
+        &mut Context::scoped(environment, kernel, scope)?,
         evaluate,
     )
+}
+
+/// The query candidate and the ordered declarations it needs in its scratch environment.
+pub struct ElaboratedCheck {
+    pub declaration: Declaration,
+    pub section_variables: Vec<usize>,
+    pub auxiliary_declarations: Vec<Declaration>,
+}
+
+pub(super) fn check_with_auxiliaries(
+    syntax: &Syntax,
+    name: Name,
+    environment: &Environment,
+    kernel: Budget,
+    scope: &scope::SourceScope,
+) -> Result<ElaboratedCheck, NatDefinitionElabError> {
+    let mut context = Context::scoped(environment, kernel, scope)?;
+    if syntax.kind() == Some(&parser_kind(&["Command", "check"])) {
+        // The reference runs `#check` under `withDeclName _check` and rolls
+        // the environment back after the command.
+        context.allow_auxiliary_declarations = true;
+        context.native = scope.native.clone();
+        context.aux_names = Some(tactics::AuxNames::new(
+            Name::from_components(["_check"]),
+            false,
+        ));
+    }
+    let (declaration, section_variables) = query_in(syntax, name, &mut context, false)?;
+    Ok(ElaboratedCheck {
+        declaration,
+        section_variables,
+        auxiliary_declarations: context.auxiliary_declarations,
+    })
 }
 
 fn query_in(
     syntax: &Syntax,
     name: Name,
-    mut context: Context,
+    context: &mut Context,
     evaluate: bool,
 ) -> Result<(Declaration, Vec<usize>), NatDefinitionElabError> {
-    let (term, level_params, section) = query_term(syntax, &name, &mut context, evaluate)?;
+    let (term, level_params, section) = query_term(syntax, &name, context, evaluate)?;
     Ok((
         query_declaration(
             name,

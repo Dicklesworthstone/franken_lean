@@ -526,9 +526,8 @@ mod tests {
             let mut preparation = Preparation::new(&changed, IngressLimits::default());
             assert!(matches!(
                 preparation.implementation_target(&name("Lean.Name.str")),
-                Err(IngressError::UnsupportedNode {
-                    kind: "noncomputable runtime dependency",
-                })
+                Err(IngressError::NoncomputableDependency { name: dependency })
+                    if dependency == name("Lean.Name.str._override")
             ));
             assert!(!preparation.name_model_checked);
             assert!(preparation.lambdas.is_empty());

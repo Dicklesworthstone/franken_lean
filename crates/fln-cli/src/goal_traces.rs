@@ -14,9 +14,12 @@ impl Message<'_> {
         }
     }
 
-    /// Whether a linter logged it after the command, so after the command's own output.
+    /// Whether it was logged after the command's own output.
     pub fn follows_output(&self) -> bool {
-        matches!(self, Self::Warning(warning) if warning.follows_output)
+        match self {
+            Self::Trace(trace) => trace.follows_output,
+            Self::Warning(warning) => warning.follows_output,
+        }
     }
 
     pub fn emit(
@@ -89,9 +92,8 @@ pub(super) fn ordered<'a>(
         messages.push(Message::Trace(trace));
     }
     messages.extend(completed.warnings.iter().map(Message::Warning));
-    // Stable sorting keeps raw trace execution order, including failed choices.
-    // A declaration's post-admission warning follows its elaboration traces.
-    messages.sort_by_key(Message::command);
+    // Stable sorting preserves the order of observations within each phase.
+    messages.sort_by_key(|message| (message.command(), message.follows_output()));
     Ok(messages)
 }
 

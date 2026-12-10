@@ -8,6 +8,21 @@ fn app<const N: usize>(head: Expr, arguments: [Expr; N]) -> Expr {
     arguments.into_iter().fold(head, Expr::app)
 }
 
+/// A named pattern binder can be a let alias of a private numeric matrix
+/// column. A source let referring to another named binder is independent.
+fn private_pattern_field<'a>(
+    context: &'a LocalContext,
+    local: &LocalDecl,
+) -> Option<&'a LocalDecl> {
+    let ExprNode::FVar { id } = local.value.as_ref()?.node() else {
+        return None;
+    };
+    context.find(id).filter(|field| {
+        field.user_name.parent().is_anonymous()
+            && matches!(field.user_name.leaf_view(), LeafView::Num(_))
+    })
+}
+
 impl Context {
     /// Generalize exact elaborated occurrences in the goal, optionally keeping
     /// the equation `e = x`. The parent proof applies a fresh universal theorem
@@ -329,11 +344,33 @@ impl Context {
                 .find_by_user_name(val)
                 .filter(|local| !self.is_matrix_hypothesis(local))
                 .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(val.clone())))?;
+            if self.pattern_equality_aliases.contains(&local.id) {
+                return Err(error(TacticError::ClearNamedPatternEquality));
+            }
             if !removed.insert(local.id.clone()) {
                 return Err(failure(SourceInferenceError::UnknownConstant(val.clone())));
             }
+            // The pin binds this constructor field once. Leaving behind its
+            // private column would let instance search still use the cleared
+            // field, and would miss dependencies written against that column.
+            if let Some(field) = private_pattern_field(&goal.lctx, local) {
+                removed.insert(field.id.clone());
+            }
         }
-        if let Some(blocked) = self.clear_blocker(&goal, &removed)? {
+        if let Some(mut blocked) = self.clear_blocker(&goal, &removed)? {
+            if let TacticError::ClearDependency { local, dependent } = &mut blocked {
+                for name in std::iter::once(local).chain(dependent.iter_mut()) {
+                    for alias in goal.lctx.decls().iter().rev() {
+                        self.tick()?;
+                        if private_pattern_field(&goal.lctx, alias)
+                            .is_some_and(|field| field.user_name == *name)
+                        {
+                            *name = alias.user_name.clone();
+                            break;
+                        }
+                    }
+                }
+            }
             return Err(error(blocked));
         }
         self.push_cleared_goal(proof, goal, &removed)

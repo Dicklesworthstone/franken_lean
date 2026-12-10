@@ -226,7 +226,8 @@ pub(crate) fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8)
             SourceInferenceError::OwnedMacroSuspension { .. } => ("capability", false, 5),
             SourceInferenceError::Tactic(
                 fln_elab::source::TacticError::SimprocUnsupported(_)
-                | fln_elab::source::TacticError::SimpSetUnsupported(_),
+                | fln_elab::source::TacticError::SimpSetUnsupported(_)
+                | fln_elab::source::TacticError::ClearNamedPatternEquality,
             ) => ("capability", false, 5),
             SourceInferenceError::Tactic(fln_elab::source::TacticError::AuxLemmaUnsupported(_)) => {
                 ("capability", false, 5)

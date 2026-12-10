@@ -651,20 +651,15 @@ pub const ROWS: &[Row] = &[
         Bool(true),
         "Lean/PrettyPrinter/Delaborator/Options.lean:119",
         Inert(
-            "it names auto-generated metavariables in output, and this engine prints none: \
-             the printer refuses them, and the one message that shows one spells it `?_`, \
-             the pin's spelling with this option off",
+            "it changes generated metavariable names, which the printer cannot reconstruct. \
+             The supported placeholders under `pp.mvars false` take precedence over it",
         ),
     ),
     row(
         "pp.mvars",
         Bool(true),
         "Lean/PrettyPrinter/Delaborator/Options.lean:109",
-        Inert(
-            "it names metavariables in output, and this engine prints none: the printer \
-             refuses them, and the one message that shows one spells it `?_`, the pin's \
-             spelling with this option off",
-        ),
+        Honored,
     ),
     row(
         "pp.explicit",
@@ -972,10 +967,9 @@ mod tests {
             admitted("pp.raw", DataValue::OfBool(true)),
             Err(OptionRefusal::Unknown { .. })
         ));
-        // No metavariable name is ever printed here, so either spelling is the pin's.
         assert_eq!(
             admitted("pp.mvars", DataValue::OfBool(false)),
-            Ok(Effect::NoChange)
+            Ok(Effect::Honored)
         );
         assert_eq!(
             admitted("maxRecDepth", DataValue::OfNat(10_000)),
@@ -1112,9 +1106,9 @@ mod tests {
         // `pp.structureInstances` and `pp.structureInstanceTypes` in
         // `Printer::structure_instance`; `pp.fieldNotation`, `pp.instances` and
         // `pp.instanceTypes` in `Printer::explicit_application`; `pp.match` in
-        // `Printer::builtin_unreproduced`. `fln-cli`'s `source_check_pp_options` sets each one
-        // against the pinned binary, and `pretty::options`' unit test reads `pp.all`'s
-        // implications.
+        // `Printer::builtin_unreproduced`. `fln-cli`'s `source_check_pp_options` tests these
+        // settings against the pin, and `pretty::options`' unit test reads `pp.all`'s defaults.
+        // `source_tactic_match_letrec` checks `pp.mvars false` on a captured goal.
         assert_eq!(
             honored,
             [
@@ -1169,6 +1163,7 @@ mod tests {
                 "pp.tagAppFns",
                 "pp.instances",
                 "pp.instanceTypes",
+                "pp.mvars",
                 "pp.explicit",
                 "pp.proofs"
             ]
