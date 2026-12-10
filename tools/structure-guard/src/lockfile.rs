@@ -452,6 +452,11 @@ pub struct SuiteLock {
     pub suites: BTreeMap<String, SuitePin>,
     /// allowed suite package -> repo
     pub crates: BTreeMap<String, String>,
+    /// suite package -> its package directory relative to the repo's pinned checkout, for a
+    /// package that does not live at the repository root (e.g. `crates/fastmcp-server`). Absent
+    /// means the root. A direct dependency on the package must resolve to exactly
+    /// `<pin.path>/<subdir>`; it never widens the binding to "anywhere in the repository".
+    pub crate_subdirs: BTreeMap<String, PathBuf>,
     pub reference: Option<(String, String, String)>,
     pub reference_tree: Option<String>,
     pub corpus: Option<(String, String, String)>,
@@ -472,6 +477,129 @@ fn absolute_normal_path(value: &str) -> Option<PathBuf> {
     }
     let normalized: PathBuf = path.components().collect();
     (normalized.to_str() == Some(value)).then_some(normalized)
+}
+
+/// A package subdirectory named by a SUITE.lock `crate` row: relative, built only of normal
+/// components (no `.`, `..`, root or prefix), non-empty, and spelled exactly as it normalizes
+/// (no doubled or trailing separator), so the row cannot name a path outside its repository or
+/// one that two spellings could alias.
+fn relative_normal_path(value: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(value);
+    if value.is_empty()
+        || path.is_absolute()
+        || !path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    let normalized: PathBuf = path.components().collect();
+    (normalized.to_str() == Some(value)).then_some(normalized)
+}
+
+fn audit_root_patch(
+    root: &Path,
+    lock: &SuiteLock,
+    patch: &manifest::RootPatch,
+    findings: &mut Vec<Finding>,
+) {
+    let refuse = |detail: String| Finding {
+        code: "FLN-STRUCT-021",
+        path: format!("Cargo.toml:{}", patch.line),
+        detail,
+    };
+    let Some(repo) = lock.crates.get(&patch.name) else {
+        findings.push(refuse(format!(
+            "[patch.crates-io] redirects `{}`, which is not a SUITE.lock suite package; the root may only patch a suite package to its pinned checkout",
+            patch.name
+        )));
+        return;
+    };
+    let Some(pin) = lock.suites.get(repo) else {
+        return; // parse_suite_lock already rejects a crate row naming an unknown repo.
+    };
+    let joined = root.join(&patch.path);
+    if fs::symlink_metadata(&joined).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        findings.push(refuse(format!(
+            "[patch.crates-io] `{}` path `{}` is a symlink rather than the SUITE.lock authority path",
+            patch.name, patch.path
+        )));
+        return;
+    }
+    let declared = match fs::canonicalize(&joined) {
+        Ok(path) => path,
+        Err(error) => {
+            findings.push(refuse(format!(
+                "[patch.crates-io] `{}` path `{}` cannot be resolved: {error}",
+                patch.name, patch.path
+            )));
+            return;
+        }
+    };
+    let Ok(pinned_root) = fs::canonicalize(&pin.path) else {
+        return; // the checkout itself is reported by the suite-repo pass.
+    };
+    let expected = match lock.crate_subdirs.get(&patch.name) {
+        Some(subdir) => pinned_root.join(subdir),
+        None => pinned_root,
+    };
+    if declared != expected {
+        findings.push(refuse(format!(
+            "[patch.crates-io] `{}` resolves to `{}`, but package→repo→SUITE.lock binds `{}`",
+            patch.name,
+            declared.display(),
+            expected.display()
+        )));
+    }
+}
+
+/// Resolve a suite package's `x.workspace = true` markers the way Cargo does for the one layout
+/// this guard admits: the package's workspace root is the pinned repository's root manifest.
+/// Every other layout is refused rather than approximated. A package declaring its own
+/// `[workspace]` would inherit from itself, and a `Cargo.toml` between the package and the root
+/// could be a nearer workspace. An inherited key the root does not define stays `None`, which the
+/// caller reports as a version or license mismatch rather than reading as a pass.
+fn resolve_suite_inheritance(
+    pin: &SuitePin,
+    package_dir: &Path,
+    package: &manifest::SuitePackageManifest,
+) -> Result<manifest::SuiteWorkspacePackage, String> {
+    let root = fs::canonicalize(&pin.path)
+        .map_err(|error| format!("pinned checkout cannot be canonicalized: {error}"))?;
+    if package_dir != root {
+        if package.declares_workspace {
+            return Err(
+                "the package manifest declares its own [workspace], so Cargo would not inherit from the repository root"
+                    .to_string(),
+            );
+        }
+        let relative = package_dir
+            .strip_prefix(&root)
+            .map_err(|_| "the package directory is outside its pinned checkout".to_string())?;
+        let mut intermediate = root.clone();
+        let components: Vec<Component<'_>> = relative.components().collect();
+        for component in components.iter().take(components.len().saturating_sub(1)) {
+            intermediate.push(component);
+            if intermediate.join("Cargo.toml").exists() {
+                return Err(format!(
+                    "`{}` sits between the package and the repository root and could be a nearer workspace",
+                    intermediate.join("Cargo.toml").display()
+                ));
+            }
+        }
+    }
+    let root_manifest = root.join("Cargo.toml");
+    let text = fs::read_to_string(&root_manifest)
+        .map_err(|error| format!("`{}` is unavailable: {error}", root_manifest.display()))?;
+    let defaults =
+        manifest::parse_suite_workspace_package(&text, &root_manifest.display().to_string())?;
+    if package.version_inherited && defaults.version.is_none() {
+        return Err("version.workspace = true but [workspace.package] has no version".to_string());
+    }
+    if package.license_inherited && defaults.license.is_none() {
+        return Err("license.workspace = true but [workspace.package] has no license".to_string());
+    }
+    Ok(defaults)
 }
 
 fn is_exact_nightly(s: &str) -> bool {
@@ -567,7 +695,7 @@ pub fn parse_suite_lock(text: &str) -> Result<SuiteLock, String> {
                     return Err(err("duplicate suite row"));
                 }
             }
-            "crate" if tokens.len() == 3 => {
+            "crate" if tokens.len() == 3 || tokens.len() == 4 => {
                 if !is_safe_atom(tokens[1]) {
                     return Err(err("crate package name contains unsupported characters"));
                 }
@@ -581,6 +709,15 @@ pub fn parse_suite_lock(text: &str) -> Result<SuiteLock, String> {
                     .is_some()
                 {
                     return Err(err("duplicate crate row"));
+                }
+                if let Some(subdir) = tokens.get(3) {
+                    let subdir = subdir
+                        .strip_prefix("path=")
+                        .and_then(relative_normal_path)
+                        .ok_or_else(|| {
+                            err("crate row path must be path=<relative normalized subdirectory>")
+                        })?;
+                    lock.crate_subdirs.insert(tokens[1].to_string(), subdir);
                 }
             }
             "reference" if tokens.len() == 5 => {
@@ -1559,6 +1696,20 @@ pub fn audit(root: &Path, graph: &GraphFile) -> Vec<Finding> {
                 });
             }
         }
+        // The root may redirect a registry package with `[patch.crates-io]` only when that
+        // package is a SUITE.lock suite package and the redirect lands exactly on its pinned
+        // checkout (plus the row's subdirectory). This is what unifies a suite repository that
+        // names a sibling suite package by registry version (fastmcp_rust's `asupersync =
+        // "=0.7.0"`) with the pinned checkout, and it is all a patch may do here: a non-suite
+        // package, another path, or a symlink is refused, so the table cannot substitute a
+        // registry crate with local code.
+        if let Ok(text) = fs::read_to_string(root.join("Cargo.toml"))
+            && let Ok(root_manifest) = manifest::parse_root_manifest(&text, "Cargo.toml")
+        {
+            for patch in &root_manifest.crates_io_patches {
+                audit_root_patch(root, lock, patch, &mut findings);
+            }
+        }
         for pkg in lock.crates.keys() {
             if !graph.suite_deps.iter().any(|s| s == pkg) {
                 findings.push(Finding {
@@ -1768,8 +1919,15 @@ pub fn audit(root: &Path, graph: &GraphFile) -> Vec<Finding> {
                             continue;
                         }
                     };
+                    // The package directory is the canonical pin joined with the row's lexically
+                    // normal subdirectory, and the comparison stays exact: `declared` is canonical,
+                    // so a subdirectory reached through a symlink inside the repository is refused
+                    // rather than followed, and a row naming a subdirectory refuses the repo root.
                     let expected = match fs::canonicalize(&pin.path) {
-                        Ok(path) => path,
+                        Ok(path) => match lock.crate_subdirs.get(&dependency.name) {
+                            Some(subdir) => path.join(subdir),
+                            None => path,
+                        },
                         Err(_) => continue, // FLN-STRUCT-031 emitted above.
                     };
                     if declared != expected {
@@ -1814,6 +1972,29 @@ pub fn audit(root: &Path, graph: &GraphFile) -> Vec<Finding> {
                             continue;
                         }
                     };
+                    let mut suite_manifest = suite_manifest;
+                    if suite_manifest.version_inherited || suite_manifest.license_inherited {
+                        match resolve_suite_inheritance(pin, &declared, &suite_manifest) {
+                            Ok(defaults) => {
+                                if suite_manifest.version_inherited {
+                                    suite_manifest.version = defaults.version;
+                                }
+                                if suite_manifest.license_inherited {
+                                    suite_manifest.license = defaults.license;
+                                }
+                            }
+                            Err(detail) => {
+                                findings.push(suite_finding(
+                                    &display,
+                                    format!(
+                                        "suite package `{}` inherits workspace metadata that cannot be resolved exactly: {detail}",
+                                        dependency.name
+                                    ),
+                                ));
+                                continue;
+                            }
+                        }
+                    }
                     if suite_manifest.name != dependency.name {
                         findings.push(suite_finding(
                             &display,

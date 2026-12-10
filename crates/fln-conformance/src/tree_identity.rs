@@ -458,7 +458,7 @@ impl ResidueBreach {
 /// **`tools/structure-guard` is converted, and its rows are gone from this table rather
 /// than zeroed.** That was the population blocked on *one line*: the crate is `kind=tool`
 /// in `ci/WORKSPACE_GRAPH.txt`, `FLN-STRUCT-007` exempts tool crates from the layering law
-/// outright (`checks.rs:1863`, `(CrateKind::Tool, _) => {}`), and `DEP_SECTIONS`
+/// outright (`checks.rs:2335`, `(CrateKind::Tool, _) => {}`), and `DEP_SECTIONS`
 /// (`manifest.rs:45`) counts `dev-dependencies`, so the edge needed a dev-dependency plus
 /// one acknowledgement row and nothing else. Deleting the rows rather than setting them to
 /// zero is the repairer's obligation stated three paragraphs up: a retained row keeps its

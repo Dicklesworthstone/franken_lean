@@ -55,7 +55,12 @@ crate frankentui       repo=frankentui
 crate franken_markdown repo=franken_markdown
 crate fmd-font         repo=franken_markdown
 crate fmd-math         repo=franken_markdown
-crate fastmcp_rust     repo=fastmcp_rust
+crate fastmcp-core      repo=fastmcp_rust path=crates/fastmcp-core
+crate fastmcp-protocol  repo=fastmcp_rust path=crates/fastmcp-protocol
+crate fastmcp-transport repo=fastmcp_rust path=crates/fastmcp-transport
+crate fastmcp-server    repo=fastmcp_rust path=crates/fastmcp-server
+crate fastmcp-client    repo=fastmcp_rust path=crates/fastmcp-client
+crate fastmcp-console   repo=fastmcp_rust path=crates/fastmcp-console
 crate atp              repo=atp
 crate frankentorch     repo=frankentorch
 

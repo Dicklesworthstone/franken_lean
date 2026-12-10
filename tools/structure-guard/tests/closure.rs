@@ -832,3 +832,482 @@ fn registry_closure_enforces_suite_reachability_and_offline_vendoring() {
     assert_eq!(codes(&stale_version), vec!["FLN-STRUCT-019"]);
     assert!(stale_version.findings[0].detail.contains("block-buffer"));
 }
+
+// ---- suite packages in a subdirectory, inherited metadata, and root patches -----------------
+//
+// fastmcp_rust's packages live in `crates/<name>` of their repository, inherit `version` and
+// `license` from `[workspace.package]`, and name asupersync by registry version, so admitting them
+// needed three narrow extensions: a SUITE.lock `crate` row may name the package's subdirectory, a
+// suite manifest's `x.workspace = true` resolves from the pinned repository's root, and the root
+// manifest may `[patch.crates-io]` a suite package onto its own pinned checkout. Every cell below
+// that passes has a sibling that must still refuse.
+
+const SUBDIR_WORKSPACE_ROOT: &str = "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nlicense = \"MIT\"\n";
+const SUBDIR_PACKAGE: &str = "[package]\nname = \"asupersync\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\npublish = false\n\n[dependencies]\n";
+const INHERITING_PACKAGE: &str = "[package]\nname = \"asupersync\"\nversion.workspace = true\nedition = \"2024\"\nlicense.workspace = true\npublish = false\n\n[dependencies]\n";
+
+/// The asupersync fixture with its package in `crates/asupersync` of the pinned checkout. `row`
+/// is the SUITE.lock crate row, `declared` the dependency path, and the package manifest at the
+/// subdirectory is `package`; the repository root becomes a workspace manifest.
+fn add_subdir_asupersync(
+    files: &mut Vec<(String, String)>,
+    row: &str,
+    declared: &str,
+    package: &str,
+) {
+    add_asupersync_dependency(files, declared);
+    replace_fragment(
+        files,
+        "SUITE.lock",
+        "crate asupersync repo=asupersync\n",
+        row,
+    );
+    replace(files, "suite/asupersync/Cargo.toml", SUBDIR_WORKSPACE_ROOT);
+    files.push((
+        "suite/asupersync/crates/asupersync/Cargo.toml".to_string(),
+        package.to_string(),
+    ));
+}
+
+const SUBDIR_ROW: &str = "crate asupersync repo=asupersync path=crates/asupersync\n";
+const SUBDIR_DEP: &str = "@FIXTURE_ROOT@/suite/asupersync/crates/asupersync";
+
+#[test]
+fn a_suite_crate_row_binds_its_package_subdirectory_exactly() {
+    let clean = run_with("subdir-clean", |files| {
+        add_subdir_asupersync(files, SUBDIR_ROW, SUBDIR_DEP, SUBDIR_PACKAGE);
+    });
+    assert!(
+        clean.findings.is_empty(),
+        "exact subdirectory binding: {:?}",
+        clean.findings
+    );
+
+    // A row naming a subdirectory no longer admits the repository root.
+    let root_dep = run_with("subdir-row-root-dep", |files| {
+        add_subdir_asupersync(
+            files,
+            SUBDIR_ROW,
+            "@FIXTURE_ROOT@/suite/asupersync",
+            SUBDIR_PACKAGE,
+        );
+        replace(files, "suite/asupersync/Cargo.toml", SUBDIR_PACKAGE);
+    });
+    assert_eq!(codes(&root_dep), vec!["FLN-STRUCT-020"]);
+    assert!(
+        root_dep.findings[0]
+            .detail
+            .contains("package→repo→SUITE.lock")
+    );
+
+    // A row without `path=` still binds the root, so a subdirectory dependency is refused.
+    let unrowed = run_with("subdir-dep-root-row", |files| {
+        add_subdir_asupersync(
+            files,
+            "crate asupersync repo=asupersync\n",
+            SUBDIR_DEP,
+            SUBDIR_PACKAGE,
+        );
+    });
+    assert_eq!(codes(&unrowed), vec!["FLN-STRUCT-020"]);
+
+    // Some other subdirectory of the same pinned repository is refused too.
+    let sibling = run_with("subdir-sibling", |files| {
+        add_subdir_asupersync(
+            files,
+            SUBDIR_ROW,
+            "@FIXTURE_ROOT@/suite/asupersync/crates/other",
+            SUBDIR_PACKAGE,
+        );
+        files.push((
+            "suite/asupersync/crates/other/Cargo.toml".to_string(),
+            SUBDIR_PACKAGE.to_string(),
+        ));
+    });
+    assert_eq!(codes(&sibling), vec!["FLN-STRUCT-020"]);
+}
+
+#[test]
+fn a_crate_row_subdirectory_must_be_relative_and_lexically_normal() {
+    for bad in ["../x", "/abs/x", "a/./b", "a//b", "a/", ".", ""] {
+        let out = run_with("subdir-grammar", |files| {
+            add_subdir_asupersync(
+                files,
+                &format!("crate asupersync repo=asupersync path={bad}\n"),
+                SUBDIR_DEP,
+                SUBDIR_PACKAGE,
+            );
+        });
+        assert!(
+            codes(&out).contains(&"FLN-STRUCT-016")
+                && out
+                    .findings
+                    .iter()
+                    .any(|f| f.detail.contains("crate row path")),
+            "path={bad:?} must be a SUITE.lock grammar refusal: {:?}",
+            out.findings
+        );
+    }
+}
+
+#[test]
+fn a_subdirectory_reached_through_a_symlink_is_refused() {
+    let mut files = base_files();
+    add_subdir_asupersync(&mut files, SUBDIR_ROW, SUBDIR_DEP, SUBDIR_PACKAGE);
+    // The real package lives at `elsewhere/asupersync`; `crates` is a link to `elsewhere`.
+    files.retain(|(path, _)| path != "suite/asupersync/crates/asupersync/Cargo.toml");
+    files.push((
+        "suite/asupersync/elsewhere/asupersync/Cargo.toml".to_string(),
+        SUBDIR_PACKAGE.to_string(),
+    ));
+    let root = materialize("subdir-symlink", &files);
+    std::os::unix::fs::symlink(
+        root.join("suite/asupersync/elsewhere"),
+        root.join("suite/asupersync/crates"),
+    )
+    .expect("plant the intermediate symlink");
+    let out = checks::run(&root).expect("guard runs");
+    assert_eq!(codes(&out), vec!["FLN-STRUCT-020"], "{:?}", out.findings);
+    assert!(out.findings[0].detail.contains("package→repo→SUITE.lock"));
+}
+
+#[test]
+fn inherited_suite_metadata_resolves_from_the_pinned_root_and_is_still_compared() {
+    let clean = run_with("inherit-clean", |files| {
+        add_subdir_asupersync(files, SUBDIR_ROW, SUBDIR_DEP, INHERITING_PACKAGE);
+    });
+    assert!(
+        clean.findings.is_empty(),
+        "exact inheritance: {:?}",
+        clean.findings
+    );
+
+    let inline = run_with("inherit-inline", |files| {
+        add_subdir_asupersync(
+            files,
+            SUBDIR_ROW,
+            SUBDIR_DEP,
+            &INHERITING_PACKAGE
+                .replace("version.workspace = true", "version = { workspace = true }"),
+        );
+    });
+    assert!(
+        inline.findings.is_empty(),
+        "inline-table inheritance: {:?}",
+        inline.findings
+    );
+
+    // The resolved value is compared like a literal one: inheritance is never a pass by itself.
+    let drift = run_with("inherit-version-drift", |files| {
+        add_subdir_asupersync(files, SUBDIR_ROW, SUBDIR_DEP, INHERITING_PACKAGE);
+        replace(
+            files,
+            "suite/asupersync/Cargo.toml",
+            &SUBDIR_WORKSPACE_ROOT.replace("version = \"0.1.0\"", "version = \"0.2.0\""),
+        );
+    });
+    assert_eq!(
+        codes(&drift),
+        vec!["FLN-STRUCT-018"],
+        "{:?}",
+        drift.findings
+    );
+    assert!(
+        drift.findings[0]
+            .detail
+            .contains("`0.2.0` != allowlist/lock version `0.1.0`")
+    );
+
+    let license_drift = run_with("inherit-license-drift", |files| {
+        add_subdir_asupersync(files, SUBDIR_ROW, SUBDIR_DEP, INHERITING_PACKAGE);
+        replace(
+            files,
+            "suite/asupersync/Cargo.toml",
+            &SUBDIR_WORKSPACE_ROOT.replace("license = \"MIT\"", "license = \"Apache-2.0\""),
+        );
+    });
+    assert_eq!(
+        codes(&license_drift),
+        vec!["FLN-STRUCT-018"],
+        "{:?}",
+        license_drift.findings
+    );
+
+    // Inheriting a key the root does not define is an unresolvable inheritance, not `None`.
+    let absent = run_with("inherit-absent", |files| {
+        add_subdir_asupersync(files, SUBDIR_ROW, SUBDIR_DEP, INHERITING_PACKAGE);
+        replace(
+            files,
+            "suite/asupersync/Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nlicense = \"MIT\"\n",
+        );
+    });
+    assert_eq!(
+        codes(&absent),
+        vec!["FLN-STRUCT-020"],
+        "{:?}",
+        absent.findings
+    );
+    assert!(absent.findings[0].detail.contains("has no version"));
+
+    // `license-file` is not an SPDX string, inherited or not.
+    let license_file = run_with("inherit-license-file", |files| {
+        add_subdir_asupersync(
+            files,
+            SUBDIR_ROW,
+            SUBDIR_DEP,
+            &INHERITING_PACKAGE
+                .replace("license.workspace = true", "license-file.workspace = true"),
+        );
+        replace(
+            files,
+            "suite/asupersync/Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nlicense-file = \"LICENSE\"\n",
+        );
+    });
+    assert_eq!(
+        codes(&license_file),
+        vec!["FLN-STRUCT-018"],
+        "{:?}",
+        license_file.findings
+    );
+    assert!(
+        license_file.findings[0]
+            .detail
+            .contains("license `missing`")
+    );
+}
+
+#[test]
+fn inheritance_refuses_every_layout_where_cargo_could_resolve_elsewhere() {
+    // A manifest between the package and the root could be a nearer workspace.
+    let intermediate = run_with("inherit-intermediate", |files| {
+        add_subdir_asupersync(files, SUBDIR_ROW, SUBDIR_DEP, INHERITING_PACKAGE);
+        files.push((
+            "suite/asupersync/crates/Cargo.toml".to_string(),
+            SUBDIR_WORKSPACE_ROOT.to_string(),
+        ));
+    });
+    assert_eq!(
+        codes(&intermediate),
+        vec!["FLN-STRUCT-020"],
+        "{:?}",
+        intermediate.findings
+    );
+    assert!(intermediate.findings[0].detail.contains("nearer workspace"));
+
+    // A package declaring its own [workspace] inherits from itself.
+    let own_workspace = run_with("inherit-own-workspace", |files| {
+        add_subdir_asupersync(
+            files,
+            SUBDIR_ROW,
+            SUBDIR_DEP,
+            &format!("{INHERITING_PACKAGE}\n[workspace]\n"),
+        );
+    });
+    assert_eq!(
+        codes(&own_workspace),
+        vec!["FLN-STRUCT-020"],
+        "{:?}",
+        own_workspace.findings
+    );
+    assert!(
+        own_workspace.findings[0]
+            .detail
+            .contains("declares its own [workspace]")
+    );
+
+    for (tag, package) in [
+        (
+            "inherit-false",
+            INHERITING_PACKAGE.replace("version.workspace = true", "version.workspace = false"),
+        ),
+        (
+            "inherit-and-literal",
+            INHERITING_PACKAGE.replace(
+                "version.workspace = true",
+                "version.workspace = true\nversion = \"0.1.0\"",
+            ),
+        ),
+        (
+            "inherit-inline-extra",
+            INHERITING_PACKAGE.replace(
+                "version.workspace = true",
+                "version = { workspace = true, path = \"x\" }",
+            ),
+        ),
+        (
+            "inherit-name",
+            INHERITING_PACKAGE.replace("name = \"asupersync\"", "name.workspace = true"),
+        ),
+    ] {
+        let out = run_with(tag, |files| {
+            add_subdir_asupersync(files, SUBDIR_ROW, SUBDIR_DEP, &package);
+        });
+        assert_eq!(
+            codes(&out),
+            vec!["FLN-STRUCT-020"],
+            "{tag}: {:?}",
+            out.findings
+        );
+        assert!(
+            out.findings[0]
+                .detail
+                .contains("failed audited package metadata extraction"),
+            "{tag}: {:?}",
+            out.findings
+        );
+    }
+}
+
+/// The asupersync fixture plus a root `[patch.crates-io]` table.
+fn with_root_patch(files: &mut Vec<(String, String)>, patch_table: &str) {
+    add_asupersync_dependency(files, "@FIXTURE_ROOT@/suite/asupersync");
+    append(
+        files,
+        "Cargo.toml",
+        &format!("\n[patch.crates-io]\n{patch_table}"),
+    );
+}
+
+#[test]
+fn the_root_may_patch_only_a_suite_package_onto_its_pinned_checkout() {
+    let clean = run_with("patch-clean", |files| {
+        with_root_patch(files, "asupersync = { path = \"suite/asupersync\" }\n");
+    });
+    assert!(
+        clean.findings.is_empty(),
+        "suite patch at the pin: {:?}",
+        clean.findings
+    );
+
+    // The smuggling vector the rule exists to close: a registry crate swapped for local code.
+    let non_suite = run_with("patch-non-suite", |files| {
+        with_root_patch(files, "serde = { path = \"vendor-local/serde\" }\n");
+        files.push((
+            "vendor-local/serde/Cargo.toml".to_string(),
+            "[package]\nname = \"serde\"\nversion = \"1.0.0\"\n".to_string(),
+        ));
+    });
+    assert_eq!(
+        codes(&non_suite),
+        vec!["FLN-STRUCT-021"],
+        "{:?}",
+        non_suite.findings
+    );
+    assert!(
+        non_suite.findings[0]
+            .detail
+            .contains("not a SUITE.lock suite package")
+    );
+
+    let wrong_path = run_with("patch-wrong-path", |files| {
+        with_root_patch(files, "asupersync = { path = \"suite/not-pinned\" }\n");
+        files.push((
+            "suite/not-pinned/Cargo.toml".to_string(),
+            SUBDIR_PACKAGE.to_string(),
+        ));
+    });
+    assert_eq!(
+        codes(&wrong_path),
+        vec!["FLN-STRUCT-021"],
+        "{:?}",
+        wrong_path.findings
+    );
+    assert!(
+        wrong_path.findings[0]
+            .detail
+            .contains("package→repo→SUITE.lock")
+    );
+
+    let missing = run_with("patch-missing-path", |files| {
+        with_root_patch(files, "asupersync = { path = \"suite/absent\" }\n");
+    });
+    assert_eq!(
+        codes(&missing),
+        vec!["FLN-STRUCT-021"],
+        "{:?}",
+        missing.findings
+    );
+
+    // Shapes the grammar refuses outright: a git source, extra keys, an empty table, a duplicate
+    // entry, and every other patch or replacement table.
+    for (tag, tail) in [
+        (
+            "patch-git",
+            "\n[patch.crates-io]\nasupersync = { git = \"https://example.invalid/a\" }\n",
+        ),
+        (
+            "patch-extra-key",
+            "\n[patch.crates-io]\nasupersync = { path = \"suite/asupersync\", version = \"0.1.0\" }\n",
+        ),
+        ("patch-empty", "\n[patch.crates-io]\n"),
+        (
+            "patch-other-registry",
+            "\n[patch.other]\nasupersync = { path = \"suite/asupersync\" }\n",
+        ),
+        (
+            "patch-replace",
+            "\n[replace]\n\"asupersync:0.1.0\" = { path = \"suite/asupersync\" }\n",
+        ),
+        (
+            "patch-duplicate",
+            "\n[patch.crates-io]\nasupersync = { path = \"suite/asupersync\" }\nasupersync = { path = \"suite/asupersync\" }\n",
+        ),
+    ] {
+        let out = run_with(tag, |files| {
+            add_asupersync_dependency(files, "@FIXTURE_ROOT@/suite/asupersync");
+            append(files, "Cargo.toml", tail);
+        });
+        assert_eq!(
+            codes(&out),
+            vec!["FLN-STRUCT-021"],
+            "{tag}: {:?}",
+            out.findings
+        );
+    }
+}
+
+#[test]
+fn a_root_patch_through_a_symlink_is_refused() {
+    let mut files = base_files();
+    with_root_patch(&mut files, "asupersync = { path = \"linked\" }\n");
+    let root = materialize("patch-symlink", &files);
+    std::os::unix::fs::symlink(root.join("suite/asupersync"), root.join("linked"))
+        .expect("plant the symlink");
+    let out = checks::run(&root).expect("guard runs");
+    assert_eq!(codes(&out), vec!["FLN-STRUCT-021"], "{:?}", out.findings);
+    assert!(out.findings[0].detail.contains("is a symlink"));
+}
+
+#[test]
+fn the_suite_universe_names_packages_that_exist() {
+    let universe_refusal = |tag: &str, package: &str| {
+        let out = run_with(tag, |files| {
+            let graph = format!("{GRAPH}suite-dep {package}\n");
+            replace(files, "ci/WORKSPACE_GRAPH.txt", &graph);
+        });
+        out.findings
+            .iter()
+            .any(|f| f.code == "FLN-STRUCT-024" && f.detail.contains(package))
+    };
+    // fastmcp_rust's real packages are admitted (they still need SUITE.lock rows, which this cell
+    // does not add, so FLN-STRUCT-020 is expected and is not what is asserted here).
+    for package in [
+        "fastmcp-core",
+        "fastmcp-protocol",
+        "fastmcp-transport",
+        "fastmcp-server",
+        "fastmcp-client",
+        "fastmcp-console",
+        "asupersync-macros",
+    ] {
+        assert!(
+            !universe_refusal("universe-admits", package),
+            "`{package}` is a package of an admitted suite repository"
+        );
+    }
+    // The repository name was never a package, and an arbitrary registry crate is not suite.
+    assert!(universe_refusal("universe-retired-name", "fastmcp_rust"));
+    assert!(universe_refusal("universe-outsider", "serde"));
+}

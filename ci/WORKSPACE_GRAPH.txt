@@ -155,7 +155,7 @@ edge fln-conformance -> fln-olean  # kernel replay decodes real Reference oleans
 edge fln-conformance -> fln-hash   # kernel-replay evidence hashes fixture inputs canonically (evidence-runner lane)
 edge fln-conformance -> fln-verdict # corpus schema projection exercises the CNF/model/proof wire formats (franken_lean-dgxa)
 edge structure-guard -> fln-core   # observes the authoritative D18 scanner; never reimplements or controls product semantics (franken_lean-r2st)
-edge structure-guard -> fln-conformance # dev-dependency only: its rigs resolve the repository through fln_conformance::checked_workspace_root!() so a cross-tree test binary refuses instead of reporting a verdict about the checkout that compiled it (fln-cross-tree-baked-root-k60n). FLN-STRUCT-007 exempts kind=tool from layering (checks.rs:1863); a second copy of the predicate in this crate is the defect that bead is an instance of
+edge structure-guard -> fln-conformance # dev-dependency only: its rigs resolve the repository through fln_conformance::checked_workspace_root!() so a cross-tree test binary refuses instead of reporting a verdict about the checkout that compiled it (fln-cross-tree-baked-root-k60n). FLN-STRUCT-007 exempts kind=tool from layering (checks.rs:2335); a second copy of the predicate in this crate is the defect that bead is an instance of
 edge fln-comp -> fln-core          # bounded post-elaboration Expr ingress to validated FIR (fln-8m1z prototype handoff)
 edge fln-comp -> fln-rt            # FLBC validation binds constructor limits to the generated Marrow ABI contract (franken_lean-o6bl prototype handoff)
 edge fln-vm -> fln-comp            # interpreter accepts only the compiler-owned validated FLBC wrapper (franken_lean-zoe prototype handoff)
@@ -219,7 +219,12 @@ suite-dep frankentui
 suite-dep franken_markdown
 suite-dep fmd-font
 suite-dep fmd-math
-suite-dep fastmcp_rust
+suite-dep fastmcp-core
+suite-dep fastmcp-protocol
+suite-dep fastmcp-transport
+suite-dep fastmcp-server
+suite-dep fastmcp-client
+suite-dep fastmcp-console
 suite-dep atp
 # optional tier — feature-gated, never on the critical path (plan §2):
 suite-dep frankentorch

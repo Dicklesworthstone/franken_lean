@@ -2012,7 +2012,22 @@ fn validate_constitutional_baseline(g: &GraphFile, findings: &mut Vec<Finding>) 
         "franken_markdown",
         "fmd-font",
         "fmd-math",
-        "fastmcp_rust",
+        // The fastmcp_rust repository's packages (plan §21.2 admits the repository). This list
+        // named a package `fastmcp_rust`, which no manifest declares: the repository is
+        // `fastmcp_rust`, its packages are `fastmcp-*`. Admitting the real names changes no
+        // repository's membership. `fastmcp-client` and `fastmcp-console` are locked but never
+        // compiled by FrankenLean: fastmcp-server forwards `legacy-2024-11-05` to them through
+        // weak `dep?/feature` edges, and Cargo records weakly referenced optional packages in the
+        // lockfile.
+        "fastmcp-core",
+        "fastmcp-protocol",
+        "fastmcp-transport",
+        "fastmcp-server",
+        "fastmcp-client",
+        "fastmcp-console",
+        // asupersync's own proc-macro package, in the same pinned repository as asupersync;
+        // fastmcp enables asupersync's `proc-macros` feature.
+        "asupersync-macros",
         "atp",
         "frankentorch",
         "franken_node",
@@ -2070,9 +2085,11 @@ pub fn run(root: &Path) -> Result<RunOutcome, String> {
     let root_manifest_path = root.join("Cargo.toml");
     let root_manifest_text = fs::read_to_string(&root_manifest_path)
         .map_err(|error| format!("cannot read root Cargo.toml: {error}"))?;
-    match manifest::parse_workspace_members(&root_manifest_text, "Cargo.toml") {
-        Ok(members) => {
-            let actual: BTreeSet<&str> = members.iter().map(String::as_str).collect();
+    // `[patch.crates-io]` entries are admitted by the grammar only; `lockfile::audit` binds each
+    // one to a SUITE.lock crate row and its pinned path, and refuses everything else there.
+    match manifest::parse_root_manifest(&root_manifest_text, "Cargo.toml") {
+        Ok(root_manifest) => {
+            let actual: BTreeSet<&str> = root_manifest.members.iter().map(String::as_str).collect();
             let expected = BTreeSet::from(["crates/*", "tools/*"]);
             if actual != expected {
                 findings.push(Finding {
