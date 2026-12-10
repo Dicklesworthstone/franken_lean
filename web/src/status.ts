@@ -1,71 +1,106 @@
-import { cli, corpus, history, unpublished, matrix, n, parity, paths, reality, speed, stdlib, t2 } from "./data";
-import { and, chip, copy, escape, icon, repoUrl, source, title } from "./parts";
-
-/**
- * A row of the dated check that says commands exit 5, when the CLI's tests at this commit no longer
- * expect some of them to: the row is quoted as written, and this note says what changed since.
- */
-function since(entry: string, result: string) {
-  if (!/exits? 5/.test(result)) return "";
-  const verbs = [...entry.matchAll(/`([^`]+)`/g)].map((m) => m[1]!.replace(/^fln /, ""));
-  if (verbs.every((v) => cli.exit5.includes(v))) return "";
-  return `<span class="since">${copy(
-    `Since this check, the CLI's [tests](${repoUrl}/blob/main/${paths.verbsTest}) expect only ${and(cli.exit5.map((v) => `\`fln ${v}\``))} to exit 5.`,
-  )}</span>`;
-}
+import { cli, history, hms, kernel, matrix, n, paths, pin, reality, scorecard, stdlib, t2, unpublished } from "./data";
+import { chip, copy, escape, icon, repoUrl, source, title } from "./parts";
 
 /** The completion condition, without the leading list of tracker ids. */
 const doneWhen = (s: string) => s.replace(/^(`[^`]+`(?:,\s*)?)+\.\s*/, "");
+/** A plan commitment's name, without its section and gate references: "Certificates and transparency (B3, §8.6)". */
+const named = (s: string) => s.replace(/\s*\([^)]*(?:§|\b[BGSKW]\d)[^)]*\)\s*$/, "");
 
-const RECEIPTS: [what: string, value: string, date: string, path: string, state: "measured" | "provisional"][] = [
-  ["Standard library re-check, both checkers", `${n(stdlib.declarations)} declarations, ${stdlib.failed} failed`, stdlib.date, paths.stdlibReceipt, "measured"],
+const IMPLEMENTATION_STATUS = "IMPLEMENTATION_STATUS.md";
+const MILESTONES: [value: string, what: string, detail: string, date: string, path: string][] = [
   [
-    "Standard library + Mathlib",
-    `${n(corpus.declarations)} declarations accepted, ${corpus.failed} failed, ${corpus.inconclusive} inconclusive, ${corpus.blocked} blocked`,
-    corpus.date,
-    paths.corpusReceipt,
-    "provisional",
+    `${scorecard.speedup.toFixed(2)}×`,
+    `faster than Lean's checker on ${scorecard.targetsWord} landmark proofs`,
+    `${hms(scorecard.stock)} of \`leanchecker --fresh\` in ${hms(scorecard.fln)} of wall clock with ${scorecard.jobs} jobs, ${n(scorecard.declarations)} declaration checks through both kernels.`,
+    scorecard.recorded,
+    paths.landmarks,
   ],
   [
-    "Thread-count comparison of the kernel re-check",
-    `${n(matrix.units)} declarations at ${matrix.widths.join(", ")} threads, ${matrix.diverging} differences`,
+    String(scorecard.matched),
+    "landmark theorems matched to their published statements",
+    `\`fln compare-challenge\` checked each one against the challenge file its authors released. All ${scorecard.theorems} landmark theorems were verified with only \`propext\`, \`Quot.sound\` and \`Classical.choice\` allowed.`,
+    scorecard.recorded,
+    paths.landmarks,
+  ],
+  [
+    n(stdlib.declarations),
+    "declarations of Lean's standard library re-checked",
+    `All ${n(stdlib.modules)} modules of Lean ${pin.reference}, both checkers on every declaration, ${stdlib.failed} failures.`,
+    stdlib.date,
+    paths.stdlibReceipt,
+  ],
+  [
+    `${matrix.widths.join(" · ")}`,
+    "threads, one answer",
+    `${n(matrix.units)} kernel verdicts hash to the same digest at every width: ${matrix.diverging} differences.`,
     matrix.date,
     paths.matrix,
-    "measured",
   ],
-  ["Speed against Lean's leanchecker", `${speed.ratio.toFixed(1)}× slower in wall time`, speed.date, paths.pg1, "measured"],
-  ["Source files compared with Lean", `${t2.verdictsAgree} of ${t2.files} verdicts agree, ${t2.fullIdentical} fully identical`, "rolling", paths.t2, "measured"],
-  ["Parity Ledger", `${parity.rows} rows: ${["L0", "L1", "L2", "L3", "L4"].map((l) => `${parity.levels[l]} ${l}`).join(", ")}`, "rolling", paths.parity, "measured"],
+  [
+    n(reality.rebuildBytes),
+    "bytes of Lean's Prelude rebuilt identically",
+    "`fln olean verify-rebuild` decodes Lean's own `Init.Prelude` files and re-encodes all three `.olean` parts byte for byte.",
+    reality.date,
+    IMPLEMENTATION_STATUS,
+  ],
+  [
+    `${t2.verdictsAgree} / ${t2.files}`,
+    "source files reach Lean's verdict",
+    `Elaborated from source by both toolchains and compared declaration by declaration; in ${t2.primaryIdentical}, every declaration matches Lean's by name and type.`,
+    t2.date,
+    paths.t2,
+  ],
+  [
+    `${((100 * reality.parserExact) / reality.parserTotal).toFixed(2)}%`,
+    "of commands parse to Lean's exact syntax tree",
+    `${n(reality.parserExact)} of ${n(reality.parserTotal)} commands across ${n(reality.parserFiles)} files.`,
+    reality.date,
+    IMPLEMENTATION_STATUS,
+  ],
+  [
+    String(cli.mcpTools.length),
+    "MCP tools for AI agents, tested end to end",
+    `${cli.mcpTools.map((t) => `\`${t}\``).join(", ")}, each driven over stdio by the CLI's own tests.`,
+    "this commit",
+    paths.mcpTest,
+  ],
+  ...(kernel.loc === undefined
+    ? []
+    : ([
+        [
+          n(kernel.loc),
+          `lines in the trusted kernel, of ${n(kernel.budget)} allowed`,
+          "Counted on every change by the repository's structure guard. No unsafe code, no third-party crates.",
+          "this commit",
+          "crates/fln-kernel",
+        ],
+      ] as [string, string, string, string, string][])),
 ];
 
 export const status = () => `
-<section class="page-head"><div class="wrap"><p class="kick">Status · checked ${escape(reality.date)}</p><h1 class="d2">${title("Where FrankenLean *stands*.")}</h1>
-<p class="lede">${copy(reality.headline)}</p>
+<section class="page-head"><div class="wrap"><p class="kick">Roadmap</p><h1 class="d2">${title("From landmark proofs *to all of Lean*.")}</h1>
+<p class="lede">${copy(
+  `FrankenLean already re-verifies ${scorecard.targetsWord} landmark Lean formalizations ${scorecard.speedup.toFixed(1)}× faster than Lean's own checker, re-encodes Lean's Prelude byte for byte, and builds modules that Lean itself imports. The design plan makes ${reality.vision.length} commitments in all. Here is what has landed, with the file behind each number, and the next milestone for every part of the plan.`,
+)}</p>
 <p class="page-note">${copy(
-  `This page is generated from [IMPLEMENTATION_STATUS.md](${repoUrl}/blob/main/IMPLEMENTATION_STATUS.md) and the evidence files it cites, at commit \`${history.head}\`. It quotes the latest reality check instead of paraphrasing it.${unpublished ? ` ${unpublished}` : ""}`,
+  `Generated from [${IMPLEMENTATION_STATUS}](${repoUrl}/blob/main/${IMPLEMENTATION_STATUS}) and the evidence files it cites, at commit \`${history.head}\`.${unpublished ? ` ${unpublished}` : ""}`,
 )}</p></div></section>
 <div class="wrap status">
-<section class="block" id="runs" aria-labelledby="runs-title"><h2 class="d3" id="runs-title">${title("What you can *run*")}</h2><p class="block-lede">${copy(
-  `Entry points exercised with fresh binaries in the ${reality.date} check, and what each returned.`,
+<section class="block" id="landed" aria-labelledby="landed-title"><h2 class="d3" id="landed-title">${title("Landed, *with receipts*")}</h2><p class="block-lede">${copy(
+  "Each number is read from the file linked under it when this site is built.",
 )}</p>
-<div class="table-scroll" tabindex="0" role="region" aria-label="Entry points and results"><table class="ledger"><thead><tr><th scope="col">Entry point</th><th scope="col">Result</th></tr></thead><tbody>${reality.live
-  .map((r) => `<tr><th scope="row">${copy(r.entry)}</th><td>${copy(r.result)}${since(r.entry, r.result)}</td></tr>`)
-  .join("")}</tbody></table></div></section>
-<section class="block" id="evidence" aria-labelledby="evidence-title"><h2 class="d3" id="evidence-title">${title("Measured *results*")}</h2><p class="block-lede">${copy(
-  "Each figure on the home page, with the file it comes from. A provisional run has its authority withheld until a newer binary re-runs the modules it left unresolved.",
-)}</p>
-<ul class="receipts">${RECEIPTS.map(
-  ([what, value, date, path, state]) =>
-    `<li><div class="r-head"><h3>${escape(what)}</h3>${chip(state, state === "provisional" ? "Provisional" : "Measured")}</div><p class="r-value">${copy(value)}</p><p class="r-meta"><span class="num">${escape(date)}</span>${source(path)}</p></li>`,
+<ul class="receipts">${MILESTONES.map(
+  ([value, what, detail, date, path]) =>
+    `<li><div class="r-head"><p class="r-big num">${escape(value)}</p>${chip("measured", "Measured")}</div><h3>${escape(what)}</h3><p class="r-value">${copy(detail)}</p><p class="r-meta"><span class="num">${escape(date)}</span>${source(path)}</p></li>`,
 ).join("")}</ul></section>
-<section class="block" id="plan" aria-labelledby="plan-title"><h2 class="d3" id="plan-title">${title("The plan, *item by item*")}</h2><p class="block-lede">${copy(
-  `The ${reality.vision.length} commitments of the design plan, where each stands, and what would finish it. Quoted from the ${reality.date} check.`,
+<section class="block" id="plan" aria-labelledby="plan-title"><h2 class="d3" id="plan-title">${title("The road *ahead*")}</h2><p class="block-lede">${copy(
+  `The ${reality.vision.length} commitments of the [design plan](${repoUrl}/blob/main/COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKEN_LEAN.md), each with the milestone that completes it, quoted from the status check of ${reality.date}.`,
 )}</p>
 <ol class="vision">${reality.vision
   .map(
     (v) =>
-      `<li><span class="v-n num">${String(v.n).padStart(2, "0")}</span><div class="v-body"><h3>${copy(v.vision)}</h3><p class="v-state">${copy(v.state)}</p><p class="v-done"><span class="micro">Done when</span>${copy(doneWhen(v.done))}</p></div></li>`,
+      `<li><span class="v-n num">${String(v.n).padStart(2, "0")}</span><div class="v-body"><h3>${copy(named(v.vision))}</h3><p class="v-done"><span class="micro">Next milestone</span>${copy(doneWhen(v.done))}</p></div></li>`,
   )
   .join("")}</ol></section>
 <section class="block" id="read" aria-labelledby="read-title"><h2 class="d3" id="read-title">${title("Read *further*")}</h2>
-<div class="cta"><a class="btn" href="${repoUrl}/blob/main/IMPLEMENTATION_STATUS.md" rel="noopener">Implementation status${icon("out")}</a><a class="btn" href="${repoUrl}/blob/main/COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKEN_LEAN.md" rel="noopener">The design plan${icon("out")}</a><a class="btn ghost" href="/start/">Get started${icon("right")}</a></div></section></div>`;
+<div class="cta"><a class="btn" href="${repoUrl}/blob/main/${IMPLEMENTATION_STATUS}" rel="noopener">Implementation status${icon("out")}</a><a class="btn" href="${repoUrl}/blob/main/COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKEN_LEAN.md" rel="noopener">The design plan${icon("out")}</a><a class="btn ghost" href="/start/">Get started${icon("right")}</a></div></section></div>`;

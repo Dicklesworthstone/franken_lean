@@ -122,10 +122,13 @@ export default function field(root: HTMLElement) {
   const canvas = root.querySelector("canvas")!;
   const stage = root.querySelector<HTMLElement>(".field-stage")!;
   const tip = root.querySelector<HTMLElement>(".field-tip")!;
+  // The tooltip follows the pointer, so it is not announced; failures are, on this line.
+  const status = root.querySelector<HTMLElement>("[data-field-status]");
   const ctx = canvas.getContext("2d")!;
   const cache = new Map<string, Promise<Dataset>>();
   let data: Dataset | undefined;
-  let which = "corpus";
+  let which = "";
+  let drawn = ""; // the run whose data `data` holds
   let cell = 4;
   let shown = 0; // how many modules, in recorded order, have their verdict drawn
   let frame = 0;
@@ -191,14 +194,15 @@ export default function field(root: HTMLElement) {
   }
 
   // The counts climb with the replay and finish at the receipt's own numbers.
+  // No run is chosen until the figure first scrolls into view, so there may be no box yet.
   const tallies = () => {
-    const box = root.querySelector<HTMLElement>(`[data-tally="${which}"]`)!;
-    const dd = [...box.querySelectorAll<HTMLElement>("dd")];
+    const box = which ? root.querySelector<HTMLElement>(`[data-tally="${which}"]`) : null;
+    const dd = box ? [...box.querySelectorAll<HTMLElement>("dd")] : [];
     return { box, dd, finals: dd.map((d) => d.textContent ?? "") };
   };
   let tallyState = tallies();
   function counts(k: number) {
-    if (!data) return;
+    if (!data || !tallyState.box) return;
     const by = new Map<string, number>();
     let decls = 0;
     for (const m of data.byRecord.slice(0, k)) {
@@ -243,7 +247,11 @@ export default function field(root: HTMLElement) {
       shown = next;
       counts(shown);
       if (p < 1) frame = requestAnimationFrame(step);
-      else finish();
+      else {
+        finish();
+        // A square pinned while the replay ran gets its outline now, over the finished map.
+        if (pinned) drawAll();
+      }
     };
     frame = requestAnimationFrame(step);
   }
@@ -259,13 +267,24 @@ export default function field(root: HTMLElement) {
     pinned = undefined;
     hide();
     stage.setAttribute("aria-busy", "true");
+    let loaded: Dataset;
     try {
-      data = await get(name);
-    } catch (error) {
+      loaded = await get(name);
+    } catch {
+      // Forget the failed load so Replay can try again, and say so where the map would be.
+      cache.delete(name);
       stage.removeAttribute("aria-busy");
-      throw error;
+      if (which === name) {
+        tip.textContent = "The module map did not load. Press Replay to try again.";
+        tip.classList.add("on");
+        if (status) status.textContent = tip.textContent;
+      }
+      return;
     }
     if (which !== name) return;
+    data = loaded;
+    drawn = name;
+    if (status) status.textContent = "";
     stage.removeAttribute("aria-busy");
     size();
     if (replay) play();
@@ -323,10 +342,19 @@ export default function field(root: HTMLElement) {
     if (pinned) tell(pinned);
     else hide();
     if (shown === data?.byRecord.length) drawAll();
+    else if (pinned) outline(pinned);
   });
 
   let resizeTimer = 0;
-  new ResizeObserver(() => {
+  // An observer reports once as soon as it starts watching; only a real change of size redraws,
+  // so that first report cannot cut a replay short.
+  let seenBox = "";
+  new ResizeObserver(([entry]) => {
+    const box = `${entry!.contentRect.width}x${entry!.contentRect.height}`;
+    const first = !seenBox;
+    if (box === seenBox) return;
+    seenBox = box;
+    if (first) return;
     clearTimeout(resizeTimer);
     resizeTimer = window.setTimeout(() => {
       if (!data) return;
@@ -338,11 +366,17 @@ export default function field(root: HTMLElement) {
     }, 120);
   }).observe(stage);
 
-  const start = wireSeg(root, "field", (v) => void show(v));
+  // One run, or a choice of runs: the figure offers whichever runs the page gives it data for.
+  const choice = root.querySelector("[data-seg=\"field\"]");
+  const runs = ["stdlib", "corpus"].filter((r) => root.dataset[r]);
+  if (!runs.length) throw new Error("The module map has no run to draw.");
+  const start = choice ? wireSeg(root, "field", (v) => void show(v)) : runs[0]!;
   root.querySelector("[data-replay]")!.addEventListener("click", () => {
     pinned = undefined;
     hide();
-    play();
+    // Nothing drawn yet means the data never arrived: load it again rather than replay nothing.
+    if (data && drawn === which) play();
+    else if (started) void show(which || start);
   });
 
   // The replay starts when the figure is in view, so it is not over before anyone sees it.
@@ -358,5 +392,5 @@ export default function field(root: HTMLElement) {
   );
   watch.observe(stage);
   // Warm the other run's data once the first is drawn.
-  setTimeout(() => void get(start === "corpus" ? "stdlib" : "corpus").catch(() => {}), 4000);
+  for (const other of runs.filter((r) => r !== start)) setTimeout(() => void get(other).catch(() => {}), 4000);
 }
