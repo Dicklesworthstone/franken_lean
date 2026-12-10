@@ -381,23 +381,24 @@
   min-width: 0;
 }
 /* Corner ticks, like registration marks on a plate. */
-.fig::before,
-.fig::after {
-  content: "";
+/* The corner brackets are the figure's first and last child (parts.ts), not ::before and ::after: the
+   entrance animates the figure, and Chromium resolves pseudo-element styles again on every such frame. */
+.fig > .fig-tl,
+.fig > .fig-br {
   position: absolute;
   width: 14px;
   height: 14px;
   border: 1.5px solid color-mix(in srgb, var(--chapter) 70%, transparent);
   pointer-events: none;
 }
-.fig::before {
+.fig > .fig-tl {
   top: -1px;
   left: -1px;
   border-right: 0;
   border-bottom: 0;
   border-top-left-radius: var(--radius);
 }
-.fig::after {
+.fig > .fig-br {
   bottom: -1px;
   right: -1px;
   border-left: 0;

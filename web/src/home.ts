@@ -18,7 +18,7 @@ import {
   subsystems,
   t2,
 } from "./data";
-import { chip, copy, escape, icon, repoUrl, seg, source, terminal, title } from "./parts";
+import { chip, copy, cornerFirst, cornerLast, escape, icon, repoUrl, seg, source, terminal, title } from "./parts";
 
 /* ---------- Navigation ---------- */
 const NAV: [id: string, label: string, colour: string][] = [
@@ -200,7 +200,7 @@ theorem and_swap (p q : Prop) (h : p ∧ q) : q ∧ p := ⟨h.1, h.2⟩
 ];
 
 const playground = (live: Live) => `
-<figure class="fig play reveal" id="fig-play" data-fig="playground" data-engine="${live.engine}" data-worker="${live.worker}">
+<figure class="fig play reveal" id="fig-play" data-fig="playground" data-engine="${live.engine}" data-worker="${live.worker}">${cornerFirst}
 <header class="fig-head"><div><p class="micro">Playground</p><p class="todo">Write Lean and check it. Vellum parses it, the elaborator turns it into a kernel term, and the kernel decides.</p></div>${chip("live", "Real crates, in WebAssembly")}</header>
 <div class="play-grid"><div class="editor"><div class="editor-bar">${seg("example", "Example", EXAMPLES.map(([id, l]) => [id, l]), "numbers")}</div>
 <label class="sr" for="play-src">Lean source</label><textarea id="play-src" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off">${escape(EXAMPLES[0]![2])}</textarea>
@@ -209,7 +209,7 @@ const playground = (live: Live) => `
 <template id="examples">${EXAMPLES.map(([id, , s]) => `<pre data-example="${id}">${escape(s)}</pre>`).join("")}</template>
 <figcaption class="fig-foot">${copy(
   "The playground starts from the elaborator's seed environment: natural numbers, strings, booleans, equality, `And`, `Or` and their operations. Each declaration it accepts joins the environment for the next one.",
-)}</figcaption></figure>`;
+)}</figcaption>${cornerLast}</figure>`;
 
 const KIND_COLOUR: Record<string, string> = {
   theorem: "#4ade80",
@@ -230,7 +230,7 @@ const kinds = (live: Live) => {
 };
 
 const judgeFig = (live: Live) => `
-<figure class="fig judge reveal" id="fig-judge" data-fig="judge" data-judge="${live.judge}" data-worker="${live.worker}" data-capsule="${live.capsule}" data-index="${live.index}">
+<figure class="fig judge reveal" id="fig-judge" data-fig="judge" data-judge="${live.judge}" data-worker="${live.worker}" data-capsule="${live.capsule}" data-index="${live.index}">${cornerFirst}
 <header class="fig-head"><div><p class="micro">The WebAssembly Judge</p><p class="todo">Re-verify the core of Lean's standard library here, then ask any of its declarations what it rests on.</p></div>${chip("live", "fln-wasm, as shipped")}</header>
 <div class="judge-grid"><div class="judge-run"><p class="judge-what"><b class="num">${n(live.declarations)}</b> declarations from <b class="num">${live.modules}</b> modules of Lean ${escape(pin.reference)}: <code>Init.Core</code> and everything it imports, sealed into one ${mb(live.capsuleBytes)} capsule.</p>
 <div class="judge-actions"><button type="button" class="btn go" data-verify>${icon("shield")}<span>Re-verify all ${n(live.declarations)}</span></button><button type="button" class="btn ghost" data-tamper disabled>${icon("alert")}<span>Flip one byte</span></button></div>
@@ -241,7 +241,7 @@ const judgeFig = (live: Live) => `
 <p class="sr" role="status" data-ask-status></p><div class="ask-out" data-ask-out><p class="ask-hint">The Judge re-checks the whole capsule, then follows the name's dependencies all the way down to the axioms.</p></div></div></div>
 <figcaption class="fig-foot">${copy(
   "The Judge is `crates/fln-wasm` built for the browser, running the independent checker. The capsule was sealed by `fln seal-capsule` from the pinned toolchain's own `.olean` files. Nothing leaves your browser.",
-)}</figcaption></figure>`;
+)}</figcaption>${cornerLast}</figure>`;
 
 const trySection = (live: Live) =>
   band(
@@ -377,14 +377,14 @@ const treemap = () => {
         return `<div class="tile${big ? " big" : ""}${needs}" style="left:${at(b.x, w)}%;top:${at(b.y, h)}%;width:${at(b.w, w)}%;height:${at(b.h, h)}%;--c:${colour(b.group)}" title="${b.crate}: ${n(b.lines)} lines${name ? ` (${name})` : ""}"><span class="tile-n">${escape(b.crate)}</span><span class="tile-l num">${escape(label)}</span></div>`;
       })
       .join("")}</div>`;
-  return `<figure class="fig tree reveal"><header class="fig-head"><div><p class="micro">The codebase, crate by crate</p><p class="todo">${copy(
+  return `<figure class="fig tree reveal">${cornerFirst}<header class="fig-head"><div><p class="micro">The codebase, crate by crate</p><p class="todo">${copy(
     `${n(code.rustLines)} lines of Rust in ${n(code.files)} files, with ${n(code.tests)} tests. Each tile is one crate, sized by its lines.`,
   )}</p></div></header>
 ${box("wide", 160, 90)}${box("tall", 80, 100)}
 <ul class="legend">${GROUPS.map(([k, l, c]) => {
     const lines = tiles.filter((t) => t.group === k).reduce((s, t) => s + t.lines, 0);
     return `<li style="--c:${c}"><i aria-hidden="true"></i>${escape(l)} <span class="num">${((100 * lines) / shown).toFixed(0)}%</span></li>`;
-  }).join("")}</ul></figure>`;
+  }).join("")}</ul>${cornerLast}</figure>`;
 };
 
 const STAGES: [name: string, crates: string, fact: string][] = [
@@ -421,14 +421,14 @@ const COUNCIL_CASES: [value: string, text: string][] = [
   ["bug", "A bug in one checker"],
   ["budget", "Too little budget"],
 ];
-const council = () => `<figure class="fig reveal" id="fig-council" data-fig="council">
+const council = () => `<figure class="fig reveal" id="fig-council" data-fig="council">${cornerFirst}
 <header class="fig-head"><div><p class="micro">Two kernels, one verdict</p><p class="todo">Pick a case to see how the two verdicts combine.</p></div>${chip("illustration", "The real decision rule")}</header>
 <div class="fig-body">${seg("council", "Case", COUNCIL_CASES, "sound")}
 <div class="council" data-case="sound"><div class="decl"><span class="micro">Declaration</span><code data-decl>theorem add_comm …</code></div>
 <div class="seats"><div class="seat" data-seat="k1"><span class="micro">fln-kernel</span><strong>Kernel</strong><span class="seat-v" data-v>Accepts</span></div>
 <div class="seat" data-seat="ck"><span class="micro">fln-checker</span><strong>Independent checker</strong><span class="seat-v" data-v>Accepts</span></div></div>
 <div class="outcome" data-outcome><span class="micro">Outcome</span><strong data-o-title>Accepted</strong><span data-o-exit class="num">exit 0</span><p data-o-text>Both checkers accept, so the declaration is admitted and counted as checked.</p></div></div></div>
-<figcaption class="fig-foot">${copy("The rule in `crates/fln-admission`. The outcome names and exit codes are the command line's own.")}</figcaption></figure>`;
+<figcaption class="fig-foot">${copy("The rule in `crates/fln-admission`. The outcome names and exit codes are the command line's own.")}</figcaption>${cornerLast}</figure>`;
 
 const lcf = () => `<figure class="lcf reveal" aria-labelledby="lcf-cap">
 <div class="ring outer"><p class="ring-l"><span class="micro">Untrusted · ${million(code.rustLines - kernelLines)} lines</span><span>Parser · elaborator · tactics · simp · compiler · VM · build · language server</span></p>
@@ -469,7 +469,7 @@ function tally(o: { id: string; modules: number; rows: [label: string, value: nu
     .join("")}</dl>`;
 }
 const field = (data: { stdlib: string }) => `
-<figure class="fig field-fig reveal" id="fig-field" data-fig="field" data-stdlib="${data.stdlib}">
+<figure class="fig field-fig reveal" id="fig-field" data-fig="field" data-stdlib="${data.stdlib}">${cornerFirst}
 <header class="fig-head"><div><p class="micro">One square per module</p><p class="todo">Hover or tap a square to see the module and its verdict.</p></div><span data-chip="stdlib">${chip("measured", "Authoritative run")}</span></header>
 <div class="fig-tools"><p class="fig-run">Lean ${escape(pin.reference)}: <code>Init</code>, <code>Std</code>, <code>Lean</code> and <code>Lake</code></p><button type="button" class="btn sm ghost replay" data-replay>${icon("redo")}<span>Replay</span></button></div>
 <div class="field-stage"><canvas aria-hidden="true"></canvas><div class="field-tip"></div><p class="sr" role="status" data-field-status></p>
@@ -477,7 +477,7 @@ const field = (data: { stdlib: string }) => `
 ${tally({ id: "stdlib", modules: stdlib.modules, decls: stdlib.declarations, rows: [["Accepted", stdlib.accepted, "v-accepted"], ["Failed", stdlib.failed, "v-failed"]] })}
 <figcaption class="fig-foot" data-foot="stdlib">${copy(
   `Every module of Lean ${pin.reference}'s compiled library, both checkers on every declaration, with a receipt row per module. Source: `,
-)}${source(paths.stdlibReceipt, "v4.32.0.receipt.json")}</figcaption></figure>`;
+)}${source(paths.stdlibReceipt, "v4.32.0.receipt.json")}</figcaption>${cornerLast}</figure>`;
 
 const biggest = landmarks.reduce((a, b) => (b.modules > a.modules ? b : a));
 const scaleSection = (data: { stdlib: string }) =>
