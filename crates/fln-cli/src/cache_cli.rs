@@ -232,6 +232,9 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<CacheSubcommand, UsageEr
             }
             if let Some(v) = take_flag_value("--max-bytes", &arg, &mut iter)? {
                 max_bytes = parse_usize_flag(&v, "--max-bytes")?;
+                if max_bytes == 0 {
+                    return Err(UsageError("--max-bytes must be positive".to_owned()));
+                }
                 continue;
             }
             if sub == "inspect"
@@ -856,5 +859,21 @@ fn run_clear(
             reclaimed.blob_files,
             reclaimed.bytes,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rejects_zero_max_bytes() {
+        let err = parse(vec![
+            OsString::from("stats"),
+            OsString::from("--max-bytes"),
+            OsString::from("0"),
+        ])
+        .expect_err("zero --max-bytes must be refused");
+        assert!(err.0.contains("positive"), "{err:?}");
     }
 }

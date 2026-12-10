@@ -127,6 +127,9 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<McpServerConfig, UsageEr
             cfg.max_bytes = text
                 .parse::<usize>()
                 .map_err(|_| UsageError(format!("invalid --max-bytes `{text}`")))?;
+            if cfg.max_bytes == 0 {
+                return Err(UsageError("--max-bytes must be positive".to_owned()));
+            }
             continue;
         }
         return Err(UsageError(format!(
@@ -419,11 +422,18 @@ impl McpSession {
                     .and_then(Value::as_str)
                     .ok_or_else(|| (-32602, "fln_goal_state requires string `source`".to_owned()))?
                     .to_owned();
-                let mut offset = args
-                    .get("offset")
-                    .and_then(Value::as_u64)
-                    .map(|n| (n as usize).min(source.len()))
-                    .unwrap_or_else(|| source.trim_end().len());
+                let mut offset = match args.get("offset") {
+                    None | Some(Value::Null) => source.trim_end().len(),
+                    Some(value) => {
+                        let n = value.as_u64().ok_or_else(|| {
+                            (
+                                -32602,
+                                "fln_goal_state `offset` must be a non-negative integer".to_owned(),
+                            )
+                        })?;
+                        usize::try_from(n).unwrap_or(usize::MAX).min(source.len())
+                    }
+                };
                 while offset > 0 && !source.is_char_boundary(offset) {
                     offset -= 1;
                 }
@@ -523,10 +533,20 @@ impl McpSession {
                                 "fln_fork_snapshot requires integer `snapshot_id`".to_owned(),
                             )
                         })?;
-                let tag = args
-                    .get("tag")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
+                let tag = match args.get("tag") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(
+                        value
+                            .as_str()
+                            .ok_or_else(|| {
+                                (
+                                    -32602,
+                                    "fln_fork_snapshot `tag` must be a string".to_owned(),
+                                )
+                            })?
+                            .to_owned(),
+                    ),
+                };
                 let req = ToolRequest {
                     tool: McpTool::ApplyTactic,
                     idempotency_key,
@@ -591,16 +611,29 @@ impl McpSession {
                         )
                     })?
                     .to_owned();
-                let mode = args
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .unwrap_or("text")
-                    .to_owned();
-                let limit = args
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(10)
-                    .clamp(1, 100) as u32;
+                let mode = match args.get("mode") {
+                    None | Some(Value::Null) => "text",
+                    Some(value) => match value.as_str() {
+                        Some("text") => "text",
+                        Some("pattern") => "pattern",
+                        _ => {
+                            return Err((
+                                -32602,
+                                "fln_search_lemmas `mode` must be `text` or `pattern`".to_owned(),
+                            ));
+                        }
+                    },
+                };
+                let limit = match args.get("limit") {
+                    None | Some(Value::Null) => 10,
+                    Some(value) => value.as_u64().ok_or_else(|| {
+                        (
+                            -32602,
+                            "fln_search_lemmas `limit` must be a non-negative integer".to_owned(),
+                        )
+                    })?,
+                }
+                .clamp(1, 100) as u32;
                 let req = ToolRequest {
                     tool: McpTool::SearchLemmas,
                     idempotency_key,
@@ -683,12 +716,16 @@ impl McpSession {
                 Ok(format_robot_result(&res))
             }
             "fln_ledger_stats" => {
-                let dir_arg = args
-                    .get("dir")
-                    .and_then(Value::as_str)
-                    .map(PathBuf::from)
-                    .or_else(|| self.config.cache_dir.clone())
-                    .unwrap_or_else(|| PathBuf::from(".fln-cache"));
+                let dir_arg = match args.get("dir") {
+                    None | Some(Value::Null) => self
+                        .config
+                        .cache_dir
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(".fln-cache")),
+                    Some(value) => PathBuf::from(value.as_str().ok_or_else(|| {
+                        (-32602, "fln_ledger_stats `dir` must be a string".to_owned())
+                    })?),
+                };
                 let max_bytes = self.config.max_bytes;
                 let req = ToolRequest {
                     tool: McpTool::LedgerQuery,
@@ -724,7 +761,7 @@ impl McpSession {
                                     ..LedgerLimits::default()
                                 },
                             )
-                            .map_err(|e| McpError::PreconditionFailed(e.to_string()))?;
+                            .map_err(ledger_err_to_mcp)?;
                             let store = disk.store();
                             let payload = format!(
                                 "{{\"dir\":{},\"generation\":{},\"entries\":{},\"totalBytes\":{},\"quarantined\":{}}}",
@@ -773,18 +810,17 @@ impl McpSession {
                         |_cap| {
                             let started = Instant::now();
                             let bytes = read_bounded(Path::new(&path_str), max_bytes, "trace")
-                                .map_err(|e| McpError::PreconditionFailed(e.to_string()))?;
+                                .map_err(read_err_to_mcp)?;
                             let limits = TraceLimits {
                                 max_bytes,
                                 ..TraceLimits::default()
                             };
                             let events = if bytes.starts_with(REPLAY_BUNDLE_MAGIC) {
                                 decode_replay_bundle(&bytes, limits)
-                                    .map_err(|e| McpError::PreconditionFailed(e.to_string()))?
+                                    .map_err(trace_err_to_mcp)?
                                     .1
                             } else if bytes.starts_with(TRACE_WIRE_MAGIC) {
-                                decode_events(&bytes, limits)
-                                    .map_err(|e| McpError::PreconditionFailed(e.to_string()))?
+                                decode_events(&bytes, limits).map_err(trace_err_to_mcp)?
                             } else {
                                 // The client named a file that is no trace: bad input, like a
                                 // corrupt trace body, never an internal fault.
@@ -794,7 +830,7 @@ impl McpSession {
                             };
                             let digest = journal_digest(&events);
                             let graph = CausalProofGraph::rebuild_from_journal(&events, limits)
-                                .map_err(|e| McpError::PreconditionFailed(e.to_string()))?;
+                                .map_err(trace_err_to_mcp)?;
                             let auth = graph.authoritative_view();
                             let payload = format!(
                                 "{{\"journalDigest\":{},\"events\":{},\"nodes\":{},\"edges\":{},\"authoritativeEdges\":{}}}",
@@ -868,6 +904,56 @@ fn hound_err_to_mcp(error: HoundError) -> McpError {
         HoundError::InvalidPattern(_) | HoundError::UnverifiedMinimizationInput(_) => {
             McpError::PreconditionFailed(error.to_string())
         }
+    }
+}
+
+/// A Ledger resource, contention, or cancellation stop is inconclusive (FL-INV-07) and answers
+/// `-32003`; only corrupt/missing/stale ledger inputs are client errors (`-32602`).
+fn ledger_err_to_mcp(error: fln_ledger::LedgerError) -> McpError {
+    use fln_ledger::{LedgerError, LedgerInconclusive};
+    use fln_mcp::McpInconclusive;
+    match error {
+        LedgerError::Inconclusive(stop) => McpError::Inconclusive(match stop {
+            LedgerInconclusive::Cancelled => McpInconclusive::Cancelled,
+            LedgerInconclusive::ByteLimit => McpInconclusive::ByteLimit,
+            LedgerInconclusive::StepLimit => McpInconclusive::StepLimit,
+            LedgerInconclusive::NodeLimit
+            | LedgerInconclusive::EdgeLimit
+            | LedgerInconclusive::Contended => McpInconclusive::BudgetExceeded,
+        }),
+        other => McpError::PreconditionFailed(other.to_string()),
+    }
+}
+
+/// A Palimpsest resource or cancellation stop is inconclusive (FL-INV-07) and answers `-32003`;
+/// corrupt/unsupported trace inputs are client errors (`-32602`).
+fn trace_err_to_mcp(error: fln_trace::TraceError) -> McpError {
+    use fln_mcp::McpInconclusive;
+    use fln_trace::{TraceError, TraceInconclusive};
+    match error {
+        TraceError::Inconclusive(stop) => McpError::Inconclusive(match stop {
+            TraceInconclusive::Cancelled => McpInconclusive::Cancelled,
+            TraceInconclusive::ByteLimit => McpInconclusive::ByteLimit,
+            TraceInconclusive::StepLimit => McpInconclusive::StepLimit,
+            TraceInconclusive::EventLimit
+            | TraceInconclusive::NodeLimit
+            | TraceInconclusive::EdgeLimit => McpInconclusive::BudgetExceeded,
+        }),
+        other => McpError::PreconditionFailed(other.to_string()),
+    }
+}
+
+/// A bounded-read resource limit (`TooLarge`, `Allocation`, `Resource`) is inconclusive (`-32003`)
+/// under FL-INV-07; only a missing/unreadable input path is a client error (`-32602`).
+fn read_err_to_mcp(error: crate::BoundedReadFailure) -> McpError {
+    use crate::BoundedReadFailure;
+    use fln_mcp::McpInconclusive;
+    match error {
+        BoundedReadFailure::TooLarge { .. } => McpError::Inconclusive(McpInconclusive::ByteLimit),
+        BoundedReadFailure::Allocation { .. } | BoundedReadFailure::Resource { .. } => {
+            McpError::Inconclusive(McpInconclusive::BudgetExceeded)
+        }
+        BoundedReadFailure::Input { .. } => McpError::PreconditionFailed(error.to_string()),
     }
 }
 
@@ -979,7 +1065,7 @@ const ENVOY_TOOLS: &[ToolSpec] = &[
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Text, or a type-shape pattern when mode is `pattern`."},
-                    "mode": {"type": "string", "description": "`text` (default) or `pattern`."},
+                    "mode": {"type": "string", "enum": ["text", "pattern"], "description": "`text` (default) or `pattern`."},
                     "limit": {"type": "integer", "description": "Maximum candidates, clamped to 1..=100; default 10."}
                 },
                 "required": ["query"]
@@ -1433,5 +1519,112 @@ mod tests {
     #[test]
     fn the_server_registers_every_tool() {
         envoy_server(McpServerConfig::default()).expect("every Envoy tool registers");
+    }
+
+    #[test]
+    fn parse_rejects_zero_max_bytes() {
+        let err = parse(vec![OsString::from("--max-bytes"), OsString::from("0")])
+            .expect_err("zero --max-bytes must be refused");
+        assert!(err.0.contains("positive"), "{err:?}");
+    }
+
+    #[test]
+    fn invalid_optional_arguments_are_refused_rather_than_silently_defaulted() {
+        let mut session = McpSession::new(McpServerConfig::default());
+
+        let mut bad_offset = Map::new();
+        bad_offset.insert("source".to_owned(), json!("def x : Nat := 1\n"));
+        bad_offset.insert("offset".to_owned(), json!(-5));
+        let err = session.handle_tool_call("fln_goal_state", &bad_offset, &|| true);
+        assert!(
+            matches!(&err, Err((-32602, msg)) if msg.contains("offset")),
+            "{err:?}"
+        );
+
+        let mut bad_mode = Map::new();
+        bad_mode.insert("query".to_owned(), json!("foo"));
+        bad_mode.insert("mode".to_owned(), json!("patern"));
+        let err = session.handle_tool_call("fln_search_lemmas", &bad_mode, &|| true);
+        assert!(
+            matches!(&err, Err((-32602, msg)) if msg.contains("mode")),
+            "{err:?}"
+        );
+
+        let mut bad_limit = Map::new();
+        bad_limit.insert("query".to_owned(), json!("foo"));
+        bad_limit.insert("limit".to_owned(), json!(-1));
+        let err = session.handle_tool_call("fln_search_lemmas", &bad_limit, &|| true);
+        assert!(
+            matches!(&err, Err((-32602, msg)) if msg.contains("limit")),
+            "{err:?}"
+        );
+
+        let mut bad_dir = Map::new();
+        bad_dir.insert("dir".to_owned(), json!(123));
+        let err = session.handle_tool_call("fln_ledger_stats", &bad_dir, &|| true);
+        assert!(
+            matches!(&err, Err((-32602, msg)) if msg.contains("dir")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn ledger_trace_and_read_resource_stops_map_to_inconclusive_code() {
+        use crate::BoundedReadFailure;
+        use fln_ledger::{LedgerError, LedgerInconclusive};
+        use fln_trace::{TraceError, TraceInconclusive};
+
+        for stop in [
+            LedgerInconclusive::Cancelled,
+            LedgerInconclusive::ByteLimit,
+            LedgerInconclusive::NodeLimit,
+            LedgerInconclusive::EdgeLimit,
+            LedgerInconclusive::StepLimit,
+            LedgerInconclusive::Contended,
+        ] {
+            let (code, msg) = mcp_err_to_rpc(ledger_err_to_mcp(LedgerError::Inconclusive(stop)));
+            assert_eq!(code, -32003, "{stop:?}: {msg}");
+        }
+        let (code, _) = mcp_err_to_rpc(ledger_err_to_mcp(LedgerError::Encoding("corrupt")));
+        assert_eq!(code, -32602);
+
+        for stop in [
+            TraceInconclusive::Cancelled,
+            TraceInconclusive::ByteLimit,
+            TraceInconclusive::EventLimit,
+            TraceInconclusive::NodeLimit,
+            TraceInconclusive::EdgeLimit,
+            TraceInconclusive::StepLimit,
+        ] {
+            let (code, msg) = mcp_err_to_rpc(trace_err_to_mcp(TraceError::Inconclusive(stop)));
+            assert_eq!(code, -32003, "{stop:?}: {msg}");
+        }
+        let (code, _) = mcp_err_to_rpc(trace_err_to_mcp(TraceError::Encoding("corrupt")));
+        assert_eq!(code, -32602);
+
+        let (code, _) = mcp_err_to_rpc(read_err_to_mcp(BoundedReadFailure::TooLarge {
+            subject: "trace",
+            observed: 64,
+            limit: 32,
+        }));
+        assert_eq!(code, -32003);
+        let (code, _) = mcp_err_to_rpc(read_err_to_mcp(BoundedReadFailure::Input {
+            subject: "trace",
+            detail: "not found".to_owned(),
+        }));
+        assert_eq!(code, -32602);
+
+        // End-to-end check: a file exceeding `config.max_bytes` answers -32003, not -32602.
+        let mut session = McpSession::new(McpServerConfig {
+            max_bytes: 8,
+            ..McpServerConfig::default()
+        });
+        let mut args = Map::new();
+        args.insert("path".to_owned(), json!("src/mcp_server.rs"));
+        let refused = session.handle_tool_call("fln_replay_trace", &args, &|| true);
+        assert!(
+            matches!(&refused, Err((-32003, msg)) if msg.contains("byte limit")),
+            "{refused:?}"
+        );
     }
 }

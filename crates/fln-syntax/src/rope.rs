@@ -142,11 +142,10 @@ fn splice_line_starts(starts: &mut Vec<BytePos>, span: ByteSpan, insert: &str) {
         if start.0 <= keep_through {
             rebuilt.push(start);
         } else if start.0 > drop_through {
-            // Signed arithmetic avoided: the shift is applied as two unsigned steps so a
-            // deletion larger than the offset cannot underflow. It never can — a start
-            // after the range is at least span.end, and removed <= span.end — but relying
-            // on that silently is how an underflow ships in a release build.
-            tail.push(BytePos(start.0 + inserted - removed));
+            // Signed arithmetic avoided: `start.0 > drop_through == span.end().0 >= removed`, so
+            // subtracting `removed` before adding `inserted` can neither underflow nor transiently
+            // overflow `usize::MAX` when the resulting offset fits in `usize`.
+            tail.push(BytePos(start.0 - removed + inserted));
         }
     }
 
@@ -297,6 +296,31 @@ impl Rope {
         Ok(out)
     }
 
+    /// Check whether `offset` lies on a UTF-8 scalar boundary in the current piece table,
+    /// without materializing the full rope. Every piece stores valid UTF-8 and splits only on
+    /// char boundaries, so piece seams are always valid boundaries and interior offsets defer
+    /// to `&str::is_char_boundary` on the owning piece alone.
+    fn is_char_boundary_at(&self, offset: usize) -> bool {
+        if offset > self.len_bytes {
+            return false;
+        }
+        if offset == 0 || offset == self.len_bytes {
+            return true;
+        }
+        let mut at = 0usize;
+        for piece in &self.pieces {
+            let piece_end = at + piece.len;
+            if offset == at || offset == piece_end {
+                return true;
+            }
+            if offset < piece_end {
+                return self.piece_str(*piece).is_char_boundary(offset - at);
+            }
+            at = piece_end;
+        }
+        false
+    }
+
     fn check_span(&self, span: ByteSpan) -> Result<(), EditError> {
         if span.end().0 > self.len_bytes {
             return Err(EditError::OutOfRange {
@@ -304,12 +328,8 @@ impl Rope {
                 len_bytes: self.len_bytes,
             });
         }
-        // Boundaries are checked against the CURRENT bytes. Doing it per-piece would be
-        // cheaper and is the obvious optimization, but it is also where an off-by-one in
-        // the boundary test would hide, so correctness first.
-        let text = self.to_string_lossless();
         for edge in [span.start(), span.end()] {
-            if !text.is_char_boundary(edge.0) {
+            if !self.is_char_boundary_at(edge.0) {
                 return Err(EditError::NotOnCharBoundary { at: edge });
             }
         }
@@ -919,5 +939,34 @@ mod tests {
         assert!(rope.is_empty());
         rope.insert(BytePos(0), "again").expect("valid");
         assert_eq!(rope.to_string_lossless(), "again");
+    }
+
+    #[test]
+    fn per_piece_char_boundary_check_matches_flat_text_across_multibyte_seams() {
+        let mut rope = Rope::from_utf8("αβγ".as_bytes()).expect("valid");
+        // Split base around `β` (bytes 2..4) with a 4-byte emoji and a 3-byte symbol so the
+        // piece table has multiple base/added seams adjacent to multi-byte scalars.
+        rope.insert(BytePos(2), "𝕏").expect("insert 4-byte scalar");
+        rope.insert(BytePos(2 + "𝕏".len() + "β".len()), "→")
+            .expect("insert 3-byte scalar");
+        assert!(rope.piece_count() >= 4, "expected fragmented piece table");
+
+        let flat = rope.to_string_lossless();
+        for offset in 0..=flat.len() + 2 {
+            let expected = offset <= flat.len() && flat.is_char_boundary(offset);
+            assert_eq!(
+                rope.is_char_boundary_at(offset),
+                expected,
+                "offset {offset} in `{flat}` (len {})",
+                flat.len()
+            );
+        }
+        // Mid-scalar span crossing into the added 4-byte scalar is refused atomically.
+        let bad = ByteSpan::new(BytePos(3), BytePos(5)).expect("forward");
+        assert_eq!(
+            rope.replace(bad, "x"),
+            Err(EditError::NotOnCharBoundary { at: BytePos(3) })
+        );
+        assert_eq!(rope.to_string_lossless(), flat);
     }
 }

@@ -101,7 +101,7 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<ReplayCommand, UsageErro
             options = false;
             continue;
         }
-        if options && (arg == "--help" || arg == "-h" || arg == "help") {
+        if options && (arg == "--help" || arg == "-h") {
             return Ok(ReplayCommand {
                 help: true,
                 path: PathBuf::new(),
@@ -121,6 +121,9 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<ReplayCommand, UsageErro
         if options {
             if let Some(v) = take_opt("--max-bytes", &arg, &mut iter)? {
                 max_bytes = parse_usize_opt(&v, "--max-bytes")?;
+                if max_bytes == 0 {
+                    return Err(UsageError("--max-bytes must be positive".to_owned()));
+                }
                 continue;
             }
             if let Some(v) = take_opt("--max-events", &arg, &mut iter)? {
@@ -403,5 +406,25 @@ pub(crate) fn run(cmd: ReplayCommand) -> MultiplexerOutput {
             ));
         }
         MultiplexerOutput::success(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rejects_zero_max_bytes_and_allows_file_named_help() {
+        let err = parse(vec![
+            OsString::from("--max-bytes"),
+            OsString::from("0"),
+            OsString::from("bundle.flnrply"),
+        ])
+        .expect_err("zero --max-bytes must be refused");
+        assert!(err.0.contains("positive"), "{err:?}");
+
+        let cmd = parse(vec![OsString::from("help")]).expect("bare `help` is a path");
+        assert!(!cmd.help);
+        assert_eq!(cmd.path, PathBuf::from("help"));
     }
 }

@@ -92,7 +92,7 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<DocsCommand, UsageError>
             options = false;
             continue;
         }
-        if options && (arg == "--help" || arg == "-h" || arg == "help") {
+        if options && (arg == "--help" || arg == "-h") {
             return Ok(DocsCommand {
                 help: true,
                 files,
@@ -147,6 +147,9 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<DocsCommand, UsageError>
                 max_bytes = text
                     .parse::<usize>()
                     .map_err(|_| UsageError(format!("invalid --max-bytes `{text}`")))?;
+                if max_bytes == 0 {
+                    return Err(UsageError("--max-bytes must be positive".to_owned()));
+                }
                 continue;
             }
             if arg.as_encoded_bytes().first() == Some(&b'-') {
@@ -208,23 +211,123 @@ fn folio_err_to_output(err: FolioError, json: bool) -> MultiplexerOutput {
     docs_error(class, &err.to_string(), code, json)
 }
 
-fn module_name_from_path(path: &Path, index: usize) -> Name {
+fn unique_module_name_from_path(
+    path: &Path,
+    index: usize,
+    seen_modules: &mut BTreeSet<Name>,
+) -> Name {
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("Module{index}"));
-    Name::from_components([stem.as_str()])
+    let primary = Name::from_components([stem.as_str()]);
+    if seen_modules.insert(primary.clone()) {
+        return primary;
+    }
+    if let Some(parent) = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+    {
+        let qualified = Name::from_components([parent, stem.as_str()]);
+        if seen_modules.insert(qualified.clone()) {
+            return qualified;
+        }
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = Name::from_components([format!("{stem}_{suffix}").as_str()]);
+        if seen_modules.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 fn extract_module_docstrings(source: &str) -> Vec<String> {
     let mut docs = Vec::new();
     let bytes = source.as_bytes();
     let mut i = 0usize;
-    while i + 2 < bytes.len() {
-        if &bytes[i..i + 3] == b"/-!" {
-            let body_start = i + 3;
+    while i < bytes.len() {
+        // Skip Lean raw string literals (`r"..."`, `r#"..."#`, ...) where backslashes are literal.
+        if bytes[i] == b'r' {
+            let prev_is_ident = i > 0 && {
+                let p = bytes[i - 1];
+                p.is_ascii_alphanumeric() || p == b'_' || p == b'\'' || p >= 0x80
+            };
+            if !prev_is_ident {
+                let mut hashes = 0usize;
+                while i + 1 + hashes < bytes.len() && bytes[i + 1 + hashes] == b'#' {
+                    hashes += 1;
+                }
+                if i + 1 + hashes < bytes.len() && bytes[i + 1 + hashes] == b'"' {
+                    i += 2 + hashes;
+                    while i < bytes.len() {
+                        if bytes[i] == b'"'
+                            && i + hashes < bytes.len()
+                            && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+                        {
+                            i += 1 + hashes;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        // Skip Lean string literals so `"/-! ... -/"` inside code is never extracted.
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Skip standalone character literals like `'"'` without confusing identifier prime suffixes
+        // (`x'`, `foo'`).
+        if bytes[i] == b'\'' {
+            let prev_is_ident = i > 0 && {
+                let p = bytes[i - 1];
+                p.is_ascii_alphanumeric() || p == b'_' || p == b'\'' || p >= 0x80
+            };
+            if !prev_is_ident {
+                if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                    i += 4;
+                    continue;
+                }
+                if i + 2 < bytes.len()
+                    && bytes[i + 1] != b'\n'
+                    && bytes[i + 1] != b'\''
+                    && bytes[i + 2] == b'\''
+                {
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        // Skip Lean `-- ...` line comments.
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Handle nested Lean block comments (`/- ... -/`), capturing only top-level `/-! ... -/`.
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+            let is_module_doc = i + 2 < bytes.len() && bytes[i + 2] == b'!';
+            let body_start = if is_module_doc { i + 3 } else { i + 2 };
             i = body_start;
             let mut depth = 1usize;
             while i + 1 < bytes.len() && depth > 0 {
@@ -233,7 +336,7 @@ fn extract_module_docstrings(source: &str) -> Vec<String> {
                     i += 2;
                 } else if bytes[i] == b'-' && bytes[i + 1] == b'/' {
                     depth -= 1;
-                    if depth == 0 {
+                    if depth == 0 && is_module_doc {
                         let body = source[body_start..i].trim();
                         if !body.is_empty() {
                             docs.push(body.to_owned());
@@ -247,9 +350,9 @@ fn extract_module_docstrings(source: &str) -> Vec<String> {
             if depth > 0 {
                 break;
             }
-        } else {
-            i += 1;
+            continue;
         }
+        i += 1;
     }
     docs
 }
@@ -357,6 +460,7 @@ struct CheckedDocModule {
 fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
     let mut checked_modules: Vec<CheckedDocModule> = Vec::new();
     let mut site_root_hasher = DomainHasher::new(Domain::LogicalRoot);
+    let mut seen_modules: BTreeSet<Name> = BTreeSet::new();
     let mut seen_decls: BTreeSet<Name> = BTreeSet::new();
     let mut total_declarations = 0usize;
 
@@ -408,7 +512,7 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
         };
 
         let root = exec.batch.result_logical_root.0.0;
-        let mod_name = module_name_from_path(path, idx);
+        let mod_name = unique_module_name_from_path(path, idx, &mut seen_modules);
         let mod_name_str = mod_name.to_display_string();
         site_root_hasher.update(&(mod_name_str.len() as u64).to_le_bytes());
         site_root_hasher.update(mod_name_str.as_bytes());
@@ -578,5 +682,51 @@ fn run_inner(cmd: DocsCommand) -> MultiplexerOutput {
             total_declarations,
             hex_32(&site_root),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rejects_zero_max_bytes_and_allows_file_named_help() {
+        let err = parse(vec![
+            OsString::from("--max-bytes"),
+            OsString::from("0"),
+            OsString::from("A.lean"),
+        ])
+        .expect_err("zero --max-bytes must be refused");
+        assert!(err.0.contains("positive"), "{err:?}");
+
+        let cmd = parse(vec![OsString::from("help")]).expect("bare `help` is a file path");
+        assert!(!cmd.help);
+        assert_eq!(cmd.files, vec![PathBuf::from("help")]);
+    }
+
+    #[test]
+    fn extract_module_docstrings_ignores_strings_line_comments_and_non_doc_blocks() {
+        let source = concat!(
+            "-- /-! commented out -/\n",
+            "def quoteChar : Char := '\"'\n",
+            "def rawZero : String := r\"trailing \\\"\n",
+            "def rawStr : String := r#\"trailing \\\" /-! fake in raw string -/\"#\n",
+            "def x' : String := \"escaped \\\" /-! fake in string -/\"\n",
+            "/- regular block /-! nested non-doc -/ end -/\n",
+            "/-! Real docstring /- nested note -/ tail -/\n",
+        );
+        let docs = extract_module_docstrings(source);
+        assert_eq!(docs, vec!["Real docstring /- nested note -/ tail"]);
+    }
+
+    #[test]
+    fn unique_module_name_disambiguates_colliding_stems_deterministically() {
+        let mut seen = BTreeSet::new();
+        let a = unique_module_name_from_path(Path::new("dir1/Mod.lean"), 0, &mut seen);
+        let b = unique_module_name_from_path(Path::new("dir2/Mod.lean"), 1, &mut seen);
+        let c = unique_module_name_from_path(Path::new("dir2/Mod.lean"), 2, &mut seen);
+        assert_eq!(a.to_display_string(), "Mod");
+        assert_eq!(b.to_display_string(), "dir2.Mod");
+        assert_eq!(c.to_display_string(), "Mod_2");
     }
 }
