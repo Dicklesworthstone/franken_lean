@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[path = "../compare_challenge.rs"]
+mod compare_challenge;
 #[path = "../module_check.rs"]
 mod module_check;
 mod support;

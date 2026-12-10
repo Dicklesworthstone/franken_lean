@@ -710,7 +710,15 @@ impl<'a> DeclDecoder<'a> {
                 let handle = if Self::is_scalar(p) {
                     Self::unbox(p)
                 } else {
-                    self.view.deref(p)?
+                    let raw = self.view.deref(p)?;
+                    // A chained view resolves dependency pointers to absolute
+                    // compacted addresses (see `OleanView::deref`), while the
+                    // same syntax object decoded from its owning part yields
+                    // a plain file offset. Canonicalize to the owning file's
+                    // offset so the exported and private views of one
+                    // declaration agree (Lean >= 4.33 stores syntax pointers
+                    // of private declarations in the exported region).
+                    self.view.dependency_file_offset(raw).unwrap_or(raw)
                 };
                 Ok(DataValue::OfSyntax(SyntaxHandle(handle)))
             }
@@ -1866,7 +1874,15 @@ pub fn verify_private_superset(exported: &[ConstantInfo], private: &[ConstantInf
                 !ax.is_unsafe && ax.base == thm.base
             }
             (ConstantInfo::Axiom(ax), ConstantInfo::Defn(def)) => {
-                ax.is_unsafe == (def.safety == DefinitionSafety::Unsafe) && ax.base == def.base
+                // Partial definitions erase to a placeholder axiom whose
+                // safety flag is epoch-dependent: safe at the 4.32 pin,
+                // unsafe in 4.33.1 artifacts (observed on
+                // `Plausible.Gen.pick._unsafe_rec`). The private definition
+                // is the admitted object either way, so for `Partial` both
+                // flags agree; `Unsafe`/`Safe` must still match exactly.
+                (def.safety == DefinitionSafety::Partial
+                    || ax.is_unsafe == (def.safety == DefinitionSafety::Unsafe))
+                    && ax.base == def.base
             }
             (ConstantInfo::Axiom(ax), ConstantInfo::Opaque(op)) => {
                 ax.is_unsafe == op.is_unsafe && ax.base == op.base
@@ -2304,6 +2320,15 @@ mod tests {
                 .is_ok()
         };
         assert!(agrees(&exported, &ConstantInfo::Defn(def.clone())));
+        // Lean 4.33.1 erases partial definitions to UNSAFE placeholder
+        // axioms (the 4.32 pin used safe ones): both flags must agree with
+        // a `Partial` private definition. Observed on
+        // `Plausible.Gen.pick._unsafe_rec` in 4.33.1 artifacts.
+        let unsafe_partial_export = ConstantInfo::Axiom(AxiomVal {
+            is_unsafe: true,
+            ..ax.clone()
+        });
+        assert!(agrees(&unsafe_partial_export, &ConstantInfo::Defn(def.clone())));
         def.safety = DefinitionSafety::Unsafe;
         assert!(!agrees(&exported, &ConstantInfo::Defn(def.clone())));
         let unsafe_export = ConstantInfo::Axiom(AxiomVal {

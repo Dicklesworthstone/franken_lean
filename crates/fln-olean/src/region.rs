@@ -861,6 +861,18 @@ impl<'a> OleanView<'a> {
     /// refuses any dependency range that starts below this file's length, so a
     /// payload-range test is exact. A view with no dependencies owns every
     /// location `deref` can return.
+    /// If `address` (an absolute compacted address, as `deref` returns for
+    /// dependency pointers) falls inside a dependency region's payload,
+    /// return its file offset within that region's file — the same number
+    /// space a standalone decode of that region produces.
+    pub(crate) fn dependency_file_offset(&self, address: u64) -> Option<u64> {
+        self.dependencies.iter().find_map(|region| {
+            let start = region.base_addr.checked_add(region.payload_offset as u64)?;
+            let end = start.checked_add(region.payload_len as u64)?;
+            (address >= start && address < end).then(|| address - region.base_addr)
+        })
+    }
+
     pub(crate) fn owns(&self, location: u64) -> bool {
         let start = self.payload_offset as u64;
         location >= start && location - start < self.payload_len as u64

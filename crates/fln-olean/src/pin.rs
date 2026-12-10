@@ -25,6 +25,20 @@ pub fn pinned_lean_version() -> &'static str {
     PIN_TAG.strip_prefix('v').unwrap_or(PIN_TAG)
 }
 
+/// Every `(lean_version, githash)` header identity this build admits.
+///
+/// The generated pin names the default Reference. Downstream deployments
+/// pinned to a newer Lean release (e.g. Prove2Me's environment:
+/// Lean v4.33.1, Mathlib `0df444a`) carry their own identity; admitting
+/// the pair — never version or githash alone — lets one binary re-check
+/// each epoch's artifacts while still refusing mixed or unknown headers
+/// byte for byte. The default identity stays first: refusal messages
+/// name it, as they always have.
+pub const ACCEPTED_PIN_IDENTITIES: &[(&str, &str)] = &[
+    (PIN_TAG, PIN_COMMIT),
+    ("v4.33.1", "819816b2e0a3bf405af45ae5c7af2491d8f5bee6"),
+];
+
 /// One header field that is not the pinned toolchain's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeaderPinMismatch {
@@ -94,6 +108,21 @@ pub fn check_pinned_header(file: &[u8]) -> Result<(), HeaderPinMismatch> {
             expected: format!("0x{PINNED_FLAGS:02x}"),
             found: format!("0x{:02x}", file[offset]),
         });
+    }
+    // Accept any admitted identity as a whole pair; report mismatches
+    // against the default identity, as before this list existed.
+    let matches_identity = |tag: &str, commit: &str| {
+        let (voff, vsize) = field("lean_version");
+        let (goff, gsize) = field("githash");
+        let version = tag.strip_prefix('v').unwrap_or(tag);
+        file[voff..voff + vsize] == padded(version, vsize)[..]
+            && file[goff..goff + gsize] == padded(commit, gsize)[..]
+    };
+    if ACCEPTED_PIN_IDENTITIES
+        .iter()
+        .any(|(tag, commit)| matches_identity(tag, commit))
+    {
+        return Ok(());
     }
     for (name, text) in [
         ("lean_version", pinned_lean_version()),
@@ -179,5 +208,26 @@ mod tests {
             check_pinned_header(&file).unwrap_err().found,
             "\"4.32.0\" with padding byte 20 = 0x07"
         );
+    }
+
+    #[test]
+    fn the_second_admitted_identity_passes_as_a_pair_only() {
+        fn with_identity(tag: &str, commit: &str) -> Vec<u8> {
+            let mut file = pinned();
+            let version = tag.strip_prefix('v').unwrap_or(tag);
+            let (offset, size) = field("lean_version");
+            file[offset..offset + size].copy_from_slice(&padded(version, size));
+            let (offset, size) = field("githash");
+            file[offset..offset + size].copy_from_slice(&padded(commit, size));
+            file
+        }
+        for (tag, commit) in ACCEPTED_PIN_IDENTITIES {
+            assert_eq!(check_pinned_header(&with_identity(tag, commit)), Ok(()), "{tag}");
+        }
+        // Mixing the two identities' halves is not an identity.
+        let mixed = with_identity(ACCEPTED_PIN_IDENTITIES[1].0, PIN_COMMIT);
+        assert!(check_pinned_header(&mixed).is_err());
+        let mixed = with_identity(PIN_TAG, ACCEPTED_PIN_IDENTITIES[1].1);
+        assert!(check_pinned_header(&mixed).is_err());
     }
 }

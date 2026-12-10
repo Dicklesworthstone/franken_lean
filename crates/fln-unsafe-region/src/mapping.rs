@@ -15,12 +15,12 @@
 //! Page facts (`page_size`) come from `/proc/self/auxv` (`AT_PAGESZ`) on Linux
 //! and `GetSystemInfo` on Windows. No libc or additional crate is required.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::sys;
 #[cfg(target_os = "windows")]
 use crate::windows;
 use std::fs::File;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
@@ -64,6 +64,15 @@ pub fn page_size() -> usize {
     {
         windows::page_geometry().0
     }
+    #[cfg(target_os = "macos")]
+    {
+        #[allow(unsafe_code)]
+        unsafe extern "C" { fn getpagesize() -> i32; }
+        // SAFETY: getpagesize has no preconditions and returns the page size.
+        #[allow(unsafe_code)]
+        let v = unsafe { getpagesize() };
+        if v > 0 { v as usize } else { 16384 }
+    }
     #[cfg(target_os = "linux")]
     {
         static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -83,7 +92,7 @@ pub fn page_size() -> usize {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn round_up_pages(len: usize) -> usize {
     let page = page_size();
     len.div_ceil(page) * page
@@ -115,7 +124,7 @@ impl RegionMapping {
         path: &Path,
         base: usize,
     ) -> Result<Option<RegionMapping>, MapError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let alignment = page_size();
         #[cfg(target_os = "windows")]
         let alignment = windows::page_geometry().1;
@@ -131,7 +140,7 @@ impl RegionMapping {
             // dropping this owned view also releases the unexpected range.
             Ok(mapping) if mapping.addr() != base => Ok(None),
             Ok(mapping) => Ok(Some(mapping)),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Err(MapError::Sys { errno, .. }) if errno == sys::EEXIST => Ok(None),
             #[cfg(target_os = "windows")]
             Err(MapError::Sys {
@@ -166,12 +175,12 @@ impl RegionMapping {
         if len == 0 {
             return Err(MapError::Empty);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (addr_hint, flags) = match fixed {
             Some(base) => (base, sys::MAP_PRIVATE | sys::MAP_FIXED_NOREPLACE),
             None => (0, sys::MAP_PRIVATE),
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         // SAFETY: len > 0; fixed bases are page-aligned (checked by the
         // caller); the fd is open and readable for the duration of the call
         // (the mapping survives the fd per POSIX). The returned range is
@@ -257,7 +266,7 @@ impl RegionMapping {
         if self.sealed {
             return Err(MapError::Sealed);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         // SAFETY: the range is an owned mapping; `&mut self` proves no live
         // borrow exists while protections narrow.
         unsafe { sys::sys_mprotect(self.addr, round_up_pages(self.len), sys::PROT_READ) }.map_err(
@@ -279,7 +288,7 @@ impl RegionMapping {
 #[allow(unsafe_code)]
 impl Drop for RegionMapping {
     fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         // SAFETY: the range is owned and no borrow can outlive Drop; munmap
         // failure here is unreachable for a well-formed mapping and is
         // deliberately ignored (nothing sound can be done in Drop).

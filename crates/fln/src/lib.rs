@@ -9943,9 +9943,37 @@ pub struct SourceCommandAdmission {
 const SOURCE_RUN_EPOCH_ID: EpochId = EpochId::new(4_032_000);
 const SOURCE_RUN_CGSE_POLICY_ID: CgsePolicyId = CgsePolicyId::new(1);
 const SOURCE_RUN_TARGET_X86_64_LINUX_GNU_ID: TargetId = TargetId::new(1);
+/// macOS (Darwin) targets, registered alongside the Linux pin so source-run
+/// sidecars can be produced and verified on macOS hosts.
+const SOURCE_RUN_TARGET_AARCH64_MACOS_ID: TargetId = TargetId::new(2);
+const SOURCE_RUN_TARGET_X86_64_MACOS_ID: TargetId = TargetId::new(3);
 const SOURCE_RUN_DEBUG_PROFILE_ID: BuildProfileId = BuildProfileId::new(1);
 const SOURCE_RUN_RELEASE_PROFILE_ID: BuildProfileId = BuildProfileId::new(2);
 const SOURCE_RUN_TARGET_TRIPLE: &str = "x86_64-unknown-linux-gnu";
+const SOURCE_RUN_TARGET_AARCH64_MACOS_TRIPLE: &str = "aarch64-apple-darwin";
+const SOURCE_RUN_TARGET_X86_64_MACOS_TRIPLE: &str = "x86_64-apple-darwin";
+
+/// The registered source-run target for this host, as `(id, triple)`.
+fn source_run_host_target() -> Option<(TargetId, &'static str)> {
+    if cfg!(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")) {
+        Some((
+            SOURCE_RUN_TARGET_X86_64_LINUX_GNU_ID,
+            SOURCE_RUN_TARGET_TRIPLE,
+        ))
+    } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        Some((
+            SOURCE_RUN_TARGET_AARCH64_MACOS_ID,
+            SOURCE_RUN_TARGET_AARCH64_MACOS_TRIPLE,
+        ))
+    } else if cfg!(all(target_arch = "x86_64", target_os = "macos")) {
+        Some((
+            SOURCE_RUN_TARGET_X86_64_MACOS_ID,
+            SOURCE_RUN_TARGET_X86_64_MACOS_TRIPLE,
+        ))
+    } else {
+        None
+    }
+}
 const SOURCE_RUN_POLICY_TAG: &str = "fln.source-run.product-policy/1";
 
 fn source_run_build_profile() -> (BuildProfileId, &'static str) {
@@ -9961,11 +9989,7 @@ fn source_run_build_profile() -> (BuildProfileId, &'static str) {
 fn current_source_run_coordinates(
     mode: Mode,
 ) -> Result<StandardProductCoordinatesV1, SourceRunSidecarBuildError> {
-    if !cfg!(all(
-        target_arch = "x86_64",
-        target_os = "linux",
-        target_env = "gnu"
-    )) {
+    let Some((target, _triple)) = source_run_host_target() else {
         return Err(SourceRunSidecarBuildError::UnsupportedTarget {
             target: format!(
                 "{}-{}-{}",
@@ -9974,13 +9998,13 @@ fn current_source_run_coordinates(
                 std::env::consts::FAMILY
             ),
         });
-    }
+    };
     Ok(StandardProductCoordinatesV1 {
         mode,
         epoch: SOURCE_RUN_EPOCH_ID,
         cgse_policy: SOURCE_RUN_CGSE_POLICY_ID,
         determinism: DeterminismClass::D1Canonicalized,
-        target: SOURCE_RUN_TARGET_X86_64_LINUX_GNU_ID,
+        target,
         build_profile: source_run_build_profile().0,
     })
 }
@@ -10033,8 +10057,16 @@ fn epoch_material() -> Vec<u8> {
 
 fn target_material() -> Vec<u8> {
     material_bytes("fln.source-run.target/1", |writer| {
-        writer.bytes(&SOURCE_RUN_TARGET_X86_64_LINUX_GNU_ID.get().to_le_bytes());
-        writer.str(SOURCE_RUN_TARGET_TRIPLE);
+        match source_run_host_target() {
+            Some((id, triple)) => {
+                writer.bytes(&id.get().to_le_bytes());
+                writer.str(triple);
+            }
+            None => {
+                writer.bytes(&SOURCE_RUN_TARGET_X86_64_LINUX_GNU_ID.get().to_le_bytes());
+                writer.str(SOURCE_RUN_TARGET_TRIPLE);
+            }
+        }
     })
 }
 
