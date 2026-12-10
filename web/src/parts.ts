@@ -111,11 +111,19 @@ export function section(o: {
     : `<section class="sec" id="${o.id}" aria-labelledby="${o.id}-title"><div class="wrap"><div class="sec-head reveal">${head}${kicker}</div><div class="sec-body">${o.body}</div></div></section>`;
 }
 
+/**
+ * A figure's corner brackets, its first and last child. They are elements rather than ::before and
+ * ::after because the figure's entrance animates the figure itself, and Chromium resolves a pseudo-element's
+ * style again on every frame its originating element animates, while child elements are left alone.
+ */
+export const cornerFirst = `<span class="fig-tl" aria-hidden="true"></span>`;
+export const cornerLast = `<span class="fig-br" aria-hidden="true"></span>`;
+
 /** A figure: what to do with it, whether it is real or an illustration, the thing itself, and a footnote. */
 export function figure(o: { name: string; todo: string; state: State; note?: string; body: string; className?: string }) {
-  return `<figure class="fig reveal ${o.className ?? ""}" id="fig-${o.name}" data-fig="${o.name}">
+  return `<figure class="fig reveal ${o.className ?? ""}" id="fig-${o.name}" data-fig="${o.name}">${cornerFirst}
 <header class="fig-head"><p class="todo">${copy(o.todo)}</p>${chip(o.state)}</header>
-<div class="fig-body">${o.body}</div>${o.note ? `<figcaption class="fig-foot">${copy(o.note)}</figcaption>` : ""}</figure>`;
+<div class="fig-body">${o.body}</div>${o.note ? `<figcaption class="fig-foot">${copy(o.note)}</figcaption>` : ""}${cornerLast}</figure>`;
 }
 
 export const seg = (name: string, label: string, options: [value: string, text: string][], on: string) =>
