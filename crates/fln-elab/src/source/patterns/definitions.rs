@@ -134,6 +134,24 @@ impl Context {
         Ok(Some(definition.clone()))
     }
 
+    /// The constant a pattern's head identifier names, for the `@[match_pattern]` check. A
+    /// name that resolves to nothing is a pattern variable at the pin (`processId`, vendored
+    /// `Lean/Elab/PatternVar.lean:338`), and so is an internal name this elaborator's own
+    /// lowerings bind (a returning loop's numbered result binder): never a reference, and
+    /// never sent to source resolution, which refuses non-source names outright.
+    fn pattern_head_constant(
+        &mut self,
+        head: &Syntax,
+    ) -> Result<Option<Name>, NatDefinitionElabError> {
+        let Syntax::Ident { val, .. } = head else {
+            return Ok(None);
+        };
+        if scope::components(&val.erase_macro_scopes()).is_err() {
+            return Ok(None);
+        }
+        Ok(self.resolve_unambiguous_identifier_name(head)?.0)
+    }
+
     pub(in crate::source) fn has_definition_patterns(
         &mut self,
         syntax: &[Syntax],
@@ -147,11 +165,11 @@ impl Context {
         while let Some(syntax) = pending.pop() {
             self.tick()?;
             let (head, _, _) = application_parts(syntax)?;
-            if matches!(head, Syntax::Ident { .. }) {
-                let (resolved, _) = self.resolve_unambiguous_identifier_name(head)?;
-                if resolved.is_some_and(|name| tags.contains(&name)) {
-                    return Ok(true);
-                }
+            if self
+                .pattern_head_constant(head)?
+                .is_some_and(|name| tags.contains(&name))
+            {
+                return Ok(true);
             }
             if let Syntax::Node { kind, args, .. } = syntax {
                 pending.extend(
@@ -186,21 +204,18 @@ impl Context {
                 Task::Visit(syntax, false) => values.push(syntax),
                 Task::Visit(mut syntax, true) => {
                     let (head, arguments, explicit) = application_parts(&syntax)?;
-                    if matches!(head, Syntax::Ident { .. }) {
-                        let (name, _) = self.resolve_unambiguous_identifier_name(head)?;
-                        if let Some(name) = name
-                            && let Some(definition) = self.pattern_definition_in(&name, &tags)?
-                        {
-                            let expanded = self.expand_definition_pattern(
-                                &definition,
-                                &arguments,
-                                explicit,
-                                &tags,
-                            )?;
-                            changed = true;
-                            pending.push(Task::Visit(expanded, true));
-                            continue;
-                        }
+                    if let Some(name) = self.pattern_head_constant(head)?
+                        && let Some(definition) = self.pattern_definition_in(&name, &tags)?
+                    {
+                        let expanded = self.expand_definition_pattern(
+                            &definition,
+                            &arguments,
+                            explicit,
+                            &tags,
+                        )?;
+                        changed = true;
+                        pending.push(Task::Visit(expanded, true));
+                        continue;
                     }
                     if let Syntax::Node { info, kind, args } = &mut syntax {
                         let (info, kind, args) = (*info, kind.clone(), std::mem::take(args));
