@@ -75,7 +75,7 @@ unsafe fn cstr_of(s: *mut LeanObject) -> Option<Vec<u8>> {
     unsafe {
         let (m_size, _, _, bytes) = object::string_fields(s);
         let nul_at = bytes.iter().position(|&b| b == 0).unwrap_or(m_size);
-        if nul_at == m_size - 1 {
+        if m_size > 0 && nul_at == m_size - 1 {
             Some(bytes)
         } else {
             None
@@ -408,10 +408,9 @@ const UV_ERROR_ROWS: &[(c_int, u8, &str)] = &[
 // UNSAFE-LEDGER: FLN-UL-0361
 #[allow(unsafe_code)]
 pub(crate) unsafe fn decode_uv_error(neg: c_int, fname: *mut LeanObject) -> *mut LeanObject {
-    let e = -neg;
-    let (tag, details_text) = UV_ERROR_ROWS
-        .iter()
-        .find(|&&(row_e, _, _)| row_e == e)
+    let (tag, details_text) = neg
+        .checked_neg()
+        .and_then(|e| UV_ERROR_ROWS.iter().find(|&&(row_e, _, _)| row_e == e))
         .map_or_else(
             || (1u8, format!("Unknown system error {neg}")),
             |&(_, t, d)| (t, d.to_string()),
@@ -555,6 +554,12 @@ pub(crate) unsafe fn prim_create_tempfile() -> *mut LeanObject {
             return io_result_mk_error(decode_uv_error(-errno(), core::ptr::null_mut()));
         }
         let handle = fdopen(fd, c"r+".as_ptr());
+        if handle.is_null() {
+            let code = errno();
+            close(fd);
+            let _ = unlink(template.as_ptr().cast::<c_char>());
+            return io_result_mk_error(decode_uv_error(-code, core::ptr::null_mut()));
+        }
         let pair = object::alloc_ctor(0, 2, 0);
         object::ctor_set(pair, 0, crate::stdio::io_wrap_handle(handle));
         object::ctor_set(
@@ -972,8 +977,9 @@ pub(crate) unsafe fn prim_get_random_bytes(nbytes: usize) -> *mut LeanObject {
             0,
         );
         if fd < 0 {
+            let code = errno();
             let dev = mk_string("/dev/urandom");
-            let err = io_result_mk_error(decode_io_error(errno(), dev));
+            let err = io_result_mk_error(decode_io_error(code, dev));
             rc::dec_ref(dev);
             return err;
         }
@@ -994,11 +1000,19 @@ pub(crate) unsafe fn prim_get_random_bytes(nbytes: usize) -> *mut LeanObject {
         while remain > 0 {
             let nread = read(fd, dst.cast::<c_void>(), remain);
             if nread < 0 {
-                if errno() != crate::stdio::EINTR {
+                let code = errno();
+                if code != crate::stdio::EINTR {
                     close(fd);
                     rc::dec_ref(res);
-                    return io_result_mk_error(decode_io_error(errno(), core::ptr::null_mut()));
+                    return io_result_mk_error(decode_io_error(code, core::ptr::null_mut()));
                 }
+            } else if nread == 0 {
+                close(fd);
+                rc::dec_ref(res);
+                return io_result_mk_error(decode_io_error(
+                    crate::stdio::EIO,
+                    core::ptr::null_mut(),
+                ));
             } else {
                 #[allow(clippy::cast_sign_loss)]
                 {

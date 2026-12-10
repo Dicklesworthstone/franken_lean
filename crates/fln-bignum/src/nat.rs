@@ -252,8 +252,10 @@ fn karatsuba_mul_balanced(a: &[u64], b: &[u64]) -> BigNat {
     let split = a.len().max(b.len()).div_ceil(2);
     let a_split = split.min(a.len());
     let b_split = split.min(b.len());
-    let (a0, a1) = a.split_at(a_split);
-    let (b0, b1) = b.split_at(b_split);
+    let (a0_raw, a1) = a.split_at(a_split);
+    let (b0_raw, b1) = b.split_at(b_split);
+    let a0 = normalized_slice(a0_raw);
+    let b0 = normalized_slice(b0_raw);
 
     let z0 = mul_limbs(a0, b0);
     let z2 = mul_limbs(a1, b1);
@@ -670,8 +672,14 @@ fn binary_gcd_limbs(a: &[u64], b: &[u64]) -> BigNat {
 }
 
 fn checked_pow_limbs(limbs: &[u64], exp: u32) -> Option<BigNat> {
+    if exp == 0 || limbs == [1] {
+        return Some(BigNat::from_u64(1));
+    }
+    if limbs.is_empty() {
+        return Some(BigNat::zero());
+    }
     let result_bits = u128::from(bit_length_limbs(limbs)) * u128::from(exp);
-    if result_bits / 64 + 1 > MAX_LIMBS as u128 {
+    if result_bits.div_ceil(64) > MAX_LIMBS as u128 {
         return None;
     }
     let source = BigNatView::from_limbs_le(limbs);
@@ -1861,5 +1869,27 @@ mod tests {
     #[should_panic(expected = "exceeds MAX_LIMBS")]
     fn pow_past_the_cap_is_an_attributable_invariant_failure() {
         let _ = BigNat::from_u64(u64::MAX).pow(u32::MAX);
+    }
+
+    #[test]
+    fn pow_identity_fast_paths_and_sparse_karatsuba_preserve_invariants() {
+        assert_eq!(BigNat::zero().checked_pow(0), Some(BigNat::from_u64(1)));
+        assert_eq!(BigNat::zero().checked_pow(u32::MAX), Some(BigNat::zero()));
+        assert_eq!(
+            BigNat::from_u64(1).checked_pow(u32::MAX),
+            Some(BigNat::from_u64(1))
+        );
+
+        // Sparse-zero Karatsuba operand: a0 has 79 trailing zeros while a1 has length 1.
+        let mut a_limbs = vec![0u64; KARATSUBA_THRESHOLD + 1];
+        a_limbs[0] = 0x1234_5678_9abc_def1;
+        a_limbs[KARATSUBA_THRESHOLD] = 7;
+        let mut b_limbs = vec![0u64; KARATSUBA_THRESHOLD * 2];
+        b_limbs[0] = 0xfedc_ba98_7654_3211;
+        b_limbs[KARATSUBA_THRESHOLD * 2 - 1] = 11;
+        let expected = schoolbook_mul_limbs(&a_limbs, &b_limbs);
+        let actual = karatsuba_mul_balanced(&a_limbs, &b_limbs);
+        assert_eq!(actual, expected);
+        assert_ne!(actual.limbs_le().last(), Some(&0));
     }
 }

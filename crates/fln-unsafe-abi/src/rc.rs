@@ -146,8 +146,13 @@ pub(crate) unsafe fn inc_ref_n(o: *mut LeanObject, n: usize) {
     if !shadow::check_rc_target(o as usize, "inc_ref_n") {
         return;
     }
+    if n == 0 {
+        return;
+    }
     // SAFETY: live object; ST branch has single-thread exclusivity by the
-    // tri-state invariant, MT branch is atomic.
+    // tri-state invariant, MT branch is atomic and checked against i32::MIN
+    // underflow so it can never wrap a negative MT count into a positive ST
+    // or zero persistent encoding.
     unsafe {
         let rc = atomic_rc(o).load(Ordering::Relaxed);
         if rc > 0 {
@@ -162,10 +167,14 @@ pub(crate) unsafe fn inc_ref_n(o: *mut LeanObject, n: usize) {
             let next = rc.checked_add(n).expect("single-threaded RC overflow");
             (&raw mut (*o).m_rc).write(next);
         } else if rc != 0 {
-            atomic_rc(o).fetch_sub(
-                i32::try_from(n).expect("rc increment overflows i32"),
-                Ordering::Relaxed,
-            );
+            let n = i32::try_from(n).expect("rc increment overflows i32");
+            let _ = atomic_rc(o).try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                if cur == 0 {
+                    return None;
+                }
+                assert!(cur < 0, "multi-threaded RC observed positive count");
+                Some(cur.checked_sub(n).expect("multi-threaded RC overflow"))
+            });
         }
     }
 }

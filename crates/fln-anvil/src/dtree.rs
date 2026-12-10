@@ -256,7 +256,7 @@ fn subterm_end(keys: &[DTreeKey], start: usize) -> usize {
         let Some(key) = keys.get(position) else {
             break;
         };
-        pending = pending - 1 + key.arity() as usize;
+        pending = (pending - 1).saturating_add(key.arity() as usize);
         position += 1;
     }
     position
@@ -829,8 +829,8 @@ impl DiscriminationTree {
         if rule_entry_count > limits.max_rules {
             return Err(DTreeInconclusive::RuleLimit.into());
         }
-        // In a rooted tree of N nodes, there must be exactly N - 1 edges.
-        if edge_count + 1 != node_count {
+        // In a rooted tree of N >= 1 nodes, there must be exactly N - 1 edges.
+        if edge_count != node_count - 1 {
             return Err(DTreeCodecError::Encoding("tree edge count mismatch"));
         }
 

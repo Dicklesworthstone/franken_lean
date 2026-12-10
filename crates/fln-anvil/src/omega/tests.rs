@@ -482,3 +482,47 @@ fn certificate_scale_storage_is_bounded_even_when_the_result_is_zero() {
         ))
     ));
 }
+
+#[test]
+fn truncated_huge_header_counts_fail_as_truncated_without_preallocation() {
+    let generous = OmegaLimits {
+        max_rows: 100_000,
+        max_variables: 100_000,
+        max_certificate_bytes: 64 * 1024 * 1024,
+        ..OmegaLimits::default()
+    };
+
+    // Claim 50,000 input rows inside a 16-byte buffer.
+    let mut bad_inputs = Vec::new();
+    bad_inputs.extend_from_slice(b"FLNOMEGA");
+    bad_inputs.extend_from_slice(&OMEGA_CERTIFICATE_VERSION.to_le_bytes());
+    bad_inputs.extend_from_slice(&50_000u32.to_le_bytes());
+    assert_eq!(
+        decode_certificate(&bad_inputs, generous),
+        Err(CertificateError::Encoding("truncated"))
+    );
+
+    // Claim 0 inputs and 50,000 steps inside a 20-byte buffer.
+    let mut bad_steps = Vec::new();
+    bad_steps.extend_from_slice(b"FLNOMEGA");
+    bad_steps.extend_from_slice(&OMEGA_CERTIFICATE_VERSION.to_le_bytes());
+    bad_steps.extend_from_slice(&0u32.to_le_bytes());
+    bad_steps.extend_from_slice(&50_000u32.to_le_bytes());
+    assert_eq!(
+        decode_certificate(&bad_steps, generous),
+        Err(CertificateError::Encoding("truncated"))
+    );
+
+    // Claim 1 input row with 50,000 coefficients inside a 25-byte buffer
+    // (passes the 9-byte/row input check and hits Decoder::row's guard).
+    let mut bad_coeffs = Vec::new();
+    bad_coeffs.extend_from_slice(b"FLNOMEGA");
+    bad_coeffs.extend_from_slice(&OMEGA_CERTIFICATE_VERSION.to_le_bytes());
+    bad_coeffs.extend_from_slice(&1u32.to_le_bytes());
+    bad_coeffs.extend_from_slice(&50_000u32.to_le_bytes());
+    bad_coeffs.extend_from_slice(&[0u8; 5]);
+    assert_eq!(
+        decode_certificate(&bad_coeffs, generous),
+        Err(CertificateError::Encoding("truncated"))
+    );
+}

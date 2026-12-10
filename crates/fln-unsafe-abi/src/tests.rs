@@ -1268,6 +1268,27 @@ fn st_refcount_overflow_faults_rather_than_wrapping_into_the_mt_encoding() {
 }
 
 #[test]
+#[should_panic(expected = "multi-threaded RC overflow")]
+fn mt_refcount_overflow_faults_rather_than_wrapping_into_the_st_encoding() {
+    let _g = lock();
+    let s = Obj::mk_string("mt-overflow");
+    s.make_mt();
+    let c = s.clone_ref();
+    assert_eq!(s.header().rc, -2);
+    // rc is -2, so subtracting i32::MAX crosses i32::MIN and would wrap to a
+    // positive ST refcount without checked arithmetic.
+    // UNSAFE-LEDGER: FLN-UL-0687
+    #[allow(unsafe_code)]
+    unsafe {
+        // SAFETY: `s` and `c` keep the MT object alive for the call. The guard
+        // panics before mutating `m_rc`, leaving rc at -2 so both handles drop
+        // cleanly during unwind.
+        crate::rc::inc_ref_n(s.identity_token() as *mut LeanObject, i32::MAX as usize);
+    }
+    drop(c);
+}
+
+#[test]
 fn mt_object_dies_on_last_dec() {
     let _g = lock();
     shadow::enable();
@@ -6403,6 +6424,11 @@ fn export_error_decoders_and_user_error_serve_the_pins_names() {
         assert_eq!(
             take(export_lean_decode_uv_error(-2, f)),
             "no such file or directory (error code: 4294967294)\n  file: cfg.txt"
+        );
+        // i32::MIN must never panic/abort on `-neg` across the C ABI boundary.
+        assert_eq!(
+            take(export_lean_decode_uv_error(i32::MIN, core::ptr::null_mut())),
+            "unknown system error -2147483648 (error code: 2147483648)"
         );
         crate::rc::dec_ref(f);
 

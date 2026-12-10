@@ -235,3 +235,37 @@ fn typed_failures_for_bad_sources() {
         Err(MapError::Io(_))
     ));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_auxv_page_size_parser_respects_at_null_and_rejects_malformed_values() {
+    use crate::mapping::{parse_linux_auxv_page_size, round_up_pages_checked};
+
+    let encode = |pairs: &[(usize, usize)]| -> Vec<u8> {
+        let mut out = Vec::new();
+        for &(k, v) in pairs {
+            out.extend_from_slice(&k.to_ne_bytes());
+            out.extend_from_slice(&v.to_ne_bytes());
+        }
+        out
+    };
+    // Valid 64 KiB page size before AT_NULL.
+    assert_eq!(
+        parse_linux_auxv_page_size(&encode(&[(3, 123), (6, 65536), (0, 0)])),
+        65536
+    );
+    // Entry after AT_NULL must be ignored (fallback 4096).
+    assert_eq!(
+        parse_linux_auxv_page_size(&encode(&[(0, 0), (6, 65536)])),
+        4096
+    );
+    // Sub-page power-of-two or non-power-of-two values must fall back to 4096.
+    assert_eq!(parse_linux_auxv_page_size(&encode(&[(6, 1), (0, 0)])), 4096);
+    assert_eq!(
+        parse_linux_auxv_page_size(&encode(&[(6, 6000), (0, 0)])),
+        4096
+    );
+    // Checked page rounding rejects usize::MAX instead of panicking/wrapping.
+    assert_eq!(round_up_pages_checked(usize::MAX), None);
+    assert_eq!(round_up_pages_checked(1), Some(page_size()));
+}

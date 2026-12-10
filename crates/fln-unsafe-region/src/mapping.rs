@@ -84,25 +84,41 @@ pub fn page_size() -> usize {
     {
         static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         *PAGE.get_or_init(|| {
-            const AT_PAGESZ: u64 = 6;
-            if let Ok(auxv) = std::fs::read("/proc/self/auxv") {
-                for pair in auxv.as_chunks::<16>().0 {
-                    let key = u64::from_le_bytes(pair[0..8].try_into().expect("chunk"));
-                    let val = u64::from_le_bytes(pair[8..16].try_into().expect("chunk"));
-                    if key == AT_PAGESZ && val.is_power_of_two() {
-                        return usize::try_from(val).expect("page size");
-                    }
-                }
-            }
-            4096
+            std::fs::read("/proc/self/auxv")
+                .map(|auxv| parse_linux_auxv_page_size(&auxv))
+                .unwrap_or(4096)
         })
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_linux_auxv_page_size(auxv: &[u8]) -> usize {
+    const AT_NULL: usize = 0;
+    const AT_PAGESZ: usize = 6;
+    let word = size_of::<usize>();
+    let pair_bytes = word * 2;
+    for chunk in auxv.chunks_exact(pair_bytes) {
+        let key = usize::from_ne_bytes(chunk[..word].try_into().expect("auxv key word"));
+        let val = usize::from_ne_bytes(chunk[word..].try_into().expect("auxv val word"));
+        if key == AT_NULL {
+            break;
+        }
+        if key == AT_PAGESZ && val.is_power_of_two() && val >= 4096 {
+            return val;
+        }
+    }
+    4096
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn round_up_pages_checked(len: usize) -> Option<usize> {
+    let page = page_size();
+    len.div_ceil(page).checked_mul(page)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn round_up_pages(len: usize) -> usize {
-    let page = page_size();
-    len.div_ceil(page) * page
+    round_up_pages_checked(len).expect("validated mapping length fits rounded pages")
 }
 
 fn open_and_measure_region_file(path: &Path) -> Result<(File, usize), MapError> {
@@ -243,7 +259,11 @@ impl RegionMapping {
             len,
             sealed: false,
         };
-        if addr == 0 || addr.checked_add(len).is_none() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let checked_extent = round_up_pages_checked(len).and_then(|r| addr.checked_add(r));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let checked_extent = addr.checked_add(len);
+        if addr == 0 || checked_extent.is_none() {
             return Err(MapError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "native mapping cannot be represented by a Rust slice",

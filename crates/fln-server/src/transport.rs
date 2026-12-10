@@ -9,7 +9,11 @@
 //! plan calls for asupersync regions at the elaboration layer, not the wire
 //! layer. A long-lived server wraps this in a read loop and dispatches.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
+
+/// Initial allocation cap when reading an LSP message body so a truncated
+/// `Content-Length` header cannot force a multi-megabyte upfront allocation.
+const INITIAL_BODY_PREALLOC_BYTES: usize = 64 * 1024;
 
 /// Resource ceilings for one framed LSP message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,8 +312,17 @@ pub fn read_message_with_limits(
             limits.max_message_bytes
         )));
     }
-    let mut body = vec![0u8; length];
-    input.read_exact(&mut body)?;
+    let mut body = Vec::with_capacity(length.min(INITIAL_BODY_PREALLOC_BYTES));
+    Read::take(&mut *input, length as u64).read_to_end(&mut body)?;
+    if body.len() < length {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "truncated LSP body: expected {length} bytes, got {}",
+                body.len()
+            ),
+        ));
+    }
     Ok(Some(body))
 }
 
@@ -487,6 +500,19 @@ mod tests {
     fn truncated_body_is_an_error() {
         let error = read(b"Content-Length: 3\r\n\r\n{}").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn truncated_large_content_length_returns_eof_without_full_preallocation() {
+        // Claims 64 MiB (default ceiling) and 512 MiB (custom ceiling) on a 1-byte stream.
+        let raw = b"Content-Length: 67108864\r\n\r\n{";
+        assert_eq!(read(raw).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+
+        let huge_limits = TransportLimits::new(512 * 1024 * 1024, 16 * 1024, 64);
+        let huge_raw = b"Content-Length: 536870912\r\n\r\n{";
+        let err = read_message_with_limits(&mut BufReader::new(huge_raw.as_slice()), huge_limits)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

@@ -352,6 +352,18 @@ impl<'a> Decoder<'a, '_, '_> {
         }
         Ok(BigInt::from_sign_magnitude(negative, magnitude))
     }
+    pub(super) fn remaining(&self) -> usize {
+        self.input.len().saturating_sub(self.position)
+    }
+    pub(super) fn ensure_min_remaining(&self, count: usize, min_item_bytes: usize) -> Checked<()> {
+        let min_bytes = count
+            .checked_mul(min_item_bytes)
+            .ok_or(CertificateError::Encoding("truncated"))?;
+        if self.remaining() < min_bytes {
+            return Err(CertificateError::Encoding("truncated"));
+        }
+        Ok(())
+    }
     pub(super) fn row(&mut self) -> Checked<LinearConstraint> {
         let count = self.u32()? as usize;
         if count > self.meter.limits.max_variables {
@@ -362,6 +374,10 @@ impl<'a> Decoder<'a, '_, '_> {
             )
             .into());
         }
+        // Every encoded BigInt occupies at least 5 wire bytes (1 sign + 4 limb count),
+        // plus 5 bytes for the row's bound. Reject impossible counts before reserving.
+        const MIN_INT_WIRE_BYTES: usize = 5;
+        self.ensure_min_remaining(count.saturating_add(1), MIN_INT_WIRE_BYTES)?;
         let mut coeffs = Vec::new();
         self.meter.reserve(&mut coeffs, count)?;
         for _ in 0..count {
@@ -424,6 +440,9 @@ pub(super) fn decode_after_rows(
     }
     let count = decoder.u32()? as usize;
     row_count(count, decoder.meter)?;
+    // Each encoded row occupies at least 9 wire bytes (4 coeff count + 5 bound int).
+    const MIN_ROW_WIRE_BYTES: usize = 9;
+    decoder.ensure_min_remaining(count, MIN_ROW_WIRE_BYTES)?;
     let mut inputs = Vec::new();
     decoder.meter.reserve(&mut inputs, count)?;
     for _ in 0..count {
@@ -431,6 +450,9 @@ pub(super) fn decode_after_rows(
     }
     let count = decoder.u32()? as usize;
     row_count(earlier_rows.saturating_add(count), decoder.meter)?;
+    // Each encoded step occupies at least 5 wire bytes (1 tag + 4 index/source).
+    const MIN_STEP_WIRE_BYTES: usize = 5;
+    decoder.ensure_min_remaining(count, MIN_STEP_WIRE_BYTES)?;
     let mut steps = Vec::new();
     decoder.meter.reserve(&mut steps, count)?;
     for _ in 0..count {
