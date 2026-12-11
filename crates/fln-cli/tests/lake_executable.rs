@@ -431,8 +431,14 @@ fn frontend_output_and_main_are_each_executed_once() {
     );
     let output = package.run(&["exe", "runner"], Some(reference));
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(text(&output.stdout), "frontend\nmain\n", "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
+    // The pin's Lake logs the build, the frontend's `#eval` output included,
+    // on stderr (`info: …/Main.lean:3:0: frontend`); stdout carries only main's.
+    assert_eq!(text(&output.stdout), "main\n", "{output:?}");
+    assert_eq!(
+        text(&output.stderr).matches("frontend").count(),
+        1,
+        "{output:?}"
+    );
 }
 
 #[test]

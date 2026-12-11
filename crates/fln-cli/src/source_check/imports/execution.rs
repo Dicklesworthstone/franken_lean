@@ -443,11 +443,14 @@ fn run_loaded(
     let captured_modules: std::sync::Arc<std::sync::Mutex<Vec<crate::CapturedLeanModule>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured_for_worker = std::sync::Arc::clone(&captured_modules);
+    // Only `lake exe` runs a package's `main`; `lake lean` passes no arguments.
+    let build_log = package.is_some() && main_arguments.is_some();
     let worker = std::thread::Builder::new()
         .name("fln-imported-source-run".to_owned())
         .stack_size(OLEAN_CHECK_KERNEL_STACK_BYTES)
         .spawn(move || {
-            crate::stdout_capture::optional_json(
+            let mut main_entered = false;
+            let output = crate::stdout_capture::optional_json(
                 matches!(presentation, Presentation::Fln { json: true }), SCHEMA, || {
             let headers = match sources
                 .iter()
@@ -834,12 +837,15 @@ fn run_loaded(
                 ) {
                     Ok(output) => {
                         let mut final_output = match main_arguments.as_ref() {
-                            Some(arguments) => main_output(
-                                &completed,
-                                arguments,
-                                limits.execution,
-                                output,
-                            ),
+                            Some(arguments) => {
+                                main_entered = true;
+                                let frontend = if build_log {
+                                    build_log_output(output)
+                                } else {
+                                    output
+                                };
+                                main_output(&completed, arguments, limits.execution, frontend)
+                            }
                             None => output,
                         };
                         if final_output.exit_code == 0
@@ -921,7 +927,11 @@ fn run_loaded(
                     }
                 }
             })
-            })
+            });
+            match output {
+                Some(output) if build_log && !main_entered => Some(build_log_output(output)),
+                output => output,
+            }
         });
     let output = match worker {
         Err(error) => Some(failure(
@@ -1521,6 +1531,19 @@ fn lean_output(
     Ok(render_lean_source_commands(&module.commands, sink))
 }
 
+/// `lake exe` builds the executable before it runs `main`, and the pin's Lake
+/// logs that build on stderr: the frontend's messages, its `#eval` output and
+/// a refusal of the entry module all go there, so that stdout carries only
+/// main's output. Logged text keeps its order ahead of what stderr held.
+fn build_log_output(mut output: MultiplexerOutput) -> MultiplexerOutput {
+    if !output.stdout.is_empty() {
+        let mut log = std::mem::take(&mut output.stdout);
+        log.push_str(&output.stderr);
+        output.stderr = log;
+    }
+    output
+}
+
 /// Invoke main only after the complete source front end, including dependency
 /// guards, has succeeded. A main failure preserves successful frontend output.
 fn main_output(
@@ -1538,6 +1561,7 @@ fn main_output(
             Presentation::Lean,
         );
         failed.stdout = frontend.stdout;
+        failed.stderr.insert_str(0, &frontend.stderr);
         return failed;
     };
     crate::source_main::execute(&entry.commands, arguments, limits, frontend)

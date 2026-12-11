@@ -182,16 +182,30 @@ pub(super) fn execute(
     if frontend.exit_code != 0 {
         return frontend;
     }
-    let mut prefix = frontend.stdout;
+    // The frontend's stderr (Lake's build log) precedes whatever main reports.
+    let MultiplexerOutput {
+        stdout: mut prefix,
+        stderr: log,
+        ..
+    } = frontend;
+    let logged = |mut result: MultiplexerOutput| {
+        result.stderr.insert_str(0, &log);
+        result
+    };
     let Some(remaining) = MAX_OUTPUT_BYTES.checked_sub(prefix.len()) else {
-        return failure("resource", "frontend output exceeds 16 MiB", false, 3);
+        return logged(failure(
+            "resource",
+            "frontend output exceeds 16 MiB",
+            false,
+            3,
+        ));
     };
     let guard = match fln::StdoutCapture::begin(remaining) {
         Ok(guard) => guard,
         Err(error) => {
             let mut result = capture_failure(error);
             result.stdout = prefix;
-            return result;
+            return logged(result);
         }
     };
     let invoked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -214,7 +228,7 @@ pub(super) fn execute(
                 4,
             );
             result.stdout = prefix;
-            return result;
+            return logged(result);
         }
     };
     if prefix.try_reserve(text.len()).is_err() {
@@ -223,7 +237,7 @@ pub(super) fn execute(
         prefix.push_str(text);
     }
     result.stdout = prefix;
-    result
+    logged(result)
 }
 
 #[cfg(test)]
