@@ -1,4 +1,4 @@
-{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":778,"projection_hash":"aabd532da023647ee0aac43c549bdc588f4263d842c3e03cf222f1019008e4d1"}
+{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":782,"projection_hash":"0d4cc66a5f9d0bce9a62f061996b17078544c1cc4230f2d98e61658723cf736e"}
 {"id":"fln-0bw5"}
 {"id":"fln-0eq8"}
 {"id":"fln-0rxm"}
@@ -144,6 +144,7 @@
 {"id":"fln-ehb5"}
 {"id":"fln-elab-autobound-head-field-notation-28at"}
 {"id":"fln-elab-refusal-command-start-column-30jb"}
+{"id":"fln-elab-unexpected-syntax-exit-class-gsah"}
 {"id":"fln-elab-unknown-name-notes-and-constant-wording-9l1c"}
 {"id":"fln-ellipsis-argument-elaboration-wj22"}
 {"id":"fln-elp6"}
@@ -282,6 +283,7 @@
 {"id":"fln-llg3"}
 {"id":"fln-log-derived-disposition-not-execution-xes2"}
 {"id":"fln-loop-gaps-9gwk"}
+{"id":"fln-lsp-capability-published-as-error-2iq9"}
 {"id":"fln-lst4"}
 {"id":"fln-lvdh"}
 {"id":"fln-lyc8"}
@@ -323,6 +325,7 @@
 {"id":"fln-okfb"}
 {"id":"fln-olean-doc-self-contradiction-myri"}
 {"id":"fln-open-explicit-in-f9lk"}
+{"id":"fln-option-refusal-exit-class-9rfr"}
 {"id":"fln-optparam-constructor-field-recursor-1b0b"}
 {"id":"fln-ordinary-lean-probe-g03u"}
 {"id":"fln-otk7"}
@@ -335,6 +338,7 @@
 {"id":"fln-parity-ledger-l2-pinned-source-qydn"}
 {"id":"fln-parse-before-imports-j8p6"}
 {"id":"fln-parse-error-preceding-whitespace-m39o"}
+{"id":"fln-parse-gaps-reported-as-rejections-9d6n"}
 {"id":"fln-parser-structural-identity-tzux"}
 {"id":"fln-path-classification-coverage-unbound-9teu"}
 {"id":"fln-peer-header-incremental-4t82"}
