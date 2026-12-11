@@ -670,6 +670,11 @@ fn imported_custom_commands_check_examples_without_publishing_declarations() {
     let (imported, code) = command_fixture(Payload::Example, Some(2));
     let before = imported.engine.logical_root(&KVMap::new());
     let prefix = "prelude\nimport SourceLibrary\nmacro \"nativeValue\" : term => `(0 + 11)\n";
+    // `namespace Scoped` registers the namespace in the environment, as the pin's
+    // `registerNamespace` does, so the baseline opens and closes it too and the comparison
+    // isolates the three examples.
+    let without_examples =
+        format!("{prefix}namespace Scoped\nvariable (P : Prop) (h : P)\nend Scoped");
     let source = format!(
         "{prefix}\
          declare! (example : Nat := nativeValue)\n\
@@ -691,7 +696,7 @@ fn imported_custom_commands_check_examples_without_publishing_declarations() {
                 )
             }
         };
-        let baseline = run(prefix);
+        let baseline = run(&without_examples);
         let baseline = &succeeded(&baseline).checked;
         let report = run(&source);
         let checked = &succeeded(&report).checked;
