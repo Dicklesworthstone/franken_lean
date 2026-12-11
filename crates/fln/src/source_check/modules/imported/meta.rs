@@ -110,6 +110,12 @@ impl Replay<'_> {
             ));
         }
         cancelled!();
+        // With no row replayed and no inherited journal there is nothing to read:
+        // `read_metered` would charge its one unit to find no extension, and an
+        // import that replays no annotation must not need metadata work.
+        if expected == 0 && next.extension(&phase::journal_name()).is_none() {
+            return Ok(Outcome::Complete(next));
+        }
         // A stale, malformed or duplicated inherited mark is never interpreted
         // as an unmarked runtime declaration.
         let _ = phase::read_metered(&next, work_left, bytes_left)
