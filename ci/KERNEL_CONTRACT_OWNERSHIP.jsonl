@@ -1,4 +1,4 @@
-{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":766,"projection_hash":"10af7574c8d27b80330214412a09dc0336ca7c26d0949641e4a4e05edec46f67"}
+{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":770,"projection_hash":"1dbd9e47473967441fcec53366ca7ab8487923a06e04c78cf6007a1fde9cd42a"}
 {"id":"fln-0bw5"}
 {"id":"fln-0eq8"}
 {"id":"fln-0rxm"}
@@ -134,13 +134,16 @@
 {"id":"fln-derived-declaration-frontier-cj7s"}
 {"id":"fln-deriving-repr-ingress-closure-2gdf"}
 {"id":"fln-do-expected-type-not-monad-false-accept-7aub"}
+{"id":"fln-door-scope-refusals-not-positioned-3j3k"}
 {"id":"fln-dyfz"}
 {"id":"fln-e44s"}
 {"id":"fln-eae"}
 {"id":"fln-eeew"}
 {"id":"fln-eeyn"}
 {"id":"fln-ehb5"}
+{"id":"fln-elab-autobound-head-field-notation-28at"}
 {"id":"fln-elab-refusal-command-start-column-30jb"}
+{"id":"fln-elab-unknown-name-notes-and-constant-wording-9l1c"}
 {"id":"fln-ellipsis-argument-elaboration-wj22"}
 {"id":"fln-elp6"}
 {"id":"fln-env-merge-resource-envelope-9m74"}
@@ -291,6 +294,7 @@
 {"id":"fln-mirror-price-cszo"}
 {"id":"fln-module-budget-charges-import-closure-gxk9"}
 {"id":"fln-module-header-tric"}
+{"id":"fln-module-mutual-definitions-refused-8bry"}
 {"id":"fln-msou"}
 {"id":"fln-mutual-definitions-cayv"}
 {"id":"fln-n1ao"}
