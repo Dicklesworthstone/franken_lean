@@ -892,6 +892,10 @@ struct Context {
     // restores it with the rest of the context, as the pin's `SavedState.restore` restores the
     // message log; a completed elaboration publishes it.
     deprecated_uses: Vec<crate::deprecations::DeprecatedUse>,
+    // Per-tactic-call usage masks for `linter.unusedSimpArgs`. Restored with the
+    // context on backtracking; flushed into `source_scope.simp_arg_lint` only on
+    // completed elaboration.
+    simp_arg_lints: Vec<scope::simp::lint::SimpCallLint>,
     // The pin's `Term.Context.checkDeprecated`: off in the header and body of a declaration that
     // is itself `@[deprecated]` (`withDeprecationContextFromAttrs`).
     check_deprecated: bool,
@@ -1125,6 +1129,7 @@ impl Context {
             eliminator_tag_cache: crate::eliminator_tags::ElabAsElimCache::default(),
             deprecation_cache: crate::deprecations::DeprecationCache::default(),
             deprecated_uses: Vec::new(),
+            simp_arg_lints: Vec::new(),
             check_deprecated: true,
             simp_key_cache: tactics::SimpKeyCache::default(),
             simp_reach_limit: None,
@@ -1173,6 +1178,13 @@ impl Context {
             equation_patterns: None,
             equation_macros: None,
             equation_macro_work: None,
+        }
+    }
+
+    /// Hand this completed elaboration's `simp` argument usage masks to the command's sink.
+    pub(super) fn flush_simp_arg_lints(&self) {
+        if let Some(sink) = &self.source_scope.simp_arg_lint {
+            sink.record_all(&self.simp_arg_lints);
         }
     }
 
@@ -8379,6 +8391,7 @@ fn definition_in_context_named(
     let declaration = declaration?;
     work?;
     context.publish_deprecated_uses()?;
+    context.flush_simp_arg_lints();
     Ok(declaration)
 }
 
@@ -9499,6 +9512,7 @@ fn query_term(
 ) -> Result<(Typed, Vec<Name>, Vec<usize>), NatDefinitionElabError> {
     let query = query_elaboration(syntax, name, context, evaluate)?;
     context.publish_deprecated_uses()?;
+    context.flush_simp_arg_lints();
     Ok(query)
 }
 

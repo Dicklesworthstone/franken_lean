@@ -111,6 +111,7 @@ impl PreparedEvaluation {
         let term = if guard {
             guard_term(syntax, &mut context).and_then(|term| {
                 context.publish_deprecated_uses()?;
+                context.flush_simp_arg_lints();
                 Ok(term)
             })
         } else {

@@ -3192,6 +3192,8 @@ impl Engine {
         // Each declaration's own syntax, offset and options, for the unused-variables linter, by
         // command and, within a `mutual` block, by member, with the block's `mutual` keyword.
         let mut lint_sites: BTreeMap<(usize, usize), LintSite> = BTreeMap::new();
+        // Per-command `linter.unusedSimpArgs` usage sinks (`fln-unused-simp-args-linter-fdk7`).
+        let mut simp_arg_lint_sinks: BTreeMap<usize, SimpArgLintSite<'_>> = BTreeMap::new();
         // `#exit`'s warning (`elabExit`); the partition made it the last command.
         let mut exit_warning: Option<SourceWarning> = None;
         // The pin's warning for each definition an `attribute [instance]` command adds while it
@@ -4190,6 +4192,26 @@ impl Engine {
                         ),
                     );
                 }
+                if block.is_none()
+                    && engine
+                        .environment()
+                        .find(&Name::from_components(["sorryAx"]))
+                        .is_some()
+                    && unused_variables::linter_value(&scope.options, &["linter", "unusedSimpArgs"])
+                {
+                    let sink = fln_elab::source::scope::simp::lint::SimpArgLintSink::new();
+                    scope.simp_arg_lint = Some(sink.clone());
+                    simp_arg_lint_sinks.insert(
+                        command_index,
+                        SimpArgLintSite {
+                            offset: original_offset,
+                            command_source,
+                            options: scope.options.clone(),
+                            source_site: scope.source_site.clone(),
+                            sink,
+                        },
+                    );
+                }
                 // Recovery for exported declarations must preserve both module worlds.
                 let guarded_error = guard_checks_expected_error(guards.last(), command_index);
                 if guarded_error && scope.exports_declaration() {
@@ -4231,13 +4253,14 @@ impl Engine {
                         );
                     let public_scope =
                         native_scope(&scope, &engine, options, limits, native_capture.clone());
-                    let private_scope = native_scope(
+                    let mut private_scope = native_scope(
                         &scopes.current,
                         &engine,
                         options,
                         limits,
                         native_capture.clone(),
                     );
+                    private_scope.simp_arg_lint = scope.simp_arg_lint.clone();
                     let (mut next, mut admission) = match grammar
                         .enter(|| match expanded.take() {
                             Some(parsed) => public.admit_command_syntax(
@@ -5845,6 +5868,7 @@ impl Engine {
                 syntax_documentation_warnings.retain(|warning| warning.command_index < end);
                 warning_sites.retain(|command, _| *command < end);
                 lint_sites.retain(|(command, _), _| *command < end);
+                simp_arg_lint_sinks.retain(|command, _| *command < end);
                 exit_warning = exit_warning.filter(|warning| warning.command_index < end);
                 Some(stopped)
             }
@@ -6227,6 +6251,71 @@ impl Engine {
                         warnings.push(SourceWarning {
                             command_index: command,
                             at: fln_parse::BytePos(offset.0 + lint.at),
+                            message: lint.message,
+                            severity: SourceSeverity::Warning,
+                            follows_output: true,
+                        });
+                    }
+                }
+                // `linter.unusedSimpArgs` runs after `unusedVariables`, `checkUnivs`, and
+                // `defProp` (vendored `Lean/Linter.lean`), on every command that logged no error.
+                for (
+                    command,
+                    SimpArgLintSite {
+                        offset,
+                        command_source,
+                        options,
+                        source_site,
+                        sink,
+                    },
+                ) in simp_arg_lint_sinks
+                {
+                    if guarded_errors
+                        .iter()
+                        .any(|error| error.command_index == command)
+                    {
+                        continue;
+                    }
+                    let calls = sink.take();
+                    if calls.is_empty() {
+                        continue;
+                    }
+                    let normalized_storage;
+                    let normalized_command = if let Some(site) = source_site.as_ref()
+                        && let Some(norm_start) = site
+                            .view
+                            .from_original(offset)
+                            .or_else(|| site.view.from_original(fln_parse::BytePos(offset.0 + 1)))
+                        && let Some(slice) = site.view.normalized().as_str().get(norm_start.0..)
+                    {
+                        slice
+                    } else if let Ok(text) = std::str::from_utf8(command_source) {
+                        normalized_storage = text.replace("\r\n", "\n");
+                        normalized_storage.as_str()
+                    } else {
+                        continue;
+                    };
+                    for lint in linters::unused_simp_args::unused_simp_args(
+                        normalized_command,
+                        &calls,
+                        &options,
+                    ) {
+                        let at = source_site
+                            .as_ref()
+                            .and_then(|site| {
+                                site.view
+                                    .from_original(offset)
+                                    .or_else(|| {
+                                        site.view.from_original(fln_parse::BytePos(offset.0 + 1))
+                                    })
+                                    .map(|start| {
+                                        site.view.to_original(fln_parse::BytePos(start.0 + lint.at))
+                                    })
+                            })
+                            .unwrap_or(fln_parse::BytePos(offset.0 + lint.at));
+                        warnings.push(SourceWarning {
+                            command_index: command,
+                            at,
                             message: lint.message,
                             severity: SourceSeverity::Warning,
                             follows_output: true,
@@ -9577,6 +9666,7 @@ fn reproduced_warning(line: &str, environment: &Environment) -> bool {
             })
     };
     line == "warning: declaration uses `sorry`"
+        || line == "warning: This simp argument is unused:"
         || line.starts_with("warning: missing doc string for ")
         || line.starts_with("warning: empty doc string for ")
         || EXACT.contains(&line)
@@ -9716,6 +9806,15 @@ type LintSite = (
     // constructors.
     fln_elab::source::scope::SourceScope,
 );
+
+/// Per-command state for `linter.unusedSimpArgs` (`fln-unused-simp-args-linter-fdk7`).
+struct SimpArgLintSite<'a> {
+    offset: fln_parse::BytePos,
+    command_source: &'a [u8],
+    options: KVMap,
+    source_site: Option<fln_elab::source::scope::SourceSite>,
+    sink: fln_elab::source::scope::simp::lint::SimpArgLintSink,
+}
 
 /// The pin's warnings while each declaration command's attributes apply and after, in command
 /// order: in attribute order, the `instance` attributes of its members' own lists that find a

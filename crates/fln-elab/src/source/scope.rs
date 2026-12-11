@@ -57,7 +57,7 @@ impl SourceSite {
     }
 }
 
-#[derive(Debug, Clone, Default, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct SourceScope {
     pub namespace: Name,
     /// A `module` file's declarations are private by default. This is the
@@ -129,6 +129,9 @@ pub struct SourceScope {
     /// the native tactic/term driver, never declarations or admission receipts.
     /// Like the native evaluator, it is not exported or a lexical scope effect.
     pub tactic_macros: Option<crate::tactic_macros::TacticMacroProvider>,
+    /// Per-command side-channel collecting `simp`/`simp_all` argument usage for
+    /// `linter.unusedSimpArgs`. Presentation-only; excluded from scope equality.
+    pub simp_arg_lint: Option<simp::lint::SimpArgLintSink>,
     /// Options `set_option` set and [`options::admit`] honors, until the end of the enclosing
     /// section or namespace. Every elaboration in this scope starts with them.
     pub options: KVMap,
@@ -165,6 +168,7 @@ impl PartialEq for SourceScope {
             // supplies, never a scope effect: two scopes differing only by it are equal.
             native: _,
             tactic_macros: _,
+            simp_arg_lint: _,
             options,
         } = self;
         namespace == &other.namespace
@@ -190,6 +194,8 @@ impl PartialEq for SourceScope {
             && options == &other.options
     }
 }
+
+impl Eq for SourceScope {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScopeError {
@@ -1500,6 +1506,7 @@ mod tests {
             computability: None,
             native: None,
             tactic_macros: None,
+            simp_arg_lint: None,
             options: KVMap::new(),
         };
         let env = [
@@ -1704,6 +1711,7 @@ mod tests {
             computability: None,
             native: None,
             tactic_macros: None,
+            simp_arg_lint: None,
             options: KVMap::new(),
         };
         let resolve = |scope: &SourceScope, name: &str, protected: &ProtectedNames| {
@@ -1790,6 +1798,7 @@ mod tests {
             computability: None,
             native: None,
             tactic_macros: None,
+            simp_arg_lint: None,
             options: KVMap::new(),
         };
         let names = [n("Outer.x"), n("A.x"), n("B.x"), n("A.y"), n("B.y"), n("x")];

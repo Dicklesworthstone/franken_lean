@@ -295,6 +295,65 @@ struct Simulation<'a> {
     steps: usize,
     nesting: usize,
     contextual: bool,
+    /// True when simulating for `linter.unusedSimpArgs` rather than `simp?`.
+    for_linter: bool,
+}
+
+/// How one explicit argument in `simp [...]` / `simp_all [...]` maps to `UsedSimps`
+/// (`warnUnusedSimpArgs`, vendored `src/Lean/Elab/Tactic/Simp.lean:705-745`).
+enum SimpArgKey {
+    /// `-foo`, `*`, etc.: Lean marks these as used (`Simp.lean:721-726`).
+    AlwaysUsed,
+    /// A global theorem, Prop axiom/def, or unfolded declaration.
+    Decl { name: Name, inv: bool },
+    /// A local propositional hypothesis rule (keyed by its `Used::Stx` label).
+    LocalRule(String),
+    /// A local `let` declaration added to `zetaDeltaSet`.
+    LocalLet(FVarId),
+}
+
+/// Exact original source span of a syntax tree, returning `None` if any leaf is
+/// synthetic, missing, or lacks `SourceInfo::Original` (excluding macro expansions).
+fn original_syntax_span(syntax: &Syntax) -> Option<(usize, usize)> {
+    let mut stack = vec![syntax];
+    let mut first: Option<usize> = None;
+    let mut last: Option<usize> = None;
+    while let Some(node) = stack.pop() {
+        match node {
+            Syntax::Missing => return None,
+            Syntax::Node { args, .. } => {
+                for child in args.iter().rev() {
+                    stack.push(child);
+                }
+            }
+            Syntax::Atom { info, .. } | Syntax::Ident { info, .. } => {
+                let fln_syntax::source::SourceInfo::Original { pos, end_pos, .. } = *info else {
+                    return None;
+                };
+                if first.is_none() {
+                    first = Some(pos.0);
+                }
+                last = Some(end_pos.0);
+            }
+        }
+    }
+    match (first, last) {
+        (Some(start), Some(end)) if start <= end => Some((start, end)),
+        _ => None,
+    }
+}
+
+/// Whether `arg` is a `simpLemma` with a reverse arrow (`←` / `<-`), matching
+/// `UnusedSimpArgs.lean:35`.
+fn simp_arg_is_inv(arg: &Syntax) -> bool {
+    matches!(
+        arg,
+        Syntax::Node { kind, args, .. }
+            if *kind == parser_kind(&["Tactic", "simpLemma"])
+                && args.get(1).is_some_and(|dir| {
+                    matches!(dir, Syntax::Node { args: inner, .. } if !inner.is_empty())
+                })
+    )
 }
 
 impl Simulation<'_> {
@@ -630,6 +689,204 @@ impl Context {
         self.log_info(at, message)
     }
 
+    /// Whether the current tactic site should run the `linter.unusedSimpArgs` usage model.
+    /// Fast path: returns `false` with zero allocation when the sink is absent, the linter
+    /// option is disabled at this tactic, `tactic.simp.trace` is set, the tactic is inside
+    /// a macro/autoParam, or the `[...]` list is empty.
+    pub(in crate::source::tactics) fn should_lint_unused_simp_args(
+        &self,
+        tactic: &Syntax,
+        args: &[Syntax],
+    ) -> bool {
+        if self.source_scope.simp_arg_lint.is_none()
+            || self.tactic_macro_depth > 0
+            || self.auto_param_depth > 0
+        {
+            return false;
+        }
+        if self
+            .txn
+            .options
+            .get_bool(&Name::from_components(["tactic", "simp", "trace"]), false)
+        {
+            return false;
+        }
+        let enabled = match self
+            .txn
+            .options
+            .find(&Name::from_components(["linter", "unusedSimpArgs"]))
+        {
+            Some(fln_core::options::DataValue::OfBool(value)) => *value,
+            _ => self
+                .txn
+                .options
+                .get_bool(&Name::from_components(["linter", "all"]), true),
+        };
+        if !enabled {
+            return false;
+        }
+        let Some(arguments) = args.get(4) else {
+            return false;
+        };
+        let has_args = matches!(
+            arguments,
+            Syntax::Node { args: bracketed, .. }
+                if matches!(
+                    bracketed.as_slice(),
+                    [_, Syntax::Node { args: rows, .. }, _] if !rows.is_empty()
+                )
+        );
+        has_args && original_syntax_span(tactic).is_some()
+    }
+
+    /// Record explicit `simp`/`simp_all` argument usage for `linter.unusedSimpArgs`.
+    /// Runs the pin model on a fresh heartbeat budget (zero heartbeats charged to `self`)
+    /// and never refuses or alters elaboration. Any call outside the exact model or whose
+    /// simulated outcome disagrees with the real simplifier is recorded as poisoned so the
+    /// linter stays silent rather than emitting a false warning.
+    pub(in crate::source::tactics) fn record_unused_simp_args(
+        &mut self,
+        initial: Context,
+        goal: &ProofGoal,
+        work_after: &[Work<'_>],
+        tactic: &Syntax,
+        args: &[Syntax],
+        simp_all: bool,
+    ) {
+        let Some((tactic_start, tactic_end)) = original_syntax_span(tactic) else {
+            return;
+        };
+        let Some(arguments) = args.get(4) else {
+            return;
+        };
+        let Ok([open, rows, close]) = expect_null_args(arguments, "optional simp rule list") else {
+            return;
+        };
+        let Ok(rows) = expect_null_args(rows, "simp rules") else {
+            return;
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let (Some((params_start, _)), Some((_, params_end))) =
+            (original_syntax_span(open), original_syntax_span(close))
+        else {
+            return;
+        };
+        let mut arg_metas = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            if index % 2 == 1 {
+                continue;
+            }
+            let Some((start, end)) = original_syntax_span(row) else {
+                return;
+            };
+            arg_metas.push((start, end, simp_arg_is_inv(row)));
+        }
+        if arg_metas.is_empty() {
+            return;
+        }
+        let make_poisoned = || scope::simp::lint::SimpCallLint {
+            tactic_start,
+            tactic_end,
+            params_start,
+            params_end,
+            is_simp_all: simp_all,
+            args: arg_metas
+                .iter()
+                .map(|&(start, end, is_inv)| scope::simp::lint::SimpArgUsage {
+                    start,
+                    end,
+                    is_inv,
+                    used: true,
+                })
+                .collect(),
+            poisoned: true,
+        };
+        let mut left = Vec::new();
+        for work in work_after {
+            if let Work::Goal(next) = work {
+                left.push(next.clone());
+            }
+        }
+        if left.len() > 1 {
+            self.simp_arg_lints.push(make_poisoned());
+            return;
+        }
+        let mut simulation = initial;
+        simulation.txn.budget.heartbeats_consumed = 0;
+        simulation.txn.budget.max_heartbeats = 200_000;
+        simulation.source_scope.simp_arg_lint = None;
+        simulation.simp_arg_lints.clear();
+        simulation.deprecated_uses.clear();
+        simulation.traces = crate::source::trace::TraceLog::default();
+        let Ok((used_flags, expected)) = simulation.simp_lint_usage(goal, args, simp_all) else {
+            self.simp_arg_lints.push(make_poisoned());
+            return;
+        };
+        if used_flags.len() != arg_metas.len() {
+            self.simp_arg_lints.push(make_poisoned());
+            return;
+        }
+        // Verify against the real post-simplification goal using a zero-heartbeat snapshot
+        // of `self` so post-simp metavariable assignments are visible without charging `self`.
+        let mut verifier = self.clone();
+        verifier.txn.budget.heartbeats_consumed = 0;
+        verifier.txn.budget.max_heartbeats = 200_000;
+        if verifier
+            .check_simulated_outcome(goal, left.first(), &expected)
+            .is_err()
+        {
+            self.simp_arg_lints.push(make_poisoned());
+            return;
+        }
+        self.simp_arg_lints.push(scope::simp::lint::SimpCallLint {
+            tactic_start,
+            tactic_end,
+            params_start,
+            params_end,
+            is_simp_all: simp_all,
+            args: arg_metas
+                .into_iter()
+                .zip(used_flags)
+                .map(
+                    |((start, end, is_inv), used)| scope::simp::lint::SimpArgUsage {
+                        start,
+                        end,
+                        is_inv,
+                        used,
+                    },
+                )
+                .collect(),
+            poisoned: false,
+        });
+    }
+
+    /// Run the pin's simp model for `linter.unusedSimpArgs`, returning the per-argument
+    /// usage mask and the expected resulting goal for verification.
+    fn simp_lint_usage(
+        &mut self,
+        goal: &ProofGoal,
+        args: &[Syntax],
+        simp_all: bool,
+    ) -> Result<(Vec<bool>, Expected), NatDefinitionElabError> {
+        let (simulation, expected, keys) = self.simulate_simp_core(goal, args, simp_all, true)?;
+        let mut mask = Vec::with_capacity(keys.len());
+        for key in keys {
+            let used = match key {
+                SimpArgKey::AlwaysUsed => true,
+                SimpArgKey::Decl { name, inv } => {
+                    let target = self.simulated_equation_origin(Used::Decl { name, inv });
+                    simulation.used.contains(&target)
+                }
+                SimpArgKey::LocalRule(label) => simulation.used.contains(&Used::Stx(label)),
+                SimpArgKey::LocalLet(id) => simulation.used.contains(&Used::Fvar(id)),
+            };
+            mask.push(used);
+        }
+        Ok((mask, expected))
+    }
+
     /// The model and this engine's run must have left the same goal, up to its locals' types.
     fn check_simulated_outcome(
         &mut self,
@@ -682,6 +939,46 @@ impl Context {
         args: &[Syntax],
         simp_all: bool,
     ) -> Result<(String, Expected), NatDefinitionElabError> {
+        let (simulation, expected, suffix) =
+            self.simulate_simp_with_suffix(goal, args, simp_all, false)?;
+        let message = self.simulated_message(&simulation, goal, simp_all, &suffix)?;
+        Ok((message, expected))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn simulate_simp_core<'a>(
+        &mut self,
+        goal: &ProofGoal,
+        args: &'a [Syntax],
+        simp_all: bool,
+        for_linter: bool,
+    ) -> Result<(Simulation<'a>, Expected, Vec<SimpArgKey>), NatDefinitionElabError> {
+        let (simulation, expected, _, keys) =
+            self.simulate_simp_inner(goal, args, simp_all, for_linter)?;
+        Ok((simulation, expected, keys))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn simulate_simp_with_suffix<'a>(
+        &mut self,
+        goal: &ProofGoal,
+        args: &'a [Syntax],
+        simp_all: bool,
+        for_linter: bool,
+    ) -> Result<(Simulation<'a>, Expected, String), NatDefinitionElabError> {
+        let (simulation, expected, suffix, _) =
+            self.simulate_simp_inner(goal, args, simp_all, for_linter)?;
+        Ok((simulation, expected, suffix))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn simulate_simp_inner<'a>(
+        &mut self,
+        goal: &ProofGoal,
+        args: &'a [Syntax],
+        simp_all: bool,
+        for_linter: bool,
+    ) -> Result<(Simulation<'a>, Expected, String, Vec<SimpArgKey>), NatDefinitionElabError> {
         self.txn.lctx = goal.lctx.clone();
         let (config, discharger, only, arguments, location) = match args {
             [_, config, discharger, only, arguments] => (config, discharger, only, arguments, None),
@@ -725,21 +1022,24 @@ impl Context {
                         if local.value.is_some() || !self.simulated_proposition(&local.type_)? {
                             return refuse("a location that is not a hypothesis");
                         }
-                        let Some(text) = printable(name) else {
-                            return refuse("a location name the pin would escape");
-                        };
-                        shown.push(' ');
-                        shown.push_str(&text);
+                        if !for_linter {
+                            let Some(text) = printable(name) else {
+                                return refuse("a location name the pin would escape");
+                            };
+                            shown.push(' ');
+                            shown.push_str(&text);
+                        }
                         ids.push(local.id.clone());
                     }
-                    if locations.target {
+                    if locations.target && !for_linter {
                         shown.push_str(" ⊢");
                     }
                     (ids, locations.target, shown)
                 }
             },
         };
-        let (mut simulation, statements) = self.simulated_rule_set(only, arguments, simp_all)?;
+        let (mut simulation, statements, keys) =
+            self.simulated_rule_set(only, arguments, simp_all, for_linter)?;
         if simp_all {
             for local in goal.lctx.decls() {
                 self.tick()?;
@@ -781,8 +1081,7 @@ impl Context {
             }
             expected.target = simplified;
         }
-        let message = self.simulated_message(&simulation, goal, simp_all, &suffix)?;
-        Ok((message, expected))
+        Ok((simulation, expected, suffix, keys))
     }
 
     fn simulated_proposition(&mut self, type_: &Expr) -> Result<bool, NatDefinitionElabError> {
@@ -829,13 +1128,16 @@ impl Context {
     }
 
     /// The pin's simp set for this call (`mkSimpContext`, `elabSimpArgs`,
-    /// `src/Lean/Elab/Tactic/Simp.lean:410-495`), with each explicit rule's statement.
+    /// `src/Lean/Elab/Tactic/Simp.lean:410-495`), with each explicit rule's statement
+    /// and linter lookup key.
+    #[allow(clippy::type_complexity)]
     fn simulated_rule_set<'a>(
         &mut self,
         only: bool,
         arguments: &'a Syntax,
         simp_all: bool,
-    ) -> Result<(Simulation<'a>, Vec<Expr>), NatDefinitionElabError> {
+        for_linter: bool,
+    ) -> Result<(Simulation<'a>, Vec<Expr>, Vec<SimpArgKey>), NatDefinitionElabError> {
         let mut simulation = Simulation {
             candidates: Vec::new(),
             zeta: Vec::new(),
@@ -848,8 +1150,10 @@ impl Context {
             steps: 0,
             nesting: 0,
             contextual: simp_all,
+            for_linter,
         };
         let mut statements = Vec::new();
+        let mut keys = Vec::new();
         if only {
             // `simpOnlyBuiltins` (`Simp.lean:512`), the first entries of the fresh set.
             for (order, text) in ["eq_self", "iff_self"].into_iter().enumerate() {
@@ -934,6 +1238,7 @@ impl Context {
                     return Err(error(TacticError::MalformedScript));
                 }
                 star = true;
+                keys.push(SimpArgKey::AlwaysUsed);
                 continue;
             }
             if *kind == parser_kind(&["Tactic", "simpErase"]) {
@@ -945,6 +1250,7 @@ impl Context {
                     .candidates
                     .retain(|c| !matches!(&c.origin, Used::Decl { name: n, .. } if *n == name));
                 simulation.unfold.retain(|n| *n != name);
+                keys.push(SimpArgKey::AlwaysUsed);
                 continue;
             }
             let [order_slot, direction, term] = args.as_slice() else {
@@ -965,14 +1271,18 @@ impl Context {
                     if !simulation.zeta.contains(&local.id) {
                         simulation.zeta.push(local.id.clone());
                     }
+                    keys.push(SimpArgKey::LocalLet(local.id));
                     continue;
                 }
                 if !self.simulated_proposition(&local.type_)? {
                     return refuse("a local that is not a proposition");
                 }
-                let Some(text) = printable(val) else {
-                    return refuse("a rule name the pin would escape");
+                let text = match printable(val) {
+                    Some(text) => text,
+                    None if for_linter => val.to_display_string(),
+                    None => return refuse("a rule name the pin would escape"),
                 };
+                let label = if reverse { format!("← {text}") } else { text };
                 statements.push(self.instantiate(&local.type_)?);
                 simulation.candidates.push(Candidate {
                     rule: SimpRule::Explicit(RewriteRule {
@@ -981,11 +1291,12 @@ impl Context {
                         post: true,
                         global: None,
                     }),
-                    origin: Used::Stx(if reverse { format!("← {text}") } else { text }),
+                    origin: Used::Stx(label.clone()),
                     priority: 1000,
                     order,
                     no_index: true,
                 });
+                keys.push(SimpArgKey::LocalRule(label));
                 continue;
             }
             let mut head = val.clone();
@@ -1030,6 +1341,55 @@ impl Context {
                         order,
                         no_index: false,
                     });
+                    keys.push(SimpArgKey::Decl { name, inv: reverse });
+                }
+                Some(ConstantInfo::Axiom(axiom))
+                    if for_linter && self.simulated_proposition(&axiom.base.type_)? =>
+                {
+                    statements.push(axiom.base.type_.clone());
+                    simulation
+                        .candidates
+                        .retain(|c| !matches!(&c.origin, Used::Decl { name: n, .. } if *n == name));
+                    simulation.candidates.push(Candidate {
+                        rule: SimpRule::Explicit(RewriteRule {
+                            syntax: term,
+                            reverse,
+                            post: true,
+                            global: Some(name.clone()),
+                        }),
+                        origin: Used::Decl {
+                            name: name.clone(),
+                            inv: reverse,
+                        },
+                        priority: 1000,
+                        order,
+                        no_index: false,
+                    });
+                    keys.push(SimpArgKey::Decl { name, inv: reverse });
+                }
+                Some(ConstantInfo::Defn(defn))
+                    if for_linter && self.simulated_proposition(&defn.base.type_)? =>
+                {
+                    statements.push(defn.base.type_.clone());
+                    simulation
+                        .candidates
+                        .retain(|c| !matches!(&c.origin, Used::Decl { name: n, .. } if *n == name));
+                    simulation.candidates.push(Candidate {
+                        rule: SimpRule::Explicit(RewriteRule {
+                            syntax: term,
+                            reverse,
+                            post: true,
+                            global: Some(name.clone()),
+                        }),
+                        origin: Used::Decl {
+                            name: name.clone(),
+                            inv: reverse,
+                        },
+                        priority: 1000,
+                        order,
+                        no_index: false,
+                    });
+                    keys.push(SimpArgKey::Decl { name, inv: reverse });
                 }
                 Some(ConstantInfo::Defn(_)) if !reverse => {
                     if !self.simulated_simple_definition(&name)? {
@@ -1039,8 +1399,28 @@ impl Context {
                         .candidates
                         .retain(|c| !matches!(&c.origin, Used::Decl { name: n, .. } if *n == name));
                     if !simulation.unfold.contains(&name) {
-                        simulation.unfold.push(name);
+                        simulation.unfold.push(name.clone());
                     }
+                    keys.push(SimpArgKey::Decl { name, inv: false });
+                }
+                Some(
+                    info @ (ConstantInfo::Induct(_)
+                    | ConstantInfo::Ctor(_)
+                    | ConstantInfo::Opaque(_)
+                    | ConstantInfo::Rec(_)
+                    | ConstantInfo::Quot(_)
+                    | ConstantInfo::Axiom(_)),
+                ) if for_linter
+                    && !reverse
+                    && !self.simulated_proposition(&info.constant_val().type_)? =>
+                {
+                    // Per `elabDeclToUnfoldOrTheorem` (`Simp.lean:273-284`), a non-Prop
+                    // constant without equation theorems enters `.toUnfold name` and is
+                    // never unfolded (e.g. `simp [False]` in upstream `12559.lean`).
+                    simulation
+                        .candidates
+                        .retain(|c| !matches!(&c.origin, Used::Decl { name: n, .. } if *n == name));
+                    keys.push(SimpArgKey::Decl { name, inv: false });
                 }
                 _ => return refuse("a rule this model does not read"),
             }
@@ -1067,7 +1447,7 @@ impl Context {
         }
         // A default-set definition is refused only where it heads a visited node
         // (`simulated_reduce_step`).
-        Ok((simulation, statements))
+        Ok((simulation, statements, keys))
     }
 
     /// A definition the pin's `simp [f]` unfolds by delta (`toUnfold`) rather than by
@@ -1304,15 +1684,29 @@ impl Context {
             .any(|candidate| !candidate.rule.post())
         {
             let index = self.simp_root_index(expr)?;
-            if simulation.candidates.iter().any(|candidate| {
-                !candidate.rule.post()
-                    && self.simp_rule_admitted(
-                        &candidate.rule,
-                        index.as_ref(),
-                        SimpKeySide::Rewrite,
-                    )
-            }) {
-                return refuse("a pre-order theorem at this node");
+            let pre_positions: Vec<usize> = simulation
+                .candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, candidate)| {
+                    !candidate.rule.post()
+                        && self.simp_rule_admitted(
+                            &candidate.rule,
+                            index.as_ref(),
+                            SimpKeySide::Rewrite,
+                        )
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for position in pre_positions {
+                if index.is_some()
+                    || !simulation.for_linter
+                    || self
+                        .simulated_match(&simulation.candidates[position], expr)?
+                        .is_some()
+                {
+                    return refuse("a pre-order theorem at this node");
+                }
             }
         }
         let Some(name) = head_name(expr) else {
@@ -1348,7 +1742,32 @@ impl Context {
         }
         let (head, args) = spine(expr);
         match head.node() {
+            ExprNode::Lam { .. } if !args.is_empty() && simulation.for_linter => {
+                // Default `Simp.Config` has `beta = true` (`Lean/Meta/Tactic/Simp/Main.lean:219-221`).
+                let mut value = head.clone();
+                let mut rest = args.into_iter();
+                while let ExprNode::Lam { body, .. } = value.node() {
+                    let Some(arg) = rest.next() else {
+                        break;
+                    };
+                    let body = body.clone();
+                    value = self.substitute(&body, arg)?;
+                }
+                for arg in rest {
+                    value = Expr::app(value, arg.clone());
+                }
+                Ok(Some(value))
+            }
             ExprNode::Lam { .. } if !args.is_empty() => refuse("a beta redex"),
+            ExprNode::LetE { value, body, .. } if simulation.for_linter => {
+                // Default `Simp.Config` has `zeta = true` and `zetaHave = true`
+                // (`Lean/Meta/Tactic/Simp/Main.lean:234-236`).
+                let mut reduced = self.substitute(body, value)?;
+                for arg in args {
+                    reduced = Expr::app(reduced, arg.clone());
+                }
+                Ok(Some(reduced))
+            }
             ExprNode::LetE { .. } => refuse("a `let` term"),
             ExprNode::Proj { .. } => refuse("a projection"),
             ExprNode::MData { .. } => refuse("annotated terms"),
@@ -1930,10 +2349,31 @@ impl Context {
         statement: &Expr,
         reverse: bool,
     ) -> Result<(Expr, Option<Expr>), NatDefinitionElabError> {
-        let mut body = statement;
-        while let ExprNode::ForallE { body: next, .. } = body.node() {
-            body = next;
+        let mut owned = statement.clone();
+        loop {
+            while let ExprNode::ForallE { body: next, .. } = owned.node() {
+                owned = next.clone();
+            }
+            let (head, args) = spine(&owned);
+            if matches!(head.node(), ExprNode::Lam { .. }) && !args.is_empty() {
+                let mut value = head.clone();
+                let mut rest = args.into_iter().cloned();
+                while let ExprNode::Lam { body, .. } = value.node() {
+                    let Some(arg) = rest.next() else {
+                        break;
+                    };
+                    let body = body.clone();
+                    value = self.substitute(&body, &arg)?;
+                }
+                for arg in rest {
+                    value = Expr::app(value, arg);
+                }
+                owned = value;
+                continue;
+            }
+            break;
         }
+        let body = &owned;
         let (head, args) = spine(body);
         let Some(name) = head_name(head) else {
             return Ok((body.clone(), None));

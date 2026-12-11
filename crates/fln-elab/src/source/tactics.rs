@@ -2095,7 +2095,20 @@ impl Context {
             if kind == &parser_kind(&["Tactic", "simpAllAutoUnfold"]) {
                 self.require_declared_tactic(&["Lean", "Parser", "Tactic", "simpAllAutoUnfold"])?;
             }
+            let lint_initial = (kind == &parser_kind(&["Tactic", "simpAll"])
+                && self.should_lint_unused_simp_args(instruction, args))
+            .then(|| (self.rewrite_trial(), proof.work.len(), goal.clone()));
             self.simplify_all_proof_goal(proof, goal, args)?;
+            if let Some((initial, before, original_goal)) = lint_initial {
+                self.record_unused_simp_args(
+                    initial,
+                    &original_goal,
+                    &proof.work[before..],
+                    instruction,
+                    args,
+                    true,
+                );
+            }
         } else if kind == &parser_kind(&["Tactic", "dsimp"])
             || kind == &parser_kind(&["Tactic", "dsimpAutoUnfold"])
         {
@@ -2109,7 +2122,20 @@ impl Context {
             if kind == &parser_kind(&["Tactic", "simpAutoUnfold"]) {
                 self.require_declared_tactic(&["Lean", "Parser", "Tactic", "simpAutoUnfold"])?;
             }
+            let lint_initial = (kind == &parser_kind(&["Tactic", "simp"])
+                && self.should_lint_unused_simp_args(instruction, args))
+            .then(|| (self.rewrite_trial(), proof.work.len(), goal.clone()));
             self.simplify_proof_goal(proof, goal, args)?;
+            if let Some((initial, before, original_goal)) = lint_initial {
+                self.record_unused_simp_args(
+                    initial,
+                    &original_goal,
+                    &proof.work[before..],
+                    instruction,
+                    args,
+                    false,
+                );
+            }
         } else if kind == &parser_kind(&["Tactic", "simpTrace"])
             || kind == &parser_kind(&["Tactic", "simpAllTrace"])
             || kind == &parser_kind(&["Tactic", "dsimpTrace"])

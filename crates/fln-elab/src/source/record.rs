@@ -1074,6 +1074,7 @@ fn elaborate_record_in_world(
             .chain(default_helpers.iter().cloned()),
     )?;
     context.publish_deprecated_uses()?;
+    context.flush_simp_arg_lints();
     Ok(SourceRecord {
         name: name.clone(),
         is_class,

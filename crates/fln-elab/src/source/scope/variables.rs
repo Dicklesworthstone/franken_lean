@@ -391,6 +391,7 @@ fn elaborate_command(
         context.check_section_telescope(&locals, name)?;
         // The `variable` command's own elaboration, not a declaration's re-reading of it.
         context.publish_deprecated_uses()?;
+        context.flush_simp_arg_lints();
     }
     let mut lctx = LocalContext::new();
     for local in locals {

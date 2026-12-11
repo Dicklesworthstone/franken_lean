@@ -18,6 +18,7 @@ pub mod defeq;
 pub mod equations;
 pub mod export;
 mod imports;
+pub mod lint;
 pub mod named;
 pub use imports::{
     ImportedSimpRule, import_rules, register_imported_proof, register_unfold_theorems,

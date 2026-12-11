@@ -1060,6 +1060,7 @@ fn elaborate_inductive_core(
         result_level,
     };
     context.publish_deprecated_uses()?;
+    context.flush_simp_arg_lints();
     // A field nesting the family under another inductive (`List T`) is built through the
     // kernel's nested translation, which the ordinary single-family builder refuses.
     let declaration = if let Some(declaration) = crate::inductive::nested_inductive_declaration(

@@ -15,6 +15,8 @@ use fln_elab::reducibility::Reducibility;
 use fln_syntax::source::SourceInfo;
 use fln_syntax::tree::Syntax;
 
+pub(crate) mod unused_simp_args;
+
 /// One warning: its byte offset in the command and its text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Lint {

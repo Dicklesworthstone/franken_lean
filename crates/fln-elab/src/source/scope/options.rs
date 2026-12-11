@@ -311,7 +311,7 @@ pub const ROWS: &[Row] = &[
         "linter.unusedSimpArgs",
         Bool(true),
         "Lean/Elab/Tactic/Simp.lean:675",
-        Silent,
+        Honored,
     ),
     row(
         "linter.missingDocs",
@@ -1089,8 +1089,9 @@ mod tests {
         // the source auto-implicit tests exercise their header eligibility rules.
         // `Elab.async`: the names `native_decide` gives its axioms (source.rs,
         // tactics/decision.rs); `source_native_decide` sets it false.
-        // `linter.*`: the missing-docs, unused-variables, deprecated-syntax, defProp and checkUnivs warnings
-        // (`fln`, `unused_variables.rs` and `linters.rs`); `unused_variables_lint` sets each one.
+        // `linter.*`: the missing-docs, unused-variables, unused-simp-args, deprecated-syntax,
+        // defProp and checkUnivs warnings (`fln`, `unused_variables.rs` and `linters.rs`);
+        // `unused_variables_lint` and `source_unused_simp_args` set each one.
         // `warn.sorry`: the source executor's "declaration uses `sorry`" warning (`fln`,
         // `execute_source_command_stream`); `sorry_is_admitted_with_the_pins_warnings` sets it false.
         // `warn.classDefReducibility`: the class-typed `def` warning (`fln`, `linters.rs`);
@@ -1133,6 +1134,7 @@ mod tests {
                 "Elab.async",
                 "linter.all",
                 "linter.unusedVariables",
+                "linter.unusedSimpArgs",
                 "linter.missingDocs",
                 "linter.deprecated",
                 "linter.defProp",

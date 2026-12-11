@@ -1452,6 +1452,31 @@ impl Context {
                     !matches!(rule, SimpRule::Global(entry) if &entry.declaration == name
                         && (entry.reverse != reverse || entry.post == post))
                 });
+                // `elabDeclToUnfoldOrTheorem` (`Lean/Elab/Tactic/Simp.lean:270-284`):
+                // a non-Prop constant other than a definition (`False`, `Nat`, `Nat.zero`, ...)
+                // enters `.toUnfold` rather than the theorem set when not reversed, so it never
+                // rewrites and does not fail as a non-equality proof (`tests/elab/12559.lean`).
+                if !reverse
+                    && let Some(
+                        info @ (ConstantInfo::Induct(_)
+                        | ConstantInfo::Ctor(_)
+                        | ConstantInfo::Opaque(_)
+                        | ConstantInfo::Rec(_)
+                        | ConstantInfo::Quot(_)
+                        | ConstantInfo::Axiom(_)),
+                    ) = self.txn.env.find(name).cloned()
+                {
+                    let is_prop = self
+                        .known_type(&info.constant_val().type_)?
+                        .map(|sort| self.whnf(&sort))
+                        .transpose()?
+                        .is_some_and(|sort| {
+                            matches!(sort.node(), ExprNode::Sort { level } if level.normalize().is_zero())
+                        });
+                    if !is_prop {
+                        continue;
+                    }
+                }
             }
             rules.push((
                 origin.clone(),
@@ -1801,6 +1826,7 @@ impl Context {
                 self.infos = trial.infos;
                 self.inspection = trial.inspection;
                 self.deprecated_uses = trial.deprecated_uses;
+                self.simp_arg_lints = trial.simp_arg_lints;
                 self.next = trial.next;
                 Ok(Some(value))
             }
