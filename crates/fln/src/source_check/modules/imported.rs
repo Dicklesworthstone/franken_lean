@@ -118,18 +118,26 @@ impl SourceOleanImportLimits {
     pub fn new(check: OleanCheckLimits) -> Self {
         Self {
             check,
-            // The pinned Std closure has 965 modules and charges 72,157+ metadata
-            // entries, and decoding the pin's `Lean.Meta.Grind.grindExt` journal
-            // (3,385 rows in Init, 7,447 rows in Init+Std) pushes cumulative
-            // materialized extension objects past DecodeLimits::default()'s 1M
-            // ceiling. Keep finite ceilings with headroom above the measured
-            // Init/Std requirements; bytes, objects, entries, indices and keys
-            // remain independently bound.
+            // A closure's private view and its exported view share one metadata
+            // budget. Both views at the pin, measured with every ceiling lifted:
+            //
+            //   root (modules)  entries  objects  payload  walk nodes  walk bytes
+            //   Init   (601)     97,275    1.37M    48 MB     840,164      3.7 MB
+            //   Std    (965)    159,446    2.58M    90 MB   1,464,092      6.7 MB
+            //   Lean  (2270)    352,130    5.36M   191 MB   3,321,085     17.0 MB
+            //
+            // Each ceiling below holds at least twice Lean's requirement. Lean's
+            // keys (470,726) fit the default 1 << 20 and its index cells (7,385)
+            // the 1 << 17 kept here. They stay finite and separate because
+            // decoded rows can occupy more memory than their payload.
             metadata: DecodeLimits {
-                max_objects: 1 << 23,
-                max_entries: 1 << 17,
+                max_bytes: 1 << 29,
+                max_objects: 1 << 24,
+                max_entries: 1 << 20,
                 // Preserve the separately bounded allowance for simp index cells.
                 max_indices: 1 << 17,
+                max_walk_nodes: 1 << 23,
+                max_walk_bytes: 1 << 26,
                 ..DecodeLimits::default()
             },
             capture: OleanWalkBudget::default(),
@@ -4386,6 +4394,53 @@ pub(super) mod tests {
                     | SourceOleanImportError::Decode(metadata::DecodeError::Limit {
                         resource: "objects"
                     })
+            ));
+
+            // Std's two views need more than each of the previous ceilings; the
+            // previous value of each, alone, still refuses with that resource named.
+            let mut former_entries = source_limits;
+            former_entries.metadata.max_entries = 1 << 17;
+            let failure = match prepare_source_metadata(&modules, &roots, former_entries, None) {
+                Err(failure) => failure,
+                Ok(_) => panic!("the former 1 << 17 entry ceiling must refuse Std's two views"),
+            };
+            assert!(failure.metadata_resource_exhausted(), "{failure}");
+            assert!(matches!(
+                failure,
+                SourceOleanImportError::Limit("metadata entries")
+                    | SourceOleanImportError::Decode(metadata::DecodeError::Limit {
+                        resource: "entries"
+                    })
+            ));
+
+            let mut former_bytes = source_limits;
+            former_bytes.metadata.max_bytes = DecodeLimits::default().max_bytes;
+            let failure = match prepare_source_metadata(&modules, &roots, former_bytes, None) {
+                Err(failure) => failure,
+                Ok(_) => panic!("the former 64 MiB payload ceiling must refuse Std's two views"),
+            };
+            assert!(failure.metadata_resource_exhausted(), "{failure}");
+            assert!(matches!(
+                failure,
+                SourceOleanImportError::Decode(metadata::DecodeError::Limit {
+                    resource: "payload bytes"
+                })
+            ));
+
+            // The walk allowance was one conversion scope's ceiling for the whole
+            // closure; that much still refuses, in a row's own scope.
+            let mut former_walk = source_limits;
+            former_walk.metadata.max_walk_nodes = DecodeLimits::default().max_walk_nodes;
+            let failure = match prepare_source_metadata(&modules, &roots, former_walk, None) {
+                Err(failure) => failure,
+                Ok(_) => panic!("the former 1M walk allowance must refuse Std's two views"),
+            };
+            assert!(failure.metadata_resource_exhausted(), "{failure}");
+            assert!(matches!(
+                failure,
+                SourceOleanImportError::Decode(metadata::DecodeError::Conversion(
+                    fln_rt::convert::ConvertError::NodeBudgetExhausted { .. }
+                ))
             ));
         });
     }

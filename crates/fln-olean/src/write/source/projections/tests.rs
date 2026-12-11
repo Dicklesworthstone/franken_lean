@@ -99,6 +99,7 @@ fn projection_maps_preserve_creation_flags_and_exact_writer_decoder_budgets() {
             max_entries: blocks[0].entries.len(),
             max_indices: 0,
             max_keys: 0,
+            ..DecodeLimits::default()
         };
         assert_eq!(
             source_extensions::decode(&blocks, exact)

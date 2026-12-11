@@ -4,7 +4,7 @@
 //! exported order and scope. Decoding does not activate a grammar, evaluate a
 //! parser declaration, or grant authority to a same-named ambient declaration.
 use super::{
-    DecodeError, DecodeLimits, Refusal, constructor, field, format, limit, natural, shape,
+    DecodeError, DecodeLimits, Refusal, WalkLeft, constructor, field, format, limit, natural, shape,
 };
 use crate::region::OpaqueExtensionBlock;
 use fln_core::name::Name;
@@ -80,11 +80,12 @@ pub fn decode(
     Decoder::new(limits).decode(blocks)
 }
 
-/// Import batches share their byte, object, entry and Name walk allowances.
+/// Import batches share their byte, object, entry and conversion walk allowances.
 /// Any refusal poisons the decoder, so a caller cannot resume a partial import.
 pub struct Decoder {
     remaining: DecodeLimits,
     conversion: Conversion,
+    walk: WalkLeft,
     refusal: Option<Refusal>,
 }
 
@@ -92,7 +93,8 @@ impl Decoder {
     pub fn new(limits: DecodeLimits) -> Self {
         Self {
             remaining: limits,
-            conversion: Conversion::new(),
+            conversion: WalkLeft::new(limits).scope(),
+            walk: WalkLeft::new(limits),
             refusal: None,
         }
     }
@@ -145,6 +147,7 @@ impl Decoder {
                 .try_reserve_exact(block.entries.len())
                 .map_err(|_| limit("parser entry allocation"))?;
             for payload in &block.entries {
+                self.walk.next_scope(&mut self.conversion);
                 self.remaining.max_bytes = self
                     .remaining
                     .max_bytes
@@ -160,6 +163,8 @@ impl Decoder {
                 entries.push(self.entry(&object)?);
             }
         }
+        self.walk.next_scope(&mut self.conversion);
+        self.walk.record(&mut self.remaining);
         Ok(ModuleParsers { entries })
     }
 

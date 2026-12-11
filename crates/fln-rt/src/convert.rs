@@ -129,9 +129,9 @@ pub enum ConvertError {
 const MAX_WALK_DEPTH: u32 = 256;
 /// Node visits in one conversion scope, covering iterative lists as well
 /// as the recursive families.
-const MAX_WALK_NODES: usize = 1_000_000;
+pub const MAX_WALK_NODES: usize = 1_000_000;
 /// Aggregate string and numeral payload copied by one conversion scope.
-const MAX_WALK_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_WALK_BYTES: usize = 16 * 1024 * 1024;
 
 impl std::fmt::Display for ConvertError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -633,6 +633,16 @@ impl Conversion {
             bytes: 0,
             byte_budget: byte_budget.min(MAX_WALK_BYTES),
         }
+    }
+
+    /// Node visits charged to this scope so far.
+    pub fn nodes(&self) -> usize {
+        self.nodes
+    }
+
+    /// String and numeral payload bytes charged to this scope so far.
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     /// Terms projected in this scope (before interning dedup).

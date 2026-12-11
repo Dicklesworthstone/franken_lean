@@ -10,7 +10,7 @@ use crate::region::OpaqueExtensionBlock;
 use crate::source_extension_format as format;
 use fln_core::expr::{Expr, ExprNode, Literal};
 use fln_core::name::Name;
-use fln_rt::convert::{Conversion, ConvertError};
+use fln_rt::convert::{Conversion, ConvertError, MAX_WALK_BYTES, MAX_WALK_NODES};
 use fln_rt::native_heap::NativeHeap;
 use fln_rt::obj::Obj;
 use fln_rt::region::{RegionFault, audit, materialize};
@@ -366,6 +366,11 @@ pub struct DecodeLimits {
     pub max_indices: usize,
     /// Cumulative instance/simp `DiscrTree` keys and grind symbols across the batch.
     pub max_keys: usize,
+    /// Cumulative conversion node visits and copied string/numeral bytes across
+    /// every batch. Each row is projected in its own conversion scope, one
+    /// membrane crossing, which `fln_rt::convert` caps at its own ceiling.
+    pub max_walk_nodes: usize,
+    pub max_walk_bytes: usize,
 }
 impl Default for DecodeLimits {
     fn default() -> Self {
@@ -375,6 +380,10 @@ impl Default for DecodeLimits {
             max_entries: 65_536,
             max_indices: 65_536,
             max_keys: 1 << 20,
+            // One shared scope's ceilings, the whole allowance before rows
+            // were scoped separately.
+            max_walk_nodes: MAX_WALK_NODES,
+            max_walk_bytes: MAX_WALK_BYTES,
         }
     }
 }
@@ -444,12 +453,61 @@ fn array_length(obj: &Obj) -> Result<usize, DecodeError> {
         .ok_or_else(|| shape("expected an Array"))
 }
 
+/// What remains of a decoder's batch-spanning conversion allowance.
+#[derive(Clone, Copy)]
+struct WalkLeft {
+    nodes: usize,
+    bytes: usize,
+}
+impl WalkLeft {
+    fn new(limits: DecodeLimits) -> Self {
+        Self {
+            nodes: limits.max_walk_nodes,
+            bytes: limits.max_walk_bytes,
+        }
+    }
+
+    fn scope(self) -> Conversion {
+        Conversion::with_budgets(self.nodes, self.bytes)
+    }
+
+    /// Charge a row's finished scope and open the next row's within what is left.
+    fn next_scope(&mut self, finished: &mut Conversion) {
+        // A refusing scope may count one visit or copy past its budget; the
+        // refusal poisons the decoder, so saturating here loses nothing.
+        self.nodes = self.nodes.saturating_sub(finished.nodes());
+        self.bytes = self.bytes.saturating_sub(finished.bytes());
+        *finished = self.scope();
+    }
+
+    fn record(self, limits: &mut DecodeLimits) {
+        limits.max_walk_nodes = self.nodes;
+        limits.max_walk_bytes = self.bytes;
+    }
+}
+
 struct Reader {
     conversion: Conversion,
+    walk: WalkLeft,
     indices_left: usize,
     keys_left: usize,
 }
 impl Reader {
+    fn new(limits: DecodeLimits) -> Self {
+        let walk = WalkLeft::new(limits);
+        Self {
+            conversion: walk.scope(),
+            walk,
+            indices_left: limits.max_indices,
+            keys_left: limits.max_keys,
+        }
+    }
+
+    /// Charge the previous row's conversion and open this row's.
+    fn next_row(&mut self) {
+        self.walk.next_scope(&mut self.conversion);
+    }
+
     fn name(&mut self, obj: &Obj) -> Result<Name, DecodeError> {
         let name = self
             .conversion
@@ -765,8 +823,9 @@ pub fn decode(
     Decoder::new(limits).decode(blocks)
 }
 
-/// Incremental batches share all explicit allowances and the converter's own
-/// walk counter. A refused batch poisons this decoder; no later batch can
+/// Incremental batches share all explicit allowances, including the conversion
+/// walk allowance each row's scope is charged to. A refused batch poisons this
+/// decoder; no later batch can
 /// continue from a partially projected journal. Resource exhaustion remains a
 /// resource outcome even if a caller attempts to reuse the poisoned decoder.
 pub struct Decoder {
@@ -785,11 +844,7 @@ impl Decoder {
     pub fn new(limits: DecodeLimits) -> Self {
         Self {
             remaining: limits,
-            reader: Reader {
-                conversion: Conversion::new(),
-                indices_left: limits.max_indices,
-                keys_left: limits.max_keys,
-            },
+            reader: Reader::new(limits),
             refusal: None,
         }
     }
@@ -914,6 +969,7 @@ fn decode_batch(
             .ok_or_else(|| limit("entries"))?;
         let mut grind_deferred = false;
         for payload in &block.entries {
+            reader.next_row();
             bytes_left = bytes_left
                 .checked_sub(payload.len())
                 .ok_or_else(|| limit("payload bytes"))?;
@@ -1153,6 +1209,7 @@ fn decode_batch(
             out.uninterpreted.push(block.name.clone());
         }
     }
+    reader.next_row();
     Ok((
         out,
         DecodeLimits {
@@ -1161,6 +1218,8 @@ fn decode_batch(
             max_entries: entries_left,
             max_indices: reader.indices_left,
             max_keys: reader.keys_left,
+            max_walk_nodes: reader.walk.nodes,
+            max_walk_bytes: reader.walk.bytes,
         },
     ))
 }

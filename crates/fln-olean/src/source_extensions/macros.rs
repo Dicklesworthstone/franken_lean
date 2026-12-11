@@ -6,7 +6,6 @@
 use super::{DecodeError, DecodeLimits, Reader, Refusal, limit, shape};
 use crate::region::OpaqueExtensionBlock;
 use fln_core::name::Name;
-use fln_rt::convert::Conversion;
 use fln_rt::region::{audit, materialize};
 use std::collections::BTreeSet;
 
@@ -34,7 +33,7 @@ pub fn decode(
     Decoder::new(limits).decode(blocks)
 }
 
-/// An import sequence shares its entry, byte, object and Name walk allowances.
+/// An import sequence shares its entry, byte, object and conversion walk allowances.
 /// A refused batch poisons the decoder; no later batch exposes a partial import.
 pub struct Decoder {
     remaining: DecodeLimits,
@@ -46,11 +45,7 @@ impl Decoder {
     pub fn new(limits: DecodeLimits) -> Self {
         Self {
             remaining: limits,
-            reader: Reader {
-                conversion: Conversion::new(),
-                indices_left: limits.max_indices,
-                keys_left: limits.max_keys,
-            },
+            reader: Reader::new(limits),
             refusal: None,
         }
     }
@@ -103,6 +98,7 @@ impl Decoder {
                 .try_reserve_exact(block.entries.len())
                 .map_err(|_| limit("macro entry allocation"))?;
             for payload in &block.entries {
+                self.reader.next_row();
                 self.remaining.max_bytes = self
                     .remaining
                     .max_bytes
@@ -125,6 +121,8 @@ impl Decoder {
                 });
             }
         }
+        self.reader.next_row();
+        self.reader.walk.record(&mut self.remaining);
         Ok(entries)
     }
 }

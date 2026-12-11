@@ -70,6 +70,7 @@ fn decoding_in_phases_keeps_one_byte_object_and_entry_budget() {
             max_entries,
             max_indices: 0,
             max_keys: 0,
+            ..DecodeLimits::default()
         });
         let decoded = decoder.decode(&first).unwrap();
         assert_eq!(decoded.defeq, [n("first")]);

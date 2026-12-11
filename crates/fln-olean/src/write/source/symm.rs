@@ -138,6 +138,7 @@ mod tests {
                 max_entries: payloads.len(),
                 max_indices: 0,
                 max_keys: 5,
+                ..DecodeLimits::default()
             };
             assert_eq!(
                 source_extensions::decode(&blocks, exact).unwrap().symms,

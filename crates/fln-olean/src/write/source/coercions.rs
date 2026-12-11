@@ -155,6 +155,7 @@ mod tests {
                 max_entries: payloads.len(),
                 max_indices: 0,
                 max_keys: 0,
+                ..DecodeLimits::default()
             };
             assert_eq!(
                 source_extensions::decode(&blocks, exact).unwrap().coercions,

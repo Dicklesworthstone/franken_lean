@@ -168,6 +168,7 @@ fn grind_wire_keeps_groups_gadgets_universes_and_duplicates_under_shared_budgets
                 .iter()
                 .map(|row| row.symbols.len())
                 .sum(),
+            ..DecodeLimits::default()
         };
         let decoded = source_extensions::decode(&blocks, exact_decode).unwrap();
         assert_eq!(

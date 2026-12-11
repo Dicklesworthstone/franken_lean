@@ -90,6 +90,7 @@ fn eliminator_tags_preserve_structural_identities_and_independent_sorted_sets() 
             max_entries: payloads.len(),
             max_indices: 0,
             max_keys: 0,
+            ..DecodeLimits::default()
         };
         assert_eq!(source_extensions::decode(&blocks, exact).unwrap(), decoded);
         for limits in [
