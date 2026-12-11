@@ -165,6 +165,9 @@ impl NatDefinitionFrontendError {
             Self::Elaborate(NatDefinitionElabError::Inference(
                 source::SourceInferenceError::InstanceSynthesisRequired(Some(failure)),
             )) => failure.offset,
+            Self::Elaborate(NatDefinitionElabError::Inference(
+                source::SourceInferenceError::InvalidMainType { offset },
+            )) => *offset,
             Self::Elaborate(_) => None,
         }
     }

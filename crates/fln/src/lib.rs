@@ -4561,7 +4561,7 @@ impl Engine {
                         }
                         fln_elab::NatDefinitionElabError::Inference(
                             SourceInferenceError::NoncomputableDependency(_)
-                            | SourceInferenceError::InvalidMainType,
+                            | SourceInferenceError::InvalidMainType { .. },
                         ) if !scope.noncomputable_section => {
                             guarded_compile_error = Some(error.to_string());
                             scope.noncomputable_section = true;

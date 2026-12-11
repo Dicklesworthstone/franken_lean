@@ -234,8 +234,11 @@ pub enum SourceInferenceError {
     /// A surviving executable reference has no compiled implementation.
     NoncomputableDependency(Name),
     /// The root `main` would generate code but its type is not one the pin's compiler runs
-    /// (`isValidMainType`, `codegen.rs`).
-    InvalidMainType,
+    /// (`isValidMainType`, `codegen.rs`). `offset` is the declaration name's byte offset in the
+    /// command, where the pin reports the error, when the command spells that name.
+    InvalidMainType {
+        offset: Option<BytePos>,
+    },
     /// Invalid dependency metadata cannot become a suppressed compiler failure.
     NoncomputableJournal(crate::noncomputable::NoncomputableError),
     ExternJournal(crate::externs::ExternError),
@@ -565,7 +568,7 @@ impl std::fmt::Display for SourceInferenceError {
                 "failed to compile definition, consider marking it as 'noncomputable' because it depends on '{}', which is 'noncomputable'",
                 name.to_display_string()
             ),
-            Self::InvalidMainType => write!(
+            Self::InvalidMainType { .. } => write!(
                 f,
                 "`main` function must have type `(List String →)? IO (UInt32 | Unit | PUnit)`"
             ),
@@ -9141,7 +9144,7 @@ fn definition_elaboration(
         {
             // Plain compiler/printer tags leave ordinary code eligibility intact.
             // A failed `main` check ends compilation before any other.
-            let main_failed = context.check_main_type(name, &term.type_)?;
+            let main_failed = context.check_main_type(name, &term.type_, syntax)?;
             // The pin compiles the recursive pre-definition, not the logical
             // `WellFounded.fix` term whose accessibility proof is erased.
             // Keep self as a typed local while checking dependencies; only

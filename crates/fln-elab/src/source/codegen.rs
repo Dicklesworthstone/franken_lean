@@ -103,6 +103,32 @@ fn compiles(name: &Name) -> bool {
         || csimp_recursors().contains(name)
 }
 
+/// Where `command` spells the root `main`'s name (`main`, or `_root_.main`): the start of that
+/// `declId`'s identifier, relative to the command, or `None` when no `declId` spells it.
+fn main_name_offset(command: &Syntax) -> Option<BytePos> {
+    let decl_id = crate::parser_kind(&["Command", "declId"]);
+    let spellings = [
+        Name::from_components(["main"]),
+        Name::from_components(["_root_", "main"]),
+    ];
+    let mut pending = vec![command];
+    while let Some(syntax) = pending.pop() {
+        let Syntax::Node { kind, args, .. } = syntax else {
+            continue;
+        };
+        if *kind == decl_id {
+            if let Some(id @ Syntax::Ident { val, .. }) = args.first()
+                && spellings.contains(val)
+            {
+                return deprecated::syntax_span(id).map(|(start, _)| BytePos(start));
+            }
+            continue;
+        }
+        pending.extend(args.iter().rev());
+    }
+    None
+}
+
 /// The pin's `isValidMainType` (vendored `Lean/Compiler/LCNF/Main.lean:69-80`), read off the
 /// declared type as written: `IO r` or `List String → IO r`, with `r` the constant `UInt32`,
 /// `Unit` or `PUnit`.
@@ -204,10 +230,13 @@ impl Context {
     /// `shouldGenerateCode` has passed over proofs and type formers (`isCompIrrelevant`,
     /// `Main.lean:31-49`). Like every compiler failure, a `noncomputable section` makes the
     /// declaration noncomputable instead (`Ok(true)`, vendored `Lean/CoreM.lean:760-765`).
+    /// The refusal is positioned at the declaration name, as the pin's is (`def main : Unit`
+    /// reports column 4), when `command` spells it.
     pub(super) fn check_main_type(
         &mut self,
         name: &Name,
         type_: &Expr,
+        command: &Syntax,
     ) -> Result<bool, NatDefinitionElabError> {
         if *name != Name::from_components(["main"]) || valid_main_type(type_) {
             return Ok(false);
@@ -224,7 +253,9 @@ impl Context {
         if self.source_scope.noncomputable_section {
             return Ok(true);
         }
-        Err(failure(SourceInferenceError::InvalidMainType))
+        Err(failure(SourceInferenceError::InvalidMainType {
+            offset: main_name_offset(command),
+        }))
     }
 
     /// Track both ordinary constants and constants with explicit universe arguments.

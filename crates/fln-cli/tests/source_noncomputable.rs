@@ -326,11 +326,18 @@ fn a_root_main_of_another_type_is_the_pins_compile_error() {
             "{name}: {program}\n{stderr}"
         );
     }
-    let (code, _, stderr, pinned) = run_io(&lib, &root, "unguarded", "def main : Unit := ()\n");
-    if let Some((pinned, out)) = pinned {
-        assert_eq!(pinned, 1, "the pin accepts an unguarded `main : Unit`");
-        assert!(out.contains(MAIN_TYPE), "the pin moved: {out}");
+    // Unguarded, the pin prints the error on stdout at the declaration name (line 3, column 4
+    // after `IO_HEADER`'s two lines) and exits 1, with nothing on stderr.
+    let (code, ours, stderr, pinned) = run_io(&lib, &root, "unguarded", "def main : Unit := ()\n");
+    let expected = format!(
+        "{}:3:4: error: {MAIN_TYPE}\n",
+        root.join("unguarded.lean").display()
+    );
+    if let Some(pinned) = pinned {
+        assert_eq!(pinned, (1, expected.clone()), "the pin moved");
     }
-    assert_ne!(code, 0, "an unguarded `main : Unit` was accepted");
-    assert!(stderr.contains(MAIN_TYPE), "{stderr}");
+    assert_eq!(
+        (code, ours.as_str(), stderr.as_str()),
+        (1, expected.as_str(), "")
+    );
 }

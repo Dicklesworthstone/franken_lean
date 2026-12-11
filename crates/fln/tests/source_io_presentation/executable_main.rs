@@ -294,7 +294,11 @@ fn admitted_main_selection_refuses_before_effects_and_retains_typed_exceptions()
                     .err()
                     .map(|error| format!("{error:?}"))
                     .unwrap_or_default();
-                assert!(refusal.contains("InvalidMainType"), "{source}\n{refusal}");
+                // Positioned at the name, as at the pin: byte 4 of its own command.
+                assert!(
+                    refusal.contains("InvalidMainType { offset: Some(BytePos(4)) }"),
+                    "{source}\n{refusal}"
+                );
                 let uncompiled = source.replace("def main", "noncomputable def main");
                 let candidate = checked(engine, &uncompiled);
                 let error = candidate.execute_main(&arguments, &KVMap::new(), limits()).unwrap_err();
