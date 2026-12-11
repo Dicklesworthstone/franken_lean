@@ -137,7 +137,10 @@ fn variable_types_are_checked_even_without_subsequent_declarations() {
     for source in [
         "variable (x : 7)",
         "variable (A : Type) (x : A) (bad : x)",
-        "variable (x : Missing)",
+        // Not `Missing`: the pin auto-binds an unknown atomic name as an implicit
+        // (`autoImplicit`), so `variable (x : Missing)` is accepted there. A dotted name is never
+        // auto-bound, and the pin refuses it with "Unknown constant `Nat.Missing`".
+        "variable (x : Nat.Missing)",
         "variable [bad : Nat]",
         "variable {A}\nvariable (x : 7)",
         "variable {A}\nvariable (x : A) (bad : x)",

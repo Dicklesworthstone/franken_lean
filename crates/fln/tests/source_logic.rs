@@ -1262,27 +1262,19 @@ fn pattern_ellipses_are_read_as_the_pin_reads_them() {
     }
 }
 
-/// A bare binder (`def bb1 α [Inhabited α]`, `let f x := …`) parses as the pin's tree; the
-/// checker does not read it, so it refuses each file, all of which the pin accepts.
+/// A bare binder (`def bb1 α [Inhabited α]`, `let f x := …`) is an explicit binder whose type is
+/// inferred, as the pin reads it. Each use below type-checks only under that reading. The pinned
+/// v4.32.0 accepts every file and prints `bb1 : (α : Sort u_1) → [Inhabited α] → α` and
+/// `bb2 : Sort u_1 → Sort u_2 → Sort (imax u_1 u_2)`. (`bb2` is an arrow, not `α × β`: the
+/// source seed has no `Prod`.)
 #[test]
-fn bare_binders_are_refused_not_misread() {
-    let (engine, limits) = engine();
+fn bare_binders_are_read_as_explicit_binders() {
     for source in [
-        "def bb1 α [Inhabited α] : α := default\n",
-        "abbrev bb2 α β := α × β\n",
+        "def bb1 α [Inhabited α] : α := default\ndef use1 : Nat := bb1 Nat\n",
+        "abbrev bb2 α β := α → β\ndef use2 : bb2 Nat Bool := fun _ => true\n",
         "def bb5 (n : Nat) : Nat :=\n  let f x := x + 1\n  f n\n",
     ] {
-        assert!(
-            !matches!(
-                engine.check_source_files(
-                    &[source.as_bytes()],
-                    &KVMap::new(),
-                    SourceCheckLimits::new(limits),
-                ),
-                Ok(fln::Outcome::Complete(_))
-            ),
-            "{source}"
-        );
+        check(source);
     }
 }
 
