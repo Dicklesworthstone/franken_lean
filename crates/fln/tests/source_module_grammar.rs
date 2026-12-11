@@ -823,7 +823,10 @@ fn terminal_module_errors_keep_the_query_offset_and_inner_parse_position() {
     );
     assert_eq!(base.logical_root(&options), before);
 
-    let malformed = "-- 😀\r\nimport Lib\r\n\r\n#check 1 2\r\n";
+    // `#check 1 2` parses (an application, which elaboration then refuses), so the parse
+    // failure is an unclosed parenthesis met by `]`. With no space before it, the pin's position
+    // (the end of the previous token) and the token's own offset coincide.
+    let malformed = "-- 😀\r\nimport Lib\r\n\r\n#check (1]\r\n";
     let error = with_modules(&[("Main", malformed), ("Lib", library)], |inputs| {
         base.check_terminal_source_modules(inputs, &name("Main"), &options, execution)
     })
@@ -837,7 +840,7 @@ fn terminal_module_errors_keep_the_query_offset_and_inner_parse_position() {
     ));
     assert_eq!(
         error.primary_source_offset().map(|offset| offset.0),
-        malformed.find('2'),
+        malformed.find(']'),
         "a token-precise parse failure must outrank the command fallback: {error:?}"
     );
     assert_eq!(base.logical_root(&options), before);
@@ -925,11 +928,14 @@ fn flat_nat_batch_errors_keep_file_offsets_without_publishing_the_prefix() {
 #[test]
 fn constructed_macro_bodies_keep_definition_site_names_after_module_replay() {
     let base = engine();
+    // `x:term` takes the longest term, so `importedConstruct! (41 : Nat) = 42` would hand the
+    // macro `(41 : Nat) = 42`, which the pin refuses (`Nat.add (41 = 42)`): the applications are
+    // parenthesized. `wrong` then holds only under use-site capture (`1 + 100 = 101`).
     let files = [
         (
             "Main",
             "import Lib\ndef offset : Nat := 100\n\
-             theorem result : importedConstruct! (41 : Nat) = 42 := rfl",
+             theorem result : (importedConstruct! (41 : Nat)) = 42 := rfl",
         ),
         (
             "Lib",
@@ -947,7 +953,7 @@ end Library"#,
     let before = imported.logical_root(&options);
     let good = imported
         .check_source_files(
-            &[b"theorem replayed : importedConstruct! (1 : Nat) = 2 := rfl"],
+            &[b"theorem replayed : (importedConstruct! (1 : Nat)) = 2 := rfl"],
             &options,
             limits().source,
         )
@@ -958,7 +964,7 @@ end Library"#,
     assert!(
         imported
             .check_source_files(
-                &[b"theorem wrong : importedConstruct! (1 : Nat) = 101 := rfl"],
+                &[b"theorem wrong : (importedConstruct! (1 : Nat)) = 101 := rfl"],
                 &options,
                 limits().source,
             )

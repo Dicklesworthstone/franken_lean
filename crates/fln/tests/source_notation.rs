@@ -359,7 +359,7 @@ macro "bindAndUse! " x:term : term => do
   let output ← `(let saved : Nat := $x; Nat.add saved $saved)
   return output
 def saved : Nat := 20
-theorem value : bindAndUse! saved = 41 := rfl
+theorem value : (bindAndUse! saved) = 41 := rfl
 "#,
     );
     accepted(
