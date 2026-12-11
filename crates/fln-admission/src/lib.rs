@@ -180,7 +180,7 @@ impl OleanDecodeLimits {
     }
 
     /// Select an explicit mechanically-verified Lean 4 `.olean` header epoch
-    /// (e.g. `"v4.32.0"`, `"v4.33.1"`, `"v4.34.0-rc2"`, `"v4.34.1"`, `"v4.35.0"`).
+    /// (e.g. `"v4.32.0"`, `"v4.33.1"`, `"v4.34.0-rc2"`, `"v4.34.1"`, `"v4.35.0"`, `"v4.36.0"`).
     /// Returns `None` for any unrecognized tag.
     pub fn with_olean_epoch_tag(mut self, tag: &str) -> Option<Self> {
         self.header_pin = fln_olean::pin::OleanHeaderPin::from_tag(tag)?;

@@ -75,11 +75,23 @@ pub const RECOGNIZED_EPOCHS: &[OleanHeaderIdentity] = &[
         githash: "eb6cafb7290e8bd5f2937522d8d804f58f02bafc",
         flags: PINNED_FLAGS,
     },
+    OleanHeaderIdentity {
+        tag: "v4.36.0",
+        lean_version: "4.36.0",
+        githash: "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+        flags: PINNED_FLAGS,
+    },
 ];
 
 /// Recognized epoch tags accepted by `--olean-epoch`.
-pub const RECOGNIZED_EPOCH_TAGS: &[&str] =
-    &["v4.32.0", "v4.33.1", "v4.34.0-rc2", "v4.34.1", "v4.35.0"];
+pub const RECOGNIZED_EPOCH_TAGS: &[&str] = &[
+    "v4.32.0",
+    "v4.33.1",
+    "v4.34.0-rc2",
+    "v4.34.1",
+    "v4.35.0",
+    "v4.36.0",
+];
 
 /// Header identity policy enforced on `.olean` parts before further decoding.
 ///

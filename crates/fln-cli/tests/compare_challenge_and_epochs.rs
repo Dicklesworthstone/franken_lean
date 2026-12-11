@@ -1,5 +1,5 @@
 //! Real-binary CLI integration tests for multi-epoch `--olean-epoch` verification
-//! (`v4.32.0`, `v4.33.1`, `v4.34.0-rc2`, `v4.34.1`, `v4.35.0`) and
+//! (`v4.32.0`, `v4.33.1`, `v4.34.0-rc2`, `v4.34.1`, `v4.35.0`, `v4.36.0`) and
 //! `fln compare-challenge` (`comparator.json`-compatible dual-kernel statement,
 //! transitive-definition anti-spoofing, and strict axiom closure verifier).
 
