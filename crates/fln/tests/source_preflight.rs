@@ -192,10 +192,14 @@ fn generated_parser_limits_remain_nonanswers_through_source_and_module_doors() {
         "macro_rules | `(boundedLambda ($n:ident : $ty:term) => $body) => `(fun ($n : $ty) => $body)\n",
         "def beforeLimit : Nat := 7\n",
     );
+    // Each parenthesis recurses into the term category at least once, so this nesting is past the
+    // interpreter's default recursion bound wherever it moves. A fixed 300 no longer reaches it:
+    // since d3b425398 the parser runs on heap frames with a default bound of 16,384.
+    let nesting = fln_parse::builtin_interpreter::DEFAULT_MAX_DEPTH + 1;
     let source = format!(
         "{grammar}def bounded : Nat := (boundedLambda (x : {}Nat{}) => x) 42\n",
-        "(".repeat(300),
-        ")".repeat(300),
+        "(".repeat(nesting),
+        ")".repeat(nesting),
     );
     let early = preflight_source_files(&[source.as_bytes()])
         .expect_err("the generated operand exceeds its native parser depth");
