@@ -1,4 +1,4 @@
-{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":776,"projection_hash":"5ec475e19f1a68d43422aeb5e2066f962d074b32929bbc37716ded5842d39b98"}
+{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":778,"projection_hash":"aabd532da023647ee0aac43c549bdc588f4263d842c3e03cf222f1019008e4d1"}
 {"id":"fln-0bw5"}
 {"id":"fln-0eq8"}
 {"id":"fln-0rxm"}
@@ -343,6 +343,8 @@
 {"id":"fln-pp-options-wvin"}
 {"id":"fln-prelude-cdot-tactic-false-accept-3ti6"}
 {"id":"fln-prelude-list-literal-false-accept-uvga"}
+{"id":"fln-prelude-world-missing-pieces-tx8x"}
+{"id":"fln-prelude-zero-import-grammar-beqx"}
 {"id":"fln-print-instance-fun-binder-oh5z"}
 {"id":"fln-private-index-worktree-sync-mbh9"}
 {"id":"fln-provisional-frontier-vf32"}
