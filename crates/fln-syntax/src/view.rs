@@ -121,6 +121,19 @@ impl SourceView {
         BytePos(view.0 + shifted)
     }
 
+    /// Map a view offset that ends the text before it back to the original: the position
+    /// just after the original image of the text before `view`.
+    ///
+    /// It differs from [`to_original`](Self::to_original) only where a CR was removed. There
+    /// the view's `\n` is the original's `\n`, so `to_original` names the `\n`. The end of a
+    /// line's text is before its `\r`, which is where the pin positions an error after a
+    /// token ending a line (`mkErrorMessage`, `Lean/Parser/Module.lean:52-56`): on the
+    /// original line, the column of the `\r`.
+    pub fn to_original_end(&self, view: BytePos) -> BytePos {
+        let shifted = self.removals.partition_point(|at| *at < view.0);
+        BytePos(view.0 + shifted)
+    }
+
     /// Map an original offset forward to the view, or `None` if that byte is not in it.
     ///
     /// `None` means exactly one thing: the byte is a `\r` that normalization removed. It
@@ -300,6 +313,37 @@ mod tests {
                 "{raw:?}: unmapped originals must be exactly the removed CRs"
             );
         }
+    }
+
+    /// The end of the text before a view offset maps to the same original position as the
+    /// offset itself, except at a collapsed CRLF, where the text before the `\n` ends at the
+    /// `\r`. Checked at every view position of the corpus against the original bytes.
+    #[test]
+    fn the_end_of_a_line_maps_before_its_carriage_return() {
+        for raw in awkward_corpus() {
+            let (original, view) = view_of(&raw);
+            let text = view.normalized().as_str();
+            let mut moved = 0;
+            for offset in 0..=text.len() {
+                if !text.is_char_boundary(offset) {
+                    continue;
+                }
+                let at = view.to_original(BytePos(offset));
+                let end = view.to_original_end(BytePos(offset));
+                if end == at {
+                    continue;
+                }
+                moved += 1;
+                assert_eq!(end.0 + 1, at.0, "{raw:?}: view {offset}");
+                assert_eq!(original.as_bytes()[end.0], b'\r', "{raw:?}: view {offset}");
+                assert_eq!(original.as_bytes()[at.0], b'\n', "{raw:?}: view {offset}");
+            }
+            assert_eq!(moved, view.removed_count(), "{raw:?}");
+        }
+        // "ab\r\nc": the text before the line break ends at original 2, its CR.
+        let (_, view) = view_of(b"ab\r\nc");
+        assert_eq!(view.to_original_end(BytePos(2)), BytePos(2));
+        assert_eq!(view.to_original(BytePos(2)), BytePos(3));
     }
 
     /// A diagnostic found in the view must name the byte the user wrote — which is the

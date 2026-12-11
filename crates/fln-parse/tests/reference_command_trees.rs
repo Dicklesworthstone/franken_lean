@@ -30,7 +30,9 @@ struct Accepted {
     tree: &'static str,
 }
 
-/// A command the pin refuses, the pin's message, and the byte of the token it names.
+/// A command the pin refuses, the pin's message, and the byte the pin positions it at: the token it
+/// names, or the start of the whitespace before that token (`mkErrorMessage`,
+/// `Lean/Parser/Module.lean:52-56`).
 struct Refused {
     source: &'static str,
     message: &'static str,
@@ -4444,12 +4446,12 @@ const MODIFIER_REFUSALS: &[Refused] = &[
     Refused {
         source: "protected private def j : Nat := 7",
         message: "1:9: error: unexpected token 'private'; expected 'abbrev', 'axiom', 'builtin_initialize', 'class', 'coinductive', 'def', 'example', 'inductive', 'initialize', 'instance', 'opaque', 'structure' or 'theorem'",
-        at: 10,
+        at: 9,
     },
     Refused {
         source: "unsafe protected def k : Nat := 8",
         message: "1:6: error: unexpected token 'protected'; expected 'abbrev', 'axiom', 'builtin_initialize', 'class', 'coinductive', 'def', 'example', 'inductive', 'initialize', 'instance', 'opaque', 'structure' or 'theorem'",
-        at: 7,
+        at: 6,
     },
 ];
 
@@ -6107,17 +6109,17 @@ fn malformed_anonymous_constructors_are_refused_at_the_pins_token() {
 
 fn refusals_agree(rows: &[Refused]) {
     for row in rows {
-        // The pin reports the end of the preceding token; the token it names comes next.
+        // The pin's position is the named token, or the whitespace before it.
         let named = row
             .message
             .split('\'')
             .nth(1)
             .expect("the message names a token");
-        assert_eq!(
-            &row.source[row.at..row.at + named.len()],
-            named,
-            "{}",
-            row.source
+        assert!(
+            row.source[row.at..].trim_start().starts_with(named),
+            "{}: `{named}` follows byte {}",
+            row.source,
+            row.at
         );
         match parse_definition(row.source.as_bytes()) {
             Err(NatDefinitionParseError::GeneratedParser { at, .. }) => {

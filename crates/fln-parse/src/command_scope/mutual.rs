@@ -629,6 +629,8 @@ mod tests {
 
     #[test]
     fn member_parse_errors_use_original_group_byte_offsets() {
+        // Lean 4 v4.32.0 reports 4:32 and 3:32: at `]`, which nothing precedes, and at the
+        // whitespace before the unexpected `,` (`mkErrorMessage`).
         let source =
             "-- 🦀\r\nmutual\r\ninductive A where | mk\r\ninductive B where | bad (x : Nat]\r\nend";
         let error = parse(source.as_bytes()).unwrap_err();
@@ -636,7 +638,10 @@ mod tests {
         let source =
             "mutual\r\ninductive A where | mk\r\ninductive B where | bad deriving , Nat\r\nend";
         let error = parse(source.as_bytes()).unwrap_err();
-        assert_eq!(error.primary_offset().unwrap().0, source.find(',').unwrap());
+        assert_eq!(
+            error.primary_offset().unwrap().0,
+            source.find(" ,").unwrap()
+        );
     }
 
     #[test]

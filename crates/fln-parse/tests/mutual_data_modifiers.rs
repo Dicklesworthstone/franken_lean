@@ -46,10 +46,15 @@ fn mixed_families_commands_and_oversized_groups_never_become_sequential_declarat
 
 #[test]
 fn prefixed_inductive_diagnostics_retain_original_crlf_byte_positions() {
+    // Lean 4 v4.32.0 reports 6:41 at `]`, which nothing precedes, and 5:32 at the whitespace
+    // before the unexpected `,` (`mkErrorMessage`).
     let source = "-- 🦀\r\nmutual\r\n /-- first -/\r\n private inductive A where | mk\r\n /-- second -/\r\n private inductive B where | bad (n : Nat]\r\nend";
     let error = mutual::parse(source.as_bytes()).unwrap_err();
     assert_eq!(error.primary_offset().unwrap().0, source.find(']').unwrap());
     let source = "mutual\n/-- first -/\ninductive A where | mk\n/-- second -/\ninductive B where | bad deriving , Nat\nend";
     let error = mutual::parse(source.as_bytes()).unwrap_err();
-    assert_eq!(error.primary_offset().unwrap().0, source.find(',').unwrap());
+    assert_eq!(
+        error.primary_offset().unwrap().0,
+        source.find(" ,").unwrap()
+    );
 }

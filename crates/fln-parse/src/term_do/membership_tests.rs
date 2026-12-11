@@ -81,13 +81,14 @@ fn malformed_membership_headers_never_fall_back_to_ordinary_for() {
 fn missing_dependent_loop_body_reports_original_crlf_position() {
     // Verified against Lean 4 v4.32.0: `doSeqIndent` anchors at its first token, so
     // `for h : x in xs do\n  return 7` parses as the loop body, while an empty body before `}`
-    // refuses at the exact original CRLF byte offset.
+    // refuses. The pin reports 2:20, the end of the `do` before the unexpected `}`
+    // (`mkErrorMessage`): the original `\r`.
     let same_col = "def run : Nat := do\r\n  for h : x in xs do\r\n  return 7";
     assert!(parse_definition(same_col.as_bytes()).is_ok());
     let missing = "def run : Nat := do\r\n  for h : x in xs do\r\n  }";
     let error = parse_definition(missing.as_bytes()).unwrap_err();
     assert_eq!(
         error.primary_offset(),
-        Some(BytePos(missing.find('}').unwrap()))
+        Some(BytePos(missing.rfind("do\r\n").unwrap() + "do".len()))
     );
 }

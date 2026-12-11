@@ -1555,14 +1555,15 @@ mod for_tests {
     fn missing_indented_body_does_not_consume_the_enclosing_continuation() {
         // Verified against Lean 4 v4.32.0: `doSeqIndent` anchors at its first token, so
         // `for x in xs do\n  return 7` parses as a loop with body `return 7`, while a missing
-        // loop body before a closing delimiter or next command refuses at the exact CRLF offset.
+        // loop body before a closing delimiter or next command refuses. The pin reports 2:16, the
+        // end of the `do` before the unexpected `}` (`mkErrorMessage`): the original `\r`.
         let same_col = "def walk : Nat := do\r\n  for x in xs do\r\n  return 7";
         assert!(parse_definition(same_col.as_ref()).is_ok());
         let missing = "def walk : Nat := do\r\n  for x in xs do\r\n  }";
         let error = parse_definition(missing.as_ref()).expect_err("missing loop body");
         assert_eq!(
             error.primary_offset(),
-            Some(BytePos(missing.find('}').unwrap()))
+            Some(BytePos(missing.rfind("do\r\n").unwrap() + "do".len()))
         );
     }
 }

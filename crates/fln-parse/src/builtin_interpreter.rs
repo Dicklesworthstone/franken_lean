@@ -380,6 +380,12 @@ pub struct InterpError {
     pub unexpected: String,
     pub expected: Vec<String>,
     pub(crate) lexical_message: Option<&'static str>,
+    /// The byte range of the token `mkUnexpectedTokenErrors` refused: the pin's `unexpectedTk`
+    /// (`Parser/Types.lean:428`), from which [`Self::reported_with`] positions the message.
+    unexpected_tk: Option<(usize, usize)>,
+    /// Whether `pos` is the end of the text before it (the start of a token's trailing
+    /// whitespace) rather than the start of what follows; see [`Self::original_pos`].
+    at_token_end: bool,
 }
 
 impl InterpError {
@@ -389,6 +395,8 @@ impl InterpError {
             unexpected: unexpected.into(),
             expected,
             lexical_message: None,
+            unexpected_tk: None,
+            at_token_end: false,
         }
     }
 
@@ -398,9 +406,13 @@ impl InterpError {
             unexpected: message.to_owned(),
             expected,
             lexical_message: Some(message),
+            unexpected_tk: None,
+            at_token_end: false,
         }
     }
 
+    /// The pin's `Error.merge` (`Parser/Types.lean:234`) copies the second error's
+    /// `unexpectedTk` unconditionally: merged errors are about the same token.
     fn merge(&self, newer: &Self) -> Self {
         let unexpected = if newer.unexpected.is_empty() {
             self.unexpected.clone()
@@ -414,8 +426,60 @@ impl InterpError {
             unexpected,
             expected,
             lexical_message: newer.lexical_message.or(self.lexical_message),
+            unexpected_tk: newer.unexpected_tk,
+            at_token_end: newer.at_token_end,
         }
     }
+
+    /// This error as the pin's `mkErrorMessage` (`Parser/Module.lean:38-56`) reports it with
+    /// the syntax stack `stack`. An unexpected token's message starts at the token, and then
+    /// at the start of the whitespace before it when the last original token on the stack
+    /// trails up to it, "as the expected token could be inserted at any of these places to
+    /// fix the error" (the test upstream's comment names is `tests/elab_fail/1971.lean` at the
+    /// pin). Any other error keeps its position.
+    /// The pin builds a message once, so the token is consumed here.
+    fn reported_with(mut self, stack: &[VmNode]) -> Self {
+        if let Some((start, _)) = self.unexpected_tk.take() {
+            match last_trailing_vm(stack) {
+                Some(trailing) if trailing.end().0 == start => {
+                    self.pos = trailing.start().0;
+                    self.at_token_end = true;
+                }
+                _ => self.pos = start,
+            }
+        }
+        self
+    }
+
+    /// This error's position in the original text of `view`. A position ending the text before
+    /// it maps before a removed `\r`: an error after the last token of a CRLF line is at the
+    /// column of its `\r`, as the pin reports it on its normalized text.
+    fn original_pos(&self, view: &SourceView) -> BytePos {
+        if self.at_token_end {
+            view.to_original_end(BytePos(self.pos))
+        } else {
+            view.to_original(BytePos(self.pos))
+        }
+    }
+}
+
+/// The trailing whitespace of the last syntax on `stack` with original tail info: the pin's
+/// `mkErrorMessage.lastTrailing`, which skips the junk error recovery can leave on the stack.
+fn last_trailing_vm(stack: &[VmNode]) -> Option<ByteSpan> {
+    stack
+        .iter()
+        .rev()
+        .find_map(|stx| match get_tail_info_vm(stx) {
+            SourceInfo::Original { trailing, .. } => Some(trailing),
+            _ => None,
+        })
+}
+
+/// `stx.getRange?` (`canonicalOnly := false`): from its head position to its tail end.
+fn range_of_vm(stx: &VmNode) -> Option<(usize, usize)> {
+    let start = get_head_info_vm(stx)?.pos(false)?;
+    let stop = get_tail_info_vm(stx).end_pos(false)?;
+    Some((start.0, stop.0))
 }
 
 /// Result of parsing a complete Lean file (header + command sequence) via the builtin table.
@@ -690,12 +754,12 @@ impl BuiltinInterpreter {
                 return Err(crate::NatDefinitionParseError::Lexical {
                     diagnostics: vec![crate::ParseDiagnostic {
                         message,
-                        at: view.to_original(BytePos(error.pos)),
+                        at: error.original_pos(view),
                     }],
                 });
             }
             return Err(crate::NatDefinitionParseError::GeneratedParser {
-                at: view.to_original(BytePos(error.pos)),
+                at: error.original_pos(view),
                 error: ParserFailure::Syntax {
                     unexpected: error.unexpected,
                     expected: error.expected,
@@ -731,12 +795,12 @@ impl BuiltinInterpreter {
                 return Err(crate::NatDefinitionParseError::Lexical {
                     diagnostics: vec![crate::ParseDiagnostic {
                         message,
-                        at: view.to_original(BytePos(error.pos)),
+                        at: error.original_pos(view),
                     }],
                 });
             }
             return Err(crate::NatDefinitionParseError::GeneratedParser {
-                at: view.to_original(BytePos(error.pos)),
+                at: error.original_pos(view),
                 error: ParserFailure::Recovered {
                     unexpected: error.unexpected.clone(),
                     expected: error.expected.clone(),
@@ -744,16 +808,17 @@ impl BuiltinInterpreter {
             });
         }
         if let Some(error) = st.error.take() {
+            let error = st.reported(error);
             if let Some(message) = error.lexical_message {
                 return Err(crate::NatDefinitionParseError::Lexical {
                     diagnostics: vec![crate::ParseDiagnostic {
                         message,
-                        at: view.to_original(BytePos(error.pos)),
+                        at: error.original_pos(view),
                     }],
                 });
             }
             return Err(crate::NatDefinitionParseError::GeneratedParser {
-                at: view.to_original(BytePos(error.pos)),
+                at: error.original_pos(view),
                 error: ParserFailure::Syntax {
                     unexpected: error.unexpected,
                     expected: error.expected,
@@ -806,7 +871,7 @@ impl BuiltinInterpreter {
         if let Some(err) = hst.error.take()
             && !budget_exhausted
         {
-            errors.push(err);
+            errors.push(hst.reported(err));
         }
         let is_leading_set = set_start_of_file_leading(&mut header);
         let mut pos = hst.pos;
@@ -885,7 +950,7 @@ impl BuiltinInterpreter {
                         let ignore = st.stack_size() == 0
                             || st.back().is_none_or(|s| first_pos_of_vm(s).is_none());
                         if !(recovering && ignore) {
-                            errors.push(err);
+                            errors.push(st.reported(err));
                         }
                         recovering = true;
                         if ignore {
@@ -956,7 +1021,7 @@ impl BuiltinInterpreter {
         if let Some(err) = hst.error.take()
             && !budget_exhausted
         {
-            errors.push(err);
+            errors.push(hst.reported(err));
         }
         let is_leading_set = set_start_of_file_leading(&mut header);
         let mut pos = hst.pos;
@@ -1081,7 +1146,7 @@ impl BuiltinInterpreter {
                         let ignore = st.stack_size() == 0
                             || st.back().is_none_or(|s| first_pos_of_vm(s).is_none());
                         if !(recovering && ignore) {
-                            errors.push(err);
+                            errors.push(st.reported(err));
                         }
                         recovering = true;
                         if ignore {
@@ -2362,6 +2427,16 @@ impl<'a> RuntimeState<'a> {
         self.push(top);
     }
 
+    /// The syntax stack the pin's `SyntaxStack.toSubarray` sees: past `stack_drop`.
+    fn visible_stack(&self) -> &[VmNode] {
+        &self.stack[self.stack_drop.min(self.stack.len())..]
+    }
+
+    /// `error` as the pin reports it with this state's stack (`Parser/Module.lean:83, 168`).
+    fn reported(&self, error: InterpError) -> InterpError {
+        error.reported_with(self.visible_stack())
+    }
+
     fn pick_non_none(&self, null_kind: &Name) -> Option<&VmNode> {
         self.stack[self.stack_drop..]
             .iter()
@@ -2451,7 +2526,9 @@ impl<'a> RuntimeState<'a> {
             VmSyntax::Atom { val, .. } => format!("unexpected token '{val}'"),
             _ => "unexpected token".to_owned(),
         };
-        self.error = Some(InterpError::new(pos, unexpected, expected.to_vec()));
+        let mut error = InterpError::new(pos, unexpected, expected.to_vec());
+        error.unexpected_tk = range_of_vm(&tk);
+        self.error = Some(error);
         self.push(VmNode::missing());
     }
 }

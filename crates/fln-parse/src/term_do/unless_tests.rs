@@ -67,12 +67,14 @@ fn missing_guard_predicates_delimiters_and_bodies_remain_refusals() {
     ] {
         assert!(parse_definition(source.as_bytes()).is_ok(), "{source}");
     }
+    // The pin reports 2:16, the end of the `do` before the unexpected `}` (`mkErrorMessage`):
+    // the original `\r`.
     let missing = "def run := do\r\n  unless flag do\r\n  }";
     assert_eq!(
         parse_definition(missing.as_bytes())
             .unwrap_err()
             .primary_offset(),
-        Some(BytePos(missing.find('}').unwrap()))
+        Some(BytePos(missing.rfind("do\r\n").unwrap() + "do".len()))
     );
 }
 #[test]

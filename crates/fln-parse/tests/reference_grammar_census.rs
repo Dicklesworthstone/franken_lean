@@ -367,23 +367,25 @@ fn keyword_refusals_agree_with_the_pinned_reference() {
             .split('\'')
             .nth(1)
             .expect("the Reference message names the token");
-        // The Reference reports the end of the preceding token; the refused token is the first
-        // occurrence after it.
+        // The Reference positions an unexpected token's message at the start of the whitespace
+        // before it (`mkErrorMessage`, `Lean/Parser/Module.lean:52-56`). Each source is one ASCII
+        // line, so its column is a byte offset, and the refused token follows that whitespace.
         let column: usize = reference
             .split(':')
             .nth(1)
             .and_then(|column| column.parse().ok())
             .expect("line:column");
-        let at = column
-            + source[column..]
-                .find(token)
-                .expect("token after the column");
+        assert!(source.is_ascii(), "{source}");
+        assert!(
+            source[column..].trim_start().starts_with(token),
+            "{source}: `{token}` follows column {column}"
+        );
         match parse_definition(source.as_bytes()) {
             Err(NatDefinitionParseError::GeneratedParser { at: refused, .. }) => {
                 assert_eq!(
                     refused,
-                    BytePos(at),
-                    "{source}: refused at the Reference's token"
+                    BytePos(column),
+                    "{source}: refused where the Reference reports it"
                 );
             }
             other => panic!("{source}: the Reference refuses ({reference}), got {other:?}"),

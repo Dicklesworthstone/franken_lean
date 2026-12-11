@@ -1677,6 +1677,9 @@ fn run_vm<'i, 's>(
                         st.lhs_prec = saved_lhs;
                         st.error = Some(msg);
                     } else {
+                        // `recoverFn` keeps the stack as the handler left it with the error
+                        // (`Parser/Basic.lean:336`), and the message is positioned with it.
+                        let msg = st.reported(msg);
                         st.recovered_errors.push(msg);
                     }
                 }

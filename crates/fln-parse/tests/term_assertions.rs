@@ -125,12 +125,14 @@ fn incomplete_scoped_options_never_consume_a_missing_operand_or_delimiter() {
         let source = format!("def chosen := {body}");
         assert!(parse_definition(source.as_bytes()).is_err(), "{source}");
     }
+    // Lean 4 v4.32.0 reports 2:26, the whitespace before the unexpected `nope`
+    // (`mkErrorMessage`).
     let source = "def chosen :=\r\n  set_option autoLift true nope 7";
     assert_eq!(
         parse_definition(source.as_bytes())
             .unwrap_err()
             .primary_offset(),
-        Some(fln_syntax::source::BytePos(source.find("nope").unwrap()))
+        Some(fln_syntax::source::BytePos(source.find(" nope").unwrap()))
     );
 }
 

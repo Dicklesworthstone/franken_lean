@@ -118,12 +118,14 @@ mod tests {
         ] {
             assert!(super::super::parse(source.as_bytes()).is_err(), "{source}");
         }
+        // Lean 4 v4.32.0 reports 2:29, the whitespace before the unexpected `1`
+        // (`mkErrorMessage`): an original byte offset past the emoji and the CRLF.
         let source = "/- 🦀 -/\r\nopen Library renaming x -> y, 1 -> z";
         assert_eq!(
             super::super::parse(source.as_bytes())
                 .unwrap_err()
                 .primary_offset(),
-            Some(BytePos(source.find("1 ->").unwrap()))
+            Some(BytePos(source.find(" 1 ->").unwrap()))
         );
     }
 
