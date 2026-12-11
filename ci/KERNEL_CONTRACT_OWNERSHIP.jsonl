@@ -1,4 +1,4 @@
-{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":773,"projection_hash":"33b33335bd07998b0a8c86fac749fe594ff11f6f13a551e3e5db9d9f0fbe7dae"}
+{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":774,"projection_hash":"0aca044c3c14e598b660a42c37745ced915fad1aa4446a0fff30fe703d5a1f04"}
 {"id":"fln-0bw5"}
 {"id":"fln-0eq8"}
 {"id":"fln-0rxm"}
@@ -94,6 +94,7 @@
 {"id":"fln-auto-bound-type-metavariable-w1il"}
 {"id":"fln-azxg"}
 {"id":"fln-b65e"}
+{"id":"fln-bare-prelude-init-commands-a1oz"}
 {"id":"fln-beads-stale-merge-guard-xzxt"}
 {"id":"fln-bench-apparatus-empty-referent-bkw6"}
 {"id":"fln-bot-publication-bypasses-gates-svj2"}
