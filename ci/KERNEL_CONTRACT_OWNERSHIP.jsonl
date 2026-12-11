@@ -1,4 +1,4 @@
-{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":759,"projection_hash":"c83f2b6b6d1fd3202783f7c3c68b39e7078e0b42b2181072fe601d9149fd2a8f"}
+{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":760,"projection_hash":"f5dcbc70529963beda85fa284f1ff9d378b8cafef533e7af8e0d016b76feb972"}
 {"id":"fln-0bw5"}
 {"id":"fln-0eq8"}
 {"id":"fln-0rxm"}
@@ -363,6 +363,7 @@
 {"id":"fln-rfl-for-step-limit-63a9"}
 {"id":"fln-rgha"}
 {"id":"fln-rk6"}
+{"id":"fln-run-autoparam-no-syntax-k7cm"}
 {"id":"fln-runtime-specialization-catalog-dw08"}
 {"id":"fln-rw-def-head-overaccept-nwvf"}
 {"id":"fln-rw-offset-closing-false-accept-ruk6"}
