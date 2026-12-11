@@ -1155,6 +1155,26 @@ impl ImportContexts {
                 ConstantInfo::Thm(theorem) => (&theorem.base.type_, Some(&theorem.value)),
                 _ => continue,
             };
+            // Lean realizes equation theorems (`eq_1`, `eq_def`, ...) in each module that
+            // needs them, so two modules of one closure can export the same theorem with
+            // different proofs. Import keeps one copy of such a repeat (`subsumesInfo`,
+            // vendored `Lean/Environment.lean`: same statement, levels and `all`), and the
+            // checked closure keeps the first, so a later module's copy has no exact checked
+            // entry. Its earlier module may lie outside this public selection. Either way the
+            // exported-part check of the caller decides it: a copy already in the selected
+            // world subsumes it, and otherwise ordinary admission checks this module's proof.
+            if let ConstantInfo::Thm(_) = constant
+                && let Some(checked @ ConstantInfo::Thm(_)) =
+                    self.declarations.environment().find(constant.name())
+                && checked != constant
+            {
+                let lookup = |name: &Name| self.declarations.environment().find(name);
+                if fln_admission::olean_imports::subsumes_info(&lookup, constant, checked)
+                    && fln_admission::olean_imports::subsumes_info(&lookup, checked, constant)
+                {
+                    continue;
+                }
+            }
             // A `_private` safe definition keeps ordinary admission unless it cites a
             // declaration the selected public world lacks.
             let private_safe_body = matches!(constant, ConstantInfo::Defn(definition)

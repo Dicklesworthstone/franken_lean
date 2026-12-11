@@ -8,9 +8,11 @@ use fln::source_check::modules::{
 };
 use fln::{
     Budget, ConstantInfo, Engine, EngineAdmissionLimits, KVMap, Name, OleanCheckLimits,
-    OleanModuleInput, OleanWalkBudget, OleanWriteBudget, Outcome, SourceCheckLimits,
-    SourceModuleInput,
+    OleanDecodeLimits, OleanModuleInput, OleanWalkBudget, OleanWriteBudget, Outcome,
+    SourceCheckLimits, SourceModuleInput, olean_module_imports,
 };
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 fn n(text: &str) -> Name {
     Name::from_components(text.split('.'))
@@ -583,4 +585,150 @@ fn exhausted_public_proof_checking_never_publishes_a_proof_interface() {
     assert!(matches!(result, Ok(Outcome::Inconclusive(_))), "{result:?}");
     assert_eq!(base.logical_root(&options), root);
     assert!(base.environment().is_empty());
+}
+
+fn pinned_lib() -> Option<PathBuf> {
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| {
+                PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+            })
+        })
+        .filter(|lib| lib.is_dir());
+    assert!(
+        lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "FLN_REQUIRE_REFERENCE is set but the pinned Reference lib/lean is absent"
+    );
+    lib
+}
+
+/// Lean realizes an equation theorem in each module that uses it. The pinned
+/// `Init.Data.Array.GetLit` and `Init.Data.List.TakeDrop`, which imports it, both export
+/// `List.drop.eq_def` with the same statement and different proofs, and import keeps one copy
+/// of such a repeat (`subsumesInfo`). A `module` file importing `TakeDrop` publicly gets that
+/// world, as the pin's does: before, the public projection required the later copy to be the
+/// checked closure's exact entry and refused `TakeDrop`.
+#[test]
+fn a_public_import_keeps_one_copy_of_a_theorem_two_imported_modules_realize() {
+    const STACK: usize = 256 * 1024 * 1024;
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            let root = n("Init.Data.List.TakeDrop");
+            let mut pending = vec![root.clone()];
+            let mut seen = BTreeSet::new();
+            let mut names = Vec::new();
+            let mut parts = Vec::new();
+            while let Some(module) = pending.pop() {
+                if !seen.insert(module.clone()) {
+                    continue;
+                }
+                let base = module
+                    .to_display_string()
+                    .split('.')
+                    .fold(lib.clone(), |path, part| path.join(part))
+                    .with_extension("olean");
+                let exported = std::fs::read(&base).expect("pinned exported artifact");
+                pending.extend(
+                    olean_module_imports(&exported, OleanDecodeLimits::new(exported.len()))
+                        .expect("pinned module imports"),
+                );
+                parts.push([
+                    exported,
+                    std::fs::read(base.with_extension("olean.server")).expect("server artifact"),
+                    std::fs::read(base.with_extension("olean.private")).expect("private artifact"),
+                ]);
+                names.push(module);
+            }
+            let inputs: Vec<_> = names
+                .iter()
+                .zip(&parts)
+                .map(|(name, [exported, server, private])| OleanModuleInput {
+                    name,
+                    artifact: exported,
+                    server_artifact: Some(server),
+                    private_artifact: Some(private),
+                })
+                .collect();
+            let admission = EngineAdmissionLimits::new(Budget::for_stack_bytes(STACK));
+            let imported = Engine::builder()
+                .build_empty()
+                .import_olean_modules_for_source(
+                    &inputs,
+                    std::slice::from_ref(&root),
+                    &KVMap::new(),
+                    SourceOleanImportLimits::new(OleanCheckLimits::new(
+                        256 * 1024 * 1024,
+                        admission.kernel,
+                    )),
+                )
+                .expect("the pinned TakeDrop closure passes both checker seats")
+                .into_complete()
+                .expect("the TakeDrop import finishes");
+            // The repeat this test is about: both modules export the theorem, as
+            // different constants with one statement.
+            let exported = |module: &str| {
+                imported
+                    .checked
+                    .modules
+                    .iter()
+                    .find(|checked| checked.name == n(module))
+                    .and_then(|checked| {
+                        checked
+                            .decoded
+                            .constants
+                            .iter()
+                            .find(|constant| *constant.name() == n("List.drop.eq_def"))
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| panic!("{module} carries List.drop.eq_def"))
+            };
+            let (first, later) = (
+                exported("Init.Data.Array.GetLit"),
+                exported("Init.Data.List.TakeDrop"),
+            );
+            assert_ne!(first, later, "the two copies differ");
+            assert_eq!(
+                first.constant_val().type_,
+                later.constant_val().type_,
+                "with one statement"
+            );
+            let client = n("Client");
+            let source = "module\nprelude\npublic import Init.Data.List.TakeDrop\npublic theorem dropZero (xs : List Nat) : List.drop 0 xs = xs := List.drop.eq_1 xs";
+            let mut session = SourceModuleSession::from_imports(
+                imported,
+                KVMap::new(),
+                SourceModuleCheckLimits::new(SourceCheckLimits::new(admission)),
+                SourceModuleCacheLimits::default(),
+            );
+            let checked = session
+                .check(
+                    &[SourceModuleInput {
+                        name: &client,
+                        source: source.as_bytes(),
+                    }],
+                    &client,
+                )
+                .unwrap_or_else(|error| panic!("{error:?}"))
+                .into_complete()
+                .expect("the public world over TakeDrop checks the client");
+            let environment = checked.checked.checked.engine.environment();
+            assert!(matches!(
+                environment.find(&n("dropZero")),
+                Some(ConstantInfo::Thm(_))
+            ));
+            // One copy, with the statement both modules export.
+            assert!(matches!(
+                environment.find(&n("List.drop.eq_def")),
+                Some(kept @ ConstantInfo::Thm(_))
+                    if kept.constant_val().type_ == first.constant_val().type_
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
