@@ -40,13 +40,7 @@ impl fmt::Display for ParserFailure {
             | Self::Recovered {
                 unexpected,
                 expected,
-            } => {
-                write!(f, "{unexpected}")?;
-                if !expected.is_empty() {
-                    write!(f, "; expected {}", expected.join(" or "))?;
-                }
-                Ok(())
-            }
+            } => f.write_str(&crate::state::render_error_message(unexpected, expected)),
             Self::Resource(limit) => write!(f, "generated parser {limit:?} limit exhausted"),
             Self::Boundary => write!(f, "generated parser crossed its source operand boundary"),
         }

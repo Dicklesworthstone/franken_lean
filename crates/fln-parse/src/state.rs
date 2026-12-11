@@ -150,24 +150,9 @@ impl ParseError {
         &self.expected
     }
 
-    /// Render `Lean.Parser.Error.toString`: expected alternatives are sorted, deduplicated, and
-    /// joined with the pin's zero/one/two/many grammar.
+    /// Render `Lean.Parser.Error.toString` (see [`render_error_message`]).
     pub fn message(&self) -> String {
-        let mut expected = self.expected.clone();
-        expected.sort();
-        expected.dedup();
-
-        let expected = if expected.is_empty() {
-            String::new()
-        } else {
-            format!("expected {}", expected_to_string(&expected))
-        };
-        match (self.unexpected.is_empty(), expected.is_empty()) {
-            (false, false) => format!("{}; {expected}", self.unexpected),
-            (false, true) => self.unexpected.clone(),
-            (true, false) => expected,
-            (true, true) => String::new(),
-        }
+        render_error_message(&self.unexpected, &self.expected)
     }
 
     /// `Lean.Parser.Error.merge`: the newer nonempty unexpected description wins, expected
@@ -187,6 +172,29 @@ impl ParseError {
             at: newer.at,
             consumed: self.consumed || newer.consumed,
         }
+    }
+}
+
+/// Render `Lean.Parser.Error.toString` (vendored `Lean/Parser/Types.lean:217-229`): expected
+/// alternatives are sorted, deduplicated, and joined with the pin's zero/one/two/many grammar,
+/// and the unexpected description and the expected list are joined with `; ` when both exist.
+/// Every parser error message is rendered here: this engine's [`ParseError`] and the generated
+/// parser's `ParserFailure`.
+pub fn render_error_message(unexpected: &str, expected: &[String]) -> String {
+    let mut expected = expected.to_vec();
+    expected.sort();
+    expected.dedup();
+
+    let expected = if expected.is_empty() {
+        String::new()
+    } else {
+        format!("expected {}", expected_to_string(&expected))
+    };
+    match (unexpected.is_empty(), expected.is_empty()) {
+        (false, false) => format!("{unexpected}; {expected}"),
+        (false, true) => unexpected.to_owned(),
+        (true, false) => expected,
+        (true, true) => String::new(),
     }
 }
 
@@ -1017,6 +1025,29 @@ mod tests {
             "unexpected new token; expected identifier, numeral or term"
         );
         assert_eq!(merged.at, BytePos(3));
+    }
+
+    /// The generated parser's failures render through the same function. The pin's message for
+    /// `#check (1   ]` (v4.32.0, measured 2026-12-10) is
+    /// `unexpected token ']'; expected ')', ',' or ':'`; a plain `or` join printed
+    /// `')' or ',' or ':'`, unsorted and with duplicates kept.
+    #[test]
+    fn generated_parser_failures_render_the_pins_expected_list() {
+        use crate::builtin_interpreter::ParserFailure;
+        let expected = ["':'", "')'", "','", "')'"].map(String::from).to_vec();
+        let syntax = ParserFailure::Syntax {
+            unexpected: "unexpected token ']'".to_owned(),
+            expected: expected.clone(),
+        };
+        assert_eq!(
+            syntax.to_string(),
+            "unexpected token ']'; expected ')', ',' or ':'"
+        );
+        let recovered = ParserFailure::Recovered {
+            unexpected: String::new(),
+            expected,
+        };
+        assert_eq!(recovered.to_string(), "expected ')', ',' or ':'");
     }
 
     #[test]
