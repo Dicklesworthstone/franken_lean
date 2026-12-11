@@ -4591,7 +4591,8 @@ impl Engine {
                     // Generate eligible public equations before the private proof,
                     // but commit both worlds only after that whole proof succeeds.
                     let observed =
-                        fln_elab::source::trace::contains_trace(parsed.syntax()).then_some(&parsed);
+                        fln_elab::source::trace::may_emit_trace(parsed.syntax(), &scope.options)
+                            .then_some(&parsed);
                     let result = match grammar
                         .enter(|| {
                             if macros.is_some() {
@@ -4679,7 +4680,7 @@ impl Engine {
                             )
                         });
                     let observed = if is_example
-                        && fln_elab::source::trace::contains_trace(parsed.syntax())
+                        && fln_elab::source::trace::may_emit_trace(parsed.syntax(), &scope.options)
                     {
                         let scope =
                             native_scope(&scope, &engine, options, limits, native_capture.clone());
@@ -4847,7 +4848,14 @@ impl Engine {
                 {
                     let (mut admission, traces) = match grammar
                         .enter(|| {
-                            if fln_elab::source::trace::contains_trace(parsed.syntax()) {
+                            if fln_elab::source::trace::contains_trace(parsed.syntax())
+                                || (fln_elab::source::trace::may_emit_trace(
+                                    parsed.syntax(),
+                                    &scope.options,
+                                ) && !fln_elab::source::is_record(parsed.syntax())
+                                    && !fln_elab::source::is_inductive(parsed.syntax())
+                                    && !fln_elab::source::partial::is_partial(parsed.syntax()))
+                            {
                                 engine
                                     .admit_observed_source_definition(
                                         &parsed,
@@ -5018,7 +5026,12 @@ impl Engine {
                             )
                         })
                     })
-                } else if fln_elab::source::trace::contains_trace(parsed.syntax()) {
+                } else if fln_elab::source::trace::contains_trace(parsed.syntax())
+                    || (fln_elab::source::trace::may_emit_trace(parsed.syntax(), &scope.options)
+                        && !fln_elab::source::is_record(parsed.syntax())
+                        && !fln_elab::source::is_inductive(parsed.syntax())
+                        && !fln_elab::source::partial::is_partial(parsed.syntax()))
+                {
                     let capture = (presentation == EvaluationPresentation::Lean && isolate_stderr)
                         .then(|| {
                             source_execution::NativeCaptureBuffer::new(

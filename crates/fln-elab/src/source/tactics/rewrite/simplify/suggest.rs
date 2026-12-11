@@ -94,9 +94,9 @@ const CONGRUENCE_HEADS: &[&str] = &[
 ];
 
 /// Heads of the default pre simplification procedures (`reduceIte`, `reduceDIte` and their
-/// `dsimprocs`, `Char.isValue`), and of the one pre theorem `Init` registers
-/// (`binderNameHint.eq_1`), with `wfParam`, which the well-founded `dsimprocs` read.
-const PRE_HEADS: &[&str] = &["ite", "dite", "Char.ofNat", "binderNameHint", "wfParam"];
+/// `dsimprocs`, `Char.isValue`), with `wfParam`, which the well-founded `dsimprocs` read.
+/// (`binderNameHint.eq_1` is handled directly as a `@[simp ↓]` pre theorem.)
+const PRE_HEADS: &[&str] = &["ite", "dite", "Char.ofNat", "wfParam"];
 
 /// Root keys of the default post simplification procedures not modeled by head and operand
 /// below, measured at v4.32.0 (`getSimprocs`, `getSimprocDeclKeys?`): at such a head a
@@ -165,7 +165,6 @@ const SIMPROC_HEADS: &[&str] = &[
     "GetElem?.getElem!",
     "GetElem?.getElem?",
     "GetElem.getElem",
-    "Inhabited.default",
     "Int16.ofInt",
     "Int16.ofIntLE",
     "Int16.ofNat",
@@ -270,12 +269,19 @@ enum Used {
 struct Candidate<'a> {
     rule: SimpRule<'a>,
     origin: Used,
+    trace_origin: crate::source::trace::SimpTraceOrigin,
     priority: u32,
     /// Its place in the pin's discrimination-tree leaf: the default set in registration order,
     /// then the call's arguments, in order.
     order: usize,
     /// `mkSimpTheoremFromExpr`'s `noIndexAtArgs`: a local or `[*]` hypothesis.
     no_index: bool,
+}
+
+struct SimpTraceCollector {
+    rewrite: bool,
+    discharge: bool,
+    events: Vec<crate::source::trace::SimpTraceEvent>,
 }
 
 struct Simulation<'a> {
@@ -297,6 +303,30 @@ struct Simulation<'a> {
     contextual: bool,
     /// True when simulating for `linter.unusedSimpArgs` rather than `simp?`.
     for_linter: bool,
+    /// True when simulating `dsimp` (rfl-only rules, no discharge, no True/False closing).
+    dsimp: bool,
+    /// Active `trace.Meta.Tactic.simp.{rewrite,discharge}` collector, if tracing is enabled.
+    trace: Option<SimpTraceCollector>,
+}
+
+/// Strip `autoParam`/`optParam`/`outParam`/`semiOutParam`/`MData` (`Expr.cleanupAnnotations`,
+/// used by `dischargeDefault?`, `Lean/Meta/Tactic/Simp/Rewrite.lean:638`).
+fn cleanup_annotations(expr: &Expr) -> Expr {
+    let mut current = expr;
+    loop {
+        match current.node() {
+            ExprNode::MData { expr: inner, .. } => current = inner,
+            ExprNode::App { .. } => {
+                let (head, args) = spine(current);
+                match head_name(head).map(Name::to_display_string).as_deref() {
+                    Some("autoParam" | "optParam") if args.len() == 2 => current = args[0],
+                    Some("outParam" | "semiOutParam") if args.len() == 1 => current = args[0],
+                    _ => return current.clone(),
+                }
+            }
+            _ => return current.clone(),
+        }
+    }
 }
 
 /// How one explicit argument in `simp [...]` / `simp_all [...]` maps to `UsedSimps`
@@ -673,8 +703,9 @@ impl Context {
             return refuse("a simplification that left more than one goal");
         }
         let base = initial.txn.budget.heartbeats_consumed;
+        let trace_collector = self.simp_trace_collector();
         let mut simulation = initial;
-        let outcome = simulation.simp_suggestion(&goal, &simp_args, simp_all);
+        let outcome = simulation.simp_suggestion(&goal, &simp_args, simp_all, trace_collector);
         let spent = simulation
             .txn
             .budget
@@ -683,10 +714,115 @@ impl Context {
         self.txn.budget.heartbeats_consumed =
             self.txn.budget.heartbeats_consumed.saturating_add(spent);
         self.tick()?;
-        let (message, expected) = outcome?;
+        let (message, expected, trace_events) = outcome?;
         self.check_simulated_outcome(&goal, left.first(), &expected)?;
         let at = keyword.info().pos(true).map_or(0, |p| p.0);
+        if !trace_events.is_empty() {
+            self.record_simp_trace(
+                at,
+                crate::source::trace::SimpTraceBlock {
+                    locals: goal.lctx.clone(),
+                    events: trace_events,
+                },
+            )?;
+        }
         self.log_info(at, message)
+    }
+
+    /// Whether any supported `trace.Meta.Tactic.simp.*` option is currently enabled.
+    pub(in crate::source::tactics) fn simp_trace_enabled(&self) -> bool {
+        crate::source::trace::options_enable_simp_trace(&self.txn.options)
+    }
+
+    fn simp_trace_collector(&self) -> Option<SimpTraceCollector> {
+        let rewrite = self
+            .txn
+            .options
+            .get_bool(&named("trace.Meta.Tactic.simp.rewrite"), false);
+        let discharge = self
+            .txn
+            .options
+            .get_bool(&named("trace.Meta.Tactic.simp.discharge"), false);
+        (rewrite || discharge).then(|| SimpTraceCollector {
+            rewrite,
+            discharge,
+            events: Vec::new(),
+        })
+    }
+
+    /// Emit `trace.Meta.Tactic.simp.{rewrite,discharge}` for a `simp`/`simp_all`/`dsimp` call
+    /// (`fln-trace-options-cz38`). Fails closed with a typed capability refusal if the call is
+    /// outside the modeled fragment or if the simulated goal disagrees with the real simplifier.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::source::tactics) fn record_simp_trace_for_call(
+        &mut self,
+        initial: Context,
+        goal: &ProofGoal,
+        work_after: &[Work<'_>],
+        tactic: &Syntax,
+        args: &[Syntax],
+        simp_all: bool,
+        dsimp: bool,
+        failed_no_progress: bool,
+    ) -> Result<(), NatDefinitionElabError> {
+        let Some(collector) = self.simp_trace_collector() else {
+            return Ok(());
+        };
+        let mut left = Vec::new();
+        for work in work_after {
+            if let Work::Goal(next) = work {
+                left.push(next.clone());
+            }
+        }
+        let map_trace_refusal = |err: NatDefinitionElabError| match err {
+            NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                TacticError::SimpSuggestionUnsupported(reason),
+            )) => error(TacticError::SimpTraceUnsupported(reason)),
+            other => other,
+        };
+        if !failed_no_progress && left.len() > 1 {
+            return Err(error(TacticError::SimpTraceUnsupported(
+                "a simplification that left more than one goal",
+            )));
+        }
+        let base = initial.txn.budget.heartbeats_consumed;
+        let mut simulation = initial;
+        simulation.source_scope.simp_arg_lint = None;
+        simulation.simp_arg_lints.clear();
+        simulation.deprecated_uses.clear();
+        simulation.traces = crate::source::trace::TraceLog::default();
+        let outcome =
+            simulation.simulate_simp_inner(goal, args, simp_all, true, dsimp, Some(collector));
+        let spent = simulation
+            .txn
+            .budget
+            .heartbeats_consumed
+            .saturating_sub(base);
+        self.txn.budget.heartbeats_consumed =
+            self.txn.budget.heartbeats_consumed.saturating_add(spent);
+        self.tick()?;
+        let (simulation, expected, _, _) = outcome.map_err(map_trace_refusal)?;
+        if failed_no_progress {
+            self.check_simulated_outcome(goal, Some(goal), &expected)
+                .map_err(map_trace_refusal)?;
+        } else {
+            self.check_simulated_outcome(goal, left.first(), &expected)
+                .map_err(map_trace_refusal)?;
+        }
+        let events = simulation
+            .trace
+            .map_or_else(Vec::new, |collector| collector.events);
+        let at = original_syntax_span(tactic)
+            .map(|(start, _)| start)
+            .or_else(|| tactic.info().pos(true).map(|p| p.0))
+            .unwrap_or(0);
+        self.record_simp_trace(
+            at,
+            crate::source::trace::SimpTraceBlock {
+                locals: goal.lctx.clone(),
+                events,
+            },
+        )
     }
 
     /// Whether the current tactic site should run the `linter.unusedSimpArgs` usage model.
@@ -933,16 +1069,22 @@ impl Context {
     }
 
     /// The pin's suggestion for `simp`/`simp_all` with `args`, and what the run must leave.
+    #[allow(clippy::type_complexity)]
     fn simp_suggestion(
         &mut self,
         goal: &ProofGoal,
         args: &[Syntax],
         simp_all: bool,
-    ) -> Result<(String, Expected), NatDefinitionElabError> {
-        let (simulation, expected, suffix) =
-            self.simulate_simp_with_suffix(goal, args, simp_all, false)?;
+        trace: Option<SimpTraceCollector>,
+    ) -> Result<(String, Expected, Vec<crate::source::trace::SimpTraceEvent>), NatDefinitionElabError>
+    {
+        let (simulation, expected, suffix, _) =
+            self.simulate_simp_inner(goal, args, simp_all, false, false, trace)?;
         let message = self.simulated_message(&simulation, goal, simp_all, &suffix)?;
-        Ok((message, expected))
+        let events = simulation
+            .trace
+            .map_or_else(Vec::new, |collector| collector.events);
+        Ok((message, expected, events))
     }
 
     #[allow(clippy::type_complexity)]
@@ -954,21 +1096,8 @@ impl Context {
         for_linter: bool,
     ) -> Result<(Simulation<'a>, Expected, Vec<SimpArgKey>), NatDefinitionElabError> {
         let (simulation, expected, _, keys) =
-            self.simulate_simp_inner(goal, args, simp_all, for_linter)?;
+            self.simulate_simp_inner(goal, args, simp_all, for_linter, false, None)?;
         Ok((simulation, expected, keys))
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn simulate_simp_with_suffix<'a>(
-        &mut self,
-        goal: &ProofGoal,
-        args: &'a [Syntax],
-        simp_all: bool,
-        for_linter: bool,
-    ) -> Result<(Simulation<'a>, Expected, String), NatDefinitionElabError> {
-        let (simulation, expected, suffix, _) =
-            self.simulate_simp_inner(goal, args, simp_all, for_linter)?;
-        Ok((simulation, expected, suffix))
     }
 
     #[allow(clippy::type_complexity)]
@@ -978,6 +1107,8 @@ impl Context {
         args: &'a [Syntax],
         simp_all: bool,
         for_linter: bool,
+        dsimp: bool,
+        trace: Option<SimpTraceCollector>,
     ) -> Result<(Simulation<'a>, Expected, String, Vec<SimpArgKey>), NatDefinitionElabError> {
         self.txn.lctx = goal.lctx.clone();
         let (config, discharger, only, arguments, location) = match args {
@@ -987,14 +1118,23 @@ impl Context {
             }
             _ => return Err(error(TacticError::MalformedScript)),
         };
-        let config = expect_node(
+        let config_node = expect_node(
             config,
             &parser_kind(&["Tactic", "optConfig"]),
             1,
             "simp configuration",
         )?;
-        if !expect_null_args(&config[0], "simp configuration items")?.is_empty() {
-            return refuse("a simp configuration");
+        if !expect_null_args(&config_node[0], "simp configuration items")?.is_empty() {
+            let parsed = self.simp_config(config, dsimp).map_err(|_| {
+                error(TacticError::SimpSuggestionUnsupported(
+                    "a simp configuration",
+                ))
+            })?;
+            let mut normalized = parsed;
+            normalized.fail_if_unchanged = true;
+            if normalized != SimpConfig::default() || trace.is_none() {
+                return refuse("a simp configuration");
+            }
         }
         if !expect_null_args(discharger, "simp discharger")?.is_empty() {
             return refuse("a discharger");
@@ -1039,7 +1179,7 @@ impl Context {
             },
         };
         let (mut simulation, statements, keys) =
-            self.simulated_rule_set(only, arguments, simp_all, for_linter)?;
+            self.simulated_rule_set(only, arguments, simp_all, for_linter, dsimp, trace)?;
         if simp_all {
             for local in goal.lctx.decls() {
                 self.tick()?;
@@ -1076,7 +1216,9 @@ impl Context {
         if simplify_target && !expected.closed {
             simulation.excluded = None;
             let simplified = self.simulated_run(&mut simulation, goal, &target, &statements)?;
-            if is_const(&simplified, "True") {
+            if (!dsimp && is_const(&simplified, "True"))
+                || (dsimp && self.dsimp_reflexivity(&simplified)?.is_some())
+            {
                 expected.closed = true;
             }
             expected.target = simplified;
@@ -1137,7 +1279,15 @@ impl Context {
         arguments: &'a Syntax,
         simp_all: bool,
         for_linter: bool,
+        dsimp: bool,
+        trace: Option<SimpTraceCollector>,
     ) -> Result<(Simulation<'a>, Vec<Expr>, Vec<SimpArgKey>), NatDefinitionElabError> {
+        let dsimp_tagged = if dsimp {
+            let env = self.txn.env.clone();
+            Some(scope::simp::defeq::read(&env, || self.tick())?)
+        } else {
+            None
+        };
         let mut simulation = Simulation {
             candidates: Vec::new(),
             zeta: Vec::new(),
@@ -1151,30 +1301,42 @@ impl Context {
             nesting: 0,
             contextual: simp_all,
             for_linter,
+            dsimp,
+            trace,
         };
         let mut statements = Vec::new();
         let mut keys = Vec::new();
         if only {
-            // `simpOnlyBuiltins` (`Simp.lean:512`), the first entries of the fresh set.
-            for (order, text) in ["eq_self", "iff_self"].into_iter().enumerate() {
-                let name = named(text);
-                if !self.txn.env.contains(&name) {
-                    return refuse("`simp only` without `eq_self` and `iff_self`");
-                }
-                simulation.candidates.push(Candidate {
-                    rule: SimpRule::Global(scope::simp::SimpEntry {
-                        declaration: name.clone(),
-                        proof: None,
+            if !dsimp {
+                // `simpOnlyBuiltins` (`Simp.lean:512`), the first entries of the fresh set.
+                for (order, text) in ["eq_self", "iff_self"].into_iter().enumerate() {
+                    let name = named(text);
+                    if !self.txn.env.contains(&name) {
+                        return refuse("`simp only` without `eq_self` and `iff_self`");
+                    }
+                    simulation.candidates.push(Candidate {
+                        rule: SimpRule::Global(scope::simp::SimpEntry {
+                            declaration: name.clone(),
+                            proof: None,
+                            priority: 1000,
+                            reverse: false,
+                            post: true,
+                            order,
+                        }),
+                        origin: Used::Decl {
+                            name: name.clone(),
+                            inv: false,
+                        },
+                        trace_origin: crate::source::trace::SimpTraceOrigin::Decl {
+                            name,
+                            post: true,
+                            inv: false,
+                        },
                         priority: 1000,
-                        reverse: false,
-                        post: true,
                         order,
-                    }),
-                    origin: Used::Decl { name, inv: false },
-                    priority: 1000,
-                    order,
-                    no_index: false,
-                });
+                        no_index: false,
+                    });
+                }
             }
         } else {
             let mut rules = scope::simp::read(&self.txn.env)
@@ -1201,9 +1363,20 @@ impl Context {
                     simulation.unfold.push(entry.declaration.clone());
                     continue;
                 }
+                if let Some(tagged) = &dsimp_tagged {
+                    let proof_name = entry.proof.as_ref().unwrap_or(&entry.declaration);
+                    if !tagged.contains(proof_name) {
+                        continue;
+                    }
+                }
                 simulation.candidates.push(Candidate {
                     origin: Used::Decl {
                         name: entry.declaration.clone(),
+                        inv: entry.reverse,
+                    },
+                    trace_origin: crate::source::trace::SimpTraceOrigin::Decl {
+                        name: entry.declaration.clone(),
+                        post: entry.post,
                         inv: entry.reverse,
                     },
                     priority: entry.priority,
@@ -1277,6 +1450,9 @@ impl Context {
                 if !self.simulated_proposition(&local.type_)? {
                     return refuse("a local that is not a proposition");
                 }
+                if dsimp {
+                    return refuse("a local hypothesis in `dsimp`");
+                }
                 let text = match printable(val) {
                     Some(text) => text,
                     None if for_linter => val.to_display_string(),
@@ -1292,6 +1468,10 @@ impl Context {
                         global: None,
                     }),
                     origin: Used::Stx(label.clone()),
+                    trace_origin: crate::source::trace::SimpTraceOrigin::Local {
+                        id: local.id.clone(),
+                        inv: reverse,
+                    },
                     priority: 1000,
                     order,
                     no_index: true,
@@ -1320,6 +1500,11 @@ impl Context {
             };
             match self.txn.env.find(&name).cloned() {
                 Some(ConstantInfo::Thm(theorem)) => {
+                    if let Some(tagged) = &dsimp_tagged
+                        && !tagged.contains(&name)
+                    {
+                        return refuse("a non-defeq theorem in `dsimp`");
+                    }
                     statements.push(theorem.base.type_.clone());
                     simulation
                         .candidates
@@ -1337,6 +1522,11 @@ impl Context {
                             name: name.clone(),
                             inv: reverse,
                         },
+                        trace_origin: crate::source::trace::SimpTraceOrigin::Decl {
+                            name: name.clone(),
+                            post: true,
+                            inv: reverse,
+                        },
                         priority: 1000,
                         order,
                         no_index: false,
@@ -1344,7 +1534,7 @@ impl Context {
                     keys.push(SimpArgKey::Decl { name, inv: reverse });
                 }
                 Some(ConstantInfo::Axiom(axiom))
-                    if for_linter && self.simulated_proposition(&axiom.base.type_)? =>
+                    if !dsimp && for_linter && self.simulated_proposition(&axiom.base.type_)? =>
                 {
                     statements.push(axiom.base.type_.clone());
                     simulation
@@ -1361,6 +1551,40 @@ impl Context {
                             name: name.clone(),
                             inv: reverse,
                         },
+                        trace_origin: crate::source::trace::SimpTraceOrigin::Decl {
+                            name: name.clone(),
+                            post: true,
+                            inv: reverse,
+                        },
+                        priority: 1000,
+                        order,
+                        no_index: false,
+                    });
+                    keys.push(SimpArgKey::Decl { name, inv: reverse });
+                }
+                Some(ConstantInfo::Ctor(ctor))
+                    if !dsimp && for_linter && self.simulated_proposition(&ctor.base.type_)? =>
+                {
+                    statements.push(ctor.base.type_.clone());
+                    simulation
+                        .candidates
+                        .retain(|c| !matches!(&c.origin, Used::Decl { name: n, .. } if *n == name));
+                    simulation.candidates.push(Candidate {
+                        rule: SimpRule::Explicit(RewriteRule {
+                            syntax: term,
+                            reverse,
+                            post: true,
+                            global: Some(name.clone()),
+                        }),
+                        origin: Used::Decl {
+                            name: name.clone(),
+                            inv: reverse,
+                        },
+                        trace_origin: crate::source::trace::SimpTraceOrigin::Decl {
+                            name: name.clone(),
+                            post: true,
+                            inv: reverse,
+                        },
                         priority: 1000,
                         order,
                         no_index: false,
@@ -1368,7 +1592,7 @@ impl Context {
                     keys.push(SimpArgKey::Decl { name, inv: reverse });
                 }
                 Some(ConstantInfo::Defn(defn))
-                    if for_linter && self.simulated_proposition(&defn.base.type_)? =>
+                    if !dsimp && for_linter && self.simulated_proposition(&defn.base.type_)? =>
                 {
                     statements.push(defn.base.type_.clone());
                     simulation
@@ -1383,6 +1607,11 @@ impl Context {
                         }),
                         origin: Used::Decl {
                             name: name.clone(),
+                            inv: reverse,
+                        },
+                        trace_origin: crate::source::trace::SimpTraceOrigin::Decl {
+                            name: name.clone(),
+                            post: true,
                             inv: reverse,
                         },
                         priority: 1000,
@@ -1439,6 +1668,10 @@ impl Context {
                 simulation.candidates.push(Candidate {
                     rule: SimpRule::Local(local.id.clone()),
                     origin: Used::Fvar(local.id.clone()),
+                    trace_origin: crate::source::trace::SimpTraceOrigin::Local {
+                        id: local.id.clone(),
+                        inv: false,
+                    },
                     priority: 1000,
                     order: base + rows.len() + index,
                     no_index: true,
@@ -1647,19 +1880,37 @@ impl Context {
         if expr.has_expr_mvar() || expr.has_level_mvar() || expr.has_loose_bvars() {
             return refuse("an open term");
         }
-        self.simulated_pre(simulation, expr)?;
+        if let Some(next) = self.simulated_pre(simulation, expr)? {
+            let result = self.simulated_simp(simulation, &next)?;
+            simulation.cache.insert(expr.clone(), result.clone());
+            return Ok(result);
+        }
         if let Some(next) = self.simulated_reduce_step(simulation, expr)? {
             let result = self.simulated_simp(simulation, &next)?;
             simulation.cache.insert(expr.clone(), result.clone());
             return Ok(result);
         }
         let stepped = self.simulated_step(simulation, expr)?;
-        let (result, done) = match self.simulated_rewrite(simulation, &stepped)? {
+        let (result, done) = match self.simulated_rewrite_phase(simulation, &stepped, true)? {
             Some(next) => (next, false),
-            None => match self.simulated_post_procedures(simulation, &stepped)? {
-                Some(next) => (next, true),
-                None => (stepped, false),
-            },
+            None => {
+                if simulation.dsimp {
+                    let (head, args) = spine(&stepped);
+                    if let Some(name) = head_name(head)
+                        && (in_list(name, SIMPROC_HEADS)
+                            || (*name == named("Inhabited.default")
+                                && args.first().is_some_and(|ty| is_const(ty, "Char"))))
+                    {
+                        return refuse("a head with a simplification procedure");
+                    }
+                    (stepped, false)
+                } else {
+                    match self.simulated_post_procedures(simulation, &stepped)? {
+                        Some(next) => (next, true),
+                        None => (stepped, false),
+                    }
+                }
+            }
         };
         let result = if !done && result != *expr {
             self.simulated_simp(simulation, &result)?
@@ -1670,47 +1921,46 @@ impl Context {
         Ok(result)
     }
 
-    /// Pre theorems are outside the suggestion model. Refuse only at nodes
-    /// their keys admit, so an unrelated imported pre rule does not disable
-    /// suggestions throughout the environment.
+    /// Pre-order phase (`preDefault`): applies pre-order theorems (`@[simp ↓]`, e.g.
+    /// `binderNameHint.eq_1`) when tracing or linting, refuses unmodeled `PRE_HEADS` and
+    /// eliminators, and keeps `simp?` conservative on pre-order rules.
     fn simulated_pre(
         &mut self,
-        simulation: &Simulation<'_>,
+        simulation: &mut Simulation<'_>,
         expr: &Expr,
-    ) -> Result<(), NatDefinitionElabError> {
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
         if simulation
             .candidates
             .iter()
             .any(|candidate| !candidate.rule.post())
         {
-            let index = self.simp_root_index(expr)?;
-            let pre_positions: Vec<usize> = simulation
-                .candidates
-                .iter()
-                .enumerate()
-                .filter(|(_, candidate)| {
-                    !candidate.rule.post()
-                        && self.simp_rule_admitted(
-                            &candidate.rule,
-                            index.as_ref(),
-                            SimpKeySide::Rewrite,
-                        )
-                })
-                .map(|(i, _)| i)
-                .collect();
-            for position in pre_positions {
-                if index.is_some()
-                    || !simulation.for_linter
-                    || self
-                        .simulated_match(&simulation.candidates[position], expr)?
-                        .is_some()
-                {
+            if simulation.for_linter || simulation.trace.is_some() {
+                if let Some(next) = self.simulated_rewrite_phase(simulation, expr, false)? {
+                    return Ok(Some(next));
+                }
+            } else {
+                let index = self.simp_root_index(expr)?;
+                let pre_positions: Vec<usize> = simulation
+                    .candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, candidate)| {
+                        !candidate.rule.post()
+                            && self.simp_rule_admitted(
+                                &candidate.rule,
+                                index.as_ref(),
+                                SimpKeySide::Rewrite,
+                            )
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if !pre_positions.is_empty() {
                     return refuse("a pre-order theorem at this node");
                 }
             }
         }
         let Some(name) = head_name(expr) else {
-            return Ok(());
+            return Ok(None);
         };
         if in_list(name, PRE_HEADS) {
             return refuse("`ite`, `dite` or another head of a pre simplification procedure");
@@ -1718,7 +1968,7 @@ impl Context {
         if self.simulated_eliminator(name) {
             return refuse("a match or recursor application");
         }
-        Ok(())
+        Ok(None)
     }
 
     /// `reduceStep` (`Main.lean:213-245`): only literal folding and unfolding by name are
@@ -1826,6 +2076,17 @@ impl Context {
                 }
                 for arg in rest {
                     value = Expr::app(value, arg.clone());
+                }
+                if let Some(trace) = simulation.trace.as_mut()
+                    && trace.rewrite
+                {
+                    trace
+                        .events
+                        .push(crate::source::trace::SimpTraceEvent::Unfold {
+                            constant: name.clone(),
+                            lhs: expr.clone(),
+                            rhs: value.clone(),
+                        });
                 }
                 simulation.record(Used::Decl {
                     name: name.clone(),
@@ -2167,10 +2428,15 @@ impl Context {
     /// `rewritePost` (`rewrite?`): the candidates that unify at `expr` and whose premises
     /// discharge, the first by priority and discrimination-tree order; it records the
     /// premises' rules, then itself.
-    fn simulated_rewrite(
+    /// `rewritePre`/`rewritePost` (`rewrite?`): the candidates matching `post` that unify at
+    /// `expr` and whose premises discharge, in priority and discrimination-tree order. When
+    /// tracing is active, tries matching candidates in exact pin trial order so rejected
+    /// permutation rules and failed discharges emit faithful trace events.
+    fn simulated_rewrite_phase(
         &mut self,
         simulation: &mut Simulation<'_>,
         expr: &Expr,
+        post: bool,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
         // A let variable heads the pin's `.fvar` key: `zetaDelta := false` leaves one outside the
         // call's set alone, and one in it was already unfolded (`reduceFVar`). So only a rule
@@ -2190,6 +2456,9 @@ impl Context {
             }
             _ => self.simp_root_index(expr)?,
         };
+        if simulation.trace.is_some() {
+            return self.simulated_rewrite_traced(simulation, expr, post, index.as_ref());
+        }
         let saved = simulation.used.clone();
         // (candidate, result, `UsedSimps` after its discharge)
         let mut found: Vec<(usize, Expr, Vec<Used>)> = Vec::new();
@@ -2198,7 +2467,7 @@ impl Context {
             // default set is thousands of rules at every node.
             let skipped = {
                 let candidate = &simulation.candidates[position];
-                !candidate.rule.post()
+                candidate.rule.post() != post
                     || matches!((&candidate.rule, &simulation.excluded),
                     (SimpRule::Local(id), Some(excluded)) if id == excluded)
                     || !self.simp_rule_admitted(
@@ -2247,9 +2516,12 @@ impl Context {
                     continue;
                 }
             }
+            if simulation.dsimp && !premises.is_empty() {
+                return refuse("a conditional rule in `dsimp`");
+            }
             let mut discharged = true;
             for premise in &premises {
-                if !self.simulated_discharge(simulation, premise)? {
+                if !self.simulated_discharge(simulation, &candidate.trace_origin, premise)? {
                     discharged = false;
                     break;
                 }
@@ -2281,6 +2553,133 @@ impl Context {
         let origin = simulation.candidates[position].origin.clone();
         simulation.record(self.simulated_equation_origin(origin));
         Ok(Some(result))
+    }
+
+    fn simulated_rewrite_traced(
+        &mut self,
+        simulation: &mut Simulation<'_>,
+        expr: &Expr,
+        post: bool,
+        index: Option<&SimpTargetIndex>,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        use std::cmp::Reverse;
+        use std::collections::BTreeMap;
+
+        let mut by_priority: BTreeMap<Reverse<u32>, Vec<usize>> = BTreeMap::new();
+        for position in 0..simulation.candidates.len() {
+            let candidate = &simulation.candidates[position];
+            if candidate.rule.post() != post
+                || matches!((&candidate.rule, &simulation.excluded),
+                (SimpRule::Local(id), Some(excluded)) if id == excluded)
+                || !self.simp_rule_admitted(&candidate.rule, index, SimpKeySide::Rewrite)
+            {
+                continue;
+            }
+            by_priority
+                .entry(Reverse(candidate.priority))
+                .or_default()
+                .push(position);
+        }
+
+        for (_, positions) in by_priority {
+            let mut matched: Vec<(usize, Expr, Vec<Expr>, bool, Expr)> = Vec::new();
+            for position in positions {
+                self.tick()?;
+                let candidate = simulation.candidates[position].clone();
+                let Some((result, premises, perm, pattern)) =
+                    self.simulated_match(&candidate, expr)?
+                else {
+                    continue;
+                };
+                if result == *expr {
+                    if !premises.is_empty() {
+                        return refuse("a conditional rule that changes nothing");
+                    }
+                    continue;
+                }
+                matched.push((position, result, premises, perm, pattern));
+            }
+            if matched.is_empty() {
+                continue;
+            }
+            // Insertion-sort matches within this priority bucket into exact pin trial order.
+            for i in 1..matched.len() {
+                let mut j = i;
+                while j > 0 {
+                    let earlier =
+                        self.simulated_precedes(simulation, matched[j].0, matched[j - 1].0, expr)?;
+                    if earlier {
+                        matched.swap(j, j - 1);
+                        j -= 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            for (position, result, premises, perm, pattern) in matched {
+                let candidate = simulation.candidates[position].clone();
+                for id in simulation.zeta.clone() {
+                    if mentions(&pattern, &id) {
+                        if mentions(expr, &id) {
+                            return refuse("a named let variable on both sides of a match");
+                        }
+                        if !simulation.tracked.contains(&id) {
+                            simulation.tracked.push(id);
+                        }
+                    }
+                }
+                if perm {
+                    if !premises.is_empty() {
+                        return refuse("a conditional permutation rule");
+                    }
+                    if !self.simp_ac_lt(&result, expr)? {
+                        if let Some(trace) = simulation.trace.as_mut()
+                            && trace.rewrite
+                        {
+                            trace
+                                .events
+                                .push(crate::source::trace::SimpTraceEvent::PermRejected {
+                                    origin: candidate.trace_origin.clone(),
+                                    priority: candidate.priority,
+                                    lhs: expr.clone(),
+                                    rhs: result,
+                                });
+                        }
+                        continue;
+                    }
+                }
+                if simulation.dsimp && !premises.is_empty() {
+                    return refuse("a conditional rule in `dsimp`");
+                }
+                let saved_used = simulation.used.clone();
+                let mut discharged = true;
+                for premise in &premises {
+                    if !self.simulated_discharge(simulation, &candidate.trace_origin, premise)? {
+                        discharged = false;
+                        break;
+                    }
+                }
+                if discharged {
+                    if let Some(trace) = simulation.trace.as_mut()
+                        && trace.rewrite
+                    {
+                        trace
+                            .events
+                            .push(crate::source::trace::SimpTraceEvent::Rewrite {
+                                origin: candidate.trace_origin,
+                                priority: candidate.priority,
+                                perm,
+                                lhs: expr.clone(),
+                                rhs: result.clone(),
+                            });
+                    }
+                    simulation.record(self.simulated_equation_origin(candidate.origin));
+                    return Ok(Some(result));
+                }
+                simulation.used = saved_used;
+            }
+        }
+        Ok(None)
     }
 
     /// `recordSimpTheorem`: an equation theorem `f.eq_n` records `f`.
@@ -2596,14 +2995,28 @@ impl Context {
     fn simulated_discharge(
         &mut self,
         simulation: &mut Simulation<'_>,
+        origin: &crate::source::trace::SimpTraceOrigin,
         premise: &Expr,
     ) -> Result<bool, NatDefinitionElabError> {
         if simulation.depth >= MAX_DISCHARGE_DEPTH {
+            if let Some(trace) = simulation.trace.as_mut()
+                && trace.discharge
+            {
+                trace
+                    .events
+                    .push(crate::source::trace::SimpTraceEvent::Discharge {
+                        origin: origin.clone(),
+                        goal: premise.clone(),
+                        outcome: crate::source::trace::SimpDischargeOutcome::MaxDepth,
+                        children: Vec::new(),
+                    });
+            }
             return Ok(false);
         }
+        let cleaned = cleanup_annotations(premise);
         // `isEqnThmHypothesis`: `∀ …, s = t → … → False`.
-        if let ExprNode::ForallE { .. } = premise.node() {
-            let mut body = premise;
+        if let ExprNode::ForallE { .. } = cleaned.node() {
+            let mut body = &cleaned;
             while let ExprNode::ForallE { body: next, .. } = body.node() {
                 body = next;
             }
@@ -2611,24 +3024,55 @@ impl Context {
                 return refuse("an equation-theorem hypothesis");
             }
         }
+        let outer_events = simulation
+            .trace
+            .as_mut()
+            .map(|trace| std::mem::take(&mut trace.events));
         let used = simulation.used.clone();
         let cache = simulation.cache.clone();
         simulation.depth += 1;
-        let result = self.simulated_simp(simulation, premise);
+        let result = self.simulated_simp(simulation, &cleaned);
         simulation.depth -= 1;
         simulation.cache = cache;
+        let child_events = simulation
+            .trace
+            .as_mut()
+            .map(|trace| std::mem::take(&mut trace.events));
+        if let (Some(trace), Some(outer)) = (simulation.trace.as_mut(), outer_events) {
+            trace.events = outer;
+        }
         let result = result?;
-        if is_const(&result, "True") {
-            return Ok(true);
+        let proved = if is_const(&result, "True") {
+            true
+        } else {
+            if equality_target(&result).is_some_and(|(_, _, left, right)| {
+                matches!(spine(&left).0.node(), ExprNode::MVar { .. })
+                    || matches!(spine(&right).0.node(), ExprNode::MVar { .. })
+            }) {
+                return refuse("a premise `dischargeRfl` would close");
+            }
+            simulation.used = used;
+            false
+        };
+        if let (Some(trace), Some(children)) = (simulation.trace.as_mut(), child_events) {
+            if trace.discharge {
+                trace
+                    .events
+                    .push(crate::source::trace::SimpTraceEvent::Discharge {
+                        origin: origin.clone(),
+                        goal: premise.clone(),
+                        outcome: if proved {
+                            crate::source::trace::SimpDischargeOutcome::Proved
+                        } else {
+                            crate::source::trace::SimpDischargeOutcome::NotProved
+                        },
+                        children,
+                    });
+            } else if trace.rewrite {
+                trace.events.extend(children);
+            }
         }
-        if equality_target(&result).is_some_and(|(_, _, left, right)| {
-            matches!(spine(&left).0.node(), ExprNode::MVar { .. })
-                || matches!(spine(&right).0.node(), ExprNode::MVar { .. })
-        }) {
-            return refuse("a premise `dischargeRfl` would close");
-        }
-        simulation.used = used;
-        Ok(false)
+        Ok(proved)
     }
 
     /// The default post simplification procedures (`userPostSimprocs`): the `Nat` literal
@@ -2646,6 +3090,11 @@ impl Context {
         let text = name.to_display_string();
         let stop = |reason| refuse::<Option<Expr>>(reason);
         if in_list(name, SIMPROC_HEADS) {
+            return stop("a head with a simplification procedure");
+        }
+        // `Char.reduceDefault` (`Lean/Meta/Tactic/Simp/BuiltinSimprocs/Char.lean:79`) fires
+        // only for `(default : Char)`.
+        if text == "Inhabited.default" && args.first().is_some_and(|ty| is_const(ty, "Char")) {
             return stop("a head with a simplification procedure");
         }
         // `Nat` relations between numerals: `Nat.reduceEqDiff`, `Nat.reduceLeDiff`,

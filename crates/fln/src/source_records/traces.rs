@@ -112,6 +112,7 @@ pub(crate) fn append(
             is_goal_state: matches!(
                 trace.content,
                 fln_elab::source::trace::TraceContent::Goals(_)
+                    | fln_elab::source::trace::TraceContent::SimpTrace(_)
             ),
             is_info: matches!(
                 trace.content,

@@ -237,6 +237,7 @@ pub fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8) {
             SourceInferenceError::Tactic(
                 fln_elab::source::TacticError::SimprocUnsupported(_)
                 | fln_elab::source::TacticError::SimpSetUnsupported(_)
+                | fln_elab::source::TacticError::SimpTraceUnsupported(_)
                 | fln_elab::source::TacticError::ClearNamedPatternEquality,
             ) => ("capability", false, 5),
             SourceInferenceError::Tactic(fln_elab::source::TacticError::AuxLemmaUnsupported(_)) => {

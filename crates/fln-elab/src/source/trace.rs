@@ -45,6 +45,74 @@ pub struct TraceGoal {
     pub auxiliary_locals: HashSet<FVarId>,
 }
 
+/// Origin of a traced `simp` rule (`Lean/Meta/Tactic/Simp/SimpTheorems.lean:258-268`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimpTraceOrigin {
+    Decl { name: Name, post: bool, inv: bool },
+    Local { id: FVarId, inv: bool },
+}
+
+/// Outcome of `discharge?'` (`Lean/Meta/Tactic/Simp/Rewrite.lean:21-26`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimpDischargeOutcome {
+    Proved,
+    NotProved,
+    MaxDepth,
+}
+
+/// One structured `Meta.Tactic.simp.{rewrite,discharge}` trace tree node.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SimpTraceEvent {
+    /// `[Meta.Tactic.simp.rewrite] <ppSimpTheorem>:<indentExpr lhs>\n==><indentExpr rhs>`
+    Rewrite {
+        origin: SimpTraceOrigin,
+        priority: u32,
+        perm: bool,
+        lhs: Expr,
+        rhs: Expr,
+    },
+    /// `[Meta.Tactic.simp.rewrite] <ppSimpTheorem>, perm rejected <lhs> ==> <rhs>`
+    PermRejected {
+        origin: SimpTraceOrigin,
+        priority: u32,
+        lhs: Expr,
+        rhs: Expr,
+    },
+    /// `[Meta.Tactic.simp.rewrite] unfold <const>, <lhs> ==> <rhs>`
+    Unfold {
+        constant: Name,
+        lhs: Expr,
+        rhs: Expr,
+    },
+    /// `[Meta.Tactic.simp.discharge] ✅️ <ppOrigin> discharge <✅️|❌️[ max depth]><indentExpr goal>`
+    /// with nested child traces indented beneath it.
+    Discharge {
+        origin: SimpTraceOrigin,
+        goal: Expr,
+        outcome: SimpDischargeOutcome,
+        children: Vec<SimpTraceEvent>,
+    },
+}
+
+/// Structured trace events emitted by a single `simp`/`simp_all`/`dsimp` call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimpTraceBlock {
+    pub locals: LocalContext,
+    pub events: Vec<SimpTraceEvent>,
+}
+
+fn simp_trace_event_count(events: &[SimpTraceEvent]) -> usize {
+    let mut count = 0usize;
+    let mut stack: Vec<&SimpTraceEvent> = events.iter().collect();
+    while let Some(event) = stack.pop() {
+        count = count.saturating_add(1);
+        if let SimpTraceEvent::Discharge { children, .. } = event {
+            stack.extend(children.iter());
+        }
+    }
+    count
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TraceContent {
     Goals(Vec<TraceGoal>),
@@ -54,6 +122,8 @@ pub enum TraceContent {
     /// (`Core.SavedState.restore` restores the message log, `Term.SavedState.restore` keeps
     /// only the trace state), and the pin logs it before the command's traces.
     Info(String),
+    /// Structured `Meta.Tactic.simp.{rewrite,discharge}` trace tree emitted by one simp call.
+    SimpTrace(SimpTraceBlock),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -180,6 +250,13 @@ impl TraceLog {
                 (goals.iter().map(|g| g.locals.len() + 1).sum::<usize>(), 0)
             }
             TraceContent::Message(message) | TraceContent::Info(message) => (0, message.len()),
+            TraceContent::SimpTrace(block) => (
+                block
+                    .locals
+                    .len()
+                    .saturating_add(simp_trace_event_count(&block.events)),
+                0,
+            ),
         };
         if log.events.len() >= MAX_EVENTS
             || incoming.saturating_add(log.units) > 65_536
@@ -616,6 +693,109 @@ impl Context {
             scope,
         })
     }
+
+    /// Record structured `Meta.Tactic.simp.{rewrite,discharge}` traces from one simp call.
+    /// Empty blocks emit nothing; non-empty blocks fail closed if no trace channel is attached.
+    pub(super) fn record_simp_trace(
+        &mut self,
+        at: usize,
+        mut block: SimpTraceBlock,
+    ) -> Result<(), NatDefinitionElabError> {
+        if block.events.is_empty() {
+            return Ok(());
+        }
+        if self.trace_local_function_replay && self.traces.enabled() {
+            return Ok(());
+        }
+        let mut locals = LocalContext::new();
+        for local in block.locals.decls() {
+            self.tick()?;
+            if self.is_matrix_hypothesis(local) {
+                continue;
+            }
+            let user_name = self
+                .trace_local_names
+                .get(&local.id)
+                .unwrap_or(&local.user_name)
+                .clone();
+            let type_ = self.instantiate(&local.type_)?;
+            if let Some(value) = &local.value {
+                let value = self.instantiate(value)?;
+                locals.add_let(local.id.clone(), user_name, type_, value);
+            } else {
+                locals.add_param(local.id.clone(), user_name, type_, local.binder_info);
+            }
+        }
+        block.locals = locals;
+        let mut scope = self.source_scope.clone();
+        scope.options = self.txn.options.clone();
+        self.traces.append(SourceTrace {
+            at,
+            content: TraceContent::SimpTrace(block),
+            scope,
+        })
+    }
+}
+
+/// Whether `options` currently enables any supported `trace.Meta.Tactic.simp.*` class.
+pub fn options_enable_simp_trace(options: &fln_core::options::KVMap) -> bool {
+    options.get_bool(
+        &Name::from_components(["trace", "Meta", "Tactic", "simp", "rewrite"]),
+        false,
+    ) || options.get_bool(
+        &Name::from_components(["trace", "Meta", "Tactic", "simp", "discharge"]),
+        false,
+    )
+}
+
+fn syntax_enables_simp_trace(syntax: &Syntax) -> bool {
+    let rewrite = Name::from_components(["trace", "Meta", "Tactic", "simp", "rewrite"]);
+    let discharge = Name::from_components(["trace", "Meta", "Tactic", "simp", "discharge"]);
+    let mut pending = vec![syntax];
+    while let Some(node) = pending.pop() {
+        if let Syntax::Node { kind, args, .. } = node {
+            if (kind == &parser_kind(&["Tactic", "set_option"])
+                || kind == &parser_kind(&["Term", "set_option"]))
+                && let [
+                    _,
+                    Syntax::Ident { val: name, .. },
+                    _,
+                    Syntax::Atom { val, .. },
+                    _,
+                    _,
+                ] = args.as_slice()
+                && val == "true"
+                && (*name == rewrite || *name == discharge)
+            {
+                return true;
+            }
+            pending.extend(args);
+        }
+    }
+    false
+}
+
+fn contains_tactic_block(syntax: &Syntax) -> bool {
+    let mut pending = vec![syntax];
+    while let Some(node) = pending.pop() {
+        if let Syntax::Node { kind, args, .. } = node {
+            if kind == &parser_kind(&["Term", "byTactic"]) {
+                return true;
+            }
+            pending.extend(args);
+        }
+    }
+    false
+}
+
+/// Whether `syntax` under `options` may emit an observable raw trace and therefore needs
+/// the observed elaboration route (`fln-trace-options-cz38`).
+pub fn may_emit_trace(syntax: &Syntax, options: &fln_core::options::KVMap) -> bool {
+    if contains_trace(syntax) {
+        return true;
+    }
+    (options_enable_simp_trace(options) || syntax_enables_simp_trace(syntax))
+        && contains_tactic_block(syntax)
 }
 
 /// A caller with no output channel must refuse, not lose an observable trace.

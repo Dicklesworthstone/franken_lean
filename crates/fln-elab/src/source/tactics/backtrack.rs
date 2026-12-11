@@ -161,6 +161,7 @@ pub(in crate::source) fn recoverable(problem: &NatDefinitionElabError) -> bool {
                     | TacticError::ArithmeticUnsupported
                     | TacticError::ArithmeticInvalidCertificate
                     | TacticError::SimpSuggestionUnsupported(_)
+                    | TacticError::SimpTraceUnsupported(_)
                     | TacticError::SimpSetUnsupported(_)
                     | TacticError::SimprocUnsupported(_)
             )

@@ -262,6 +262,9 @@ pub enum TacticError {
     /// order the pin's simplifier visits terms and selects rules, which is modeled here only
     /// for the named fragment. Never caught by `first`/`try`: the pin's tactic succeeds.
     SimpSuggestionUnsupported(&'static str),
+    /// `trace.Meta.Tactic.simp.*` on a simplification outside the exact fragment this engine
+    /// reproduces. Never caught by `first`/`try`: reported as a typed capability boundary (exit 5).
+    SimpTraceUnsupported(&'static str),
     /// A named simp set requires an execution phase this engine does not yet
     /// reproduce. Never caught by `first`/`try`: the pin may succeed there.
     SimpSetUnsupported(&'static str),
@@ -277,6 +280,10 @@ impl std::fmt::Display for TacticError {
             Self::SimpSuggestionUnsupported(reason) => write!(
                 f,
                 "simp suggestion outside the fragment this engine reproduces: {reason}"
+            ),
+            Self::SimpTraceUnsupported(reason) => write!(
+                f,
+                "simp trace outside the fragment this engine reproduces: {reason}"
             ),
             Self::SimpSetUnsupported(reason) => write!(
                 f,
@@ -2094,47 +2101,216 @@ impl Context {
         {
             if kind == &parser_kind(&["Tactic", "simpAllAutoUnfold"]) {
                 self.require_declared_tactic(&["Lean", "Parser", "Tactic", "simpAllAutoUnfold"])?;
+                if self.simp_trace_enabled() {
+                    return Err(error(TacticError::SimpTraceUnsupported(
+                        "`simp_all!` with `trace.Meta.Tactic.simp.*`",
+                    )));
+                }
             }
-            let lint_initial = (kind == &parser_kind(&["Tactic", "simpAll"])
-                && self.should_lint_unused_simp_args(instruction, args))
-            .then(|| (self.rewrite_trial(), proof.work.len(), goal.clone()));
-            self.simplify_all_proof_goal(proof, goal, args)?;
-            if let Some((initial, before, original_goal)) = lint_initial {
-                self.record_unused_simp_args(
-                    initial,
-                    &original_goal,
-                    &proof.work[before..],
-                    instruction,
-                    args,
-                    true,
-                );
+            let trace_enabled =
+                kind == &parser_kind(&["Tactic", "simpAll"]) && self.simp_trace_enabled();
+            let lint_enabled = kind == &parser_kind(&["Tactic", "simpAll"])
+                && self.should_lint_unused_simp_args(instruction, args);
+            let snapshot = (trace_enabled || lint_enabled)
+                .then(|| (self.rewrite_trial(), proof.work.len(), goal.clone()));
+            let result = self.simplify_all_proof_goal(proof, goal, args);
+            match result {
+                Ok(()) => {
+                    if let Some((initial, before, original_goal)) = snapshot {
+                        if trace_enabled {
+                            let lint_initial = lint_enabled.then(|| initial.clone());
+                            self.record_simp_trace_for_call(
+                                initial,
+                                &original_goal,
+                                &proof.work[before..],
+                                instruction,
+                                args,
+                                true,
+                                false,
+                                false,
+                            )?;
+                            if let Some(lint_initial) = lint_initial {
+                                self.record_unused_simp_args(
+                                    lint_initial,
+                                    &original_goal,
+                                    &proof.work[before..],
+                                    instruction,
+                                    args,
+                                    true,
+                                );
+                            }
+                        } else if lint_enabled {
+                            self.record_unused_simp_args(
+                                initial,
+                                &original_goal,
+                                &proof.work[before..],
+                                instruction,
+                                args,
+                                true,
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    if trace_enabled
+                        && let Some((initial, before, original_goal)) = snapshot
+                        && matches!(
+                            &err,
+                            NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                                TacticError::SimplificationNoProgress
+                                    | TacticError::DefinitionalSimplificationNoProgress
+                            ))
+                        )
+                    {
+                        self.record_simp_trace_for_call(
+                            initial,
+                            &original_goal,
+                            &proof.work[before..],
+                            instruction,
+                            args,
+                            true,
+                            false,
+                            true,
+                        )?;
+                    }
+                    return Err(err);
+                }
             }
         } else if kind == &parser_kind(&["Tactic", "dsimp"])
             || kind == &parser_kind(&["Tactic", "dsimpAutoUnfold"])
         {
             if kind == &parser_kind(&["Tactic", "dsimpAutoUnfold"]) {
                 self.require_declared_tactic(&["Lean", "Parser", "Tactic", "dsimpAutoUnfold"])?;
+                if self.simp_trace_enabled() {
+                    return Err(error(TacticError::SimpTraceUnsupported(
+                        "`dsimp!` with `trace.Meta.Tactic.simp.*`",
+                    )));
+                }
             }
-            self.dsimplify_proof_goal(proof, goal, args)?;
+            let trace_enabled =
+                kind == &parser_kind(&["Tactic", "dsimp"]) && self.simp_trace_enabled();
+            let snapshot =
+                trace_enabled.then(|| (self.rewrite_trial(), proof.work.len(), goal.clone()));
+            let result = self.dsimplify_proof_goal(proof, goal, args);
+            match result {
+                Ok(()) => {
+                    if let Some((initial, before, original_goal)) = snapshot {
+                        self.record_simp_trace_for_call(
+                            initial,
+                            &original_goal,
+                            &proof.work[before..],
+                            instruction,
+                            args,
+                            false,
+                            true,
+                            false,
+                        )?;
+                    }
+                }
+                Err(err) => {
+                    if trace_enabled
+                        && let Some((initial, before, original_goal)) = snapshot
+                        && matches!(
+                            &err,
+                            NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                                TacticError::SimplificationNoProgress
+                                    | TacticError::DefinitionalSimplificationNoProgress
+                            ))
+                        )
+                    {
+                        self.record_simp_trace_for_call(
+                            initial,
+                            &original_goal,
+                            &proof.work[before..],
+                            instruction,
+                            args,
+                            false,
+                            true,
+                            true,
+                        )?;
+                    }
+                    return Err(err);
+                }
+            }
         } else if kind == &parser_kind(&["Tactic", "simp"])
             || kind == &parser_kind(&["Tactic", "simpAutoUnfold"])
         {
             if kind == &parser_kind(&["Tactic", "simpAutoUnfold"]) {
                 self.require_declared_tactic(&["Lean", "Parser", "Tactic", "simpAutoUnfold"])?;
+                if self.simp_trace_enabled() {
+                    return Err(error(TacticError::SimpTraceUnsupported(
+                        "`simp!` with `trace.Meta.Tactic.simp.*`",
+                    )));
+                }
             }
-            let lint_initial = (kind == &parser_kind(&["Tactic", "simp"])
-                && self.should_lint_unused_simp_args(instruction, args))
-            .then(|| (self.rewrite_trial(), proof.work.len(), goal.clone()));
-            self.simplify_proof_goal(proof, goal, args)?;
-            if let Some((initial, before, original_goal)) = lint_initial {
-                self.record_unused_simp_args(
-                    initial,
-                    &original_goal,
-                    &proof.work[before..],
-                    instruction,
-                    args,
-                    false,
-                );
+            let trace_enabled =
+                kind == &parser_kind(&["Tactic", "simp"]) && self.simp_trace_enabled();
+            let lint_enabled = kind == &parser_kind(&["Tactic", "simp"])
+                && self.should_lint_unused_simp_args(instruction, args);
+            let snapshot = (trace_enabled || lint_enabled)
+                .then(|| (self.rewrite_trial(), proof.work.len(), goal.clone()));
+            let result = self.simplify_proof_goal(proof, goal, args);
+            match result {
+                Ok(()) => {
+                    if let Some((initial, before, original_goal)) = snapshot {
+                        if trace_enabled {
+                            let lint_initial = lint_enabled.then(|| initial.clone());
+                            self.record_simp_trace_for_call(
+                                initial,
+                                &original_goal,
+                                &proof.work[before..],
+                                instruction,
+                                args,
+                                false,
+                                false,
+                                false,
+                            )?;
+                            if let Some(lint_initial) = lint_initial {
+                                self.record_unused_simp_args(
+                                    lint_initial,
+                                    &original_goal,
+                                    &proof.work[before..],
+                                    instruction,
+                                    args,
+                                    false,
+                                );
+                            }
+                        } else if lint_enabled {
+                            self.record_unused_simp_args(
+                                initial,
+                                &original_goal,
+                                &proof.work[before..],
+                                instruction,
+                                args,
+                                false,
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    if trace_enabled
+                        && let Some((initial, before, original_goal)) = snapshot
+                        && matches!(
+                            &err,
+                            NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                                TacticError::SimplificationNoProgress
+                                    | TacticError::DefinitionalSimplificationNoProgress
+                            ))
+                        )
+                    {
+                        self.record_simp_trace_for_call(
+                            initial,
+                            &original_goal,
+                            &proof.work[before..],
+                            instruction,
+                            args,
+                            false,
+                            false,
+                            true,
+                        )?;
+                    }
+                    return Err(err);
+                }
             }
         } else if kind == &parser_kind(&["Tactic", "simpTrace"])
             || kind == &parser_kind(&["Tactic", "simpAllTrace"])
@@ -2144,6 +2320,11 @@ impl Context {
         } else if kind == &parser_kind(&["Tactic", "simpa"])
             || kind == &parser_kind(&["Tactic", "tacticSimpa!_"])
         {
+            if self.simp_trace_enabled() {
+                return Err(error(TacticError::SimpTraceUnsupported(
+                    "`simpa` with `trace.Meta.Tactic.simp.*`",
+                )));
+            }
             let bang = kind == &parser_kind(&["Tactic", "tacticSimpa!_"]);
             let (keyword, rest) = match (bang, args.as_slice()) {
                 (false, [keyword, _, _, rest]) => (keyword, rest),

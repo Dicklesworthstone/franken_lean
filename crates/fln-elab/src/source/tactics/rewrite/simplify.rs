@@ -873,7 +873,15 @@ impl Context {
 
     fn selected_simp_term(&mut self, rule: &SimpRule<'_>) -> Result<Typed, NatDefinitionElabError> {
         match rule {
-            SimpRule::Explicit(rule) => self.simp_rule_term(rule.syntax),
+            SimpRule::Explicit(rule) => {
+                // `elabSimpArgs` -> `SimpTheorems.addConst`: a bare global constant enters the
+                // simp set as the constant itself without running term elaboration's eager
+                // `autoParam`/`optParam` synthesis (upstream `tests/elab/3257.lean`).
+                if let Some(name) = &rule.global {
+                    return self.constant(name);
+                }
+                self.simp_rule_term(rule.syntax)
+            }
             SimpRule::Global(rule) => {
                 self.constant(rule.proof.as_ref().unwrap_or(&rule.declaration))
             }
@@ -2970,7 +2978,7 @@ fn simp_target_arg_key(
 /// rewrote `3` to `2 + 1` at every step of `two + 1 = 3`, and every `Nat.add`-rooted
 /// rule was tried at every `Eq` goal. Structure projections are rigid keys: the pin
 /// keys `a + b` as `HAdd.hAdd`.
-fn simp_key_unfolds(
+pub(super) fn simp_key_unfolds(
     env: &Environment,
     table: &crate::reducibility::ReducibilityTable,
     name: &Name,

@@ -1470,6 +1470,11 @@ impl Context {
             rules.clone(),
             Syntax::node(Name::str(Name::anonymous(), "null"), Vec::new()),
         ];
+        if self.simp_trace_enabled() {
+            return Err(error(TacticError::SimpTraceUnsupported(
+                "`conv` simplification with `trace.Meta.Tactic.simp.*`",
+            )));
+        }
         let (_, _, lhs, _) = self.conv_sides(&goal)?;
         self.txn.lctx = goal.lctx.clone();
         let next = if definitional {

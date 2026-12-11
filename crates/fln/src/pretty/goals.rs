@@ -266,6 +266,9 @@ pub fn render_with_notations(
         TraceContent::Message(message) | TraceContent::Info(message) => {
             return Ok(message.clone());
         }
+        TraceContent::SimpTrace(block) => {
+            return render_simp_trace(env, event, block, notations);
+        }
     };
     let mut displayed = Vec::new();
     let mut total = 0usize;
@@ -367,4 +370,278 @@ pub fn render_with_notations(
         displayed.push(text);
     }
     Ok(displayed.join("\n\n"))
+}
+
+/// Format a `MessageData.trace` node (`Lean/Message.lean:392-405`):
+/// `[cls] <header.nest(2)>` followed by children joined by `\n`, all nested by 2.
+fn format_trace_node(cls: &str, header: Format, children: Vec<Format>) -> Format {
+    let mut all = Format::text(format!("[{cls}] ")).then(header.nest(2));
+    for child in children {
+        all = all.then(Format::text("\n")).then(child);
+    }
+    all.nest(2)
+}
+
+fn format_simp_origin(
+    origin: &fln_elab::source::trace::SimpTraceOrigin,
+    printer: &Printer<'_>,
+    fvar_names: &std::collections::HashMap<fln_core::expr::FVarId, String>,
+) -> Result<String, Unsupported> {
+    use fln_elab::source::trace::SimpTraceOrigin;
+    match origin {
+        SimpTraceOrigin::Decl { name, post, inv } => {
+            let shown = printer.display_const_name(name);
+            Ok(match (post, inv) {
+                (true, true) => format!("← {shown}"),
+                (true, false) => shown,
+                (false, true) => format!("↓ ← {shown}"),
+                (false, false) => format!("↓ {shown}"),
+            })
+        }
+        SimpTraceOrigin::Local { id, inv } => {
+            let shown = fvar_names
+                .get(id)
+                .ok_or(Unsupported("unknown local hypothesis in simp trace"))?;
+            Ok(if *inv {
+                format!("← {shown}")
+            } else {
+                shown.clone()
+            })
+        }
+    }
+}
+
+fn simp_trace_mentions_fvar(
+    events: &[fln_elab::source::trace::SimpTraceEvent],
+    target: &fln_core::expr::FVarId,
+) -> bool {
+    use fln_elab::source::trace::{SimpTraceEvent, SimpTraceOrigin};
+    let expr_mentions = |expr: &Expr| -> bool {
+        if !expr.has_fvar() {
+            return false;
+        }
+        let mut pending = vec![expr];
+        while let Some(node) = pending.pop() {
+            match node.node() {
+                ExprNode::FVar { id } if id == target => return true,
+                ExprNode::App { f, a } => pending.extend([f, a]),
+                ExprNode::Lam {
+                    binder_type, body, ..
+                }
+                | ExprNode::ForallE {
+                    binder_type, body, ..
+                } => pending.extend([binder_type, body]),
+                ExprNode::LetE {
+                    type_, value, body, ..
+                } => pending.extend([type_, value, body]),
+                ExprNode::MData { expr: inner, .. } | ExprNode::Proj { expr: inner, .. } => {
+                    pending.push(inner)
+                }
+                _ => {}
+            }
+        }
+        false
+    };
+    let mut stack: Vec<&SimpTraceEvent> = events.iter().collect();
+    while let Some(event) = stack.pop() {
+        match event {
+            SimpTraceEvent::Rewrite {
+                origin, lhs, rhs, ..
+            }
+            | SimpTraceEvent::PermRejected {
+                origin, lhs, rhs, ..
+            } => {
+                if matches!(origin, SimpTraceOrigin::Local { id, .. } if id == target)
+                    || expr_mentions(lhs)
+                    || expr_mentions(rhs)
+                {
+                    return true;
+                }
+            }
+            SimpTraceEvent::Unfold { lhs, rhs, .. } => {
+                if expr_mentions(lhs) || expr_mentions(rhs) {
+                    return true;
+                }
+            }
+            SimpTraceEvent::Discharge {
+                origin,
+                goal,
+                children,
+                ..
+            } => {
+                if matches!(origin, SimpTraceOrigin::Local { id, .. } if id == target)
+                    || expr_mentions(goal)
+                {
+                    return true;
+                }
+                stack.extend(children.iter());
+            }
+        }
+    }
+    false
+}
+
+/// Render a structured `SimpTraceBlock` (`fln-trace-options-cz38`) matching Lean's
+/// `MessageData.trace` (`Lean/Message.lean:386-405`), `ppSimpTheorem` (`SimpTheorems.lean:270`),
+/// `Rewrite.lean:33-38, 149-151`, and `Main.lean:241`.
+fn render_simp_trace(
+    env: &Environment,
+    event: &SourceTrace,
+    block: &fln_elab::source::trace::SimpTraceBlock,
+    notations: Option<&fln_parse::extensions::Notations>,
+) -> Result<String, Unsupported> {
+    use fln_elab::source::trace::{SimpDischargeOutcome, SimpTraceEvent};
+
+    let locals = block.locals.decls();
+    let mut printer = Printer::in_scope(env, &event.scope);
+    if let Some(notations) = notations {
+        printer = printer.with_notations(notations);
+    }
+    // Unmentioned synthetic/internal locals (e.g. a theorem's own recursion binder) keep a
+    // placeholder name so De Bruijn indices remain aligned; any mentioned inaccessible local
+    // keeps the existing strict refusal.
+    let mut sanitized_locals = Vec::with_capacity(locals.len());
+    for local in locals {
+        let mut decl = local.clone();
+        if !decl.user_name.has_macro_scopes()
+            && !accessible(&decl.user_name)
+            && !simp_trace_mentions_fvar(&block.events, &decl.id)
+        {
+            decl.user_name = Name::from_components(["_"]);
+        }
+        sanitized_locals.push(decl);
+    }
+    let names = shown_names(&sanitized_locals)?;
+    let mut fvar_names = std::collections::HashMap::with_capacity(locals.len());
+    for (index, local) in locals.iter().enumerate() {
+        printer.tick()?;
+        let type_ = close(&local.type_, &locals[..index])?;
+        let shown = &names[index];
+        fvar_names.insert(local.id.clone(), shown.clone());
+        printer.bind(shown.clone(), &type_);
+    }
+
+    enum Step<'a> {
+        Visit(&'a SimpTraceEvent),
+        FinishDischarge { header: Format, child_count: usize },
+    }
+    let mut work: Vec<Step<'_>> = block.events.iter().rev().map(Step::Visit).collect();
+    let mut docs: Vec<Format> = Vec::with_capacity(block.events.len());
+    while let Some(step) = work.pop() {
+        printer.tick()?;
+        match step {
+            Step::Visit(SimpTraceEvent::Rewrite {
+                origin,
+                priority,
+                perm,
+                lhs,
+                rhs,
+            }) => {
+                let shown = format_simp_origin(origin, &printer, &fvar_names)?;
+                let perm_suffix = if *perm { ":perm" } else { "" };
+                let lhs_closed = close(lhs, locals)?;
+                let rhs_closed = close(rhs, locals)?;
+                let lhs_doc = printer.doc(&lhs_closed, 0)?;
+                let rhs_doc = printer.doc(&rhs_closed, 0)?;
+                let header = Format::text(format!("{shown}:{priority}{perm_suffix}:"))
+                    .then(Format::Line.then(lhs_doc).nest(2))
+                    .then(Format::text("\n==>"))
+                    .then(Format::Line.then(rhs_doc).nest(2));
+                docs.push(format_trace_node(
+                    "Meta.Tactic.simp.rewrite",
+                    header,
+                    Vec::new(),
+                ));
+            }
+            Step::Visit(SimpTraceEvent::PermRejected {
+                origin,
+                priority,
+                lhs,
+                rhs,
+            }) => {
+                let shown = format_simp_origin(origin, &printer, &fvar_names)?;
+                let lhs_closed = close(lhs, locals)?;
+                let rhs_closed = close(rhs, locals)?;
+                let lhs_doc = printer.doc(&lhs_closed, 0)?;
+                let rhs_doc = printer.doc(&rhs_closed, 0)?;
+                let header = Format::text(format!("{shown}:{priority}:perm, perm rejected "))
+                    .then(lhs_doc)
+                    .then(Format::text(" ==> "))
+                    .then(rhs_doc);
+                docs.push(format_trace_node(
+                    "Meta.Tactic.simp.rewrite",
+                    header,
+                    Vec::new(),
+                ));
+            }
+            Step::Visit(SimpTraceEvent::Unfold { constant, lhs, rhs }) => {
+                let shown = printer.display_const_name(constant);
+                let lhs_closed = close(lhs, locals)?;
+                let rhs_closed = close(rhs, locals)?;
+                let lhs_doc = printer.doc(&lhs_closed, 0)?;
+                let rhs_doc = printer.doc(&rhs_closed, 0)?;
+                let header = Format::text(format!("unfold {shown}, "))
+                    .then(lhs_doc)
+                    .then(Format::text(" ==> "))
+                    .then(rhs_doc);
+                docs.push(format_trace_node(
+                    "Meta.Tactic.simp.rewrite",
+                    header,
+                    Vec::new(),
+                ));
+            }
+            Step::Visit(SimpTraceEvent::Discharge {
+                origin,
+                goal,
+                outcome,
+                children,
+            }) => {
+                let shown = format_simp_origin(origin, &printer, &fvar_names)?;
+                let status = match outcome {
+                    SimpDischargeOutcome::Proved => "✅️",
+                    SimpDischargeOutcome::NotProved => "❌️",
+                    SimpDischargeOutcome::MaxDepth => "❌️ max depth",
+                };
+                let goal_closed = close(goal, locals)?;
+                let goal_doc = printer.doc(&goal_closed, 0)?;
+                let header = Format::text(format!("✅️ {shown} discharge {status}"))
+                    .then(Format::Line.then(goal_doc).nest(2));
+                work.push(Step::FinishDischarge {
+                    header,
+                    child_count: children.len(),
+                });
+                for child in children.iter().rev() {
+                    work.push(Step::Visit(child));
+                }
+            }
+            Step::FinishDischarge {
+                header,
+                child_count,
+            } => {
+                let start = docs
+                    .len()
+                    .checked_sub(child_count)
+                    .ok_or(Unsupported("malformed simp discharge trace stack"))?;
+                let children = docs.split_off(start);
+                docs.push(format_trace_node(
+                    "Meta.Tactic.simp.discharge",
+                    header,
+                    children,
+                ));
+            }
+        }
+    }
+    let document = docs
+        .into_iter()
+        .reduce(|all, node| all.then(Format::text("\n")).then(node))
+        .unwrap_or(Format::Nil);
+    document
+        .try_pretty(
+            WIDTH,
+            format::FormatRenderLimits {
+                max_work: 10_000_000,
+                max_output_bytes: 16 * 1024 * 1024,
+            },
+        )
+        .map_err(|_| Unsupported("simp trace rendering resource limit"))
 }

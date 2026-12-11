@@ -673,6 +673,18 @@ pub const ROWS: &[Row] = &[
         "Lean/PrettyPrinter/Delaborator/Options.lean:179",
         Honored,
     ),
+    row(
+        "trace.Meta.Tactic.simp.discharge",
+        Bool(false),
+        "Lean/Meta/Tactic/Simp.lean:28",
+        Honored,
+    ),
+    row(
+        "trace.Meta.Tactic.simp.rewrite",
+        Bool(false),
+        "Lean/Meta/Tactic/Simp.lean:29",
+        Honored,
+    ),
 ];
 
 /// The row for `name`, if this engine has one.
@@ -988,6 +1000,22 @@ mod tests {
             Err(OptionRefusal::Unknown { .. })
         ));
         assert!(matches!(
+            admitted("trace.Meta.Tactic.simp", DataValue::OfBool(true)),
+            Err(OptionRefusal::Unknown { .. })
+        ));
+        for trace_opt in [
+            "trace.Meta.Tactic.simp.rewrite",
+            "trace.Meta.Tactic.simp.discharge",
+        ] {
+            for value in [false, true] {
+                assert_eq!(
+                    admitted(trace_opt, DataValue::OfBool(value)),
+                    Ok(Effect::Honored),
+                    "{trace_opt} {value}"
+                );
+            }
+        }
+        assert!(matches!(
             admitted("maxHeartbeats", DataValue::OfBool(true)),
             Err(OptionRefusal::WrongType {
                 expected: "Nat",
@@ -1023,6 +1051,23 @@ mod tests {
                 Bool(value) => ("Bool", value.to_string()),
                 Nat(value) => ("Nat", value.to_string()),
             };
+            if let Some(trace_class) = row.name.strip_prefix("trace.") {
+                let first = declaration.first().map(|first| first.trim()).unwrap_or("");
+                assert!(
+                    first.starts_with(&format!(
+                        "builtin_initialize registerTraceClass `{trace_class}"
+                    )) || first.starts_with(&format!("registerTraceClass `{trace_class}")),
+                    "{}: unexpected trace class declaration `{first}`",
+                    row.declared_at
+                );
+                assert_eq!(
+                    (expected_type, expected_value.as_str()),
+                    ("Bool", "false"),
+                    "{}: trace class defaults must be Bool(false)",
+                    row.declared_at
+                );
+                continue;
+            }
             assert_eq!(
                 declaration
                     .first()
@@ -1167,7 +1212,9 @@ mod tests {
                 "pp.instanceTypes",
                 "pp.mvars",
                 "pp.explicit",
-                "pp.proofs"
+                "pp.proofs",
+                "trace.Meta.Tactic.simp.discharge",
+                "trace.Meta.Tactic.simp.rewrite"
             ]
         );
     }

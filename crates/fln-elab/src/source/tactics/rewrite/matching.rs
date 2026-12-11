@@ -898,10 +898,22 @@ impl Context {
                         _ => break,
                     }
                 }
+                let table = crate::reducibility::table(&template.txn.env).map_err(|error| {
+                    failure(SourceInferenceError::Unification(Box::new(
+                        UnificationError::Reducibility(error),
+                    )))
+                })?;
+                let reducible = |name: &Name| {
+                    super::simplify::simp_key_unfolds(&template.txn.env, &table, name)
+                };
                 let mismatch = match pattern_head.node() {
-                    ExprNode::Const { name, .. } => !matches!(
-                        target_head.node(), ExprNode::Const { name: actual, .. } if actual == name
-                    ),
+                    ExprNode::Const { name, .. } => match target_head.node() {
+                        ExprNode::Const { name: actual, .. } if actual == name => false,
+                        ExprNode::Const { name: actual, .. } => {
+                            !reducible(name) && !reducible(actual)
+                        }
+                        _ => !reducible(name),
+                    },
                     ExprNode::FVar { id } => !matches!(
                         target_head.node(), ExprNode::FVar { id: actual } if actual == id
                     ),

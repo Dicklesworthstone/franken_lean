@@ -1079,6 +1079,20 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// `MessageData.ofConstName` (`unresolveNameGlobal` without local-variable avoidance), used
+    /// by trace headers such as `ppOrigin` (`Lean/Meta/Tactic/Simp/SimpTheorems.lean:260`).
+    pub fn display_const_name(&self, name: &Name) -> String {
+        if self.pp.full_names {
+            return self.full_name(name);
+        }
+        match (self.scope, &self.resolution) {
+            (Some(scope), Some(resolution)) => {
+                escaped_name(&resolution.unresolve(self.env, scope, name, &[]))
+            }
+            _ => self.full_name(name),
+        }
+    }
+
     /// `delabConst` (vendored `PrettyPrinter/Delaborator/Builtins.lean:87-128`): the constant's
     /// name, with its universe levels under `pp.universes` (`c.{0, u + 1}`, each level at
     /// precedence 0). A private name under `pp.privateNames` is refused: its internal form is

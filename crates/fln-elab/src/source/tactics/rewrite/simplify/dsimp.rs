@@ -272,7 +272,10 @@ impl Context {
 
     /// dsimp closes True and homogeneous reflexive equality, not Iff/HEq,
     /// arbitrary assumptions, arithmetic procedures, or full-delta conversion.
-    fn dsimp_reflexivity(&mut self, target: &Expr) -> Result<Option<Expr>, NatDefinitionElabError> {
+    pub(super) fn dsimp_reflexivity(
+        &mut self,
+        target: &Expr,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
         if matches!(target.node(), ExprNode::Const { name, levels }
             if name == &Name::from_components(["True"]) && levels.is_empty())
         {
