@@ -1069,15 +1069,22 @@ impl ImportContexts {
     /// The pin can export an unsafe implementation body while keeping its
     /// compiler-generated dependencies in the private companion. It can also
     /// export a theorem whose proof needed to unfold a definition that the
-    /// primary artifact presents only as a header. Those exact bodies already
-    /// passed admission with their complete dependency closure. Project their
-    /// checked entries without publishing the hidden definitions or helpers.
-    /// Their types must still be closed in the selected public world. Theorem
+    /// primary artifact presents only as a header. And it can export a `_private`
+    /// definition with its body while an auxiliary that body cites stays in the
+    /// private companion: v4.32.0's `Init.Omega.Constraint` exports
+    /// `_private.Init.Omega.Constraint.0.Lean.Omega.Constraint.isImpossible.match_1.splitter`,
+    /// whose body cites `….splitter._sparseCasesOn_2`, which `mkSparseCasesOn` declared
+    /// while not exporting, so only the private part has it. Those exact bodies
+    /// already passed admission with their complete dependency closure. Project
+    /// their checked entries without publishing the hidden definitions or helpers.
+    /// Their types must still be closed in the selected public world (a `_private`
+    /// declaration's may cite this module's checked private entries). Theorem
     /// proof references must also stay visible, preserving dependency tracing.
     ///
     /// The caller subsequently checks the unmodified primary artifact. Its
     /// ordinary already-present path verifies the independent primary reading;
-    /// real exported headers and safe definition bodies retain ordinary admission.
+    /// real exported headers and safe definition bodies retain ordinary admission,
+    /// except a `_private` body citing a declaration the public world lacks.
     fn project_checked_implementations(
         &self,
         name: &Name,
@@ -1142,17 +1149,30 @@ impl ImportContexts {
                 ConstantInfo::Defn(definition) if definition.safety != DefinitionSafety::Safe => {
                     (&definition.base.type_, None)
                 }
+                ConstantInfo::Defn(definition) if is_private_decl => {
+                    (&definition.base.type_, Some(&definition.value))
+                }
                 ConstantInfo::Thm(theorem) => (&theorem.base.type_, Some(&theorem.value)),
                 _ => continue,
             };
-            let entry = self
-                .declarations
-                .environment()
-                .entry(constant.name())
-                .filter(|entry| entry.declaration() == constant)
-                .ok_or_else(|| {
-                    unavailable(name, "exported implementation has no exact checked entry")
-                })?;
+            // A `_private` safe definition keeps ordinary admission unless it cites a
+            // declaration the selected public world lacks.
+            let private_safe_body = matches!(constant, ConstantInfo::Defn(definition)
+                if definition.safety == DefinitionSafety::Safe);
+            let exact_entry = || {
+                self.declarations
+                    .environment()
+                    .entry(constant.name())
+                    .filter(|entry| entry.declaration() == constant)
+                    .ok_or_else(|| {
+                        unavailable(name, "exported implementation has no exact checked entry")
+                    })
+            };
+            let entry = if private_safe_body {
+                None
+            } else {
+                Some(exact_entry()?)
+            };
             let before = presentations;
             let mut type_references = BTreeSet::new();
             collect(type_, &mut type_references, &mut presentations)?;
@@ -1178,6 +1198,14 @@ impl ImportContexts {
                 }
                 worklist.push(dependency);
             }
+            if private_safe_body && worklist.is_empty() {
+                meter.work(presentations - before)?;
+                continue;
+            }
+            let entry = match entry {
+                Some(entry) => entry,
+                None => exact_entry()?,
+            };
             let mut visited = BTreeSet::new();
             while let Some(dependency) = worklist.pop() {
                 if !visited.insert(dependency.clone()) {
@@ -1193,8 +1221,9 @@ impl ImportContexts {
                 };
                 // A public theorem's proof may unfold checked private definitions of
                 // this module, never private axioms or hidden theorems; a `_private`
-                // theorem emitted into the primary `.olean` (`Nat.repeatTR.loop.eq_*`)
-                // may also cite checked private theorems of this module, never axioms.
+                // theorem or definition emitted into the primary `.olean`
+                // (`Nat.repeatTR.loop.eq_*`, a matcher's `splitter`) may also cite
+                // checked private theorems of this module, never axioms.
                 let mut inner = BTreeSet::new();
                 match info {
                     ConstantInfo::Axiom(_) => {

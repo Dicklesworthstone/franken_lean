@@ -467,6 +467,61 @@ fn private_exported_equation_theorems_project_checked_private_definitions_but_no
     );
 }
 
+/// v4.32.0's `Init.Omega.Constraint` exports the safe definition
+/// `_private.Init.Omega.Constraint.0.Lean.Omega.Constraint.isImpossible.match_1.splitter` with its
+/// body, which cites `….splitter._sparseCasesOn_2`, present only in the private part.
+#[test]
+fn private_exported_definitions_project_checked_private_auxiliaries_but_not_axioms() {
+    let auxiliary = definition(
+        private("splitter._sparseCasesOn_2"),
+        constant(name("Nat")),
+        natural(7),
+        DefinitionSafety::Safe,
+    );
+    let splitter = definition(
+        private("splitter"),
+        constant(name("Nat")),
+        constant(private("splitter._sparseCasesOn_2")),
+        DefinitionSafety::Safe,
+    );
+    let valid = receipt(
+        std::slice::from_ref(&splitter),
+        &[auxiliary, splitter.clone()],
+    )
+    .unwrap()
+    .into_complete()
+    .unwrap();
+    let projected = project(&valid).unwrap().into_complete().unwrap();
+    let environment = projected.checked.engine.environment();
+    assert_eq!(environment.find(splitter.name()), Some(&splitter));
+    assert!(!environment.contains(&private("splitter._sparseCasesOn_2")));
+    assert!(environment.contains(&name("answer")));
+
+    let private_axiom = ConstantInfo::Axiom(AxiomVal {
+        base: ConstantVal {
+            name: private("assumption"),
+            level_params: Vec::new(),
+            type_: constant(name("Nat")),
+        },
+        is_unsafe: false,
+    });
+    let bad = definition(
+        private("bad"),
+        constant(name("Nat")),
+        constant(private("assumption")),
+        DefinitionSafety::Safe,
+    );
+    let invalid = receipt(std::slice::from_ref(&bad), &[private_axiom, bad.clone()])
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    missing(
+        project(&invalid).unwrap_err(),
+        &private("bad"),
+        &private("assumption"),
+    );
+}
+
 fn private_of(module: &str, label: &str) -> Name {
     Name::str(Name::num(name(&format!("_private.{module}")), 0), label)
 }
