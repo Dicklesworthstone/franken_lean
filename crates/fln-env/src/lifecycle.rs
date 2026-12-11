@@ -25,6 +25,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use fln_core::name::Name;
+use fln_core::options::KVMap;
 use fln_core::outcome::{Inconclusive, InternalFault, Outcome};
 use fln_hash::domain::{Digest, Domain, hash};
 use fln_hash::root::LogicalRoot;
@@ -170,6 +171,9 @@ impl ProvenanceCheckpoint {
             .manifest()
             .records()
             .starts_with(base.manifest().records())
+            || !state
+                .applied_payloads()
+                .starts_with(base.applied_payloads())
         {
             return Err(ProvenanceLifecycleError::BaseNotAncestral);
         }
@@ -365,9 +369,12 @@ impl ProvenanceRestorePlanV1 {
                 if !checkpoint
                     .carried_records()
                     .starts_with(target.manifest().records())
+                    || !checkpoint
+                        .carried_payloads()
+                        .starts_with(target.applied_payloads())
                 {
                     return Outcome::Complete(Err(ProvenanceRestoreError::TargetConflict {
-                        reason: "target records are not a prefix of full journal",
+                        reason: "target records or payloads are not a prefix of full journal",
                     }));
                 }
             }
@@ -375,6 +382,11 @@ impl ProvenanceRestorePlanV1 {
 
         // Check entry identities
         for payload in checkpoint.carried_payloads() {
+            if probe.is_some_and(CancellationProbe::is_cancelled) {
+                return Outcome::Inconclusive(Inconclusive::cancelled(
+                    "restore-preflight/cancelled",
+                ));
+            }
             usage.modules_examined = usage.modules_examined.saturating_add(1);
             if usage.modules_examined > limits.max_modules {
                 return Outcome::Inconclusive(Inconclusive::authority_incomplete(
@@ -448,6 +460,18 @@ impl ProvenanceRestorePlanV1 {
         }
 
         if self.records_to_append.is_empty() {
+            if target.manifest().root() != self.expected_final_provenance_root {
+                return Err(ProvenanceRestoreError::FinalProvenanceRootMismatch {
+                    expected: self.expected_final_provenance_root,
+                    actual: target.manifest().root(),
+                });
+            }
+            if target.logical_root() != self.expected_final_logical_root {
+                return Err(ProvenanceRestoreError::FinalLogicalRootMismatch {
+                    expected: self.expected_final_logical_root,
+                    actual: target.logical_root(),
+                });
+            }
             return Ok(target);
         }
 
@@ -480,6 +504,11 @@ impl ProvenanceRestorePlanV1 {
                     .map_err(|e| ProvenanceRestoreError::StateError(format!("{e:?}")))?;
             }
             for ext in payload.extension_payloads() {
+                if env.extension(&ext.descriptor().name).is_none() {
+                    env = env
+                        .register_extension(ext.descriptor().clone())
+                        .map_err(|e| ProvenanceRestoreError::StateError(format!("{e:?}")))?;
+                }
                 env = env
                     .push_extension_entry(&ext.descriptor().name, ext.payload_arc())
                     .map_err(|e| ProvenanceRestoreError::StateError(format!("{e:?}")))?;
@@ -596,7 +625,24 @@ pub struct ProvenanceMergePlanV1 {
     fast_path_selection: Option<MergeFastPath>,
     merged_records: Vec<ModuleContributionRecord>,
     merged_payloads: Vec<AppliedModulePayload>,
+    merged_extensions: Vec<ExtensionDescriptor>,
+    merged_options: KVMap,
     usage: ProvenanceLifecycleUsage,
+}
+
+fn collect_merged_extensions(
+    ours: &ModuleApplyState,
+    theirs: &ModuleApplyState,
+) -> Vec<ExtensionDescriptor> {
+    let mut exts: BTreeMap<Name, ExtensionDescriptor> = BTreeMap::new();
+    for (name, ext) in ours.environment().extensions() {
+        exts.insert(name.clone(), ext.descriptor.clone());
+    }
+    for (name, ext) in theirs.environment().extensions() {
+        exts.entry(name.clone())
+            .or_insert_with(|| ext.descriptor.clone());
+    }
+    exts.into_values().collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -620,7 +666,19 @@ impl ProvenanceMergePlanV1 {
 
         let mut usage = ProvenanceLifecycleUsage::default();
 
-        if ours.manifest().epoch() != theirs.manifest().epoch() {
+        if ours.manifest().epoch() != theirs.manifest().epoch()
+            || base.manifest().epoch() != ours.manifest().epoch()
+        {
+            let mismatch_lhs = if ours.manifest().epoch() != theirs.manifest().epoch() {
+                ours.manifest().epoch().clone()
+            } else {
+                base.manifest().epoch().clone()
+            };
+            let mismatch_rhs = if ours.manifest().epoch() != theirs.manifest().epoch() {
+                theirs.manifest().epoch().clone()
+            } else {
+                ours.manifest().epoch().clone()
+            };
             return Outcome::Complete(Ok(Self {
                 schema_version: PROVENANCE_LIFECYCLE_SCHEMA_VERSION,
                 base_root: base.manifest().root(),
@@ -630,15 +688,19 @@ impl ProvenanceMergePlanV1 {
                 ours_logical_root: ours.logical_root(),
                 theirs_logical_root: theirs.logical_root(),
                 conflicts: vec![ProvenanceMergeConflict::EpochMismatch {
-                    ours: ours.manifest().epoch().clone(),
-                    theirs: theirs.manifest().epoch().clone(),
+                    ours: mismatch_lhs,
+                    theirs: mismatch_rhs,
                 }],
                 fast_path_selection: None,
                 merged_records: vec![],
                 merged_payloads: vec![],
+                merged_extensions: vec![],
+                merged_options: KVMap::new(),
                 usage,
             }));
         }
+
+        let merged_extensions = collect_merged_extensions(ours, theirs);
 
         // Fast paths:
         // 1. If ours == theirs, adopt ours.
@@ -657,6 +719,8 @@ impl ProvenanceMergePlanV1 {
                 fast_path_selection: Some(MergeFastPath::AdoptOurs),
                 merged_records: ours.manifest().records().to_vec(),
                 merged_payloads: ours.applied_payloads().to_vec(),
+                merged_extensions,
+                merged_options: ours.options().clone(),
                 usage,
             }));
         }
@@ -677,6 +741,8 @@ impl ProvenanceMergePlanV1 {
                 fast_path_selection: Some(MergeFastPath::AdoptTheirs),
                 merged_records: theirs.manifest().records().to_vec(),
                 merged_payloads: theirs.applied_payloads().to_vec(),
+                merged_extensions,
+                merged_options: theirs.options().clone(),
                 usage,
             }));
         }
@@ -697,6 +763,8 @@ impl ProvenanceMergePlanV1 {
                 fast_path_selection: Some(MergeFastPath::AdoptOurs),
                 merged_records: ours.manifest().records().to_vec(),
                 merged_payloads: ours.applied_payloads().to_vec(),
+                merged_extensions,
+                merged_options: ours.options().clone(),
                 usage,
             }));
         }
@@ -747,6 +815,9 @@ impl ProvenanceMergePlanV1 {
         let mut merged_payloads = Vec::new();
 
         for id in all_module_ids {
+            if probe.is_some_and(CancellationProbe::is_cancelled) {
+                return Outcome::Inconclusive(Inconclusive::cancelled("merge-preflight/cancelled"));
+            }
             usage.modules_examined = usage.modules_examined.saturating_add(1);
             if usage.modules_examined > limits.max_modules {
                 return Outcome::Inconclusive(Inconclusive::authority_incomplete(
@@ -828,10 +899,15 @@ impl ProvenanceMergePlanV1 {
                     && prev != record.module().id
                 {
                     let name_str = name.to_display_string();
+                    let prev_key = format!("{}::{name_str}", prev.name().to_display_string());
+                    let curr_key = format!(
+                        "{}::{name_str}",
+                        record.module().id.name().to_display_string()
+                    );
                     conflicts.push(ProvenanceMergeConflict::ConflictingDeclaration {
                         name: name.clone(),
-                        ours_digest: hash(Domain::DeclContent, name_str.as_bytes()),
-                        theirs_digest: hash(Domain::DeclContent, name_str.as_bytes()),
+                        ours_digest: hash(Domain::DeclContent, prev_key.as_bytes()),
+                        theirs_digest: hash(Domain::DeclContent, curr_key.as_bytes()),
                     });
                 }
             }
@@ -849,6 +925,8 @@ impl ProvenanceMergePlanV1 {
             fast_path_selection: None,
             merged_records,
             merged_payloads,
+            merged_extensions,
+            merged_options: ours.options().clone(),
             usage,
         }))
     }
@@ -861,15 +939,35 @@ impl ProvenanceMergePlanV1 {
         &self.conflicts
     }
 
-    /// Apply the merge plan to produce a new ModuleApplyState.
+    /// Revalidate `base`, `ours`, and `theirs` roots and apply the merge plan to
+    /// produce a new [`ModuleApplyState`].
     pub fn apply(
         &self,
-        _base: ModuleApplyState,
+        base: ModuleApplyState,
         ours: ModuleApplyState,
         theirs: ModuleApplyState,
     ) -> Result<ModuleApplyState, ProvenanceMergeError> {
         if !self.conflicts.is_empty() {
             return Err(ProvenanceMergeError::HasConflicts(self.conflicts.clone()));
+        }
+        if base.manifest().root() != self.base_root || base.logical_root() != self.base_logical_root
+        {
+            return Err(ProvenanceMergeError::StaleInputs {
+                reason: "base state moved since merge preflight",
+            });
+        }
+        if ours.manifest().root() != self.ours_root || ours.logical_root() != self.ours_logical_root
+        {
+            return Err(ProvenanceMergeError::StaleInputs {
+                reason: "ours state moved since merge preflight",
+            });
+        }
+        if theirs.manifest().root() != self.theirs_root
+            || theirs.logical_root() != self.theirs_logical_root
+        {
+            return Err(ProvenanceMergeError::StaleInputs {
+                reason: "theirs state moved since merge preflight",
+            });
         }
 
         if let Some(fast_path) = self.fast_path_selection {
@@ -879,30 +977,57 @@ impl ProvenanceMergePlanV1 {
             };
         }
 
-        // Build new graph
-        let graph = make_graph(ours.manifest().epoch(), &self.merged_records)
-            .map_err(ProvenanceMergeError::GraphError)?;
+        self.materialize_merged_state(ours.manifest().epoch())
+    }
 
-        // Build new manifest
-        let manifest = make_manifest(ours.manifest().epoch(), self.merged_records.clone())
+    /// Revalidate `ours` and apply this preflighted merge plan directly onto `ours`
+    /// without requiring callers to re-supply `base` and `theirs`.
+    pub fn apply_onto_ours(
+        &self,
+        ours: &ModuleApplyState,
+    ) -> Result<ModuleApplyState, ProvenanceMergeError> {
+        if !self.conflicts.is_empty() {
+            return Err(ProvenanceMergeError::HasConflicts(self.conflicts.clone()));
+        }
+        if ours.manifest().root() != self.ours_root || ours.logical_root() != self.ours_logical_root
+        {
+            return Err(ProvenanceMergeError::StaleInputs {
+                reason: "ours state moved since merge preflight",
+            });
+        }
+        if self.fast_path_selection == Some(MergeFastPath::AdoptOurs) {
+            return Ok(ours.clone());
+        }
+        let merged = self.materialize_merged_state(ours.manifest().epoch())?;
+        if self.fast_path_selection == Some(MergeFastPath::AdoptTheirs)
+            && (merged.manifest().root() != self.theirs_root
+                || merged.logical_root() != self.theirs_logical_root)
+        {
+            return Err(ProvenanceMergeError::StateError(
+                "reconstructed AdoptTheirs merge state diverged from preflighted theirs roots"
+                    .to_owned(),
+            ));
+        }
+        Ok(merged)
+    }
+
+    fn materialize_merged_state(
+        &self,
+        epoch: &ModuleEpoch,
+    ) -> Result<ModuleApplyState, ProvenanceMergeError> {
+        let graph =
+            make_graph(epoch, &self.merged_records).map_err(ProvenanceMergeError::GraphError)?;
+        let manifest = make_manifest(epoch, self.merged_records.clone())
             .map_err(ProvenanceMergeError::ManifestError)?;
 
-        // Build combined environment
         let mut env = Environment::new();
-        // Register all extensions from ours and theirs
-        for (_name, ext) in ours.environment().extensions() {
-            env = env
-                .register_extension(ext.descriptor.clone())
-                .unwrap_or(env);
-        }
-        for (name, ext) in theirs.environment().extensions() {
-            if env.extension(name).is_none() {
+        for ext in &self.merged_extensions {
+            if env.extension(&ext.name).is_none() {
                 env = env
-                    .register_extension(ext.descriptor.clone())
-                    .unwrap_or(env);
+                    .register_extension(ext.clone())
+                    .map_err(|e| ProvenanceMergeError::StateError(format!("{e:?}")))?;
             }
         }
-
         for payload in &self.merged_payloads {
             for decl in payload.declarations() {
                 env = env
@@ -915,6 +1040,11 @@ impl ProvenanceMergePlanV1 {
                     .map_err(|e| ProvenanceMergeError::StateError(format!("{e:?}")))?;
             }
             for ext in payload.extension_payloads() {
+                if env.extension(&ext.descriptor().name).is_none() {
+                    env = env
+                        .register_extension(ext.descriptor().clone())
+                        .map_err(|e| ProvenanceMergeError::StateError(format!("{e:?}")))?;
+                }
                 env = env
                     .push_extension_entry(&ext.descriptor().name, ext.payload_arc())
                     .map_err(|e| ProvenanceMergeError::StateError(format!("{e:?}")))?;
@@ -925,7 +1055,7 @@ impl ProvenanceMergePlanV1 {
             env,
             graph,
             manifest,
-            ours.options().clone(),
+            self.merged_options.clone(),
             self.merged_payloads.clone(),
         )
         .map_err(|e| ProvenanceMergeError::StateError(format!("{e:?}")))
@@ -940,6 +1070,7 @@ impl ProvenanceMergePlanV1 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProvenanceMergeError {
     HasConflicts(Vec<ProvenanceMergeConflict>),
+    StaleInputs { reason: &'static str },
     GraphError(String),
     ManifestError(String),
     StateError(String),
@@ -973,6 +1104,11 @@ pub fn refine_evidence(
     current: &ArtifactEvidence,
     candidate: &ArtifactEvidence,
 ) -> Result<ArtifactEvidence, EvidenceRefinementError> {
+    if current.epoch != candidate.epoch {
+        return Err(EvidenceRefinementError::InvalidRefinement {
+            reason: "cannot change artifact epoch during evidence refinement",
+        });
+    }
     if current.content_digest != candidate.content_digest {
         return Err(EvidenceRefinementError::ChangedArtifactDigest {
             current: current.content_digest,
@@ -1569,5 +1705,44 @@ mod tests {
             }
             other => panic!("expected resource exhausted inconclusive, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn merge_apply_refuses_stale_inputs_and_refine_rejects_epoch_change() {
+        let base = make_test_state("Base", "declBase");
+        let ours = make_test_state("Ours", "declOurs");
+        let theirs = make_test_state("Theirs", "declTheirs");
+        let moved = make_test_state("Moved", "declMoved");
+
+        let limits = ProvenanceLifecycleLimits::default();
+        let plan = match ProvenanceMergePlanV1::preflight(&base, &ours, &theirs, &limits, None) {
+            Outcome::Complete(Ok(p)) => p,
+            other => panic!("expected complete plan, got {other:?}"),
+        };
+
+        assert!(matches!(
+            plan.apply(base.clone(), moved.clone(), theirs.clone()),
+            Err(ProvenanceMergeError::StaleInputs { .. })
+        ));
+        assert!(matches!(
+            plan.apply_onto_ours(&moved),
+            Err(ProvenanceMergeError::StaleInputs { .. })
+        ));
+
+        let merged_via_ours = plan.apply_onto_ours(&ours).expect("apply_onto_ours");
+        assert_eq!(merged_via_ours.manifest().records().len(), 2);
+
+        // Cross-epoch refinement must be refused cleanly.
+        let mod_id = ModuleId::new(Name::from_components(["Base"]));
+        let wrong_epoch = ArtifactEvidence {
+            epoch: ModuleEpoch::new("v4.99.0", "9999999999999999999999999999999999999999"),
+            grade: ArtifactGrade::OracleFixture,
+            producer: ArtifactProducer::Reference,
+            content_digest: hash(Domain::DeclContent, b"Base"),
+        };
+        assert!(matches!(
+            refine_module_evidence_in_state(&base, &mod_id, wrong_epoch),
+            Err(EvidenceRefinementError::InvalidRefinement { .. })
+        ));
     }
 }

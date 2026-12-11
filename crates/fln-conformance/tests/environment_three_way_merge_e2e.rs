@@ -198,6 +198,25 @@ fn disjoint_branches_three_way_merge_combines_declarations_attributes_and_proven
     let merged = plan.apply(&ours).expect("merge apply succeeds");
     assert!(merged.verify().is_ok());
 
+    // Both modules MUST be present in the merged provenance manifest and module graph!
+    assert!(
+        merged
+            .module_state()
+            .manifest()
+            .record(&ModuleId::new(name("BranchA")))
+            .is_some(),
+        "merged state must retain BranchA from ours"
+    );
+    assert!(
+        merged
+            .module_state()
+            .manifest()
+            .record(&ModuleId::new(name("BranchB")))
+            .is_some(),
+        "merged state must include BranchB from theirs"
+    );
+    assert_eq!(merged.module_state().manifest().records().len(), 2);
+
     // Both attributes must be present in the merged state
     assert!(
         merged
@@ -563,5 +582,92 @@ fn discriminative_mutants_are_killed() {
             Err(CombinedMergeApplyError::ConflictsPresent(_))
         ),
         "mutant attempting to apply conflicting plan must be killed"
+    );
+}
+
+#[test]
+fn stale_ours_is_refused_and_modified_base_attributes_merge_or_conflict_honestly() {
+    let epoch = pinned_epoch();
+    let census = load_census_state();
+    let base_empty = CombinedState::from_epoch(epoch, census).unwrap();
+    let target = name("Shared.paramDecl");
+
+    // Seed a parametric (`export`) attribute on base.
+    let base_attr = AttributeStatePlan::cut(
+        base_empty.attribute_state(),
+        vec![Assignment {
+            attribute: name("export"),
+            target: target.clone(),
+            payload: Payload::Parameter(b"v0".to_vec()),
+            kind: AttributeKind::Global,
+            provenance: "base".to_string(),
+        }],
+    )
+    .publish(base_empty.attribute_state())
+    .unwrap();
+    let base = CombinedState::new(base_empty.module_state().clone(), base_attr);
+
+    // 1. One-sided update on theirs (ours unchanged from base) must adopt v1!
+    let theirs_v1_attr = AttributeStatePlan::cut(
+        base.attribute_state(),
+        vec![Assignment {
+            attribute: name("export"),
+            target: target.clone(),
+            payload: Payload::Parameter(b"v1".to_vec()),
+            kind: AttributeKind::Global,
+            provenance: "theirs".to_string(),
+        }],
+    )
+    .publish(base.attribute_state())
+    .unwrap();
+    let theirs_v1 = CombinedState::new(base.module_state().clone(), theirs_v1_attr);
+
+    let limits = ProvenanceLifecycleLimits::default();
+    let plan = match CombinedProvenanceMergePlan::preflight(&base, &base, &theirs_v1, &limits, None)
+    {
+        Outcome::Complete(Ok(p)) => p,
+        other => panic!("expected preflight ok, got {other:?}"),
+    };
+    assert!(!plan.has_conflicts());
+
+    // Applying onto a moved `ours` must fail closed with StaleOurs.
+    let moved_ours = apply_module(&base, "MovedOurs", "MovedOurs.d", "unbox");
+    assert!(matches!(
+        plan.clone().apply(&moved_ours),
+        Err(CombinedMergeApplyError::StaleOurs { .. })
+    ));
+
+    let merged = plan.apply(&base).expect("one-sided update applies");
+    assert_eq!(
+        merged
+            .attribute_state()
+            .assignment(&name("export"), &target)
+            .unwrap()
+            .payload,
+        Payload::Parameter(b"v1".to_vec())
+    );
+
+    // 2. Concurrent divergent modifications on existing base attribute must conflict!
+    let ours_v2_attr = AttributeStatePlan::cut(
+        base.attribute_state(),
+        vec![Assignment {
+            attribute: name("export"),
+            target: target.clone(),
+            payload: Payload::Parameter(b"v2".to_vec()),
+            kind: AttributeKind::Global,
+            provenance: "ours".to_string(),
+        }],
+    )
+    .publish(base.attribute_state())
+    .unwrap();
+    let ours_v2 = CombinedState::new(base.module_state().clone(), ours_v2_attr);
+    let conflict_plan =
+        match CombinedProvenanceMergePlan::preflight(&base, &ours_v2, &theirs_v1, &limits, None) {
+            Outcome::Complete(Ok(p)) => p,
+            other => panic!("expected conflict preflight, got {other:?}"),
+        };
+    assert!(
+        conflict_plan.has_conflicts(),
+        "concurrent conflicting edits on an existing base attribute must conflict"
     );
 }

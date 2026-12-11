@@ -20,10 +20,14 @@ use fln_core::outcome::{Inconclusive, Outcome, ResourceUsage};
 use fln_hash::domain::{Digest, Domain, hash};
 use fln_hash::root::LogicalRoot;
 
-use crate::effective_imports::EffectiveImportRequest;
-use crate::extensions::ExtensionDescriptor;
+use crate::effective_imports::{EffectiveImportRequest, GlobalOLeanLevel};
+use crate::extensions::{
+    CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
+};
 use crate::module_apply::ModuleApplyState;
-use crate::modules::{ArtifactEvidence, CancellationProbe, DirectImport, ModuleId};
+use crate::modules::{
+    ArtifactEvidence, ArtifactGrade, ArtifactProducer, CancellationProbe, DirectImport, ModuleId,
+};
 use crate::provenance::{
     CaptureStatus, DeclarationClass, ExtensionEntryId, ModuleProvenanceRoot, PayloadTransparency,
     ProvenanceCompleteness,
@@ -77,6 +81,108 @@ pub enum ChangeDescriptorV1 {
     },
 }
 
+fn write_len_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn write_structural_name(out: &mut Vec<u8>, value: &Name) {
+    let mut cursor = value.clone();
+    loop {
+        match cursor.leaf_view() {
+            fln_core::name::LeafView::Anonymous => {
+                out.push(0);
+                break;
+            }
+            fln_core::name::LeafView::Str(part) => {
+                out.push(1);
+                write_len_bytes(out, part.as_bytes());
+            }
+            fln_core::name::LeafView::Num(part) => {
+                out.push(2);
+                out.extend_from_slice(&part.to_le_bytes());
+                out.push(u8::from(cursor.component_overflowed()));
+            }
+        }
+        cursor = cursor.parent();
+    }
+}
+
+fn name_component_depth(value: &Name) -> usize {
+    let mut depth = 0usize;
+    let mut cursor = value.clone();
+    while !matches!(cursor.leaf_view(), fln_core::name::LeafView::Anonymous) {
+        depth = depth.saturating_add(1);
+        cursor = cursor.parent();
+    }
+    depth
+}
+
+fn write_artifact_evidence(out: &mut Vec<u8>, ev: &ArtifactEvidence) {
+    write_len_bytes(out, ev.epoch.tag().as_bytes());
+    write_len_bytes(out, ev.epoch.commit().as_bytes());
+    out.push(match ev.grade {
+        ArtifactGrade::Provisional => 0,
+        ArtifactGrade::Verified => 1,
+        ArtifactGrade::OracleFixture => 2,
+    });
+    out.push(match ev.producer {
+        ArtifactProducer::Reference => 0,
+        ArtifactProducer::FrankenLean => 1,
+    });
+    out.extend_from_slice(&ev.content_digest.0);
+}
+
+fn write_direct_import(out: &mut Vec<u8>, imp: &DirectImport) {
+    write_structural_name(out, imp.module.name());
+    out.push(u8::from(imp.import_all));
+    out.push(u8::from(imp.is_exported));
+    out.push(u8::from(imp.is_meta));
+}
+
+fn write_extension_descriptor(out: &mut Vec<u8>, descriptor: &ExtensionDescriptor) {
+    write_structural_name(out, &descriptor.name);
+    out.push(match descriptor.merge {
+        MergeSemantics::AppendOrdered => 0,
+        MergeSemantics::SetUnion => 1,
+        MergeSemantics::ConflictsRequireReview => 2,
+    });
+    out.push(match descriptor.checkpoint {
+        CheckpointSemantics::JournalSuffix => 0,
+        CheckpointSemantics::FullJournal => 1,
+    });
+    out.push(match descriptor.provenance {
+        PayloadProvenance::Understood => 0,
+        PayloadProvenance::Opaque => 1,
+    });
+}
+
+fn write_completeness(out: &mut Vec<u8>, completeness: &ProvenanceCompleteness) {
+    out.push(completeness.capture() as u8);
+    out.push(completeness.transparency() as u8);
+    let missing = completeness.missing_dependencies();
+    out.extend_from_slice(&(missing.len() as u64).to_le_bytes());
+    for dep in missing {
+        write_structural_name(out, dep.name());
+    }
+}
+
+fn effective_request_digest(request: &EffectiveImportRequest) -> Digest {
+    let mut bytes = Vec::new();
+    write_len_bytes(&mut bytes, b"fln.env.effective-import-request/1");
+    bytes.push(match request.global_level {
+        GlobalOLeanLevel::Exported => 0,
+        GlobalOLeanLevel::Server => 1,
+        GlobalOLeanLevel::Private => 2,
+    });
+    bytes.push(u8::from(request.root_is_exported));
+    bytes.extend_from_slice(&(request.direct_imports.len() as u64).to_le_bytes());
+    for imp in request.direct_imports.iter() {
+        write_direct_import(&mut bytes, imp);
+    }
+    hash(Domain::ModuleProvenance, &bytes)
+}
+
 impl ChangeDescriptorV1 {
     /// Returns the target module associated with this change descriptor.
     pub fn module(&self) -> &ModuleId {
@@ -120,9 +226,10 @@ impl ChangeDescriptorV1 {
         }
     }
 
-    /// Compute a canonical digest for this change descriptor.
+    /// Compute a canonical framed structural digest for this change descriptor.
     pub fn descriptor_digest(&self) -> Digest {
         let mut bytes = Vec::new();
+        write_len_bytes(&mut bytes, b"fln.env.change-descriptor/2");
         match self {
             Self::Artifact {
                 module,
@@ -130,12 +237,20 @@ impl ChangeDescriptorV1 {
                 new_evidence,
             } => {
                 bytes.push(1);
-                bytes.extend_from_slice(module.name().to_display_string().as_bytes());
-                if let Some(old_e) = old_evidence {
-                    bytes.extend_from_slice(&old_e.content_digest.0);
+                write_structural_name(&mut bytes, module.name());
+                match old_evidence {
+                    Some(old_e) => {
+                        bytes.push(1);
+                        write_artifact_evidence(&mut bytes, old_e);
+                    }
+                    None => bytes.push(0),
                 }
-                if let Some(new_e) = new_evidence {
-                    bytes.extend_from_slice(&new_e.content_digest.0);
+                match new_evidence {
+                    Some(new_e) => {
+                        bytes.push(1);
+                        write_artifact_evidence(&mut bytes, new_e);
+                    }
+                    None => bytes.push(0),
                 }
             }
             Self::DirectImportTopology {
@@ -144,12 +259,14 @@ impl ChangeDescriptorV1 {
                 new_imports,
             } => {
                 bytes.push(2);
-                bytes.extend_from_slice(module.name().to_display_string().as_bytes());
+                write_structural_name(&mut bytes, module.name());
+                bytes.extend_from_slice(&(old_imports.len() as u64).to_le_bytes());
                 for imp in old_imports {
-                    bytes.extend_from_slice(imp.module.name().to_display_string().as_bytes());
+                    write_direct_import(&mut bytes, imp);
                 }
+                bytes.extend_from_slice(&(new_imports.len() as u64).to_le_bytes());
                 for imp in new_imports {
-                    bytes.extend_from_slice(imp.module.name().to_display_string().as_bytes());
+                    write_direct_import(&mut bytes, imp);
                 }
             }
             Self::Declaration {
@@ -161,15 +278,23 @@ impl ChangeDescriptorV1 {
                 new_identity,
             } => {
                 bytes.push(3);
-                bytes.extend_from_slice(owner.name().to_display_string().as_bytes());
+                write_structural_name(&mut bytes, owner.name());
                 bytes.push(*class as u8);
                 bytes.extend_from_slice(&source_ordinal.to_le_bytes());
-                bytes.extend_from_slice(name.to_display_string().as_bytes());
-                if let Some(old_i) = old_identity {
-                    bytes.extend_from_slice(&old_i.0);
+                write_structural_name(&mut bytes, name);
+                match old_identity {
+                    Some(old_i) => {
+                        bytes.push(1);
+                        bytes.extend_from_slice(&old_i.0);
+                    }
+                    None => bytes.push(0),
                 }
-                if let Some(new_i) = new_identity {
-                    bytes.extend_from_slice(&new_i.0);
+                match new_identity {
+                    Some(new_i) => {
+                        bytes.push(1);
+                        bytes.extend_from_slice(&new_i.0);
+                    }
+                    None => bytes.push(0),
                 }
             }
             Self::ExtensionContribution {
@@ -182,16 +307,24 @@ impl ChangeDescriptorV1 {
                 new_identity,
             } => {
                 bytes.push(4);
-                bytes.extend_from_slice(contributor.name().to_display_string().as_bytes());
-                bytes.extend_from_slice(descriptor.name.to_display_string().as_bytes());
+                write_structural_name(&mut bytes, contributor.name());
+                write_extension_descriptor(&mut bytes, descriptor);
                 bytes.extend_from_slice(&entry_id.digest().0);
                 bytes.extend_from_slice(&old_source_ordinal.to_le_bytes());
                 bytes.extend_from_slice(&old_range_start.to_le_bytes());
-                if let Some(old_i) = old_identity {
-                    bytes.extend_from_slice(&old_i.0);
+                match old_identity {
+                    Some(old_i) => {
+                        bytes.push(1);
+                        bytes.extend_from_slice(&old_i.0);
+                    }
+                    None => bytes.push(0),
                 }
-                if let Some(new_i) = new_identity {
-                    bytes.extend_from_slice(&new_i.0);
+                match new_identity {
+                    Some(new_i) => {
+                        bytes.push(1);
+                        bytes.extend_from_slice(&new_i.0);
+                    }
+                    None => bytes.push(0),
                 }
             }
             Self::Completeness {
@@ -200,11 +333,9 @@ impl ChangeDescriptorV1 {
                 new_completeness,
             } => {
                 bytes.push(5);
-                bytes.extend_from_slice(module.name().to_display_string().as_bytes());
-                bytes.push(old_completeness.capture() as u8);
-                bytes.push(old_completeness.transparency() as u8);
-                bytes.push(new_completeness.capture() as u8);
-                bytes.push(new_completeness.transparency() as u8);
+                write_structural_name(&mut bytes, module.name());
+                write_completeness(&mut bytes, old_completeness);
+                write_completeness(&mut bytes, new_completeness);
             }
         }
         hash(Domain::ModuleProvenance, &bytes)
@@ -582,6 +713,10 @@ pub fn compute_invalidation_cone_cancellable(
 
     // 4. Validate descriptor against committed state (detect stale descriptor & collision)
     let descriptor_digest = request.descriptor.descriptor_digest();
+    let eff_request_digest = request
+        .effective_request
+        .as_ref()
+        .map(effective_request_digest);
 
     let mut seeds = Vec::new();
 
@@ -592,6 +727,13 @@ pub fn compute_invalidation_cone_cancellable(
             new_evidence,
         } => {
             usage.modules_discovered = usage.modules_discovered.saturating_add(1);
+            if usage.modules_discovered > request.limits.max_modules_discovered {
+                return Outcome::Inconclusive(resource_inconclusive(
+                    StructuralUnit::ProducedNodes,
+                    request.limits.max_modules_discovered,
+                    usage.modules_discovered,
+                ));
+            }
             let rec = match state.manifest().record(module) {
                 Some(r) => r,
                 None => {
@@ -637,6 +779,13 @@ pub fn compute_invalidation_cone_cancellable(
             new_imports: _,
         } => {
             usage.modules_discovered = usage.modules_discovered.saturating_add(1);
+            if usage.modules_discovered > request.limits.max_modules_discovered {
+                return Outcome::Inconclusive(resource_inconclusive(
+                    StructuralUnit::ProducedNodes,
+                    request.limits.max_modules_discovered,
+                    usage.modules_discovered,
+                ));
+            }
             let actual_imports = match state.graph().direct_imports(module) {
                 Some(imps) => imps,
                 None => {
@@ -671,11 +820,18 @@ pub fn compute_invalidation_cone_cancellable(
             class,
             source_ordinal: _,
             name,
-            old_identity,
-            new_identity,
+            old_identity: _,
+            new_identity: _,
         } => {
             usage.names_examined = usage.names_examined.saturating_add(1);
-            let depth = name.to_display_string().split('.').count();
+            if usage.names_examined > request.limits.max_names {
+                return Outcome::Inconclusive(resource_inconclusive(
+                    StructuralUnit::ProducedNodes,
+                    request.limits.max_names,
+                    usage.names_examined,
+                ));
+            }
+            let depth = name_component_depth(name);
             if depth > usage.max_name_depth_observed {
                 usage.max_name_depth_observed = depth;
             }
@@ -701,17 +857,14 @@ pub fn compute_invalidation_cone_cancellable(
                 }));
             }
 
-            if let (Some(old_id), Some(new_id)) = (old_identity, new_identity)
-                && old_id == new_id
-                && old_id.0 != new_id.0
-            {
-                return Outcome::Complete(Err(InvalidationRefusal::IdentityCollisionConflict {
-                    what: "declaration identity digest collision",
-                    held: *old_id,
-                    candidate: *new_id,
-                }));
+            usage.modules_discovered = usage.modules_discovered.saturating_add(1);
+            if usage.modules_discovered > request.limits.max_modules_discovered {
+                return Outcome::Inconclusive(resource_inconclusive(
+                    StructuralUnit::ProducedNodes,
+                    request.limits.max_modules_discovered,
+                    usage.modules_discovered,
+                ));
             }
-
             seeds.push((
                 owner.clone(),
                 WitnessPath {
@@ -737,10 +890,17 @@ pub fn compute_invalidation_cone_cancellable(
             entry_id,
             old_source_ordinal: _,
             old_range_start: _,
-            old_identity,
-            new_identity,
+            old_identity: _,
+            new_identity: _,
         } => {
             usage.index_rows_examined = usage.index_rows_examined.saturating_add(1);
+            if usage.index_rows_examined > request.limits.max_index_rows_examined {
+                return Outcome::Inconclusive(resource_inconclusive(
+                    StructuralUnit::ProducedNodes,
+                    request.limits.max_index_rows_examined,
+                    usage.index_rows_examined,
+                ));
+            }
             let occurrences = match state.indexes().occurrences_of(entry_id) {
                 Some(occs) => occs,
                 None => {
@@ -756,15 +916,13 @@ pub fn compute_invalidation_cone_cancellable(
                 }));
             }
 
-            if let (Some(old_id), Some(new_id)) = (old_identity, new_identity)
-                && old_id == new_id
-                && old_id.0 != new_id.0
-            {
-                return Outcome::Complete(Err(InvalidationRefusal::IdentityCollisionConflict {
-                    what: "extension entry identity collision",
-                    held: *old_id,
-                    candidate: *new_id,
-                }));
+            usage.modules_discovered = usage.modules_discovered.saturating_add(1);
+            if usage.modules_discovered > request.limits.max_modules_discovered {
+                return Outcome::Inconclusive(resource_inconclusive(
+                    StructuralUnit::ProducedNodes,
+                    request.limits.max_modules_discovered,
+                    usage.modules_discovered,
+                ));
             }
 
             let supports_fine = state
@@ -804,6 +962,13 @@ pub fn compute_invalidation_cone_cancellable(
             new_completeness: _,
         } => {
             usage.modules_discovered = usage.modules_discovered.saturating_add(1);
+            if usage.modules_discovered > request.limits.max_modules_discovered {
+                return Outcome::Inconclusive(resource_inconclusive(
+                    StructuralUnit::ProducedNodes,
+                    request.limits.max_modules_discovered,
+                    usage.modules_discovered,
+                ));
+            }
             let rec = match state.manifest().record(module) {
                 Some(r) => r,
                 None => {
@@ -845,12 +1010,30 @@ pub fn compute_invalidation_cone_cancellable(
         for mod_id in state.graph().modules_canonical() {
             unaffected.insert(mod_id);
         }
+        usage.output_records = unaffected.len();
+        if usage.output_records > request.limits.max_output_records {
+            return Outcome::Inconclusive(resource_inconclusive(
+                StructuralUnit::ProducedNodes,
+                request.limits.max_output_records,
+                usage.output_records,
+            ));
+        }
+        usage.output_bytes = unaffected.iter().fold(0usize, |acc, m| {
+            acc.saturating_add(m.name().to_display_string().len().saturating_add(8))
+        });
+        if usage.output_bytes > request.limits.max_output_bytes {
+            return Outcome::Inconclusive(resource_inconclusive(
+                StructuralUnit::InputBytes,
+                request.limits.max_output_bytes,
+                usage.output_bytes,
+            ));
+        }
         return Outcome::Complete(Ok(InvalidationCone {
             schema_version: INVALIDATION_SCHEMA_VERSION,
             provenance_root: actual_prov_root,
             logical_root: request.committed_logical_root,
             descriptor_digest,
-            effective_request_digest: None,
+            effective_request_digest: eff_request_digest,
             impacted: BTreeMap::new(),
             unaffected,
             usage,
@@ -870,9 +1053,23 @@ pub fn compute_invalidation_cone_cancellable(
     // Build reverse import graph: upstream -> list of downstream importers
     let mut reverse_graph: BTreeMap<ModuleId, Vec<(ModuleId, DirectImport)>> = BTreeMap::new();
     for downstream in state.graph().modules_canonical() {
-        usage.import_rows_examined = usage.import_rows_examined.saturating_add(1);
+        if let Some(p) = probe
+            && p.is_cancelled()
+        {
+            return Outcome::Inconclusive(Inconclusive::cancelled(
+                "invalidation cancelled while indexing reverse imports",
+            ));
+        }
         if let Some(direct_imports) = state.graph().direct_imports(&downstream) {
             for imp in direct_imports {
+                usage.import_rows_examined = usage.import_rows_examined.saturating_add(1);
+                if usage.import_rows_examined > request.limits.max_import_rows_examined {
+                    return Outcome::Inconclusive(resource_inconclusive(
+                        StructuralUnit::ProducedNodes,
+                        request.limits.max_import_rows_examined,
+                        usage.import_rows_examined,
+                    ));
+                }
                 reverse_graph
                     .entry(imp.module.clone())
                     .or_default()
@@ -883,15 +1080,14 @@ pub fn compute_invalidation_cone_cancellable(
 
     // Track best witness path to each discovered module
     let mut impacted: BTreeMap<ModuleId, WitnessPath> = BTreeMap::new();
-    let mut worklist: Vec<ModuleId> = Vec::new();
+    let mut worklist: BTreeSet<ModuleId> = BTreeSet::new();
 
     for (seed_mod, path) in seeds {
         impacted.insert(seed_mod.clone(), path);
-        worklist.push(seed_mod);
+        worklist.insert(seed_mod);
     }
-    worklist.sort();
 
-    while !worklist.is_empty() {
+    while let Some(curr_mod) = worklist.pop_first() {
         if let Some(p) = probe
             && p.is_cancelled()
         {
@@ -900,7 +1096,6 @@ pub fn compute_invalidation_cone_cancellable(
             ));
         }
 
-        let curr_mod = worklist.remove(0);
         let curr_path = match impacted.get(&curr_mod) {
             Some(p) => p.clone(),
             None => continue,
@@ -967,25 +1162,27 @@ pub fn compute_invalidation_cone_cancellable(
                     },
                 };
 
-                let should_update = match impacted.get(downstream_mod) {
-                    None => true,
-                    Some(existing) => candidate_path.cmp_preference(existing) == Ordering::Less,
+                let (is_new, should_update) = match impacted.get(downstream_mod) {
+                    None => (true, true),
+                    Some(existing) => (
+                        false,
+                        candidate_path.cmp_preference(existing) == Ordering::Less,
+                    ),
                 };
 
                 if should_update {
-                    usage.modules_discovered = usage.modules_discovered.saturating_add(1);
-                    if usage.modules_discovered > request.limits.max_modules_discovered {
-                        return Outcome::Inconclusive(resource_inconclusive(
-                            StructuralUnit::ProducedNodes,
-                            request.limits.max_modules_discovered,
-                            usage.modules_discovered,
-                        ));
+                    if is_new {
+                        usage.modules_discovered = usage.modules_discovered.saturating_add(1);
+                        if usage.modules_discovered > request.limits.max_modules_discovered {
+                            return Outcome::Inconclusive(resource_inconclusive(
+                                StructuralUnit::ProducedNodes,
+                                request.limits.max_modules_discovered,
+                                usage.modules_discovered,
+                            ));
+                        }
                     }
                     impacted.insert(downstream_mod.clone(), candidate_path);
-                    if !worklist.contains(downstream_mod) {
-                        worklist.push(downstream_mod.clone());
-                        worklist.sort();
-                    }
+                    worklist.insert(downstream_mod.clone());
                 }
             }
         }
@@ -1009,7 +1206,16 @@ pub fn compute_invalidation_cone_cancellable(
     }
 
     let mut impacted_records = BTreeMap::new();
+    let mut output_bytes = 0usize;
     for (m, p) in impacted {
+        let witness_bytes: usize = p
+            .edges
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(e.byte_size()));
+        output_bytes = output_bytes
+            .saturating_add(m.name().to_display_string().len())
+            .saturating_add(witness_bytes)
+            .saturating_add(16);
         impacted_records.insert(
             m.clone(),
             ImpactedModuleRecord {
@@ -1019,13 +1225,26 @@ pub fn compute_invalidation_cone_cancellable(
             },
         );
     }
+    for m in &unaffected {
+        output_bytes = output_bytes
+            .saturating_add(m.name().to_display_string().len())
+            .saturating_add(8);
+    }
 
     usage.output_records = impacted_records.len() + unaffected.len();
+    usage.output_bytes = output_bytes;
     if usage.output_records > request.limits.max_output_records {
         return Outcome::Inconclusive(resource_inconclusive(
             StructuralUnit::ProducedNodes,
             request.limits.max_output_records,
             usage.output_records,
+        ));
+    }
+    if usage.output_bytes > request.limits.max_output_bytes {
+        return Outcome::Inconclusive(resource_inconclusive(
+            StructuralUnit::InputBytes,
+            request.limits.max_output_bytes,
+            usage.output_bytes,
         ));
     }
 
@@ -1034,7 +1253,7 @@ pub fn compute_invalidation_cone_cancellable(
         provenance_root: actual_prov_root,
         logical_root: request.committed_logical_root,
         descriptor_digest,
-        effective_request_digest: None,
+        effective_request_digest: eff_request_digest,
         impacted: impacted_records,
         unaffected,
         usage,
@@ -1683,5 +1902,140 @@ mod tests {
                 assert_eq!(res.cache_key(), baseline.cache_key());
             }
         }
+    }
+
+    #[test]
+    fn descriptor_digest_separates_add_remove_import_flags_and_name_boundaries() {
+        let mod_a = ModuleId::new(Name::from_components(["A"]));
+        let mod_b = ModuleId::new(Name::from_components(["B"]));
+        let ev = ArtifactEvidence {
+            epoch: test_epoch(),
+            grade: ArtifactGrade::Verified,
+            producer: ArtifactProducer::FrankenLean,
+            content_digest: hash(Domain::DeclContent, b"payload"),
+        };
+
+        // Adding vs removing an artifact must never collide.
+        let add_art = ChangeDescriptorV1::Artifact {
+            module: mod_a.clone(),
+            old_evidence: None,
+            new_evidence: Some(ev.clone()),
+        };
+        let rem_art = ChangeDescriptorV1::Artifact {
+            module: mod_a.clone(),
+            old_evidence: Some(ev),
+            new_evidence: None,
+        };
+        assert_ne!(add_art.descriptor_digest(), rem_art.descriptor_digest());
+
+        // Import topology flag change and list split boundary must never collide.
+        let imp_priv = DirectImport::new(mod_b.clone(), false, false, false);
+        let imp_pub = DirectImport::new(mod_b.clone(), false, true, false);
+        let top_flag = ChangeDescriptorV1::DirectImportTopology {
+            module: mod_a.clone(),
+            old_imports: vec![imp_priv.clone()],
+            new_imports: vec![imp_pub],
+        };
+        let top_noop = ChangeDescriptorV1::DirectImportTopology {
+            module: mod_a.clone(),
+            old_imports: vec![imp_priv.clone()],
+            new_imports: vec![imp_priv.clone()],
+        };
+        let top_remove = ChangeDescriptorV1::DirectImportTopology {
+            module: mod_a.clone(),
+            old_imports: vec![imp_priv.clone()],
+            new_imports: vec![],
+        };
+        let top_add = ChangeDescriptorV1::DirectImportTopology {
+            module: mod_a.clone(),
+            old_imports: vec![],
+            new_imports: vec![imp_priv],
+        };
+        assert_ne!(top_flag.descriptor_digest(), top_noop.descriptor_digest());
+        assert_ne!(top_remove.descriptor_digest(), top_add.descriptor_digest());
+
+        // Declaration add vs remove must never collide.
+        let d = hash(Domain::DeclContent, b"decl");
+        let add_decl = ChangeDescriptorV1::Declaration {
+            owner: mod_a.clone(),
+            class: DeclarationClass::Declaration,
+            source_ordinal: 0,
+            name: Name::from_components(["foo"]),
+            old_identity: None,
+            new_identity: Some(d),
+        };
+        let rem_decl = ChangeDescriptorV1::Declaration {
+            owner: mod_a,
+            class: DeclarationClass::Declaration,
+            source_ordinal: 0,
+            name: Name::from_components(["foo"]),
+            old_identity: Some(d),
+            new_identity: None,
+        };
+        assert_ne!(add_decl.descriptor_digest(), rem_decl.descriptor_digest());
+    }
+
+    #[test]
+    fn resource_limits_enforced_on_isolated_seed_output_bytes_and_effective_request_bound() {
+        let state = make_test_dag_state();
+        let root = state.manifest().root();
+        let mod_e = ModuleId::new(Name::from_components(["E"]));
+        let old_ev_e = state
+            .manifest()
+            .record(&mod_e)
+            .unwrap()
+            .module()
+            .artifact
+            .clone();
+        let mut new_ev_e = old_ev_e.clone();
+        new_ev_e.content_digest = hash(Domain::DeclContent, b"E_mod");
+        let desc = ChangeDescriptorV1::Artifact {
+            module: mod_e.clone(),
+            old_evidence: Some(old_ev_e),
+            new_evidence: Some(new_ev_e),
+        };
+
+        // Even an isolated module must respect max_modules_discovered = 0.
+        let zero_mods = InvalidationLimitsV1 {
+            max_modules_discovered: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            compute_invalidation_cone(
+                &state,
+                &InvalidationRequestV1::new(root, desc.clone()).with_limits(zero_mods),
+            ),
+            Outcome::Inconclusive(_)
+        ));
+
+        // max_output_bytes must be accounted and enforced.
+        let tiny_out = InvalidationLimitsV1 {
+            max_output_bytes: 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            compute_invalidation_cone(
+                &state,
+                &InvalidationRequestV1::new(root, desc.clone()).with_limits(tiny_out),
+            ),
+            Outcome::Inconclusive(_)
+        ));
+
+        // EffectiveImportRequest must populate effective_request_digest in cone & cache key.
+        let eff_req = EffectiveImportRequest::new(
+            vec![DirectImport::new(mod_e, true, true, false)],
+            GlobalOLeanLevel::Exported,
+        );
+        let cone = expect_complete(compute_invalidation_cone(
+            &state,
+            &InvalidationRequestV1::new(root, desc).with_effective_request(eff_req),
+        ))
+        .unwrap();
+        assert!(cone.effective_request_digest.is_some());
+        assert!(cone.usage.output_bytes > 0);
+        assert_eq!(
+            cone.cache_key().effective_request_digest,
+            cone.effective_request_digest
+        );
     }
 }

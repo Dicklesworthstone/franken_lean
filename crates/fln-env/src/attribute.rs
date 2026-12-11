@@ -525,8 +525,22 @@ impl AttributeState {
                         return Err(AttributeError::Idempotent);
                     }
                     // Priority orders: the family's priority compares inside
-                    // the payload; a different application replaces by
-                    // priority, equal priority keeps the first.
+                    // the payload; a strictly higher priority replaces, while
+                    // equal or lower priority preserves the existing entry.
+                    if let (
+                        Payload::SimpEntry {
+                            priority: existing_priority,
+                            ..
+                        },
+                        Payload::SimpEntry {
+                            priority: new_priority,
+                            ..
+                        },
+                    ) = (&existing.payload, &assignment.payload)
+                        && *new_priority <= *existing_priority
+                    {
+                        return Ok(self.clone());
+                    }
                     return Ok(self.with_assignment(key, assignment));
                 }
                 DuplicateLaw::Replace => {
@@ -1208,7 +1222,7 @@ impl AttributeState {
             target: assignment.target.clone(),
         };
         let law = definition.family.duplicate_law();
-        if self.assignments.contains_key(&key) {
+        if let Some(existing) = self.assignments.get(&key) {
             return match law {
                 DuplicateLaw::SetNoOp => Err(AttributeError::Idempotent),
                 DuplicateLaw::PerRow => Err(AttributeError::Conflict {
@@ -1216,10 +1230,23 @@ impl AttributeState {
                     target: assignment.target.to_display_string(),
                     law: "per-row",
                 }),
-                _ if self.assignments.get(&key).map(|e| &e.payload)
-                    == Some(&assignment.payload) =>
-                {
-                    Err(AttributeError::Idempotent)
+                _ if existing.payload == assignment.payload => Err(AttributeError::Idempotent),
+                DuplicateLaw::PriorityOrdered => {
+                    if let (
+                        Payload::SimpEntry {
+                            priority: existing_priority,
+                            ..
+                        },
+                        Payload::SimpEntry {
+                            priority: new_priority,
+                            ..
+                        },
+                    ) = (&existing.payload, &assignment.payload)
+                        && *new_priority <= *existing_priority
+                    {
+                        return Ok(self.clone());
+                    }
+                    self.try_insert_budgeted(key, assignment, expanded_weight, budget)
                 }
                 _ => self.try_insert_budgeted(key, assignment, expanded_weight, budget),
             };
@@ -1728,5 +1755,94 @@ mod named_mutant_tests {
             .assignment(&name_of("simp"), &name_of("Payload.probe"))
             .expect("stored");
         assert_eq!(stored.payload, Payload::Opaque(bytes));
+    }
+
+    #[test]
+    fn priority_ordered_preserves_equal_or_higher_priority_and_replaces_only_on_strictly_higher() {
+        let base = state();
+        let first = base
+            .assign(Assignment {
+                attribute: name_of("simp"),
+                target: name_of("Prio.lemma"),
+                payload: Payload::SimpEntry {
+                    post: true,
+                    priority: 1000,
+                },
+                kind: AttributeKind::Global,
+                provenance: "first".to_string(),
+            })
+            .expect("first assign");
+
+        // Equal priority with different polarity keeps the first application.
+        let equal_prio = first
+            .assign(Assignment {
+                attribute: name_of("simp"),
+                target: name_of("Prio.lemma"),
+                payload: Payload::SimpEntry {
+                    post: false,
+                    priority: 1000,
+                },
+                kind: AttributeKind::Global,
+                provenance: "equal".to_string(),
+            })
+            .expect("equal priority");
+        assert_eq!(
+            equal_prio
+                .assignment(&name_of("simp"), &name_of("Prio.lemma"))
+                .unwrap()
+                .payload,
+            Payload::SimpEntry {
+                post: true,
+                priority: 1000
+            }
+        );
+
+        // Lower priority also preserves the higher-priority first entry.
+        let lower_prio = first
+            .assign(Assignment {
+                attribute: name_of("simp"),
+                target: name_of("Prio.lemma"),
+                payload: Payload::SimpEntry {
+                    post: false,
+                    priority: 500,
+                },
+                kind: AttributeKind::Global,
+                provenance: "lower".to_string(),
+            })
+            .expect("lower priority");
+        assert_eq!(
+            lower_prio
+                .assignment(&name_of("simp"), &name_of("Prio.lemma"))
+                .unwrap()
+                .payload,
+            Payload::SimpEntry {
+                post: true,
+                priority: 1000
+            }
+        );
+
+        // Strictly higher priority replaces the entry.
+        let higher_prio = first
+            .assign(Assignment {
+                attribute: name_of("simp"),
+                target: name_of("Prio.lemma"),
+                payload: Payload::SimpEntry {
+                    post: false,
+                    priority: 2000,
+                },
+                kind: AttributeKind::Global,
+                provenance: "higher".to_string(),
+            })
+            .expect("higher priority");
+        assert_eq!(
+            higher_prio
+                .assignment(&name_of("simp"), &name_of("Prio.lemma"))
+                .unwrap()
+                .payload,
+            Payload::SimpEntry {
+                post: false,
+                priority: 2000
+            }
+        );
     }
 }

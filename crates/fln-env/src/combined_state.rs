@@ -48,7 +48,7 @@ use crate::attribute::{Assignment, AttributeError, AttributeState, AttributeStat
 use crate::lifecycle::{
     ProvenanceCheckpoint, ProvenanceCheckpointMode, ProvenanceLifecycleError,
     ProvenanceLifecycleLimits, ProvenanceMergeConflict, ProvenanceMergeError,
-    ProvenanceMergePlanV1,
+    ProvenanceMergePlanV1, ProvenanceRestoreError, ProvenanceRestorePlanV1,
 };
 use crate::module_apply::{
     ModuleApplyCommitError, ModuleApplyReceipt, ModuleApplyState, ModuleApplyStateError,
@@ -375,11 +375,12 @@ impl PreparedCombinedModulePlan {
 
         let new_combined_state =
             CombinedState::new(module_commit.state().clone(), new_attribute_state);
+        let new_attribute_digest = new_combined_state.attribute_digest();
 
         Outcome::complete(Ok(CommittedCombinedModuleApply {
             state: new_combined_state,
             module_receipt: module_commit.receipt().clone().into(),
-            attribute_digest: self.base_attribute_digest,
+            attribute_digest: new_attribute_digest,
             usage: self.usage,
             authority_axes: self.authority_axes,
         }))
@@ -550,9 +551,10 @@ impl CombinedProvenanceCheckpoint {
 
         let mut suffix_assignments = Vec::new();
         for assignment in state.attribute_state().all_assignments() {
-            if !base
+            if base
                 .attribute_state()
-                .has_attr(&assignment.attribute, &assignment.target)
+                .assignment(&assignment.attribute, &assignment.target)
+                != Some(assignment)
             {
                 suffix_assignments.push(assignment.clone());
             }
@@ -601,7 +603,8 @@ impl CombinedProvenanceCheckpoint {
         }
     }
 
-    /// Restore this combined checkpoint onto a base state.
+    /// Restore this combined checkpoint onto a base state, replaying BOTH module
+    /// provenance/declarations/extensions AND attribute assignments atomically.
     pub fn restore(
         &self,
         base: &CombinedState,
@@ -622,8 +625,32 @@ impl CombinedProvenanceCheckpoint {
             }));
         }
 
+        let mod_plan = match ProvenanceRestorePlanV1::preflight(
+            base.module_state(),
+            &self.module_checkpoint,
+            &ProvenanceLifecycleLimits::default(),
+            cancellation,
+        ) {
+            Outcome::Complete(Ok(plan)) => plan,
+            Outcome::Complete(Err(err)) => {
+                return Outcome::complete(Err(CombinedLifecycleError::ModuleRestore(err)));
+            }
+            Outcome::Inconclusive(inc) => return Outcome::Inconclusive(inc),
+            Outcome::InternalFault(fault) => return Outcome::InternalFault(fault),
+        };
+
+        let restored_module_state = match mod_plan.apply(base.module_state().clone()) {
+            Ok(state) => state,
+            Err(err) => {
+                return Outcome::complete(Err(CombinedLifecycleError::ModuleRestore(err)));
+            }
+        };
+
         let mut new_attr = base.attribute_state().clone();
         for assignment in self.attribute_assignments.iter() {
+            if new_attr.assignment(&assignment.attribute, &assignment.target) == Some(assignment) {
+                continue;
+            }
             new_attr = match new_attr.assign(assignment.clone()) {
                 Ok(s) => s,
                 Err(err) => {
@@ -632,7 +659,13 @@ impl CombinedProvenanceCheckpoint {
             };
         }
 
-        let restored_state = CombinedState::new(base.module_state().clone(), new_attr);
+        let restored_state = CombinedState::new(restored_module_state, new_attr);
+        if restored_state.provenance_root() != self.provenance_root
+            || restored_state.logical_root() != self.logical_root
+            || restored_state.attribute_digest() != self.attribute_digest
+        {
+            return Outcome::complete(Err(CombinedLifecycleError::FinalStateMismatch));
+        }
 
         Outcome::complete(Ok(restored_state))
     }
@@ -700,27 +733,29 @@ impl CombinedProvenanceMergePlan {
             conflicts.push(CombinedMergeConflict::Provenance(prov_conflict.clone()));
         }
 
-        // Merge attribute assignments
+        // Merge attribute assignments (handling both newly added and modified keys relative to base).
         let mut planned_assignments = Vec::new();
         for assignment in theirs.attribute_state().all_assignments() {
-            if !base
+            let base_assignment = base
                 .attribute_state()
-                .has_attr(&assignment.attribute, &assignment.target)
-            {
-                if let Some(ours_assignment) = ours
-                    .attribute_state()
-                    .assignment(&assignment.attribute, &assignment.target)
-                {
-                    if ours_assignment != assignment {
-                        conflicts.push(CombinedMergeConflict::AttributeConflict {
-                            attribute: assignment.attribute.to_display_string(),
-                            target: assignment.target.to_display_string(),
-                            reason: "concurrent conflicting attribute assignment".to_string(),
-                        });
-                    }
-                } else {
-                    planned_assignments.push(assignment.clone());
-                }
+                .assignment(&assignment.attribute, &assignment.target);
+            if base_assignment == Some(assignment) {
+                continue;
+            }
+            let ours_assignment = ours
+                .attribute_state()
+                .assignment(&assignment.attribute, &assignment.target);
+            if ours_assignment == Some(assignment) {
+                continue;
+            }
+            if ours_assignment == base_assignment {
+                planned_assignments.push(assignment.clone());
+            } else {
+                conflicts.push(CombinedMergeConflict::AttributeConflict {
+                    attribute: assignment.attribute.to_display_string(),
+                    target: assignment.target.to_display_string(),
+                    reason: "concurrent conflicting attribute assignment".to_string(),
+                });
             }
         }
 
@@ -755,11 +790,25 @@ impl CombinedProvenanceMergePlan {
         &self.conflicts
     }
 
-    /// Apply the merge plan onto base/ours state.
+    /// Revalidate `ours` and apply BOTH the module provenance merge and the
+    /// attribute state plan atomically.
     pub fn apply(self, ours: &CombinedState) -> Result<CombinedState, CombinedMergeApplyError> {
         if self.has_conflicts() {
             return Err(CombinedMergeApplyError::ConflictsPresent(self.conflicts));
         }
+
+        let current_ours = ours.combined_root();
+        if current_ours != self.ours_combined_root {
+            return Err(CombinedMergeApplyError::StaleOurs {
+                expected: self.ours_combined_root,
+                actual: current_ours,
+            });
+        }
+
+        let merged_module_state = self
+            .provenance_merge
+            .apply_onto_ours(ours.module_state())
+            .map_err(CombinedMergeApplyError::ProvenanceMerge)?;
 
         let new_attr = match self.attribute_plan {
             Some(plan) => plan
@@ -768,7 +817,7 @@ impl CombinedProvenanceMergePlan {
             None => ours.attribute_state().clone(),
         };
 
-        Ok(CombinedState::new(ours.module_state().clone(), new_attr))
+        Ok(CombinedState::new(merged_module_state, new_attr))
     }
 }
 
@@ -880,18 +929,24 @@ impl std::error::Error for StagedClosureCommitError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CombinedLifecycleError {
     ModuleProvenance(ProvenanceLifecycleError),
+    ModuleRestore(ProvenanceRestoreError),
     StaleBaseAttribute { expected: String, actual: String },
     AttributeAssign(AttributeError),
+    FinalStateMismatch,
 }
 
 impl fmt::Display for CombinedLifecycleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ModuleProvenance(err) => write!(f, "module provenance lifecycle error: {err:?}"),
+            Self::ModuleRestore(err) => write!(f, "module provenance restore error: {err:?}"),
             Self::StaleBaseAttribute { expected, actual } => {
                 write!(f, "stale base attribute: expected {expected}, got {actual}")
             }
             Self::AttributeAssign(err) => write!(f, "attribute assignment error: {err}"),
+            Self::FinalStateMismatch => {
+                f.write_str("restored combined state roots do not match checkpoint")
+            }
         }
     }
 }
@@ -918,6 +973,8 @@ impl std::error::Error for CombinedMergeError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CombinedMergeApplyError {
     ConflictsPresent(Vec<CombinedMergeConflict>),
+    StaleOurs { expected: Digest, actual: Digest },
+    ProvenanceMerge(ProvenanceMergeError),
     AttributePublish(PlanError),
 }
 
@@ -927,6 +984,13 @@ impl fmt::Display for CombinedMergeApplyError {
             Self::ConflictsPresent(conflicts) => {
                 write!(f, "cannot apply merge with {} conflicts", conflicts.len())
             }
+            Self::StaleOurs { expected, actual } => {
+                write!(
+                    f,
+                    "ours combined state moved since preflight: expected {expected}, got {actual}"
+                )
+            }
+            Self::ProvenanceMerge(err) => write!(f, "module provenance merge error: {err:?}"),
             Self::AttributePublish(err) => write!(f, "attribute publication error: {err}"),
         }
     }
@@ -1297,6 +1361,73 @@ pub mod tests {
         match commit_res {
             Outcome::Complete(Err(CombinedCommitError::StaleBase)) => {}
             other => panic!("expected StaleBase error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn commit_reports_updated_attribute_digest_and_paired_checkpoint_restores_modules() {
+        let base = CombinedState::new(
+            CombinedState::empty().module_state().clone(),
+            sample_census_state(),
+        );
+        let mod_plan = sample_module_apply_plan(&base, "RestoredMod");
+        let attr_plan = AttributeStatePlan::cut(
+            base.attribute_state(),
+            vec![Assignment {
+                attribute: name("simp"),
+                target: name("RestoredMod.thm"),
+                payload: Payload::Unit,
+                kind: AttributeKind::Global,
+                provenance: "test".to_string(),
+            }],
+        );
+        let plan = PreparedCombinedModulePlan::prepare(
+            &base,
+            ModuleId::new(name("RestoredMod")),
+            mod_plan,
+            attr_plan,
+            CombinedAuthorityAxes::default(),
+            CombinedUsageSummary::default(),
+        )
+        .expect("prepare");
+        let committed = match plan.commit(&base, None) {
+            Outcome::Complete(Ok(c)) => c,
+            other => panic!("expected commit success, got {other:?}"),
+        };
+        assert_eq!(
+            committed.attribute_digest,
+            committed.state.attribute_digest(),
+            "committed receipt must carry the NEW attribute digest, not base's"
+        );
+        assert_ne!(committed.attribute_digest, base.attribute_digest());
+
+        // Suffix and full checkpoints must restore BOTH module state AND attributes!
+        for cp in [
+            CombinedProvenanceCheckpoint::capture_suffix(&committed.state, &base)
+                .expect("suffix cp"),
+            CombinedProvenanceCheckpoint::capture_full(&committed.state),
+        ] {
+            let restored = match cp.restore(&base, None) {
+                Outcome::Complete(Ok(s)) => s,
+                other => panic!("restore failed: {other:?}"),
+            };
+            assert_eq!(
+                restored.provenance_root(),
+                committed.state.provenance_root()
+            );
+            assert_eq!(restored.logical_root(), committed.state.logical_root());
+            assert_eq!(
+                restored.attribute_digest(),
+                committed.state.attribute_digest()
+            );
+            assert!(
+                restored
+                    .module_state()
+                    .manifest()
+                    .record(&ModuleId::new(name("RestoredMod")))
+                    .is_some(),
+                "restored combined state must actually contain RestoredMod!"
+            );
         }
     }
 }
