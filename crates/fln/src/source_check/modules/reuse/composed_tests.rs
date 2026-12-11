@@ -423,13 +423,17 @@ fn a_larger_verified_diamond_serves_subsets_and_reordered_roots() {
             assert_eq!((report.reused_modules, report.council_modules), (3, 0));
             same_import(&cold, &warm);
             same_source_contexts(&cold, &warm);
+            // The declarations do not depend on the order of the roots. The metadata
+            // engine's root does: each module's source reducibility rows join that
+            // extension's journal in import order, as the pin keeps an imported
+            // extension's entries per module in module order.
             if let Some(root) = previous {
                 assert_eq!(
-                    root, warm.result_logical_root,
+                    root, warm.checked.result_logical_root,
                     "the same pure declaration world"
                 );
             }
-            previous = Some(warm.result_logical_root);
+            previous = Some(warm.checked.result_logical_root);
         }
     });
 }
@@ -1011,30 +1015,46 @@ fn an_ambient_legacy_admission_does_not_seed_a_context_free_module_record() {
                 &[],
             ),
         ];
+        // Fixture.B uses Fixture.A's axioms without importing Fixture.A. The council
+        // establishes each module's declarations from its own imports at every worker
+        // count, so A's presence in the set admits nothing for B: both postures refuse
+        // the pair, and neither leaves a record that could later serve B alone.
+        fn refused(artifacts: &Artifacts, roots: &[Name], posture: ImportPostureRequest<'_>) {
+            let result = Engine::builder()
+                .build_empty()
+                .import_olean_modules_with_posture(
+                    &inputs(artifacts),
+                    roots,
+                    &KVMap::new(),
+                    limits(1),
+                    posture,
+                    None,
+                );
+            match result {
+                Err(SourceOleanImportError::Check(error)) => assert!(
+                    matches!(error.as_ref(), OleanCheckError::MissingConstants { declaration, names }
+                        if *declaration == n("Fixture.b")
+                            && *names == [n("Fixture.P"), n("Fixture.p")]),
+                    "{error:?}"
+                ),
+                Err(other) => panic!("expected the unimported witness refused: {other:?}"),
+                Ok(_) => panic!("the unimported witness was admitted"),
+            }
+        }
         let store = Memory::default();
         let checker = identity("composed ambient refusal");
         let roots = [n("Fixture.A"), n("Fixture.B")];
-        let (cold, _) = import_with(&inputs(&artifacts), &roots, ImportPostureRequest::Recheck);
-        let (actual, report) = import_with(&inputs(&artifacts), &roots, reuse(checker, &store));
-        assert_eq!(report.admission, ImportAdmission::Council);
-        same_import(&cold, &actual);
+        refused(&artifacts, &roots, ImportPostureRequest::Recheck);
+        refused(&artifacts, &roots, reuse(checker, &store));
         assert!(
             module_records(&store).is_empty(),
-            "a legacy ambient result cannot seed modules"
+            "a refused import seeds no module record"
         );
-        let alone = subset(&artifacts, &["Fixture.B"]);
-        let result = Engine::builder()
-            .build_empty()
-            .import_olean_modules_with_posture(
-                &inputs(&alone),
-                &[n("Fixture.B")],
-                &KVMap::new(),
-                limits(1),
-                reuse(checker, &store),
-                None,
-            );
-        assert!(matches!(result, Err(SourceOleanImportError::Check(error))
-            if matches!(*error, OleanCheckError::MissingConstants { .. })));
+        refused(
+            &subset(&artifacts, &["Fixture.B"]),
+            &[n("Fixture.B")],
+            reuse(checker, &store),
+        );
         assert!(module_records(&store).is_empty());
     });
 }
