@@ -341,6 +341,9 @@ pub fn redact_events(events: &[JournalEvent], policy: &RedactionPolicy) -> Vec<J
         }
         match &ev.payload {
             JournalEventPayload::Node(node) => {
+                if dropped_nodes.contains(&node.id) {
+                    continue;
+                }
                 let mut cloned = node.clone();
                 if policy.strip_timestamps {
                     cloned.timestamp_ns = 0;
@@ -349,7 +352,7 @@ pub fn redact_events(events: &[JournalEvent], policy: &RedactionPolicy) -> Vec<J
                 out.push(JournalEvent {
                     seq: ev.seq,
                     payload: JournalEventPayload::Node(cloned),
-                    secret_tainted: false,
+                    secret_tainted: ev.secret_tainted,
                 });
             }
             JournalEventPayload::Edge { edge, meta } => {
@@ -373,7 +376,7 @@ pub fn redact_events(events: &[JournalEvent], policy: &RedactionPolicy) -> Vec<J
                         edge: edge.clone(),
                         meta: cloned_meta,
                     },
-                    secret_tainted: false,
+                    secret_tainted: ev.secret_tainted,
                 });
             }
         }
@@ -446,15 +449,20 @@ fn maybe_pseudo_name(prefix: &str, name: &Name, pseudonymize: bool) -> Name {
     if !pseudonymize {
         return name.clone();
     }
-    let display = name.to_display_string();
-    Name::from_components([pseudonym_str(prefix, &display).as_str()])
+    let mut encoded = Vec::new();
+    write_name(&mut encoded, name);
+    Name::from_components([pseudonym_bytes(prefix, &encoded).as_str()])
 }
 
 fn pseudonym_str(prefix: &str, raw: &str) -> String {
+    pseudonym_bytes(prefix, raw.as_bytes())
+}
+
+fn pseudonym_bytes(prefix: &str, raw: &[u8]) -> String {
     let mut input = Vec::with_capacity(prefix.len() + 1 + raw.len());
     input.extend_from_slice(prefix.as_bytes());
     input.push(b':');
-    input.extend_from_slice(raw.as_bytes());
+    input.extend_from_slice(raw);
     let digest = sha256(&input);
     let mut hex = String::with_capacity(prefix.len() + 1 + 16);
     hex.push_str(prefix);
@@ -478,8 +486,24 @@ fn nibble_hex(v: u8) -> char {
 // §15.4 — Canonical `FLNTRCE1` ReplayBundle codec + self-contained SHA-256
 // ---------------------------------------------------------------------------
 
+/// Compute the canonical SHA-256 seal covering BOTH `declarations` and
+/// `trace_bytes` so neither header metadata nor trace payload can be tampered
+/// with silently.
+fn replay_bundle_digest(declarations: &[Name], trace_bytes: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(16 + trace_bytes.len());
+    buf.extend_from_slice(REPLAY_BUNDLE_MAGIC);
+    buf.extend_from_slice(&TRACE_CODEC_VERSION.to_le_bytes());
+    buf.extend_from_slice(&(declarations.len() as u64).to_le_bytes());
+    for decl in declarations {
+        write_name(&mut buf, decl);
+    }
+    buf.extend_from_slice(&(trace_bytes.len() as u64).to_le_bytes());
+    buf.extend_from_slice(trace_bytes);
+    sha256(&buf)
+}
+
 /// Pack a deterministic, optionally redacted [`ReplayBundle`] sealed with a
-/// canonical SHA-256 content hash over `trace_bytes`.
+/// canonical SHA-256 content hash covering both `declarations` and `trace_bytes`.
 pub fn pack_replay_bundle(
     declarations: &[Name],
     events: &[JournalEvent],
@@ -489,12 +513,27 @@ pub fn pack_replay_bundle(
         Some(policy) => {
             let mut tainted_decls: BTreeSet<Name> = BTreeSet::new();
             if policy.drop_secret_tainted {
+                let mut tainted_ids: BTreeSet<TraceId> = BTreeSet::new();
                 for ev in events {
                     if ev.secret_tainted
                         && let JournalEventPayload::Node(ref node) = ev.payload
-                        && let ProofGraphNodeKind::Declaration { ref name } = node.kind
                     {
-                        tainted_decls.insert(name.clone());
+                        tainted_ids.insert(node.id);
+                    }
+                }
+                for ev in events {
+                    if let JournalEventPayload::Node(ref node) = ev.payload
+                        && (ev.secret_tainted || tainted_ids.contains(&node.id))
+                    {
+                        match &node.kind {
+                            ProofGraphNodeKind::Declaration { name } => {
+                                tainted_decls.insert(name.clone());
+                            }
+                            ProofGraphNodeKind::KernelVerdict { declaration, .. } => {
+                                tainted_decls.insert(declaration.clone());
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -511,7 +550,7 @@ pub fn pack_replay_bundle(
     };
 
     let trace_bytes = encode_events(&exported_events);
-    let hash = sha256(&trace_bytes);
+    let hash = replay_bundle_digest(&exported_decls, &trace_bytes);
     ReplayBundle {
         hash,
         declarations: exported_decls,
@@ -519,8 +558,9 @@ pub fn pack_replay_bundle(
     }
 }
 
-/// Verify SHA-256 integrity and decode canonical `FLNTRCE1` events from a
-/// [`ReplayBundle`] under explicit [`TraceLimits`] (FL-INV-07).
+/// Verify SHA-256 integrity (over both `declarations` and `trace_bytes`) and
+/// decode canonical `FLNTRCE1` events from a [`ReplayBundle`] under explicit
+/// [`TraceLimits`] (FL-INV-07).
 pub fn unpack_replay_bundle(
     bundle: &ReplayBundle,
     limits: TraceLimits,
@@ -528,7 +568,10 @@ pub fn unpack_replay_bundle(
     if bundle.trace_bytes.len() > limits.max_bytes {
         return Err(TraceInconclusive::ByteLimit.into());
     }
-    let actual = sha256(&bundle.trace_bytes);
+    if bundle.declarations.len() > limits.max_nodes {
+        return Err(TraceInconclusive::NodeLimit.into());
+    }
+    let actual = replay_bundle_digest(&bundle.declarations, &bundle.trace_bytes);
     if actual != bundle.hash {
         return Err(TraceError::HashMismatch {
             expected: bundle.hash,
@@ -580,7 +623,12 @@ pub fn decode_replay_bundle(
         return Err(TraceInconclusive::NodeLimit.into());
     }
     let mut declarations = Vec::with_capacity(decl_count.min(1024));
+    let mut steps = 0u64;
     for _ in 0..decl_count {
+        steps = steps.saturating_add(1);
+        if steps > limits.max_steps {
+            return Err(TraceInconclusive::StepLimit.into());
+        }
         declarations.push(read_name(&mut r)?);
     }
     let trace_len = usize::try_from(r.u64()?).map_err(|_| TraceInconclusive::ByteLimit)?;
@@ -665,11 +713,22 @@ pub fn decode_events(bytes: &[u8], limits: TraceLimits) -> Result<Vec<JournalEve
         return Err(TraceInconclusive::EventLimit.into());
     }
     let mut events = Vec::with_capacity(count.min(1024));
+    let mut steps = 0u64;
+    let mut decoded_nodes = 0usize;
+    let mut decoded_edges = 0usize;
     for _ in 0..count {
+        steps = steps.saturating_add(1);
+        if steps > limits.max_steps {
+            return Err(TraceInconclusive::StepLimit.into());
+        }
         let seq = r.u64()?;
         let secret_tainted = r.bool()?;
         let payload = match r.u8()? {
             0 => {
+                decoded_nodes = decoded_nodes.saturating_add(1);
+                if decoded_nodes > limits.max_nodes {
+                    return Err(TraceInconclusive::NodeLimit.into());
+                }
                 let id = TraceId(r.u64()?);
                 let completeness = completeness_from_tag(r.u8()?)
                     .ok_or(TraceError::Encoding("invalid completeness tag"))?;
@@ -683,6 +742,10 @@ pub fn decode_events(bytes: &[u8], limits: TraceLimits) -> Result<Vec<JournalEve
                 })
             }
             1 => {
+                decoded_edges = decoded_edges.saturating_add(1);
+                if decoded_edges > limits.max_edges {
+                    return Err(TraceInconclusive::EdgeLimit.into());
+                }
                 let from = TraceId(r.u64()?);
                 let to = TraceId(r.u64()?);
                 let family = edge_family_from_tag(r.u8()?)

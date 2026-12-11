@@ -191,7 +191,12 @@ impl CausalProofGraph {
         let mut sorted: Vec<&JournalEvent> = events.iter().collect();
         sorted.sort_by_key(|ev| ev.seq);
 
+        let mut steps = 0u64;
         for ev in sorted {
+            steps = steps.saturating_add(1);
+            if steps > limits.max_steps {
+                return Err(TraceInconclusive::StepLimit.into());
+            }
             match &ev.payload {
                 JournalEventPayload::Node(node) => {
                     if graph.node_count() >= limits.max_nodes && !graph.nodes.contains_key(&node.id)
@@ -266,6 +271,13 @@ impl CausalProofGraph {
                 continue;
             };
             for &idx in out_ids {
+                if cancel() {
+                    return Err(TraceInconclusive::Cancelled.into());
+                }
+                steps = steps.saturating_add(1);
+                if steps > limits.max_steps {
+                    return Err(TraceInconclusive::StepLimit.into());
+                }
                 let e = &self.edges[idx].edge;
                 let permitted = matches!(
                     e.completeness,
@@ -327,6 +339,13 @@ impl CausalProofGraph {
                 continue;
             };
             for &idx in in_ids {
+                if cancel() {
+                    return Err(TraceInconclusive::Cancelled.into());
+                }
+                steps = steps.saturating_add(1);
+                if steps > limits.max_steps {
+                    return Err(TraceInconclusive::StepLimit.into());
+                }
                 let e = &self.edges[idx].edge;
                 slice_edge_indices.insert(idx);
                 if visited.insert(e.from) {
@@ -480,6 +499,13 @@ impl<'a> AuthoritativeGraphView<'a> {
                 continue;
             };
             for &idx in out_ids {
+                if cancel() {
+                    return Err(TraceInconclusive::Cancelled.into());
+                }
+                steps = steps.saturating_add(1);
+                if steps > limits.max_steps {
+                    return Err(TraceInconclusive::StepLimit.into());
+                }
                 let auth_edge = &self.edges[idx];
                 if !edge_family_in_impact_cone(auth_edge.family(), kind) {
                     continue;
@@ -558,6 +584,13 @@ impl<'a> AuthoritativeGraphView<'a> {
             // never for shared verifier/checker/library targets.
             if walk_incoming && let Some(in_ids) = self.incoming.get(&cur) {
                 for &idx in in_ids {
+                    if cancel() {
+                        return Err(TraceInconclusive::Cancelled.into());
+                    }
+                    steps = steps.saturating_add(1);
+                    if steps > limits.max_steps {
+                        return Err(TraceInconclusive::StepLimit.into());
+                    }
                     let e = &self.edges[idx];
                     if !is_trust_edge(e.family()) {
                         continue;
@@ -589,6 +622,13 @@ impl<'a> AuthoritativeGraphView<'a> {
             // may load further libraries or spawn tools, but do NOT walk incoming.
             if let Some(out_ids) = self.outgoing.get(&cur) {
                 for &idx in out_ids {
+                    if cancel() {
+                        return Err(TraceInconclusive::Cancelled.into());
+                    }
+                    steps = steps.saturating_add(1);
+                    if steps > limits.max_steps {
+                        return Err(TraceInconclusive::StepLimit.into());
+                    }
                     let e = &self.edges[idx];
                     let allowed_outgoing = if walk_incoming {
                         matches!(

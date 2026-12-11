@@ -12,8 +12,9 @@ use fln_trace::{
     DeclSemanticSnapshot, DiffLevel, EdgeFamily, EdgeMetadata, EdgeSpan, ImpactConeKind,
     JournalEventPayload, ProofGraphEdge, ProofGraphNode, ProofGraphNodeKind, RedactionPolicy,
     SemanticConflictKind, SemanticMergeOutcome, TRACE_WIRE_MAGIC, TraceError, TraceId,
-    TraceInconclusive, TraceLimits, TracePhase, TraceRingBuffer, journal_digest,
-    pack_replay_bundle, redact_events, semantic_diff, semantic_merge, unpack_replay_bundle,
+    TraceInconclusive, TraceLimits, TracePhase, TraceRingBuffer, decode_replay_bundle,
+    encode_replay_bundle, journal_digest, pack_replay_bundle, redact_events, semantic_diff,
+    semantic_merge, unpack_replay_bundle,
 };
 
 fn n(parts: &[&str]) -> Name {
@@ -772,4 +773,143 @@ fn fresh_eyes_regressions_trust_cone_isolation_stale_decl_cleanup_privacy_and_co
     };
     assert_eq!(merged.get(&n(&["Lib", "helperB"])), Some(&helper_v2));
     assert!(merged.contains_key(&n(&["Lib", "usesB"])));
+}
+
+#[test]
+fn replay_bundle_seals_declarations_redaction_preserves_taint_and_edge_steps_are_metered() {
+    // 1. ReplayBundle SHA-256 covers BOTH `declarations` and `trace_bytes`:
+    //    tampering with `declarations` alone MUST fail with HashMismatch!
+    let mut ring = TraceRingBuffer::with_capacity(16);
+    ring.record_node(
+        decl_node(1, &["Pub", "a"], CompletenessClass::Complete, 10),
+        false,
+    );
+    let raw = ring.snapshot();
+    let bundle = pack_replay_bundle(&[n(&["Pub", "a"])], &raw, None);
+    let mut tampered_decl = bundle.clone();
+    tampered_decl.declarations.push(n(&["Injected", "evil"]));
+    assert!(matches!(
+        unpack_replay_bundle(&tampered_decl, TraceLimits::default()),
+        Err(TraceError::HashMismatch { .. })
+    ));
+
+    // Also via FLNRPLY1 wire format.
+    let mut wire = encode_replay_bundle(&bundle);
+    // Flip a byte inside the encoded declaration name (after 8+4+32+8 header bytes).
+    wire[54] ^= 0x01;
+    assert!(matches!(
+        decode_replay_bundle(&wire, TraceLimits::default()),
+        Err(TraceError::HashMismatch { .. }) | Err(TraceError::Encoding(_))
+    ));
+
+    // 2. Redaction privacy invariants:
+    //    (a) If a TraceId appears both untainted and secret-tainted in the journal,
+    //        BOTH node events are dropped when `drop_secret_tainted == true`.
+    //    (b) When `drop_secret_tainted == false`, surviving tainted events MUST
+    //        keep `secret_tainted == true` (never silently cleared to false).
+    //    (c) Structurally distinct Names with equal display string ("a.b" vs a.b)
+    //        produce distinct pseudonyms.
+    let mut mixed_ring = TraceRingBuffer::with_capacity(16);
+    mixed_ring.record_node(
+        decl_node(10, &["Sec", "dup"], CompletenessClass::Complete, 1),
+        false,
+    );
+    mixed_ring.record_node(
+        decl_node(10, &["Sec", "dup"], CompletenessClass::Complete, 2),
+        true,
+    );
+    mixed_ring.record_node(
+        ProofGraphNode {
+            id: TraceId(11),
+            kind: ProofGraphNodeKind::Declaration {
+                name: Name::str(Name::str(Name::anonymous(), "a"), "b"),
+            },
+            completeness: CompletenessClass::Complete,
+            timestamp_ns: 3,
+        },
+        false,
+    );
+    mixed_ring.record_node(
+        ProofGraphNode {
+            id: TraceId(12),
+            kind: ProofGraphNodeKind::Declaration {
+                name: Name::str(Name::anonymous(), "a.b"),
+            },
+            completeness: CompletenessClass::Complete,
+            timestamp_ns: 4,
+        },
+        false,
+    );
+    let mixed = mixed_ring.snapshot();
+
+    let drop_policy = RedactionPolicy::default();
+    let dropped = redact_events(&mixed, &drop_policy);
+    assert!(
+        dropped.iter().all(
+            |ev| !matches!(&ev.payload, JournalEventPayload::Node(nd) if nd.id == TraceId(10))
+        ),
+        "untainted duplicate event for secret-tainted TraceId(10) leaked: {dropped:?}"
+    );
+    let pseudo_names: Vec<Name> = dropped
+        .iter()
+        .filter_map(|ev| match &ev.payload {
+            JournalEventPayload::Node(ProofGraphNode {
+                kind: ProofGraphNodeKind::Declaration { name },
+                ..
+            }) => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pseudo_names.len(), 2);
+    assert_ne!(
+        pseudo_names[0], pseudo_names[1],
+        "structurally distinct Names collided under pseudonymization"
+    );
+
+    let keep_policy = RedactionPolicy {
+        drop_secret_tainted: false,
+        ..RedactionPolicy::default()
+    };
+    let kept = redact_events(&mixed, &keep_policy);
+    assert!(
+        kept.iter().any(|ev| ev.secret_tainted),
+        "secret_tainted flag was stripped when drop_secret_tainted == false"
+    );
+
+    // 3. Edge-level step metering: 2 nodes with 20 parallel edges must hit StepLimit
+    //    when max_steps = 5 across impact cone, blame slice, potential cone, and trust cone.
+    let mut multi = CausalProofGraph::new();
+    multi.add_node(decl_node(1, &["M", "src"], CompletenessClass::Complete, 1));
+    multi.add_node(decl_node(2, &["M", "dst"], CompletenessClass::Complete, 2));
+    for _ in 0..20 {
+        multi
+            .add_edge(
+                edge(1, 2, EdgeFamily::ReadsValue, CompletenessClass::Complete),
+                EdgeMetadata::default(),
+            )
+            .unwrap();
+    }
+    let tight = TraceLimits {
+        max_steps: 5,
+        ..TraceLimits::default()
+    };
+    let auth = multi.authoritative_view();
+    assert_eq!(
+        auth.compute_impact_cone(TraceId(1), ImpactConeKind::Definitional, tight, &mut || {
+            false
+        }),
+        Err(TraceError::Inconclusive(TraceInconclusive::StepLimit))
+    );
+    assert_eq!(
+        multi.compute_blame_slice(TraceId(2), tight, &mut || false),
+        Err(TraceError::Inconclusive(TraceInconclusive::StepLimit))
+    );
+    assert_eq!(
+        multi.compute_conservative_potential_cone(TraceId(1), tight, &mut || false),
+        Err(TraceError::Inconclusive(TraceInconclusive::StepLimit))
+    );
+    assert_eq!(
+        auth.compute_trust_cone(&n(&["M", "dst"]), tight, &mut || false),
+        Err(TraceError::Inconclusive(TraceInconclusive::StepLimit))
+    );
 }
