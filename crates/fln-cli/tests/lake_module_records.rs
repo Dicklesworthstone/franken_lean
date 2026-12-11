@@ -397,11 +397,13 @@ fn garbage_names_the_failing_module_and_the_first_unacceptable_byte() {
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
         let error = String::from_utf8(output.stderr).unwrap();
-        let byte = source.find(")))(").unwrap();
+        // The pin refuses at `this`: an argument at the command's column ends the term before
+        // it, and an identifier cannot start a command.
+        let byte = source.find("this is not lean").unwrap();
         assert!(
             error.contains(&format!(
                 "module `{module}`: file 0, command 0, byte {byte}:"
-            )) && error.contains("expected EndOfCommand"),
+            )) && error.contains("parse refused source: unexpected trailing input"),
             "{module} at byte {byte}: {error}"
         );
         assert!(!package.0.join(".lake").exists(), "{error}");

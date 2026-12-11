@@ -96,9 +96,10 @@ fn native_lean_outputs_a_complete_family_and_reimports_it_without_source() {
     let artifact = directory.0.join("Main.olean");
     let output = compile(&directory, &source, &artifact);
     succeeds(&output);
+    // `#check identity` prints the pin's signature line, once.
     assert_eq!(
         String::from_utf8_lossy(&output.stdout)
-            .matches("identity :")
+            .matches("identity (value : Value) : Value\n")
             .count(),
         1,
     );
@@ -179,7 +180,9 @@ fn artifact_output_requires_a_rooted_module_but_read_only_input_keeps_its_fallba
         .output()
         .unwrap();
     succeeds(&checked);
-    assert!(String::from_utf8_lossy(&checked.stdout).contains("identity :"));
+    assert!(
+        String::from_utf8_lossy(&checked.stdout).contains("identity (value : Value) : Value\n")
+    );
 
     let output = compile(&working, &source, &artifact);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -298,12 +301,11 @@ fn the_publication_lock_cannot_be_used_as_an_artifact_destination() {
 #[test]
 fn output_flags_accept_real_compilation_and_reject_conflicting_modes() {
     let directory = Directory::new();
-    let source = directory.write(
-        "Legacy.lean",
-        "prelude\ninductive Value where | no | yes\ndef identity (value : Value) : Value := value\n",
-    );
+    // A module-system file: the pin writes a standalone `.ir` only for one. A legacy file's
+    // executable entries belong inside its `.olean`, which the pin writes alone.
+    let source = directory.write("Flags.lean", METADATA_MODULE);
     for (index, flag) in ["--olean=", "-o"].into_iter().enumerate() {
-        let artifact = directory.0.join(format!("Legacy{index}.olean"));
+        let artifact = directory.0.join(format!("Flags{index}.olean"));
         let output = Command::new(env!("CARGO_BIN_EXE_lean"))
             .current_dir(&directory.0)
             .arg(format!("{flag}{}", artifact.display()))
@@ -313,7 +315,7 @@ fn output_flags_accept_real_compilation_and_reject_conflicting_modes() {
         succeeds(&output);
         assert!(artifact.is_file());
         assert!(artifact.with_extension("ir").is_file());
-        assert!(!artifact.with_extension("olean.server").exists());
+        assert!(artifact.with_extension("olean.server").is_file());
     }
     for mode in ["--stdin", "--src-deps", "--deps-json", "--run"] {
         let output = Command::new(env!("CARGO_BIN_EXE_lean"))
@@ -624,9 +626,8 @@ import Main
 unsafe def main : IO Unit := do
   let env ← Lean.importModules #[{ module := `Consumer, isMeta := true }] {} 1024
   let value ← IO.ofExcept (env.evalConst Value {} `selected)
-  match value with
-  | .no => IO.println "0"
-  | .yes => IO.println "1"
+  -- A prelude module has no `casesOn`, at the pin too, so the enum is read as its scalar.
+  IO.println (unsafeCast value : UInt8)
 "#,
     );
     let output = Command::new(&lean)

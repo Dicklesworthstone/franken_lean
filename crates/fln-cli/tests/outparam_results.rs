@@ -307,8 +307,13 @@ theorem callCoerced_correct (pair : Pair) : SameBox (callCoerced pair) (Box.some
     assert!(accepted.stderr.is_empty(), "{accepted:?}");
     let refused = run(native, "missing.lean");
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    // An elaboration refusal is a positioned diagnostic on stdout, the pin's channel.
+    assert!(refused.stderr.is_empty(), "{refused:?}");
+    let refusal = String::from_utf8_lossy(&refused.stdout);
     assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("unknown record field missing"),
+        refusal.starts_with("missing.lean:")
+            && refusal.contains(": error")
+            && refusal.contains("unknown record field missing"),
         "{refused:?}"
     );
 
