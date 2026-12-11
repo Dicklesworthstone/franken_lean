@@ -212,6 +212,26 @@ def forwardProofSelected (n : Nat) : Nat := consumeProofSelected (n := n)
 }
 
 #[test]
+fn computed_factory_indices_are_bound_before_local_dictionary_specialization() {
+    let source = r#"
+class ComputedPick (n : Nat) where
+  pick : {A : Type} -> A -> A -> A
+instance computedPick (n : Nat) : ComputedPick n :=
+  { pick := fun x y => match n with | 0 => x | _ + 1 => y }
+def consumeComputed {n : Nat} [ComputedPick n] : Nat :=
+  ComputedPick.pick (n := n) 41 42
+def computedIndex (n : Nat) : Nat := n - 1
+def forwardComputed (n : Nat) : Nat := consumeComputed (n := computedIndex n)
+"#;
+    for (argument, expected) in [(0, "41"), (1, "41"), (2, "42")] {
+        execute(
+            &format!("{source}#eval forwardComputed {argument}"),
+            expected,
+        );
+    }
+}
+
+#[test]
 fn scoped_polymorphic_dictionaries_can_retain_computed_constructor_fields() {
     let source = r#"
 class PickAt (n : Nat) where
