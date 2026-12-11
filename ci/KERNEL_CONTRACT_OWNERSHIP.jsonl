@@ -1,4 +1,4 @@
-{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":760,"projection_hash":"f5dcbc70529963beda85fa284f1ff9d378b8cafef533e7af8e0d016b76feb972"}
+{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":764,"projection_hash":"d77842a42db8d9702a8bae58666297297f2e6e3e27f7437c4f0739585d8e667b"}
 {"id":"fln-0bw5"}
 {"id":"fln-0eq8"}
 {"id":"fln-0rxm"}
@@ -140,6 +140,7 @@
 {"id":"fln-eeew"}
 {"id":"fln-eeyn"}
 {"id":"fln-ehb5"}
+{"id":"fln-elab-refusal-command-start-column-30jb"}
 {"id":"fln-ellipsis-argument-elaboration-wj22"}
 {"id":"fln-elp6"}
 {"id":"fln-env-merge-resource-envelope-9m74"}
@@ -198,6 +199,7 @@
 {"id":"fln-gkhu"}
 {"id":"fln-glml"}
 {"id":"fln-golem-ordinary-loops-fbj6"}
+{"id":"fln-grind-modules-subtype-private-target-29r6"}
 {"id":"fln-guard-lifetime-char-boundary-zydy"}
 {"id":"fln-guard-msgs-failing-declarations-fiwe"}
 {"id":"fln-guard-msgs-lls1"}
@@ -264,6 +266,7 @@
 {"id":"fln-l8f"}
 {"id":"fln-lake-clean-symlink-comments-vlp1"}
 {"id":"fln-lake-door-library-journal-writers-44fg"}
+{"id":"fln-lake-olean-facet-never-compiles-ioaw"}
 {"id":"fln-laxj"}
 {"id":"fln-layout-column-false-accepts-cbfm"}
 {"id":"fln-lean-door-frontend-refusal-route-2pxy"}
@@ -322,6 +325,7 @@
 {"id":"fln-parity-ledger-freshness-names-the-run-igxr"}
 {"id":"fln-parity-ledger-l2-pinned-source-qydn"}
 {"id":"fln-parse-before-imports-j8p6"}
+{"id":"fln-parse-error-preceding-whitespace-m39o"}
 {"id":"fln-parser-structural-identity-tzux"}
 {"id":"fln-path-classification-coverage-unbound-9teu"}
 {"id":"fln-peer-header-incremental-4t82"}
