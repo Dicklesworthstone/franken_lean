@@ -580,11 +580,19 @@ fn contradictory_repeated_indices_and_bool_tags_need_no_source_branch() {
 }
 
 #[test]
-fn let_indices_and_huge_literals_are_not_unrolled_into_unary_data() {
+fn a_let_bound_index_is_refused_and_huge_literals_are_not_unrolled_into_unary_data() {
+    // A let-bound index is not unfolded to solve the case equation. Pin (v4.32.0, measured
+    // 2026-12-10): "Dependent elimination failed: Failed to solve equation n = k.succ".
+    reject_because(
+        &format!(
+            "{VEC}\
+            def let_input : Nat := let n := 1; let xs : Vec Nat n := Vec.cons 0 7 Vec.nil; by\n  cases xs with\n  | cons k x tail => exact x"
+        ),
+        "SubstitutionLocal",
+    );
+    // Distinct huge literal indices are decided without unrolling them; the pin accepts this.
     check(&format!(
         "{VEC}\
-    def let_input : Nat := let n := 1; let xs : Vec Nat n := Vec.cons 0 7 Vec.nil; by\n  cases xs with\n  | cons k x tail => exact x\n\
-    theorem let_ok : let_input = 7 := by rfl\n\
     inductive Tag : Nat -> Type where | point : Tag 340282366920938463463374607431768211456\n\
     def huge (x : Tag 340282366920938463463374607431768211457) : Nat := by cases x"
     ));

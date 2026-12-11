@@ -285,16 +285,22 @@ fn nonclasses_and_missing_instances_are_visible_refusals() {
 fn prelude_instance_primitives_bootstrap_without_a_source_seed() {
     let base = Engine::from_environment(fln::Environment::new());
     // These are the two declarations in Init/Prelude.lean that use this
-    // option, before any class has been declared.
+    // option, before any class has been declared. The two axioms are Prelude's
+    // (Init/Prelude.lean:27-30): without them the pin cannot compile the
+    // abbreviations ("Unknown constant `lcAny`"). `inferInstanceAs` is a term
+    // keyword at the pin (Lean/Parser/Term.lean:847), so the constant is written
+    // `«inferInstanceAs»`. Pinned v4.32.0, this text after `prelude`: exit 0.
     let result = checked(
         &base,
-        "universe u\n\
+        "unsafe axiom lcErased : Type\n\
+         unsafe axiom lcAny : Type\n\
+         universe u\n\
          set_option checkBinderAnnotations false in\n\
          abbrev inferInstance {α : Sort u} [i : α] : α := i\n\
          set_option checkBinderAnnotations false in\n\
          abbrev «inferInstanceAs» (α : Sort u) [i : α] : α := i\n\
          def explicit {α : Sort u} (x : α) : α := @inferInstance α x\n\
-         def explicitAs {α : Sort u} (x : α) : α := @inferInstanceAs α x\n",
+         def explicitAs {α : Sort u} (x : α) : α := @«inferInstanceAs» α x\n",
     );
     for (name, first_style) in [
         ("inferInstance", BinderInfo::Implicit),
@@ -369,7 +375,6 @@ fn binder_annotation_option_restores_scopes_and_preserves_type_checking() {
         "set_option checkBinderAnnotations false\ndef rejected := set_option checkBinderAnnotations true in fun [n : Nat] => n",
         "def rejected := let allowed := (set_option checkBinderAnnotations false in fun [n : Nat] => n); fun [n : Nat] => n",
         "set_option checkBinderAnnotations false\ndef rejected [n : Nat] : Bool := n",
-        "set_option checkBinderAnnotations 0\ndef rejected [n : Nat] : Nat := n",
     ] {
         let error = base
             .check_source_files(&[source.as_bytes()], &KVMap::new(), limits())
@@ -382,6 +387,21 @@ fn binder_annotation_option_restores_scopes_and_preserves_type_checking() {
         assert_eq!(base.logical_root(&KVMap::new()), root);
         assert!(!base.environment().contains(&n("rejected")));
     }
+    // A value of the wrong type is refused by the option table when the command is applied to
+    // the scope, so it is a scope refusal, whose class is "input" like every other scope command's.
+    // The pin refuses it too (v4.32.0, measured 2026-12-10: "set_option value type mismatch",
+    // exit 1).
+    let source = "set_option checkBinderAnnotations 0\ndef rejected [n : Nat] : Nat := n";
+    let error = base
+        .check_source_files(&[source.as_bytes()], &KVMap::new(), limits())
+        .expect_err("a value of the wrong type is refused");
+    assert_eq!(error.disposition(), ("input", false, 1), "{error:?}");
+    assert!(
+        format!("{error:?}").contains("the value is not a Bool"),
+        "{error:?}"
+    );
+    assert_eq!(base.logical_root(&KVMap::new()), root);
+    assert!(!base.environment().contains(&n("rejected")));
 }
 
 #[test]
