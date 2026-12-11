@@ -169,12 +169,25 @@ fn lean_refuses_unparseable_source_before_admitting_its_init_closure() {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    // Even when `LEAN_PATH` holds zero `.olean` files, both `fln check-source`
-    // and drop-in `lean` refuse `import Init` + unparseable body with a parse
-    // error before attempting to read `Init.olean` from disk (bead
-    // `fln-parse-before-imports-j8p6`).
-    let empty_lean_path =
-        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("j8p6_empty_lean_path");
+    // Both `fln check-source` and drop-in `lean` refuse `import Init` + an
+    // unparseable body without admitting the `Init` closure (bead
+    // `fln-parse-before-imports-j8p6`; the deadline check at the end of this test
+    // uses the real closure). Errors are ordered as at the pin, header first. Here `Init.olean`
+    // is present but is not an olean, and the pin stops at the import:
+    // `1:0: error: failed to read file '…/Init.olean', invalid header`.
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let garbage_lean_path = tmp.join("j8p6_garbage_init_lean_path");
+    std::fs::create_dir_all(&garbage_lean_path).expect("create LEAN_PATH");
+    std::fs::write(garbage_lean_path.join("Init.olean"), b"not an olean\n")
+        .expect("write a garbage Init.olean");
+    // With no `Init.olean` on the search path, the missing import is the error.
+    // The pin orders it the same way: it processes the header before any command
+    // and stops once the header logged an error (`Lean/Language/Lean.lean:505-506`:
+    // `result? := none`), so `import NoSuchModule` + this body reports `1:0:
+    // unknown module prefix`, never the body. An empty `LEAN_PATH` cannot show that
+    // at the pin, which always searches its own `lib/lean`. This also shows the
+    // probe runs.
+    let empty_lean_path = tmp.join("j8p6_empty_lean_path");
     std::fs::create_dir_all(&empty_lean_path).expect("create empty LEAN_PATH");
     for (label, binary, args) in [
         (
@@ -184,33 +197,46 @@ fn lean_refuses_unparseable_source_before_admitting_its_init_closure() {
         ),
         ("lean", env!("CARGO_BIN_EXE_lean"), Vec::new()),
     ] {
-        let started = Instant::now();
-        let output = Command::new(binary)
-            .args(&args)
-            .arg(fixture("unparseable"))
-            .env("LEAN_PATH", &empty_lean_path)
-            .output()
-            .unwrap_or_else(|error| panic!("run {label}: {error}"));
-        let elapsed = started.elapsed();
-        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-        let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "{label} stdout: {stdout}\nstderr: {stderr}"
-        );
-        assert!(stdout.is_empty(), "{label}: {stdout}");
+        let run = |lean_path: &std::path::Path| {
+            let started = Instant::now();
+            let output = Command::new(binary)
+                .args(&args)
+                .arg(fixture("unparseable"))
+                .env("LEAN_PATH", lean_path)
+                .output()
+                .unwrap_or_else(|error| panic!("run {label}: {error}"));
+            let elapsed = started.elapsed();
+            let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+            let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{label} stdout: {stdout}\nstderr: {stderr}"
+            );
+            assert!(stdout.is_empty(), "{label}: {stdout}");
+            (stderr, elapsed)
+        };
+        let (stderr, elapsed) = run(&garbage_lean_path);
         assert!(
-            stderr.contains("parse refused source") || stderr.contains(":2:1: error:"),
-            "{label} read .olean before parsing: {stderr}"
+            stderr.contains("Init.olean") && !stderr.contains("parse refused source"),
+            "{label} reported the body before its unreadable import: {stderr}"
         );
         assert!(
             !stderr.contains("neither a source file"),
-            "{label} touched LEAN_PATH before parsing: {stderr}"
+            "{label} missed an Init.olean that is on LEAN_PATH: {stderr}"
         );
         assert!(
             elapsed < Duration::from_secs(5),
-            "{label} took {elapsed:?} refusing unparseable source"
+            "{label} took {elapsed:?} refusing an unreadable import"
+        );
+        let (stderr, _) = run(&empty_lean_path);
+        assert!(
+            stderr.contains("import `Init` is neither a source file"),
+            "{label} reported the body before its missing import: {stderr}"
+        );
+        assert!(
+            !stderr.contains("parse refused source"),
+            "{label} parsed the body before its header failed: {stderr}"
         );
     }
 

@@ -624,6 +624,7 @@ fn load_with_implicit_init(
     // Resolve external roots by walking the source headers left-to-right first;
     // reading `.olean` bytes waits until preflight or user-macro discovery needs them.
     let olean_roots = metadata::ordered_roots(&source_imports, &names[..1]);
+    require_olean_roots_present(&olean_roots, &root)?;
     Ok(Loaded {
         inputs: Inputs::Modules { names, sources },
         total_bytes,
@@ -819,6 +820,35 @@ pub(super) fn find_olean(search: &[PathBuf], name: &Name) -> Result<Option<PathB
     Ok(None)
 }
 
+fn missing_import(name: &Name, source_root: &Path, search: &[PathBuf]) -> Result<Failure, Failure> {
+    let searched: Vec<String> = search.iter().map(|p| p.display().to_string()).collect();
+    let (expected, _) = module_file(source_root, name, "lean")?;
+    Ok(Failure::input(format!(
+        "import `{}` is neither a source file ({}) nor an .olean on the search path [{}]",
+        name.to_display_string(),
+        expected.display(),
+        searched.join(", ")
+    )))
+}
+
+/// The pin processes the header before any command and stops when it fails
+/// (`Lean/Language/Lean.lean:505-506`: `result? := none` once the header's message
+/// log has errors), so a missing import is the error even when the body cannot
+/// parse. Finding each root is a path probe that reads no `.olean` bytes, which
+/// keeps the parse-before-imports preflight's cost bound (`fln-parse-before-imports-j8p6`).
+fn require_olean_roots_present(roots: &[Name], source_root: &Path) -> Result<(), Failure> {
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let search = olean_search_path();
+    for name in roots {
+        if find_olean(&search, name)?.is_none() {
+            return Err(missing_import(name, source_root, &search)?);
+        }
+    }
+    Ok(())
+}
+
 fn load_olean_closure(roots: &[Name], source_root: &Path) -> Result<Vec<OleanImport>, Failure> {
     let search = olean_search_path();
     let decode = fln::OleanCheckLimits::new(
@@ -840,14 +870,7 @@ fn load_olean_closure(roots: &[Name], source_root: &Path) -> Result<Vec<OleanImp
             )));
         }
         let Some(base) = find_olean(&search, &name)? else {
-            let searched: Vec<String> = search.iter().map(|p| p.display().to_string()).collect();
-            let (expected, _) = module_file(source_root, &name, "lean")?;
-            return Err(Failure::input(format!(
-                "import `{}` is neither a source file ({}) nor an .olean on the search path [{}]",
-                name.to_display_string(),
-                expected.display(),
-                searched.join(", ")
-            )));
+            return Err(missing_import(&name, source_root, &search)?);
         };
         let mut parts: [Vec<u8>; 3] = Default::default();
         for (slot, path) in parts.iter_mut().zip([

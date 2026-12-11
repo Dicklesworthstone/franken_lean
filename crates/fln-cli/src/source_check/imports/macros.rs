@@ -447,11 +447,13 @@ impl Loaded {
         let Some(mut config) = Config::discover()? else {
             return Ok(None);
         };
-        let partition = config.verified_partition()?;
+        // The import closure first: an unreadable import is the header's error, as at the pin,
+        // and verifying the census costs seconds that a refused import never needs.
         let oleans = self.oleans()?;
         if oleans.is_empty() {
             return Ok(None);
         }
+        let partition = config.verified_partition()?;
         let inputs: Vec<_> = oleans
             .iter()
             .map(|import| {
