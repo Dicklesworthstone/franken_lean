@@ -441,6 +441,9 @@ pub(super) fn run_collecting(
         bytes: 0,
         limits,
     };
+    // Building each module's import world reads data import admission already bounded,
+    // and is not charged to `meter` (see `SourceModuleCheckLimits::max_work`).
+    let mut imports = Meter::for_imports(limits);
     let plan = if collect_artifacts || implicit_init {
         graph::Plan::with_implicit_init(modules, entry, base.imported_modules(), &mut meter, true)?
     } else {
@@ -483,8 +486,8 @@ pub(super) fn run_collecting(
             )));
         }
         let steps = match contexts {
-            Some(contexts) => contexts.order(index, &plan, modules, &mut meter)?,
-            None => contexts::source_order(index, &plan, modules, &mut meter, false)?,
+            Some(contexts) => contexts.order(index, &plan, modules, &mut imports)?,
+            None => contexts::source_order(index, &plan, modules, &mut imports, false)?,
         };
         // Loading implementations for a legacy root does not grant source access
         // to their private names. Modern `all` flags already describe the exact
@@ -527,16 +530,22 @@ pub(super) fn run_collecting(
             Vec::new()
         };
         let (imported_base, complete_external_replayed) = match contexts {
-            Some(contexts) => match contexts.project_complete(&steps, &mut meter, cancellation)? {
-                Some(Outcome::Complete(engine)) => (engine, true),
-                Some(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
-                Some(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
-                None => match contexts.project(&steps, options, &mut meter, cancellation)? {
-                    Outcome::Complete(engine) => (engine, false),
-                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                },
-            },
+            Some(contexts) => {
+                match contexts.project_complete(&steps, &mut imports, cancellation)? {
+                    Some(Outcome::Complete(engine)) => (engine, true),
+                    Some(Outcome::Inconclusive(reason)) => {
+                        return Ok(Outcome::Inconclusive(reason));
+                    }
+                    Some(Outcome::InternalFault(fault)) => {
+                        return Ok(Outcome::InternalFault(fault));
+                    }
+                    None => match contexts.project(&steps, options, &mut imports, cancellation)? {
+                        Outcome::Complete(engine) => (engine, false),
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    },
+                }
+            }
             None => (base.clone(), false),
         };
         if collect_artifacts {
@@ -546,7 +555,7 @@ pub(super) fn run_collecting(
                 &dependencies,
                 &plan,
                 modules,
-                &mut meter,
+                &mut imports,
             )?;
         }
         let identities: Vec<_> = if cache.is_some() {
@@ -651,7 +660,7 @@ pub(super) fn run_collecting(
                     imported,
                     modules[*dependency].name,
                     options,
-                    &mut meter,
+                    &mut imports,
                     cancellation,
                 )? {
                     Outcome::Complete(engine) => engine,
@@ -675,12 +684,18 @@ pub(super) fn run_collecting(
                             .replay_metadata(
                                 imported,
                                 modules[*dependency].name,
-                                &mut meter,
+                                &mut imports,
                                 cancellation,
                             )?,
                         contexts::Step::External(name, private) => contexts
                             .expect("external steps require import contexts")
-                            .replay_metadata(name, *private, imported, &mut meter, cancellation)?,
+                            .replay_metadata(
+                                name,
+                                *private,
+                                imported,
+                                &mut imports,
+                                cancellation,
+                            )?,
                     };
                     imported = match replayed {
                         Outcome::Complete(engine) => engine,
@@ -702,7 +717,7 @@ pub(super) fn run_collecting(
                     exported_roots: false,
                 },
                 |dependency| &exports[&dependency],
-                &mut meter,
+                &mut imports,
             )? {
                 Outcome::Complete(engine) => engine,
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
@@ -735,7 +750,7 @@ pub(super) fn run_collecting(
                     modules,
                     |dependency| exports[&dependency].as_ref(),
                     options,
-                    &mut meter,
+                    &mut imports,
                     cancellation,
                 )? {
                     Outcome::Complete((engine, replayed)) => {

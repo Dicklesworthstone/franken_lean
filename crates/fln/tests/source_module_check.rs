@@ -33,6 +33,14 @@ fn check_with(
     files: &[(&str, &str)],
     limits: SourceModuleCheckLimits,
 ) -> Result<Outcome<SourceModuleCheck>, SourceModuleCheckError> {
+    check_entry(base, files, "Main", limits)
+}
+fn check_entry(
+    base: &Engine,
+    files: &[(&str, &str)],
+    entry: &str,
+    limits: SourceModuleCheckLimits,
+) -> Result<Outcome<SourceModuleCheck>, SourceModuleCheckError> {
     let names: Vec<_> = files.iter().map(|(name, _)| n(name)).collect();
     let modules: Vec<_> = files
         .iter()
@@ -42,7 +50,7 @@ fn check_with(
             source: source.as_bytes(),
         })
         .collect();
-    base.check_source_modules(&modules, &n("Main"), &KVMap::new(), limits)
+    base.check_source_modules(&modules, &n(entry), &KVMap::new(), limits)
 }
 fn checked(base: &Engine, files: &[(&str, &str)]) -> SourceModuleCheck {
     check(base, files)
@@ -403,6 +411,45 @@ fn imported_metadata_a_module_leaves_alone_is_not_charged_as_module_work() {
     .unwrap_or_else(|error| panic!("{imported} untouched imported entries were charged: {error:?}"))
     .into_complete()
     .unwrap();
+}
+
+#[test]
+fn importing_a_checked_module_does_not_charge_its_metadata_again() {
+    // A module's metadata is charged once, when that module is checked. A module importing it
+    // reads it through its import world, which `max_extension_bytes` does not charge, as it does
+    // not charge an imported entry a module leaves alone. An import with no commands of its own
+    // therefore fits in exactly the budget of the module it imports.
+    let base = engine();
+    let a = "instance seven : Inhabited Nat := Inhabited.mk 7";
+    let fits = |bytes: usize, files: &[(&str, &str)], entry: &str| {
+        let mut budget = limits();
+        budget.max_extension_bytes = bytes;
+        match check_entry(&base, files, entry, budget) {
+            Ok(outcome) => {
+                outcome.into_complete().unwrap();
+                true
+            }
+            Err(error) => {
+                assert_eq!(error.disposition(), ("resource", false, 3), "{error:?}");
+                false
+            }
+        }
+    };
+    let alone = [("A", a)];
+    let (mut refused, mut least) = (0, 1 << 20);
+    assert!(!fits(refused, &alone, "A") && fits(least, &alone, "A"));
+    while least - refused > 1 {
+        let middle = refused + (least - refused) / 2;
+        if fits(middle, &alone, "A") {
+            least = middle;
+        } else {
+            refused = middle;
+        }
+    }
+    assert!(
+        fits(least, &[("Main", "import A"), ("A", a)], "Main"),
+        "importing `A` charged more than the {least} bytes `A` itself costs"
+    );
 }
 
 #[test]

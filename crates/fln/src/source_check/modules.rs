@@ -69,9 +69,17 @@ pub struct SourceModuleCheckLimits {
     pub max_modules: usize,
     pub max_imports: usize,
     pub max_name_depth: usize,
-    /// Graph visits, captured declarations/journal entries and replay operations.
+    /// Work the checked modules cause: graph visits, their own declarations and journal
+    /// entries, and the replay of their checked records. Building each module's import
+    /// world is not charged: its import order, the projection and the declaration and
+    /// metadata replay of the modules it imports (including modules checked earlier in the
+    /// same invocation), and, when artifacts are captured, the imported `meta` annotations
+    /// and the base and checked journals diffed to find the module's own rows. Import
+    /// admission already bounded that data, as it bounds an imported journal entry a module
+    /// leaves alone.
     pub max_work: usize,
-    /// Aggregate bytes examined or copied while exporting/replaying metadata.
+    /// Aggregate bytes of the metadata the checked modules write, examined or copied while
+    /// exporting and replaying it. Imported bytes are not charged, as for `max_work`.
     pub max_extension_bytes: usize,
 }
 impl SourceModuleCheckLimits {
@@ -238,6 +246,20 @@ struct Meter {
     limits: SourceModuleCheckLimits,
 }
 impl Meter {
+    /// A meter for reading the import world, which `limits` does not charge (see
+    /// `SourceModuleCheckLimits::max_work`). It keeps every other limit; its counts are
+    /// observations only.
+    fn for_imports(limits: SourceModuleCheckLimits) -> Self {
+        Self {
+            work: 0,
+            bytes: 0,
+            limits: SourceModuleCheckLimits {
+                max_work: usize::MAX,
+                max_extension_bytes: usize::MAX,
+                ..limits
+            },
+        }
+    }
     fn work(&mut self, amount: usize) -> Result<(), SourceModuleCheckError> {
         self.work = self
             .work

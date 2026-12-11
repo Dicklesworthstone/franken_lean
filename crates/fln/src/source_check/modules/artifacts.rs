@@ -1402,17 +1402,24 @@ impl PendingArtifact {
         meter: &mut Meter,
     ) -> Result<Self, SourceModuleCheckError> {
         let computed = computed::models(name, base, checked.environment(), meter)?;
+        // The imported `meta` annotations and the journal diffs below read the whole import
+        // world, which `meter` does not charge; `replay::Export::capture` already charged
+        // the module's own declarations and journal entries.
+        let mut imports = Meter::for_imports(meter.limits);
         let imported_meta = super::phase::read_metered(
             checked.environment(),
-            meter.limits.max_work.saturating_sub(meter.work),
-            meter.limits.max_extension_bytes.saturating_sub(meter.bytes),
+            imports.limits.max_work.saturating_sub(imports.work),
+            imports
+                .limits
+                .max_extension_bytes
+                .saturating_sub(imports.bytes),
         )
         .map_err(|error| SourceModuleCheckError::Replay {
             module: name.clone(),
             error: Box::new(error),
         })?;
-        meter.work(imported_meta.work)?;
-        meter.bytes(imported_meta.bytes)?;
+        imports.work(imported_meta.work)?;
+        imports.bytes(imported_meta.bytes)?;
         let parser_data = parsers::capture(
             name,
             base,
@@ -1431,7 +1438,7 @@ impl PendingArtifact {
                     base,
                     checked.environment(),
                     &computed.owned,
-                    meter,
+                    &mut imports,
                 )?,
                 None,
             ),
@@ -1442,7 +1449,7 @@ impl PendingArtifact {
                     public_base,
                     public_checked,
                     &computed.owned,
-                    meter,
+                    &mut imports,
                 )?,
                 Some(ArtifactData::capture(
                     name,
@@ -1450,7 +1457,7 @@ impl PendingArtifact {
                     base,
                     checked.environment(),
                     &computed.owned,
-                    meter,
+                    &mut imports,
                 )?),
             ),
             _ => {
