@@ -1612,17 +1612,18 @@ fn ordinary_lean_requires_init_and_keeps_prelude_local_to_each_module() {
         );
     }
 
-    // An entry's own Init cannot leak into a prelude dependency.
-    workspace.write(
-        "Helper.lean",
-        "prelude\ndef marker : Marker := Marker.token\n",
-    );
+    // An entry's own Init cannot leak into a prelude dependency. The type is left to
+    // inference: with `: Marker` written, the pin auto-binds `Marker` as an implicit
+    // variable and refuses `Marker.token` as field notation on it. Alone in an empty
+    // world this `Helper.lean` is refused by the pin with
+    // `2:14: error(lean.unknownIdentifier): Unknown identifier `Marker.token``.
+    workspace.write("Helper.lean", "prelude\ndef marker := Marker.token\n");
     let entry = workspace.write("UsesHelper.lean", "import Helper\n#check marker\n");
     let refused = lean_door(&workspace, &entry, &empty);
     assert_eq!(refused.code, 1, "{refused:?}");
     assert!(refused.stdout.is_empty(), "{refused:?}");
     assert!(
-        refused.stderr.contains("Unknown identifier `Marker`"),
+        refused.stderr.contains("Unknown identifier `Marker.token`"),
         "{refused:?}"
     );
 }
@@ -1830,7 +1831,8 @@ fn ordinary_file_and_stdin_admit_actual_init_without_invoking_main() {
 /// `prelude` means no imports at all, not even the implicit one. The door used
 /// to refuse the keyword itself; it now runs the file in an empty world, where
 /// the file's own declarations exist and nothing else does. The pin accepts the
-/// first file silently and rejects the second (measured 2026-10-07).
+/// first file silently and rejects the second (measured 2026-10-07, the second
+/// re-measured 2026-12-10).
 #[test]
 fn a_prelude_file_is_an_empty_world_through_the_lean_door() {
     let workspace = Workspace::new("lean-door-prelude");
@@ -1848,17 +1850,25 @@ fn a_prelude_file_is_an_empty_world_through_the_lean_door() {
         "{ran:?}"
     );
 
-    // Nothing is ambient: `Nat` is not there unless the file declares it.
-    let borrowed = workspace.write("Borrowed.lean", "prelude\n\ndef f (n : Nat) : Nat := n\n");
+    // Nothing is ambient: `Nat` is not there unless the file declares it. A binder
+    // `(n : Nat)` would not show it: the pin auto-binds the unknown `Nat` as an
+    // implicit variable, accepts the definition, and refuses only at compilation
+    // (`Unknown constant `lcAny``).
+    let borrowed = workspace.write("Borrowed.lean", "prelude\n\n#check Nat\n");
     let refused = lean_door(&workspace, &borrowed, &empty);
     assert_eq!(refused.code, 1, "{refused:?}");
     assert!(refused.stderr.is_empty(), "{refused:?}");
+    // The pin: `Borrowed.lean:3:7: error(lean.unknownIdentifier): Unknown identifier `Nat``.
+    // The door positions an elaboration refusal at its command's start, column 0, so
+    // everything but the column is asserted.
+    let message = refused
+        .stdout
+        .strip_prefix(&format!("{}:3:", borrowed.display()))
+        .and_then(|rest| rest.split_once(':'))
+        .map(|(_column, message)| message);
     assert_eq!(
-        refused.stdout,
-        format!(
-            "{}:3:0: error(lean.unknownIdentifier): Unknown identifier `Nat`\n",
-            borrowed.display()
-        ),
+        message,
+        Some(" error(lean.unknownIdentifier): Unknown identifier `Nat`\n"),
         "{refused:?}"
     );
 }
