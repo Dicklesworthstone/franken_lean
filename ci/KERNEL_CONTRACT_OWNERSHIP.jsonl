@@ -1,4 +1,4 @@
-{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":774,"projection_hash":"0aca044c3c14e598b660a42c37745ced915fad1aa4446a0fff30fe703d5a1f04"}
+{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":776,"projection_hash":"5ec475e19f1a68d43422aeb5e2066f962d074b32929bbc37716ded5842d39b98"}
 {"id":"fln-0bw5"}
 {"id":"fln-0eq8"}
 {"id":"fln-0rxm"}
@@ -270,11 +270,13 @@
 {"id":"fln-l8f"}
 {"id":"fln-lake-clean-symlink-comments-vlp1"}
 {"id":"fln-lake-door-library-journal-writers-44fg"}
+{"id":"fln-lake-manifestless-update-56no"}
 {"id":"fln-lake-olean-facet-never-compiles-ioaw"}
 {"id":"fln-laxj"}
 {"id":"fln-layout-column-false-accepts-cbfm"}
 {"id":"fln-lean-door-frontend-refusal-route-2pxy"}
 {"id":"fln-lean-door-stale-expectations-conv-proof-lhs-alyi"}
+{"id":"fln-lexical-error-position-qh7z"}
 {"id":"fln-library-elab-inconclusive-typing-yj3w"}
 {"id":"fln-lld"}
 {"id":"fln-llg3"}
