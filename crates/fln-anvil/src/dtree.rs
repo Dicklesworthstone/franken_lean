@@ -226,6 +226,63 @@ pub fn flatten(expr: &Expr) -> Vec<DTreeKey> {
     keys
 }
 
+/// Metered, cancellable equivalent of [`flatten`]. Produces the exact same
+/// preorder key sequence while charging `meter` for every visited node, `MData`
+/// wrapper, and application-spine link so exponential shared-DAG expressions
+/// terminate with [`DTreeInconclusive::StepLimit`] or
+/// [`DTreeInconclusive::Cancelled`] instead of exhausting memory or CPU.
+fn flatten_with_meter(
+    expr: &Expr,
+    meter: &mut DTreeMeter<'_>,
+) -> Result<Vec<DTreeKey>, DTreeCodecError> {
+    let mut keys = Vec::new();
+    let mut stack = vec![expr];
+    while let Some(mut current) = stack.pop() {
+        meter.tick(1)?;
+        while let ExprNode::MData { expr, .. } = current.node() {
+            meter.tick(1)?;
+            current = expr;
+        }
+        match current.node() {
+            ExprNode::App { .. } => {
+                let (head, arguments) = unwind_application_with_meter(current, meter)?;
+                if let ExprNode::Const { name, .. } = head.node() {
+                    keys.push(DTreeKey::Const {
+                        name: name.clone(),
+                        arity: u32::try_from(arguments.len()).unwrap_or(u32::MAX),
+                    });
+                    for argument in arguments.into_iter().rev() {
+                        stack.push(argument);
+                    }
+                } else {
+                    keys.push(DTreeKey::Star);
+                }
+            }
+            ExprNode::Const { name, .. } => keys.push(DTreeKey::Const {
+                name: name.clone(),
+                arity: 0,
+            }),
+            ExprNode::BVar { idx } => keys.push(DTreeKey::BVar(*idx)),
+            ExprNode::Lit { literal } => keys.push(match literal {
+                Literal::Nat(value) => match value.to_u64() {
+                    Some(value) => DTreeKey::Literal(DTreeLiteral::Nat(value)),
+                    None => DTreeKey::Star,
+                },
+                Literal::Str(value) => DTreeKey::Literal(DTreeLiteral::String(value.clone())),
+            }),
+            ExprNode::FVar { .. }
+            | ExprNode::MVar { .. }
+            | ExprNode::Sort { .. }
+            | ExprNode::Lam { .. }
+            | ExprNode::ForallE { .. }
+            | ExprNode::LetE { .. }
+            | ExprNode::Proj { .. } => keys.push(DTreeKey::Star),
+            ExprNode::MData { .. } => unreachable!("MData is unwrapped above"),
+        }
+    }
+    Ok(keys)
+}
+
 /// Unwind an application spine `f a₁ … aₙ` into its head `f` (transparent through
 /// `MData`) and its arguments in application order.
 fn unwind_application(expr: &Expr) -> (&Expr, Vec<&Expr>) {
@@ -247,6 +304,31 @@ fn unwind_application(expr: &Expr) -> (&Expr, Vec<&Expr>) {
     (head, arguments)
 }
 
+/// Metered, cancellable equivalent of [`unwind_application`].
+fn unwind_application_with_meter<'a>(
+    expr: &'a Expr,
+    meter: &mut DTreeMeter<'_>,
+) -> Result<(&'a Expr, Vec<&'a Expr>), DTreeCodecError> {
+    let mut arguments = Vec::new();
+    let mut head = expr;
+    loop {
+        while let ExprNode::MData { expr, .. } = head.node() {
+            meter.tick(1)?;
+            head = expr;
+        }
+        match head.node() {
+            ExprNode::App { f, a } => {
+                meter.tick(1)?;
+                arguments.push(a);
+                head = f;
+            }
+            _ => break,
+        }
+    }
+    arguments.reverse();
+    Ok((head, arguments))
+}
+
 /// The index one past the complete subterm that begins at `start` in a flattened
 /// preorder key sequence, computed from each key's [`DTreeKey::arity`].
 fn subterm_end(keys: &[DTreeKey], start: usize) -> usize {
@@ -260,6 +342,25 @@ fn subterm_end(keys: &[DTreeKey], start: usize) -> usize {
         position += 1;
     }
     position
+}
+
+/// Metered, cancellable equivalent of [`subterm_end`].
+fn subterm_end_with_meter(
+    keys: &[DTreeKey],
+    start: usize,
+    meter: &mut DTreeMeter<'_>,
+) -> Result<usize, DTreeCodecError> {
+    let mut pending = 1usize;
+    let mut position = start;
+    while pending > 0 {
+        meter.tick(1)?;
+        let Some(key) = keys.get(position) else {
+            break;
+        };
+        pending = (pending - 1).saturating_add(key.arity() as usize);
+        position += 1;
+    }
+    Ok(position)
 }
 
 /// A node in the live discrimination trie: rules that terminate here, and the
@@ -619,7 +720,7 @@ impl CompiledDTree {
         term: &Expr,
         meter: &mut DTreeMeter<'_>,
     ) -> Result<Vec<Name>, DTreeCodecError> {
-        let keys = flatten(term);
+        let keys = flatten_with_meter(term, meter)?;
         let mut matches = Vec::new();
         let mut work = vec![(0usize, 0usize)];
         while let Some((node_idx, position)) = work.pop() {
@@ -639,7 +740,8 @@ impl CompiledDTree {
             if *key != DTreeKey::Star
                 && let Ok(star_pos) = edges.binary_search_by(|edge| edge.key.cmp(&DTreeKey::Star))
             {
-                work.push((edges[star_pos].target, subterm_end(&keys, position)));
+                let end = subterm_end_with_meter(&keys, position, meter)?;
+                work.push((edges[star_pos].target, end));
             }
         }
         matches.sort();
@@ -1651,6 +1753,49 @@ mod tests {
                 &mut || false,
             ),
             Err(DTreeCodecError::Inconclusive(DTreeInconclusive::StepLimit))
+        );
+    }
+
+    #[test]
+    fn candidates_with_limits_meters_exponential_shared_dag_and_cancellation() {
+        let mut tree = DTree::new();
+        let add = constant("add");
+        tree.insert(
+            &apply(add.clone(), vec![mvar("x"), nat(0)]),
+            name("add_zero"),
+        );
+        let loaded = tree.compile().expect("compile").load().expect("load");
+
+        // Normal query matches exact candidates.
+        let normal = apply(add.clone(), vec![nat(1), nat(0)]);
+        assert_eq!(
+            loaded
+                .candidates_with_limits(&normal, DTreeLimits::default(), &mut || false)
+                .expect("normal query"),
+            loaded.candidates(&normal)
+        );
+
+        // 40-layer shared binary DAG has only 40 nodes in memory but 2^40
+        // virtual AST nodes; metered flattening must stop with StepLimit
+        // immediately rather than hanging or exhausting memory.
+        let mut dag = nat(0);
+        for _ in 0..40 {
+            dag = apply(add.clone(), vec![dag.clone(), dag]);
+        }
+        assert_eq!(
+            loaded.candidates_with_limits(
+                &dag,
+                DTreeLimits {
+                    max_steps: 256,
+                    ..DTreeLimits::default()
+                },
+                &mut || false,
+            ),
+            Err(DTreeCodecError::Inconclusive(DTreeInconclusive::StepLimit))
+        );
+        assert_eq!(
+            loaded.candidates_with_limits(&dag, DTreeLimits::default(), &mut || true),
+            Err(DTreeCodecError::Inconclusive(DTreeInconclusive::Cancelled))
         );
     }
 }

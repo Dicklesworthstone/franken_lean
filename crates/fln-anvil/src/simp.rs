@@ -24,11 +24,16 @@ use fln_core::expr::{BinderInfo, Expr, ExprNode, Literal};
 use fln_core::level::Level;
 use fln_core::name::Name;
 
-use crate::dtree::{CompiledDTree, DTree, DTreeCodecError, DiscriminationTree};
+use crate::dtree::{CompiledDTree, DTree, DTreeCodecError, DTreeLimits, DiscriminationTree};
 use crate::egraph::proof::{TypedExpr, congr_arg_expr, congr_expr, eq_refl_expr, eq_trans_expr};
 
 /// Maximum AST traversal depth during iterative `simp` matching/rewriting.
 const MAX_SIMP_DEPTH: usize = 512;
+
+/// Maximum AST/frame visits across a single `simp` invocation so adversarial
+/// shared-DAG expressions (shallow depth, exponential unfolded size) return
+/// [`SimpOutcome::Inconclusive`] instead of hanging or exhausting memory.
+const MAX_SIMP_VISITS: u64 = 2_000_000;
 
 /// Transparency mode governing how `simp` unfolds definitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -444,7 +449,16 @@ impl SimpEngine {
         }
 
         let mut steps = 0u64;
-        let result = self.run_iterative(expr, ctx, config, allowed_rules, &mut steps, cancel);
+        let mut visits = 0u64;
+        let result = self.run_iterative(
+            expr,
+            ctx,
+            config,
+            allowed_rules,
+            &mut steps,
+            &mut visits,
+            cancel,
+        );
         match result {
             Ok((rewritten, Some(proof))) => SimpOutcome::Simplified {
                 result: rewritten,
@@ -459,6 +473,7 @@ impl SimpEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_iterative(
         &self,
         root: &Expr,
@@ -466,6 +481,7 @@ impl SimpEngine {
         config: &SimpConfig,
         allowed_rules: Option<&BTreeSet<Name>>,
         steps: &mut u64,
+        visits: &mut u64,
         cancel: &mut dyn FnMut() -> bool,
     ) -> Result<(Expr, Option<Expr>), SimpStop> {
         let mut stack: Vec<SimpFrame> = vec![SimpFrame::Simplify {
@@ -475,9 +491,7 @@ impl SimpEngine {
         let mut results: Vec<(Expr, Option<Expr>)> = Vec::new();
 
         while let Some(frame) = stack.pop() {
-            if cancel() {
-                return Err(SimpStop::Inconclusive);
-            }
+            tick_visit(visits, cancel)?;
             match frame {
                 SimpFrame::Simplify { expr, depth } => {
                     if depth > MAX_SIMP_DEPTH {
@@ -510,6 +524,7 @@ impl SimpEngine {
                             config,
                             allowed_rules,
                             steps,
+                            visits,
                             cancel,
                             &mut stack,
                             &mut results,
@@ -538,6 +553,7 @@ impl SimpEngine {
                             config,
                             allowed_rules,
                             steps,
+                            visits,
                             cancel,
                             &mut stack,
                             &mut results,
@@ -565,6 +581,7 @@ impl SimpEngine {
                         config,
                         allowed_rules,
                         steps,
+                        visits,
                         cancel,
                         &mut stack,
                         &mut results,
@@ -611,6 +628,7 @@ impl SimpEngine {
         config: &SimpConfig,
         allowed_rules: Option<&BTreeSet<Name>>,
         steps: &mut u64,
+        visits: &mut u64,
         cancel: &mut dyn FnMut() -> bool,
         stack: &mut Vec<SimpFrame>,
         results: &mut Vec<(Expr, Option<Expr>)>,
@@ -621,8 +639,20 @@ impl SimpEngine {
             return Ok(());
         }
 
-        // O(depth * log branching) compiled discrimination-tree candidate retrieval.
-        let candidate_names = self.index.candidates(&cur_expr);
+        // O(depth * log branching) compiled discrimination-tree candidate retrieval,
+        // metered against the remaining visit budget and cooperative cancellation.
+        let remaining_visits = MAX_SIMP_VISITS.saturating_sub(*visits);
+        if remaining_visits == 0 {
+            return Err(SimpStop::Inconclusive);
+        }
+        let dtree_limits = DTreeLimits {
+            max_steps: remaining_visits,
+            ..DTreeLimits::default()
+        };
+        let candidate_names = self
+            .index
+            .candidates_with_limits(&cur_expr, dtree_limits, cancel)
+            .map_err(|_| SimpStop::Inconclusive)?;
         let mut candidates: Vec<&CompiledRule> = candidate_names
             .iter()
             .filter(|name| allowed_rules.is_none_or(|allowed| allowed.contains(*name)))
@@ -639,10 +669,8 @@ impl SimpEngine {
         });
 
         for compiled in candidates {
-            if cancel() {
-                return Err(SimpStop::Inconclusive);
-            }
-            let Some(subst) = match_pattern(&compiled.rule.lhs, &cur_expr, cancel)? else {
+            tick_visit(visits, cancel)?;
+            let Some(subst) = match_pattern(&compiled.rule.lhs, &cur_expr, visits, cancel)? else {
                 continue;
             };
             let next_steps = steps.saturating_add(1);
@@ -650,7 +678,7 @@ impl SimpEngine {
                 return Err(SimpStop::Inconclusive);
             }
 
-            let rewritten = instantiate_expr(&compiled.rule.rhs, &subst, cancel)?;
+            let rewritten = instantiate_expr(&compiled.rule.rhs, &subst, visits, cancel)?;
             let step_proof = instantiate_proof(&compiled.rule.proof, &compiled.var_order, &subst);
 
             let maybe_ty = ctx.infer_type(&cur_expr);
@@ -712,6 +740,19 @@ enum SimpFrame {
 
 enum SimpStop {
     Inconclusive,
+}
+
+#[inline]
+fn tick_visit(visits: &mut u64, cancel: &mut dyn FnMut() -> bool) -> Result<(), SimpStop> {
+    if cancel() {
+        return Err(SimpStop::Inconclusive);
+    }
+    let next = visits.saturating_add(1);
+    if next > MAX_SIMP_VISITS {
+        return Err(SimpStop::Inconclusive);
+    }
+    *visits = next;
+    Ok(())
 }
 
 fn build_head_congruence_proof(
@@ -849,14 +890,13 @@ fn extract_first_order_pattern_vars(pattern: &Expr) -> Option<Vec<Name>> {
 fn match_pattern(
     pattern: &Expr,
     term: &Expr,
+    visits: &mut u64,
     cancel: &mut dyn FnMut() -> bool,
 ) -> Result<Option<BTreeMap<Name, Expr>>, SimpStop> {
     let mut subst: BTreeMap<Name, Expr> = BTreeMap::new();
     let mut work: Vec<(&Expr, &Expr, usize)> = vec![(pattern, term, 0)];
     while let Some((mut pat, mut tgt, depth)) = work.pop() {
-        if cancel() {
-            return Err(SimpStop::Inconclusive);
-        }
+        tick_visit(visits, cancel)?;
         if depth > MAX_SIMP_DEPTH {
             return Err(SimpStop::Inconclusive);
         }
@@ -941,6 +981,7 @@ fn match_pattern(
 fn instantiate_expr(
     template: &Expr,
     subst: &BTreeMap<Name, Expr>,
+    visits: &mut u64,
     cancel: &mut dyn FnMut() -> bool,
 ) -> Result<Expr, SimpStop> {
     enum Task<'a> {
@@ -951,9 +992,7 @@ fn instantiate_expr(
     let mut stack = vec![Task::Visit(template, 0)];
     let mut out: Vec<Expr> = Vec::new();
     while let Some(task) = stack.pop() {
-        if cancel() {
-            return Err(SimpStop::Inconclusive);
-        }
+        tick_visit(visits, cancel)?;
         match task {
             Task::Visit(mut cur, depth) => {
                 if depth > MAX_SIMP_DEPTH {
@@ -1281,5 +1320,35 @@ mod tests {
                 assert_eq!(handle.join().expect("join"), baseline);
             }
         }
+    }
+
+    #[test]
+    fn exponential_shared_dag_terminates_inconclusive_with_and_without_congruence() {
+        let a = Expr::fvar(FVarId(n(&["a"])));
+        let ctx = nat_context(std::slice::from_ref(&a));
+        let engine = SimpEngine::compile(&nat_rules()).expect("compile");
+
+        // Depth 40 is well under MAX_SIMP_DEPTH (512), but the unfolded tree has
+        // 2^40 nodes. Both the root dtree lookup (use_congruence: false) and the
+        // congruence frame traversal (use_congruence: true) must stop cleanly with
+        // typed Inconclusive instead of hanging or OOMing.
+        let mut dag = a;
+        for _ in 0..40 {
+            dag = app2(c(&["Nat", "add"]), dag.clone(), dag);
+        }
+
+        let no_congr = SimpConfig {
+            use_congruence: false,
+            ..SimpConfig::default()
+        };
+        assert!(matches!(
+            engine.simplify(&dag, &ctx, &no_congr, &mut || false),
+            SimpOutcome::Inconclusive { .. }
+        ));
+
+        assert!(matches!(
+            engine.simplify(&dag, &ctx, &SimpConfig::default(), &mut || false),
+            SimpOutcome::Inconclusive { .. }
+        ));
     }
 }
