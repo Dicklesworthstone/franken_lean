@@ -168,8 +168,9 @@ const REFUSED: &[(&str, &str)] = &[
     ),
 ];
 
-fn pinned_lib() -> Option<PathBuf> {
-    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+/// The pinned Reference library, when it is installed.
+fn reference_lib() -> Option<PathBuf> {
+    std::env::var_os("FLN_REFERENCE_LIB")
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|home| {
@@ -179,7 +180,19 @@ fn pinned_lib() -> Option<PathBuf> {
                     .join("lib/lean")
             })
         })
-        .filter(|lib| lib.join("Init/Core.olean").is_file());
+        .filter(|lib| lib.join("Init/Core.olean").is_file())
+}
+
+/// The pinned `lean` beside the Reference library `lib`, when it is installed.
+fn pinned_lean(lib: &Path) -> Option<PathBuf> {
+    lib.parent()
+        .and_then(Path::parent)
+        .map(|toolchain| toolchain.join("bin/lean"))
+        .filter(|lean| lean.is_file())
+}
+
+fn pinned_lib() -> Option<PathBuf> {
+    let lib = reference_lib();
     assert!(
         lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
         "the pinned Reference library is required"
@@ -214,21 +227,16 @@ fn check(lib: &Path, root: &Path, name: &str, program: &str) -> (i32, String, Op
         .env("FLN_IMPORT_REUSE_DIR", root.join("records"))
         .output()
         .expect("run the installed CLI");
-    let theirs = lib
-        .parent()
-        .and_then(Path::parent)
-        .map(|toolchain| toolchain.join("bin/lean"))
-        .filter(|lean| lean.is_file())
-        .map(|pinned| {
-            Command::new(pinned)
-                .arg(&entry)
-                .env("LEAN_PATH", lib)
-                .output()
-                .expect("run the pinned lean")
-                .status
-                .code()
-                .expect("normal pinned exit")
-        });
+    let theirs = pinned_lean(lib).map(|pinned| {
+        Command::new(pinned)
+            .arg(&entry)
+            .env("LEAN_PATH", lib)
+            .output()
+            .expect("run the pinned lean")
+            .status
+            .code()
+            .expect("normal pinned exit")
+    });
     (
         ours.status.code().expect("normal process exit"),
         String::from_utf8_lossy(&ours.stderr).into_owned(),
@@ -285,18 +293,26 @@ fn term_position_do_elements_and_bare_returns_are_the_pins_blocks() {
 /// - `Id Nat` and step-wise `abbrev Act := MyIO Nat` / `def Act := MyIO Nat` (backed by a
 ///   state-function monad `MyStateM`) stop at the first `m α` without unfolding through to `->`;
 /// - `List Nat` passes `extractMonadInfo` and fails at the later `Pure List` synthesis stage.
+///
+/// The `lean` door's `prelude` world is one the pin accepts up to each case's own declaration,
+/// so the pin's only error is the one the case names. It declares what the pin's `inductive`
+/// and compiler steps need from `Init.Prelude`: the compiler's `lcErased`, `lcAny` and `lcVoid`,
+/// `PUnit` for `casesOn`, and `Nat` and `List` without a generated `ctorIdx`, which needs `cond`
+/// and `Nat.decEq`. `Pure` and `Bind` have `Init.Prelude`'s two universe levels, at which the
+/// pin's `do` instantiates `Pure.pure`. The pinned `lean` is consulted when it is installed.
 #[test]
 fn do_expected_type_monad_extraction_distinguishes_non_monad_from_missing_pure_without_reference_lib()
  {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("do_expected_type_7aub_prelude");
     std::fs::create_dir_all(&dir).expect("create 7aub prelude dir");
     let shared_monads = "\
+universe u v
 inductive MyFin : Nat -> Type where
   | mk : (v : Nat) -> MyFin v
-class Pure (f : Type -> Type) : Type 1 where
-  pure : {α : Type} -> α -> f α
-class Bind (f : Type -> Type) : Type 1 where
-  bind : {α β : Type} -> f α -> (α -> f β) -> f β
+class Pure (f : Type u -> Type v) where
+  pure {α : Type u} : α -> f α
+class Bind (m : Type u -> Type v) where
+  bind : {α β : Type u} -> m α -> (α -> m β) -> m β
 abbrev Id (α : Type) : Type := α
 instance : Pure Id where
   pure x := x
@@ -312,22 +328,33 @@ abbrev MyIO : Type -> Type := MyStateM Nat
     let lean_prelude_prefix = format!(
         "\
 prelude
+unsafe axiom lcErased : Type
+unsafe axiom lcAny : Type
+unsafe axiom lcVoid : Type
+set_option bootstrap.inductiveCheckResultingUniverse false in
+inductive PUnit.{{w}} : Sort w where
+  | unit : PUnit
 inductive Bool : Type where
   | false : Bool
   | true : Bool
+set_option genCtorIdx false in
 inductive Nat : Type where
   | zero : Nat
   | succ : Nat -> Nat
+set_option genCtorIdx false in
 inductive List (α : Type) : Type where
   | nil : List α
   | cons : α -> List α -> List α
 {shared_monads}"
     );
-    let cases: &[(&str, &str, bool, &str)] = &[
+    // Each case's expected message at `fln check-source` and at the `lean` door; the second is
+    // the pin's own wording.
+    let cases: &[(&str, &str, bool, &str, &str)] = &[
         (
             "770_nat",
             "def u (x : Nat) : Nat := do\n  let y := x\n  y\n",
             false,
+            "invalid `do` notation, expected type is not a monad application",
             "invalid `do` notation, expected type is not a monad application",
         ),
         (
@@ -335,11 +362,13 @@ inductive List (α : Type) : Type where
             "def b : Bool := do\n  let y := Bool.true\n  y\n",
             false,
             "invalid `do` notation, expected type is not a monad application",
+            "invalid `do` notation, expected type is not a monad application",
         ),
         (
             "fin_value_arg",
             "def f : MyFin (Nat.succ Nat.zero) := do\n  let y := MyFin.mk (Nat.succ Nat.zero)\n  y\n",
             false,
+            "invalid `do` notation, expected type is not a monad application",
             "invalid `do` notation, expected type is not a monad application",
         ),
         (
@@ -347,17 +376,20 @@ inductive List (α : Type) : Type where
             "def N := Nat\ndef n (x : Nat) : N := do\n  let y := x\n  y\n",
             false,
             "invalid `do` notation, expected type is not a monad application",
+            "invalid `do` notation, expected type is not a monad application",
         ),
         (
             "list_missing_pure",
             "def l (xs : List Nat) : List Nat := do\n  let y := xs\n  y\n",
             false,
             "native instance search",
+            "failed to synthesize instance of type class\n  Pure List",
         ),
         (
             "id_accepted",
             "def v (x : Nat) : Id Nat := do\n  let y := x\n  Pure.pure y\n",
             true,
+            "",
             "",
         ),
         (
@@ -365,42 +397,76 @@ inductive List (α : Type) : Type where
             "abbrev Act := MyIO Nat\ndef a (x : Nat) : Act := do\n  let y := x\n  Pure.pure y\n",
             true,
             "",
+            "",
         ),
         (
             "def_state_monad_accepted",
             "def Act := MyIO Nat\ndef a (x : Nat) : Act := do\n  let y := x\n  Pure.pure y\n",
             true,
             "",
+            "",
         ),
     ];
 
-    for (name, body, expected_ok, expected_err) in cases {
-        for (door, bin, args, prefix) in [
+    let pin = reference_lib().and_then(|lib| pinned_lean(&lib).map(|lean| (lib, lean)));
+    for (name, body, expected_ok, check_source_err, lean_err) in cases {
+        for (door, bin, args, prefix, expected_err) in [
             (
                 "fln check-source",
                 env!("CARGO_BIN_EXE_fln"),
                 vec!["check-source"],
                 shared_monads,
+                check_source_err,
             ),
             (
                 "lean",
                 env!("CARGO_BIN_EXE_lean"),
                 Vec::new(),
                 lean_prelude_prefix.as_str(),
+                lean_err,
             ),
         ] {
             let entry = dir.join(format!("Case_{}_{name}.lean", door.replace(' ', "_")));
             std::fs::write(&entry, format!("{prefix}{body}")).expect("write case");
+            if door == "lean"
+                && let Some((lib, lean)) = &pin
+            {
+                let theirs = Command::new(lean)
+                    .arg(&entry)
+                    .env("LEAN_PATH", lib)
+                    .output()
+                    .expect("run the pinned lean");
+                let report = String::from_utf8_lossy(&theirs.stdout);
+                assert_eq!(
+                    theirs.status.success(),
+                    *expected_ok,
+                    "the pin on {name}:\n{report}"
+                );
+                if *expected_ok {
+                    assert!(report.is_empty(), "the pin on {name}:\n{report}");
+                } else {
+                    assert!(
+                        report.matches(": error").count() == 1 && report.contains(expected_err),
+                        "the pin's only error on {name} is not {expected_err:?}:\n{report}"
+                    );
+                }
+            }
             let out = Command::new(bin)
                 .args(&args)
                 .arg(&entry)
                 .output()
                 .expect("run source door");
-            let stderr = String::from_utf8_lossy(&out.stderr);
+            // The `lean` door positions an elaboration error on stdout, as the pin does;
+            // `fln check-source` reports on stderr.
+            let report = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
             if *expected_ok {
                 assert!(
                     out.status.success(),
-                    "{door} rejected valid case {name}:\n{stderr}"
+                    "{door} rejected valid case {name}:\n{report}"
                 );
             } else {
                 assert!(
@@ -408,13 +474,13 @@ inductive List (α : Type) : Type where
                     "{door} falsely accepted {name}:\n{body}"
                 );
                 assert!(
-                    stderr.contains(expected_err),
-                    "{door} on {name}: expected {expected_err:?}, got:\n{stderr}"
+                    report.contains(expected_err),
+                    "{door} on {name}: expected {expected_err:?}, got:\n{report}"
                 );
                 if *name == "list_missing_pure" {
                     assert!(
-                        !stderr.contains("not a monad application"),
-                        "{door} on {name} failed at extraction instead of Pure List:\n{stderr}"
+                        !report.contains("not a monad application"),
+                        "{door} on {name} failed at extraction instead of Pure List:\n{report}"
                     );
                 }
             }

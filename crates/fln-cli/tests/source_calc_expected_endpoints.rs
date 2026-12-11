@@ -5,7 +5,8 @@
 //! `Lean/Elab/Calc.lean`). So in `calc _ < 4 := by decide` against `3 < 5` the tactic sees `3 < 4`.
 //! Elaborated eagerly, the block met `?a < 4`, and the hole was left unresolved
 //! (upstream `tests/elab/2095.lean`). A second test judges steps proved by hypotheses against
-//! relations whose numerals have no type yet.
+//! relations whose numerals have no type yet. A third imports nothing: instance congruence in a
+//! `prelude` world the pin accepts.
 //!
 //! Every program was run through the pinned `lean` v4.32.0 with the same header first,
 //! and the pin is consulted again when it is present.
@@ -57,8 +58,9 @@ const HYPOTHESES: &[&str] = &[
     "example :=\n  calc\n    _ < 4 := Nat.lt_succ_self 3\n    _ < 5 := by decide\n",
 ];
 
-fn pinned_lib() -> Option<PathBuf> {
-    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+/// The pinned Reference library, when it is installed.
+fn reference_lib() -> Option<PathBuf> {
+    std::env::var_os("FLN_REFERENCE_LIB")
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|home| {
@@ -68,7 +70,11 @@ fn pinned_lib() -> Option<PathBuf> {
                     .join("lib/lean")
             })
         })
-        .filter(|lib| lib.join("Init/Core.olean").is_file());
+        .filter(|lib| lib.join("Init/Core.olean").is_file())
+}
+
+fn pinned_lib() -> Option<PathBuf> {
+    let lib = reference_lib();
     assert!(
         lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
         "the pinned Reference library is required"
@@ -182,22 +188,31 @@ fn calc_steps_proved_by_hypotheses_fix_their_numerals() {
     }
 }
 
-/// Import-free coverage so worker gates without a Reference `.elan` install still exercise
-/// both `defer_calculation_proof` (a `by` step whose endpoint only the outer goal fixes) and
-/// `try_shared_head_congruence` with `synthPending` (an earlier argument fixing the carrier of a
-/// pending class projection in a later argument).
-#[test]
-fn calc_deferred_tactics_and_congruence_pending_synthesis_work_without_imports() {
-    const ACCEPTED_PRELUDE: &str = r#"prelude
+/// A `prelude` world the pin accepts, `BASE_ONE` being the value of `Base Nat`'s `one`. It
+/// declares what the pin's `inductive`, `class` and compiler steps need from `Init.Prelude`: the
+/// compiler's `lcErased`, `lcAny` and `lcVoid`, `PUnit` for `casesOn`, and `Nat` without the
+/// generated `ctorIdx`, which needs `cond` and `Nat.decEq`. The section is `noncomputable`
+/// because compiling `Nat.succ` needs `Nat.add`. `check step01` meets `Holds α x Base.one`,
+/// where `α`, fixed by the earlier argument, is the carrier of the pending `Base α` projection.
+const CONGRUENCE_PRELUDE: &str = r#"prelude
+universe u
+unsafe axiom lcErased : Type
+unsafe axiom lcAny : Type
+unsafe axiom lcVoid : Type
+set_option bootstrap.inductiveCheckResultingUniverse false in
+inductive PUnit : Sort u where
+  | unit : PUnit
+set_option genCtorIdx false in
 inductive Nat where
   | zero : Nat
   | succ : Nat → Nat
-inductive Eq.{u} {α : Sort u} : α → α → Prop where
+inductive Eq.{v} {α : Sort v} : α → α → Prop where
   | refl (a : α) : Eq a a
+noncomputable section
 class Base (α : Type) where
   one : α
 instance : Base Nat where
-  one := Nat.succ Nat.zero
+  one := BASE_ONE
 class Rel (α : Type) where
   rel : α → α → Prop
 instance : Rel Nat where
@@ -206,34 +221,52 @@ def Holds (α : Type) [Rel α] (x y : α) : Prop :=
   Rel.rel x y
 theorem step01 : Holds Nat Nat.zero (Nat.succ Nat.zero) :=
   Eq.refl (Nat.succ Nat.zero)
-theorem deferredEq : Eq Nat.zero Nat.zero :=
-  calc
-    _ = Nat.zero := by exact Eq.refl Nat.zero
-    _ = _ := by exact Eq.refl Nat.zero
 theorem congruencePending : Holds Nat Nat.zero (Nat.succ Nat.zero) :=
   let check {α : Type} [Rel α] [Base α] {x : α} (h : Holds α x Base.one) := h
   check step01
+end
 "#;
-    const REFUSED_PRELUDE: &str = r#"prelude
-inductive Nat where
-  | zero : Nat
-  | succ : Nat → Nat
-inductive Eq.{u} {α : Sort u} : α → α → Prop where
-  | refl (a : α) : Eq a a
-theorem wrongDeferredEq : Eq Nat.zero (Nat.succ Nat.zero) :=
-  calc
-    _ = Nat.zero := by exact Eq.refl Nat.zero
-    _ = _ := by exact Eq.refl Nat.zero
-"#;
-    let root = workspace();
-    let ok_path = root.join("AcceptedPrelude.lean");
-    std::fs::write(&ok_path, ACCEPTED_PRELUDE).unwrap();
-    let (code, stdout, stderr) = ours(&root, &root, &ok_path);
-    assert_eq!((code, stdout.as_str(), stderr.as_str()), (0, "", ""));
 
-    let bad_path = root.join("RefusedPrelude.lean");
-    std::fs::write(&bad_path, REFUSED_PRELUDE).unwrap();
-    let (code, _, stderr) = ours(&root, &root, &bad_path);
-    assert_ne!(code, 0, "accepted wrong deferred calc proof");
-    assert!(stderr.contains("refused"), "{stderr}");
+/// Import-free coverage of `try_shared_head_congruence` with `synthPending`, so worker gates
+/// without a Reference `.elan` install still exercise it, in a world the pin accepts. With `one`
+/// two, `step01` no longer fits and both refuse: the pin at `check step01`, this door at the
+/// theorem, from instance search. The pinned `lean` is consulted when it is installed.
+///
+/// The name is the one the verification manifest cites. This test no longer covers
+/// `defer_calculation_proof`: `calc` is `Init.NotationExtra`'s syntax (vendored
+/// `Init/NotationExtra.lean:139`), so a `prelude` file reaches no `calc` at the pin. The two
+/// tests above cover it over the real `Init`.
+#[test]
+fn calc_deferred_tactics_and_congruence_pending_synthesis_work_without_imports() {
+    let root = workspace();
+    for (name, one, accepted) in [
+        ("AcceptedPrelude", "Nat.succ Nat.zero", true),
+        ("RefusedPrelude", "Nat.succ (Nat.succ Nat.zero)", false),
+    ] {
+        let program = CONGRUENCE_PRELUDE.replace("BASE_ONE", one);
+        assert_ne!(program, CONGRUENCE_PRELUDE);
+        let entry = root.join(format!("{name}.lean"));
+        std::fs::write(&entry, &program).unwrap();
+        if let Some(lib) = reference_lib()
+            && let Some((code, stdout)) = pinned(&lib, &entry)
+        {
+            if accepted {
+                assert_eq!((code, stdout.as_str()), (0, ""), "the pin moved: {name}");
+            } else {
+                assert_eq!(code, 1, "the pin rejects {name}: {stdout}");
+            }
+        }
+        let (code, stdout, stderr) = ours(&root, &root, &entry);
+        if accepted {
+            assert_eq!((code, stdout.as_str(), stderr.as_str()), (0, "", ""));
+        } else {
+            assert_eq!(code, 1, "{name}: {stdout}{stderr}");
+            assert!(
+                stdout.starts_with(&format!("{}:", entry.display()))
+                    && stdout.contains(": error")
+                    && stderr.is_empty(),
+                "{name}: {stdout}{stderr}"
+            );
+        }
+    }
 }
