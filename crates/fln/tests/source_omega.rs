@@ -2,7 +2,7 @@
 //! The Reference supplies checked library declarations, never a runtime solver.
 #![forbid(unsafe_code)]
 
-use fln::source_check::modules::imported::SourceOleanImportLimits;
+use fln::source_check::modules::imported::{SourceOleanImport, SourceOleanImportLimits};
 use fln::source_check::modules::{
     SourceModuleCacheLimits, SourceModuleCheckLimits, SourceModuleSession,
 };
@@ -53,11 +53,17 @@ fn pinned_lib() -> Option<PathBuf> {
     lib
 }
 
-fn import_closure(lib: &Path) -> Engine {
-    import_closure_in_mode(lib, fln::Mode::DEFAULT)
+fn import_closure(lib: &Path) -> SourceOleanImport {
+    import_receipt_in_mode(lib, fln::Mode::DEFAULT)
 }
 
 fn import_closure_in_mode(lib: &Path, mode: fln::Mode) -> Engine {
+    import_receipt_in_mode(lib, mode).engine
+}
+
+/// The checked import of `Init.Omega`'s closure. Its receipt is the only way a `module`
+/// file may import these artifacts: a raw engine carries no import contexts.
+fn import_receipt_in_mode(lib: &Path, mode: fln::Mode) -> SourceOleanImport {
     let root = n("Init.Omega");
     let mut pending = vec![root.clone()];
     let mut seen = BTreeSet::new();
@@ -106,7 +112,6 @@ fn import_closure_in_mode(lib: &Path, mode: fln::Mode) -> Engine {
         .expect("the imported arithmetic library passes both checker seats")
         .into_complete()
         .expect("the arithmetic library import finishes")
-        .engine
 }
 
 // These proof statements are also checked against the live v4.32.0 Reference.
@@ -697,7 +702,7 @@ fn assert_scoped_proofs(base: &Engine) {
     assert!(empty.scope.arithmetic.is_some());
 }
 
-fn assert_module_replay(base: &Engine) {
+fn assert_module_replay(base: &Engine, imported: SourceOleanImport) {
     let public_files = [
         (
             n("OmegaLibrary"),
@@ -715,15 +720,13 @@ fn assert_module_replay(base: &Engine) {
             source: source.as_bytes(),
         })
         .collect();
-    let new_session = || {
-        SourceModuleSession::new(
-            base.clone(),
-            KVMap::new(),
-            SourceModuleCheckLimits::new(SourceCheckLimits::new(limits())),
-            SourceModuleCacheLimits::default(),
-        )
-    };
-    let mut public_session = new_session();
+    // A `module` file imports the pinned artifacts through their checked receipt.
+    let mut public_session = SourceModuleSession::from_imports(
+        imported,
+        KVMap::new(),
+        SourceModuleCheckLimits::new(SourceCheckLimits::new(limits())),
+        SourceModuleCacheLimits::default(),
+    );
     let public = public_session
         .check(&public_inputs, &n("OmegaClient"))
         .expect("public module source checking retains native arithmetic")
@@ -802,7 +805,12 @@ fn assert_module_replay(base: &Engine) {
             source: source.as_bytes(),
         })
         .collect();
-    let mut session = new_session();
+    let mut session = SourceModuleSession::new(
+        base.clone(),
+        KVMap::new(),
+        SourceModuleCheckLimits::new(SourceCheckLimits::new(limits())),
+        SourceModuleCacheLimits::default(),
+    );
     let cold = session
         .compile(&inputs, &n("OmegaClient"), OleanWriteBudget::default())
         .expect("source modules retain their native arithmetic provider")
@@ -894,7 +902,8 @@ fn native_omega_reifies_and_replays_checked_integer_proofs() {
     std::thread::Builder::new()
         .stack_size(STACK)
         .spawn(move || {
-            let base = import_closure(&lib);
+            let imported = import_closure(&lib);
+            let base = imported.engine.clone();
             // Reuse the expensive checked import while reporting independent
             // failures. Every case still contributes to the final hard gate.
             let mut failures = Vec::new();
@@ -917,7 +926,6 @@ fn native_omega_reifies_and_replays_checked_integer_proofs() {
                     "automatic decreasing stops",
                     well_founded_automatic::assert_provider_stops,
                 ),
-                ("module replay", assert_module_replay),
                 ("frontier integer proofs", integer_search::assert_proofs),
                 (
                     "frontier branch boundary",
@@ -931,6 +939,10 @@ fn native_omega_reifies_and_replays_checked_integer_proofs() {
                 eprintln!("omega phase: {label}");
                 record_case(&mut failures, label, || check(&base));
             }
+            eprintln!("omega phase: module replay");
+            record_case(&mut failures, "module replay", || {
+                assert_module_replay(&base, imported);
+            });
             record_case(&mut failures, "frontier integer module records", || {
                 integer_search::assert_module_replay(&base, &lib);
             });
