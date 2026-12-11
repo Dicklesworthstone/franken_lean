@@ -488,7 +488,7 @@ fn bad_dependency_cannot_run_main_and_repair_recovers() {
     assert!(refused.stdout.is_empty(), "{refused:?}");
     let diagnostic = text(&refused.stderr);
     assert!(diagnostic.contains("module `Shared`"), "{refused:?}");
-    assert!(diagnostic.contains("NotDefEq"), "{refused:?}");
+    assert!(diagnostic.contains("not_def_eq"), "{refused:?}");
     assert!(!package.0.join("artifacts").exists());
     package.write("src/library/Shared.lean", LIBRARY);
     let recovered = package.run(&["exe", "runner", "recovered"], Some(reference));
@@ -798,7 +798,7 @@ fn configured_test_and_lint_drivers_match_pinned_arguments_streams_and_status() 
         let refused = native.run_with_jobs(&["test", "--", "must-not-run"], Some(reference), 1);
         assert_eq!(refused.status.code(), Some(1), "{refused:?}");
         assert!(refused.stdout.is_empty(), "{refused:?}");
-        assert!(text(&refused.stderr).contains("NotDefEq"), "{refused:?}");
+        assert!(text(&refused.stderr).contains("not_def_eq"), "{refused:?}");
         assert!(
             !text(&refused.stderr).contains("driver-stderr"),
             "{refused:?}"

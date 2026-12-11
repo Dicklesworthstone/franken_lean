@@ -219,7 +219,7 @@ fn transitive_diamond_and_name_precedence_match_the_pin() {
     assert!(invalid.stdout.is_empty(), "{invalid:?}");
     let error = std::str::from_utf8(&invalid.stderr).unwrap();
     assert!(
-        error.contains("Shared") && error.contains("NotDefEq"),
+        error.contains("Shared") && error.contains("not_def_eq"),
         "{error}"
     );
     eprintln!("[lake-local] false theorem refused; checking repaired dependency execution");
@@ -607,7 +607,7 @@ fn lake_lean_checks_transitive_sources_without_running_main_or_publishing() {
     assert!(invalid.stdout.is_empty(), "{invalid:?}");
     let error = std::str::from_utf8(&invalid.stderr).unwrap();
     assert!(
-        error.contains("Shared") && error.contains("NotDefEq"),
+        error.contains("Shared") && error.contains("not_def_eq"),
         "{error}"
     );
     workspace.write(
