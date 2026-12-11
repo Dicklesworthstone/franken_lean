@@ -20,8 +20,9 @@
   - `tools/structure-guard/tests/closure.rs`, `tools/structure-guard/tests/common/mod.rs`
   - Republished governed contracts bound to `SUITE.lock`: `contracts/PIN_TARGET_INVENTORY.txt`, `contracts/CONTRACT_HANDOFF.txt`, `contracts/CLI_LAKE_INVENTORY.txt`, `contracts/LSP_WIRE_INVENTORY.txt`, `contracts/PUBLIC_SURFACE_CONTRACT.{txt,md}`, `crates/fln-conformance/src/public_surface_generated.rs`
 - **Verification**:
-  - `structure-guard` built cleanly under `nightly-2026-12-11` (`4.23s`), `--publish-contract-inventory` and `--publish-contract-handoff` both exited 0 (`contract-handoff-root=fnv1a64:9faab3d17cb42907`, `data-grade=verified`).
-  - Full-workspace `clippy --all-targets` and `structure-guard --root .` final commit gate are paused on the concurrent peer `origin/main` merge (`.git/MERGE_HEAD`, 15 conflicted Rust files in `fln-parse`/`fln-elab`/`fln`/`fln-cli`/`fln-wasm`).
+  - `structure-guard --root .`: **PASS — 0 finding(s)** (`fln-kernel` 11,946/12,000 SLOC, `contract-handoff-root=fnv1a64:9faab3d17cb42907`, `data-grade=verified`).
+  - `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` under `nightly-2026-12-11`: **PASS — 0 warnings** across all 34 crates.
+  - All 6 contract extractors `--check`: **0 drift**.
 
 ### Web (`web/package.json`, `web/bun.lock`) — Updated One-by-One
 
