@@ -130,6 +130,25 @@ fn project(
     )
 }
 
+/// A primary decode and an independent reading that disagree about `declaration` leave the
+/// projection without an answer. `frontier_error_verdict` (fln-admission) types
+/// `IndependentReadingDiffers` as a dependency-unavailable inconclusive (FL-INV-07): one of the
+/// two readers is wrong, so the module is neither accepted nor refused.
+fn assert_reading_disagreement(receipt: &SourceOleanImport, declaration: &str) {
+    let expected = format!(
+        "the independent checker's reading of `{declaration}` is not the primary decode's: \
+         declaration is absent from the independent reader's table"
+    );
+    let outcome = project(receipt);
+    assert!(
+        matches!(&outcome, Ok(Outcome::Inconclusive(inconclusive))
+            if matches!(&inconclusive.cause,
+                fln_core::outcome::InconclusiveCause::DependencyUnavailable { what }
+                    if what.text() == expected)),
+        "{outcome:?}"
+    );
+}
+
 fn missing(error: SourceModuleCheckError, declaration: &Name, missing: &Name) {
     let SourceModuleCheckError::ImportDeclarations { module, error } = error else {
         panic!("expected exported dependency refusal: {error:?}")
@@ -200,13 +219,7 @@ fn public_implementation_projection_still_checks_the_primary_independent_reading
         .as_mut()
         .unwrap();
     Arc::make_mut(&mut public.decoded).independent = crate::IndependentReading::Read(Vec::new());
-    let error = project(&receipt).unwrap_err();
-    assert!(
-        matches!(&error, SourceModuleCheckError::ImportDeclarations { error, .. }
-            if matches!(error.as_ref(), OleanCheckError::IndependentReadingDiffers { name: actual, .. }
-                if actual == &name("implementation"))),
-        "{error:?}"
-    );
+    assert_reading_disagreement(&receipt, "implementation");
 }
 
 #[test]
@@ -310,13 +323,7 @@ fn checked_exported_proofs_still_require_the_primary_independent_reading() {
         .as_mut()
         .unwrap();
     Arc::make_mut(&mut public.decoded).independent = crate::IndependentReading::Read(Vec::new());
-    let error = project(&receipt).unwrap_err();
-    assert!(
-        matches!(&error, SourceModuleCheckError::ImportDeclarations { error, .. }
-            if matches!(error.as_ref(), OleanCheckError::IndependentReadingDiffers { name: actual, .. }
-                if actual == &name("witness"))),
-        "{error:?}"
-    );
+    assert_reading_disagreement(&receipt, "witness");
 }
 
 #[test]
