@@ -77,9 +77,11 @@ const ACCEPT: &[(&str, &str)] = &[
         "repeated_pattern_variable_respects_equality",
         "opaque R : Nat → Nat → Prop := fun _ _ => True\nopaque P : Nat → Prop := fun _ => True\naxiom diagonal (x : Nat) : R x x → P x\ngrind_pattern diagonal => R x x\nexample (a b : Nat) (hab : a = b) (hr : R a b) : P b := by grind",
     ),
-    // An unmodified name takes the pin's `.infer` route, which infers the minimal
-    // indexable trigger `f x` (`trace.grind.ematch`: "activated `inverse`, [f #0]"),
-    // not the registered pattern and not the larger default `g (f x)`.
+    // An unmodified name takes the pin's `.infer` route, which infers its own trigger,
+    // the minimal indexable `f x` (`trace.grind.ematch`: "activated `inverse`, [f #0]"),
+    // rather than the larger default `g (f x)` that a term parameter keeps. The registered
+    // pattern is also `f x`, but `only` leaves registered patterns out
+    // (`only_excludes_registered_patterns`), so the trigger here is the inferred one.
     (
         "ordinary_selection_infers_minimal_patterns",
         "opaque f : Nat → Nat := fun x => x\nopaque g : Nat → Nat := fun x => x\naxiom inverse (x : Nat) : g (f x) = x\ngrind_pattern inverse => f x\nexample (a b c : Nat) (hb : f b = a) (hc : f c = a) : b = c := by grind only [inverse]",
