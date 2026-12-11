@@ -472,6 +472,28 @@ fn is_proposition(type_: &Expr) -> bool {
 
 /// `linter.defProp`: a `def` (not an `abbrev`) whose type is a proposition, at the command's
 /// first token. `env` resolves the constants the type's head names.
+/// Whether `type_` lives in `Prop` (i.e. a proof-typed declaration, matching Lean's `isProp`),
+/// distinguishing `def proof (n : Nat) : n = n` (`true`) from `def pred (n : Nat) : Prop` (`false`).
+pub(crate) fn type_is_proposition(type_: &Expr, env: &fln_env::environment::Environment) -> bool {
+    let mut head = type_;
+    loop {
+        match head.node() {
+            ExprNode::ForallE { body, .. } => head = body,
+            ExprNode::MData { expr, .. } => head = expr,
+            _ => break,
+        }
+    }
+    while let ExprNode::App { f, .. } = head.node() {
+        head = f;
+    }
+    match head.node() {
+        ExprNode::Const { name, .. } => env
+            .find(name)
+            .is_some_and(|info| ends_in_prop_type(&info.constant_val().type_)),
+        _ => is_proposition(type_),
+    }
+}
+
 pub(crate) fn definition_is_proposition(
     command: &Syntax,
     name: &Name,
@@ -489,24 +511,7 @@ pub(crate) fn definition_is_proposition(
     if !is_kind(declaration, &["Command", "definition"]) {
         return None;
     }
-    let mut head = type_;
-    loop {
-        match head.node() {
-            ExprNode::ForallE { body, .. } => head = body,
-            ExprNode::MData { expr, .. } => head = expr,
-            _ => break,
-        }
-    }
-    while let ExprNode::App { f, .. } = head.node() {
-        head = f;
-    }
-    let proposition = match head.node() {
-        ExprNode::Const { name, .. } => env
-            .find(name)
-            .is_some_and(|info| ends_in_prop_type(&info.constant_val().type_)),
-        _ => is_proposition(type_),
-    };
-    if !proposition {
+    if !type_is_proposition(type_, env) {
         return None;
     }
     Some(Lint {
@@ -683,7 +688,7 @@ fn ends_in_prop_type(type_: &Expr) -> bool {
 }
 
 /// The offset of `syntax`'s first token, where the pin positions a message about it.
-fn first_position(syntax: &Syntax) -> Option<usize> {
+pub(crate) fn first_position(syntax: &Syntax) -> Option<usize> {
     let mut first = None;
     let mut pending = vec![syntax];
     while let Some(node) = pending.pop() {
@@ -693,6 +698,56 @@ fn first_position(syntax: &Syntax) -> Option<usize> {
         pending.extend(args(node).iter());
     }
     first
+}
+
+/// Whether `command` carries an explicit well-founded termination clause (`decreasing_by` or a
+/// non-`structural` `termination_by`), matching Lean's `shouldUseWF`
+/// (`Lean/Elab/PreDefinition/Main.lean:331-332`). When true, `wfRecursion` runs at the command's
+/// own ref rather than under `withRef (preDefs[0]!.ref)`, so its eager `WF.mkUnfoldEq`
+/// (`eq_def`) logs `declaration uses \`sorry\`` at the start of the command.
+pub(crate) fn has_explicit_wf_clause(command: &Syntax) -> bool {
+    let mut pending = vec![command];
+    while let Some(node) = pending.pop() {
+        if is_kind(node, &["Termination", "decreasingBy"]) {
+            return true;
+        }
+        if is_kind(node, &["Termination", "terminationBy"])
+            && args(node)
+                .get(1)
+                .is_some_and(|structural| args(structural).is_empty())
+        {
+            return true;
+        }
+        pending.extend(args(node).iter());
+    }
+    false
+}
+
+/// Whether `command` carries an explicit `noncomputable` modifier (`Command.declModifiers`
+/// slot 4), matching Lean's `PreDefinition.modifiers.isNoncomputable` (`shouldGenCodeFor` in
+/// `Lean/Elab/PreDefinition/Basic.lean:134-135`).
+pub(crate) fn has_noncomputable_modifier(command: &Syntax) -> bool {
+    let [modifiers, _] = args(command) else {
+        return false;
+    };
+    args(modifiers)
+        .get(4)
+        .is_some_and(|slot| !args(slot).is_empty())
+}
+
+/// The declared identifier name and command-local byte offset from a declaration's `Command.declId`,
+/// used to place per-declaration `sorry` warnings on individual members of a `mutual` block.
+pub(crate) fn declaration_id_name_and_offset(command: &Syntax) -> Option<(Name, usize)> {
+    let parts = args(args(command).get(1)?);
+    parts.iter().find_map(|part| {
+        if is_kind(part, &["Command", "declId"])
+            && let Some(ident @ Syntax::Ident { val, .. }) = args(part).first()
+            && !val.is_anonymous()
+        {
+            return Some((val.clone(), original_pos(ident)?));
+        }
+        None
+    })
 }
 
 /// The attribute instances of a declaration's own `@[…]` list, in order.

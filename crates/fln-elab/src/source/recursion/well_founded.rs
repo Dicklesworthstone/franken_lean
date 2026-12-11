@@ -1277,6 +1277,15 @@ impl Context {
                     type_: binder_type.clone(),
                 },
             )?;
+            let call_template = if !call.value.has_loose_bvars() {
+                Some(
+                    call.value
+                        .abstract_fvar(&id, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?,
+                )
+            } else {
+                None
+            };
             let value = Expr::lam(
                 proof_name.clone(),
                 proof_type.clone(),
@@ -1289,37 +1298,44 @@ impl Context {
                 call.type_,
                 *proof_info,
             );
-            Ok(Typed {
-                value: Expr::lam(
-                    binder_name.clone(),
-                    binder_type.clone(),
-                    value
-                        .abstract_fvar(&id, 0)
-                        .map_err(|_| failure(SourceInferenceError::Scope))?,
-                    *binder_info,
-                ),
-                type_: Expr::forall_e(
-                    binder_name.clone(),
-                    binder_type.clone(),
-                    type_
-                        .abstract_fvar(&id, 0)
-                        .map_err(|_| failure(SourceInferenceError::Scope))?,
-                    *binder_info,
-                ),
-            })
+            Ok((
+                Typed {
+                    value: Expr::lam(
+                        binder_name.clone(),
+                        binder_type.clone(),
+                        value
+                            .abstract_fvar(&id, 0)
+                            .map_err(|_| failure(SourceInferenceError::Scope))?,
+                        *binder_info,
+                    ),
+                    type_: Expr::forall_e(
+                        binder_name.clone(),
+                        binder_type.clone(),
+                        type_
+                            .abstract_fvar(&id, 0)
+                            .map_err(|_| failure(SourceInferenceError::Scope))?,
+                        *binder_info,
+                    ),
+                },
+                call_template,
+            ))
         })();
         self.txn.lctx = saved;
-        let callback = callback?;
+        let (callback, call_template) = callback?;
         self.constrain_type(&callback.type_, &continuation.type_)?;
-        let replace = |expression: &Expr| {
-            expression
-                .abstract_fvar(&continuation.id, 0)
-                .and_then(|body| body.subst_loose(0, std::slice::from_ref(&callback.value)))
-                .map_err(|_| failure(SourceInferenceError::Scope))
-        };
         let mut factory = Typed {
-            value: replace(&body.value)?,
-            type_: replace(&body.type_)?,
+            value: self.replace_well_founded_continuation(
+                &body.value,
+                &continuation.id,
+                call_template.as_ref(),
+                &callback.value,
+            )?,
+            type_: self.replace_well_founded_continuation(
+                &body.type_,
+                &continuation.id,
+                call_template.as_ref(),
+                &callback.value,
+            )?,
         };
         // These are exactly the header and source-written lambda parameters;
         // a function-valued result is never eta-expanded for compilation.
@@ -1371,6 +1387,170 @@ impl Context {
             factory,
             captures: Vec::new(),
         })
+    }
+
+    /// Replace the well-founded continuation `rec` with the executable recursive call,
+    /// beta-reducing `rec packed proof` directly to `unary packed` so dead termination
+    /// proofs (including `decreasing_by sorry`) never enter `<f>._unsafe_rec`.
+    fn replace_well_founded_continuation(
+        &mut self,
+        root: &Expr,
+        continuation_id: &FVarId,
+        call_template: Option<&Expr>,
+        callback: &Expr,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        enum Step {
+            Visit(Expr),
+            FinishCall,
+            FinishApp,
+            FinishLam(Name, BinderInfo),
+            FinishForall(Name, BinderInfo),
+            FinishLet(Name, bool),
+            FinishMData(KVMap),
+            FinishProj(Name, u64),
+        }
+        let mut work = vec![Step::Visit(root.clone())];
+        let mut values: Vec<Expr> = Vec::new();
+        while let Some(step) = work.pop() {
+            self.tick()?;
+            match step {
+                Step::Visit(expr) => {
+                    if !expr.has_fvar() {
+                        values.push(expr);
+                        continue;
+                    }
+                    if call_template.is_some()
+                        && let ExprNode::App { f, .. } = expr.node()
+                        && let ExprNode::App { f: head, a: packed } = f.node()
+                        && matches!(head.node(), ExprNode::FVar { id } if id == continuation_id)
+                    {
+                        work.push(Step::FinishCall);
+                        work.push(Step::Visit(packed.clone()));
+                        continue;
+                    }
+                    match expr.node() {
+                        ExprNode::FVar { id } if id == continuation_id => {
+                            values.push(callback.clone());
+                        }
+                        ExprNode::App { f, a } => {
+                            work.push(Step::FinishApp);
+                            work.push(Step::Visit(a.clone()));
+                            work.push(Step::Visit(f.clone()));
+                        }
+                        ExprNode::Lam {
+                            binder_name,
+                            binder_type,
+                            body,
+                            binder_info,
+                        } => {
+                            work.push(Step::FinishLam(binder_name.clone(), *binder_info));
+                            work.push(Step::Visit(body.clone()));
+                            work.push(Step::Visit(binder_type.clone()));
+                        }
+                        ExprNode::ForallE {
+                            binder_name,
+                            binder_type,
+                            body,
+                            binder_info,
+                        } => {
+                            work.push(Step::FinishForall(binder_name.clone(), *binder_info));
+                            work.push(Step::Visit(body.clone()));
+                            work.push(Step::Visit(binder_type.clone()));
+                        }
+                        ExprNode::LetE {
+                            decl_name,
+                            type_,
+                            value,
+                            body,
+                            non_dep,
+                        } => {
+                            work.push(Step::FinishLet(decl_name.clone(), *non_dep));
+                            work.push(Step::Visit(body.clone()));
+                            work.push(Step::Visit(value.clone()));
+                            work.push(Step::Visit(type_.clone()));
+                        }
+                        ExprNode::MData { data, expr: inner } => {
+                            work.push(Step::FinishMData(data.clone()));
+                            work.push(Step::Visit(inner.clone()));
+                        }
+                        ExprNode::Proj {
+                            struct_name,
+                            idx,
+                            expr: inner,
+                        } => {
+                            work.push(Step::FinishProj(struct_name.clone(), *idx));
+                            work.push(Step::Visit(inner.clone()));
+                        }
+                        _ => values.push(expr),
+                    }
+                }
+                Step::FinishCall => {
+                    let packed = values
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    let template =
+                        call_template.ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    let replaced = template
+                        .subst_loose(0, std::slice::from_ref(&packed))
+                        .map_err(|_| failure(SourceInferenceError::Scope))?;
+                    values.push(replaced);
+                }
+                Step::FinishApp => {
+                    let a = values
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    let f = values
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    values.push(Expr::app(f, a));
+                }
+                Step::FinishLam(name, info) => {
+                    let body = values
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    let ty = values
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    values.push(Expr::lam(name, ty, body, info));
+                }
+                Step::FinishForall(name, info) => {
+                    let body = values
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    let ty = values
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    values.push(Expr::forall_e(name, ty, body, info));
+                }
+                Step::FinishLet(name, non_dep) => {
+                    let body = values
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    let val = values
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    let ty = values
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    values.push(Expr::let_e(name, ty, val, body, non_dep));
+                }
+                Step::FinishMData(data) => {
+                    let inner = values
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    values.push(Expr::mdata(data, inner));
+                }
+                Step::FinishProj(struct_name, idx) => {
+                    let inner = values
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    values.push(Expr::proj(struct_name, idx, inner));
+                }
+            }
+        }
+        values
+            .pop()
+            .ok_or_else(|| failure(SourceInferenceError::Scope))
     }
 
     /// Close an executable candidate over the owner's exact public telescope.

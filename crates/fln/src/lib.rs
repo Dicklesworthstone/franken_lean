@@ -5908,7 +5908,6 @@ impl Engine {
             }
             // The pin's `warnIfUsesSorry` runs on every declaration a command adds, an `example`'s
             // included; a definition with `sorry` is admitted above, never executed.
-            let mut sorry_commands = BTreeSet::new();
             let declarations: Vec<(usize, &Declaration)> = source_admissions
                 .iter()
                 .flat_map(|row| {
@@ -5929,18 +5928,19 @@ impl Engine {
                     }
                 }))
                 .collect();
-            for &(command, declaration) in &declarations {
-                if !sorry_commands.contains(&command) && source_execution::uses_sorry(declaration)?
-                {
-                    sorry_commands.insert(command);
-                }
-            }
             // A seed world (no `sorryAx`) is this engine's own, not the pin's, and its renderings
             // admit no warning but `sorry`'s.
             let pin_world = engine
                 .environment()
                 .find(&Name::from_components(["sorryAx"]))
                 .is_some();
+            let (sorry_commands, sorry_warnings) = sorry_warnings_for_declarations(
+                &declarations,
+                &warning_sites,
+                &lint_sites,
+                engine.environment(),
+                pin_world,
+            )?;
             // A definition the stream compiled and published is an execution, not an admission
             // row; an evaluation's execution declares nothing the user wrote.
             let evaluated: BTreeSet<usize> = evaluation_indices.iter().copied().collect();
@@ -5991,20 +5991,7 @@ impl Engine {
                     );
                 }
             }
-            warnings.extend(sorry_commands.iter().copied().filter_map(|command| {
-                let &(offset, source, warn) = warning_sites.get(&command)?;
-                warn.then(|| SourceWarning {
-                    command_index: command,
-                    at: fln_parse::BytePos(
-                        offset.0
-                            + fln_parse::command_scope::declaration_warning_offset(source)
-                                .unwrap_or(0),
-                    ),
-                    message: "declaration uses `sorry`".to_owned(),
-                    severity: SourceSeverity::Warning,
-                    follows_output: false,
-                })
-            }));
+            warnings.extend(sorry_warnings);
             // MissingDocs precedes the default-on linters, including across every member of
             // a mutual block. It also runs in the source seed and on declarations using sorry.
             warnings.extend(syntax_documentation_warnings);
@@ -9793,6 +9780,257 @@ fn deprecation_warnings(
         });
     }
     Ok(warnings)
+}
+
+/// Per-declaration `declaration uses \`sorry\`` warnings matching Lean's `warnIfUsesSorry`
+/// (`Lean/AddDecl.lean`) and `WF.mkUnfoldEq` (`Lean/Elab/PreDefinition/WF/Main.lean:88-89`,
+/// `Main.lean:331-337`; bead `fln-sorry-warning-per-declaration-zzlc`).
+///
+/// Returns `(sorry_commands, warnings)` where `sorry_commands` records every command whose
+/// admitted declarations mention `sorryAx` (used to suppress `linter.unusedVariables`, even when
+/// `warn.sorry` is false).
+fn sorry_warnings_for_declarations(
+    declarations: &[(usize, &Declaration)],
+    warning_sites: &BTreeMap<usize, (fln_parse::BytePos, &[u8], bool)>,
+    lint_sites: &BTreeMap<(usize, usize), LintSite>,
+    environment: &Environment,
+    pin_world: bool,
+) -> Result<(BTreeSet<usize>, Vec<SourceWarning>), EngineExecutionError> {
+    use fln_core::name::LeafView;
+
+    let mut by_command: BTreeMap<usize, Vec<&Declaration>> = BTreeMap::new();
+    for &(command, declaration) in declarations {
+        by_command.entry(command).or_default().push(declaration);
+    }
+
+    let name_depth = |name: &Name| -> usize {
+        let mut depth = 0usize;
+        let mut current = name.clone();
+        while !current.is_anonymous() {
+            depth += 1;
+            current = current.parent();
+        }
+        depth
+    };
+    let ends_with = |name: &Name, suffix: &Name| {
+        let (mut name, mut suffix) = (name.clone(), suffix.clone());
+        while !suffix.is_anonymous() {
+            if name.is_anonymous() || name.leaf_view() != suffix.leaf_view() {
+                return false;
+            }
+            (name, suffix) = (name.parent(), suffix.parent());
+        }
+        true
+    };
+    let strip_aux_suffix = |name: &Name| -> Name {
+        match name.leaf_view() {
+            LeafView::Str("_sunfold" | "_unsafe_rec" | "_mutual" | "_unary" | "_f") => {
+                name.parent()
+            }
+            _ => name.clone(),
+        }
+    };
+
+    let mut reducibility_table = None;
+
+    let mut sorry_commands = BTreeSet::new();
+    let mut warnings = Vec::new();
+    for (command, decls) in by_command {
+        let site = warning_sites.get(&command).copied();
+        let default_at = site.map(|(offset, source, _)| {
+            fln_parse::BytePos(
+                offset.0
+                    + fln_parse::command_scope::declaration_warning_offset(source).unwrap_or(0),
+            )
+        });
+        let warn = site.is_some_and(|(_, _, warn)| warn);
+
+        let members: Vec<&LintSite> = lint_sites
+            .range((command, 0)..=(command, usize::MAX))
+            .map(|(_, entry)| entry)
+            .collect();
+        let is_mutual = members.len() > 1 || members.first().is_some_and(|m| m.3.is_some());
+        let explicit_wf = members
+            .iter()
+            .any(|(_, syntax, _, _, _)| linters::has_explicit_wf_clause(syntax));
+        let all_noncomputable = !members.is_empty()
+            && members
+                .iter()
+                .all(|(_, syntax, _, _, _)| linters::has_noncomputable_modifier(syntax));
+
+        let mut unsafe_rec_parents: BTreeSet<Name> = BTreeSet::new();
+        let mut unsafe_rec_non_prop_with_sorry: Vec<Name> = Vec::new();
+        let mut eq_def_parents: BTreeSet<Name> = BTreeSet::new();
+        for decl in &decls {
+            match decl {
+                Declaration::Mutual(values) => {
+                    for value in values {
+                        if matches!(value.base.name.leaf_view(), LeafView::Str("_unsafe_rec")) {
+                            let parent = value.base.name.parent();
+                            unsafe_rec_parents.insert(parent.clone());
+                            if !linters::type_is_proposition(&value.base.type_, environment)
+                                && source_execution::uses_sorry(&Declaration::Defn(value.clone()))?
+                            {
+                                unsafe_rec_non_prop_with_sorry.push(parent);
+                            }
+                        }
+                    }
+                }
+                Declaration::Thm(value)
+                    if matches!(value.base.name.leaf_view(), LeafView::Str("eq_def")) =>
+                {
+                    eq_def_parents.insert(value.base.name.parent());
+                }
+                _ => {}
+            }
+        }
+
+        let matching_member = |decl_name: &Name| -> Option<(&LintSite, usize)> {
+            let base = strip_aux_suffix(decl_name);
+            let mut best: Option<(&LintSite, usize, usize)> = None;
+            for member in &members {
+                if let Some((declared, ident_pos)) =
+                    linters::declaration_id_name_and_offset(&member.1)
+                    && ends_with(&base, &declared)
+                {
+                    let depth = name_depth(&declared);
+                    if best.is_none_or(|(_, _, best_depth)| depth > best_depth) {
+                        best = Some((member, ident_pos, depth));
+                    }
+                }
+            }
+            best.map(|(member, ident_pos, _)| (member, ident_pos))
+        };
+
+        let decl_warning_at = |decl_name: &Name| -> Option<fln_parse::BytePos> {
+            if is_mutual && let Some((member, ident_pos)) = matching_member(decl_name) {
+                return Some(fln_parse::BytePos(member.0.0 + ident_pos));
+            }
+            default_at
+        };
+
+        let command_start_at = || -> Option<fln_parse::BytePos> {
+            if let Some(block) = members.first().and_then(|m| m.3) {
+                return Some(block);
+            }
+            if let Some((member_offset, syntax, _, _, _)) = members.first() {
+                return Some(fln_parse::BytePos(
+                    member_offset.0 + linters::first_position(syntax).unwrap_or(0),
+                ));
+            }
+            site.map(|(offset, _, _)| offset)
+        };
+
+        let mut pending_wf_eq_def: Vec<fln_parse::BytePos> = Vec::new();
+        for decl in &decls {
+            if !source_execution::uses_sorry(decl)? {
+                continue;
+            }
+            sorry_commands.insert(command);
+            if !warn {
+                continue;
+            }
+            let at = match decl {
+                Declaration::Defn(value) => decl_warning_at(&value.base.name),
+                Declaration::Thm(value) => decl_warning_at(&value.base.name),
+                Declaration::Opaque(value) => decl_warning_at(&value.base.name),
+                Declaration::Axiom(value) => decl_warning_at(&value.base.name),
+                Declaration::Mutual(values) => values
+                    .first()
+                    .and_then(|value| decl_warning_at(&value.base.name))
+                    .or(default_at),
+                Declaration::Inductive(_) | Declaration::Quotient(_) => default_at,
+            };
+            if let Some(at) = at {
+                warnings.push(SourceWarning {
+                    command_index: command,
+                    at,
+                    message: "declaration uses `sorry`".to_owned(),
+                    severity: SourceSeverity::Warning,
+                    follows_output: false,
+                });
+                // Lean's `addAndCompilePartialRec` admits `<f>._unsafe_rec` for every computable
+                // non-theorem structurally recursive definition (direct `Nat.rec` as well as
+                // `brecOn`; `Basic.lean:134-135, 283`). This engine admits `<f>._sunfold` for all
+                // of them, but only emits `<f>._unsafe_rec` for course-of-values (`brecOn`) and
+                // mutual blocks; when a computable `<f>._sunfold` uses `sorry` without an admitted
+                // `<f>._unsafe_rec`, emit the matching `<f>._unsafe_rec` warning at `<f>`.
+                if pin_world
+                    && let Declaration::Defn(defn) = decl
+                    && matches!(defn.base.name.leaf_view(), LeafView::Str("_sunfold"))
+                    && !unsafe_rec_parents.contains(&defn.base.name.parent())
+                    && !matching_member(&defn.base.name)
+                        .is_some_and(|(member, _)| linters::has_noncomputable_modifier(&member.1))
+                {
+                    warnings.push(SourceWarning {
+                        command_index: command,
+                        at,
+                        message: "declaration uses `sorry`".to_owned(),
+                        severity: SourceSeverity::Warning,
+                        follows_output: false,
+                    });
+                }
+            }
+            // Lean's `wfRecursion` eagerly adds `<f>.eq_def` via `WF.mkUnfoldEq` for every
+            // non-Prop well-founded definition (`WF/Main.lean:88-89`), plus `WF.mkBinaryUnfoldEq`
+            // for each non-Prop member projected from `_unary`/`_mutual` (`WF/Main.lean:90-94`),
+            // after `<f>` and `<f>._unsafe_rec`. When `shouldUseWF`
+            // (`termination_by`/`decreasing_by`) holds, it runs at the command's start ref
+            // (`Main.lean:331-332`); otherwise under `withRef preDefs[0]!.ref` (`Main.lean:334`).
+            if pin_world
+                && let Declaration::Defn(defn) = decl
+                && unused_variables::applies_well_founded_fixpoint(&defn.value)
+                && !linters::type_is_proposition(&defn.base.type_, environment)
+                && !eq_def_parents.contains(&defn.base.name)
+            {
+                let is_packed_wf = matches!(
+                    defn.base.name.leaf_view(),
+                    LeafView::Str("_unary" | "_mutual")
+                );
+                let is_wf_def = unsafe_rec_parents.contains(&defn.base.name)
+                    || (is_packed_wf && (!unsafe_rec_parents.is_empty() || all_noncomputable))
+                    || (all_noncomputable
+                        && (explicit_wf
+                            || reducibility_table
+                                .get_or_insert_with(|| {
+                                    fln_elab::reducibility::table(environment).ok()
+                                })
+                                .as_ref()
+                                .is_some_and(|table| {
+                                    table.get(&defn.base.name)
+                                        == Some(fln_elab::reducibility::Reducibility::Irreducible)
+                                })));
+                if is_wf_def {
+                    let eq_def_at = if explicit_wf {
+                        command_start_at()
+                    } else {
+                        decl_warning_at(&defn.base.name)
+                    };
+                    if let Some(eq_def_at) = eq_def_at {
+                        pending_wf_eq_def.push(eq_def_at);
+                        if is_packed_wf {
+                            for parent in &unsafe_rec_non_prop_with_sorry {
+                                if !eq_def_parents.contains(parent) {
+                                    pending_wf_eq_def.push(eq_def_at);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for eq_def_at in pending_wf_eq_def {
+            warnings.push(SourceWarning {
+                command_index: command,
+                at: eq_def_at,
+                message: "declaration uses `sorry`".to_owned(),
+                severity: SourceSeverity::Warning,
+                follows_output: false,
+            });
+        }
+    }
+
+    Ok((sorry_commands, warnings))
 }
 
 /// A declaration the linters read: its offset in the file, its syntax, the options in force,
