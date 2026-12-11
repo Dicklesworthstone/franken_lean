@@ -418,10 +418,17 @@ pub(in crate::source_check) fn roots_may_provide_user_extensions(
 }
 
 impl Loaded {
+    /// Every source door calls this before it parses a body.
     pub(in crate::source_check) fn resolve_macros(
         &self,
         config: Option<&Config>,
     ) -> Result<Option<Prepared>, Failure> {
+        // The pin reads every import before any command and stops when one fails
+        // (`Lean/Language/Lean.lean:505-506`), so an unreadable `.olean` is the error
+        // even when the body cannot parse. Discovery below reads the closure only
+        // when a census is installed; reading it here keeps the order from depending
+        // on that. Reading admits nothing, and admission reuses the memoized closure.
+        self.oleans()?;
         if let Some(config) = config {
             return self.prepare_macros(config).map(Some);
         }
