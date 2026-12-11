@@ -125,9 +125,6 @@ pub fn compile(
     let info = env.find(&declaration).ok_or_else(|| {
         registry_error(GrindPatternError::UnknownDeclaration(declaration.clone()))
     })?;
-    if !registry::safe_proof_candidate(info) {
-        return Err(unsupported("an unsafe or non-proof declaration kind"));
-    }
     let level_parameters = info.constant_val().level_params.clone();
     let mut cursor = info.constant_val().type_.clone();
     let mut context = Context::scoped(env, kernel, scope)?;
@@ -138,8 +135,28 @@ pub fn compile(
             context.level_params.push(parameter.clone());
         }
     }
-    if !proposition(&mut context, &cursor)? {
-        return Err(unsupported("a declaration whose type is not a proposition"));
+    const NON_PROOF_KIND: &str = "an unsafe or non-proof declaration kind";
+    let candidate = registry::safe_proof_candidate(info);
+    let is_proposition = match proposition(&mut context, &cursor) {
+        Ok(is_proposition) => is_proposition,
+        // Only a type shown not to be a proposition makes the program wrong. A kind native
+        // matching does not take, whose type cannot be classified here, stays that gap.
+        Err(_) if !candidate => return Err(unsupported(NON_PROOF_KIND)),
+        Err(error) => return Err(error),
+    };
+    if !is_proposition {
+        // The pin's `getProofFor` refuses any constant that is not originally a theorem unless its
+        // type `isProp` (vendored `Lean/Meta/Tactic/Grind/EMatchTheorem.lean:871-876`): an axiom
+        // or definition of a data type, an inductive type, a recursor. That is the program's
+        // error, so it is checked before the kind below, which is a gap of ours.
+        return Err(registry_error(GrindPatternError::Invalid(
+            "invalid E-matching theorem, type is not a proposition",
+        )));
+    }
+    if !candidate {
+        // A proof the pin accepts (an `unsafe axiom` of a proposition registers there) but
+        // native matching does not take.
+        return Err(unsupported(NON_PROOF_KIND));
     }
     let mut locals = Vec::new();
     let mut data_params = 0u32;

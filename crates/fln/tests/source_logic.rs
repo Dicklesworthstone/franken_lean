@@ -1571,6 +1571,44 @@ fn invalid_grind_patterns_refuse_transactionally() {
     assert_eq!(engine.logical_root(&options), before);
 }
 
+/// The pin refuses a `grind_pattern` whose target is not a proposition, whatever kind of constant
+/// it is (`getProofFor`, vendored `Lean/Meta/Tactic/Grind/EMatchTheorem.lean:871-876`). Each file
+/// below was measured on the pin (2026-12-10): rc=1, "invalid E-matching theorem `…`, type is not
+/// a proposition". So each is the program's error, not a gap in native matching. The pin
+/// registers an `unsafe axiom` of a proposition, so that one may be refused only as a gap.
+#[test]
+fn grind_patterns_on_non_propositions_are_the_programs_error() {
+    let (engine, limits) = engine();
+    let options = KVMap::new();
+    let before = engine.logical_root(&options);
+    let check = |source: &str| {
+        engine.check_source_files(
+            &[source.as_bytes()],
+            &options,
+            SourceCheckLimits::new(limits),
+        )
+    };
+    for source in [
+        "axiom gpF : Nat → Nat\ngrind_pattern gpF => gpF 0\n",
+        "def gpD (n : Nat) : Nat := n\ngrind_pattern gpD => gpD n\n",
+        "inductive gpT : Type\n  | a\ngrind_pattern gpT => gpT\n",
+        "inductive gpT : Type\n  | a\ngrind_pattern gpT.rec => gpT.a\n",
+    ] {
+        let error = check(source).unwrap_err();
+        assert_eq!(error.disposition().0, "elaboration", "{source}\n{error:?}");
+        assert_eq!(error.disposition().2, 1, "{source}\n{error:?}");
+        assert!(
+            format!("{error:?}").contains("type is not a proposition"),
+            "{source}\n{error:?}"
+        );
+        assert_eq!(engine.logical_root(&options), before);
+    }
+    let unsafe_proof = "axiom gpF : Nat → Nat\nunsafe axiom gpU (x : Nat) : gpF x = x\ngrind_pattern gpU => gpF x\n";
+    if let Err(error) = check(unsafe_proof) {
+        assert_eq!(error.disposition().0, "capability", "{error:?}");
+    }
+}
+
 /// A `section` with a header parses as the pin's `Command.section` with its `sectionHeader`, and
 /// `export` as `Command.export`; the scope layer refuses an attribute command or an `open … in` it
 /// does not model. The pin accepts each of these files. A `public` section, with or without

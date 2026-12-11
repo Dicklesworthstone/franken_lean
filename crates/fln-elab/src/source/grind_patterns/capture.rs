@@ -309,7 +309,7 @@ impl Context {
             // 703-707) and accepts it, so there it stays a capability gap of ours.
             if depth == 0 && matches!(head.node(), ExprNode::BVar { .. }) {
                 return Err(registry_error(GrindPatternError::Invalid(
-                    "(non-forbidden) application expected",
+                    "invalid pattern, (non-forbidden) application expected",
                 )));
             }
             return Err(unsupported("a captured pattern without a constant head"));

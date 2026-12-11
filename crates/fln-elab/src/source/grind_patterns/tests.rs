@@ -173,7 +173,7 @@ fn a_parameter_headed_pattern_is_invalid_only_at_the_root() {
         assert_eq!(
             context.capture_grind_patterns(std::slice::from_ref(&raw)),
             Err(registry_error(GrindPatternError::Invalid(
-                "(non-forbidden) application expected"
+                "invalid pattern, (non-forbidden) application expected"
             ))),
             "{raw:?}"
         );
