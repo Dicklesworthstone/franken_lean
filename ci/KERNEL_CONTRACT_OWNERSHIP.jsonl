@@ -1,4 +1,4 @@
-{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":764,"projection_hash":"d77842a42db8d9702a8bae58666297297f2e6e3e27f7437c4f0739585d8e667b"}
+{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":766,"projection_hash":"10af7574c8d27b80330214412a09dc0336ca7c26d0949641e4a4e05edec46f67"}
 {"id":"fln-0bw5"}
 {"id":"fln-0eq8"}
 {"id":"fln-0rxm"}
@@ -289,6 +289,7 @@
 {"id":"fln-matcher-auxiliary-definitions-lzxm"}
 {"id":"fln-merkle-decl-digest-80ni"}
 {"id":"fln-mirror-price-cszo"}
+{"id":"fln-module-budget-charges-import-closure-gxk9"}
 {"id":"fln-module-header-tric"}
 {"id":"fln-msou"}
 {"id":"fln-mutual-definitions-cayv"}
@@ -376,6 +377,7 @@
 {"id":"fln-s8oo"}
 {"id":"fln-s97y"}
 {"id":"fln-scoped-unknown-name-route-bl77"}
+{"id":"fln-seed-exists-never-compiled-47ga"}
 {"id":"fln-selftest-symlink-blocks-bundle-4yhd"}
 {"id":"fln-set-option-t69b"}
 {"id":"fln-simp-add-zero-pattern-overmatch-5jie"}
