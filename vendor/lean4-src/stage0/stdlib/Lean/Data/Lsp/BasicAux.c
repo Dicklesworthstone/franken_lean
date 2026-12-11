@@ -1493,14 +1493,7 @@ if (v___x_442_ == 1)
 {
 uint8_t v___x_443_; 
 v___x_443_ = l_Lean_Lsp_instOrdPosition_ord(v_end_439_, v_end_441_);
-if (v___x_443_ == 1)
-{
 return v___x_443_;
-}
-else
-{
-return v___x_443_;
-}
 }
 else
 {
@@ -1673,11 +1666,13 @@ return v___x_509_;
 }
 }
 lean_object* runtime_initialize_Lean_Data_Json_FromToJson_Basic(uint8_t builtin);
+void lean_initialize_runtime_module();
 static bool _G_runtime_initialized = false;
 LEAN_EXPORT lean_object* runtime_initialize_Lean_Data_Lsp_BasicAux(uint8_t builtin) {
 lean_object * res;
 if (_G_runtime_initialized) return lean_io_result_mk_ok(lean_box(0));
 _G_runtime_initialized = true;
+lean_initialize_runtime_module();
 res = runtime_initialize_Lean_Data_Json_FromToJson_Basic(builtin);
 if (lean_io_result_is_error(res)) return res;
 lean_dec_ref(res);

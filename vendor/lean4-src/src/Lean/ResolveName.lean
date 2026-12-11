@@ -43,7 +43,7 @@ def registerReservedNamePredicate (p : Environment → Name → Bool) : IO Unit 
   reservedNamePredicatesRef.modify fun ps => ps.push p
 
 builtin_initialize reservedNamePredicatesExt : EnvExtension (Array (Environment → Name → Bool)) ←
-  registerEnvExtension reservedNamePredicatesRef.get
+  registerEnvExtension reservedNamePredicatesRef.get (logWrites := true)
 
 /--
 Returns `true` if `name` is a reserved name.
@@ -72,7 +72,7 @@ builtin_initialize aliasExtension : SimplePersistentEnvExtension AliasEntry Alia
   }
 
 /-- Add alias `a` for `e` -/
-@[export lean_add_alias] def addAlias (env : Environment) (a : Name) (e : Name) : Environment :=
+def addAlias (env : Environment) (a : Name) (e : Name) : Environment :=
   aliasExtension.addEntry env (a, e)
 
 def getAliasState (env : Environment) : AliasState :=

@@ -4,9 +4,9 @@ vendor/lean4-src is an unmodified source-tree snapshot of:
 
   Lean 4
   https://github.com/leanprover/lean4
-  tag: v4.32.0
-  commit: 8c9756b28d64dab099da31a4c09229a9e6a2ef35
-  Git tree: ba16913719a2f6a15a826918fbe6ba9dd5413e91
+  tag: v4.36.0
+  commit: 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9
+  Git tree: 0110413ada2cdec045b398b219cf2916dbcb8831
 
 Lean 4 is licensed under Apache License 2.0. The upstream LICENSE and bundled-component
 LICENSES inventory are preserved byte-for-byte inside vendor/lean4-src. The pinned

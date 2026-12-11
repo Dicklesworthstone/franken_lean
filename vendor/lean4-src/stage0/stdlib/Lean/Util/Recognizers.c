@@ -1454,8 +1454,8 @@ return v___x_422_;
 else
 {
 lean_object* v___x_423_; 
-lean_dec_ref_known(v_pre_371_, 2);
 lean_dec(v_pre_372_);
+lean_dec_ref_known(v_pre_371_, 2);
 lean_dec_ref_known(v_declName_370_, 2);
 lean_dec_ref(v_arg_355_);
 lean_dec_ref(v_arg_353_);
@@ -1466,8 +1466,8 @@ return v___x_423_;
 else
 {
 lean_object* v___x_424_; 
-lean_dec_ref_known(v_declName_370_, 2);
 lean_dec(v_pre_371_);
+lean_dec_ref_known(v_declName_370_, 2);
 lean_dec_ref(v_arg_355_);
 lean_dec_ref(v_arg_353_);
 v___x_424_ = lean_box(0);
@@ -1734,8 +1734,8 @@ return v___x_465_;
 else
 {
 lean_object* v___x_466_; 
-lean_dec(v_pre_428_);
 lean_dec_ref_known(v_declName_427_, 2);
+lean_dec(v_pre_428_);
 lean_dec_ref_known(v_fn_354_, 2);
 lean_dec_ref(v_arg_355_);
 lean_dec_ref(v_arg_353_);
@@ -2052,8 +2052,8 @@ return v___x_512_;
 else
 {
 lean_object* v___x_513_; 
-lean_dec(v_pre_470_);
 lean_dec_ref_known(v_declName_469_, 2);
+lean_dec(v_pre_470_);
 lean_dec_ref_known(v_fn_426_, 2);
 lean_dec_ref_known(v_fn_354_, 2);
 lean_dec_ref(v_arg_355_);
@@ -3340,8 +3340,8 @@ return v___x_683_;
 else
 {
 lean_object* v___x_684_; 
-lean_dec(v_pre_626_);
 lean_dec_ref_known(v_declName_625_, 2);
+lean_dec(v_pre_626_);
 lean_dec_ref_known(v_fn_567_, 2);
 lean_dec_ref_known(v_fn_515_, 2);
 lean_dec_ref_known(v_fn_468_, 2);
@@ -3874,8 +3874,8 @@ return v___x_749_;
 else
 {
 lean_object* v___x_750_; 
-lean_dec_ref_known(v_pre_688_, 2);
 lean_dec(v_pre_689_);
+lean_dec_ref_known(v_pre_688_, 2);
 lean_dec_ref_known(v_declName_687_, 2);
 lean_dec_ref_known(v_fn_624_, 2);
 lean_dec_ref_known(v_fn_567_, 2);
@@ -4283,11 +4283,13 @@ return v___x_794_;
 }
 }
 lean_object* runtime_initialize_Lean_Environment(uint8_t builtin);
+void lean_initialize_runtime_module();
 static bool _G_runtime_initialized = false;
 LEAN_EXPORT lean_object* runtime_initialize_Lean_Util_Recognizers(uint8_t builtin) {
 lean_object * res;
 if (_G_runtime_initialized) return lean_io_result_mk_ok(lean_box(0));
 _G_runtime_initialized = true;
+lean_initialize_runtime_module();
 res = runtime_initialize_Lean_Environment(builtin);
 if (lean_io_result_is_error(res)) return res;
 lean_dec_ref(res);

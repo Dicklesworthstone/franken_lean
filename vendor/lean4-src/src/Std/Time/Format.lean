@@ -15,7 +15,7 @@ public section
 namespace Std
 namespace Time
 namespace Formats
-open Internal
+open Std.Time.Internal
 
 set_option linter.all true
 
@@ -152,6 +152,31 @@ This format is an older standard for representing date and time in headers.
 -/
 def rfc850 : GenericFormat .any := datespec("eee, dd-MM-uuuu HH:mm:ss ZZZ")
 
+/--
+The HTTP-date format of RFC 9110 §5.6.7 (IMF-fixdate), which follows the pattern
+`eee, dd MMM uuuu HH:mm:ss 'GMT'`, for example `Sun, 06 Nov 1994 08:49:37 GMT`. This is the
+format to use when generating HTTP header fields such as `Date`, `Last-Modified` and `Expires`.
+The zone is always the literal `GMT`; dates in other zones are converted when formatting.
+-/
+def httpDate : GenericFormat (.only .GMT) := datespec("eee, dd MMM uuuu HH:mm:ss 'GMT'")
+
+/--
+The obsolete RFC 850 form of an HTTP-date, for example `Sunday, 06-Nov-94 08:49:37 GMT`.
+-/
+private def httpDateRFC850 : GenericFormat (.only .GMT) := datespec("eeee, dd-MMM-uu HH:mm:ss 'GMT'")
+
+/--
+The obsolete asctime form of an HTTP-date with a two-digit day, for example
+`Wed Nov 16 08:49:37 1994`.
+-/
+private def httpDateAscTime : GenericFormat (.only .GMT) := datespec("eee MMM d HH:mm:ss uuuu")
+
+/--
+The obsolete asctime form of an HTTP-date with a space-padded day, for example
+`Sun Nov  6 08:49:37 1994`.
+-/
+private def httpDateAscTimePadded : GenericFormat (.only .GMT) := datespec("eee MMM  d HH:mm:ss uuuu")
+
 end Formats
 
 namespace TimeZone
@@ -189,16 +214,15 @@ def format (date : PlainDate) (format : String) (locale : DateFormat := .enUS) :
       | .G _ => some date.era
       | .y _ => some date.year
       | .u _ => some date.year
-      | .Y _ => some (date.weekYear locale.firstDayOfWeek)
+      | .Y _ => some (date.weekYear locale.firstDayOfWeek locale.minimalDaysInFirstWeek)
       | .D _ => some (Sigma.mk date.year.isLeap date.dayOfYear)
-      | .Qorq _ => some date.quarter
-      | .w _ => some (date.weekOfYear locale.firstDayOfWeek)
-      | .W _ => some (date.alignedWeekOfMonth locale.firstDayOfWeek)
-      | .MorL _ => some date.month
+      | .Q _ | .q _ => some date.quarter
+      | .w _ => some (date.weekOfYear locale.firstDayOfWeek locale.minimalDaysInFirstWeek)
+      | .W _ => some (date.weekOfMonth locale.firstDayOfWeek)
+      | .M _ | .L _ => some date.month
       | .d _ => some date.day
-      | .E _ => some date.weekday
-      | .eorc _ => some date.weekday
-      | .F _ => some date.weekOfMonth
+      | .E _ | .e _ | .c _ => some date.weekday
+      | .F _ => some date.alignedWeekOfMonth
       | _ => none
     match res with
     | some res => res
@@ -272,6 +296,8 @@ def format (time : PlainTime) (format : String) : String :=
       | .n _ => some time.nanosecond
       | .s _ => some time.second
       | .a _ => some (HourMarker.ofOrdinal time.hour)
+      | .b _ => some (classifyDayPeriod time.hour time.minute time.second)
+      | .B _ => some (classifyExtendedDayPeriod time.hour time.minute time.second)
       | .h _ => some time.hour.toRelative
       | .K _ => some (time.hour.emod 12 (by decide))
       | .S _ => some time.nanosecond
@@ -386,6 +412,25 @@ def toRFC850String (date : DateTime) : String :=
   Formats.rfc850.format date
 
 /--
+Formats a `DateTime` as an HTTP-date (RFC 9110 §5.6.7), for example
+`Sun, 06 Nov 1994 08:49:37 GMT`. The result is always in GMT, whatever the zone of `date`.
+-/
+def toHTTPDateString (date : DateTime) : String :=
+  Formats.httpDate.format date
+
+/--
+Parses an HTTP-date (RFC 9110 §5.6.7). Accepts the preferred form produced by `toHTTPDateString`
+and the two obsolete forms that recipients are required to accept: RFC 850
+(`Sunday, 06-Nov-94 08:49:37 GMT`) and asctime (`Sun Nov  6 08:49:37 1994`). A two-digit RFC 850
+year `yy` is read as `19yy` when `yy ≥ 70` and as `20yy` otherwise.
+-/
+def fromHTTPDateString (input : String) : Except String DateTime :=
+  Formats.httpDate.parse input
+  <|> (Formats.httpDateRFC850.parse input).map (fun date => if date.year ≥ 2070 then date.subYearsClip 100 else date)
+  <|> Formats.httpDateAscTime.parse input
+  <|> Formats.httpDateAscTimePadded.parse input
+
+/--
 Parses a `String` in the dateTimeWithZone format and returns a `DateTime` object in the GMT time zone.
 -/
 def fromDateTimeWithZoneString (input : String) : Except String DateTime :=
@@ -454,22 +499,23 @@ def format (date : PlainDateTime) (format : String) (locale : DateFormat := .enU
       | .G _ => some date.era
       | .y _ => some date.year
       | .u _ => some date.year
-      | .Y _ => some (date.weekYear locale.firstDayOfWeek)
+      | .Y _ => some (date.weekYear locale.firstDayOfWeek locale.minimalDaysInFirstWeek)
       | .D _ => some (Sigma.mk date.year.isLeap date.dayOfYear)
-      | .Qorq _ => some date.quarter
-      | .w _ => some (date.weekOfYear locale.firstDayOfWeek)
-      | .W _ => some (date.alignedWeekOfMonth locale.firstDayOfWeek)
-      | .MorL _ => some date.month
+      | .Q _ | .q _ => some date.quarter
+      | .w _ => some (date.weekOfYear locale.firstDayOfWeek locale.minimalDaysInFirstWeek)
+      | .W _ => some (date.weekOfMonth locale.firstDayOfWeek)
+      | .M _ | .L _ => some date.month
       | .d _ => some date.day
-      | .E _ => some date.weekday
-      | .eorc _ => some date.weekday
-      | .F _ => some date.weekOfMonth
+      | .E _ | .e _ | .c _ => some date.weekday
+      | .F _ => some date.alignedWeekOfMonth
       | .H _ => some date.hour
       | .k _ => some date.hour.shiftTo1BasedHour
       | .m _ => some date.minute
       | .n _ => some date.nanosecond
       | .s _ => some date.time.second
       | .a _ => some (HourMarker.ofOrdinal date.hour)
+      | .b _ => some (classifyDayPeriod date.hour date.minute date.time.second)
+      | .B _ => some (classifyExtendedDayPeriod date.hour date.minute date.time.second)
       | .h _ => some date.hour.toRelative
       | .K _ => some (date.hour.emod 12 (by decide))
       | .S _ => some date.nanosecond
