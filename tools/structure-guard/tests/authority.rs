@@ -878,7 +878,7 @@ fn a_mismatched_effective_compiler_is_typed_inconclusive() {
     let ws = TempWs::new("authority-compiler-mismatch");
     base(&ws);
     let mismatched = SUITE_LOCK_FIXTURE.replace(
-        "rust-release 1.100.0-nightly",
+        "rust-release 1.102.0-nightly",
         "rust-release 1.98.0-nightly",
     );
     assert_ne!(

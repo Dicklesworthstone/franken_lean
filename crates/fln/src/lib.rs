@@ -27,7 +27,7 @@
 #![forbid(unsafe_code)]
 // Bounded runtime Format projection uses fallible boxes for untrusted output.
 // (The import frontier's allocation-failure hook moved to `fln-admission`.)
-#![feature(allocator_api)]
+#![feature(allocator_ext)]
 
 pub mod capsule;
 pub mod imported_ir;

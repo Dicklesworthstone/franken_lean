@@ -87,7 +87,8 @@ fn registrations_move_the_accounting_exactly_in_both_directions() {
         assert!(
             !report
                 .rows_without_impls
-                .contains(&implementation.row.to_string()),
+                .iter()
+                .any(|row| row == implementation.row),
             "a registered row must leave the work queue"
         );
         assert!(report.impls_without_rows.is_empty());
@@ -108,7 +109,8 @@ fn registrations_move_the_accounting_exactly_in_both_directions() {
         assert!(
             report
                 .rows_without_impls
-                .contains(&implementation.row.to_string()),
+                .iter()
+                .any(|row| row == implementation.row),
             "an unregistered row must rejoin the work queue"
         );
     }

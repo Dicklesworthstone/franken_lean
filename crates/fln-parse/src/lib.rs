@@ -6328,10 +6328,9 @@ pub fn partition_source_module(
         })
         .collect::<Vec<_>>();
     let at = |index: usize| {
-        tokens.get(index).map_or_else(
-            || BytePos(source.len()),
-            |token| view.to_original(token.extent.start()),
-        )
+        tokens.get(index).map_or(BytePos(source.len()), |token| {
+            view.to_original(token.extent.start())
+        })
     };
 
     let mut imports = Vec::new();

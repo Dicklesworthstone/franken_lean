@@ -310,7 +310,7 @@ pub fn parse_root_manifest(text: &str, display_path: &str) -> Result<RootManifes
                 }
                 patches.push(RootPatch {
                     name: name.to_string(),
-                    path: patch_path(value.trim()).map_err(&err)?,
+                    path: patch_path(value.trim()).map_err(err)?,
                     line: lineno,
                 });
             }
@@ -329,7 +329,7 @@ pub fn parse_root_manifest(text: &str, display_path: &str) -> Result<RootManifes
                     if members.is_some() {
                         return Err(err("duplicate workspace.members key"));
                     }
-                    members = Some(string_array(value.trim()).map_err(&err)?);
+                    members = Some(string_array(value.trim()).map_err(err)?);
                 }
                 _ => return Err(err("unsupported root workspace key")),
             },
@@ -440,7 +440,7 @@ pub fn parse_suite_package(text: &str, display_path: &str) -> Result<SuitePackag
         // track bracket/brace balance and skip entries without mistaking them for
         // section headers or audited keys.
         if bracket_depth > 0 || brace_depth > 0 {
-            update_nesting(line, &mut bracket_depth, &mut brace_depth).map_err(&err)?;
+            update_nesting(line, &mut bracket_depth, &mut brace_depth).map_err(err)?;
             continue;
         }
 
@@ -495,7 +495,7 @@ pub fn parse_suite_package(text: &str, display_path: &str) -> Result<SuitePackag
                 }
                 true
             } else if matches!(base, "name" | "version" | "license" | "links") {
-                inline_workspace_marker(v).map_err(&err)?
+                inline_workspace_marker(v).map_err(err)?
             } else {
                 false
             };
@@ -547,7 +547,7 @@ pub fn parse_suite_package(text: &str, display_path: &str) -> Result<SuitePackag
                             .to_string(),
                     );
                 }
-                _ => update_nesting(v, &mut bracket_depth, &mut brace_depth).map_err(&err)?,
+                _ => update_nesting(v, &mut bracket_depth, &mut brace_depth).map_err(err)?,
             }
         } else if section == "lib" {
             let (k, v) = line
@@ -564,12 +564,12 @@ pub fn parse_suite_package(text: &str, display_path: &str) -> Result<SuitePackag
                     _ => return Err(err("lib.proc-macro must be true or false")),
                 };
             } else {
-                update_nesting(v, &mut bracket_depth, &mut brace_depth).map_err(&err)?;
+                update_nesting(v, &mut bracket_depth, &mut brace_depth).map_err(err)?;
             }
         } else if let Some((_, v)) = line.split_once('=') {
-            update_nesting(v.trim(), &mut bracket_depth, &mut brace_depth).map_err(&err)?;
+            update_nesting(v.trim(), &mut bracket_depth, &mut brace_depth).map_err(err)?;
         } else {
-            update_nesting(line, &mut bracket_depth, &mut brace_depth).map_err(&err)?;
+            update_nesting(line, &mut bracket_depth, &mut brace_depth).map_err(err)?;
         }
     }
 
@@ -621,7 +621,7 @@ pub fn parse_suite_workspace_package(
         }
         let err = |msg: &str| format!("{display_path}:{lineno}: {msg}: `{line}`");
         if bracket_depth > 0 || brace_depth > 0 {
-            update_nesting(line, &mut bracket_depth, &mut brace_depth).map_err(&err)?;
+            update_nesting(line, &mut bracket_depth, &mut brace_depth).map_err(err)?;
             continue;
         }
         if line.starts_with('[') {
@@ -656,7 +656,7 @@ pub fn parse_suite_workspace_package(
             continue;
         }
         let Some((k, v)) = line.split_once('=') else {
-            update_nesting(line, &mut bracket_depth, &mut brace_depth).map_err(&err)?;
+            update_nesting(line, &mut bracket_depth, &mut brace_depth).map_err(err)?;
             continue;
         };
         let (k, v) = (k.trim(), v.trim());
@@ -678,7 +678,7 @@ pub fn parse_suite_workspace_package(
                         license = Some(value);
                     }
                 }
-                _ => update_nesting(v, &mut bracket_depth, &mut brace_depth).map_err(&err)?,
+                _ => update_nesting(v, &mut bracket_depth, &mut brace_depth).map_err(err)?,
             }
         } else {
             // A dotted spelling elsewhere (`package.version = …` under `[workspace]`) would set
@@ -687,7 +687,7 @@ pub fn parse_suite_workspace_package(
             if section == "workspace" && k.starts_with("package.") {
                 return Err(err("dotted `[workspace]` package keys are not audited"));
             }
-            update_nesting(v, &mut bracket_depth, &mut brace_depth).map_err(&err)?;
+            update_nesting(v, &mut bracket_depth, &mut brace_depth).map_err(err)?;
         }
     }
     if bracket_depth != 0 || brace_depth != 0 {
@@ -854,7 +854,7 @@ pub fn parse(text: &str, display_path: &str) -> Result<Manifest, String> {
                     return Err(err("duplicate dependency key in section"));
                 }
                 let value = value.trim();
-                let path = dependency_path(value).map_err(&err)?;
+                let path = dependency_path(value).map_err(err)?;
                 deps.push(Dep {
                     name: dep_name,
                     section: s.to_string(),
@@ -876,7 +876,7 @@ pub fn parse(text: &str, display_path: &str) -> Result<Manifest, String> {
                 if !feature_keys.insert(feature.to_string()) {
                     return Err(err("duplicate feature key"));
                 }
-                string_array(value.trim()).map_err(&err)?;
+                string_array(value.trim()).map_err(err)?;
             }
             Some(_) => return Err(err("unsupported manifest content")),
             None => return Err(err("content before any section header")),

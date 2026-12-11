@@ -332,7 +332,7 @@ mod tests {
             "default must reach identKind only"
         );
         assert!(
-            !found.contains(&"punProduction".to_string()),
+            !found.iter().any(|label| label == "punProduction"),
             "NEGATIVE: a production indexed under the identifier's own name must not run"
         );
     }
@@ -356,7 +356,7 @@ mod tests {
             "symbol must run the name-indexed production"
         );
         assert!(
-            !found.contains(&"identProduction".to_string()),
+            !found.iter().any(|label| label == "identProduction"),
             "NEGATIVE: identKind must be suppressed when the name has its own productions, so \
              the identifier is NOT usable as a plain identifier here"
         );

@@ -881,7 +881,7 @@ pub fn parse_toolchain_channel(text: &str) -> Result<String, String> {
                 }
             }
             "components" | "targets" => {
-                toolchain_string_array(value.trim()).map_err(&err)?;
+                toolchain_string_array(value.trim()).map_err(err)?;
             }
             "profile" => {
                 let profile = toolchain_quoted(value.trim())

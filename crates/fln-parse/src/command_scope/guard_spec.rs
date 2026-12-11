@@ -52,13 +52,11 @@ impl GuardSpec {
         self.filters
             .iter()
             .find(|filter| filter.severity.is_none_or(|selected| selected == severity))
-            .map_or_else(
-                || {
-                    if self.filters.is_empty() {
-                        Action::Check
-                    } else {
-                        Action::Pass
-                    }
+            .map_or(
+                if self.filters.is_empty() {
+                    Action::Check
+                } else {
+                    Action::Pass
                 },
                 |filter| filter.action,
             )

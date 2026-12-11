@@ -251,7 +251,7 @@ impl Engine<'_> {
                                 // Unfolding `Nat.add` or `Nat.sub` takes its smart-unfolding step instead.
                                 if let Some(step) = self.nat_literal_step(&head, &args, locals)? {
                                     head = step;
-                                    args = Vec::new();
+                                    args.clear();
                                     continue;
                                 }
                                 self.scan(&value)?;
@@ -468,7 +468,8 @@ impl Engine<'_> {
                             }
                             if let Some(value) = self.evaluate_nat(operation, &values)? {
                                 head = value;
-                                args = Vec::new();
+                                outer.clear();
+                                args = outer;
                                 continue 'reduce;
                             }
                         }

@@ -490,11 +490,17 @@ fn bijection_accounting_moves_exactly_with_registrations() {
     let report = registry.bijection();
     assert_eq!(report.rows_without_impls.len(), EXTERN_ROW_COUNT);
     assert!(report.impls_without_rows.is_empty());
-    assert!(report.rows_without_impls.contains(&ROW_NAT_ADD.to_string()));
     assert!(
         report
             .rows_without_impls
-            .contains(&ROW_STRING_APPEND.to_string())
+            .iter()
+            .any(|row| row == ROW_NAT_ADD)
+    );
+    assert!(
+        report
+            .rows_without_impls
+            .iter()
+            .any(|row| row == ROW_STRING_APPEND)
     );
 
     // One registration removes exactly that row from the queue.
@@ -503,11 +509,17 @@ fn bijection_accounting_moves_exactly_with_registrations() {
         .expect("fixture registration must succeed");
     let report = registry.bijection();
     assert_eq!(report.rows_without_impls.len(), EXTERN_ROW_COUNT - 1);
-    assert!(!report.rows_without_impls.contains(&ROW_NAT_ADD.to_string()));
+    assert!(
+        !report
+            .rows_without_impls
+            .iter()
+            .any(|row| row == ROW_NAT_ADD)
+    );
     assert!(
         report
             .rows_without_impls
-            .contains(&ROW_STRING_APPEND.to_string())
+            .iter()
+            .any(|row| row == ROW_STRING_APPEND)
     );
     assert!(report.impls_without_rows.is_empty());
 
@@ -517,11 +529,17 @@ fn bijection_accounting_moves_exactly_with_registrations() {
         .expect("fixture registration must succeed");
     let report = registry.bijection();
     assert_eq!(report.rows_without_impls.len(), EXTERN_ROW_COUNT - 2);
-    assert!(!report.rows_without_impls.contains(&ROW_NAT_ADD.to_string()));
     assert!(
         !report
             .rows_without_impls
-            .contains(&ROW_STRING_APPEND.to_string())
+            .iter()
+            .any(|row| row == ROW_NAT_ADD)
+    );
+    assert!(
+        !report
+            .rows_without_impls
+            .iter()
+            .any(|row| row == ROW_STRING_APPEND)
     );
     assert!(report.impls_without_rows.is_empty());
 
@@ -531,11 +549,17 @@ fn bijection_accounting_moves_exactly_with_registrations() {
         .expect("unregister of a registered row must succeed");
     let report = registry.bijection();
     assert_eq!(report.rows_without_impls.len(), EXTERN_ROW_COUNT - 1);
-    assert!(report.rows_without_impls.contains(&ROW_NAT_ADD.to_string()));
+    assert!(
+        report
+            .rows_without_impls
+            .iter()
+            .any(|row| row == ROW_NAT_ADD)
+    );
     assert!(
         !report
             .rows_without_impls
-            .contains(&ROW_STRING_APPEND.to_string())
+            .iter()
+            .any(|row| row == ROW_STRING_APPEND)
     );
     assert!(report.impls_without_rows.is_empty());
 

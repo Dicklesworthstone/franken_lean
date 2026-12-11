@@ -1631,9 +1631,9 @@ mod tests {
 
         let mut blocks = [[0u8; super::BLOCK_LEN]; 8];
         let lens: [u32; 8] = [0, 1, 5, 17, 32, 48, 63, 64];
-        for i in 0..8 {
-            for j in 0..(lens[i] as usize) {
-                blocks[i][j] = ((i * 41 + j * 17 + 3) & 0xff) as u8;
+        for (i, (block, &len)) in blocks.iter_mut().zip(&lens).enumerate() {
+            for (j, byte) in block.iter_mut().enumerate().take(len as usize) {
+                *byte = ((i * 41 + j * 17 + 3) & 0xff) as u8;
             }
         }
         let s8 = Hasher::hash_batch_n_single_block_derived::<8>(&key_words, &blocks, &lens);

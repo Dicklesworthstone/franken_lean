@@ -4694,7 +4694,7 @@ fn the_forty_six_interior_spine_nodes_are_disjoint() {
             let seed = seeds.contains(node);
             let record = resolve(word_at(bytes, node + 8)).expect("field 0 is a pointer");
             let next = resolve(word_at(bytes, node + 16));
-            let next_shape = next.map_or("boxed or unresolvable".to_owned(), &shape_of);
+            let next_shape = next.map_or("boxed or unresolvable".to_owned(), shape_of);
             if seed {
                 seed_count += 1;
                 seed_records.insert((index, record));
@@ -5848,7 +5848,7 @@ fn the_wrapped_tag_four_objects_are_not_the_slot_three_ones() {
                         for field in 0..2usize {
                             let word = word_at(bytes, carrier + 8 + 8 * field);
                             let described = resolve(word)
-                                .map_or_else(|| format!("boxed {}", word >> 1), &shape_of);
+                                .map_or_else(|| format!("boxed {}", word >> 1), shape_of);
                             *slot_three_fields
                                 .entry(format!("{population}/slot {field} {described}"))
                                 .or_default() += 1;
@@ -5882,7 +5882,7 @@ fn the_wrapped_tag_four_objects_are_not_the_slot_three_ones() {
                 for field in 0..2usize {
                     let word = word_at(bytes, target + 8 + 8 * field);
                     let described =
-                        resolve(word).map_or_else(|| format!("boxed {}", word >> 1), &shape_of);
+                        resolve(word).map_or_else(|| format!("boxed {}", word >> 1), shape_of);
                     *fields
                         .entry(format!("{population}/slot {field} {described}"))
                         .or_default() += 1;
@@ -7658,7 +7658,7 @@ fn the_thirteen_times_array() {
         for &record in &records {
             let target = resolve(word_at(bytes, record + 8 + 8 * 4));
             *population
-                .entry(target.map_or("boxed".to_owned(), &described))
+                .entry(target.map_or("boxed".to_owned(), described))
                 .or_default() += 1;
         }
 
@@ -7682,7 +7682,7 @@ fn the_thirteen_times_array() {
             for &record in by_array.get(&array).expect("the holders") {
                 let target = resolve(word_at(bytes, record + 8 + 8 * 4));
                 *referrers
-                    .entry(target.map_or("boxed".to_owned(), &described))
+                    .entry(target.map_or("boxed".to_owned(), described))
                     .or_default() += 1;
             }
         }
@@ -8095,7 +8095,7 @@ fn the_not_special_findings_needed_discriminating_power() {
         for &record in &records {
             for slot in 0..5usize {
                 let word = word_at(bytes, record + 8 + 8 * slot);
-                let described = resolve(word).map_or("boxed".to_owned(), &described);
+                let described = resolve(word).map_or("boxed".to_owned(), described);
                 *values
                     .entry(format!("c726dec5 slot {slot}/{described}"))
                     .or_default() += 1;
@@ -8165,7 +8165,7 @@ fn the_not_special_findings_needed_discriminating_power() {
         for (name, set) in [("ddfa2317 inner", first), ("75a1373c inner", second)] {
             for element in set {
                 let word = word_at(bytes, element + 8);
-                let described = resolve(word).map_or("boxed".to_owned(), &described);
+                let described = resolve(word).map_or("boxed".to_owned(), described);
                 *values.entry(format!("{name}/{described}")).or_default() += 1;
             }
         }
