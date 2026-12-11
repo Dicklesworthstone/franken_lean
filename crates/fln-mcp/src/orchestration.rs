@@ -113,11 +113,21 @@ impl MissionCoordinator {
         }
 
         // Fork an isolated snapshot branch per agent (deterministic BTreeMap order).
-        let mut assignments = BTreeMap::new();
+        let mut assignments: BTreeMap<String, AgentAssignment> = BTreeMap::new();
         for (agent_id, impact_region) in agent_regions {
-            let branch_snapshot_id = store.fork(base_snapshot_id, |env| {
+            let branch_snapshot_id = match store.fork(base_snapshot_id, |env| {
                 env.snapshot.journal_position = env.snapshot.journal_position.saturating_add(1);
-            })?;
+            }) {
+                Ok(id) => id,
+                Err(err) => {
+                    for assign in assignments.values() {
+                        if store.get(assign.branch_snapshot_id).is_some() {
+                            let _ = store.prune_subtree(assign.branch_snapshot_id);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
             assignments.insert(
                 agent_id.clone(),
                 AgentAssignment {
@@ -328,6 +338,10 @@ impl MissionCoordinator {
             );
         }
         let merged_root = compute_env_root(&merged_env);
+        // Prune temporary speculative per-agent branches BEFORE committing so
+        // (1) tight snapshot limits do not spuriously reject an otherwise valid
+        // commit, and (2) even if the commit fork fails, no speculative branches leak.
+        self.prune_mission_branches(store);
         let committed_snapshot_id = store.fork(self.base_snapshot_id, |env| {
             env.snapshot.env_root = merged_root;
             env.snapshot.journal_position = env
@@ -335,9 +349,6 @@ impl MissionCoordinator {
                 .journal_position
                 .saturating_add(accepted_proposals.len() as u64 + 1);
         })?;
-        // Prune temporary speculative per-agent branches after atomic commit
-        // so repeated missions do not leak stale branches in SnapshotStore.
-        self.prune_mission_branches(store);
 
         Ok(MissionExecutionResult {
             receipt: MissionReceipt {
@@ -455,4 +466,98 @@ pub fn compute_env_root(env: &BTreeMap<Name, MissionDeclState>) -> [u8; 32] {
         }
     }
     sha256(&out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ProofStateSnapshot;
+    use crate::snapshot::{SnapshotEnvelope, SnapshotStore};
+
+    fn dotted(s: &str) -> Name {
+        Name::from_components(s.split('.'))
+    }
+
+    fn mk_region(name: &str) -> BTreeSet<Name> {
+        let mut s = BTreeSet::new();
+        s.insert(dotted(name));
+        s
+    }
+
+    fn mk_root(snapshot_id: u64) -> SnapshotEnvelope {
+        SnapshotEnvelope::from_snapshot(
+            ProofStateSnapshot {
+                snapshot_id,
+                env_root: [0x01; 32],
+                goals: Vec::new(),
+                journal_position: 0,
+            },
+            1,
+        )
+    }
+
+    #[test]
+    fn start_mission_prunes_partial_branches_when_id_space_exhausted() {
+        // Inserting root at u64::MAX - 1 leaves only u64::MAX available:
+        // 1st agent succeeds at u64::MAX, 2nd agent fails with id exhaustion.
+        let mut store = SnapshotStore::new();
+        let base_id = store.insert_root(mk_root(u64::MAX - 1)).expect("root");
+        let mut regions = BTreeMap::new();
+        regions.insert("agent_a".to_owned(), mk_region("Foo.a"));
+        regions.insert("agent_b".to_owned(), mk_region("Foo.b"));
+
+        let err = MissionCoordinator::start_mission(
+            &mut store,
+            "m-cap",
+            base_id,
+            BTreeMap::new(),
+            regions,
+        )
+        .expect_err("2nd agent fork must hit snapshot id space exhaustion");
+        assert!(matches!(err, McpError::PreconditionFailed(_)));
+        // The first agent's branch must have been cleaned up, leaving only the root.
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn execute_and_merge_prunes_speculative_branches_before_commit_fork() {
+        // Root at u64::MAX - 1 + 1 agent branch uses u64::MAX.
+        // Pruning speculative branches before committing frees u64::MAX so commit succeeds
+        // without leaking the temporary agent branch!
+        let mut store = SnapshotStore::new();
+        let base_id = store.insert_root(mk_root(u64::MAX - 1)).expect("root");
+        let mut regions = BTreeMap::new();
+        regions.insert("agent_a".to_owned(), mk_region("Foo.a"));
+
+        let mut mission = MissionCoordinator::start_mission(
+            &mut store,
+            "m-exact",
+            base_id,
+            BTreeMap::new(),
+            regions,
+        )
+        .expect("start");
+        assert_eq!(store.len(), 2);
+
+        let proposals = vec![PatchProposal {
+            agent_id: "agent_a".to_owned(),
+            target_declaration: dotted("Foo.a"),
+            new_statement_hash: [0x10; 32],
+            new_value_hash: Some([0x20; 32]),
+            reads_declarations: BTreeSet::new(),
+            writes_extensions: BTreeSet::new(),
+            reads_extensions: BTreeSet::new(),
+        }];
+        let res = mission
+            .execute_and_merge(&mut store, &proposals, |_, _| {
+                KernelProposalVerdict::Accepted {
+                    receipt_digest: [0x99; 32],
+                }
+            })
+            .expect("commit should succeed after pruning speculative branch");
+        assert_eq!(res.receipt.merge, MergeOutcome::Success);
+        assert!(res.committed_snapshot_id.is_some());
+        // Root + committed snapshot = 2 (speculative agent branch pruned).
+        assert_eq!(store.len(), 2);
+    }
 }

@@ -3,9 +3,10 @@
 //! self-contained PDF 1.4 writer, and crash-safe atomic incremental site publisher.
 
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fln_core::name::Name;
 
@@ -62,6 +63,11 @@ pub fn render_page_html(
     out.push_str("</header>\n<main>\n");
 
     for (sec_idx, section) in page.sections.iter().enumerate() {
+        if out.len() > limits.max_bytes_per_page
+            || out.len().saturating_add(section.heading.len()) > limits.max_bytes_per_page
+        {
+            return Err(FolioInconclusive::ByteLimit.into());
+        }
         let _ = writeln!(
             out,
             "<section id=\"sec-{sec_idx}\">\n<h2>{}</h2>",
@@ -73,11 +79,17 @@ pub fn render_page_html(
             }
             match block {
                 DocBlock::Prose(text) => {
+                    if out.len().saturating_add(text.len() / 2) > limits.max_bytes_per_page {
+                        return Err(FolioInconclusive::ByteLimit.into());
+                    }
                     let _ = writeln!(out, "<p>{}</p>", render_prose_with_inline_math(text));
                 }
                 DocBlock::SourceExcerpt { code, receipt } => {
                     if !config.include_source {
                         continue;
+                    }
+                    if out.len().saturating_add(code.len()) > limits.max_bytes_per_page {
+                        return Err(FolioInconclusive::ByteLimit.into());
                     }
                     let (badge_cls, badge_label, receipt_attr) = match (page.stale, receipt) {
                         (true, Some(r)) => (
@@ -100,6 +112,9 @@ pub fn render_page_html(
                     );
                 }
                 DocBlock::Math { tex, display } => {
+                    if out.len().saturating_add(tex.len()) > limits.max_bytes_per_page {
+                        return Err(FolioInconclusive::ByteLimit.into());
+                    }
                     let rendered = render_tex_unicode(tex);
                     if *display {
                         let _ = writeln!(
@@ -180,21 +195,31 @@ pub fn render_page_pdf(
 
     let mut est_bytes = 512usize;
     for section in &page.sections {
-        if est_bytes > limits.max_bytes_per_page {
+        if est_bytes > limits.max_bytes_per_page
+            || est_bytes.saturating_add(section.heading.len()) > limits.max_bytes_per_page
+        {
             return Err(FolioInconclusive::ByteLimit.into());
         }
-        lines.push(format!("## {}", section.heading));
-        est_bytes += section.heading.len() + 16;
+        push_pdf_line(
+            &mut lines,
+            &mut est_bytes,
+            limits.max_bytes_per_page,
+            format!("## {}", section.heading),
+        )?;
         for block in &section.blocks {
             if est_bytes > limits.max_bytes_per_page {
                 return Err(FolioInconclusive::ByteLimit.into());
             }
             match block {
                 DocBlock::Prose(p) => {
-                    for chunk in wrap_ascii_lines(p, 84) {
-                        est_bytes += chunk.len() + 8;
-                        lines.push(chunk);
-                    }
+                    push_wrapped_ascii_lines(
+                        p,
+                        "",
+                        84,
+                        &mut lines,
+                        &mut est_bytes,
+                        limits.max_bytes_per_page,
+                    )?;
                 }
                 DocBlock::SourceExcerpt { code, receipt } => {
                     if !config.include_source {
@@ -206,13 +231,16 @@ pub fn render_page_pdf(
                         (false, Some(r)) => format!("[VERIFIED receipt={}]", &hex_32(r)[..16]),
                         (false, None) => "[UNVERIFIED]".to_owned(),
                     };
-                    est_bytes += tag.len() + 8;
-                    lines.push(tag);
+                    push_pdf_line(&mut lines, &mut est_bytes, limits.max_bytes_per_page, tag)?;
                     for code_line in code.lines() {
-                        for chunk in wrap_ascii_lines(&format!("  {code_line}"), 84) {
-                            est_bytes += chunk.len() + 8;
-                            lines.push(chunk);
-                        }
+                        push_wrapped_ascii_lines(
+                            code_line,
+                            "  ",
+                            84,
+                            &mut lines,
+                            &mut est_bytes,
+                            limits.max_bytes_per_page,
+                        )?;
                     }
                 }
                 DocBlock::Math { tex, display } => {
@@ -221,10 +249,14 @@ pub fn render_page_pdf(
                     } else {
                         "MATH: "
                     };
-                    for chunk in wrap_ascii_lines(&format!("{prefix}{tex}"), 84) {
-                        est_bytes += chunk.len() + 8;
-                        lines.push(chunk);
-                    }
+                    push_wrapped_ascii_lines(
+                        tex,
+                        prefix,
+                        84,
+                        &mut lines,
+                        &mut est_bytes,
+                        limits.max_bytes_per_page,
+                    )?;
                 }
                 DocBlock::Graph { kind, nodes } => {
                     if !config.include_graphs {
@@ -234,25 +266,33 @@ pub fn render_page_pdf(
                         return Err(FolioInconclusive::GraphLimit.into());
                     }
                     let joined: Vec<String> = nodes.iter().map(Name::to_display_string).collect();
-                    for chunk in
-                        wrap_ascii_lines(&format!("GRAPH[{kind}]: {}", joined.join(" -> ")), 84)
-                    {
-                        est_bytes += chunk.len() + 8;
-                        lines.push(chunk);
-                    }
+                    push_wrapped_ascii_lines(
+                        &joined.join(" -> "),
+                        &format!("GRAPH[{kind}]: "),
+                        84,
+                        &mut lines,
+                        &mut est_bytes,
+                        limits.max_bytes_per_page,
+                    )?;
                 }
                 DocBlock::CrossRef { target, label } => {
-                    for chunk in wrap_ascii_lines(
-                        &format!("REF: {label} -> {}", target.to_display_string()),
+                    push_wrapped_ascii_lines(
+                        &format!("{label} -> {}", target.to_display_string()),
+                        "REF: ",
                         84,
-                    ) {
-                        est_bytes += chunk.len() + 8;
-                        lines.push(chunk);
-                    }
+                        &mut lines,
+                        &mut est_bytes,
+                        limits.max_bytes_per_page,
+                    )?;
                 }
             }
         }
-        lines.push(String::new());
+        push_pdf_line(
+            &mut lines,
+            &mut est_bytes,
+            limits.max_bytes_per_page,
+            String::new(),
+        )?;
     }
 
     let pdf_bytes = build_minimal_pdf_1_4(&lines);
@@ -615,6 +655,13 @@ pub fn render_tex_unicode(tex: &str) -> String {
             out.push(ch);
             continue;
         }
+        // Consume TeX control symbol `\\` (line break) as a two-character unit so
+        // `\\alpha` or `\\mathbb{R}` does not misparse the second `\` as a macro.
+        if let Some(&(_, '\\')) = chars.peek() {
+            chars.next();
+            out.push_str("\\\\");
+            continue;
+        }
         // Check for `\mathbb{X}` first.
         if let Some(rest) = tex[idx..].strip_prefix("\\mathbb{")
             && let Some(close) = rest.find('}')
@@ -709,9 +756,9 @@ fn render_prose_with_inline_math(text: &str) -> String {
             rest = &rest[pos + 1..];
             continue;
         }
-        // Display math `$$...$$` inside prose.
+        // Display math `$$...$$` inside prose, respecting escaped `\$` and `\\`.
         if let Some(after_dd) = rest[pos..].strip_prefix("$$") {
-            if let Some(close) = after_dd.find("$$")
+            if let Some(close) = find_unescaped_double_dollar(after_dd)
                 && close > 0
             {
                 let tex = &after_dd[..close];
@@ -751,6 +798,26 @@ fn render_prose_with_inline_math(text: &str) -> String {
     }
     out.push_str(&html_escape(rest));
     out
+}
+
+fn find_unescaped_double_dollar(input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if matches!(bytes.get(i + 1), Some(b'\\' | b'$')) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'$') {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn find_unescaped_dollar(input: &str) -> Option<usize> {
@@ -810,37 +877,66 @@ fn json_escape(input: &str) -> String {
     out
 }
 
-fn wrap_ascii_lines(input: &str, width: usize) -> Vec<String> {
-    let mut out = Vec::new();
+fn push_pdf_line(
+    lines: &mut Vec<String>,
+    est_bytes: &mut usize,
+    max_bytes: usize,
+    line: String,
+) -> Result<(), FolioError> {
+    *est_bytes = est_bytes.saturating_add(line.len().saturating_add(8));
+    if *est_bytes > max_bytes {
+        return Err(FolioInconclusive::ByteLimit.into());
+    }
+    lines.push(line);
+    Ok(())
+}
+
+fn push_wrapped_ascii_lines(
+    input: &str,
+    prefix: &str,
+    width: usize,
+    lines: &mut Vec<String>,
+    est_bytes: &mut usize,
+    max_bytes: usize,
+) -> Result<(), FolioError> {
+    let map_char = |c: char| -> char {
+        if c.is_ascii() && !c.is_ascii_control() {
+            c
+        } else if c == '\t' {
+            ' '
+        } else {
+            '?'
+        }
+    };
+    let mut first_raw_line = true;
     for raw_line in input.split('\n') {
         let trimmed = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let clean: String = trimmed
-            .chars()
-            .map(|c| {
-                if c.is_ascii() && !c.is_ascii_control() {
-                    c
-                } else if c == '\t' {
-                    ' '
-                } else {
-                    '?'
+        let mut chunk = String::with_capacity(width);
+        let mut line_emitted = false;
+        if first_raw_line {
+            first_raw_line = false;
+            for c in prefix.chars() {
+                chunk.push(map_char(c));
+                if chunk.len() == width {
+                    push_pdf_line(lines, est_bytes, max_bytes, std::mem::take(&mut chunk))?;
+                    chunk = String::with_capacity(width);
+                    line_emitted = true;
                 }
-            })
-            .collect();
-        if clean.is_empty() {
-            out.push(String::new());
-            continue;
+            }
         }
-        let mut start = 0usize;
-        while start < clean.len() {
-            let end = (start + width).min(clean.len());
-            out.push(clean[start..end].to_owned());
-            start = end;
+        for c in trimmed.chars() {
+            chunk.push(map_char(c));
+            if chunk.len() == width {
+                push_pdf_line(lines, est_bytes, max_bytes, std::mem::take(&mut chunk))?;
+                chunk = String::with_capacity(width);
+                line_emitted = true;
+            }
+        }
+        if !chunk.is_empty() || !line_emitted {
+            push_pdf_line(lines, est_bytes, max_bytes, chunk)?;
         }
     }
-    if out.is_empty() {
-        out.push(String::new());
-    }
-    out
+    Ok(())
 }
 
 /// Build a valid, byte-deterministic PDF 1.4 document with accurate `xref` offsets.
@@ -947,14 +1043,17 @@ fn pdf_escape_string(s: &str) -> String {
     out
 }
 
+static TMP_ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn atomic_write_artifact(dest: &Path, bytes: &[u8]) -> Result<(), FolioError> {
     let file_name = dest
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| FolioError::UnsafeOutputPath("invalid target filename".to_owned()))?;
-    let tmp = dest.with_file_name(format!(".{file_name}.tmp"));
+    let seq = TMP_ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
     let res = (|| -> std::io::Result<()> {
-        let mut f = File::create(&tmp)?;
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
@@ -971,4 +1070,70 @@ fn atomic_write_artifact(dest: &Path, bytes: &[u8]) -> Result<(), FolioError> {
         return Err(FolioError::Io(err.to_string()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DocPageKind, DocSection};
+
+    #[test]
+    fn render_tex_unicode_preserves_double_backslash_line_break() {
+        assert_eq!(render_tex_unicode(r"\\alpha"), r"\\alpha");
+        assert_eq!(render_tex_unicode(r"\\mathbb{R}"), r"\\mathbb{R}");
+        assert_eq!(render_tex_unicode(r"\\\alpha"), r"\\α");
+        assert_eq!(render_tex_unicode(r"\\\mathbb{R}"), r"\\ℝ");
+    }
+
+    #[test]
+    fn render_prose_display_math_respects_escaped_dollars() {
+        let html = render_prose_with_inline_math(r"Price: $$x + \$5 = y$$ done.");
+        assert!(
+            html.contains(r#"class="fln-math-display""#),
+            "expected display math block, got: {html}"
+        );
+        assert!(
+            html.contains(r#"data-tex="x + \$5 = y""#),
+            "escaped dollar should stay inside display math, got: {html}"
+        );
+        assert!(html.ends_with(" done."));
+    }
+
+    #[test]
+    fn render_page_pdf_and_html_enforce_byte_limit_inside_single_huge_block() {
+        let page = DocPage {
+            kind: DocPageKind::Module,
+            name: Name::from_components(["Huge"]),
+            logical_root: [0x11; 32],
+            stale: false,
+            sections: vec![DocSection {
+                heading: "Body".to_owned(),
+                blocks: vec![DocBlock::Prose("a".repeat(200_000))],
+            }],
+        };
+        let config = RenderConfig {
+            format: OutputFormat::Pdf,
+            output_dir: std::path::PathBuf::from("."),
+            include_graphs: true,
+            include_source: true,
+            incremental: false,
+        };
+        let limits = FolioLimits {
+            max_bytes_per_page: 4_096,
+            ..FolioLimits::default()
+        };
+        let pdf_err = render_page_pdf(&page, &config, limits)
+            .expect_err("huge single prose block must hit ByteLimit in PDF");
+        assert_eq!(
+            pdf_err,
+            FolioError::Inconclusive(FolioInconclusive::ByteLimit)
+        );
+
+        let html_err = render_page_html(&page, None, &config, limits)
+            .expect_err("huge single prose block must hit ByteLimit in HTML");
+        assert_eq!(
+            html_err,
+            FolioError::Inconclusive(FolioInconclusive::ByteLimit)
+        );
+    }
 }

@@ -13,7 +13,7 @@ use fln_core::expr::{Expr, ExprNode, FVarId};
 use fln_core::name::Name;
 
 use crate::index::{
-    BloodhoundIndex, HoundError, HoundInconclusive, HoundLimits, ParsedTypePattern,
+    BloodhoundIndex, HoundError, HoundInconclusive, HoundLimits, IndexEntry, ParsedTypePattern,
     TypeShapeFingerprint, app_head_const, name_matches_pattern_token, push_channel, tokenize_text,
 };
 use crate::{
@@ -121,7 +121,10 @@ where
             match refine_fn(card) {
                 Ok(score_adj) => {
                     if score_adj.delta_score.is_finite() {
-                        card.score += score_adj.delta_score;
+                        let next = card.score + score_adj.delta_score;
+                        if next.is_finite() {
+                            card.score = next;
+                        }
                     }
                     if let Some(ch) = score_adj.channel {
                         push_channel(&mut card.channels, ch);
@@ -380,7 +383,25 @@ where
         }
         SearchQueryKind::TypePattern(raw_pattern) => {
             let parsed = ParsedTypePattern::parse(raw_pattern)?;
-            for entry in index.entries.values() {
+            let candidate_entries: Box<dyn Iterator<Item = &IndexEntry> + '_> =
+                if parsed.require_simp {
+                    Box::new(
+                        index
+                            .simp_set
+                            .iter()
+                            .filter_map(|name| index.entries.get(name)),
+                    )
+                } else if parsed.require_instance {
+                    Box::new(
+                        index
+                            .instance_set
+                            .iter()
+                            .filter_map(|name| index.entries.get(name)),
+                    )
+                } else {
+                    Box::new(index.entries.values())
+                };
+            for entry in candidate_entries {
                 tick(cancel)?;
                 if parsed.require_simp && !entry.decl.is_simp {
                     continue;
@@ -631,6 +652,13 @@ where
         };
 
         for decl_name in candidate_entries {
+            if cancel() {
+                return Err(HoundInconclusive::Cancelled.into());
+            }
+            steps = steps.saturating_add(1);
+            if steps > limits.max_steps {
+                return Err(HoundInconclusive::StepLimit.into());
+            }
             if results.len() >= limits.max_synthesis_candidates {
                 break;
             }
@@ -1003,4 +1031,198 @@ pub fn minimize_verified_proofs(
         pareto_frontier: frontier,
         recommended,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::IndexedDeclaration;
+    use fln_core::expr::BinderInfo;
+
+    fn dotted(s: &str) -> Name {
+        Name::from_components(s.split('.'))
+    }
+
+    fn mk_decl(
+        name: &str,
+        statement: Expr,
+        is_simp: bool,
+        is_instance: bool,
+    ) -> IndexedDeclaration {
+        IndexedDeclaration {
+            name: dotted(name),
+            statement,
+            docstring: None,
+            required_imports: Vec::new(),
+            required_instances: Vec::new(),
+            is_simp,
+            is_instance,
+            prior_use_count: 0,
+            fragility_score: 0,
+            uses_private_api: false,
+            logical_root: [0x22; 32],
+        }
+    }
+
+    type NoRefiner = fn(&CandidateCard) -> Result<RefinementScore, String>;
+    type NoVerifier = fn(&CandidateCard) -> CandidateVerification;
+    type NoSynthVerifier = fn(&Expr, &Expr) -> CandidateVerification;
+
+    #[test]
+    fn unicode_identifiers_are_indexed_and_searchable() {
+        let mut idx = BloodhoundIndex::new();
+        let limits = HoundLimits::default();
+        idx.upsert(
+            mk_decl(
+                "Analysis.π_in_ℝ",
+                Expr::const_(dotted("Real.π"), Vec::new()),
+                false,
+                false,
+            ),
+            limits,
+        )
+        .expect("upsert");
+
+        let query = SearchQuery {
+            kind: SearchQueryKind::Text("π ℝ".to_owned()),
+            limit: 10,
+            min_grade: CandidateGrade::Initial,
+            verify: false,
+        };
+        let report = search_with_pipeline::<NoRefiner, NoVerifier>(
+            &idx,
+            &query,
+            &[],
+            None,
+            None,
+            limits,
+            &mut || false,
+            None,
+            None,
+        )
+        .expect("search");
+        assert_eq!(report.outcome.candidates.len(), 1);
+        assert_eq!(report.outcome.candidates[0].name, dotted("Analysis.π_in_ℝ"));
+        assert!(name_matches_pattern_token(
+            &dotted("Init.Nat.add_comm"),
+            "Nat.add_comm"
+        ));
+        assert!(!name_matches_pattern_token(
+            &dotted("Init.MyNat.add_comm"),
+            "Nat.add_comm"
+        ));
+    }
+
+    #[test]
+    fn simp_type_pattern_uses_simp_set_and_stays_under_tight_step_budget() {
+        let mut idx = BloodhoundIndex::new();
+        let build_limits = HoundLimits::default();
+        let eq = Expr::const_(dotted("Eq"), Vec::new());
+        for i in 0..50 {
+            idx.upsert(
+                mk_decl(&format!("Noise.lemma_{i}"), eq.clone(), false, false),
+                build_limits,
+            )
+            .expect("upsert noise");
+        }
+        idx.upsert(mk_decl("Target.simp_eq", eq, true, false), build_limits)
+            .expect("upsert simp");
+
+        // Tight step budget of 5 would fail if scanning all 51 entries, but passes
+        // when narrowed to `simp_set` (only 1 simp declaration!).
+        let tight = HoundLimits {
+            max_steps: 5,
+            ..HoundLimits::default()
+        };
+        let query = SearchQuery {
+            kind: SearchQueryKind::TypePattern("simp:Eq".to_owned()),
+            limit: 10,
+            min_grade: CandidateGrade::Initial,
+            verify: false,
+        };
+        let report = search_with_pipeline::<NoRefiner, NoVerifier>(
+            &idx,
+            &query,
+            &[],
+            None,
+            None,
+            tight,
+            &mut || false,
+            None,
+            None,
+        )
+        .expect("simp query should only scan simp_set");
+        assert_eq!(report.outcome.candidates.len(), 1);
+        assert_eq!(report.outcome.candidates[0].name, dotted("Target.simp_eq"));
+    }
+
+    #[test]
+    fn synthesize_candidates_enforces_step_limit_in_outer_depth1_loop() {
+        let mut idx = BloodhoundIndex::new();
+        let build_limits = HoundLimits::default();
+        let p = Expr::const_(dotted("P"), Vec::new());
+        let q = Expr::const_(dotted("Q"), Vec::new());
+        let non_matching = Expr::forall_e(dotted("x"), p.clone(), q.clone(), BinderInfo::Default);
+        for i in 0..10 {
+            idx.upsert(
+                mk_decl(&format!("Cand.c_{i}"), non_matching.clone(), false, false),
+                build_limits,
+            )
+            .expect("upsert");
+        }
+
+        // 10 steps consumed in depth-0b atoms loop; step budget 12 must stop
+        // cleanly inside the depth-1 candidate loop!
+        let tight = HoundLimits {
+            max_steps: 12,
+            ..HoundLimits::default()
+        };
+        let err =
+            synthesize_candidates::<NoSynthVerifier>(&idx, &q, &[], tight, &mut || false, None)
+                .expect_err("depth-1 loop must honor max_steps");
+        assert_eq!(err, HoundError::Inconclusive(HoundInconclusive::StepLimit));
+    }
+
+    #[test]
+    fn refinement_overflow_delta_keeps_score_finite() {
+        let mut idx = BloodhoundIndex::new();
+        let limits = HoundLimits::default();
+        idx.upsert(
+            mk_decl(
+                "Nat.add_comm",
+                Expr::const_(dotted("Eq"), Vec::new()),
+                false,
+                false,
+            ),
+            limits,
+        )
+        .expect("upsert");
+
+        let query = SearchQuery {
+            kind: SearchQueryKind::Text("add_comm".to_owned()),
+            limit: 10,
+            min_grade: CandidateGrade::Initial,
+            verify: false,
+        };
+        let refiner = |_card: &CandidateCard| {
+            Ok(RefinementScore {
+                delta_score: f64::MAX,
+                channel: None,
+            })
+        };
+        let report = search_with_pipeline::<_, NoVerifier>(
+            &idx,
+            &query,
+            &[],
+            None,
+            None,
+            limits,
+            &mut || false,
+            Some(refiner),
+            None,
+        )
+        .expect("search");
+        assert_eq!(report.outcome.candidates.len(), 1);
+        assert!(report.outcome.candidates[0].score.is_finite());
+    }
 }

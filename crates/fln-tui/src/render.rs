@@ -110,9 +110,23 @@ pub fn contains_ansi_escape(s: &str) -> bool {
     s.as_bytes().contains(&0x1b)
 }
 
-/// Strip ALL ANSI CSI/OSC escape sequences and C0/C1 control characters from
-/// untrusted Lean identifiers, goal text, diagnostics, or widget payloads so
-/// hostile text can NEVER inject terminal escapes or contaminate robot output!
+fn skip_control_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, allow_bel: bool) {
+    while let Some(c) = chars.next() {
+        if (allow_bel && c == '\x07') || c == '\u{009C}' {
+            break;
+        }
+        if c == '\x1b' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
+}
+
+/// Strip ALL ECMA-48 / ANSI escape sequences (CSI, OSC, DCS, SOS, PM, APC,
+/// 2-byte/intermediate ESC sequences, and 8-bit C1 equivalents) plus C0/C1
+/// control characters from untrusted Lean identifiers, goal text, diagnostics,
+/// or widget payloads so hostile text can NEVER inject terminal escapes or
+/// contaminate robot output!
 pub fn sanitize_terminal_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -129,17 +143,33 @@ pub fn sanitize_terminal_text(input: &str) -> String {
                     }
                 }
                 Some(']') => {
-                    // Skip OSC sequence until BEL (`\x07`) or ST (`\x1b\\`).
+                    // Skip OSC sequence until BEL (`\x07`), 7-bit ST (`\x1b\\`), or 8-bit ST.
                     chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                    skip_control_string(&mut chars, true);
+                }
+                Some('P' | 'X' | '^' | '_') => {
+                    // Skip DCS / SOS / PM / APC control string until 7-bit or 8-bit ST.
+                    chars.next();
+                    skip_control_string(&mut chars, false);
+                }
+                Some(c) if (' '..='/').contains(&c) => {
+                    // Skip nF intermediate bytes (0x20..=0x2F) followed by one final byte (0x30..=0x7E).
+                    while let Some(&ic) = chars.peek() {
+                        if (' '..='/').contains(&ic) {
                             chars.next();
+                        } else {
                             break;
                         }
                     }
+                    if let Some(&fc) = chars.peek()
+                        && ('0'..='~').contains(&fc)
+                    {
+                        chars.next();
+                    }
+                }
+                Some(c) if ('0'..='~').contains(&c) => {
+                    // Skip 2-byte ESC sequence (e.g. `ESC c` RIS reset, `ESC 7`/`ESC 8`).
+                    chars.next();
                 }
                 _ => {}
             }
@@ -152,6 +182,16 @@ pub fn sanitize_terminal_text(input: &str) -> String {
                     break;
                 }
             }
+            continue;
+        }
+        if ch == '\u{009D}' {
+            // Strip 8-bit C1 OSC sequence.
+            skip_control_string(&mut chars, true);
+            continue;
+        }
+        if matches!(ch, '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}') {
+            // Strip 8-bit C1 DCS / SOS / PM / APC control string.
+            skip_control_string(&mut chars, false);
             continue;
         }
         if ch == '\t' {
@@ -769,4 +809,37 @@ fn hex_32(bytes: &[u8; 32]) -> String {
         s.push(HEX[(b & 0x0f) as usize] as char);
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_terminal_text_strips_dcs_apc_pm_sos_c1_and_two_byte_escapes() {
+        // DCS (tmux passthrough / Sixel), APC (Kitty graphics), PM, SOS:
+        assert_eq!(
+            sanitize_terminal_text("a\x1bPtmux;\x1b\x1b]52;c;evil\x07\x1b\\b"),
+            "ab"
+        );
+        assert_eq!(sanitize_terminal_text("a\x1b_Ga=T,f=100;AAAA\x1b\\b"), "ab");
+        assert_eq!(sanitize_terminal_text("a\x1b^private\u{009C}b"), "ab");
+        assert_eq!(sanitize_terminal_text("a\x1bXstart-of-str\x1b\\b"), "ab");
+        // 8-bit C1 OSC / DCS / APC with 8-bit ST and BEL:
+        assert_eq!(sanitize_terminal_text("a\u{009D}0;evil-title\x07b"), "ab");
+        assert_eq!(
+            sanitize_terminal_text("a\u{009D}0;evil-title\u{009C}b"),
+            "ab"
+        );
+        assert_eq!(
+            sanitize_terminal_text("a\u{0090}dcs-payload\u{009C}b"),
+            "ab"
+        );
+        assert_eq!(sanitize_terminal_text("a\u{009F}apc-payload\x1b\\b"), "ab");
+        // 2-byte and intermediate ESC sequences (RIS reset, charset designate):
+        assert_eq!(sanitize_terminal_text("a\x1bcb"), "ab");
+        assert_eq!(sanitize_terminal_text("a\x1b(Bb"), "ab");
+        // Unicode math after lone ESC is preserved:
+        assert_eq!(sanitize_terminal_text("∀\x1bα"), "∀α");
+    }
 }

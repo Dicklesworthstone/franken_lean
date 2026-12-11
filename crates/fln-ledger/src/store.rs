@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use fln_core::mode::Mode;
@@ -467,9 +467,12 @@ impl DiskCasStore {
         let mut swept_staging_files = 0usize;
         for entry in fs::read_dir(&staging_dir).map_err(|e| LedgerError::Io(e.to_string()))? {
             let entry = entry.map_err(|e| LedgerError::Io(e.to_string()))?;
-            let path = entry.path();
-            if path.is_file() {
-                fs::remove_file(&path).map_err(|e| LedgerError::Io(e.to_string()))?;
+            if entry
+                .file_type()
+                .map_err(|e| LedgerError::Io(e.to_string()))?
+                .is_file()
+            {
+                fs::remove_file(entry.path()).map_err(|e| LedgerError::Io(e.to_string()))?;
                 swept_staging_files += 1;
             }
         }
@@ -601,6 +604,9 @@ impl DiskCasStore {
                 {
                     continue;
                 }
+                if !entry.file_type().map_err(io)?.is_file() {
+                    continue;
+                }
                 let meta = entry.metadata().map_err(io)?;
                 if !meta.is_file() {
                     continue;
@@ -681,7 +687,11 @@ fn count_staging_files(root: &Path) -> Result<usize, LedgerError> {
     let mut count = 0;
     for entry in entries {
         let entry = entry.map_err(|e| LedgerError::Io(e.to_string()))?;
-        if entry.path().is_file() {
+        if entry
+            .file_type()
+            .map_err(|e| LedgerError::Io(e.to_string()))?
+            .is_file()
+        {
             count += 1;
         }
     }
@@ -707,19 +717,54 @@ fn blob_file_digest(name: &str) -> Option<Digest> {
     Some(Digest(bytes))
 }
 
+enum BoundedReadError {
+    NotFound,
+    ByteLimit { observed: u64 },
+    Io(std::io::Error),
+}
+
+fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, BoundedReadError> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(BoundedReadError::NotFound);
+        }
+        Err(err) => return Err(BoundedReadError::Io(err)),
+    };
+    let meta = file.metadata().map_err(BoundedReadError::Io)?;
+    if !meta.is_file() {
+        return Err(BoundedReadError::Io(std::io::Error::other(
+            "expected a regular file",
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(BoundedReadError::ByteLimit {
+            observed: meta.len(),
+        });
+    }
+    let cap = usize::try_from(meta.len()).unwrap_or(0).min(max_bytes);
+    let mut bytes = Vec::with_capacity(cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(BoundedReadError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(BoundedReadError::ByteLimit {
+            observed: bytes.len() as u64,
+        });
+    }
+    Ok(bytes)
+}
+
 /// The bytes of `<root>/manifest.flnldgr`, or `None` when the directory has none. Reads only.
 fn read_manifest(root: &Path, limits: LedgerLimits) -> Result<Option<Vec<u8>>, LedgerError> {
     let manifest_path = root.join(MANIFEST_FILE_NAME);
-    if !manifest_path.is_file() {
-        return Ok(None);
+    match read_bounded_file(&manifest_path, limits.max_bytes) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(BoundedReadError::NotFound) => Ok(None),
+        Err(BoundedReadError::ByteLimit { .. }) => Err(LedgerInconclusive::ByteLimit.into()),
+        Err(BoundedReadError::Io(err)) => Err(LedgerError::Io(err.to_string())),
     }
-    let manifest_meta = fs::metadata(&manifest_path).map_err(|e| LedgerError::Io(e.to_string()))?;
-    if manifest_meta.len() > limits.max_bytes as u64 {
-        return Err(LedgerInconclusive::ByteLimit.into());
-    }
-    fs::read(&manifest_path)
-        .map(Some)
-        .map_err(|e| LedgerError::Io(e.to_string()))
 }
 
 /// Decode the committed manifest, if any, and re-hash every blob it names; a missing,
@@ -749,32 +794,7 @@ fn load_committed(
             continue;
         }
         let blob_path = blob_path_for(root, row.hash);
-        match fs::metadata(&blob_path) {
-            Ok(meta) if meta.len() > limits.max_bytes as u64 => {
-                store.quarantine.push(QuarantineRecord {
-                    claimed_hash: row.hash,
-                    actual_hash: None,
-                    reason: format!(
-                        "disk blob size {} exceeds byte limit {} during recovery",
-                        meta.len(),
-                        limits.max_bytes
-                    ),
-                    generation: store.generation,
-                });
-                continue;
-            }
-            Ok(_) => {}
-            Err(err) => {
-                store.quarantine.push(QuarantineRecord {
-                    claimed_hash: row.hash,
-                    actual_hash: None,
-                    reason: format!("disk blob missing/unreadable during recovery: {err}"),
-                    generation: store.generation,
-                });
-                continue;
-            }
-        }
-        match fs::read(&blob_path) {
+        match read_bounded_file(&blob_path, limits.max_bytes) {
             Ok(bytes) => {
                 let actual = hash(Domain::ArtifactProduct, &bytes);
                 if actual != row.hash {
@@ -806,7 +826,26 @@ fn load_committed(
                     },
                 );
             }
-            Err(err) => {
+            Err(BoundedReadError::ByteLimit { observed }) => {
+                store.quarantine.push(QuarantineRecord {
+                    claimed_hash: row.hash,
+                    actual_hash: None,
+                    reason: format!(
+                        "disk blob size {observed} exceeds byte limit {} during recovery",
+                        limits.max_bytes
+                    ),
+                    generation: store.generation,
+                });
+            }
+            Err(BoundedReadError::NotFound) => {
+                store.quarantine.push(QuarantineRecord {
+                    claimed_hash: row.hash,
+                    actual_hash: None,
+                    reason: "disk blob missing/unreadable during recovery: not found".to_owned(),
+                    generation: store.generation,
+                });
+            }
+            Err(BoundedReadError::Io(err)) => {
                 store.quarantine.push(QuarantineRecord {
                     claimed_hash: row.hash,
                     actual_hash: None,
@@ -1197,6 +1236,60 @@ mod tests {
                 .reason
                 .contains("missing receipt_digest")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_manifest_rejects_non_regular_and_oversized_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "fln_ledger_read_manifest_bounds_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(MANIFEST_FILE_NAME)).expect("manifest-as-dir");
+
+        let err = read_manifest(&dir, LedgerLimits::default())
+            .expect_err("directory at manifest path must fail with Io, not silently appear empty");
+        assert!(matches!(err, LedgerError::Io(_)), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("root dir");
+        fs::write(dir.join(MANIFEST_FILE_NAME), vec![0u8; 256]).expect("write manifest");
+        let limits = LedgerLimits {
+            max_bytes: 64,
+            ..LedgerLimits::default()
+        };
+        let limit_err =
+            read_manifest(&dir, limits).expect_err("oversized manifest must fail with ByteLimit");
+        assert_eq!(
+            limit_err,
+            LedgerError::Inconclusive(LedgerInconclusive::ByteLimit)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reclaim_skips_dangling_symlink_in_blob_shard() {
+        use std::os::unix::fs::symlink;
+
+        let dir =
+            std::env::temp_dir().join(format!("fln_ledger_reclaim_symlink_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let disk =
+            DiskCasStore::open_and_recover(&dir, LedgerLimits::default()).expect("open empty");
+
+        let bogus_digest = hash(Domain::ArtifactProduct, b"dangling-symlink-target");
+        let symlink_path = blob_path_for(&dir, bogus_digest);
+        fs::create_dir_all(symlink_path.parent().expect("shard dir")).expect("shard");
+        symlink(dir.join("does-not-exist"), &symlink_path).expect("create dangling symlink");
+
+        let report = disk
+            .flush_manifest_and_reclaim()
+            .expect("dangling symlink must be skipped, not abort reclaim");
+        assert_eq!(report.blob_files, 0);
+        assert!(symlink_path.symlink_metadata().is_ok());
 
         let _ = fs::remove_dir_all(&dir);
     }

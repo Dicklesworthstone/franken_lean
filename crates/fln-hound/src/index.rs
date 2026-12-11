@@ -521,31 +521,32 @@ pub(crate) fn tokenize_name(name: &Name) -> BTreeSet<String> {
 }
 
 /// Split free text / identifiers into normalized lowercase tokens (handling
-/// camelCase boundaries, underscores, dots, and punctuation deterministically).
+/// camelCase boundaries, Unicode math/Greek identifiers, underscores, dots,
+/// and punctuation deterministically).
 pub(crate) fn tokenize_text(input: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut cur = String::new();
     let mut prev_is_lower = false;
 
     for ch in input.chars() {
-        if ch.is_ascii_alphanumeric() {
-            let is_upper = ch.is_ascii_uppercase();
+        if ch.is_alphanumeric() {
+            let is_upper = ch.is_uppercase();
             if is_upper && prev_is_lower && !cur.is_empty() {
-                out.insert(cur.to_ascii_lowercase());
+                out.insert(cur.to_lowercase());
                 cur.clear();
             }
             cur.push(ch);
-            prev_is_lower = ch.is_ascii_lowercase();
+            prev_is_lower = ch.is_lowercase();
         } else {
             if !cur.is_empty() {
-                out.insert(cur.to_ascii_lowercase());
+                out.insert(cur.to_lowercase());
                 cur.clear();
             }
             prev_is_lower = false;
         }
     }
     if !cur.is_empty() {
-        out.insert(cur.to_ascii_lowercase());
+        out.insert(cur.to_lowercase());
     }
     out
 }
@@ -562,8 +563,14 @@ pub(crate) fn name_matches_pattern_token(name: &Name, pattern: &str) -> bool {
     {
         return true;
     }
-    full.to_ascii_lowercase()
-        .ends_with(&format!(".{}", pattern.to_ascii_lowercase()))
+    if let Some(prefix_len) = full.len().checked_sub(pattern.len())
+        && prefix_len > 0
+        && full.as_bytes()[prefix_len - 1] == b'.'
+        && full[prefix_len..].eq_ignore_ascii_case(pattern)
+    {
+        return true;
+    }
+    false
 }
 
 pub(crate) fn push_channel(channels: &mut Vec<RetrievalChannel>, ch: RetrievalChannel) {
