@@ -111,6 +111,50 @@ fn final_tactic_unification_assigns_refine_and_exact_holes() {
     reject("theorem bad (n m : Nat) : n = m := by exact Eq.refl ?_");
 }
 
+/// The pin's `rfl` (through `exact HEq.rfl` and `eq_refl`), `eq_refl`, `assumption` and
+/// `trivial`'s `assumption` compare under `withAssignableSyntheticOpaque`, so each assigns
+/// `refine`'s named hole on the way, and that hole's goal is gone; `apply_rfl` compares without
+/// the permission and refuses. Each program was judged by pinned lean v4.32.0 on 2026-12-10
+/// before the native change, which left the witness goal open after `rfl`, refused `eq_refl`,
+/// `assumption` and `trivial`, and accepted `rfl` followed by `case w`.
+#[test]
+fn tactic_comparisons_assign_named_holes_of_the_goal() {
+    let ex = "inductive Ex (p : Nat -> Prop) : Prop where\n  | intro (w : Nat) (h : p w)\n";
+    let open = "refine Ex.intro ?w ?h; case h =>";
+    for (target, tactic) in [
+        ("n = 0", "rfl"),
+        ("0 = n", "rfl"),
+        ("HEq n 0", "rfl"),
+        ("n = 0", "eq_refl"),
+    ] {
+        check(&format!(
+            "{ex}theorem t : Ex (fun n => {target}) := by {open} {tactic}"
+        ));
+    }
+    check(&format!(
+        "{ex}theorem t : Ex (fun n => n = 0) := by refine Ex.intro ?_ ?_; rotate_left; rfl"
+    ));
+    check(&format!(
+        "{ex}theorem t (h0 : 0 = 0) : Ex (fun n => n = 0) := by {open} assumption"
+    ));
+    reject(&format!(
+        "{ex}theorem t : Ex (fun n => n = 0) := by {open} apply_rfl"
+    ));
+    for tactic in ["rfl", "exact rfl"] {
+        reject(&format!(
+            "{ex}theorem t : Ex (fun n => n = 0) := by\n  refine Ex.intro ?w ?h\n  case h => {tactic}\n  case w => exact 0"
+        ));
+    }
+    // A Prop witness only a hypothesis can supply: `trivial`'s other alternatives cannot assign
+    // the opaque hole, its `assumption` can.
+    let prop = "inductive Holds (p : Prop -> Prop) : Prop where\n  | intro (w : Prop) (h : p w)\n";
+    for tactic in ["assumption", "trivial"] {
+        check(&format!(
+            "{prop}theorem t (h0 : True) : Holds (fun q => q) := by refine Holds.intro ?w ?h; case h => {tactic}"
+        ));
+    }
+}
+
 #[test]
 fn a_refinement_that_assigned_its_hole_leaves_no_goal_for_the_next_tactic() {
     for source in [

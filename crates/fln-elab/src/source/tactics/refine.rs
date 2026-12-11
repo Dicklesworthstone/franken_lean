@@ -28,6 +28,19 @@ impl Context {
         actual: &Expr,
         expected: &Expr,
     ) -> Result<(), NatDefinitionElabError> {
+        self.unify_assigning_synthetic_opaque(&[(actual.clone(), expected.clone())])
+    }
+
+    /// Run `query` as the pin's `withAssignableSyntheticOpaque` runs one `isDefEq`
+    /// (vendored `Lean/Meta/Basic.lean:1301`): every synthetic opaque hole may be assigned
+    /// while it runs, and only then. The query must decide its comparison immediately; it
+    /// must not flush pending elaboration equations or select instances, which the pin never
+    /// runs under the widened policy. Kinds are restored before the trial is adopted, and a
+    /// failed query leaves `self` as it was but for the heartbeats it spent.
+    pub(in crate::source) fn assigning_synthetic_opaque<T>(
+        &mut self,
+        query: impl FnOnce(&mut Self) -> Result<T, NatDefinitionElabError>,
+    ) -> Result<T, NatDefinitionElabError> {
         let mut trial = self.clone();
         let result = (|| {
             let mut declarations: Vec<_> = trial.txn.mvars.decls().keys().cloned().collect();
@@ -56,9 +69,7 @@ impl Context {
                     })?;
                 holes.push(id);
             }
-            trial
-                .unify_source_batch(&[(actual.clone(), expected.clone())], true)
-                .map_err(|e| failure(SourceInferenceError::Unification(Box::new(e))))?;
+            let value = query(&mut trial)?;
             for id in &holes {
                 trial.tick()?;
                 trial
@@ -71,12 +82,45 @@ impl Context {
                         )))
                     })?;
             }
-            Ok(())
+            Ok(value)
         })();
         self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
-        result?;
+        let value = result?;
         *self = trial;
-        Ok(())
+        Ok(value)
+    }
+
+    /// Unify every pair now, all or nothing, as one `withAssignableSyntheticOpaque` comparison.
+    pub(in crate::source) fn unify_assigning_synthetic_opaque(
+        &mut self,
+        pairs: &[(Expr, Expr)],
+    ) -> Result<(), NatDefinitionElabError> {
+        self.assigning_synthetic_opaque(|trial| {
+            trial
+                .unify_source_batch(pairs, true)
+                .map_err(|e| failure(SourceInferenceError::Unification(Box::new(e))))
+        })
+    }
+
+    /// Whether an unassigned synthetic opaque hole occurs in one of `exprs`, through
+    /// assignments: only then can the widened policy decide anything differently.
+    pub(in crate::source) fn holds_synthetic_opaque<'e>(
+        &mut self,
+        exprs: impl IntoIterator<Item = &'e Expr>,
+    ) -> Result<bool, NatDefinitionElabError> {
+        for expr in exprs {
+            self.tick()?;
+            let holes = self.txn.mvars.collect_mvars(expr);
+            if holes.iter().any(|id| {
+                self.txn
+                    .mvars
+                    .get_decl(id)
+                    .is_some_and(|declaration| declaration.kind == MetavarKind::SyntheticOpaque)
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// `exact` elaborates holes too, but unlike `refine` cannot leave any of

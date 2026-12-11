@@ -1048,14 +1048,19 @@ impl Context {
         &mut self,
         left: &Expr,
         right: &Expr,
-        mut budget: UnificationBudget,
+        budget: UnificationBudget,
     ) -> Result<bool, NatDefinitionElabError> {
-        // Transparency scopes also govern the tactic's ordinary comparisons.
+        let budget = self.tactic_comparison_budget(budget);
+        self.proof_types_match_at(left, right, budget)
+    }
+
+    /// Transparency scopes also govern the tactic's ordinary comparisons.
+    fn tactic_comparison_budget(&self, mut budget: UnificationBudget) -> UnificationBudget {
         if self.tactic_transparency.is_some() {
             budget.transparency = self.ambient_transparency(budget.transparency);
             budget.offset_constraints = true;
         }
-        self.proof_types_match_at(left, right, budget)
+        budget
     }
 
     /// [`Self::proof_types_match_with_budget`] at exactly `budget`'s transparency, as a query
@@ -1067,6 +1072,17 @@ impl Context {
         budget: UnificationBudget,
     ) -> Result<bool, NatDefinitionElabError> {
         self.flush(false)?;
+        self.unify_proof_types(left, right, budget)
+    }
+
+    /// The comparison of [`Self::proof_types_match_at`] alone, deciding now and leaving pending
+    /// elaboration equations where they are.
+    fn unify_proof_types(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        budget: UnificationBudget,
+    ) -> Result<bool, NatDefinitionElabError> {
         match self.txn.unify(left, right, budget) {
             Ok(report) => {
                 assert!(report.awakened.is_empty(), "private source queue");
@@ -1097,6 +1113,34 @@ impl Context {
         goal: &ProofGoal,
         hidden: &std::collections::HashSet<FVarId>,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        self.matching_assumption_in(goal, hidden, true)
+    }
+
+    /// The `assumption` tactic itself runs `MVarId.assumption` under
+    /// `withAssignableSyntheticOpaque` (vendored `Lean/Elab/Tactic/BuiltinTactic.lean:288-292`,
+    /// lean4#2361), so a hypothesis can assign a named hole such as `refine`'s `?w`. Tactics
+    /// that call `assumptionCore` themselves, as `injection` does, keep the ordinary query.
+    pub(super) fn assumption_tactic_match(
+        &mut self,
+        goal: &ProofGoal,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let hidden = std::collections::HashSet::new();
+        let sides =
+            std::iter::once(&goal.target).chain(goal.lctx.decls().iter().map(|local| &local.type_));
+        if !self.holds_synthetic_opaque(sides)? {
+            return self.matching_assumption_in(goal, &hidden, true);
+        }
+        // Pending elaboration equations are settled first and never run widened.
+        self.flush(false)?;
+        self.assigning_synthetic_opaque(|trial| trial.matching_assumption_in(goal, &hidden, false))
+    }
+
+    fn matching_assumption_in(
+        &mut self,
+        goal: &ProofGoal,
+        hidden: &std::collections::HashSet<FVarId>,
+        flush_first: bool,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
         for local in goal.lctx.decls().iter().rev() {
             self.tick()?;
             if self.is_matrix_hypothesis(local) || hidden.contains(&local.id) {
@@ -1107,7 +1151,11 @@ impl Context {
             // semireducibly matching proof must win for get_elem_tactic too.
             let mut budget = UnificationBudget::new(self.kernel);
             budget.transparency = UnificationTransparency::Default;
-            if self.proof_types_match_with_budget(&local.type_, &goal.target, budget)? {
+            if flush_first {
+                self.flush(false)?;
+            }
+            let budget = self.tactic_comparison_budget(budget);
+            if self.unify_proof_types(&local.type_, &goal.target, budget)? {
                 return Ok(Some(Expr::fvar(local.id.clone())));
             }
         }
@@ -1209,6 +1257,18 @@ impl Context {
         sides: &[(Expr, Expr)],
         approximate: bool,
     ) -> Result<(), NatDefinitionElabError> {
+        // `eq_refl` compares under `withAssignableSyntheticOpaque` (vendored
+        // `Lean/Elab/Tactic/BuiltinTactic.lean:297-299`); `apply_rfl`'s `approxDefEq` comparison
+        // does not (`Lean/Meta/Tactic/Rfl.lean:86`), so it cannot assign `refine`'s `?w`.
+        if !approximate
+            && self.holds_synthetic_opaque(sides.iter().flat_map(|(left, right)| [left, right]))?
+        {
+            match self.unify_assigning_synthetic_opaque(sides) {
+                Ok(()) => return Ok(()),
+                Err(error) if super::instances::nonmatch(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
         let saved = self.txn.quasi_pattern_approx;
         if approximate {
             self.txn.quasi_pattern_approx = true;
@@ -1249,6 +1309,19 @@ impl Context {
             return sides
                 .iter()
                 .try_for_each(|(left, right)| self.constrain(left, right));
+        }
+        // `exact Iff.rfl`, `exact HEq.rfl` and `eq_refl` compare under
+        // `withAssignableSyntheticOpaque` (vendored `Lean/Elab/Tactic/ElabTerm.lean:58`,
+        // `Lean/Elab/Tactic/BuiltinTactic.lean:297-299`): a named hole on either side, such as
+        // `refine`'s `?w`, is assigned as `exact rfl` assigns it, and its goal is then gone.
+        // Without such a hole the permission cannot matter, and a comparison it does not decide
+        // takes the ordinary attempts below.
+        if self.holds_synthetic_opaque(sides.iter().flat_map(|(left, right)| [left, right]))? {
+            match self.unify_assigning_synthetic_opaque(sides) {
+                Ok(()) => return Ok(()),
+                Err(error) if super::instances::nonmatch(&error) => {}
+                Err(error) => return Err(error),
+            }
         }
         let mut trial = self.clone();
         let pending = trial.equations.len();
@@ -2388,7 +2461,7 @@ impl Context {
             };
             expect_atom(keyword, "assumption", "assumption keyword")?;
             let value = self
-                .matching_assumption(&goal)?
+                .assumption_tactic_match(&goal)?
                 .ok_or_else(|| error(TacticError::NoMatchingAssumption))?;
             self.close_proof_goal(goal, value)?;
         } else {

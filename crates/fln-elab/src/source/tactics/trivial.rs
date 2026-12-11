@@ -115,9 +115,10 @@ impl Context {
             Expansion::Decide => self.decide_proof_goal(goal),
             Expansion::Contradiction => self.contradict_proof_goal(goal),
             Expansion::Rfl => self.rfl_proof_goal(goal),
+            // The pin's `assumption` alternative is the `assumption` tactic itself.
             Expansion::Assumption => {
                 let value = self
-                    .matching_assumption(&goal)?
+                    .assumption_tactic_match(&goal)?
                     .ok_or_else(|| error(TacticError::NoMatchingAssumption))?;
                 self.close_proof_goal(goal, value)
             }

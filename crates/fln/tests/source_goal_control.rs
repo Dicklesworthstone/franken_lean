@@ -141,18 +141,24 @@ fn multi_case_selectors_cannot_revisit_a_finished_or_deferred_case() {
 #[test]
 fn multi_case_selectors_observe_assignments_from_earlier_runs() {
     // Reflexivity for `h` determines the witness `w`. Selecting `w` afterwards must fail,
-    // even though it was an unsolved goal when the whole case tactic began.
+    // even though it was an unsolved goal when the whole case tactic began. The source seed
+    // has no `Exists`, so the program declares it. Pinned v4.32.0 with Init's `Exists`
+    // (measured 2026-12-10): "Case tag `w` not found" for `case h | w`, and `case h => rfl`
+    // alone is accepted.
     for word in ["case", "case'"] {
         let source = format!(
-            "theorem bad : Exists (fun n : Nat => n = 0) := by\n  refine Exists.intro ?w ?h\n  {word} h | w => first | rfl | exact 0"
+            "{EXISTS}theorem bad : Exists (fun n : Nat => n = 0) := by\n  refine Exists.intro ?w ?h\n  {word} h | w => first | rfl | exact 0"
         );
         let error = run(&source).expect_err("a later tag cannot select an assigned goal");
         assert!(error.contains("CaseTagNotFound"), "{source}\n{error}");
     }
-    check(
-        "theorem witness : Exists (fun n : Nat => n = 0) := by\n  refine Exists.intro ?w ?h\n  case h => rfl",
-    );
+    check(&format!(
+        "{EXISTS}theorem witness : Exists (fun n : Nat => n = 0) := by\n  refine Exists.intro ?w ?h\n  case h => rfl"
+    ));
 }
+
+const EXISTS: &str =
+    "inductive Exists.{u} {A : Sort u} (P : A -> Prop) : Prop where | intro (w : A) (h : P w)\n";
 
 #[test]
 fn failed_multi_case_attempt_restores_earlier_goal_assignments() {
