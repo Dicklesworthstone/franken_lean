@@ -161,17 +161,14 @@ impl Engine {
         };
         let traces = elaborated.traces;
         let elaborated = elaborated.candidate;
-        // This checks the entire declaration with both checkers, then replays
-        // exactly its instance, simp, reducibility, protection and inferred or
-        // explicit noncomputable effects. No trace grants publication authority.
+        // Admit any auxiliary declarations (e.g. `_sunfold`, lifted helpers,
+        // `native_decide` axioms) before the primary declaration, then check
+        // the primary with both checkers and replay its attribute/noncomputable
+        // effects. No trace grants publication authority.
         Ok(
-            match self.admit_scoped_candidate(
+            match self.admit_scoped_elaboration(
                 parsed.syntax(),
-                elaborated.declaration,
-                elaborated.irreducible,
-                elaborated.equation_info,
-                elaborated.noncomputable,
-                elaborated.local_functions,
+                elaborated,
                 options,
                 limits,
                 scope,
@@ -196,14 +193,18 @@ impl Engine {
         Outcome<(SourceCheck, Vec<fln_elab::source::trace::SourceTrace>)>,
         EngineExecutionError,
     > {
+        let mut scope = scope.clone();
+        if scope.source_site.is_none() {
+            scope.source_site = Some(source_check::source_site(&parsed.reconstruct_original())?);
+        }
         let name = fresh_generated_command_name(self.environment(), command_index)?;
-        let (declaration, traces) =
-            match elaboration_outcome(fln_elab::source::trace::elaborate_example(
+        let (declaration, auxiliary_declarations, traces) =
+            match elaboration_outcome(fln_elab::source::trace::elaborate_example_with_auxiliaries(
                 parsed.syntax(),
                 name,
                 self.environment(),
                 limits.kernel,
-                scope,
+                &scope,
             ))? {
                 Outcome::Complete(value) => value,
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
@@ -215,7 +216,20 @@ impl Engine {
             });
         };
         let checked_type = definition.base.type_.clone();
-        Ok(self
+        let environment_root = self.logical_root(options);
+        let scratch = if auxiliary_declarations.is_empty() {
+            None
+        } else {
+            match self.admit_declarations(&auxiliary_declarations, options, limits)? {
+                Outcome::Complete(admission) => Some(admission.engine),
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        };
+        scope.native = None;
+        Ok(scratch
+            .as_ref()
+            .unwrap_or(self)
             .admit_declaration(declaration, options, limits)?
             .map_complete(|admission| {
                 (
@@ -223,9 +237,13 @@ impl Engine {
                         parsed,
                         declaration: admission.declaration,
                         checked_type,
-                        environment_root: admission.base_logical_root,
+                        environment_root: if scratch.is_some() {
+                            environment_root
+                        } else {
+                            admission.base_logical_root
+                        },
                         checker: admission.checker,
-                        scope: scope.clone(),
+                        scope,
                         section_variables: Vec::new(),
                         notations: Default::default(),
                         rendering_environment: None,

@@ -84,6 +84,7 @@ pub fn elaborate_definition(
     let mut context = Context::scoped(environment, kernel, &scope)?;
     context.traces.enable();
     context.allow_auxiliary_declarations = true;
+    context.native = scope.native.clone();
     let declaration = definition_in_context(syntax, &mut context)?;
     let local_functions = context.lift_local_functions(&declaration)?;
     let traces = context.observations()?;
@@ -114,6 +115,28 @@ pub fn elaborate_example(
     let declaration = scope::example_in_context(syntax, name, &mut context)?;
     let traces = context.observations()?;
     Ok((declaration, traces))
+}
+
+/// [`elaborate_example`] with ordered auxiliary declarations and native evaluation
+/// enabled, matching [`scope::elaborate_example_with_auxiliaries`].
+pub fn elaborate_example_with_auxiliaries(
+    syntax: &Syntax,
+    name: Name,
+    environment: &Environment,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<(Declaration, Vec<Declaration>, Vec<SourceTrace>), NatDefinitionElabError> {
+    let mut context = Context::scoped(environment, kernel, scope)?;
+    context.native = scope.native.clone();
+    context.allow_auxiliary_declarations = true;
+    context.traces.enable();
+    let declaration = scope::example_in_context(syntax, name, &mut context)?;
+    let traces = context.observations()?;
+    Ok((
+        declaration,
+        std::mem::take(&mut context.auxiliary_declarations),
+        traces,
+    ))
 }
 
 #[derive(Clone, Default)]

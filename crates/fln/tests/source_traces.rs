@@ -338,3 +338,46 @@ fn unnamed_elimination_fields_show_the_pins_inaccessible_names() {
         assert_eq!(texts(&run(&base, &source)), [expected], "{proof}");
     }
 }
+
+#[test]
+fn observed_attributed_definition_and_example_preserve_auxiliary_declarations() {
+    let base = engine();
+    let root = base.logical_root(&KVMap::new());
+
+    // 1. Observed `example` combining `trace_state` with `as_aux_lemma`: must admit
+    //    the auxiliary theorem in the scratch successor and leave base root untouched.
+    let example = run(
+        &base,
+        "example (p : Prop) (h : p) : p := by\n  trace_state\n  as_aux_lemma => exact h\n",
+    );
+    assert_eq!(texts(&example), ["p : Prop\nh : p\n⊢ p"]);
+    assert_eq!(example.batch.engine.logical_root(&KVMap::new()), root);
+    assert_eq!(example.checks.len(), 1);
+
+    // 2. Observed attributed definition (`@[simp]`, routed through
+    //    `admit_observed_source_definition`) combining `trace_state` with `as_aux_lemma`:
+    //    must admit the auxiliary lemma before checking the primary declaration instead
+    //    of dropping `auxiliary_declarations`.
+    let defn = run(
+        &base,
+        "@[simp] theorem obsAux (a : Nat) : a = a := by\n  trace_state\n  as_aux_lemma => rfl\n",
+    );
+    assert_eq!(texts(&defn), ["a : Nat\n⊢ a = a"]);
+    assert!(
+        defn.batch
+            .engine
+            .environment()
+            .contains(&Name::from_components(["obsAux"]))
+    );
+    let added = defn
+        .batch
+        .engine
+        .environment()
+        .constants()
+        .count()
+        .saturating_sub(base.environment().constants().count());
+    assert!(
+        added >= 2,
+        "expected auxiliary lemma + obsAux admitted into environment, got only {added} new constants"
+    );
+}

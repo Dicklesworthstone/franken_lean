@@ -4666,6 +4666,8 @@ impl Engine {
                     let observed = if is_example
                         && fln_elab::source::trace::contains_trace(parsed.syntax())
                     {
+                        let scope =
+                            native_scope(&scope, &engine, options, limits, native_capture.clone());
                         engine.check_observed_source_example(
                             parsed,
                             options,
@@ -5004,6 +5006,15 @@ impl Engine {
                         })
                     })
                 } else if fln_elab::source::trace::contains_trace(parsed.syntax()) {
+                    let capture = (presentation == EvaluationPresentation::Lean && isolate_stderr)
+                        .then(|| {
+                            source_execution::NativeCaptureBuffer::new(
+                                evaluation_output_bytes,
+                                false,
+                            )
+                        });
+                    native_capture = capture.clone();
+                    let scope = native_scope(&scope, &engine, options, limits, capture);
                     source_records::elaboration_outcome(
                         fln_elab::source::trace::elaborate_definition(
                             parsed.syntax(),
