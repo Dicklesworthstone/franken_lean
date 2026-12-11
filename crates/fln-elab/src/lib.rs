@@ -934,13 +934,22 @@ impl BoundedInfixIntrinsic {
         }
     }
 
-    /// Whether `atom` spells this operator: its own spelling, or the ASCII alternative
-    /// of a `unicode(" ≤ ", " <= ")` notation, which is the same syntax at the pin.
+    /// Whether `atom` spells this operator: its own spelling, or the ASCII alternative of a
+    /// `unicode(…)` notation, which is the same syntax at the pin (vendored
+    /// `Init/Notation.lean:375,404,405`: `unicode(" ≤ ", " <= ")`, `unicode(" ∧ ", " /\\ ")`,
+    /// `unicode(" ∨ ", " \\/ ")`). The pin's `unicodeSymbol` keeps the kind (`term_∧_`) and
+    /// records the spelling read as the atom.
     fn spelled_by(&self, atom: &Syntax) -> bool {
         let Syntax::Atom { val, .. } = atom else {
             return false;
         };
-        val == self.spelling() || (self.spelling() == "≤" && val == "<=")
+        let ascii = match self.spelling() {
+            "≤" => Some("<="),
+            "∧" => Some("/\\"),
+            "∨" => Some("\\/"),
+            _ => None,
+        };
+        val == self.spelling() || ascii == Some(val.as_str())
     }
 }
 
