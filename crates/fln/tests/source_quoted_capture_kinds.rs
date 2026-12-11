@@ -55,7 +55,8 @@ fn quotation_field_captures_do_not_fall_back_to_a_shadowed_namespace() {
         (
             "quotation binder",
             "notation \"fieldFn!\" => fun box : Box => box.val\ntheorem escaped : fieldFn! ({ val := 2 } : Box) = 1 := rfl\n",
-            "Unification",
+            // The pin's first error: "Not a definitional equality" (`validateDefEqAttr`).
+            "NotDefEq",
         ),
         (
             "notation parameter",

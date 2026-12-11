@@ -8571,6 +8571,8 @@ fn definition_elaboration(
         return Err(NatDefinitionElabError::AnonymousDeclarationName);
     };
     let anonymous_instance = is_instance && name.is_anonymous() && generated_name.is_none();
+    // An `example` arrives here as a `def` under its generated name (`example_in_context`).
+    let is_example = generated_name.is_some();
     if name.is_anonymous() && !anonymous_instance {
         return Err(NatDefinitionElabError::AnonymousDeclarationName);
     }
@@ -8884,6 +8886,15 @@ fn definition_elaboration(
             expect_atom(&parts[0], ":=", "definition assignment")?;
             (&parts[1], &parts[2], &parts[3])
         };
+    // The pin marks every declaration but an `example` whose value is exactly `:= rfl`
+    // `@[defeq]` (`elabMutualDef`, vendored `Lean/Elab/MutualDef.lean:1531`), and validating
+    // that attribute is how it reports such a declaration's false statement.
+    let rfl_value = !is_example
+        && !equations
+        && matches!(body, Syntax::Ident { val, .. } if *val == Name::from_components(["rfl"]))
+        && matches!(termination, Syntax::Node { args, .. }
+            if args.iter().all(|part| matches!(part, Syntax::Node { args, .. } if args.is_empty())))
+        && matches!(where_clause, Syntax::Node { args, .. } if args.is_empty());
     let termination = recursion::termination_hint(
         termination,
         !is_theorem && !is_instance && !is_abbrev && !is_opaque,
@@ -8960,6 +8971,20 @@ fn definition_elaboration(
     if let Some(recovery) = &mut context.guarded_instance {
         recovery.in_body = false;
     }
+    // A refused `:= rfl` value whose statement the kernel refutes is refused for that reason,
+    // the pin's `Not a definitional equality` (`validateDefEqAttr`). The query's own nonanswer
+    // leaves the body's refusal as it was; resource stops and faults never reach it.
+    let body_result = match body_result {
+        Err(problem) if rfl_value && instances::nonmatch(&problem) => {
+            Err(match context.rfl_value_refutation(expected.as_ref()) {
+                Ok(Some(verdict)) => {
+                    failure(SourceInferenceError::ConversionRefused(Box::new(verdict)))
+                }
+                Ok(None) | Err(_) => problem,
+            })
+        }
+        result => result,
+    };
     let mut term = match body_result {
         Err(problem)
             if matches!(

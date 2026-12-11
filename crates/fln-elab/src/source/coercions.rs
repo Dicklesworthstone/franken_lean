@@ -104,6 +104,49 @@ impl Context {
         }
     }
 
+    /// The pin's `validateDefEqAttr` (vendored `Lean/DefEqAttrib.lean:52-69`) for a refused
+    /// `:= rfl` value: the sides of its `Eq` statement compared with every definition unfoldable
+    /// (`isDefEqCareful`'s `.all`) and theorem bodies opaque. The kernel's `NotDefEq` rejection
+    /// of the sides, closed over the declaration's parameters, is the refusal the pin reports.
+    /// Any other answer is `None`, and so is a statement that is not an `Eq` after this `whnf`,
+    /// where the pin also looks through the statement's `∀`s and `.all` unfoldings
+    /// (`withEqLhsRhs`).
+    pub(in crate::source) fn rfl_value_refutation(
+        &mut self,
+        expected: Option<&Expr>,
+    ) -> Result<Option<Verdict>, NatDefinitionElabError> {
+        let Some(expected) = expected else {
+            return Ok(None);
+        };
+        let statement = self.instantiate(expected)?;
+        let statement = self.whnf(&statement)?;
+        let mut arguments = Vec::new();
+        let mut head = &statement;
+        while let ExprNode::App { f, a } = head.node() {
+            arguments.push(a.clone());
+            head = f;
+        }
+        let is_eq = matches!(head.node(), ExprNode::Const { name, .. }
+            if *name == Name::from_components(["Eq"]));
+        let [rhs, lhs, _] = arguments.as_slice() else {
+            return Ok(None);
+        };
+        if !is_eq {
+            return Ok(None);
+        }
+        Ok(
+            match self.kernel_conversion(lhs.clone(), rhs.clone(), true)? {
+                Conversion::Refuted(
+                    verdict @ Verdict::Rejected {
+                        class: fln_kernel::verdict::RejectClass::NotDefEq,
+                        ..
+                    },
+                ) => Some(verdict),
+                _ => None,
+            },
+        )
+    }
+
     /// Complete a closed conversion with the kernel's equality machinery under
     /// the same Default delta restrictions. Theorem bodies stay opaque too,
     /// matching Meta/GetUnfoldableConst.lean. This grants no declaration
@@ -121,8 +164,20 @@ impl Context {
 
     fn coercion_kernel_conversion(
         &mut self,
+        left: Expr,
+        right: Expr,
+    ) -> Result<Conversion, NatDefinitionElabError> {
+        self.kernel_conversion(left, right, false)
+    }
+
+    /// [`Self::coercion_kernel_conversion`] under a chosen delta policy: `unfold_all` unfolds
+    /// every definition, irreducible ones included, as the pin's `.all` transparency does.
+    /// Theorem bodies stay opaque under both (`Meta/GetUnfoldableConst.lean`).
+    pub(in crate::source) fn kernel_conversion(
+        &mut self,
         mut left: Expr,
         mut right: Expr,
+        unfold_all: bool,
     ) -> Result<Conversion, NatDefinitionElabError> {
         if left.has_expr_mvar()
             || left.has_level_mvar()
@@ -237,6 +292,7 @@ impl Context {
         let kernel = self
             .kernel
             .narrowed(self.kernel.steps.min(remaining), self.kernel.depth);
+        let none = std::collections::BTreeSet::new();
         let reducibility = crate::reducibility::table(&self.txn.env).map_err(|error| {
             failure(SourceInferenceError::Unification(Box::new(
                 UnificationError::Reducibility(error),
@@ -249,7 +305,11 @@ impl Context {
             &right,
             kernel,
             fln_kernel::DefEqUnfolding {
-                opaque_definitions: reducibility.opaque_definitions(),
+                opaque_definitions: if unfold_all {
+                    &none
+                } else {
+                    reducibility.opaque_definitions()
+                },
                 unfold_theorems: false,
             },
         );
