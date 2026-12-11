@@ -217,7 +217,7 @@ fn lake_env_native_lean_consumes_built_transitive_package_artifacts() {
         "Consumer.lean",
         concat!(
             "prelude\nimport App.Top\n",
-            "def consumer (A : Type) (a : A) : A := App.combine A a\n",
+            "noncomputable def consumer (A : Type) (a : A) : A := App.combine A a\n",
             "#check consumer\n#check Shared.identity\n",
         ),
     );
@@ -256,8 +256,10 @@ fn lake_env_native_lean_consumes_built_transitive_package_artifacts() {
         .output()
         .unwrap();
     assert_eq!(rejected.status.code(), Some(1), "{rejected:?}");
-    let diagnostic = String::from_utf8(rejected.stderr).unwrap();
-    assert!(diagnostic.contains("NotDefEq"), "{diagnostic}");
+    // Elaboration refusals are positioned diagnostics on stdout, as at the pin.
+    assert!(rejected.stderr.is_empty(), "{rejected:?}");
+    let diagnostic = String::from_utf8(rejected.stdout).unwrap();
+    assert!(diagnostic.contains("not_def_eq"), "{diagnostic}");
     for (path, bytes) in paths.iter().zip(previous) {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }

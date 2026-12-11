@@ -144,7 +144,7 @@ fn query_failure_emits_no_result_and_preserves_every_previous_product() {
         "left/code/lib/Feature/Left.lean",
         concat!(
             "prelude\nimport Shared\n",
-            "def Feature.left (A : Type) (a : A) : A := Shared.identity A a\n",
+            "noncomputable def Feature.left (A : Type) (a : A) : A := Shared.identity A a\n",
             "theorem Feature.extra (P : Prop) (h : P) : P := h\n",
         ),
     );

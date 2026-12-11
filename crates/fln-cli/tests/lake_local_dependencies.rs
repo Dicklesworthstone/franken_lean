@@ -531,7 +531,12 @@ fn explicit_dependency_paths_do_not_hide_symlinks_before_parent_components() {
     workspace.no_manifests();
 }
 
-const CHECKED_SHARED: &str = "prelude\ndef Shared.identity (A : Type) (a : A) : A := a\n";
+// These prelude-only logical fixtures import nothing, so no runtime bootstrap constant exists for
+// the compiler: at the pin a computable `def` over `(A : Type)` fails with "Unknown constant
+// `lcAny`", and so does the native lean door. Every definition in the chain is noncomputable,
+// since a computable one over a noncomputable one is refused too (`dependsOnNoncomputable`).
+const CHECKED_SHARED: &str =
+    "prelude\nnoncomputable def Shared.identity (A : Type) (a : A) : A := a\n";
 
 fn artifact_workspace() -> Workspace {
     let workspace = Workspace::new();
@@ -547,16 +552,16 @@ fn artifact_workspace() -> Workspace {
         "root/src/lib/App/Top.lean",
         concat!(
             "prelude\nimport Feature.Left\nimport Feature.Right\n",
-            "def App.combine (A : Type) (a : A) : A := Feature.left A (Feature.right A a)\n",
+            "noncomputable def App.combine (A : Type) (a : A) : A := Feature.left A (Feature.right A a)\n",
         ),
     );
     workspace.write(
         "left/code/lib/Feature/Left.lean",
-        "prelude\nimport Shared\ndef Feature.left (A : Type) (a : A) : A := Shared.identity A a\n",
+        "prelude\nimport Shared\nnoncomputable def Feature.left (A : Type) (a : A) : A := Shared.identity A a\n",
     );
     workspace.write(
         "right/Feature/Right.lean",
-        "prelude\nimport Shared\ndef Feature.right (A : Type) (a : A) : A := Shared.identity A a\n",
+        "prelude\nimport Shared\nnoncomputable def Feature.right (A : Type) (a : A) : A := Shared.identity A a\n",
     );
     workspace.write(
         "right/vendor/shared library/sources/lib/Shared.lean",
@@ -576,7 +581,7 @@ fn lake_lean_checks_transitive_sources_without_running_main_or_publishing() {
         "root/src/app/App/Main.lean",
         concat!(
             "prelude\nimport Feature.Left\nimport Feature.Right\n",
-            "def composed (A : Type) (a : A) : A := Feature.left A (Feature.right A a)\n",
+            "noncomputable def composed (A : Type) (a : A) : A := Feature.left A (Feature.right A a)\n",
             // `main` must pass Lean's ordinary IO type check, but checking
             // this file must not execute its observable action.
             "def main : IO Unit := IO.println \"lake-lean-main-must-not-run\"\n",
@@ -629,7 +634,7 @@ fn lake_lean_preserves_source_ownership_caller_paths_and_forwarded_limits() {
         "external samples/consumer λ.lean",
         concat!(
             "prelude\nimport App.Top\n",
-            "def externalConsumer (A : Type) (a : A) : A := App.combine A a\n",
+            "noncomputable def externalConsumer (A : Type) (a : A) : A := App.combine A a\n",
             "#check externalConsumer\n",
         ),
     );
@@ -806,18 +811,8 @@ fn lake_lean_command_output_matches_the_pin() {
     let native = artifact_workspace();
     let oracle = artifact_workspace();
     for workspace in [&native, &oracle] {
-        // The pin builds native Lean artifacts for imports. These deliberately
-        // prelude-only logical fixtures have no runtime bootstrap constants,
-        // so keep them noncomputable on both sides of the comparison.
-        for relative in [
-            "root/src/lib/App/Top.lean",
-            "left/code/lib/Feature/Left.lean",
-            "right/Feature/Right.lean",
-            "right/vendor/shared library/sources/lib/Shared.lean",
-        ] {
-            let source = std::fs::read_to_string(workspace.0.join(relative)).unwrap();
-            workspace.write(relative, source.replace("\ndef ", "\nnoncomputable def "));
-        }
+        // The pin builds native Lean artifacts for imports; the fixtures are noncomputable
+        // (`CHECKED_SHARED`), so it compiles nothing that needs a runtime bootstrap constant.
         workspace.write(
             "outside/Checks.lean",
             "prelude\nimport App.Top\n#check App.combine\n#check Shared.identity\n",
@@ -1785,14 +1780,18 @@ fn local_update_publishes_a_lock_for_checked_builds_and_preserves_it_on_refusal(
             "git = \"https://example.invalid/never-fetch.git\"",
         ),
     );
+    // A Git requirement is cloned (cd4ecbe94 wired `git`), as the pin's `lake update` does: on
+    // this never-resolving host the pin prints `right: cloning https://example.invalid/...` and
+    // `error: external command 'git' exited with code 128`, exit 1 (v4.32.0, 2026-12-10). The
+    // failed update leaves the manifest and every artifact as they were.
     let remote = workspace.run(&["--json", "update"], None);
-    assert_eq!(remote.status.code(), Some(5), "{remote:?}");
+    assert_eq!(remote.status.code(), Some(1), "{remote:?}");
     assert!(remote.stdout.is_empty(), "{remote:?}");
+    let error = std::str::from_utf8(&remote.stderr).unwrap();
+    assert!(error.contains("\"status\":\"error\""), "{error}");
     assert!(
-        std::str::from_utf8(&remote.stderr)
-            .unwrap()
-            .contains("\"status\":\"not_implemented\""),
-        "{remote:?}",
+        error.contains("https://example.invalid/never-fetch.git"),
+        "{error}"
     );
     unchanged();
 
@@ -1871,7 +1870,7 @@ fn mixed_configuration_workspace() -> Workspace {
     workspace.write("left/lakefile.lean", MIXED_LEFT);
     workspace.write(
         "root/src/lib/App/Top.lean",
-        "prelude\nimport Feature.Left\ndef App.combine (A : Type) (a : A) : A := Feature.left A a\n",
+        "prelude\nimport Feature.Left\nnoncomputable def App.combine (A : Type) (a : A) : A := Feature.left A a\n",
     );
     workspace
 }
@@ -2118,7 +2117,7 @@ const LOCKED_GIT_CONFIG: &str = concat!(
 
 const LOCKED_GIT_SOURCE: &str = concat!(
     "prelude\nimport Shared\n",
-    "def Remote.keep (A : Type) (a : A) : A := Shared.identity A a\n",
+    "noncomputable def Remote.keep (A : Type) (a : A) : A := Shared.identity A a\n",
 );
 
 fn locked_git_workspace() -> (Workspace, String) {
@@ -2126,7 +2125,7 @@ fn locked_git_workspace() -> (Workspace, String) {
     workspace.write("root/lakefile.toml", LOCKED_GIT_CONFIG);
     workspace.write(
         "root/App/Top.lean",
-        "prelude\nimport Remote.Base\ndef App.keep (A : Type) (a : A) : A := Remote.keep A a\n",
+        "prelude\nimport Remote.Base\nnoncomputable def App.keep (A : Type) (a : A) : A := Remote.keep A a\n",
     );
     workspace.write(
         "root/vendor/dep-name/lib/lakefile.toml",
