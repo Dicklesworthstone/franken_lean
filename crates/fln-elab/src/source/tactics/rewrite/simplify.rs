@@ -3528,12 +3528,12 @@ mod tests {
             (succ, false, false),
             // A parameter, alone or applied, is the pin's `.fvar` key and a sort its
             // `.other` key: no constant-rooted rule is retrieved there. A let-bound local
-            // may reduce to its value, so it is never filtered. A binder admits only a rule
-            // rooted at a binder.
+            // is keyed by its value, so `z := f x` admits the rule rooted at `f` and not the
+            // one rooted at the equation. A binder admits only a rule rooted at a binder.
             (local("x"), false, false),
             (Expr::app(local("g"), local("x")), false, false),
             (Expr::sort(Level::zero()), false, false),
-            (local("z"), true, true),
+            (local("z"), true, false),
             (binder, false, false),
             // A raw literal is a literal key: no constant-rooted rule matches it.
             (
