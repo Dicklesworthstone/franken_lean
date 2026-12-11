@@ -747,24 +747,24 @@ pub const ENTRY_ACCOUNTING_BYTES: u128 =
 
 /// Pin-extracted default-simp closure metrics (`cargo run -p fln-olean
 /// --example simp_journal_population -- LIB/lean Init Std Lean`, schema
-/// `fln-simp-journal-population/2`, pin `v4.32.0`
+/// `fln-simp-journal-population/3`, pin `v4.32.0`
 /// `8c9756b28d64dab099da31a4c09229a9e6a2ef35`).
 /// Re-checked against the live pinned `.olean` files by
 /// `fln::source_check::modules::imported::simp::tests::pinned_init_std_and_lean_populations_match_derived_journal_bounds_and_oversize_refuses_typed`.
 pub const PINNED_INIT_SIMP_MODULES: usize = 601;
 pub const PINNED_INIT_SIMP_EVENTS: u64 = 10_335;
 pub const PINNED_INIT_SIMP_RETAINED_EVENTS: u64 = 10_335;
-pub const PINNED_INIT_SIMP_MAX_PAYLOAD_BYTES: u128 = 868_468;
+pub const PINNED_INIT_SIMP_MAX_PAYLOAD_BYTES: u128 = 868_506;
 
 pub const PINNED_STD_SIMP_MODULES: usize = 965;
 pub const PINNED_STD_SIMP_EVENTS: u64 = 15_095;
 pub const PINNED_STD_SIMP_RETAINED_EVENTS: u64 = 15_095;
-pub const PINNED_STD_SIMP_MAX_PAYLOAD_BYTES: u128 = 1_488_071;
+pub const PINNED_STD_SIMP_MAX_PAYLOAD_BYTES: u128 = 1_488_109;
 
 pub const PINNED_LEAN_SIMP_MODULES: usize = 2_270;
 pub const PINNED_LEAN_SIMP_EVENTS: u64 = 20_548;
 pub const PINNED_LEAN_SIMP_RETAINED_EVENTS: u64 = 20_548;
-pub const PINNED_LEAN_SIMP_MAX_PAYLOAD_BYTES: u128 = 2_385_946;
+pub const PINNED_LEAN_SIMP_MAX_PAYLOAD_BYTES: u128 = 2_385_984;
 
 /// Exact aggregate journal charge (`retained_events * ENTRY_ACCOUNTING_BYTES + payload_bytes`).
 pub const fn accounted_journal_bytes(retained_events: u64, payload_bytes: u128) -> Option<u128> {

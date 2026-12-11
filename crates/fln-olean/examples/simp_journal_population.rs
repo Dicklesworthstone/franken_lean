@@ -11,6 +11,8 @@
 //! - `max_payload_bytes`: exact worst-case native journal payload bytes across
 //!   retained entries (`max(activated_payload, erase_payload)` in `fln-elab`'s
 //!   wire format), before adding `retained * size_of::<ExtensionEntry>()`.
+//!   Schema 3 counts pre-phase (`simp ↓`) proof rows, which import since
+//!   039b4eb31; schema 2 counted only their erase payload.
 //!
 //! Module-system companions are cumulative, so only the final private part counts.
 #![forbid(unsafe_code)]
@@ -127,16 +129,19 @@ fn entry_native_metrics(entry: &SimpEntry) -> Result<(u64, u128), String> {
     let max_bytes = match &entry.kind {
         SimpKind::Theorem(theorem) => {
             let erase_bytes = source_payload_bytes(&theorem.origin)?;
-            if theorem.post
-                && !theorem.origin_reverse
+            // Both phases import. A pre-phase (`simp ↓`) row is the post-phase row
+            // behind an 8-byte phase envelope (`fln-elab`'s `in_phase`).
+            if !theorem.origin_reverse
                 && !theorem.permutation
                 && let ExprNode::Const { name, .. } = theorem.proof.node()
             {
                 let origin_bytes = structural_name_bytes(&theorem.origin)?;
                 let proof_name_bytes = structural_name_bytes(name)?;
+                let phase_bytes = if theorem.post { 0 } else { 8 };
                 let proof_bytes = 14usize
                     .checked_add(origin_bytes)
                     .and_then(|n| n.checked_add(proof_name_bytes))
+                    .and_then(|n| n.checked_add(phase_bytes))
                     .ok_or("simp proof payload overflow")?;
                 if proof_bytes > MAX_ROW_BYTES {
                     return Err(format!("simp proof payload exceeds {MAX_ROW_BYTES} bytes"));
@@ -377,7 +382,7 @@ fn run(args: &[String]) -> Result<String, String> {
         }
         closures.push((root, seen.len(), totals));
     }
-    let mut output = format!("schema fln-simp-journal-population/2\npin {PIN_TAG} {PIN_COMMIT}\n");
+    let mut output = format!("schema fln-simp-journal-population/3\npin {PIN_TAG} {PIN_COMMIT}\n");
     for (name, population) in &modules {
         output.push_str(&format!(
             "module\t{}\t{}\t{}\t{}\n",
