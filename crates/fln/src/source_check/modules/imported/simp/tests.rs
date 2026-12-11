@@ -573,6 +573,9 @@ fn malformed_import_graphs_are_internal_errors_not_loops_or_panics() {
 /// The pinned Std import graph, every module treated as carrying simp
 /// entries: each memoized closure is exactly the walked one, and closing all
 /// 965 costs a small part of the default budget the former walk exceeded.
+/// That is `DecodeLimits::default()`'s object budget, which source imports used
+/// when this was written; source imports have since raised theirs (62edf14c1, for the
+/// pin's grind rows), and the former walk fits the raised budget.
 #[test]
 fn pinned_std_import_closures_fit_the_default_budget_and_match_a_walk() {
     let Some(lib) = pinned_lib() else {
@@ -607,6 +610,7 @@ fn pinned_std_import_closures_fit_the_default_budget_and_match_a_walk() {
         .map(|direct| direct.iter().map(|name| at[name]).collect())
         .collect();
     let budget = limits(1).metadata.max_objects;
+    let default = fln_olean::source_extensions::DecodeLimits::default().max_objects;
     let former: u64 = (0..names.len())
         .map(|module| walk(&parents, module).1)
         .sum();
@@ -617,7 +621,10 @@ fn pinned_std_import_closures_fit_the_default_budget_and_match_a_walk() {
     }
     let spent = budget - graph.work_left;
     eprintln!("Std closures: {spent} work units; the former walk charged {former}");
-    assert!(former > budget, "the former walk alone exceeded the budget");
+    assert!(
+        former > default,
+        "the former walk alone exceeded the default budget"
+    );
     // Each module is opened once (one unit and one per import edge), closed
     // once (a word per parent and its own) and copied once to its caller:
     // linear in modules and edges (102,378 units at the pin, 4,149 edges).
@@ -625,7 +632,7 @@ fn pinned_std_import_closures_fit_the_default_budget_and_match_a_walk() {
     let words = names.len().div_ceil(64) as u64;
     let edges: u64 = parents.iter().map(|direct| direct.len() as u64).sum();
     assert_eq!(spent, modules * (1 + 2 * words) + edges * (1 + words));
-    assert!(spent < budget / 8, "{spent} of {budget}");
+    assert!(spent < default / 8, "{spent} of {default}");
 }
 
 #[test]
