@@ -78,6 +78,47 @@ fn compiled_structure_interfaces_preserve_named_parents_literals_and_updates() {
 }
 
 #[test]
+fn nested_field_assignments_survive_physical_structure_imports() {
+    let built = compiled(&[(
+        "Main",
+        "prelude\n\
+         inductive Token where | left | right\n\
+         structure Pair where\n  first : Token\n  second : Token\n\
+         structure Parent where\n  pair : Pair\n\
+         structure Envelope extends parent : Parent where\n  tag : Token\n\
+         structure Left extends Parent where\n  left : Token\n\
+         structure Right extends Parent where\n  right : Token\n\
+         structure Diamond extends Left, Right where\n  tag : Token\n",
+    )]);
+    let physical = imported(&built);
+    let source = "def before : Envelope := { parent.pair.first := Token.left, pair.second := Token.right, tag := Token.left }\n\
+        def after : Envelope := { before with parent.pair.first := Token.right }\n\
+        theorem changed (P : Token -> Prop) (h : P Token.right) : P after.pair.first := h\n\
+        theorem kept (P : Token -> Prop) (h : P Token.right) : P after.pair.second := h\n\
+        theorem keptTag (P : Token -> Prop) (h : P Token.left) : P after.tag := h\n\
+        def diamond : Diamond := { toRight.pair.first := Token.left, toLeft.pair.second := Token.right, left := Token.left, right := Token.right, tag := Token.left }\n\
+        def changedDiamond : Diamond := { diamond with toRight.pair.first := Token.right }\n\
+        theorem copiedParent (P : Token -> Prop) (h : P Token.right) : P changedDiamond.toRight.pair.first := h\n\
+        theorem sharedAncestor (P : Token -> Prop) (h : P Token.right) : P changedDiamond.toLeft.pair.second := h\n";
+    for engine in [&built.checked.checked.engine, &physical.engine] {
+        engine
+            .check_source_files(&[source.as_bytes()], &KVMap::new(), limits().source)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let root = engine.logical_root(&KVMap::new());
+        let duplicate = "def bad : Envelope := { parent.pair.first := Token.left, pair.first := Token.right, pair.second := Token.right, tag := Token.left }";
+        assert!(
+            engine
+                .check_source_files(&[duplicate.as_bytes()], &KVMap::new(), limits().source)
+                .is_err()
+        );
+        assert_eq!(engine.logical_root(&KVMap::new()), root);
+    }
+    aliases::reference_import(&built, &format!("prelude\nimport Main\n{source}"), true);
+}
+
+#[test]
 fn the_pin_constructs_and_updates_records_from_native_structure_metadata() {
     let built = built_records();
     aliases::reference_import(

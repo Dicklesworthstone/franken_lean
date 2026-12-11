@@ -29,12 +29,14 @@ pub enum RecordTermError {
     },
     /// `e.i` on a type that is not a one-constructor inductive.
     ProjectionNotStructure,
+    /// A numeric projection would extract data from a proof.
+    ProjectionNonPropFromProp,
 }
 impl std::fmt::Display for RecordTermError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ExpectedRecordType => f.write_str(
-                "record construction requires a known nonrecursive single-constructor type",
+                "record construction requires a known structure type",
             ),
             Self::UnknownField(name) => {
                 write!(f, "unknown record field {}", name.to_display_string())
@@ -50,6 +52,9 @@ impl std::fmt::Display for RecordTermError {
                 f,
                 "Invalid projection: Index `{index}` is invalid for this structure; it must be between 1 and {fields}"
             ),
+            Self::ProjectionNonPropFromProp => f.write_str(
+                "Invalid projection: Cannot project a value of non-propositional type from a proof",
+            ),
             Self::ProjectionNotStructure => f.write_str(
                 "Invalid projection: Projections extract constructor fields for one-constructor inductive types.",
             ),
@@ -64,7 +69,16 @@ pub(super) struct RecordParts<'a> {
     fields: Vec<(Name, &'a Syntax)>,
     pub(super) annotation: Option<&'a Syntax>,
     pub(super) sources: Vec<&'a Syntax>,
+    ellipsis: bool,
 }
+
+/// Keep nested assignments as paths until their expected record type is known.
+/// A group owns only its remaining paths, not a recursive syntax/tree value.
+enum RecordField<'a> {
+    Value(&'a Syntax),
+    Nested(Vec<(Name, &'a Syntax)>),
+}
+
 pub(super) struct RecordBuild<'a> {
     // Parent subobjects use heap continuations, never recursive elaboration.
     frames: Vec<RecordFrame<'a>>,
@@ -82,13 +96,14 @@ impl RecordBuild<'_> {
 struct RecordFrame<'a> {
     parents: HashMap<Name, Vec<Name>>,
     return_codomain: Option<Expr>,
-    fields: HashMap<Name, &'a Syntax>,
+    fields: HashMap<Name, RecordField<'a>>,
     constructor: Typed,
     remaining: u32,
     expected: Expr,
     sources: Vec<Typed>,
     source_bindings: Vec<LocalDecl>,
     saved_lctx: LocalContext,
+    ellipsis: bool,
     defaults: Vec<Option<Name>>,
     levels: Vec<Level>,
     auto_parameters: Vec<optional::AutoParameter>,
@@ -106,6 +121,12 @@ pub(super) enum RecordStep<'a> {
     },
     Copy {
         value: Typed,
+        target: RecordTarget,
+    },
+    Nested {
+        parts: RecordParts<'a>,
+        domain: Expr,
+        sources: Vec<Typed>,
         target: RecordTarget,
     },
     Complete(Typed),
@@ -1023,6 +1044,33 @@ impl Context {
         Ok(None)
     }
 
+    /// A quoted section variable can carry a structural field suffix. Resolve
+    /// that path from the captured FVar, never through a same-spelled namespace
+    /// or a binder introduced where the quotation is expanded.
+    pub(super) fn captured_section_reference(
+        &mut self,
+        syntax: &Syntax,
+        expected: Option<&Expr>,
+    ) -> Result<Option<Typed>, NatDefinitionElabError> {
+        let Some((_, local, fields)) = self.captured_section_local(syntax)? else {
+            return Ok(None);
+        };
+        let receiver = Typed {
+            value: self
+                .matrix_aliases
+                .get(&local.id)
+                .cloned()
+                .unwrap_or_else(|| Expr::fvar(local.id.clone())),
+            type_: local.type_,
+        };
+        if fields.is_empty() {
+            return Ok(Some(receiver));
+        }
+        let path = Name::from_components(fields.iter().map(String::as_str));
+        let field = self.resolve_field_path(receiver, &path, false, Some(syntax), false)?;
+        Ok(Some(self.field_value(field, expected)?))
+    }
+
     /// Splitting is reserved for identifiers that did not resolve as a whole.
     /// This preserves exact constants, local shadowing and escaped components.
     #[cfg(test)]
@@ -1144,8 +1192,7 @@ impl Context {
         if let LeafView::Num(index) = path.leaf_view()
             && path.parent().is_anonymous()
         {
-            let field = self.indexed_field(receiver.clone(), index)?;
-            return self.resolve_field(receiver, &field, has_arguments, None, None);
+            return self.indexed_field(receiver, index, has_arguments);
         }
         let parts = scope::components(path).map_err(|_| failure(SourceInferenceError::Scope))?;
         let spans = super::deprecated::field_spans(at, path);
@@ -1479,39 +1526,66 @@ impl Context {
         self.finish_named_application(state)
     }
 
-    /// Apply admitted generated projections to the actual receiver. In
-    /// particular, an instance-implicit class receiver must not be replaced by
-    /// a dictionary selected from the surrounding context.
-    /// `e.i` (`fieldIdx`): the name of the `i`-th field, from one, of the structure
-    /// `e`'s type (`LValResolution.projIdx`, `Lean/Elab/App.lean`).
+    /// Numeric projection uses a registered getter for a structure and a kernel
+    /// projection for any other single-constructor family (Lean.Elab.App.resolveLValAux).
     fn indexed_field(
         &mut self,
         receiver: Typed,
         index: u64,
-    ) -> Result<Name, NatDefinitionElabError> {
+        has_arguments: bool,
+    ) -> Result<FieldResolution, NatDefinitionElabError> {
         let receiver = self.insert_implicits(receiver, ImplicitInsertion::FieldReceiver)?;
         let target = self.whnf(&receiver.type_)?;
-        let mut head = &target;
-        while let ExprNode::App { f, .. } = head.node() {
-            self.tick()?;
-            head = f;
-        }
-        let ExprNode::Const { name, .. } = head.node() else {
+        let Some(name) = self.receiver_const_head(&target)? else {
             return Err(error(RecordTermError::ProjectionNotStructure));
         };
-        let mut remaining = RecordBudget::default().max_nodes;
-        let fields = direct_fields(&self.txn.env, name, &mut remaining)
-            .map_err(|_| error(RecordTermError::ProjectionNotStructure))?;
-        let position = usize::try_from(index)
-            .ok()
-            .and_then(|index| index.checked_sub(1))
-            .and_then(|index| fields.get(index));
-        position.map(|(label, _)| label.clone()).ok_or_else(|| {
-            error(RecordTermError::ProjectionIndex {
-                index,
-                fields: fields.len(),
-            })
-        })
+        let Some(ConstantInfo::Induct(family)) = self.txn.env.find(&name) else {
+            return Err(error(RecordTermError::ProjectionNotStructure));
+        };
+        let [constructor] = family.ctors.as_slice() else {
+            return Err(error(RecordTermError::ProjectionNotStructure));
+        };
+        let Some(ConstantInfo::Ctor(ctor)) = self.txn.env.find(constructor) else {
+            return Err(error(RecordTermError::ProjectionNotStructure));
+        };
+        let position = index
+            .checked_sub(1)
+            .filter(|position| *position < u64::from(ctor.num_fields))
+            .ok_or_else(|| {
+                error(RecordTermError::ProjectionIndex {
+                    index,
+                    fields: ctor.num_fields as usize,
+                })
+            })?;
+        let structures = ImportedStructures::read(&self.txn.env)
+            .map_err(|problem| failure(SourceInferenceError::Record(problem)))?;
+        if let Some(structure) = structures.get(&name) {
+            let field = structure
+                .fields
+                .get(position as usize)
+                .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+            return self.resolve_field(receiver, &field.name, has_arguments, None, None);
+        }
+        let type_ = self
+            .projection_type(&name, position, &receiver.value, &target)?
+            .ok_or_else(|| error(RecordTermError::ProjectionNotStructure))?;
+        // The pin checks this before exposing a projection to tactics or #check
+        // (Lean.Elab.App.mkProjAndCheck), even if no declaration will be admitted.
+        if self.projection_type_is_prop(&target)? && !self.projection_type_is_prop(&type_)? {
+            return Err(error(RecordTermError::ProjectionNonPropFromProp));
+        }
+        Ok(FieldResolution::Value(Typed {
+            value: Expr::proj(name, position, receiver.value),
+            type_,
+        }))
+    }
+
+    fn projection_type_is_prop(&mut self, type_: &Expr) -> Result<bool, NatDefinitionElabError> {
+        let sort = self
+            .known_type(type_)?
+            .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+        let sort = self.whnf(&sort)?;
+        Ok(matches!(sort.node(), ExprNode::Sort { level } if level.normalize_fixpoint().is_zero()))
     }
 
     pub(super) fn record_field(
@@ -1640,19 +1714,19 @@ impl Context {
         }
         let structures = ImportedStructures::read(&self.txn.env)
             .map_err(|problem| failure(SourceInferenceError::Record(problem)))?;
-        let projection_name = if let Some(structure) = structures.get(name) {
-            let mut projection = None;
-            for entry in &structure.fields {
-                self.tick()?;
-                if &entry.name == field {
-                    projection = Some(entry.projection.clone());
-                    break;
-                }
+        let structure = structures
+            .get(name)
+            .ok_or_else(|| error(RecordTermError::UnknownField(field.clone())))?;
+        let mut projection = None;
+        for entry in &structure.fields {
+            self.tick()?;
+            if &entry.name == field {
+                projection = Some(entry.projection.clone());
+                break;
             }
-            projection.ok_or_else(|| error(RecordTermError::UnknownField(field.clone())))?
-        } else {
-            name.append_core(field)
-        };
+        }
+        let projection_name =
+            projection.ok_or_else(|| error(RecordTermError::UnknownField(field.clone())))?;
         if check_access {
             self.require_private_member_access(&projection_name)?;
         }
@@ -1725,7 +1799,14 @@ impl Context {
             1,
             "record ellipsis",
         )?;
-        expect_empty_null(&ellipsis[0], "unsupported record ellipsis")?;
+        let ellipsis = match expect_null_args(&ellipsis[0], "optional record ellipsis")? {
+            [] => false,
+            [token] => {
+                expect_atom(token, "..", "record ellipsis")?;
+                true
+            }
+            _ => return Err(failure(SourceInferenceError::Scope)),
+        };
         let annotation = match expect_null_args(&parts[4], "record type annotation")? {
             [] => None,
             [colon, type_] => {
@@ -1767,15 +1848,47 @@ impl Context {
                 2,
                 "field label",
             )?;
-            expect_empty_null(&label[1], "unsupported nested field path")?;
             let Syntax::Ident { val: name, .. } = &label[0] else {
                 return Err(failure(SourceInferenceError::Scope));
             };
+            // Syntax.identComponents erases hygiene before splitting names at
+            // the pin. Structural components preserve an escaped `«a.b»` as
+            // one field, while `a.b` remains a two-field path.
+            let mut name = name.erase_macro_scopes();
+            let suffixes = expect_null_args(&label[1], "record field path")?;
+            for suffix in suffixes {
+                self.tick()?;
+                let suffix = expect_node(
+                    suffix,
+                    &Name::from_components(["group"]),
+                    2,
+                    "record field path component",
+                )?;
+                expect_atom(&suffix[0], ".", "record field path separator")?;
+                let Syntax::Ident { val, .. } = &suffix[1] else {
+                    return Err(NatDefinitionElabError::UnexpectedSyntax {
+                        expected: "a named record field path component",
+                    });
+                };
+                let component = val.erase_macro_scopes();
+                if component.is_anonymous() {
+                    return Err(failure(SourceInferenceError::Scope));
+                }
+                name = name.append_core(&component);
+            }
+            if name.is_anonymous() {
+                return Err(failure(SourceInferenceError::Scope));
+            }
             if !names.insert(name.clone()) {
-                return Err(error(RecordTermError::DuplicateField(name.clone())));
+                return Err(error(RecordTermError::DuplicateField(name)));
             }
             let value = match expect_null_args(&field[1], "field value")? {
-                [] => &label[0],
+                [] if suffixes.is_empty() => &label[0],
+                [] => {
+                    return Err(NatDefinitionElabError::UnexpectedSyntax {
+                        expected: "an identifier for a record field abbreviation",
+                    });
+                }
                 [binders, annotation, value] => {
                     expect_empty_null(binders, "unsupported field method binders")?;
                     expect_empty_null(annotation, "unsupported field value annotation")?;
@@ -1791,12 +1904,161 @@ impl Context {
                 }
                 _ => return Err(failure(SourceInferenceError::Scope)),
             };
-            fields.push((name.clone(), value));
+            fields.push((name, value));
         }
         Ok(RecordParts {
             fields,
             annotation,
             sources,
+            ellipsis,
+        })
+    }
+
+    /// Normalize parent projections before grouping the first field. The pin's
+    /// `normalizeField` consumes `toParent.x` as the inherited `x`, validating
+    /// it in that parent's structure rather than in an unrelated sibling.
+    fn record_field_path(
+        &mut self,
+        record: &Name,
+        parents: &RecordParents,
+        structures: &ImportedStructures,
+        path: &Name,
+    ) -> Result<(Name, Name), NatDefinitionElabError> {
+        if path.parent().is_anonymous() {
+            return Ok((path.clone(), Name::anonymous()));
+        }
+        let mut parts = Vec::new();
+        let mut cursor = path.clone();
+        while !cursor.is_anonymous() {
+            self.tick()?;
+            if parts.len() >= RecordBudget::default().max_binders {
+                return Err(failure(SourceInferenceError::ResourceLimit));
+            }
+            let LeafView::Str(component) = cursor.leaf_view() else {
+                return Err(NatDefinitionElabError::UnexpectedSyntax {
+                    expected: "a named record field path component",
+                });
+            };
+            parts.push(Name::str(Name::anonymous(), component));
+            cursor = cursor.parent();
+        }
+        let mut owner = record.clone();
+        let mut first = parts
+            .pop()
+            .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+        loop {
+            self.tick()?;
+            // The pin searches the declared parent DAG before physical fields.
+            // A copied parent in a diamond has a projection but no constructor
+            // field, so RecordParents alone cannot recognize `toRight.x`.
+            let mut ancestors = vec![owner.clone()];
+            let mut visited = HashSet::new();
+            let mut projected_parent = None;
+            while let Some(ancestor) = ancestors.pop() {
+                self.tick()?;
+                if !visited.insert(ancestor.clone()) {
+                    continue;
+                }
+                let Some(structure) = structures.get(&ancestor) else {
+                    continue;
+                };
+                for parent in &structure.parents {
+                    self.tick()?;
+                    if let LeafView::Str(component) = parent.projection.leaf_view()
+                        && Name::str(Name::anonymous(), component) == first
+                    {
+                        projected_parent = Some(parent.name.clone());
+                        break;
+                    }
+                }
+                if projected_parent.is_some() {
+                    break;
+                }
+                ancestors.extend(
+                    structure
+                        .parents
+                        .iter()
+                        .rev()
+                        .map(|parent| parent.name.clone()),
+                );
+            }
+            if !parts.is_empty()
+                && let Some(parent) = projected_parent
+            {
+                owner = parent;
+                first = parts.pop().expect("a nonterminal parent projection");
+                continue;
+            }
+            let visible = parents
+                .fields(&self.txn.env, &owner, RecordBudget::default())
+                .map_err(|problem| failure(SourceInferenceError::Record(problem)))?;
+            let mut selected = None;
+            for field in visible {
+                self.tick()?;
+                if field.name == first {
+                    selected = Some(field);
+                    break;
+                }
+            }
+            let selected =
+                selected.ok_or_else(|| error(RecordTermError::UnknownField(first.clone())))?;
+            let (declaring, index) = selected
+                .path
+                .last()
+                .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+            let parent = parents
+                .parents(declaring)
+                .iter()
+                .find(|parent| parent.field == *index);
+            if !parts.is_empty()
+                && let Some(parent) = parent
+            {
+                owner = parent.parent.clone();
+                first = parts.pop().expect("a nonterminal parent projection");
+                continue;
+            }
+            let mut rest = Name::anonymous();
+            while let Some(component) = parts.pop() {
+                self.tick()?;
+                rest = rest.append_core(&component);
+            }
+            return Ok((first, rest));
+        }
+    }
+
+    /// Sources are already strict, checked local bindings. Project every
+    /// compatible source in its written order, as StructInst.addSourceFields
+    /// and processField do, so different nested leaves can use different sources.
+    fn nested_record_field<'a>(
+        &mut self,
+        fields: Vec<(Name, &'a Syntax)>,
+        name: &Name,
+        domain: Expr,
+        sources: &[Typed],
+        ellipsis: bool,
+        target: RecordTarget,
+    ) -> Result<RecordStep<'a>, NatDefinitionElabError> {
+        let mut projected = Vec::new();
+        for source in sources {
+            self.tick()?;
+            match self.record_field_from_record(source.clone(), name) {
+                Ok(value) => projected.push(value),
+                Err(NatDefinitionElabError::Inference(SourceInferenceError::RecordTerm(
+                    RecordTermError::UnknownField(_),
+                ))) => {}
+                Err(problem) => return Err(problem),
+            }
+        }
+        Ok(RecordStep::Nested {
+            parts: RecordParts {
+                fields,
+                annotation: None,
+                sources: Vec::new(),
+                ellipsis,
+            },
+            domain,
+            sources: projected,
+            target,
         })
     }
 
@@ -1806,10 +2068,12 @@ impl Context {
         expected: Option<Expr>,
         sources: Vec<Typed>,
     ) -> Result<RecordBuild<'a>, NatDefinitionElabError> {
-        let empty_braces =
-            parts.fields.is_empty() && parts.sources.is_empty() && parts.annotation.is_none();
-        let frame = self.start_record_frame(parts, expected, sources)?;
-        if let Some(layout) = self.imported_record_layout(&frame)? {
+        let empty_braces = parts.fields.is_empty()
+            && parts.sources.is_empty()
+            && parts.annotation.is_none()
+            && !parts.ellipsis;
+        let (frame, structures) = self.start_record_frame(parts, expected, sources)?;
+        if let Some(layout) = self.imported_record_layout(&frame, structures)? {
             return Ok(RecordBuild {
                 frames: Vec::new(),
                 imported: Some(self.start_imported_record(frame, layout)?),
@@ -1857,7 +2121,7 @@ impl Context {
         parts: RecordParts<'a>,
         expected: Option<Expr>,
         sources: Vec<Typed>,
-    ) -> Result<RecordFrame<'a>, NatDefinitionElabError> {
+    ) -> Result<(RecordFrame<'a>, ImportedStructures), NatDefinitionElabError> {
         self.flush(false)?;
         let expected = self.record_expected_type(expected, &sources)?;
         let target = self.whnf(&expected)?;
@@ -1872,6 +2136,11 @@ impl Context {
         let ExprNode::Const { name, levels } = head.node() else {
             return Err(error(RecordTermError::ExpectedRecordType));
         };
+        let structures = ImportedStructures::read(&self.txn.env)
+            .map_err(|e| failure(SourceInferenceError::Record(e)))?;
+        if structures.get(name).is_none() {
+            return Err(error(RecordTermError::ExpectedRecordType));
+        }
         let Some(ConstantInfo::Induct(family)) = self.txn.env.find(name).cloned() else {
             return Err(error(RecordTermError::ExpectedRecordType));
         };
@@ -1944,18 +2213,43 @@ impl Context {
                     )));
                 }
             }
-            // Supplying both a parent object and one of its flattened fields is
-            // ambiguous in this profile, never an excuse to discard a value.
-            if parts.fields.iter().any(|(field, _)| field == label)
-                && parts.fields.iter().any(|(field, _)| labels.contains(field))
-            {
-                return Err(error(RecordTermError::DuplicateField(label.clone())));
-            }
             parents.insert(label.clone(), labels);
         }
-        for (label, _) in &parts.fields {
-            if !known.contains(label) {
-                return Err(error(RecordTermError::UnknownField(label.clone())));
+        let mut fields = HashMap::new();
+        for (path, syntax) in parts.fields {
+            let (label, rest) = self.record_field_path(name, &inherited, &structures, &path)?;
+            if !known.contains(&label) {
+                return Err(error(RecordTermError::UnknownField(label)));
+            }
+            match fields.entry(label.clone()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(if rest.is_anonymous() {
+                        RecordField::Value(syntax)
+                    } else {
+                        RecordField::Nested(vec![(rest, syntax)])
+                    });
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    // Whole-field and nested assignments conflict in either
+                    // order. Nested siblings merge in source order and are
+                    // validated again against their own expected record type.
+                    if let RecordField::Nested(nested) = entry.get_mut()
+                        && !rest.is_anonymous()
+                    {
+                        nested.push((rest, syntax));
+                    } else {
+                        return Err(error(RecordTermError::DuplicateField(label)));
+                    }
+                }
+            }
+        }
+        for (parent, labels) in &parents {
+            self.tick()?;
+            // Supplying a whole parent and any of its flattened fields is a
+            // duplicate even when that field came from a nested path.
+            if fields.contains_key(parent) && labels.iter().any(|label| fields.contains_key(label))
+            {
+                return Err(error(RecordTermError::DuplicateField(parent.clone())));
             }
         }
         let registry = crate::records::defaults::RecordDefaults::read(&self.txn.env)
@@ -1984,7 +2278,8 @@ impl Context {
             let ExprNode::Const { name, levels } = head.node() else {
                 return Err(error(RecordTermError::ExpectedRecordType));
             };
-            if !matches!(self.txn.env.find(name), Some(ConstantInfo::Induct(family))
+            if structures.get(name).is_none()
+                || !matches!(self.txn.env.find(name), Some(ConstantInfo::Induct(family))
                 if !family.is_unsafe && !family.is_rec && family.num_indices == 0
                 && family.ctors.len() == 1 && params == family.num_params
                 && levels.len() == family.base.level_params.len())
@@ -2010,20 +2305,24 @@ impl Context {
                 type_: source.type_,
             });
         }
-        Ok(RecordFrame {
-            parents,
-            return_codomain: None,
-            fields: parts.fields.into_iter().collect(),
-            constructor,
-            remaining: ctor.num_fields,
-            expected,
-            sources: bound_sources,
-            source_bindings,
-            saved_lctx,
-            defaults,
-            levels,
-            auto_parameters: Vec::new(),
-        })
+        Ok((
+            RecordFrame {
+                parents,
+                return_codomain: None,
+                fields,
+                constructor,
+                remaining: ctor.num_fields,
+                expected,
+                sources: bound_sources,
+                source_bindings,
+                saved_lctx,
+                defaults,
+                levels,
+                ellipsis: parts.ellipsis,
+                auto_parameters: Vec::new(),
+            },
+            structures,
+        ))
     }
 
     /// An unresolved expected type does not hide the update source's structure.
@@ -2202,19 +2501,29 @@ impl Context {
             let mut fields = Vec::new();
             for label in labels {
                 self.tick()?;
-                if let Some(syntax) = frame.fields.remove(&label) {
-                    fields.push((label, syntax));
+                if let Some(field) = frame.fields.remove(&label) {
+                    match field {
+                        RecordField::Value(syntax) => fields.push((label, syntax)),
+                        RecordField::Nested(nested) => {
+                            for (path, syntax) in nested {
+                                self.tick()?;
+                                fields.push((label.append_core(&path), syntax));
+                            }
+                        }
+                    }
                 }
             }
             let sources = frame.sources.clone();
+            let ellipsis = frame.ellipsis;
             if state.frames.len() >= RecordBudget::default().max_binders {
                 return Err(failure(SourceInferenceError::ResourceLimit));
             }
-            let mut child = self.start_record_frame(
+            let (mut child, _) = self.start_record_frame(
                 RecordParts {
                     fields,
                     annotation: None,
                     sources: Vec::new(),
+                    ellipsis,
                 },
                 Some(domain),
                 sources,
@@ -2274,7 +2583,7 @@ impl Context {
         else {
             return Err(failure(SourceInferenceError::Scope));
         };
-        let Some(syntax) = state.fields.remove(binder_name) else {
+        let Some(field) = state.fields.remove(binder_name) else {
             // Source order is semantic: the first source providing a field wins.
             // Copied fields remain real constructor arguments; K1 checks any
             // dependency invalidated by a preceding explicit replacement.
@@ -2369,13 +2678,39 @@ impl Context {
                     target: RecordTarget::Constructor(body.clone()),
                 });
             }
+            // Parent fields are rebuilt from their leaves by the outer frame.
+            if state.ellipsis && !state.parents.contains_key(binder_name) {
+                let domain = self.projection_domain(binder_type.clone())?;
+                let value = if *binder_info == BinderInfo::InstImplicit {
+                    self.instance_hole(domain.clone())?
+                } else {
+                    self.hole(domain.clone())?
+                };
+                return Ok(RecordStep::Copy {
+                    value: Typed {
+                        value,
+                        type_: domain,
+                    },
+                    target: RecordTarget::Constructor(body.clone()),
+                });
+            }
             return Err(error(RecordTermError::MissingField(binder_name.clone())));
         };
-        Ok(RecordStep::Field {
-            syntax,
-            domain: binder_type.clone(),
-            target: RecordTarget::Constructor(body.clone()),
-        })
+        match field {
+            RecordField::Value(syntax) => Ok(RecordStep::Field {
+                syntax,
+                domain: binder_type.clone(),
+                target: RecordTarget::Constructor(body.clone()),
+            }),
+            RecordField::Nested(fields) => self.nested_record_field(
+                fields,
+                binder_name,
+                binder_type.clone(),
+                &state.sources,
+                state.ellipsis,
+                RecordTarget::Constructor(body.clone()),
+            ),
+        }
     }
 
     pub(super) fn accept_record_field(

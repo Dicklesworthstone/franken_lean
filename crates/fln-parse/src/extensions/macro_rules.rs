@@ -5,8 +5,7 @@ use super::*;
 pub(super) fn declare(
     file: &mut FileGrammar,
     args: &[Syntax],
-    is_pure: &dyn Fn(&Name) -> bool,
-    is_throw_unsupported: &dyn Fn(&Name) -> bool,
+    builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
 ) -> Result<(), &'static str> {
     let [_, _, attr_kind, _, opt_kind, alternatives] = args else {
         return Ok(());
@@ -32,7 +31,7 @@ pub(super) fn declare(
             let mut namespace = file.top().namespace.clone();
             loop {
                 let candidate = namespace.append_core(&name);
-                let registered = atoms::is_kind(&candidate) || file.runtime_macro_kinds.contains(&candidate) || file.imported.iter().chain(&file.native_imported)
+                let registered = atoms::is_kind(&candidate) || file.artifact_macro_keys.contains_key(&candidate) || file.runtime_macro_kinds.contains(&candidate) || file.imported.iter().chain(&file.native_imported)
                 .chain(&file.declared).chain(file.scoped.values().flatten())
                 .chain(file.native_scoped.values().flatten())
                 .any(|decl| matches!(&decl.descr, Descr::Node { kind, .. } if *kind == candidate));
@@ -87,20 +86,19 @@ pub(super) fn declare(
             continue;
         }
         let translated = quotation::variables(&children).and_then(|variables| {
-            macro_body::rule(rhs, &variables, &children, is_pure, is_throw_unsupported).and_then(
-                |rhs| {
-                    quotation::capture_kinds::pattern(&rhs, &variables, &children)?;
-                    Ok(NotationRule {
-                        variables,
-                        rhs,
-                        prechecked: false,
-                        pattern: Some(Syntax::node(kind.clone(), children)),
-                        source: None,
-                        starts_registration: false,
-                        fallbacks: Vec::new(),
-                    })
-                },
-            )
+            macro_body::rule(rhs, &variables, &children, builtin).and_then(|body| {
+                quotation::capture_kinds::pattern(&body.template, &variables, &children)?;
+                Ok(NotationRule {
+                    variables,
+                    rhs: body.template,
+                    throws_unsupported: body.throws_unsupported,
+                    prechecked: false,
+                    pattern: Some(Syntax::node(kind.clone(), children)),
+                    source: None,
+                    starts_registration: false,
+                    fallbacks: Vec::new(),
+                })
+            })
         });
         match translated {
             Ok(rule) => groups.entry(kind).or_default().push(rule),
@@ -382,10 +380,12 @@ mod tests {
                 crate::parse_source_command(source.as_bytes())
             })
             .unwrap();
-            file.try_declare_with_macro_env(
+            file.try_declare_with_macro_builtins(
                 parsed.syntax(),
-                &|_| false,
-                &|name| *name == Name::from_components(["Lean", "Macro", "throwUnsupported"]),
+                &|name| {
+                    (*name == Name::from_components(["Lean", "Macro", "throwUnsupported"]))
+                        .then_some(MacroBuiltin::ThrowUnsupported)
+                },
                 &|_| false,
             )
             .map(|_| ())
@@ -419,7 +419,8 @@ mod tests {
             "{expanded_three:?}"
         );
 
-        // Module export/import preserves throwUnsupported and rejects nested sentinel smuggling.
+        // Module export/import preserves throwUnsupported and rejects a forged
+        // unsupported clause that also carries a non-Missing syntax template.
         let exported = file.export_native().unwrap();
         let mut consumer = self::file();
         consumer.import_native(&exported).unwrap();
@@ -427,10 +428,8 @@ mod tests {
         let mut forged = exported.clone();
         let key = Name::from_components(["num"]);
         let rule = Arc::make_mut(forged.rules.get_mut(&key).unwrap());
-        rule.rhs = Syntax::node(
-            Name::from_components(["wrapper"]),
-            vec![macro_body::throw_unsupported_syntax()],
-        );
+        rule.throws_unsupported = true;
+        rule.rhs = Syntax::node(Name::from_components(["wrapper"]), Vec::new());
         let mut rejected_consumer = self::file();
         assert!(rejected_consumer.import_native(&forged).is_err());
     }

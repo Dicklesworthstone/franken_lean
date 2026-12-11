@@ -534,9 +534,11 @@ fn an_unfinished_reduction_is_a_nonanswer_and_can_be_retried() {
     budget.inference.whnf.max_steps = 0;
     budget.inference.whnf.max_reductions = 0;
     let stopped = admit_inductive(&env, &rows, budget, EnvironmentBudget::unlimited());
-    assert!(stopped.is_inconclusive_family(), "{stopped:?}");
     assert!(
-        !matches!(stopped, InductiveVerdict::Rejected(_)),
+        matches!(
+            stopped,
+            InductiveVerdict::Inconclusive(fln_checker::admit::InductiveStop::TelescopeWhnf { .. })
+        ),
         "{stopped:?}"
     );
     let cancelled = admit_inductive_with(

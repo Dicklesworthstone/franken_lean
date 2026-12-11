@@ -186,6 +186,58 @@ fn a_module_preflight_reports_the_module_checker_error_and_whole_module_offsets(
 }
 
 #[test]
+fn macro_fallback_preflight_does_not_grant_a_checked_primitive() {
+    let engine = engine();
+    let root = engine.logical_root(&KVMap::new());
+    let module = Name::from_components(["FallbackPreflight"]);
+    for spelling in [
+        "throwUnsupported",
+        "Macro.throwUnsupported",
+        "Lean.Macro.throwUnsupported",
+        "_root_.Lean.Macro.throwUnsupported",
+    ] {
+        let atomic =
+            format!("macro_rules | `(num| 7) => {spelling}\ndef afterFallback : Nat := 7\n");
+        let local = format!(
+            "syntax \"preflightFallback! \" term : term\n\
+             macro_rules | `(preflightFallback! $x) => `($x)\n\
+             section\n\
+             local macro_rules | `(preflightFallback! $x) => {spelling}\n\
+             def insideFallback : Nat := preflightFallback! 7\n\
+             end\n\
+             def outsideFallback : Nat := preflightFallback! 9\n"
+        );
+        for (source, feature) in [
+            (
+                atomic,
+                "an unsupported macro_rules registration for atomic syntax",
+            ),
+            (local, "an unsupported local macro_rules registration"),
+        ] {
+            preflight_source_files(&[source.as_bytes()])
+                .expect("syntactic fallback leaves later commands parseable");
+            let module_source = format!("prelude\n{source}");
+            preflight_source_module(&module, module_source.as_bytes())
+                .expect("module checking preflight recognizes the same syntax");
+            fln::source_check::modules::execution::preflight_source_program(
+                &[SourceModuleInput {
+                    name: &module,
+                    source: module_source.as_bytes(),
+                }],
+                SourceModuleCheckLimits::new(SourceCheckLimits::new(admission())),
+            )
+            .expect("module execution preflight recognizes the same syntax");
+            let error = checked(&engine, source.as_bytes())
+                .expect_err("a seed without the checked primitive cannot execute fallback");
+            assert!(matches!(error, SourceCheckError::Command { error, .. }
+                if matches!(*error, EngineExecutionError::NotImplemented { feature: actual }
+                    if actual == feature)));
+        }
+    }
+    assert_eq!(engine.logical_root(&KVMap::new()), root);
+}
+
+#[test]
 fn generated_parser_limits_remain_nonanswers_through_source_and_module_doors() {
     let grammar = concat!(
         "syntax \"boundedLambda \" bracketedBinder \" => \" term : term\n",

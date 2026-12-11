@@ -29,6 +29,7 @@ mod recursive;
 
 mod recursive_reference;
 
+#[cfg(test)]
 mod projection;
 
 fn name(text: &str) -> Name {

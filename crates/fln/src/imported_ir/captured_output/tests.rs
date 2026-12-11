@@ -1,7 +1,7 @@
 use super::*;
 use crate::imported_ir::{
-    CompiledIr, EntryArgument, IrExecutionError, IrExecutionLimits, Native, VerifiedPartition,
-    compile, compile_with_captured_output, native_row, native_signature,
+    CompiledIr, EntryArgument, IrExecutionError, IrExecutionLimits, Native, StreamCapabilities,
+    VerifiedPartition, compile, compile_with_captured_output, native_row, native_signature,
 };
 use fln_comp::flbc;
 use fln_core::name::Name;
@@ -16,7 +16,14 @@ use fln_vm::extern_table_generated::EXTERN_ROWS;
 use fln_vm::interpreter::{VmRefusal, nat_decimal};
 use std::collections::BTreeSet;
 
+mod diagnostics;
 mod reference;
+mod stdin;
+
+const OUTPUT: StreamCapabilities = StreamCapabilities {
+    stdin: false,
+    output: true,
+};
 
 fn name(text: &str) -> Name {
     Name::from_components(text.split('.'))
@@ -126,22 +133,25 @@ fn output_capability_admits_only_output_getters_and_local_state() {
         })
     ));
     for row in EXTERN_ROWS.iter().filter(|row| row.effect != "pure") {
-        let allowed = native_signature::ir_arity(row)
-            .and_then(|arity| Native::with_output(row, arity, true))
-            .is_ok();
+        let allowed = |streams| {
+            native_signature::ir_arity(row)
+                .and_then(|arity| Native::with_streams(row, arity, streams))
+                .is_ok()
+        };
+        let baseline = allowed(StreamCapabilities::default());
         assert_eq!(
-            allowed,
-            matches!(
-                row.id,
-                "extern:IO.getStdout"
-                    | "extern:IO.getStderr"
-                    | "extern:ST.Prim.mkRef"
-                    | "extern:ST.Prim.Ref.get"
-                    | "extern:ST.Prim.Ref.set"
-                    | "extern:ST.Prim.Ref.swap"
-                    | "extern:ST.Prim.Ref.take"
-            ),
-            "{}",
+            allowed(OUTPUT),
+            baseline || matches!(row.id, "extern:IO.getStdout" | "extern:IO.getStderr"),
+            "output capability: {}",
+            row.id
+        );
+        assert_eq!(
+            allowed(StreamCapabilities {
+                stdin: true,
+                output: false
+            }),
+            baseline || row.id == "extern:IO.getStdin",
+            "input capability: {}",
             row.id
         );
     }
@@ -374,8 +384,13 @@ fn first_class_output_actions_interleave_replay_and_keep_one_bounded_sink() {
     let replay = flbc::decode_canonical(&bytes, flbc::CodecLimits::default()).unwrap();
     for _ in 0..2 {
         for program in [compiled.program.program(), &replay] {
-            let (outcome, output) =
-                execute(program, ExecutionLimits::default(), None, expected.len());
+            let (outcome, output) = execute(
+                program,
+                ExecutionLimits::default(),
+                None,
+                expected.len(),
+                None,
+            );
             let Outcome::Complete(VmExit::Returned(result)) = outcome else {
                 panic!("{outcome:?}")
             };
@@ -425,8 +440,13 @@ fn captured_output_preserves_unicode_nuls_native_result_provenance_and_replay() 
     );
     for _ in 0..2 {
         for program in [compiled.program.program(), &replay] {
-            let (outcome, output) =
-                execute(program, ExecutionLimits::default(), None, expected.len());
+            let (outcome, output) = execute(
+                program,
+                ExecutionLimits::default(),
+                None,
+                expected.len(),
+                None,
+            );
             let Outcome::Complete(VmExit::Returned(result)) = outcome else {
                 panic!("{outcome:?}")
             };
@@ -667,11 +687,13 @@ fn native_diagnostic_capture_failure_cannot_publish_its_continuation_result() {
             },
             IrDecl::Extern {
                 name: name("dbgTrace"),
-                params: (0..2)
-                    .map(|x| IrParam {
-                        x,
+                params: [IrType::Object, IrType::TObject]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(x, ty)| IrParam {
+                        x: x as u64,
                         borrow: false,
-                        ty: IrType::TObject,
+                        ty,
                     })
                     .collect(),
                 result: IrType::TObject,

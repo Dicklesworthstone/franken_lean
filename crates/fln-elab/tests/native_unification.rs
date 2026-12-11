@@ -857,6 +857,7 @@ fn function_universes_propagate_into_a_later_type_assignment() {
     let mut txn = transaction();
     let u = LMVarId(name("function_universe"));
     let function = pi(nat(), nat());
+    let function_universe = Level::imax(Level::one(), Level::one()).unwrap();
     let ty = natural(
         &mut txn,
         "function_type",
@@ -867,7 +868,7 @@ fn function_universes_propagate_into_a_later_type_assignment() {
             &[
                 (
                     Expr::sort(Level::mvar(u.clone())),
-                    Expr::sort(Level::imax(Level::one(), Level::one()).unwrap()),
+                    Expr::sort(function_universe.clone()),
                 ),
                 (Expr::mvar(ty.clone()), function.clone()),
             ],
@@ -876,10 +877,11 @@ fn function_universes_propagate_into_a_later_type_assignment() {
         )
         .unwrap();
     assert_eq!(report.kernel_checks, 2);
-    assert_eq!(
-        txn.universes.instantiate(&Level::mvar(u)).unwrap(),
-        Level::one()
-    );
+    let instantiated_universe = txn.universes.instantiate(&Level::mvar(u)).unwrap();
+    // Direct assignments preserve raw kernel syntax; solver normalization
+    // establishes conversion without choosing a different stored level.
+    assert_eq!(instantiated_universe, function_universe);
+    assert!(instantiated_universe.is_equiv(&Level::one()));
     assert_eq!(txn.instantiate_expr(&Expr::mvar(ty)).unwrap(), function);
 }
 

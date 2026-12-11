@@ -17,6 +17,13 @@ on:
       - 'crates/fln/src/source_records.rs'
       - 'crates/fln/src/source_records/**'
       - 'crates/fln/src/source_check/grammar.rs'
+      - 'crates/fln/src/source_check/grammar/**'
+      - 'crates/fln/src/imported_parsers.rs'
+      - 'crates/fln/src/imported_parsers/**'
+      - 'crates/fln/src/imported_macros/registrations/tests/source/batches.rs'
+      - 'crates/fln-olean/src/source_extensions/**'
+      - 'crates/fln-olean/src/write/source/**'
+      - 'crates/fln-olean/tests/source_parser_extensions.rs'
       - 'crates/fln/src/source_check/modules/**'
       - 'crates/fln/src/source_check/modules.rs'
       - 'crates/fln-elab/src/source.rs'
@@ -52,6 +59,9 @@ on:
       - 'crates/fln/tests/source_simp_auxiliary.rs'
       - 'crates/fln/tests/source_coe_decl.rs'
       - 'crates/fln/tests/source_compiler_prerequisites.rs'
+      - 'crates/fln/tests/source_parser_descr_auxiliaries.rs'
+      - 'crates/fln/tests/source_parser_descr_auxiliaries/**'
+      - 'crates/fln/tests/source_preflight.rs'
       - 'crates/fln/tests/source_set_option.rs'
       - 'crates/fln/tests/source_unsafe_axioms.rs'
       - 'crates/fln-cli/src/source_check.rs'
@@ -159,6 +169,12 @@ jobs:
 
           # Run the changed source paths before the broader module regressions.
           run_checks([
+              ['cargo', 'test', '--locked', '-p', 'fln-olean', '--test', 'source_parser_extensions', '--no-fail-fast', '--', '--nocapture', '--test-threads=1'],
+              ['cargo', 'test', '--locked', '-p', 'fln', '--lib', 'source_check::grammar::', '--', '--nocapture', '--test-threads=1'],
+              ['cargo', 'test', '--locked', '-p', 'fln', '--lib', 'imported_parsers::tests', '--', '--nocapture', '--test-threads=1'],
+              ['cargo', 'test', '--locked', '-p', 'fln', '--lib', 'source_check::modules::artifacts::parsers::', '--', '--nocapture', '--test-threads=1'],
+              ['cargo', 'test', '--locked', '-p', 'fln', '--lib', 'imported_macros::registrations::tests::source::batches::', '--', '--nocapture', '--test-threads=1'],
+              ['cargo', 'test', '--locked', '-p', 'fln', '--test', 'source_parser_descr_auxiliaries', '--test', 'source_preflight', '--no-fail-fast', '--', '--nocapture', '--test-threads=1'],
               ['cargo', 'test', '--locked', '-p', 'fln-elab', '--lib', 'source::scope::options', '--', '--nocapture', '--test-threads=1'],
               ['cargo', 'test', '--locked', '-p', 'fln-elab', '--lib', 'macro_inline', '--', '--nocapture', '--test-threads=1'],
               ['cargo', 'test', '--locked', '-p', 'fln', '--lib', 'runtime::compiler_types::tests', '--', '--nocapture', '--test-threads=1'],

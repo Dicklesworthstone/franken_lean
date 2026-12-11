@@ -14,7 +14,7 @@ use std::sync::Arc;
 pub(super) mod artifacts;
 mod descriptions;
 
-const MAGIC: &[u8] = b"FLNSOURCEGRAMMAR\x07";
+const MAGIC: &[u8] = b"FLNSOURCEGRAMMAR\x08";
 const MAX_ROWS: usize = 4096;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ROW_BYTES: usize = 4 * 1024 * 1024;
@@ -168,6 +168,7 @@ fn encode_case(
                     node("variables", variables),
                     atom(rule.prechecked),
                     atom(rule.starts_registration),
+                    atom(rule.throws_unsupported),
                 ],
             ),
             commands: std::iter::once(rule.rhs.clone())
@@ -196,7 +197,13 @@ fn decode_case(row: &Syntax) -> Result<NotationRule, EngineExecutionError> {
     if !trees.messages.is_empty() {
         return Err(malformed());
     }
-    let [variables, prechecked, starts_registration] = children(&trees.header, "template")? else {
+    let [
+        variables,
+        prechecked,
+        starts_registration,
+        throws_unsupported,
+    ] = children(&trees.header, "template")?
+    else {
         return Err(malformed());
     };
     let variables = children(variables, "variables")?
@@ -221,12 +228,185 @@ fn decode_case(row: &Syntax) -> Result<NotationRule, EngineExecutionError> {
     Ok(NotationRule {
         variables,
         rhs: rhs.clone(),
+        throws_unsupported: as_bool(throws_unsupported)?,
         prechecked: as_bool(prechecked)?,
         pattern: trees.commands.get(1).cloned(),
         source: Some(Arc::from(source)),
         starts_registration: as_bool(starts_registration)?,
         fallbacks: Vec::new(),
     })
+}
+
+fn encode_macro_program(rule: &NotationRule) -> Result<Syntax, EngineExecutionError> {
+    if !rule.starts_registration
+        || rule
+            .fallbacks
+            .iter()
+            .any(|case| case.starts_registration || !case.fallbacks.is_empty())
+    {
+        return Err(malformed());
+    }
+    let mut bytes = 0usize;
+    let mut cases = Vec::new();
+    for case in rule.cases() {
+        if cases.len() >= MacroDeclarationLimits::default().max_depth {
+            return Err(limit(
+                "source macro journal clauses",
+                MacroDeclarationLimits::default().max_depth,
+            ));
+        }
+        let (encoded, used) = encode_case(case, case.source.as_deref().ok_or_else(malformed)?)?;
+        bytes = bytes
+            .checked_add(used)
+            .filter(|bytes| *bytes <= MAX_ROW_BYTES)
+            .ok_or_else(|| limit("source macro journal program bytes", MAX_ROW_BYTES))?;
+        cases.push(encoded);
+    }
+    if cases.len() == 1 {
+        Ok(cases.pop().expect("a registration has a head"))
+    } else {
+        Ok(node("macroProgram", cases))
+    }
+}
+
+fn decode_macro_program(row: &Syntax) -> Result<NotationRule, EngineExecutionError> {
+    // Preserve the previous single-clause encoding and its exact meaning.
+    let rows = if row.kind() == Some(&Name::str(name(), "rule")) {
+        std::slice::from_ref(row)
+    } else {
+        children(row, "macroProgram")?
+    };
+    if rows.is_empty() || rows.len() > MacroDeclarationLimits::default().max_depth {
+        return Err(malformed());
+    }
+    let mut cases = rows.iter().map(decode_case);
+    let mut head = cases.next().ok_or_else(malformed)??;
+    if !head.starts_registration {
+        return Err(malformed());
+    }
+    for case in cases {
+        let case = case?;
+        if case.starts_registration {
+            return Err(malformed());
+        }
+        head.fallbacks.push(case);
+    }
+    Ok(head)
+}
+
+fn decode_macro(header: &Syntax) -> Result<super::SourceMacroDefinition, EngineExecutionError> {
+    let fields = children(header, "moduleMacro")?;
+    let (module, declaration, key, scope, coercions, raw, rule, key_module) = match fields {
+        [
+            module,
+            declaration,
+            key,
+            scope,
+            coercions,
+            raw,
+            rule,
+            key_module,
+        ] => (
+            module,
+            declaration,
+            key,
+            scope,
+            coercions,
+            Some(raw),
+            rule,
+            Some(key_module),
+        ),
+        [module, declaration, key, scope, coercions, raw, rule] => (
+            module,
+            declaration,
+            key,
+            scope,
+            coercions,
+            Some(raw),
+            rule,
+            None,
+        ),
+        // Earlier direct registrations targeted syntax owned by the same module.
+        [module, declaration, key, scope, coercions, rule] => {
+            (module, declaration, key, scope, coercions, None, rule, None)
+        }
+        _ => return Err(malformed()),
+    };
+    let module = as_name(module)?;
+    let key_module = match key_module {
+        Some(value) => {
+            let owner = as_name(value)?;
+            if owner.is_anonymous() || owner == module {
+                return Err(malformed());
+            }
+            owner
+        }
+        None => module.clone(),
+    };
+    Ok(super::SourceMacroDefinition {
+        module,
+        key_module,
+        declaration: as_name(declaration)?,
+        key: as_name(key)?,
+        scope: as_optional_name(scope)?,
+        uses_scalar_coercions: as_bool(coercions)?,
+        uses_raw_coercions: raw.map(as_bool).transpose()?.unwrap_or(false),
+        rule: Arc::new(decode_macro_program(rule)?),
+    })
+}
+
+/// Append checked executable producers after this module's pure parser rows.
+/// The complete normalized program is part of the journal, so replay cannot
+/// replace it with an unrelated same-typed implementation.
+pub(super) fn publish_macros(
+    environment: &Environment,
+    definitions: &[super::SourceMacroDefinition],
+) -> Result<Environment, EngineExecutionError> {
+    if definitions.is_empty() {
+        return Ok(environment.clone());
+    }
+    let state = environment.extension(&name()).ok_or_else(malformed)?;
+    if state.descriptor != descriptor() || state.len().saturating_add(definitions.len()) > MAX_ROWS
+    {
+        return Err(limit("native grammar journal entries", MAX_ROWS));
+    }
+    let mut bytes = 0usize;
+    for entry in state.entries() {
+        bytes = bytes
+            .checked_add(entry.payload.len())
+            .filter(|bytes| *bytes <= MAX_BYTES)
+            .ok_or_else(|| limit("native grammar journal bytes", MAX_BYTES))?;
+    }
+    let mut payloads = Vec::new();
+    for definition in definitions {
+        let rule = encode_macro_program(&definition.rule)?;
+        let mut fields = vec![
+            ident(&definition.module),
+            ident(&definition.declaration),
+            ident(&definition.key),
+            optional_name(definition.scope.as_ref()),
+            atom(definition.uses_scalar_coercions),
+            atom(definition.uses_raw_coercions),
+            rule,
+        ];
+        if definition.key_module != definition.module {
+            fields.push(ident(&definition.key_module));
+        }
+        let header = node("moduleMacro", fields);
+        let payload = encode(header, &[], &[])?;
+        bytes = bytes
+            .checked_add(payload.len())
+            .filter(|bytes| *bytes <= MAX_BYTES)
+            .ok_or_else(|| limit("native grammar journal bytes", MAX_BYTES))?;
+        payloads.push(payload);
+    }
+    let mut result = environment.clone();
+    for payload in payloads {
+        result = result
+            .push_extension_entry(&name(), payload)
+            .map_err(|_| malformed())?;
+    }
+    Ok(result)
 }
 
 fn encode_rules(
@@ -375,7 +555,14 @@ fn publish_with_completeness(
     payloads.push(encode(node("usage", usage), &[], &[])?);
     for (category, behavior) in &module.categories {
         payloads.push(encode(
-            node("category", vec![ident(category), atom(*behavior as u8)]),
+            node(
+                if module_system {
+                    "moduleCategory"
+                } else {
+                    "category"
+                },
+                vec![ident(category), atom(*behavior as u8)],
+            ),
             &[],
             &[],
         )?);
@@ -456,7 +643,19 @@ pub(super) fn load(
     file: &mut FileGrammar,
     module_system: bool,
 ) -> Result<BTreeSet<Name>, EngineExecutionError> {
-    let mut meta_parsers = BTreeSet::new();
+    load_with_meta(environment, file, module_system, BTreeSet::new(), None)
+}
+
+/// The initial names are canonical category owners from the caller's verified
+/// artifact projection. They are dependency authority for native rows, never
+/// owned source exports or a substitute for complete artifact installation.
+pub(super) fn load_with_meta(
+    environment: &Environment,
+    file: &mut FileGrammar,
+    module_system: bool,
+    mut meta_parsers: BTreeSet<Name>,
+    physical: Option<&crate::imported_parsers::SourceParserProjection>,
+) -> Result<BTreeSet<Name>, EngineExecutionError> {
     let Some(state) = environment.extension(&name()) else {
         return Ok(meta_parsers);
     };
@@ -467,6 +666,10 @@ pub(super) fn load(
         return Err(limit("native grammar journal entries", MAX_ROWS));
     }
     let mut total = 0usize;
+    let mut parser_owners = BTreeMap::new();
+    let mut segment_owner = None;
+    let mut module_marker = false;
+    let mut macro_limits = super::MacroDeclarationLimits::default();
     for entry in state.entries() {
         let payload = entry.payload.as_ref();
         total = total
@@ -497,6 +700,8 @@ pub(super) fn load(
                 [local_meta, complete] => (as_bool(local_meta)?, Some(as_bool(complete)?)),
                 _ => return Err(malformed()),
             };
+            module_marker = local_meta;
+            segment_owner = None;
             if complete.is_some() && !local_meta {
                 return Err(malformed());
             }
@@ -511,11 +716,66 @@ pub(super) fn load(
         // A module parser row comes only from a checked public meta definition;
         // legacy grammar rows cannot acquire that phase through an importer.
         let module_parser = trees.header.kind() == Some(&Name::str(name(), "moduleParser"));
-        if module_system && !module_parser {
+        let module_category = trees.header.kind() == Some(&Name::str(name(), "moduleCategory"));
+        let module_macro = trees.header.kind() == Some(&Name::str(name(), "moduleMacro"));
+        if module_system && !module_parser && !module_category && !module_macro {
             return Err(SourceGrammar::module_phase_refusal());
         }
         let mut module = NativeSyntaxModule::default();
-        if let Ok([category, behavior]) = children(&trees.header, "category") {
+        if module_macro {
+            if !source.is_empty() || !trees.commands.is_empty() {
+                return Err(malformed());
+            }
+            let definition = decode_macro(&trees.header)?;
+            let physical_key =
+                physical.and_then(|projection| projection.rule_keys().get(&definition.key));
+            let key_owner = if let Some(key) = physical_key {
+                artifacts::bind_physical_rule_key(environment, &definition.key, key)?;
+                if definition.key_module == definition.module {
+                    return Err(malformed());
+                }
+                Some(&key.declaration().module)
+            } else {
+                parser_owners.get(&definition.key)
+            };
+            if key_owner != Some(&definition.key_module)
+                || segment_owner
+                    .as_ref()
+                    .is_some_and(|owner| owner != &definition.module)
+                || (definition.module != definition.key_module && !module_marker)
+                || !meta_parsers.insert(definition.declaration.clone())
+            {
+                return Err(malformed());
+            }
+            segment_owner = Some(definition.module.clone());
+            let usage = super::macros::validate_imported(&definition, environment, macro_limits)?;
+            macro_limits.max_nodes = macro_limits
+                .max_nodes
+                .checked_sub(usage.work)
+                .ok_or_else(|| limit("source macro import work", 0))?;
+            macro_limits.max_bytes = macro_limits
+                .max_bytes
+                .checked_sub(usage.bytes)
+                .ok_or_else(|| limit("source macro import bytes", 0))?;
+            let clause_count = definition.rule.cases().count();
+            module.rules.insert(definition.key.clone(), definition.rule);
+            if definition.scope.is_some() {
+                module
+                    .rule_scopes
+                    .insert(definition.key, vec![definition.scope; clause_count]);
+            }
+            file.import_native(&module)
+                .map_err(SourceGrammar::parser_data_error)?;
+            continue;
+        }
+        if let Ok([category, behavior]) = children(
+            &trees.header,
+            if module_category {
+                "moduleCategory"
+            } else {
+                "category"
+            },
+        ) {
             if !trees.commands.is_empty() {
                 return Err(malformed());
             }
@@ -525,7 +785,25 @@ pub(super) fn load(
                 2 => IdentBehavior::Both,
                 _ => return Err(malformed()),
             };
-            module.categories.insert(as_name(category)?, behavior);
+            let category = as_name(category)?;
+            if module_category {
+                let expected = super::categories::definition(
+                    &category,
+                    environment,
+                    super::declarations::Limits::default(),
+                )?;
+                let valid = match environment.find(&expected.base.name) {
+                    Some(fln_env::constants::ConstantInfo::Axiom(value)) => {
+                        !value.is_unsafe && value.base == expected.base
+                    }
+                    Some(fln_env::constants::ConstantInfo::Defn(value)) => *value == expected,
+                    _ => false,
+                };
+                if !valid || !meta_parsers.insert(expected.base.name) {
+                    return Err(malformed());
+                }
+            }
+            module.categories.insert(category, behavior);
         } else if let Ok([kind, rules]) = children(&trees.header, "macroRules") {
             if !trees.commands.is_empty() {
                 return Err(malformed());
@@ -611,6 +889,21 @@ pub(super) fn load(
                 {
                     return Err(malformed());
                 }
+                if segment_owner
+                    .as_ref()
+                    .is_some_and(|owner| owner != &declaration.module)
+                {
+                    return Err(malformed());
+                }
+                segment_owner = Some(declaration.module.clone());
+                if super::macros::registration_key(declaration) {
+                    if physical.is_some_and(|projection| {
+                        projection.rule_keys().contains_key(&declaration.decl)
+                    }) {
+                        return Err(malformed());
+                    }
+                    parser_owners.insert(declaration.decl.clone(), declaration.module.clone());
+                }
             }
         }
         file.import_native(&module)
@@ -658,6 +951,7 @@ mod tests {
         let rule = Arc::new(NotationRule {
             variables: vec![(vec![1], Name::num(Name::anonymous(), 3))],
             rhs,
+            throws_unsupported: false,
             prechecked: true,
             pattern: None,
             source: Some(Arc::clone(&source)),
@@ -834,6 +1128,7 @@ mod tests {
         let first = NotationRule {
             variables: Vec::new(),
             rhs: Syntax::Missing,
+            throws_unsupported: false,
             prechecked: false,
             pattern: None,
             source: None,
@@ -876,11 +1171,94 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_older_journal_cannot_guess_registration_boundaries() {
+    fn unsupported_macro_outcomes_roundtrip_without_becoming_missing_syntax() {
+        let throwing = NotationRule {
+            variables: Vec::new(),
+            rhs: Syntax::Missing,
+            throws_unsupported: true,
+            prechecked: false,
+            pattern: None,
+            source: Some(Arc::from(&b""[..])),
+            starts_registration: true,
+            fallbacks: Vec::new(),
+        };
+        let (encoded, _) = encode_case(&throwing, &[]).unwrap();
+        let decoded = decode_case(&encoded).unwrap();
+        assert_eq!(decoded, throwing);
+        let input = Syntax::node(Name::from_components(["decliningMacro"]), Vec::new());
+        assert_eq!(
+            decoded.expand_root(&input, &Name::anonymous(), 1, SourceInfo::None),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn checked_macro_programs_preserve_clause_sources_and_registration_boundaries() {
+        let head = NotationRule {
+            variables: Vec::new(),
+            rhs: Syntax::Ident {
+                info: SourceInfo::None,
+                raw_val: ByteSpan::new(BytePos(6), BytePos(8)).unwrap().into(),
+                val: Name::from_components(["β"]),
+                preresolved: Vec::new(),
+            },
+            throws_unsupported: false,
+            prechecked: false,
+            pattern: Some(Syntax::node(
+                Name::from_components(["ownedKind"]),
+                Vec::new(),
+            )),
+            source: Some(Arc::from("first β".as_bytes())),
+            starts_registration: true,
+            fallbacks: Vec::new(),
+        };
+        let tail = NotationRule {
+            rhs: Syntax::Missing,
+            throws_unsupported: true,
+            pattern: None,
+            source: Some(Arc::from("second clause source".as_bytes())),
+            starts_registration: false,
+            ..head.clone()
+        };
+        let complete = NotationRule {
+            fallbacks: vec![tail.clone()],
+            ..head.clone()
+        };
+        let encoded = encode_macro_program(&complete).unwrap();
+        assert_eq!(decode_macro_program(&encoded).unwrap(), complete);
+        let legacy = encode_macro_program(&head).unwrap();
+        assert_eq!(legacy.kind(), Some(&Name::str(name(), "rule")));
+        assert_eq!(decode_macro_program(&legacy).unwrap(), head);
+        let legacy_header = node(
+            "moduleMacro",
+            vec![
+                ident(&Name::from_components(["Provider"])),
+                ident(&Name::from_components(["Provider", "macro"])),
+                ident(&Name::from_components(["ownedKind"])),
+                optional_name(None),
+                atom(false),
+                legacy.clone(),
+            ],
+        );
+        let restored = decode_macro(&legacy_header).unwrap();
+        assert_eq!(restored.key_module, restored.module);
+        assert!(!restored.uses_raw_coercions);
+        assert_eq!(*restored.rule, head);
+        assert!(decode_macro_program(&node("macroProgram", vec![legacy.clone(), legacy])).is_err());
+        let invalid = NotationRule {
+            fallbacks: vec![head.clone()],
+            ..head
+        };
+        assert!(encode_macro_program(&invalid).is_err());
+        assert!(encode_macro_program(&tail).is_err());
+    }
+
+    #[test]
+    fn a_complete_older_journal_cannot_guess_macro_outcomes() {
         let mut payload = encode(node("usage", vec![atom(false)]), &[], &[])
             .unwrap()
             .to_vec();
-        payload[MAGIC.len() - 1] = 6;
+        payload[MAGIC.len() - 1] = 7;
         let environment = Environment::new()
             .register_extension(descriptor())
             .unwrap()

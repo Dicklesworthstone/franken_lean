@@ -1,4 +1,4 @@
-//! Telescopic generalization for multiple rcases/obtain targets. Construct the
+//! Telescopic generalization for generalize, rcases and obtain. Construct the
 //! complete universal statement before opening any target, so later target
 //! domains are abstracted together with the goal (`Meta/Tactic/Generalize.lean`).
 use super::*;
@@ -8,7 +8,7 @@ fn apply(head: Expr, arguments: impl IntoIterator<Item = Expr>) -> Expr {
 }
 
 impl Context {
-    pub(super) fn generalize_rcases_targets(
+    pub(in crate::source::tactics) fn generalize_targets(
         &mut self,
         proof: &mut ProofState<'_>,
         goal: ProofGoal,

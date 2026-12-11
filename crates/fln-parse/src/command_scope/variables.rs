@@ -103,9 +103,13 @@ mod tests {
             "include h in",
             "omit h garbage := 0",
             "include 0",
-            "omit [Inhabited Nat]",
+            "omit [Inhabited Nat",
         ] {
             assert!(super::super::parse(source.as_bytes()).is_err(), "{source}");
         }
+        assert!(matches!(
+            super::super::parse(b"omit h [Inhabited Nat] [inst : Foo]").unwrap(),
+            Some(ScopeCommand::OmitBinders(_))
+        ));
     }
 }

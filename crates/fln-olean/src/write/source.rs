@@ -5,13 +5,14 @@
 //! arrays and records share the module's object and byte budgets.
 use super::*;
 use crate::source_extension_format as layout;
+use crate::source_extensions::macros::MacroEntry;
 use crate::source_extensions::parsers::{LeadingIdentBehavior, ParserEntry, ParserEntryKind};
 use crate::source_extensions::{
     AliasEntry, ClassEntry, CoeEntry, DefaultEntry, DeprecationEntry, DiscrTreeKey,
     ExternAttribute, ExternEntry, GrindPatternEntry, ImplementedByEntry, InlineEntry,
-    InstanceEntry, OriginalConstKindEntry, ProjectionEntry, ReducibilityEntry,
-    ReducibilityExtraEntry, SimpEntry, SimpKind, SimpTheorem, StructureEntry, StructureField,
-    StructureParent, SymmEntry,
+    InstanceEntry, OriginalConstKindEntry, ParserAttributeEntry, ProjectionEntry,
+    ReducibilityEntry, ReducibilityExtraEntry, SimpEntry, SimpKind, SimpTheorem, StructureEntry,
+    StructureField, StructureParent, SymmEntry,
 };
 use std::collections::HashSet;
 
@@ -20,11 +21,13 @@ mod coercions;
 mod compiler;
 mod defaults;
 mod deprecations;
+mod equations;
 mod executable;
 mod grammar;
 mod grind;
 mod inlining;
 mod instances;
+mod macros;
 mod namespaces;
 mod original_const_kinds;
 mod projections;
@@ -42,6 +45,12 @@ pub struct SourceMetadata {
     /// Chronological global/scoped parser registrations. This writes data only:
     /// referenced parser declarations still require checked ownership and code.
     pub parsers: Vec<ParserEntry>,
+    /// Explicit chronological parser attribute builder registrations. A category
+    /// row alone does not imply one. These records install no native handlers.
+    pub parser_attributes: Vec<ParserAttributeEntry>,
+    /// Chronological global/scoped macro registrations. These name separately
+    /// checked executable declarations; the journal itself grants no authority.
+    pub macros: Vec<MacroEntry>,
     /// Owned declaration-level `meta` annotations, sorted by Name.quickLt.
     /// These do not grant code authority or supply an implementation.
     pub meta: Vec<Name>,
@@ -129,6 +138,8 @@ pub struct SourceMetadata {
     pub externs: Vec<ExternAttribute>,
     /// Module-owned deprecation parameters, sorted by the pin's Name.quickLt.
     pub deprecations: Vec<DeprecationEntry>,
+    /// Sparse, per-declaration options for lazy equation theorem generation.
+    pub equation_options: Vec<(Name, fln_core::options::EquationOptions)>,
     /// Module-owned structure interfaces, including physical parent subobjects.
     /// The writer preserves field/parent order and sorts only the pin's indexes.
     pub structures: Vec<StructureEntry>,
@@ -209,6 +220,12 @@ impl Encoder {
         if !metadata.parsers.is_empty() {
             blocks.push(self.parser_block(&metadata.parsers)?);
         }
+        if !metadata.parser_attributes.is_empty() {
+            blocks.push(self.parser_attribute_block(&metadata.parser_attributes)?);
+        }
+        if !metadata.macros.is_empty() {
+            blocks.push(self.macro_block(&metadata.macros)?);
+        }
         if !metadata.meta.is_empty() {
             blocks.push(self.tagged_names_block_named(
                 &crate::source_extensions::meta_extension_name(),
@@ -258,6 +275,9 @@ impl Encoder {
         }
         if !metadata.aliases.is_empty() {
             blocks.push(self.alias_block(&metadata.aliases)?);
+        }
+        if !metadata.equation_options.is_empty() {
+            blocks.push(self.equation_options_block(&metadata.equation_options)?);
         }
         if !metadata.deprecations.is_empty() {
             blocks.push(self.deprecation_block(&metadata.deprecations)?);

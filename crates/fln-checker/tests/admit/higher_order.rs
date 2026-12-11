@@ -50,7 +50,30 @@ enum Mutation {
     Negative,
     NegativeOnly,
 }
+#[derive(Clone, Copy, Debug)]
+enum FieldForm {
+    Direct,
+    ReducedDirect,
+    Written,
+    ReducedCodomain,
+    ReducedTelescope,
+    ReducedInnerTelescope,
+}
+fn beta_type(type_: Expr) -> Expr {
+    Expr::app(
+        Expr::lam(
+            primary_name("type_alias"),
+            Expr::sort(Level::one()),
+            Expr::bvar(0).unwrap(),
+            BinderInfo::Default,
+        ),
+        type_,
+    )
+}
 fn fixture(mutation: Mutation) -> Vec<ConstantEntry> {
+    fixture_with_field(mutation, FieldForm::Written)
+}
+fn fixture_with_field(mutation: Mutation, form: FieldForm) -> Vec<ConstantEntry> {
     let a = B::new("A", Expr::sort(Level::one()));
     let family = app(constant("Higher", vec![]), [a.e()]);
     let leaf_value = B::new("value", a.e());
@@ -64,18 +87,31 @@ fn fixture(mutation: Mutation) -> Vec<ConstantEntry> {
     );
     let second = B::new("y", a.e());
     let seed = B::new("seed", a.e());
-    let children = B::new(
-        "children",
-        close(
-            &[first.clone(), second.clone()],
-            if matches!(mutation, Mutation::NegativeOnly) {
-                a.e()
-            } else {
-                family.clone()
-            },
+    let child_result = if matches!(mutation, Mutation::NegativeOnly) {
+        a.e()
+    } else {
+        family.clone()
+    };
+    let arguments = if matches!(form, FieldForm::Direct | FieldForm::ReducedDirect) {
+        Vec::new()
+    } else {
+        vec![first.clone(), second.clone()]
+    };
+    // Only the written constructor field changes. The argument locals and the
+    // independently written induction hypothesis/recursive call stay the same.
+    let child_type = match form {
+        FieldForm::Direct => child_result,
+        FieldForm::ReducedDirect => beta_type(child_result),
+        FieldForm::Written => close(&arguments, child_result, false),
+        FieldForm::ReducedCodomain => close(&arguments, beta_type(child_result), false),
+        FieldForm::ReducedTelescope => beta_type(close(&arguments, child_result, false)),
+        FieldForm::ReducedInnerTelescope => close(
+            std::slice::from_ref(&first),
+            beta_type(close(std::slice::from_ref(&second), child_result, false)),
             false,
         ),
-    );
+    };
+    let children = B::new("children", child_type);
     let major = B::new("major", family.clone());
     let motive = B::new(
         "motive",
@@ -90,14 +126,10 @@ fn fixture(mutation: Mutation) -> Vec<ConstantEntry> {
         constant("Higher.fork", vec![]),
         [a.e(), seed.e(), children.e()],
     );
-    let child = app(children.e(), [first.e(), second.e()]);
+    let child = app(children.e(), arguments.iter().map(B::e));
     let ih = B::new(
         "ih",
-        close(
-            &[first.clone(), second.clone()],
-            app(motive.e(), [child.clone()]),
-            false,
-        ),
+        close(&arguments, app(motive.e(), [child.clone()]), false),
     );
     let m0 = B::new(
         "leaf",
@@ -127,14 +159,11 @@ fn fixture(mutation: Mutation) -> Vec<ConstantEntry> {
     leaf_binders.push(leaf_value.clone());
     let mut fork_binders = binders.to_vec();
     fork_binders.extend([seed.clone(), children.clone()]);
-    let child_call = app(
-        children.e(),
-        if matches!(mutation, Mutation::SwapChildrenArguments) {
-            [second.e(), first.e()]
-        } else {
-            [first.e(), second.e()]
-        },
-    );
+    let mut child_arguments: Vec<_> = arguments.iter().map(B::e).collect();
+    if matches!(mutation, Mutation::SwapChildrenArguments) {
+        child_arguments.reverse();
+    }
+    let child_call = app(children.e(), child_arguments);
     let recursive = app(
         constant(
             "Higher.rec",
@@ -149,7 +178,7 @@ fn fixture(mutation: Mutation) -> Vec<ConstantEntry> {
     let ih_value = if matches!(mutation, Mutation::MissingLambda) {
         recursive
     } else {
-        close(&[first, second], recursive, true)
+        close(&arguments, recursive, true)
     };
     let rhs = if matches!(mutation, Mutation::WrongMinor) {
         app(m0.e(), [seed.e()])
@@ -179,7 +208,12 @@ fn fixture(mutation: Mutation) -> Vec<ConstantEntry> {
                     ],
                     0,
                     !matches!(mutation, Mutation::FalseRecursive),
-                    !matches!(mutation, Mutation::FalseReflexive),
+                    // Lean computes this metadata from the written field;
+                    // induction hypotheses use its reduced telescope instead.
+                    !matches!(
+                        form,
+                        FieldForm::Direct | FieldForm::ReducedDirect | FieldForm::ReducedTelescope
+                    ) ^ matches!(mutation, Mutation::FalseReflexive),
                 ),
             ),
         ),
@@ -247,6 +281,124 @@ fn verdict(mutation: Mutation) -> InductiveVerdict {
 fn function_child_recursor_is_reconstructed_from_its_constructor() {
     let result = verdict(Mutation::None);
     assert!(result.is_admitted(), "{result:?}");
+}
+#[test]
+fn reduced_recursive_fields_keep_the_original_constructor_and_recursor_types() {
+    for form in [
+        FieldForm::Direct,
+        FieldForm::ReducedDirect,
+        FieldForm::Written,
+        FieldForm::ReducedCodomain,
+        FieldForm::ReducedTelescope,
+        FieldForm::ReducedInnerTelescope,
+    ] {
+        let result = admit_inductive(
+            &ConstantEnvironment::empty(),
+            &fixture_with_field(Mutation::None, form),
+            AdmissionBudget::unlimited(),
+            EnvironmentBudget::unlimited(),
+        );
+        assert!(result.is_admitted(), "{form:?}: {result:?}");
+    }
+}
+#[test]
+fn reduction_cannot_hide_negative_recursive_function_domains() {
+    for mutation in [Mutation::Negative, Mutation::NegativeOnly] {
+        for form in [
+            FieldForm::ReducedTelescope,
+            FieldForm::ReducedInnerTelescope,
+        ] {
+            let result = admit_inductive(
+                &ConstantEnvironment::empty(),
+                &fixture_with_field(mutation, form),
+                AdmissionBudget::unlimited(),
+                EnvironmentBudget::unlimited(),
+            );
+            assert!(
+                matches!(
+                    result,
+                    InductiveVerdict::Rejected(InductiveRejection::ConstructorShape { .. })
+                ),
+                "{form:?}: {result:?}"
+            );
+        }
+    }
+}
+#[test]
+fn reduced_recursive_fields_still_reject_forged_recursion_and_recursor_rules() {
+    for mutation in [
+        Mutation::FalseRecursive,
+        Mutation::FalseReflexive,
+        Mutation::SwapChildrenArguments,
+        Mutation::MissingLambda,
+        Mutation::WrongMinor,
+        Mutation::WrongUniverse,
+    ] {
+        let result = admit_inductive(
+            &ConstantEnvironment::empty(),
+            &fixture_with_field(mutation, FieldForm::ReducedTelescope),
+            AdmissionBudget::unlimited(),
+            EnvironmentBudget::unlimited(),
+        );
+        assert!(
+            matches!(result, InductiveVerdict::Rejected(_)),
+            "{result:?}"
+        );
+    }
+}
+#[test]
+fn reduced_recursive_fields_stop_without_publication_and_recover() {
+    let entries = fixture_with_field(Mutation::None, FieldForm::ReducedInnerTelescope);
+    let environment = ConstantEnvironment::empty();
+    let mut polls = 0usize;
+    let complete = admit_inductive_with(
+        &environment,
+        &entries,
+        AdmissionBudget::unlimited(),
+        EnvironmentBudget::unlimited(),
+        || {
+            polls += 1;
+            false
+        },
+    );
+    assert!(complete.is_admitted(), "{complete:?}");
+    for cut in [1, polls / 2, polls - 1] {
+        let mut seen = 0usize;
+        let stopped = admit_inductive_with(
+            &environment,
+            &entries,
+            AdmissionBudget::unlimited(),
+            EnvironmentBudget::unlimited(),
+            || {
+                seen += 1;
+                seen >= cut
+            },
+        );
+        assert!(
+            matches!(stopped, InductiveVerdict::Inconclusive(_)),
+            "{stopped:?}"
+        );
+        assert!(environment.find(entries[0].name()).is_none());
+    }
+    let mut budget = AdmissionBudget::unlimited();
+    budget.inference.whnf.max_reductions = 0;
+    let stopped = admit_inductive(
+        &environment,
+        &entries,
+        budget,
+        EnvironmentBudget::unlimited(),
+    );
+    assert!(
+        matches!(stopped, InductiveVerdict::Inconclusive(_)),
+        "{stopped:?}"
+    );
+    let recovered = admit_inductive(
+        &environment,
+        &entries,
+        AdmissionBudget::unlimited(),
+        EnvironmentBudget::unlimited(),
+    );
+    assert!(recovered.is_admitted(), "{recovered:?}");
 }
 #[test]
 fn well_typed_but_wrong_recursive_arguments_are_rejected() {

@@ -179,6 +179,85 @@ fn verdict(environment: &ConstantEnvironment, rows: &[ConstantEntry]) -> Inducti
     )
 }
 
+#[test]
+fn pinned_syntax_and_both_auxiliary_recursors_are_reconstructed() {
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| {
+                std::path::PathBuf::from(home)
+                    .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+            })
+        });
+    let path = lib.map(|lib| lib.join("Init/Prelude.olean"));
+    let Some(path) = path.filter(|path| path.is_file()) else {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "missing pinned Prelude"
+        );
+        return;
+    };
+    let parts = ["olean", "olean.server", "olean.private"]
+        .map(|extension| std::fs::read(path.with_extension(extension)).unwrap());
+    let reading =
+        fln_checker::olean::read_constants(&parts.each_ref().map(Vec::as_slice), u64::MAX)
+            .expect("pinned Prelude");
+    let family = wn("Lean.Syntax");
+    let (rows, base): (Vec<_>, _) = reading.constants.into_iter().partition(|entry| {
+        entry.name() == &family
+            || entry
+                .declaration()
+                .constructor_metadata()
+                .is_some_and(|c| c.inductive() == &family)
+            || entry
+                .declaration()
+                .recursor_metadata()
+                .is_some_and(|r| r.mutual() == std::slice::from_ref(&family))
+    });
+    assert_eq!(rows.len(), 8);
+    let base = environment(base);
+    let outcome = verdict(&base, &rows);
+    assert!(admitted(&outcome), "{outcome:?}");
+    for name in ["Lean.Syntax.rec", "Lean.Syntax.rec_1", "Lean.Syntax.rec_2"] {
+        let mut changed = rows.clone();
+        let member = changed
+            .iter_mut()
+            .find(|entry| entry.name() == &wn(name))
+            .unwrap();
+        let declaration = member.declaration();
+        let recursor = declaration.recursor_metadata().unwrap();
+        let mut rules = recursor.rules().to_vec();
+        let rule = &rules[0];
+        rules[0] = RecursorRule::new(
+            rule.constructor().clone(),
+            rule.num_fields(),
+            we(&ty(Level::zero())),
+        );
+        *member = ConstantEntry::new(
+            member.name().clone(),
+            ConstantDeclaration::recursor(
+                declaration.level_parameters().to_vec(),
+                declaration.type_().clone(),
+                declaration.safety(),
+                RecursorDeclaration::new(
+                    recursor.mutual().to_vec(),
+                    recursor.num_parameters(),
+                    recursor.num_indices(),
+                    recursor.num_motives(),
+                    recursor.num_minors(),
+                    rules,
+                    recursor.k(),
+                ),
+            ),
+        );
+        let outcome = verdict(&base, &changed);
+        assert!(
+            matches!(outcome, InductiveVerdict::Rejected(_)),
+            "{name}: {outcome:?}"
+        );
+    }
+}
+
 /// `Box.{u} (α : Type u) : Type u` with `Box.mk : {α} → α → Box α`.
 fn box_entries() -> Vec<ConstantEntry> {
     let alpha = local("box.alpha", ty(param("u")));
@@ -303,9 +382,17 @@ fn f1(mutation: &str) -> (ConstantEnvironment, Vec<ConstantEntry>) {
             "T.node",
             &[],
             pi(&[&alpha, &beta, &child], t_ab.clone()),
-            "T",
+            if mutation == "wrong_owner" {
+                "Box"
+            } else {
+                "T"
+            },
             1,
-            2,
+            if mutation == "wrong_parameter_count" {
+                1
+            } else {
+                2
+            },
             1,
         ),
         recursor(
@@ -843,6 +930,19 @@ fn an_auxiliary_family_in_an_equivalent_universe_joins_the_block() {
     let (env, rows) = f3();
     let verdict = verdict(&env, &rows);
     assert!(admitted(&verdict), "{verdict:?}");
+}
+
+#[test]
+fn nested_translation_preserves_the_declared_constructor_owner_and_parameter_count() {
+    for mutation in ["wrong_owner", "wrong_parameter_count"] {
+        let (base, rows) = f1(mutation);
+        let outcome = verdict(&base, &rows);
+        assert!(
+            matches!(&outcome, InductiveVerdict::Rejected(InductiveRejection::ConstructorShape { name })
+                if name == &wn("T.node")),
+            "{mutation}: {outcome:?}"
+        );
+    }
 }
 
 #[test]

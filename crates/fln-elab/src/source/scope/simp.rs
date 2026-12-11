@@ -759,12 +759,12 @@ pub const PINNED_INIT_SIMP_MAX_PAYLOAD_BYTES: u128 = 868_506;
 pub const PINNED_STD_SIMP_MODULES: usize = 965;
 pub const PINNED_STD_SIMP_EVENTS: u64 = 15_095;
 pub const PINNED_STD_SIMP_RETAINED_EVENTS: u64 = 15_095;
-pub const PINNED_STD_SIMP_MAX_PAYLOAD_BYTES: u128 = 1_488_109;
+pub const PINNED_STD_SIMP_MAX_PAYLOAD_BYTES: u128 = 1_488_151;
 
 pub const PINNED_LEAN_SIMP_MODULES: usize = 2_270;
 pub const PINNED_LEAN_SIMP_EVENTS: u64 = 20_548;
 pub const PINNED_LEAN_SIMP_RETAINED_EVENTS: u64 = 20_548;
-pub const PINNED_LEAN_SIMP_MAX_PAYLOAD_BYTES: u128 = 2_385_984;
+pub const PINNED_LEAN_SIMP_MAX_PAYLOAD_BYTES: u128 = 2_386_026;
 
 /// Exact aggregate journal charge (`retained_events * ENTRY_ACCOUNTING_BYTES + payload_bytes`).
 pub const fn accounted_journal_bytes(retained_events: u64, payload_bytes: u128) -> Option<u128> {

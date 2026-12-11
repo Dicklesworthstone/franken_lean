@@ -23,19 +23,23 @@ impl Preparation<'_> {
         family: &Expr,
         indices: &[Expr],
     ) -> Result<Option<Motive>, IngressError> {
-        let Some(body) = self.indexed_motive(syntax, indices, family)? else {
+        let Some(body) = self.mutual_indexed_motive(syntax, indices, family)? else {
             return Ok(None);
         };
         let mut domains = Vec::new();
         let mut parameters = Vec::new();
-        for domain in indices.iter().chain(std::iter::once(family)) {
+        for domain in indices
+            .iter()
+            .map(indexed::runtime_index_domain)
+            .chain(std::iter::once(family.clone()))
+        {
             self.tick()?;
-            let Some(parameter) = self.value_type(domain)? else {
+            let Some(parameter) = self.value_type(&domain)? else {
                 return Ok(None);
             };
             reserve(&mut domains, self.limits.max_context_depth)?;
             reserve(&mut parameters, self.limits.max_context_depth)?;
-            domains.push(domain.clone());
+            domains.push(domain);
             parameters.push(parameter);
         }
         let first_extra = domains.len();
@@ -184,7 +188,12 @@ impl Preparation<'_> {
                 let mut hypotheses = Vec::new();
                 // Value parameters are not threaded through mutual peers: a
                 // child index computed from one is refused, never guessed.
-                let mut logical_fields = self.indexed_constructor_telescope(shape, ctor, &[])?;
+                let constructor_family = group
+                    .constructor_families
+                    .as_ref()
+                    .map_or(&shape.source, |families| &families[index]);
+                let mut logical_fields =
+                    self.indexed_constructor_telescope(constructor_family, ctor, &[])?;
                 for (field_index, field_type) in ctor.fields.iter().enumerate() {
                     self.tick()?;
                     let field = Expr::proj(
@@ -203,7 +212,13 @@ impl Preparation<'_> {
                         return Err(unsupported("mutual constructor field telescope"));
                     };
                     logical_fields = self.substitution(next_field, &field)?;
-                    if let Some(recursive) = self.recursive_field(field_type, families)? {
+                    if let Some(mut recursive) = self.recursive_field(field_type, families)? {
+                        if let Some(peers) = group.shared_layouts.get(&families[recursive.target]) {
+                            recursive.target =
+                                self.logical_nested_peer(peers, logical_type)?.ok_or_else(
+                                    || unsupported("unresolved logical nested recursive field"),
+                                )?;
+                        }
                         let target = recursive.target;
                         let marker = FVarId(Name::num(
                             Name::num(case_name.clone(), constructor_index as u64),
@@ -217,7 +232,7 @@ impl Preparation<'_> {
                             &recursive,
                             logical_type,
                             &families[target],
-                            group.indices[target].len(),
+                            &group.indices[target],
                         )?;
                         // A function-valued child supplies a function-valued
                         // IH. Capture the peer and prior fields, but defer
@@ -296,9 +311,13 @@ impl Preparation<'_> {
             });
         }
         let mut arguments = Vec::new();
-        for arg in &args[group.arity - 1 - group.indices[group.selected].len()..] {
+        let indices = &group.indices[group.selected];
+        for (position, arg) in args[group.arity - 1 - indices.len()..].iter().enumerate() {
             reserve(&mut arguments, self.limits.max_application_args)?;
-            arguments.push(arg.clone());
+            arguments.push(match indices.get(position) {
+                Some(domain) => indexed::runtime_index_argument(domain, arg),
+                None => arg.clone(),
+            });
         }
         Ok(Some(Fold {
             group: id,

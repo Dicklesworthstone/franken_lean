@@ -36,7 +36,6 @@ pub(super) fn operation(
             let metadata = (theorem.post, theorem.origin_reverse);
             theorem.post = true;
             theorem.origin_reverse = false;
-            theorem.permutation = false;
             metadata
         }
         _ => (true, false),

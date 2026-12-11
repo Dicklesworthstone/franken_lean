@@ -24,18 +24,93 @@ fn private_pattern_field<'a>(
 }
 
 impl Context {
-    /// Generalize exact elaborated occurrences in the goal, optionally keeping
-    /// the equation `e = x`. The parent proof applies a fresh universal theorem
-    /// to `e` and (when requested) `Eq.refl e`; no equality is assumed globally.
-    pub(in crate::source) fn generalize_proof_term(
+    pub(super) fn generalization_locations(
+        &mut self,
+        syntax: &Syntax,
+    ) -> Result<Vec<FVarId>, NatDefinitionElabError> {
+        let Some(location) = self.rewrite_locations(syntax)? else {
+            return Ok(Vec::new());
+        };
+        if location.all {
+            // getLocalHyps includes shadowed hypotheses by identity.
+            return Ok(self
+                .txn
+                .lctx
+                .decls()
+                .iter()
+                .filter(|local| !self.is_matrix_hypothesis(local))
+                .map(|local| local.id.clone())
+                .collect());
+        }
+        location
+            .hypotheses
+            .into_iter()
+            .map(|name| {
+                self.txn
+                    .lctx
+                    .find_by_user_name(&name)
+                    .filter(|local| !self.is_matrix_hypothesis(local))
+                    .map(|local| local.id.clone())
+                    .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(name)))
+            })
+            .collect()
+    }
+
+    /// Lean.Meta.generalizeHyp reverts only selected hypotheses whose types
+    /// contain a generalized expression, together with their dependents.
+    /// The goal is always generalized, even with an explicit hypothesis location.
+    pub(in crate::source) fn generalize_proof_terms(
         &mut self,
         proof: &mut ProofState<'_>,
         goal: ProofGoal,
-        name: Name,
-        equality: Option<Name>,
-        term: Typed,
+        mut targets: Vec<(Name, Option<Name>, Typed)>,
+        hypotheses: Vec<FVarId>,
     ) -> Result<(), NatDefinitionElabError> {
-        let (child, _) = self.generalized_proof_goal(proof, goal, name, equality, term)?;
+        self.txn.lctx = goal.lctx.clone();
+        self.resolve_instances_with_defaults()?;
+        self.flush(false)?;
+        for (_, _, term) in &mut targets {
+            self.tick()?;
+            term.value = self.instantiate(&term.value)?;
+            term.type_ = self.instantiate(&term.type_)?;
+            self.require_resolved(&[term.value.clone(), term.type_.clone()])?;
+        }
+        let mut removed = HashSet::new();
+        for id in hypotheses {
+            self.tick()?;
+            let ty = goal
+                .lctx
+                .find(&id)
+                .ok_or_else(|| error(TacticError::InvalidGeneralization))?;
+            let ty = self.instantiate(&ty.type_)?;
+            for (_, _, term) in &targets {
+                if self.rewrite_template(&ty, &term.value, &term.value)?.1 {
+                    removed.insert(id);
+                    break;
+                }
+            }
+        }
+        let (goal, reverted) = if removed.is_empty() {
+            (goal, Vec::new())
+        } else {
+            let (child, reverted) = self.reverted_proof_goal(proof, goal, removed)?;
+            // The original expressions are arguments to the universal theorem in
+            // the reduced context. A reverted variable cannot be such an argument.
+            let absent: HashSet<_> = reverted.iter().map(|local| local.id.clone()).collect();
+            for (_, _, term) in &targets {
+                if !self.elimination_reads(&term.value)?.is_disjoint(&absent)
+                    || !self.elimination_reads(&term.type_)?.is_disjoint(&absent)
+                {
+                    return Err(error(TacticError::InvalidGeneralization));
+                }
+            }
+            (child, reverted)
+        };
+        let (mut child, _) = self.generalize_targets(proof, goal, targets)?;
+        for local in reverted {
+            self.introduce_proof_binder(&mut child, local.user_name)?;
+        }
+        child.lctx = self.txn.lctx.clone();
         proof.work.push(Work::Goal(child));
         Ok(())
     }

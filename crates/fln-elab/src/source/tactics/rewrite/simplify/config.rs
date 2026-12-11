@@ -6,7 +6,8 @@
 //! instance's fields.
 //!
 //! A field set to its declared default changes nothing and is accepted. `arith`, `decide`,
-//! `autoUnfold`, `unfoldPartialApp` and `failIfUnchanged` are honoured. Every other field set away from its default, a field the
+//! `autoUnfold`, `unfoldPartialApp`, `failIfUnchanged` and the reduction controls are honoured.
+//! Every other field set away from its default, a field the
 //! structure does not declare, a value other than a Boolean literal, and any other configuration
 //! term (`Lean.Meta.Simp.neutralConfig`, `{ c with … }`) remain this slot's typed refusal.
 use super::*;
@@ -16,6 +17,8 @@ const EXPECTED: &str = "default simplification configuration";
 /// The configuration fields this engine honours; every other field holds its default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::source) struct SimpConfig {
+    /// Reduction rules shared by normalization and definitional matching.
+    pub(super) reductions: crate::source::reduce::SimpReductionConfig,
     /// `arith`: the linear normalization of `arith.rs`.
     pub(super) arith: bool,
     /// `decide`: closed decidable propositions become `True` or `False` (`decide.rs`).
@@ -31,6 +34,7 @@ pub(in crate::source) struct SimpConfig {
 impl Default for SimpConfig {
     fn default() -> Self {
         Self {
+            reductions: crate::source::reduce::SimpReductionConfig::default(),
             arith: false,
             decide: false,
             auto_unfold: false,
@@ -191,6 +195,10 @@ fn set_field(
         return Err(unsupported());
     };
     match field {
+        "beta" => config.reductions.beta = value,
+        "iota" => config.reductions.iota = value,
+        "zeta" => config.reductions.zeta = value,
+        "zetaUnused" => config.reductions.zeta_unused = value,
         "arith" => config.arith = value,
         "decide" => config.decide = value,
         "autoUnfold" => config.auto_unfold = value,
@@ -330,7 +338,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config, SimpConfig::default());
-        assert!(set_field(&mut config, SIMP_FIELDS, &field("zeta"), false).is_err());
+        set_field(&mut config, SIMP_FIELDS, &field("zeta"), false).unwrap();
+        set_field(&mut config, SIMP_FIELDS, &field("beta"), false).unwrap();
+        set_field(&mut config, DSIMP_FIELDS, &field("iota"), false).unwrap();
+        set_field(&mut config, DSIMP_FIELDS, &field("zetaUnused"), false).unwrap();
+        assert!(
+            !config.reductions.zeta
+                && !config.reductions.beta
+                && !config.reductions.iota
+                && !config.reductions.zeta_unused
+        );
+        assert!(set_field(&mut config, SIMP_FIELDS, &field("contextual"), true).is_err());
         assert!(set_field(&mut config, SIMP_FIELDS, &field("unknownField"), false).is_err());
         assert!(set_field(&mut config, DSIMP_FIELDS, &field("arith"), true).is_err());
         set_field(&mut config, SIMP_FIELDS, &field("decide"), true).unwrap();

@@ -239,7 +239,7 @@ fn punit() -> Declaration {
     })
 }
 
-fn pprod() -> Declaration {
+pub(super) fn pprod_declarations() -> Vec<Declaration> {
     let mut terms = Terms::new();
     let alpha = terms.local("α", Expr::sort(level("u")), BinderInfo::Default);
     let beta = terms.local("β", Expr::sort(level("v")), BinderInfo::Default);
@@ -261,10 +261,16 @@ fn pprod() -> Declaration {
         },
         RecordBudget::default(),
     )
-    .expect("fixed PProd family")
-    .into_iter()
-    .next()
-    .expect("record construction emits its family first")
+    .expect("fixed PProd family and projections")
+}
+
+/// Primitive projections in the imported Nat and List recursors require only
+/// the inductive family. The source seed installs its named getters separately.
+fn pprod() -> Declaration {
+    pprod_declarations()
+        .into_iter()
+        .next()
+        .expect("record construction emits its family first")
 }
 
 fn nat_cases_on() -> Declaration {

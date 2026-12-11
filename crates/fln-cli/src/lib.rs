@@ -264,13 +264,13 @@ const USAGE: &str = concat!(
     "  fln olean verify-rebuild [--json] [--max-bytes BYTES] PATH\n",
     "  fln ilean inspect [--json] [--max-bytes BYTES] PATH\n",
     "  fln ir inspect [--json] [--declarations] [--max-bytes BYTES] PATH\n",
-    "  fln ir run (--entry NAME | --entry-key KEY) --partition PATH [--nat N | --string TEXT | --float64-bits HEX16 | --float32-bits HEX8 | --erased] [--user NAME | --user-key KEY] [--initialize-globals | --initialize-modules] [--capture-output BYTES] [--json] [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] IR_PATH...\n",
+    "  fln ir run (--entry NAME | --entry-key KEY) --partition PATH [--nat N | --string TEXT | --float64-bits HEX16 | --float32-bits HEX8 | --erased] [--user NAME | --user-key KEY] [--initialize-globals | --initialize-modules] [--capture-output BYTES] [--stdin-text TEXT | --stdin-file PATH] [--json] [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] IR_PATH...\n",
     "    Or replace IR_PATH... with --module NAME --search-path DIR (repeatable).\n",
     "  fln audit --tcb [--json] [--max-bytes BYTES] [--olean-epoch TAG] PATH\n",
     "  fln audit --receipt [--json] [--max-bytes BYTES] PATH\n",
     "  fln audit --transparency-log [--json] DIR\n",
     "  fln audit --audit-bundle [--json] [--max-bytes BYTES] PATH\n",
-    "  fln why-trusts [--json] [--max-bytes BYTES] [--max-nodes N] [--olean-epoch TAG] NAME PATH\n",
+    "  fln why-trusts [--json] [--max-bytes BYTES] [--max-nodes N] [--olean-epoch TAG] NAME PATH [ROOT...]\n",
     "  fln identity [--json]\n",
     "  fln serve-lsp\n",
     "  fln doctor [--json]\n",
@@ -358,7 +358,9 @@ const USAGE: &str = concat!(
     "its returned object never becomes a successful entry value.\n",
     "--capture-output explicitly permits bounded native stdout and diagnostic\n",
     "capture. The report retains exact accepted bytes on success or exhaustion;\n",
-    "stream reads and other host I/O remain unavailable. Raw returned objects\n",
+    "--stdin-text supplies UTF-8 input and --stdin-file supplies raw bytes.\n",
+    "stdin.read and stdin.getLine share the input and stop at its end.\n",
+    "Raw returned objects\n",
     "have value:null and a physical valueKind; no IO-result semantics are guessed.\n",
     "`check-olean` checks every declaration in one import-free pinned-format\n",
     ".olean, or directories containing one closed import set, through K1 and the\n",
@@ -415,8 +417,9 @@ const USAGE: &str = concat!(
     "extensions, and it does not yet track plugins or façade classes.\n",
     "`why-trusts NAME` reports the bounded trust closure of one decoded\n",
     "constant: every axiom reachable by following constant references through\n",
-    "declaration types and definition/theorem/opaque bodies across the closed\n",
-    "set. Recursor reduction rules, instance selection, and rewrite provenance\n",
+    "declaration types, bodies, and inductive constructors across the closed\n",
+    "set. Supply the package, toolchain and dependency directories as separate\n",
+    "roots. Recursor reduction rules, instance selection, and rewrite provenance\n",
     "are not traversed; this is not the Palimpsest causal graph.\n",
     "`identity` prints the baked build facts: package version, product root,\n",
     "modes, and the SUITE.lock reference/corpus/toolchain pins this binary was\n",
@@ -687,6 +690,7 @@ enum MultiplexerCommand {
     WhyTrusts {
         name: String,
         path: PathBuf,
+        roots: Vec<PathBuf>,
         max_bytes: usize,
         max_nodes: usize,
         json: bool,
@@ -1726,9 +1730,9 @@ fn parse_why_trusts(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usag
     else {
         return Ok(MultiplexerCommand::Help);
     };
-    let [name, path] = paths.as_slice() else {
+    let [name, path, roots @ ..] = paths.as_slice() else {
         return Err(UsageError(
-            "why-trusts accepts exactly one constant name and one input path".to_owned(),
+            "why-trusts requires a constant name and an input path".to_owned(),
         ));
     };
     let Some(name) = name.to_str() else {
@@ -1739,6 +1743,7 @@ fn parse_why_trusts(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usag
     Ok(MultiplexerCommand::WhyTrusts {
         name: name.to_owned(),
         path: path.clone(),
+        roots: roots.to_vec(),
         max_bytes,
         max_nodes,
         json,
@@ -12185,36 +12190,37 @@ fn render_capability_notice(command: &str, json: bool) -> MultiplexerOutput {
 #[derive(Debug)]
 enum TrustSurfaceError {
     Read(BoundedReadFailure),
-    Decode {
-        module: String,
-        error: fln::OleanDecodeError,
-    },
-    MissingCompanionParts {
-        module: String,
-        missing_server: bool,
-        missing_private: bool,
-    },
+    Decode(fln::OleanCheckError),
     MissingImports {
         module: String,
         missing: Vec<String>,
     },
     DuplicateModule(String),
+    DuplicateConstant {
+        name: String,
+        first_module: String,
+        second_module: String,
+    },
     EmptySet,
     ConstantNotFound(String),
 }
 
 impl TrustSurfaceError {
-    const fn class(&self) -> &'static str {
+    fn class(&self) -> &'static str {
         match self {
             Self::Read(error) => error.class(),
-            Self::Decode { error, .. } => error.disposition().0,
-            Self::MissingCompanionParts { .. } | Self::MissingImports { .. } => "decode",
-            Self::DuplicateModule(_) | Self::EmptySet | Self::ConstantNotFound(_) => "input",
+            Self::Decode(error) => check_olean_error_disposition(error).0,
+            Self::MissingImports { .. } => "decode",
+            Self::DuplicateModule(_)
+            | Self::DuplicateConstant { .. }
+            | Self::EmptySet
+            | Self::ConstantNotFound(_) => "input",
         }
     }
     fn exit_code(&self) -> u8 {
         match self.class() {
             "resource" | "inconclusive" => 3,
+            "internal-fault" => 4,
             _ => 1,
         }
     }
@@ -12224,27 +12230,7 @@ impl fmt::Display for TrustSurfaceError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Read(error) => error.fmt(formatter),
-            Self::Decode { module, error } => {
-                write!(formatter, "module {module}: {error}")
-            }
-            Self::MissingCompanionParts {
-                module,
-                missing_server,
-                missing_private,
-            } => {
-                let mut missing = Vec::new();
-                if *missing_server {
-                    missing.push(".olean.server");
-                }
-                if *missing_private {
-                    missing.push(".olean.private");
-                }
-                write!(
-                    formatter,
-                    "module {module}: missing module-system companion part(s): {}",
-                    missing.join(", ")
-                )
-            }
+            Self::Decode(error) => error.fmt(formatter),
             Self::MissingImports { module, missing } => {
                 let list = missing.join(", ");
                 write!(
@@ -12255,6 +12241,14 @@ impl fmt::Display for TrustSurfaceError {
             Self::DuplicateModule(module) => {
                 write!(formatter, "module {module} appears more than once")
             }
+            Self::DuplicateConstant {
+                name,
+                first_module,
+                second_module,
+            } => write!(
+                formatter,
+                "constant {name} is declared more than once (modules {first_module} and {second_module})"
+            ),
             Self::ConstantNotFound(name) => {
                 write!(
                     formatter,
@@ -12289,55 +12283,29 @@ struct DecodedTrustModule {
     decoded: fln::DecodedOlean,
 }
 
-fn trust_decode_limits(olean_epoch: Option<&str>) -> fln::OleanDecodeLimits {
-    let limits = fln::OleanDecodeLimits::new(usize::MAX);
-    match olean_epoch {
-        Some(tag) => limits
-            .with_olean_epoch_tag(tag)
-            .expect("validated olean epoch tag"),
-        None => limits,
-    }
-}
-
 fn decode_one_trust_module(
     module: &NamedOleanBytes,
     olean_epoch: Option<&str>,
 ) -> Result<DecodedTrustModule, TrustSurfaceError> {
-    let name = module.name.to_display_string();
-    let limits = trust_decode_limits(olean_epoch);
-    let decoded = match (
-        module.server_bytes.as_deref(),
-        module.private_bytes.as_deref(),
-    ) {
-        (Some(server), Some(private)) => {
-            fln::decode_olean_module_artifacts(&module.bytes, server, private, limits)
-        }
-        (server, private) => {
-            let decoded = fln::decode_olean_artifact(&module.bytes, limits);
-            match decoded {
-                Ok(decoded) if decoded.module.is_module => {
-                    return Err(TrustSurfaceError::MissingCompanionParts {
-                        module: name,
-                        missing_server: server.is_none(),
-                        missing_private: private.is_none(),
-                    });
-                }
-                Ok(_) if server.is_some() || private.is_some() => {
-                    Err(fln::OleanDecodeError::UnexpectedCompanionParts)
-                }
-                other => other,
-            }
-        }
-    };
-    let decoded = match decoded {
-        Ok(decoded) => decoded,
-        Err(error) => {
-            return Err(TrustSurfaceError::Decode {
-                module: name,
-                error,
-            });
-        }
-    };
+    let mut limits = fln::OleanCheckLimits::new(
+        usize::MAX,
+        fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
+    );
+    if let Some(tag) = olean_epoch {
+        limits = limits
+            .with_olean_epoch_tag(tag)
+            .expect("validated olean epoch tag");
+    }
+    let decoded = fln::decode_olean_module_input(
+        &fln::OleanModuleInput {
+            name: &module.name,
+            artifact: &module.bytes,
+            server_artifact: module.server_bytes.as_deref(),
+            private_artifact: module.private_bytes.as_deref(),
+        },
+        limits,
+    )
+    .map_err(TrustSurfaceError::Decode)?;
     Ok(DecodedTrustModule {
         name: module.name.clone(),
         decoded,
@@ -12383,7 +12351,7 @@ fn decode_trust_surface(
 /// dotted components overlap `target`'s namespace, then the rest sorted.
 fn why_trusts_probe_order(
     target: &str,
-    by_name: &BTreeMap<String, &OleanModulePaths>,
+    by_name: &BTreeMap<String, OleanModulePaths>,
 ) -> Vec<String> {
     let mut order = Vec::with_capacity(by_name.len());
     let mut queued = BTreeSet::new();
@@ -12438,9 +12406,10 @@ fn why_trusts_probe_order(
 /// Resolve `target` lazily inside an `.olean` directory, then read and decode
 /// only its owning module and transitive import closure instead of loading
 /// every unrelated `.olean` in the tree.
-fn decode_why_trusts_directory(
-    target_display: &str,
-    root: &Path,
+fn decode_why_trusts_directories<'a>(
+    target: &fln::Name,
+    roots: impl IntoIterator<Item = &'a Path>,
+    artifact: Option<&Path>,
     max_bytes: usize,
     olean_epoch: Option<&str>,
 ) -> Result<Vec<DecodedTrustModule>, TrustSurfaceError> {
@@ -12449,9 +12418,10 @@ fn decode_why_trusts_directory(
         fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
     )
     .max_modules;
-    decode_why_trusts_directory_with_limit_and_epoch(
-        target_display,
-        root,
+    decode_why_trusts_directories_with_limit_and_epoch(
+        target,
+        roots,
+        artifact,
         max_bytes,
         module_limit,
         olean_epoch,
@@ -12465,30 +12435,74 @@ fn decode_why_trusts_directory_with_limit(
     max_bytes: usize,
     module_limit: usize,
 ) -> Result<Vec<DecodedTrustModule>, TrustSurfaceError> {
-    decode_why_trusts_directory_with_limit_and_epoch(
-        target_display,
-        root,
+    let target = fln::Name::from_components(target_display.split('.'));
+    decode_why_trusts_directories_with_limit_and_epoch(
+        &target,
+        [root],
+        None,
         max_bytes,
         module_limit,
         None,
     )
 }
 
-fn decode_why_trusts_directory_with_limit_and_epoch(
-    target_display: &str,
-    root: &Path,
+fn decode_why_trusts_directories_with_limit_and_epoch<'a>(
+    target: &fln::Name,
+    roots: impl IntoIterator<Item = &'a Path>,
+    artifact: Option<&Path>,
     max_bytes: usize,
     module_limit: usize,
     olean_epoch: Option<&str>,
 ) -> Result<Vec<DecodedTrustModule>, TrustSurfaceError> {
     const MAX_PROBE_CACHE: usize = 16;
+    let canonical = |path: &Path| {
+        path.canonicalize().map_err(|error| {
+            TrustSurfaceError::Read(BoundedReadFailure::Input {
+                subject: "trust-surface root",
+                detail: format!("cannot resolve {}: {error}", path.display()),
+            })
+        })
+    };
+    let artifact = artifact.map(canonical).transpose()?;
+    let mut indexed_artifact = None;
 
-    let entries = index_olean_directory(root).map_err(TrustSurfaceError::Read)?;
-    let mut by_name: BTreeMap<String, &OleanModulePaths> = BTreeMap::new();
-    for entry in &entries {
-        let name = entry.name.to_display_string();
-        if by_name.insert(name.clone(), entry).is_some() {
-            return Err(TrustSurfaceError::DuplicateModule(name));
+    let mut by_name = BTreeMap::new();
+    for root in roots {
+        let metadata = std::fs::symlink_metadata(root).map_err(|error| {
+            TrustSurfaceError::Read(BoundedReadFailure::Input {
+                subject: "trust-surface root",
+                detail: format!("cannot inspect {}: {error}", root.display()),
+            })
+        })?;
+        if !metadata.is_dir() {
+            return Err(TrustSurfaceError::Read(BoundedReadFailure::Input {
+                subject: "trust-surface root",
+                detail: format!(
+                    "{} must be a real directory in a module set",
+                    root.display()
+                ),
+            }));
+        }
+        // Resolve roots once so an explicitly selected artifact inside a root
+        // receives its full module name, even with relative command-line paths.
+        let root = canonical(root)?;
+        for entry in index_olean_directory(&root).map_err(TrustSurfaceError::Read)? {
+            let name = entry.name.to_display_string();
+            if artifact.as_ref() == Some(&entry.public)
+                && let Some(previous) = indexed_artifact.replace(name.clone())
+                && previous != name
+            {
+                return Err(TrustSurfaceError::Read(BoundedReadFailure::Input {
+                    subject: "trust-surface root",
+                    detail: format!(
+                        "{} has conflicting module names {previous} and {name}",
+                        entry.public.display()
+                    ),
+                }));
+            }
+            if by_name.insert(name.clone(), entry).is_some() {
+                return Err(TrustSurfaceError::DuplicateModule(name));
+            }
         }
     }
 
@@ -12496,7 +12510,32 @@ fn decode_why_trusts_directory_with_limit_and_epoch(
     let mut probed = 0_usize;
     let mut probe_cache: BTreeMap<String, DecodedTrustModule> = BTreeMap::new();
     let mut owner: Option<(String, DecodedTrustModule)> = None;
-    for candidate in why_trusts_probe_order(target_display, &by_name) {
+    let target_display = target.to_display_string();
+    // An explicit artifact anchors the import closure. Never substitute an
+    // unrelated root's module just because it defines the queried constant.
+    let candidates = match (artifact.as_deref(), indexed_artifact) {
+        (_, Some(indexed)) => vec![indexed],
+        (Some(path), None) => {
+            probed = probed.saturating_add(1);
+            if probed > module_limit {
+                return Err(TrustSurfaceError::Read(BoundedReadFailure::TooLarge {
+                    subject: ".olean module count",
+                    observed: probed,
+                    limit: module_limit,
+                }));
+            }
+            let raw = read_trust_artifact(path, &mut total_bytes, max_bytes)
+                .map_err(TrustSurfaceError::Read)?;
+            let name = raw.name.to_display_string();
+            if by_name.contains_key(&name) {
+                return Err(TrustSurfaceError::DuplicateModule(name));
+            }
+            owner = Some((name, decode_one_trust_module(&raw, olean_epoch)?));
+            Vec::new()
+        }
+        (None, None) => why_trusts_probe_order(&target_display, &by_name),
+    };
+    for candidate in candidates {
         probed = probed.saturating_add(1);
         if probed > module_limit {
             return Err(TrustSurfaceError::Read(BoundedReadFailure::TooLarge {
@@ -12505,16 +12544,17 @@ fn decode_why_trusts_directory_with_limit_and_epoch(
                 limit: module_limit,
             }));
         }
-        let entry = by_name[&candidate];
+        let entry = &by_name[&candidate];
         let raw = read_olean_module_bytes(entry, &mut total_bytes, max_bytes)
             .map_err(TrustSurfaceError::Read)?;
         let decoded = decode_one_trust_module(&raw, olean_epoch)?;
-        let defines_target = decoded
-            .decoded
-            .constants
-            .iter()
-            .any(|info| info.name().to_display_string() == target_display);
-        if defines_target {
+        if artifact.is_some()
+            || decoded
+                .decoded
+                .constants
+                .iter()
+                .any(|info| info.name() == target)
+        {
             owner = Some((candidate, decoded));
             break;
         }
@@ -12562,7 +12602,7 @@ fn decode_why_trusts_directory_with_limit_and_epoch(
             let next = if let Some(cached) = probe_cache.remove(&imported) {
                 cached
             } else {
-                let entry = by_name[&imported];
+                let entry = &by_name[&imported];
                 let raw = read_olean_module_bytes(entry, &mut total_bytes, max_bytes)
                     .map_err(TrustSurfaceError::Read)?;
                 decode_one_trust_module(&raw, olean_epoch)?
@@ -12571,51 +12611,6 @@ fn decode_why_trusts_directory_with_limit_and_epoch(
         }
     }
     Ok(closure)
-}
-
-/// Constant-reference closure over decoded types and definition/theorem/
-/// opaque bodies. Recursor reduction rules and instance selections are NOT
-/// traversed; the report states that scope explicitly.
-fn collect_const_refs(root: &fln::Expr, refs: &mut Vec<String>) {
-    let mut stack = vec![root];
-    while let Some(expr) = stack.pop() {
-        match expr.node() {
-            fln::ExprNode::Const { name, .. } => refs.push(name.to_display_string()),
-            fln::ExprNode::App { f, a } => {
-                stack.push(a);
-                stack.push(f);
-            }
-            fln::ExprNode::Lam {
-                binder_type, body, ..
-            }
-            | fln::ExprNode::ForallE {
-                binder_type, body, ..
-            } => {
-                stack.push(binder_type);
-                stack.push(body);
-            }
-            fln::ExprNode::LetE {
-                type_, value, body, ..
-            } => {
-                stack.push(body);
-                stack.push(value);
-                stack.push(type_);
-            }
-            fln::ExprNode::MData { expr, .. } | fln::ExprNode::Proj { expr, .. } => {
-                stack.push(expr);
-            }
-            _ => {}
-        }
-    }
-}
-
-const fn trust_value(info: &fln::ConstantInfo) -> Option<&fln::Expr> {
-    match info {
-        fln::ConstantInfo::Defn(value) => Some(&value.value),
-        fln::ConstantInfo::Thm(value) => Some(&value.value),
-        fln::ConstantInfo::Opaque(value) => Some(&value.value),
-        _ => None,
-    }
 }
 
 /// Load the `.olean` bytes behind a trust-surface root: a directory holding a
@@ -12646,14 +12641,20 @@ fn load_trust_modules(
             ),
         });
     }
-    let mut total = 0_usize;
-    let bytes = read_bounded_cumulative(path, &mut total, max_bytes, ".olean artifact")?;
+    let mut total = 0;
+    Ok(vec![read_trust_artifact(path, &mut total, max_bytes)?])
+}
+
+fn read_trust_artifact(
+    path: &Path,
+    total: &mut usize,
+    max_bytes: usize,
+) -> Result<NamedOleanBytes, BoundedReadFailure> {
+    let bytes = read_bounded_cumulative(path, total, max_bytes, ".olean artifact")?;
     let server_path = path.with_extension("olean.server");
-    let server_bytes =
-        read_optional_olean_companion_cumulative(&server_path, &mut total, max_bytes)?;
+    let server_bytes = read_optional_olean_companion_cumulative(&server_path, total, max_bytes)?;
     let private_path = path.with_extension("olean.private");
-    let private_bytes =
-        read_optional_olean_companion_cumulative(&private_path, &mut total, max_bytes)?;
+    let private_bytes = read_optional_olean_companion_cumulative(&private_path, total, max_bytes)?;
     let stem = path
         .file_stem()
         .and_then(std::ffi::OsStr::to_str)
@@ -12662,12 +12663,12 @@ fn load_trust_modules(
             detail: format!("module name from {} is not UTF-8", path.display()),
         })?;
     let name = fln::Name::from_components(stem.split('.'));
-    Ok(vec![NamedOleanBytes {
+    Ok(NamedOleanBytes {
         name,
         bytes,
         server_bytes,
         private_bytes,
-    }])
+    })
 }
 
 fn run_trust_surface_failure(error: &TrustSurfaceError, json: bool) -> MultiplexerOutput {
@@ -13223,6 +13224,7 @@ struct WhyTrustsReport {
 fn why_trusts(
     target: &str,
     path: &Path,
+    roots: &[PathBuf],
     max_bytes: usize,
     max_nodes: usize,
     olean_epoch: Option<&str>,
@@ -13243,81 +13245,68 @@ fn why_trusts(
                 detail: format!("refusing symlink {}", path.display()),
             }));
         }
-        let decoded = if metadata.is_dir() {
-            decode_why_trusts_directory(&wanted_display, path, max_bytes, olean_epoch)?
+        let decoded = if metadata.is_dir() || metadata.is_file() && !roots.is_empty() {
+            decode_why_trusts_directories(
+                &wanted,
+                metadata
+                    .is_dir()
+                    .then_some(path)
+                    .into_iter()
+                    .chain(roots.iter().map(PathBuf::as_path)),
+                metadata.is_file().then_some(path),
+                max_bytes,
+                olean_epoch,
+            )?
         } else {
             let modules = load_trust_modules(path, max_bytes).map_err(TrustSurfaceError::Read)?;
             decode_trust_surface(modules, olean_epoch)?
         };
-        let mut index: BTreeMap<String, (String, &fln::ConstantInfo)> = BTreeMap::new();
+        let mut index: BTreeMap<&fln::Name, (&fln::Name, &fln::ConstantInfo)> = BTreeMap::new();
         for module in &decoded {
-            let module_name = module.name.to_display_string();
             for info in &module.decoded.constants {
-                index
-                    .entry(info.name().to_display_string())
-                    .or_insert((module_name.clone(), info));
+                match index.entry(info.name()) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert((&module.name, info));
+                    }
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        return Err(TrustSurfaceError::DuplicateConstant {
+                            name: info.name().to_display_string(),
+                            first_module: entry.get().0.to_display_string(),
+                            second_module: module.name.to_display_string(),
+                        });
+                    }
+                }
             }
         }
-        let Some((target_module, _)) = index.get(&wanted_display) else {
-            return Err(TrustSurfaceError::ConstantNotFound(wanted_display.clone()));
+        let Some(&(target_module, target_info)) = index.get(&wanted) else {
+            return Err(TrustSurfaceError::ConstantNotFound(wanted_display));
         };
-        let target_module = target_module.clone();
-
-        let mut visited: BTreeSet<String> = BTreeSet::new();
-        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-        queue.push_back(wanted_display.clone());
-        let mut axioms: Vec<String> = Vec::new();
-        let mut unresolved_sample: Vec<String> = Vec::new();
-        let mut unresolved_total = 0_usize;
-        let mut truncated = false;
-        while let Some(name) = queue.pop_front() {
-            if visited.contains(&name) {
-                continue;
-            }
-            if visited.len() >= max_nodes {
-                truncated = true;
-                break;
-            }
-            visited.insert(name.clone());
-            let Some((_, info)) = index.get(&name) else {
-                unresolved_total += 1;
-                if unresolved_sample.len() < WHY_TRUSTS_MAX_UNRESOLVED_SAMPLE
-                    && !unresolved_sample.contains(&name)
-                {
-                    unresolved_sample.push(name);
-                }
-                continue;
-            };
-            if matches!(info, fln::ConstantInfo::Axiom(_)) {
-                axioms.push(name);
-                continue;
-            }
-            let mut refs = Vec::new();
-            collect_const_refs(&info.constant_val().type_, &mut refs);
-            if let Some(value) = trust_value(info) {
-                collect_const_refs(value, &mut refs);
-            }
-            for reference in refs {
-                if !visited.contains(&reference) {
-                    queue.push_back(reference);
-                }
-            }
-        }
+        let closure = fln::axioms::collect(
+            &wanted,
+            |name| index.get(name).map(|&(_, info)| info),
+            max_nodes,
+            usize::MAX,
+        );
+        let mut axioms: Vec<_> = closure
+            .axioms
+            .iter()
+            .map(fln::Name::to_display_string)
+            .collect();
         axioms.sort();
-        axioms.dedup();
-        let kind = index
-            .get(&wanted_display)
-            .map(|(_, info)| info.kind_name())
-            .unwrap_or("unknown");
         let report = WhyTrustsReport {
             target: wanted_display,
-            module: target_module,
-            kind,
+            module: target_module.to_display_string(),
+            kind: target_info.kind_name(),
             axioms,
-            visited: visited.len(),
-            unresolved_sample,
-            unresolved_total,
-            truncated,
+            visited: closure.visited,
+            unresolved_total: closure.unresolved.len(),
+            unresolved_sample: closure
+                .unresolved
+                .iter()
+                .take(WHY_TRUSTS_MAX_UNRESOLVED_SAMPLE)
+                .map(fln::Name::to_display_string)
+                .collect(),
+            truncated: closure.truncated,
         };
         Ok(render_why_trusts(&report, json))
     };
@@ -13364,7 +13353,7 @@ fn render_why_trusts(report: &WhyTrustsReport, json: bool) -> MultiplexerOutput 
         concat!("why-trusts: {}\n", "module: {}\n", "kind: {}\n",),
         report.target, report.module, report.kind,
     );
-    let axioms_label = if report.truncated {
+    let axioms_label = if report.truncated || report.unresolved_total > 0 {
         "axioms (partial)"
     } else {
         "axioms"
@@ -13388,7 +13377,7 @@ fn render_why_trusts(report: &WhyTrustsReport, json: bool) -> MultiplexerOutput 
         report.unresolved_total
     ));
     stdout.push_str(
-        "scope: decoded types and definition/theorem/opaque bodies; recursor rules, instance selections, and rewrite provenance are not traversed\n",
+        "scope: decoded types, definition/theorem/opaque bodies, and inductive constructors; recursor rules, instance selections, and rewrite provenance are not traversed\n",
     );
     why_trusts_output(report, stdout)
 }
@@ -13398,15 +13387,22 @@ fn render_why_trusts(report: &WhyTrustsReport, json: bool) -> MultiplexerOutput 
 /// the inconclusive one: "axioms: none" from a partial walk is not an answer
 /// (bead `fln-front-door-residuals-0f6x`).
 fn why_trusts_output(report: &WhyTrustsReport, stdout: String) -> MultiplexerOutput {
-    if !report.truncated {
+    let reason = if report.truncated {
+        format!(
+            "the walk stopped at --max-nodes after {} constants",
+            report.visited
+        )
+    } else if report.unresolved_total > 0 {
+        format!(
+            "{} referenced constants could not be resolved",
+            report.unresolved_total
+        )
+    } else {
         return MultiplexerOutput::success(stdout);
-    }
+    };
     MultiplexerOutput {
         stdout,
-        stderr: format!(
-            "fln why-trusts: inconclusive: the walk stopped at --max-nodes after {} constants; the axiom list is partial\n",
-            report.visited
-        ),
+        stderr: format!("fln why-trusts: inconclusive: {reason}; the axiom list is partial\n"),
         exit_code: 3,
     }
 }
@@ -17059,6 +17055,7 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
         Ok(MultiplexerCommand::WhyTrusts {
             name,
             path,
+            roots,
             max_bytes,
             max_nodes,
             json,
@@ -17066,6 +17063,7 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
         }) => why_trusts(
             &name,
             &path,
+            &roots,
             max_bytes,
             max_nodes,
             olean_epoch.as_deref(),
@@ -19176,7 +19174,7 @@ mod tests {
         CHECK_OLEAN_SCHEMA, FLBC_RUN_SCHEMA, ILEAN_INSPECT_SCHEMA, IR_INSPECT_SCHEMA,
         NamedOleanBytes, OLEAN_DIFF_SCHEMA, OLEAN_INSPECT_SCHEMA, OLEAN_REBUILD_SCHEMA,
         RECEIPT_SET_SCHEMA, SOURCE_RUN_KERNEL_STACK_BYTES, SOURCE_RUN_SCHEMA, SourcePresentation,
-        SourcePublication, SourceSidecarPublication, admission_error_disposition,
+        SourcePublication, SourceSidecarPublication, admission_error_disposition, audit_tcb,
         check_olean_bytes, check_olean_module_bytes, derive_lean_installation_paths,
         diff_olean_bytes, execute_flbc_bytes, execute_source_bytes,
         execute_source_bytes_with_publisher, execution_error_disposition, inspect_ilean_bytes,
@@ -19184,11 +19182,11 @@ mod tests {
         olean_write_error_disposition, parse_source_run, read_bounded_from,
         render_lean_source_commands, render_lean_source_module_commands, run, run_lean,
         run_lean_with_input, source_failure, source_import_relative_path,
-        verify_olean_rebuild_bytes,
+        verify_olean_rebuild_bytes, why_trusts,
     };
     use std::ffi::OsString;
     use std::io::Cursor;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     const PINNED_OLEAN: &[u8] =
         include_bytes!("../../../tribunal/fixtures/c3/Init.BinderNameHint.olean");
@@ -19822,10 +19820,10 @@ mod tests {
                     (class, false, code)
                 );
             }
-            let trust = TrustSurfaceError::Decode {
-                module: "Header".into(),
+            let trust = TrustSurfaceError::Decode(fln::OleanCheckError::ModuleDecode {
+                module: fln::Name::from_components(["Header"]),
                 error: raw.clone(),
-            };
+            });
             assert_eq!((trust.class(), trust.exit_code()), (class, code));
             for out in [
                 inspect_failure(OleanInspectFailure::Decode(raw.clone()), true),
@@ -22403,6 +22401,59 @@ mod tests {
     }
 
     #[test]
+    fn trust_queries_require_the_complete_module_artifact_chain() {
+        let root = unique_scratch_root("trust-module-parts");
+        let path = root.join("Exported.olean");
+        let bytes = fln::encode_olean_module(
+            fln::OleanModuleWriteInput {
+                is_module: true,
+                imports: &[],
+                constants: &[],
+                extra_const_names: &[],
+            },
+            fln::OleanWriteHeader {
+                version: fln::OLEAN_ACCEPTED_VERSIONS[0],
+                flags: 1,
+                lean_version: fln::OLEAN_PIN_TAG.trim_start_matches('v'),
+                githash: fln::OLEAN_PIN_COMMIT,
+                base_addr: fln::OLEAN_REGION_ALIGN as u64,
+            },
+            fln::OleanWriteBudget::default(),
+        )
+        .unwrap()
+        .bytes;
+        std::fs::write(&path, &bytes).unwrap();
+        for (server, private, expected) in [
+            (false, false, ".olean.server and .olean.private"),
+            (true, false, ".olean.private"),
+            (false, true, ".olean.server"),
+        ] {
+            let file = root.join(format!("Parts{server}{private}.olean"));
+            std::fs::write(&file, &bytes).unwrap();
+            if server {
+                std::fs::write(file.with_extension("olean.server"), &bytes).unwrap();
+            }
+            if private {
+                std::fs::write(file.with_extension("olean.private"), &bytes).unwrap();
+            }
+            for output in [
+                audit_tcb(&file, 1_000_000, None, true),
+                why_trusts("Absent", &file, &[], 1_000_000, 10, None, true),
+            ] {
+                assert_eq!(output.exit_code, 1);
+                assert!(output.stderr.contains(expected), "{}", output.stderr);
+                assert!(output.stdout.is_empty());
+            }
+        }
+        let directory = root.join("closed");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("Exported.olean"), &bytes).unwrap();
+        let output = why_trusts("Absent", &directory, &[], 1_000_000, 10, None, true);
+        assert_eq!(output.exit_code, 1);
+        assert!(output.stderr.contains(".olean.server and .olean.private"));
+    }
+
+    #[test]
     fn why_trusts_traces_a_target_to_its_axioms() {
         let root = unique_scratch_root("why-trusts");
         let snapshot = checked_snapshot_fixture(&root);
@@ -22506,6 +22557,8 @@ mod tests {
                 }),
             ],
         );
+        let witness = fln::Name::from_components(["Mid", "Witness"]);
+        let constructor = fln::Name::from_components(["Mid", "Witness", "mk"]);
         let mid_bytes = encode_module(
             &[fln::OleanModuleImport {
                 module: fln::Name::from_components(["Base"]),
@@ -22513,15 +22566,60 @@ mod tests {
                 is_exported: false,
                 is_meta: false,
             }],
-            &[fln::ConstantInfo::Thm(fln::TheoremVal {
-                base: fln::ConstantVal {
-                    name: mid_thm,
-                    level_params: Vec::new(),
-                    type_: fln::Expr::const_(base_prop.clone(), Vec::new()),
-                },
-                value: fln::Expr::const_(base_ax, Vec::new()),
-                all: Vec::new(),
-            })],
+            &[
+                fln::ConstantInfo::Thm(fln::TheoremVal {
+                    base: fln::ConstantVal {
+                        name: mid_thm,
+                        level_params: Vec::new(),
+                        type_: fln::Expr::const_(base_prop.clone(), Vec::new()),
+                    },
+                    value: fln::Expr::const_(base_ax, Vec::new()),
+                    all: Vec::new(),
+                }),
+                fln::ConstantInfo::Induct(fln::InductiveVal {
+                    base: fln::ConstantVal {
+                        name: witness.clone(),
+                        level_params: vec![],
+                        type_: fln::Expr::sort(fln::Level::zero()),
+                    },
+                    num_params: 0,
+                    num_indices: 0,
+                    all: vec![witness.clone()],
+                    ctors: vec![constructor.clone()],
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }),
+                fln::ConstantInfo::Ctor(fln::ConstructorVal {
+                    base: fln::ConstantVal {
+                        name: constructor,
+                        level_params: vec![],
+                        type_: fln::Expr::forall_e(
+                            fln::Name::anonymous(),
+                            fln::Expr::const_(base_prop.clone(), vec![]),
+                            fln::Expr::const_(witness.clone(), vec![]),
+                            fln::BinderInfo::Default,
+                        ),
+                    },
+                    induct: witness,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                }),
+                fln::ConstantInfo::Axiom(fln::AxiomVal {
+                    base: fln::ConstantVal {
+                        name: fln::Name::from_components(["Mid", "incomplete"]),
+                        level_params: vec![],
+                        type_: fln::Expr::const_(
+                            fln::Name::from_components(["MissingType"]),
+                            vec![],
+                        ),
+                    },
+                    is_unsafe: false,
+                }),
+            ],
         );
         let broken_bytes = encode_module(
             &[fln::OleanModuleImport {
@@ -22574,6 +22672,187 @@ mod tests {
             "{}",
             robot.stdout
         );
+
+        // The constructor is the only route to Base.P from the inductive;
+        // the axiom's own type is the only route from Base.ax.
+        for (target, expected) in [
+            ("Mid.Witness", r#""axioms":["Base.P"]"#),
+            ("Base.ax", r#""axioms":["Base.P","Base.ax"]"#),
+        ] {
+            let output = why_trusts(target, &dir, &[], tight_limit, 16, None, true);
+            assert_eq!(output.exit_code, 0, "{}", output.stderr);
+            assert!(output.stdout.contains(expected), "{}", output.stdout);
+        }
+        let incomplete = why_trusts("Mid.incomplete", &dir, &[], tight_limit, 16, None, true);
+        assert_eq!(incomplete.exit_code, 3, "{}", incomplete.stdout);
+        assert!(
+            incomplete
+                .stdout
+                .contains(r#""unresolvedSample":["MissingType"]"#)
+        );
+        assert!(incomplete.stderr.contains("inconclusive"));
+
+        let package = unique_scratch_root("why-trusts-package");
+        let toolchain = unique_scratch_root("why-trusts-library");
+        std::fs::write(package.join("Mid.olean"), &mid_bytes).unwrap();
+        std::fs::write(toolchain.join("Base.olean"), &base_bytes).unwrap();
+        let query = |first: &Path, second: &Path, limit: usize| {
+            run([
+                OsString::from("why-trusts"),
+                OsString::from("--json"),
+                OsString::from("--max-bytes"),
+                OsString::from(limit.to_string()),
+                OsString::from("Mid.Witness"),
+                first.as_os_str().to_owned(),
+                second.as_os_str().to_owned(),
+            ])
+        };
+        for (first, second) in [(&package, &toolchain), (&toolchain, &package)] {
+            let output = query(first, second, tight_limit);
+            assert_eq!(output.exit_code, 0, "{}", output.stderr);
+            assert!(
+                output.stdout.contains(r#""axioms":["Base.P"]"#),
+                "{}",
+                output.stdout
+            );
+        }
+        // A file anchors the closure even when a dependency root contains a
+        // different module which also defines the target. Only reachable
+        // module parts consume the shared byte budget.
+        let artifact = package.join("Mid.olean");
+        std::fs::write(toolchain.join("Unrelated.olean"), &mid_bytes).unwrap();
+        let explicit = query(&artifact, &toolchain, tight_limit);
+        assert_eq!(explicit.exit_code, 0, "{}", explicit.stderr);
+        assert_eq!(
+            explicit.stdout,
+            query(&package, &toolchain, tight_limit).stdout
+        );
+        assert_eq!(query(&artifact, &toolchain, tight_limit - 1).exit_code, 3);
+        let indexed = why_trusts(
+            "Base.P",
+            &artifact,
+            &[package.clone(), toolchain.clone()],
+            tight_limit,
+            16,
+            None,
+            true,
+        );
+        assert_eq!(indexed.exit_code, 0, "{}", indexed.stderr);
+        assert!(indexed.stdout.contains(r#""module":"Base""#));
+        let isolated = unique_scratch_root("why-trusts-isolated").join("Isolated.olean");
+        std::fs::write(&isolated, empty_olean_fixture(&[])).unwrap();
+        let absent = query(&isolated, &toolchain, tight_limit);
+        assert_eq!(absent.exit_code, 1);
+        assert!(absent.stderr.contains("is not present in the supplied set"));
+        let conflicting = unique_scratch_root("why-trusts-conflicting-module");
+        std::fs::write(conflicting.join("Mid.olean"), &mid_bytes).unwrap();
+        let collision = query(&artifact, &conflicting, tight_limit);
+        assert_eq!(collision.exit_code, 1);
+        assert!(
+            collision
+                .stderr
+                .contains("module Mid appears more than once")
+        );
+        #[cfg(unix)]
+        {
+            let link = isolated.with_file_name("Linked.olean");
+            std::os::unix::fs::symlink(&artifact, &link).unwrap();
+            let linked = query(&link, &toolchain, tight_limit);
+            assert_eq!(linked.exit_code, 1);
+            assert!(linked.stderr.contains("refusing symlink"));
+            std::os::unix::fs::symlink(&artifact, isolated.with_extension("olean.server")).unwrap();
+            let linked = query(&isolated, &toolchain, tight_limit);
+            assert_eq!(linked.exit_code, 1);
+            assert!(linked.stderr.contains("refusing symlink"));
+        }
+        let parent = unique_scratch_root("why-trusts-overlapping-roots");
+        let nested = parent.join("Nested");
+        std::fs::create_dir(&nested).unwrap();
+        let file = nested.join("Mid.olean");
+        std::fs::write(&file, &mid_bytes).unwrap();
+        for roots in [
+            [parent.clone(), nested.clone()],
+            [nested.clone(), parent.clone()],
+        ] {
+            let ambiguous = why_trusts("Mid.Witness", &file, &roots, tight_limit, 16, None, true);
+            assert_eq!(ambiguous.exit_code, 1);
+            assert!(ambiguous.stderr.contains("conflicting module names"));
+        }
+        let short = query(&package, &toolchain, tight_limit - 1);
+        assert_eq!(short.exit_code, 3, "{}", short.stderr);
+        let duplicate = query(&package, &package, tight_limit);
+        assert_eq!(duplicate.exit_code, 1, "{}", duplicate.stdout);
+        assert!(
+            duplicate
+                .stderr
+                .contains("module Mid appears more than once")
+        );
+
+        // Reject an owner-module definition that masks an imported axiom
+        // with the same structural name. Previously first-wins indexing
+        // reported Shadow.target's closure as complete and axiom-free.
+        let shadow = unique_scratch_root("why-trusts-duplicate-constant");
+        let definition = |name: fln::Name, value: fln::Expr| {
+            fln::ConstantInfo::Defn(fln::DefinitionVal {
+                all: vec![name.clone()],
+                base: fln::ConstantVal {
+                    name,
+                    level_params: vec![],
+                    type_: fln::Expr::sort(fln::Level::zero()),
+                },
+                value,
+                hints: fln::ReducibilityHints::Regular(1),
+                safety: fln::DefinitionSafety::Safe,
+            })
+        };
+        let shadow_bytes = encode_module(
+            &[fln::OleanModuleImport {
+                module: fln::Name::from_components(["Base"]),
+                import_all: false,
+                is_exported: false,
+                is_meta: false,
+            }],
+            &[
+                definition(
+                    base_prop.clone(),
+                    fln::Expr::forall_e(
+                        fln::Name::from_components(["A"]),
+                        fln::Expr::sort(fln::Level::zero()),
+                        fln::Expr::bvar(0).unwrap(),
+                        fln::BinderInfo::Default,
+                    ),
+                ),
+                definition(
+                    fln::Name::from_components(["Shadow", "target"]),
+                    fln::Expr::const_(base_prop, vec![]),
+                ),
+            ],
+        );
+        std::fs::write(shadow.join("Shadow.olean"), &shadow_bytes).unwrap();
+        for (first, second) in [(&shadow, &toolchain), (&toolchain, &shadow)] {
+            for json in [false, true] {
+                let output = why_trusts(
+                    "Shadow.target",
+                    first,
+                    std::slice::from_ref(second),
+                    shadow_bytes.len() + base_bytes.len(),
+                    16,
+                    None,
+                    json,
+                );
+                assert_eq!(output.exit_code, 1, "{}", output.stdout);
+                assert!(output.stdout.is_empty());
+                assert!(
+                    output
+                        .stderr
+                        .contains("constant Base.P is declared more than once")
+                );
+                assert!(output.stderr.contains("modules Shadow and Base"));
+                if json {
+                    assert!(output.stderr.contains(r#""class":"input""#));
+                }
+            }
+        }
 
         // A missing transitive import inside the target's closure is still refused.
         let missing = run([

@@ -44,7 +44,7 @@ impl ImportedSyntaxModule {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ArtifactGrammar {
     pub(super) imported: Vec<Arc<SyntaxDecl>>,
     scoped: BTreeMap<Name, Vec<Arc<SyntaxDecl>>>,
@@ -115,7 +115,10 @@ enum ParserDispatch<'a> {
 /// The scalar prefix stack reads one common operand. General leading terms
 /// instead run their descriptions independently. Mixing those routes would
 /// let the prefix stack hide a longer description.
-fn parser_dispatch(declaration: &SyntaxDecl) -> Option<ParserDispatch<'_>> {
+fn parser_dispatch<'a>(
+    declaration: &'a SyntaxDecl,
+    categories: &BTreeSet<Name>,
+) -> Option<ParserDispatch<'a>> {
     let category = declaration.category.as_ref()?;
     if !builtin_category(category) {
         return match (&declaration.descr, declaration.leading) {
@@ -162,12 +165,10 @@ fn parser_dispatch(declaration: &SyntaxDecl) -> Option<ParserDispatch<'_>> {
             operand: *minimum,
         });
     }
-    (ends_with_atom(body, 0) || (*prec >= LEAD_PREC && ends_with_term(body, 0))).then_some(
-        ParserDispatch::Description {
-            precedence: *prec,
-            body,
-        },
-    )
+    leading_description_supported(*prec, body, categories).then_some(ParserDispatch::Description {
+        precedence: *prec,
+        body,
+    })
 }
 
 /// Account for structural equality and prefix inspection before comparing
@@ -298,7 +299,7 @@ struct Heads<'a> {
 }
 
 impl<'a> Heads<'a> {
-    fn existing(&mut self, declaration: &'a SyntaxDecl) {
+    fn existing(&mut self, declaration: &'a SyntaxDecl, categories: &BTreeSet<Name>) {
         let Some(category) = &declaration.category else {
             return;
         };
@@ -311,7 +312,7 @@ impl<'a> Heads<'a> {
         if tokens.is_empty() {
             self.primitive.insert(key);
         } else {
-            let dispatch = parser_dispatch(declaration);
+            let dispatch = parser_dispatch(declaration, categories);
             let occupied = self.tokens.entry(key).or_default();
             for token in tokens {
                 occupied.entry(token).or_default().push(dispatch);
@@ -323,6 +324,7 @@ impl<'a> Heads<'a> {
         &mut self,
         declaration: &'a SyntaxDecl,
         tokens: Vec<String>,
+        categories: &BTreeSet<Name>,
         remaining: &mut usize,
     ) -> Result<(), &'static str> {
         let category = declaration
@@ -344,7 +346,7 @@ impl<'a> Heads<'a> {
             self.primitive.insert(key);
         } else {
             let occupied = self.tokens.entry(key).or_default();
-            let dispatch = parser_dispatch(declaration);
+            let dispatch = parser_dispatch(declaration, categories);
             for token in &tokens {
                 if let Some(previous) = occupied.get(token) {
                     for previous in previous {
@@ -370,7 +372,8 @@ impl FileGrammar {
     /// beginning of a file. A refusal leaves the grammar and its caches intact.
     ///
     /// The supported subset is data-only descriptions with native aliases,
-    /// reserved first tokens, leading `term` syntax with an atom or term
+    /// reserved first tokens or a custom category's symbol/both identifier
+    /// dispatch, leading `term` syntax with an atom, custom category or term
     /// endpoint, simple Pratt prefixes, ordinary symbol/term infix syntax, and
     /// leading/trailing custom-category syntax.
     /// A lone primitive production (such as `num`) is supported in a custom
@@ -418,6 +421,14 @@ impl FileGrammar {
             .chain(self.artifact.categories.iter())
             .cloned()
             .collect();
+        let mut category_behaviors = BTreeMap::new();
+        for category in &categories {
+            let behavior = self
+                .categories
+                .get(category)
+                .ok_or("active artifact parser category has no identifier behavior")?;
+            category_behaviors.insert(category.clone(), *behavior);
+        }
         let mut names = self.constants.clone();
         let mut occupied = Heads::default();
         let mut quotations = BTreeMap::new();
@@ -434,7 +445,7 @@ impl FileGrammar {
                     .filter(|decl| self.interpolation_kinds.contains(&decl.decl)),
             )
         {
-            occupied.existing(declaration);
+            occupied.existing(declaration, &categories);
         }
         // The pass sees categories in journal order and checks every row,
         // including inactive scoped entries. Mutation begins only below.
@@ -455,7 +466,7 @@ impl FileGrammar {
                     scope,
                     category,
                     declaration,
-                    ..
+                    behavior,
                 } => {
                     if scope.is_some() {
                         return Err("scoped artifact parser categories");
@@ -468,8 +479,8 @@ impl FileGrammar {
                     if unsupported_builtin_category(category) {
                         return Err("artifact registration for an unsupported builtin category");
                     }
-                    if !builtin_category(category) {
-                        categories.insert(category.clone());
+                    if !builtin_category(category) && categories.insert(category.clone()) {
+                        category_behaviors.insert(category.clone(), *behavior);
                     }
                     names.insert(declaration.clone());
                 }
@@ -481,9 +492,13 @@ impl FileGrammar {
                     if !names.insert(declaration.decl.clone()) {
                         return Err("an artifact parser declaration is already declared");
                     }
-                    let (first, quotation) =
-                        registration(declaration, &categories, &mut remaining)?;
-                    occupied.add(declaration, first, &mut remaining)?;
+                    let (first, quotation) = registration(
+                        declaration,
+                        &categories,
+                        &category_behaviors,
+                        &mut remaining,
+                    )?;
+                    occupied.add(declaration, first, &categories, &mut remaining)?;
                     if let Some(category) = quotation {
                         if self
                             .native_categories
@@ -621,6 +636,7 @@ fn unsupported_builtin_category(category: &Name) -> bool {
 fn registration(
     declaration: &SyntaxDecl,
     categories: &BTreeSet<Name>,
+    category_behaviors: &BTreeMap<Name, IdentBehavior>,
     remaining: &mut usize,
 ) -> Result<(Vec<String>, Option<Name>), &'static str> {
     let category = declaration
@@ -634,6 +650,11 @@ fn registration(
     let term = simple(category).as_deref() == Some("term");
     let tactic = simple(category).as_deref() == Some("tactic");
     let custom = !builtin_category(category);
+    let nonreserved = tactic
+        || (custom
+            && category_behaviors
+                .get(category)
+                .is_some_and(|behavior| *behavior != IdentBehavior::Default));
     if matches!(&declaration.descr, Descr::Node { kind, .. }
         if *kind == Name::from_components(["Lean", "Parser", "Term", "quot"]))
     {
@@ -650,7 +671,7 @@ fn registration(
                 return Err("unsupported artifact leading-node precedence or kind");
             }
             check_root_kind(kind)?;
-            if term && !leading_term_supported(*prec, body) {
+            if term && !leading_term_supported(*prec, body, categories) {
                 return Err("artifact term parser is not a supported leading production");
             }
             let first = heads(body, 0);
@@ -662,7 +683,7 @@ fn registration(
             if first.is_empty() && !(custom && primitive(body, 0)) {
                 return Err("artifact leading parser has no supported first token");
             }
-            if !first.is_empty() && !dispatchable_heads(body, 0, tactic) {
+            if !first.is_empty() && !dispatchable_heads(body, 0, nonreserved) {
                 return Err("artifact leading parser has unsupported first-token behavior");
             }
             (body.as_ref(), first)
@@ -740,8 +761,8 @@ fn registration(
 /// the enclosing minimum before reading them. Open-ended descriptions require
 /// `lead` or above, unless they have the exact simple-prefix shape whose operand
 /// is handled by the Pratt stack.
-fn leading_term_supported(precedence: u32, body: &Descr) -> bool {
-    if ends_with_atom(body, 0) || (precedence >= LEAD_PREC && ends_with_term(body, 0)) {
+fn leading_term_supported(precedence: u32, body: &Descr, categories: &BTreeSet<Name>) -> bool {
+    if leading_description_supported(precedence, body, categories) {
         return true;
     }
     matches!(body, Descr::Binary(alias, left, right)
@@ -855,13 +876,13 @@ fn check_root_kind(kind: &Name) -> Result<(), &'static str> {
     }
 }
 
-// The builtin tactic category uses LeadingIdentBehavior.symbol: ordinary
-// `syntax "head" : tactic` therefore emits nonReservedSymbol head false.
-// Its exact spelling is already a key in the native tactic dispatch table,
-// without globally reserving that identifier. Other category behaviors and
-// includeIdent=true still need different lookup semantics and remain refused.
-fn dispatchable_heads(descr: &Descr, depth: usize, tactic: bool) -> bool {
-    description_heads(descr, depth, tactic).complete
+// Leading symbol/both categories emit nonReservedSymbol(false), indexed by
+// the spelling without reserving it globally. Artifact primitive productions
+// cannot overlap these heads, so both has no additional identifier candidate
+// in the supported subset. includeIdent=true and trailing identifier dispatch
+// still require different lookup semantics and remain refused.
+fn dispatchable_heads(descr: &Descr, depth: usize, nonreserved: bool) -> bool {
+    description_heads(descr, depth, nonreserved).complete
 }
 
 /// Check every constructor and return whether it may consume no input. The

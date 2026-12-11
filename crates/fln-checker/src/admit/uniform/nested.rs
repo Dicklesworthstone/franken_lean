@@ -1224,6 +1224,11 @@ fn check(
                 .declaration()
                 .constructor_metadata()
                 .ok_or_else(|| constructor_error(constructor))?;
+            // Rebuilding the auxiliary block assigns these two fields from the
+            // enclosing family. Check the original row before doing so.
+            if cm.inductive() != name || cm.num_parameters() as usize != p {
+                return Err(constructor_error(constructor));
+            }
             let (parameters, open) =
                 translator.open(entry.declaration().type_(), p, Binding::Pi, constructor)?;
             constructors.push(CtorDraft {

@@ -321,7 +321,9 @@ pub(super) fn elaborate(
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
     let request = fln_elab::source::deriving::ExistingDeriving {
-        handlers: vec![Name::from_components(["_root_", "Repr"])],
+        handlers: vec![fln_elab::source::deriving::DerivingHandler::Named(
+            Name::from_components(["_root_", "Repr"]),
+        )],
         targets: vec![target],
         scope: effective_scope,
     };

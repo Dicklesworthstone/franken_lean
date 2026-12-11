@@ -1083,3 +1083,9 @@ fn module_parser_exports_refuse_private_dependencies_and_unsupported_visibility(
 
 #[path = "source_parser_descr_auxiliaries/artifacts.rs"]
 mod artifacts;
+
+#[path = "source_parser_descr_auxiliaries/categories.rs"]
+mod categories;
+
+#[path = "source_parser_descr_auxiliaries/macro_fallback.rs"]
+mod macro_fallback;

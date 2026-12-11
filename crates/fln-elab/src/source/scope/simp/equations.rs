@@ -8,7 +8,7 @@
 use super::super::super::*;
 use super::SimpSetError;
 use fln_core::name::LeafView;
-use fln_core::options::DataValue;
+use fln_core::options::{DataValue, EquationOptions};
 use fln_env::constants::{ConstantInfo, DefinitionSafety, DefinitionVal, TheoremVal};
 use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
@@ -92,7 +92,13 @@ fn read(env: &Environment, remaining: &mut usize) -> Result<State, SimpSetError>
         let (&operation, rest) = bytes.split_first().ok_or(SimpSetError::Malformed)?;
         bytes = rest;
         let origin = crate::instances::read_name(&mut bytes).map_err(codec)?;
-        let Some(ConstantInfo::Defn(_)) = validation.find(&origin) else {
+        let Some(
+            ConstantInfo::Defn(_)
+            | ConstantInfo::Thm(_)
+            | ConstantInfo::Opaque(_)
+            | ConstantInfo::Axiom(_),
+        ) = validation.find(&origin)
+        else {
             return Err(SimpSetError::UnknownDeclaration(origin));
         };
         let [flags] = bytes else {
@@ -318,18 +324,25 @@ fn from_elab(error: NatDefinitionElabError) -> SimpSetError {
     }
 }
 
-/// Check portable meaning and return charged work. The pin's eqnOptionsExt is
-/// persistent and stores nondefaults; until its codec exists we must refuse
-/// such rows even when no simp attribute requested their equations. Defaults
-/// produce no pin row. Its eqnsExt inverse map is nonpersistent: imported
-/// getEqnsFor? reconstructs it from the real f.eq_1,... declarations instead.
-pub fn validate_export(env: &Environment, max_work: usize) -> Result<usize, SimpSetError> {
+/// Validate generated declarations and collect the owning module's nondefault
+/// options for the pin's persistent eqnOptionsExt. Its inverse eqnsExt is local.
+pub fn export_options(
+    base: &Environment,
+    env: &Environment,
+    max_work: usize,
+) -> Result<(Vec<(Name, EquationOptions)>, usize), SimpSetError> {
     let mut remaining = max_work;
     let state = read(env, &mut remaining)?;
+    let mut rows = Vec::new();
     for (name, policy) in &state.definitions {
         charge(&mut remaining, 1)?;
-        if !policy.nonrecursive || !policy.deep_recursive_split || policy.use_backward {
-            return Err(SimpSetError::UnsupportedDeclaration(name.clone()));
+        let options = EquationOptions {
+            nonrecursive: policy.nonrecursive,
+            deep_recursive_split: policy.deep_recursive_split,
+            use_backward: policy.use_backward,
+        };
+        if !base.contains(name) && options != EquationOptions::default() {
+            rows.push((name.clone(), options));
         }
     }
     let strict = super::defeq::read(env, || charge(&mut remaining, 1).map_err(failure_set))
@@ -344,7 +357,12 @@ pub fn validate_export(env: &Environment, max_work: usize) -> Result<usize, Simp
             return Err(SimpSetError::Malformed);
         }
     }
-    Ok(max_work - remaining)
+    Ok((rows, max_work - remaining))
+}
+
+/// Validate definition-time metadata without collecting any rows for export.
+pub fn validate_export(env: &Environment, max_work: usize) -> Result<usize, SimpSetError> {
+    export_options(env, env, max_work).map(|(_, work)| work)
 }
 
 fn append(
@@ -396,9 +414,11 @@ pub fn freeze_definition(
     options: &KVMap,
     _kernel: Budget,
 ) -> Result<Environment, NatDefinitionElabError> {
-    if !matches!(env.find(name), Some(ConstantInfo::Defn(_))) {
-        return Ok(env.clone());
-    }
+    let is_definition = match env.find(name) {
+        Some(ConstantInfo::Defn(_)) => true,
+        Some(ConstantInfo::Thm(_) | ConstantInfo::Opaque(_)) => false,
+        _ => return Ok(env.clone()),
+    };
     let mut remaining = MAX_WORK;
     let state = read(env, &mut remaining).map_err(failure_set)?;
     // Reusing the first definition-time policy is deliberate: a later source
@@ -406,8 +426,9 @@ pub fn freeze_definition(
     if state.definitions.contains_key(name) {
         return Ok(env.clone());
     }
-    let exposed =
-        scope.private_module.is_none() || scope.public_declarations && scope.expose_definitions;
+    let exposed = is_definition
+        && (scope.private_module.is_none()
+            || scope.public_declarations && scope.expose_definitions);
     let policy = Policy {
         exposed,
         nonrecursive: option(scope, options, "backward.eqns.nonrecursive", true)?,
@@ -421,10 +442,47 @@ pub fn freeze_definition(
     // The pin persists only nondefault options. Avoid adding native-only
     // state to every ordinary library's logical root; the engine may authorize
     // default realization separately for a definition this source owns.
-    if flags == 7 {
+    let defaults = policy.nonrecursive && policy.deep_recursive_split && !policy.use_backward;
+    if defaults && (policy.exposed || !is_definition) {
         return Ok(env.clone());
     }
     append(env, name, 0, flags).map_err(failure_set)
+}
+
+/// Restore saved choices on admitted declarations. Only visible definition bodies
+/// participate in lazy equation generation.
+pub fn register_options(
+    env: &Environment,
+    rows: &[(Name, EquationOptions)],
+) -> Result<Environment, SimpSetError> {
+    let mut remaining = MAX_WORK;
+    let mut known = read(env, &mut remaining)?.definitions;
+    let mut next = env.clone();
+    for (name, options) in rows {
+        charge(&mut remaining, 1)?;
+        if *options == EquationOptions::default() || known.contains_key(name) {
+            return Err(SimpSetError::Malformed);
+        }
+        let exposed = match env.find(name) {
+            Some(ConstantInfo::Defn(_)) => true,
+            // The pin saves options on theorem predefinitions and hidden interfaces too.
+            Some(ConstantInfo::Axiom(_) | ConstantInfo::Opaque(_) | ConstantInfo::Thm(_)) => false,
+            _ => return Err(SimpSetError::UnsupportedDeclaration(name.clone())),
+        };
+        let policy = Policy {
+            exposed,
+            nonrecursive: options.nonrecursive,
+            deep_recursive_split: options.deep_recursive_split,
+            use_backward: options.use_backward,
+        };
+        let flags = u8::from(policy.exposed)
+            | u8::from(policy.nonrecursive) << 1
+            | u8::from(policy.deep_recursive_split) << 2
+            | u8::from(policy.use_backward) << 3;
+        next = append(&next, name, 0, flags)?;
+        known.insert(name.clone(), policy);
+    }
+    Ok(next)
 }
 
 /// A complete untrusted proof candidate. An existing theorem is reusable only

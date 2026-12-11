@@ -84,6 +84,51 @@ mod generated;
 pub(crate) use generated::{quoted_builtin_operand, with_parse_errors};
 mod local_rules;
 mod macro_body;
+/// Scalar coercions erased while normalizing a macro command. Callers
+/// exporting that program must bind these pairs to the actual source scope's
+/// selected coercion behavior, just as they bind its monadic operations.
+pub fn scalar_macro_coercions(
+    command: &Syntax,
+    builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
+) -> Result<Vec<(Name, Name)>, &'static str> {
+    Ok(scalar_macro_coercion_requirements(command, builtin)?.conversions)
+}
+
+/// Source-scope coercions used by the pin's scalar quotation expansion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScalarMacroCoercions {
+    pub conversions: Vec<(Name, Name)>,
+    /// Literal categories coerced from Name to SyntaxNodeKinds by generated
+    /// TSyntax.mk or TSyntax.raw applications. This includes zero-capture quotes.
+    pub kind_literals: Vec<Name>,
+    /// Final macro_rules values coerced from TSyntax to raw Syntax. Direct
+    /// macro declarations instead generate an explicit TSyntax.raw application.
+    pub raw_results: Vec<Name>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacroRuleRegistration {
+    pub key: Name,
+    pub clauses: usize,
+    pub uses_scalar_coercions: bool,
+    pub uses_raw_coercions: bool,
+}
+
+pub fn scalar_macro_coercion_requirements(
+    command: &Syntax,
+    builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
+) -> Result<ScalarMacroCoercions, &'static str> {
+    Ok(macro_command_requirements(command, builtin)?.0)
+}
+
+/// Validate the conversions for the command and retain the pin's grouping
+/// of standalone macro_rules alternatives by first occurrence of their kind.
+pub fn macro_command_requirements(
+    command: &Syntax,
+    builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
+) -> Result<(ScalarMacroCoercions, Vec<MacroRuleRegistration>), &'static str> {
+    macro_body::macro_command_requirements(command, builtin)
+}
 mod macro_rules;
 mod modules;
 mod quotation;
@@ -1026,7 +1071,11 @@ pub(crate) fn doc_options() -> DocOptions {
 }
 
 impl ActiveGrammar {
-    fn new(tokens: BTreeSet<String>, decls: Vec<Arc<SyntaxDecl>>) -> ActiveGrammar {
+    fn new(
+        tokens: BTreeSet<String>,
+        decls: Vec<Arc<SyntaxDecl>>,
+        source_categories: BTreeSet<Name>,
+    ) -> ActiveGrammar {
         let mut operators: BTreeMap<String, Vec<(ExtensionInfix, Name, u32)>> = BTreeMap::new();
         let mut tactics: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut terms: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -1158,9 +1207,7 @@ impl ActiveGrammar {
                 }
                 (Some(category), true, descr @ Descr::Node { prec, body, .. })
                     if *category == term
-                        && (ends_with_atom(body, 0)
-                            || (*prec >= LEAD_PREC
-                                && (ends_with_term(body, 0) || symbol_then_argument(body)))) =>
+                        && leading_description_supported(*prec, body, &source_categories) =>
                 {
                     // A named syntax abbreviation keeps `lead` as the default precedence even
                     // when its resolved description ends in an atom (`elabSyntax`). Its node
@@ -1243,7 +1290,7 @@ impl ActiveGrammar {
             table: TokenTable::from_tokens(tokens),
             partition_table: None,
             partition_commands: BTreeSet::new(),
-            source_categories: BTreeSet::new(),
+            source_categories,
             source_quotation_categories: BTreeSet::new(),
             decls,
             infix,
@@ -1391,10 +1438,27 @@ fn symbol_then_argument(body: &Descr) -> bool {
                 if simple(category).as_deref() == Some("term") && *prec >= 1023))
 }
 
+/// Description routing is shared with artifact admission and shared-head
+/// compatibility. Every optional endpoint needs both its present and absent
+/// readings accounted for before the declaration reaches this route.
+fn leading_description_supported(
+    precedence: u32,
+    body: &Descr,
+    source_categories: &BTreeSet<Name>,
+) -> bool {
+    ends_with_atom(body, 0, source_categories)
+        || (precedence >= LEAD_PREC
+            && (ends_with_term(body, 0)
+                || symbol_then_argument(body)
+                || ends_with_optional_term(body, 0, source_categories)))
+}
+
 /// Whether every input `descr` reads has an atom-bounded endpoint. An argument-
 /// precedence term has the same boundary: `Run::term_end` reads one complete
-/// atom or bracketed term, not the remaining enclosing expression.
-fn ends_with_atom(descr: &Descr, depth: usize) -> bool {
+/// atom or bracketed term, not the remaining enclosing expression. A registered
+/// custom category owns its endpoint too: its bounded Pratt reader returns the
+/// consumed position before the enclosing term resumes application or operators.
+fn ends_with_atom(descr: &Descr, depth: usize, source_categories: &BTreeSet<Name>) -> bool {
     if depth > MAX_DESCR_DEPTH {
         return false;
     }
@@ -1410,16 +1474,24 @@ fn ends_with_atom(descr: &Descr, depth: usize) -> bool {
         // This applies to the final argument of a whole sequence, not just
         // `symbol_then_argument`'s one-argument spelling. Without it a valid
         // two-argument macro is registered but never offered to the parser.
-        Descr::Cat(category, prec) => simple(category).as_deref() == Some("term") && *prec >= 1023,
-        Descr::Node { body, .. } | Descr::NodeWithAntiquot(_, _, body) => {
-            ends_with_atom(body, depth + 1)
+        Descr::Cat(category, prec) => {
+            source_categories.contains(category)
+                || (simple(category).as_deref() == Some("term") && *prec >= 1023)
         }
-        Descr::Unary(name, body) if input_wrapper(name) => ends_with_atom(body, depth + 1),
+        Descr::Node { body, .. } | Descr::NodeWithAntiquot(_, _, body) => {
+            ends_with_atom(body, depth + 1, source_categories)
+        }
+        Descr::Unary(name, body) if input_wrapper(name) => {
+            ends_with_atom(body, depth + 1, source_categories)
+        }
         // An interpolated string ends with its closing chunk.
         Descr::Unary(name, _) if simple(name).as_deref() == Some("interpolatedStr") => true,
         Descr::Binary(name, left, right) => match simple(name).as_deref() {
-            Some("andthen") => ends_with_atom(right, depth + 1),
-            Some("orelse") => ends_with_atom(left, depth + 1) && ends_with_atom(right, depth + 1),
+            Some("andthen") => ends_with_atom(right, depth + 1, source_categories),
+            Some("orelse") => {
+                ends_with_atom(left, depth + 1, source_categories)
+                    && ends_with_atom(right, depth + 1, source_categories)
+            }
             _ => false,
         },
         _ => false,
@@ -1444,6 +1516,37 @@ fn ends_with_term(descr: &Descr, depth: usize) -> bool {
             Some("orelse") => ends_with_term(left, depth + 1) && ends_with_term(right, depth + 1),
             _ => false,
         },
+        _ => false,
+    }
+}
+
+/// A mandatory atom-bounded prefix can end immediately or read an optional
+/// term-ending tail, as in `"body!" ("with " term)?`. The present case owns the
+/// remaining expression just like `ends_with_term`, so this route requires
+/// `lead` precedence. Do not make `optional` an endpoint-preserving wrapper:
+/// `term ("done")?` has an open endpoint when the final token is absent.
+fn ends_with_optional_term(
+    descr: &Descr,
+    depth: usize,
+    source_categories: &BTreeSet<Name>,
+) -> bool {
+    if depth > MAX_DESCR_DEPTH {
+        return false;
+    }
+    match descr {
+        Descr::Node { body, .. } | Descr::NodeWithAntiquot(_, _, body) => {
+            ends_with_optional_term(body, depth + 1, source_categories)
+        }
+        Descr::Unary(name, body) if input_wrapper(name) => {
+            ends_with_optional_term(body, depth + 1, source_categories)
+        }
+        Descr::Binary(name, left, right) if simple(name).as_deref() == Some("andthen") => {
+            (ends_with_atom(left, depth + 1, source_categories)
+                && matches!(right.as_ref(), Descr::Unary(alias, body)
+                    if simple(alias).as_deref() == Some("optional")
+                        && ends_with_term(body, depth + 2)))
+                || ends_with_optional_term(right, depth + 1, source_categories)
+        }
         _ => false,
     }
 }
@@ -1543,6 +1646,10 @@ pub struct FileGrammar {
     /// prepend to it; exports retain only the file's own prefix, so diamond
     /// imports do not replay a dependency's macros as new registrations.
     native_rule_counts: BTreeMap<Name, usize>,
+    /// Earlier physical parser keys with a checked source projection and no
+    /// compiled macro registrations in the imported closure. Their parser
+    /// rows are installed separately in the ordinary artifact journal order.
+    artifact_macro_keys: BTreeMap<Name, Arc<SyntaxDecl>>,
     scoped: BTreeMap<Name, Vec<Arc<SyntaxDecl>>>,
     scoped_tokens: BTreeMap<Name, BTreeSet<String>>,
     /// The file's own `scoped` declarations, by namespace, indices into `declared`.
@@ -1588,6 +1695,50 @@ pub struct FileGrammar {
 
 /// Grammars already built, by the trail and the declaration generation they were built for.
 type GrammarCache = BTreeMap<(Vec<Trail>, DocOptions, usize), Rc<ActiveGrammar>>;
+
+impl Clone for FileGrammar {
+    /// Snapshot declarations, lexical scopes and hygiene independently. Cached
+    /// active grammars contain expanders bound to the original scope counter,
+    /// so the snapshot rebuilds those derived views on demand.
+    fn clone(&self) -> Self {
+        Self {
+            module: self.module.clone(),
+            base_tokens: self.base_tokens.clone(),
+            imported: self.imported.clone(),
+            native_imported: self.native_imported.clone(),
+            native_scoped: self.native_scoped.clone(),
+            native_abbreviations: self.native_abbreviations.clone(),
+            native_categories: self.native_categories.clone(),
+            artifact: self.artifact.clone(),
+            native_rule_counts: self.native_rule_counts.clone(),
+            artifact_macro_keys: self.artifact_macro_keys.clone(),
+            scoped: self.scoped.clone(),
+            scoped_tokens: self.scoped_tokens.clone(),
+            scoped_declared: self.scoped_declared.clone(),
+            categories: self.categories.clone(),
+            abbreviations: self.abbreviations.clone(),
+            constants: self.constants.clone(),
+            declared: self.declared.clone(),
+            local_declared: self.local_declared.clone(),
+            declared_categories: self.declared_categories.clone(),
+            native_export_refusal: self.native_export_refusal,
+            declared_tokens: self.declared_tokens.clone(),
+            generation: self.generation,
+            rules: Arc::clone(&self.rules),
+            local_rule_depths: self.local_rule_depths.clone(),
+            rule_scopes: self.rule_scopes.clone(),
+            runtime_macro_kinds: self.runtime_macro_kinds.clone(),
+            runtime_macro_namespaces: self.runtime_macro_namespaces.clone(),
+            initial_macro_scopes: self.initial_macro_scopes.clone(),
+            interpolation_kinds: Arc::clone(&self.interpolation_kinds),
+            expansions: Rc::new(Cell::new(self.expansions.get())),
+            imports_entered: self.imports_entered,
+            closure_kinds: Arc::clone(&self.closure_kinds),
+            scopes: self.scopes.clone(),
+            cache: RefCell::new(BTreeMap::new()),
+        }
+    }
+}
 
 impl FileGrammar {
     /// The state at the top of a file with this header. `module`, the file's own module name,
@@ -1667,6 +1818,7 @@ impl FileGrammar {
             native_categories: BTreeSet::new(),
             artifact: artifacts::ArtifactGrammar::default(),
             native_rule_counts: BTreeMap::new(),
+            artifact_macro_keys: BTreeMap::new(),
             scoped,
             scoped_tokens,
             scoped_declared: BTreeMap::new(),
@@ -2148,7 +2300,14 @@ impl FileGrammar {
             .filter_map(|declaration| self.artifact.quotations.get(&declaration.decl))
             .cloned()
             .collect();
-        let mut grammar = ActiveGrammar::new(tokens, decls);
+        let source_categories = self
+            .native_categories
+            .iter()
+            .chain(self.artifact.categories.iter())
+            .chain(self.declared_categories.keys())
+            .cloned()
+            .collect();
+        let mut grammar = ActiveGrammar::new(tokens, decls, source_categories);
         grammar.partition_table = partition_table;
         grammar.partition_commands = partition_commands;
         // These descriptors register the native quotation route. They must
@@ -2163,16 +2322,7 @@ impl FileGrammar {
                     .contains_key(&grammar.decls[index].decl)
             });
         }
-        grammar
-            .source_categories
-            .extend(self.native_categories.iter().cloned());
-        grammar
-            .source_categories
-            .extend(self.artifact.categories.iter().cloned());
         grammar.artifact_kinds = artifact_kinds;
-        grammar
-            .source_categories
-            .extend(self.declared_categories.keys().cloned());
         grammar
             .source_quotation_categories
             .extend(self.native_categories.iter().cloned());
@@ -2257,19 +2407,19 @@ impl FileGrammar {
     /// declares, as the pin's elaborator does. `Ok(None)` for any other command; `Err` names
     /// what is not translated, and nothing is registered then.
     pub fn declare(&mut self, command: &Syntax) -> Result<Option<Arc<SyntaxDecl>>, &'static str> {
-        self.declare_with_macro_pure(command, &|_| false)
+        self.declare_with_macro_builtins(command, &|_| None)
     }
 
-    /// Register syntax while resolving a macro body's explicit `pure` calls.
-    /// The host must return true only for a name resolving to the ordinary
-    /// `Pure.pure` projection; lexical macro bindings still shadow that name.
+    /// Register syntax while resolving a macro body's native operations.
+    /// The host identifies the actual resolved declaration, never only its
+    /// spelling; lexical macro bindings still shadow that name.
     /// `return`, quotation, and immutable bindings need no name callback.
-    pub fn declare_with_macro_pure(
+    pub fn declare_with_macro_builtins(
         &mut self,
         command: &Syntax,
-        is_pure: &dyn Fn(&Name) -> bool,
+        builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
     ) -> Result<Option<Arc<SyntaxDecl>>, &'static str> {
-        self.try_declare_with_macro_pure(command, is_pure, &|_| false)
+        self.try_declare_with_macro_builtins(command, builtin, &|_| false)
             .map_err(|error| match error {
                 GrammarDeclarationError::DuplicateCategory(_) => "parser category already defined",
                 GrammarDeclarationError::NameSearchLimit { .. } => {
@@ -2284,22 +2434,10 @@ impl FileGrammar {
     /// without namespace resolution or aliases. Anonymous syntax names avoid
     /// both public and current-module private constants, as `elabSyntax` does.
     /// Parser-only callers can supply false: their names are not admission authority.
-    pub fn try_declare_with_macro_pure(
+    pub fn try_declare_with_macro_builtins(
         &mut self,
         command: &Syntax,
-        is_pure: &dyn Fn(&Name) -> bool,
-        is_declared: &dyn Fn(&Name) -> bool,
-    ) -> Result<Option<Arc<SyntaxDecl>>, GrammarDeclarationError> {
-        self.try_declare_with_macro_env(command, is_pure, &|_| false, is_declared)
-    }
-
-    /// Register a declaration while resolving both `Pure.pure` and
-    /// `Lean.Macro.throwUnsupported` inside pure macro bodies.
-    pub fn try_declare_with_macro_env(
-        &mut self,
-        command: &Syntax,
-        is_pure: &dyn Fn(&Name) -> bool,
-        is_throw_unsupported: &dyn Fn(&Name) -> bool,
+        builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
         is_declared: &dyn Fn(&Name) -> bool,
     ) -> Result<Option<Arc<SyntaxDecl>>, GrammarDeclarationError> {
         let Syntax::Node { kind, args, .. } = command else {
@@ -2315,14 +2453,17 @@ impl FileGrammar {
                 "Command",
                 "syntax" | "syntaxAbbrev" | "syntaxCat" | "notation" | "mixfix" | "macro"
             ]
-        ) && self.expander().rules.keys().any(atoms::is_kind)
-        {
+        ) && self.expander().rules.iter().any(|(kind, rule)| {
+            atoms::is_kind(kind) && rule.cases().any(|case| !case.throws_unsupported)
+        }) {
             // The pin elaborates generated parser-description definitions. Their
             // numeric priorities, tokens and helper references also see atom
             // macros; installing our direct descriptor would bypass that code.
+            // A chain containing only unsupported outcomes cannot rewrite them.
             return Err("syntax declarations under active atomic macro rules".into());
         }
         let mut rule = None;
+        let mut direct_pattern = None;
         let declaration = match parts.as_slice() {
             ["Lean", "Parser", "Command", "syntax"] => {
                 let [
@@ -2395,6 +2536,7 @@ impl FileGrammar {
                 rule = Some(NotationRule {
                     variables,
                     rhs: rhs.clone(),
+                    throws_unsupported: false,
                     prechecked: true,
                     pattern: None,
                     source: None,
@@ -2467,6 +2609,7 @@ impl FileGrammar {
                         vec![function.clone(), null_node(arguments)],
                     ),
                     variables,
+                    throws_unsupported: false,
                     prechecked: true,
                     pattern: None,
                     source: None,
@@ -2528,16 +2671,11 @@ impl FileGrammar {
                 // A template this does not translate leaves the syntax without a rule: its uses
                 // reach the elaborator unexpanded and are refused there.
                 let translated = macro_body::direct(
-                    template,
-                    &category,
-                    &variables,
-                    &items,
-                    is_pure,
-                    is_throw_unsupported,
+                    template, &category, &variables, &items, builtin,
                 )
-                .and_then(|rhs| {
-                    quotation::capture_kinds::direct(&rhs, &variables, &items)?;
-                    Ok(rhs)
+                .and_then(|body| {
+                    quotation::capture_kinds::direct(&body.template, &variables, &items)?;
+                    Ok(body)
                 });
                 let translated = match translated {
                     Err(reason) if quotation::capture_kinds::registration_error(reason) => {
@@ -2545,9 +2683,15 @@ impl FileGrammar {
                     }
                     translated => translated,
                 };
-                rule = translated.ok().map(|rhs| NotationRule {
+                if translated.is_ok() {
+                    direct_pattern = quotation::capture_kinds::direct_pattern(
+                        self, arguments, &variables, &items,
+                    )?;
+                }
+                rule = translated.ok().map(|body| NotationRule {
                     variables,
-                    rhs,
+                    rhs: body.template,
+                    throws_unsupported: body.throws_unsupported,
                     prechecked: false,
                     pattern: None,
                     source: None,
@@ -2564,7 +2708,7 @@ impl FileGrammar {
                 }
             }
             ["Lean", "Parser", "Command", "macro_rules"] => {
-                self.declare_macro_rules(args, is_pure, is_throw_unsupported)?;
+                self.declare_macro_rules(args, builtin)?;
                 return Ok(None);
             }
             _ => return Ok(None),
@@ -2594,11 +2738,21 @@ impl FileGrammar {
         let local = declaration.attr_kind == AttrKind::Local;
         let decl = self.elab_syntax(declaration, is_declared)?;
         self.generation += 1;
-        if let Some(rule) = rule {
+        if let Some(mut rule) = rule {
+            if let Some(pattern) = direct_pattern {
+                rule.pattern = Some(Syntax::node(decl.decl.clone(), pattern));
+            }
             self.rule_scopes.insert(
                 decl.decl.clone(),
                 vec![scoped_rules::RuleScope {
-                    namespace: decl.scope.clone(),
+                    // elabMacro elides `scoped` on the generated macro_rules
+                    // registration. Only its parser requires activation; a
+                    // surrounding macro may construct this syntax directly.
+                    namespace: if parts.as_slice() == ["Lean", "Parser", "Command", "macro"] {
+                        None
+                    } else {
+                        decl.scope.clone()
+                    },
                     registered: self.generation,
                 }],
             );
@@ -2615,10 +2769,9 @@ impl FileGrammar {
     fn declare_macro_rules(
         &mut self,
         args: &[Syntax],
-        is_pure: &dyn Fn(&Name) -> bool,
-        is_throw_unsupported: &dyn Fn(&Name) -> bool,
+        builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
     ) -> Result<(), &'static str> {
-        macro_rules::declare(self, args, is_pure, is_throw_unsupported)
+        macro_rules::declare(self, args, builtin)
     }
 
     fn expander(&self) -> Expander {
@@ -3237,10 +3390,8 @@ impl Expander {
                     let kind = Name::from_components(["ident"]);
                     let args = std::slice::from_ref(syntax);
                     let mut expansion = None;
-                    if let Some(rule) = self.rules.get(&kind)
-                        && let Some(candidate) = select_rule_case(rule, args)?
-                    {
-                        expansion = Some(self.instantiate(candidate, args)?);
+                    if let Some(rule) = self.rules.get(&kind) {
+                        expansion = self.expand_rule(rule, args)?;
                     }
                     built.push(match expansion {
                         Some(expansion) => self.expand_at(&expansion, depth + 1)?,
@@ -3254,8 +3405,7 @@ impl Expander {
                         } else {
                             args
                         };
-                        if let Some(selected) = select_rule_case(rule, operands)? {
-                            let expansion = self.instantiate(selected, operands)?;
+                        if let Some(expansion) = self.expand_rule(rule, operands)? {
                             built.push(self.expand_at(&expansion, depth + 1)?);
                             continue;
                         }
@@ -3448,16 +3598,32 @@ impl Expander {
         ))
     }
 
-    /// One use of `rule`: its template with `args` (the node's children) in place of the
-    /// variables, under a fresh macro scope.
-    fn instantiate(&self, rule: &NotationRule, args: &[Syntax]) -> Result<Syntax, &'static str> {
-        let scope = self
-            .expansions
-            .get()
-            .checked_add(1)
-            .ok_or("macro scope limit")?;
-        self.expansions.set(scope);
-        quotation::templates::instantiate(rule, args, &self.context, scope)
+    /// Every attempted registration receives a fresh scope, including one
+    /// which throws unsupported before an older registration succeeds.
+    fn expand_rule(
+        &self,
+        rule: &NotationRule,
+        args: &[Syntax],
+    ) -> Result<Option<Syntax>, &'static str> {
+        let selected = rule.matching_case(args, || {
+            let scope = self
+                .expansions
+                .get()
+                .checked_add(1)
+                .ok_or("macro scope limit")?;
+            self.expansions.set(scope);
+            Ok(())
+        })?;
+        selected
+            .map(|selected| {
+                quotation::templates::instantiate(
+                    selected,
+                    args,
+                    &self.context,
+                    self.expansions.get(),
+                )
+            })
+            .transpose()
     }
 }
 
@@ -3478,6 +3644,15 @@ pub fn raw_identifier_slot(kind: &Name, index: usize) -> bool {
     })
 }
 
+/// Native operations accepted by the pure source macro compiler after ordinary
+/// source name resolution. User declarations with the same spelling are not
+/// implementations of these operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacroBuiltin {
+    Pure,
+    ThrowUnsupported,
+}
+
 /// What a node of a notation the file declared expands to: `elabNotation`'s `macro_rules` (the
 /// right-hand side, each variable standing for the child it binds), or for a mixfix command
 /// `expandMixfix`'s notation (`f lhs rhs`, `f arg`).
@@ -3486,10 +3661,15 @@ pub struct NotationRule {
     /// Child-index path from the node's arguments, and the variable it binds.
     pub variables: Vec<(Vec<usize>, Name)>,
     pub rhs: Syntax,
+    /// This matched clause throws `Macro.throwUnsupported`, producing no
+    /// syntax. Its `rhs` is `Missing`; dispatch skips the remaining clauses of
+    /// this registration before trying an older macro registration.
+    pub throws_unsupported: bool,
     /// Whether the pin prechecks the template's names where it is declared: a notation's are,
     /// a `macro`'s or `macro_rules`' are not (an unknown name is refused only where it is used).
     pub prechecked: bool,
-    /// Original quoted pattern. `None` is an unconditional notation/macro template.
+    /// Quoted pattern, including retained MacroArgUtil patterns for direct
+    /// sequence arguments. `None` is an unconditional notation/macro template.
     pub pattern: Option<Syntax>,
     /// Source buffer addressed by this clause's quotation spans, after pre-resolution.
     pub source: Option<Arc<[u8]>>,
@@ -3501,41 +3681,7 @@ pub struct NotationRule {
     pub fallbacks: Vec<NotationRule>,
 }
 
-/// Select the first matching clause across registrations in newest-first order.
-/// When a clause throws `Lean.Macro.throwUnsupported`, it exits its entire
-/// `macro_rules` registration (matching Lean 4's compiled `match`) and falls
-/// through to the next older registration or builtin elaborator.
-fn select_rule_case<'a>(
-    rule: &'a NotationRule,
-    operands: &[Syntax],
-) -> Result<Option<&'a NotationRule>, &'static str> {
-    let mut skip_registration = false;
-    for candidate in rule.cases() {
-        if candidate.starts_registration {
-            skip_registration = false;
-        }
-        if skip_registration {
-            continue;
-        }
-        if quotation::matches(candidate, operands)? {
-            if candidate.is_throw_unsupported() {
-                skip_registration = true;
-                continue;
-            }
-            return Ok(Some(candidate));
-        }
-    }
-    Ok(None)
-}
-
 impl NotationRule {
-    /// Whether this clause explicitly throws `Lean.Macro.throwUnsupported`,
-    /// exiting its registration so the next older registration or builtin
-    /// elaborator runs instead.
-    pub fn is_throw_unsupported(&self) -> bool {
-        macro_body::is_throw_unsupported(&self.rhs)
-    }
-
     pub fn cases(&self) -> impl Iterator<Item = &Self> {
         std::iter::once(self).chain(&self.fallbacks)
     }

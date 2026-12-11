@@ -29,6 +29,7 @@
 // (The import frontier's allocation-failure hook moved to `fln-admission`.)
 #![feature(allocator_ext)]
 
+pub mod axioms;
 pub mod capsule;
 pub mod imported_ir;
 pub mod imported_macros;
@@ -193,16 +194,16 @@ pub use fln_admission::{
     ProvisionalModuleVerdict, ProvisionalRootSummary, VerificationPolicy,
     check_decoded_olean_per_declaration, classify_blocked_eligibility, classify_declaration_risks,
     compute_root_dominators, declaration_content_digest, decode_olean_artifact,
-    decode_olean_module_artifacts, install_host_allocation_failure_hook, olean_module_imports,
+    decode_olean_module_artifacts, decode_olean_module_input, install_host_allocation_failure_hook,
+    olean_module_imports,
 };
 // Council internals that `fln`'s own unit tests still drive through an `Engine`.
 #[cfg(test)]
 use fln_admission::{
     ArtifactReadingsError, CheckerReading, FrontierAccepted, FrontierDone, FrontierEngines,
     FrontierJob, FrontierRetained, ReadingObjection, checked_olean_declaration, checker_name_text,
-    decode_checker_name, decode_olean_module_input, decode_olean_module_input_with,
-    decode_olean_module_inputs_using, frontier_base_of, frontier_error_verdict, frontier_guarded,
-    olean_host_memory_refusal,
+    decode_checker_name, decode_olean_module_input_with, decode_olean_module_inputs_using,
+    frontier_base_of, frontier_error_verdict, frontier_guarded, olean_host_memory_refusal,
 };
 
 /// Authoritative result of checking every decoded declaration in one
@@ -1478,6 +1479,12 @@ impl EngineBuilder {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
+        engine.register_seed_structures(
+            ["And", "Iff", "Inhabited", "PProd"]
+                .map(|name| Name::from_components([name]))
+                .into_iter()
+                .chain(numeric.classes.iter().cloned()),
+        )?;
         for name in numeric.classes {
             engine.environment = fln_elab::instances::register_class(&engine.environment, &name)
                 .map_err(|_| EngineAdmissionError::UnexpectedPublication {
@@ -3293,25 +3300,39 @@ impl Engine {
         }
         // The syntax a file declares extends the grammar of its commands after it
         // (`source_check::grammar`). The stream was partitioned before any of it was declared.
-        let grammar_for_file = |engine: &Engine, source: &[u8]| {
-            if private_module.is_some() {
-                let header = source_check::modules::parse_source_header(source)
-                    .map_err(NatDefinitionFrontendError::Parse)
-                    .map_err(EngineExecutionError::Frontend)?;
-                source_check::grammar::SourceGrammar::for_engine_with_header(
-                    engine,
-                    source_module,
-                    true,
-                    !header.module_system || header.prelude,
-                    &header.imports,
-                )
-            } else {
-                source_check::grammar::SourceGrammar::for_engine(engine, source_module, false)
-            }
-        };
-        let mut grammar = grammar_for_file(&engine, source_files[source_file].0)?;
+        let grammar_for_file =
+            |engine: &Engine,
+             source: &[u8],
+             parsers: Option<&imported_parsers::SourceParserProjection>| {
+                if private_module.is_some() {
+                    let header = source_check::modules::parse_source_header(source)
+                        .map_err(NatDefinitionFrontendError::Parse)
+                        .map_err(EngineExecutionError::Frontend)?;
+                    source_check::grammar::SourceGrammar::for_engine_with_parsers(
+                        engine,
+                        source_module,
+                        true,
+                        !header.module_system || header.prelude,
+                        &header.imports,
+                        parsers,
+                    )
+                } else {
+                    source_check::grammar::SourceGrammar::for_engine_with_parsers(
+                        engine,
+                        source_module,
+                        false,
+                        false,
+                        &[],
+                        parsers,
+                    )
+                }
+            };
+        let mut grammar = grammar_for_file(
+            &engine,
+            source_files[source_file].0,
+            macros.as_deref().map(|session| session.parsers()),
+        )?;
         if let Some(session) = macros.as_deref() {
-            grammar.import_artifact(session.parsers())?;
             grammar.bind_imported_macros(&session.registry());
         }
         grammar.extend_scopes(&mut scopes);
@@ -3441,7 +3462,15 @@ impl Engine {
                     scopes = source_check::scopes::Scopes::new(&engine);
                     scopes.current.private_module = private_module.cloned();
                     scopes.current.source_module = source_module.cloned();
-                    grammar = grammar_for_file(&engine, source_files[source_file].0)?;
+                    grammar = grammar_for_file(
+                        &engine,
+                        source_files[source_file].0,
+                        macros.as_deref().map(|session| session.parsers()),
+                    )?;
+                    if let Some(session) = macros.as_deref() {
+                        scopes.set_imported_macros(session.registry());
+                        grammar.bind_imported_macros(&session.registry());
+                    }
                     grammar.extend_scopes(&mut scopes);
                 }
                 if let Some(session) = macros.as_deref_mut() {
@@ -3735,6 +3764,7 @@ impl Engine {
                         | ScopeCommand::Variable(_)
                         | ScopeCommand::Include(_)
                         | ScopeCommand::Omit(_)
+                        | ScopeCommand::OmitBinders(_)
                         | ScopeCommand::Simp(_)
                         | ScopeCommand::Symm(_)
                         | ScopeCommand::GrindPattern(_)
@@ -3822,7 +3852,8 @@ impl Engine {
                 }
                 // Syntax registration admits generated parser data without executing it.
                 if grammar
-                    .declare(
+                    .declare_checked(
+                        &engine,
                         command_source,
                         source_check::grammar::resolver(engine.environment(), &scopes.current),
                         |name| engine.environment().contains(name),
@@ -4516,6 +4547,16 @@ impl Engine {
                             at: Some(original_offset),
                         })?
                         .is_empty();
+                let has_deriving = parsed.kind() == SourceCommandKind::Definition
+                    && fln_elab::source::deriving::prepare(parsed.syntax())
+                        .map_err(DefinitionFrontendError::Elaborate)
+                        .map_err(EngineExecutionError::Frontend)
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })?
+                        .is_some_and(|request| !request.handlers.is_empty());
                 // The pin keeps a definition whose code generation fails: `addAndCompile` logs
                 // "failed to compile definition, …" (or that a root `main` has a type the compiler
                 // does not run) after kernel admission and the file goes on.
@@ -4840,6 +4881,7 @@ impl Engine {
                     || is_instance
                     || has_inline_simp
                     || has_inline_default
+                    || has_deriving
                     || has_macro_inline
                     || has_executable
                     || is_noncomputable
@@ -8362,22 +8404,18 @@ fn generated_source_intrinsic_binding(name: &Name) -> Option<IntrinsicBinding> {
                 "UInt64" => ValueType::UInt64,
                 _ => return None,
             };
+            if let Some((arguments, result)) =
+                source_intrinsics::float::scalar_math_signature(family, operation)
+            {
+                return generated_runtime_intrinsic_binding(name, arguments.to_vec(), result, None);
+            }
             let floating = matches!(scalar, ValueType::Float | ValueType::Float32);
             match operation {
-                "add" | "sub" | "mul" | "div" | "pow" | "atan2" if floating => {
-                    (vec![scalar, scalar], scalar, None)
-                }
-                "neg" | "abs" | "sqrt" | "ceil" | "floor" | "round" | "sin" | "cos" | "tan"
-                | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh"
-                | "atanh" | "exp" | "exp2" | "log" | "log2" | "log10" | "cbrt"
-                    if floating =>
-                {
-                    (vec![scalar], scalar, None)
-                }
+                "add" | "sub" | "mul" | "div" if floating => (vec![scalar, scalar], scalar, None),
+                "neg" if floating => (vec![scalar], scalar, None),
                 "beq" | "decLt" | "decLe" if floating => {
                     (vec![scalar, scalar], ValueType::Bool, None)
                 }
-                "isNaN" | "isFinite" | "isInf" if floating => (vec![scalar], ValueType::Bool, None),
                 "toString" if floating => (vec![scalar], ValueType::String, None),
                 "toBits" if floating => (
                     vec![scalar],

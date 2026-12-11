@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 mod array_proofs;
 mod base_io_tasks;
 mod boxed;
+mod diagnostics;
 mod primitives;
 mod string_proofs;
 mod tasks;
@@ -56,6 +57,12 @@ pub(super) fn erase_type_arguments(
                 type_prefix: 1,
                 proof_suffix: 0,
             })
+        } else if let Some(signature) = diagnostics::signature(row)? {
+            Some(ErasedOperands {
+                runtime: signature.parameters.len(),
+                type_prefix: 1,
+                proof_suffix: 0,
+            })
         } else if let Some(signature) = tasks::signature(row)? {
             Some(ErasedOperands {
                 runtime: signature.parameters.len(),
@@ -74,12 +81,16 @@ pub(super) fn erase_type_arguments(
             array_proofs::erased_operands(row)?
                 .or(string_proofs::erased_operands(row)?)
                 .or(natural_division_operands(row)?)
-                .or(word_literal_operands(row)?)
+                .or(word_literal_signature(row)?.map(|(_, operands)| operands))
         };
         if let Some(bridge) = bridge {
             bridges.insert(
                 name.clone(),
-                (bridge, native.reference_base_io_task_telescope),
+                (
+                    bridge,
+                    native.reference_base_io_task_telescope,
+                    native.reference_diagnostic_telescope,
+                ),
             );
         }
     }
@@ -109,14 +120,20 @@ pub(super) fn erase_type_arguments(
                         expr: IrExpr::Fap { function, args },
                         ..
                     } => {
-                        let Some(&(bridge, reference_telescope)) = bridges.get(function) else {
+                        let Some(&(bridge, reference_telescope, diagnostic_telescope)) =
+                            bridges.get(function)
+                        else {
                             continue;
                         };
                         if args.len() == bridge.runtime {
-                            if reference_telescope {
+                            if reference_telescope || diagnostic_telescope {
                                 return Err(unsupported(
                                     name,
-                                    "native BaseIO task call omits explicit erased telescope",
+                                    if diagnostic_telescope {
+                                        "native diagnostic call omits explicit erased telescope"
+                                    } else {
+                                        "native BaseIO task call omits explicit erased telescope"
+                                    },
                                 ));
                             }
                             continue;
@@ -138,15 +155,16 @@ pub(super) fn erase_type_arguments(
                     IrStmt::VDecl {
                         expr: IrExpr::Pap { function, args },
                         ..
-                    } if bridges
-                        .get(function)
-                        .is_some_and(|(bridge, reference_telescope)| {
+                    } if bridges.get(function).is_some_and(
+                        |(bridge, reference_telescope, diagnostic_telescope)| {
                             *reference_telescope
+                                || *diagnostic_telescope
                                 || (bridge.type_prefix != 0 && args.first() == Some(&IrArg::Erased))
                                 || (bridge.proof_suffix != 0
                                     && (args.len() > bridge.runtime
                                         || args.contains(&IrArg::Erased)))
-                        }) =>
+                        },
+                    ) =>
                     {
                         return Err(unsupported(name, "first-class erased native primitive"));
                     }
@@ -172,6 +190,14 @@ pub(super) fn base_io_task_reference_telescope(
     Ok(base_io_tasks::signature(row)?.is_some_and(|signature| {
         arity == signature.erased_prefix + signature.parameters.len() + signature.erased_proofs + 1
     }))
+}
+
+pub(super) fn diagnostic_reference_telescope(
+    row: &GeneratedExternRow,
+    arity: usize,
+) -> Result<bool, IrExecutionError> {
+    Ok(diagnostics::signature(row)?
+        .is_some_and(|signature| arity == signature.parameters.len() + 1))
 }
 
 /// Nat.divExact retains its divisibility proof in the pin's IR telescope,
@@ -212,18 +238,27 @@ fn natural_division_operands(
     }))
 }
 
-/// UInt64 literals, including Name.hash's anonymous-name branch, retain a
-/// bounds proof in Prelude.ir. Its native conversion accepts only the Nat.
+/// Bounded word literals and character construction retain a proof in
+/// Prelude.ir. Their native conversions accept only the Nat. Bind each result
+/// to its exact scalar representation instead of borrowing a supplied extern's
+/// type. Char.ofNatAux uses UInt32 storage and requires an already-proved valid
+/// Unicode scalar; this adaptation does not establish that logical precondition.
 /// Keep the proof in boxed closures until saturation, and erase only literal
 /// placeholders on direct calls; this grants no proof or kernel authority.
-fn word_literal_operands(
+fn word_literal_signature(
     row: &GeneratedExternRow,
-) -> Result<Option<ErasedOperands>, IrExecutionError> {
-    if row.id != "extern:UInt64.ofNatLT" {
-        return Ok(None);
-    }
-    if row.name != "UInt64.ofNatLT"
-        || row.symbol != "lean_uint64_of_nat"
+) -> Result<Option<(&'static IrType, ErasedOperands)>, IrExecutionError> {
+    let (name, symbol, result) = match row.id {
+        "extern:UInt8.ofNatLT" => ("UInt8.ofNatLT", "lean_uint8_of_nat", &IrType::UInt8),
+        "extern:UInt16.ofNatLT" => ("UInt16.ofNatLT", "lean_uint16_of_nat", &IrType::UInt16),
+        "extern:UInt32.ofNatLT" => ("UInt32.ofNatLT", "lean_uint32_of_nat", &IrType::UInt32),
+        "extern:UInt64.ofNatLT" => ("UInt64.ofNatLT", "lean_uint64_of_nat", &IrType::UInt64),
+        "extern:USize.ofNatLT" => ("USize.ofNatLT", "lean_usize_of_nat", &IrType::USize),
+        "extern:Char.ofNatAux" => ("Char.ofNatAux", "lean_uint32_of_nat", &IrType::UInt32),
+        _ => return Ok(None),
+    };
+    if row.name != name
+        || row.symbol != symbol
         || row.module != "Init.Prelude"
         || row.kind != "defn"
         || row.levels != 0
@@ -240,14 +275,18 @@ fn word_literal_operands(
     {
         return Err(IrExecutionError::NativeContract {
             declaration: Name::from_components(row.name.split('.')),
-            detail: "UInt64.ofNatLT differs from its reviewed erased proof bridge".to_owned(),
+            detail: "bounded Nat conversion differs from its reviewed erased proof bridge"
+                .to_owned(),
         });
     }
-    Ok(Some(ErasedOperands {
-        runtime: 1,
-        type_prefix: 0,
-        proof_suffix: 1,
-    }))
+    Ok(Some((
+        result,
+        ErasedOperands {
+            runtime: 1,
+            type_prefix: 0,
+            proof_suffix: 1,
+        },
+    )))
 }
 
 fn erased_type_runtime_arity(row: &GeneratedExternRow) -> Result<Option<usize>, IrExecutionError> {
@@ -520,10 +559,10 @@ pub(super) fn validated_ir_arity(
     arity: usize,
 ) -> Result<usize, IrExecutionError> {
     let expected = ir_arity(row)?;
-    // Output getters have no runtime operands, but the original IR must
+    // Stream getters have no runtime operands, but the original IR must
     // retain its world until the independently validated erasure pass. Their
     // boxed wrappers also retain that slot until closure saturation.
-    if output_getter(row)? {
+    if stream_getter(row)? {
         if arity == expected {
             return Ok(expected);
         }
@@ -558,6 +597,7 @@ pub(super) fn validate_extern_signature(
     params: &[IrParam],
     result: &IrType,
 ) -> Result<(), IrExecutionError> {
+    diagnostics::validate_extern_signature(row, params, result)?;
     if let Some(primitive) = BoxedNative::from_row(row)?
         && params.len() == primitive.arity()
     {
@@ -612,6 +652,9 @@ pub(super) fn validate_extern_signature(
 }
 
 pub(super) fn inferred_arity(row: &GeneratedExternRow) -> Result<usize, IrExecutionError> {
+    if let Some(signature) = diagnostics::signature(row)? {
+        return Ok(signature.parameters.len());
+    }
     let error = |error: extern_row::ContractError| IrExecutionError::NativeContract {
         declaration: Name::from_components(row.name.split('.')),
         detail: error.to_string(),
@@ -621,19 +664,35 @@ pub(super) fn inferred_arity(row: &GeneratedExternRow) -> Result<usize, IrExecut
     executable_arity(&ownership, fallback).map_err(error)
 }
 
+pub(super) fn argument_ownership(
+    row: &GeneratedExternRow,
+    arity: usize,
+) -> Result<Vec<extern_row::ArgumentOwnership>, IrExecutionError> {
+    if let Some(arguments) = diagnostics::argument_ownership(row, arity)? {
+        return Ok(arguments);
+    }
+    Ownership::parse(row.ownership)
+        .and_then(|ownership| ownership.argument_ownership(arity))
+        .map_err(|error| IrExecutionError::NativeContract {
+            declaration: Name::from_components(row.name.split('.')),
+            detail: error.to_string(),
+        })
+}
+
 /// Reference IR keeps the erased RealWorld argument at a BaseIO call site;
 /// Golem's native stream getter receives no runtime operand. Bind this
 /// difference to the complete reviewed rows, never to input IR.
 pub(super) fn ir_arity(row: &GeneratedExternRow) -> Result<usize, IrExecutionError> {
-    if output_getter(row)? {
+    if stream_getter(row)? {
         Ok(1)
     } else {
         inferred_arity(row)
     }
 }
 
-fn output_getter(row: &GeneratedExternRow) -> Result<bool, IrExecutionError> {
+fn stream_getter(row: &GeneratedExternRow) -> Result<bool, IrExecutionError> {
     let (name, symbol) = match row.id {
+        "extern:IO.getStdin" => ("IO.getStdin", "lean_get_stdin"),
         "extern:IO.getStdout" => ("IO.getStdout", "lean_get_stdout"),
         "extern:IO.getStderr" => ("IO.getStderr", "lean_get_stderr"),
         _ => return Ok(false),
@@ -656,7 +715,7 @@ fn output_getter(row: &GeneratedExternRow) -> Result<bool, IrExecutionError> {
     {
         return Err(IrExecutionError::NativeContract {
             declaration: Name::from_components(row.name.split('.')),
-            detail: "output getter differs from its reviewed erased-world bridge".to_owned(),
+            detail: "stream getter differs from its reviewed erased-world bridge".to_owned(),
         });
     }
     Ok(true)

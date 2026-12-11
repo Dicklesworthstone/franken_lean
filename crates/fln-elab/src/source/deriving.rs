@@ -6,6 +6,7 @@ use super::*;
 use fln_env::constants::{ConstantInfo, InductiveVal};
 mod beq;
 mod decidable_eq;
+mod delta;
 mod hashable;
 mod nonempty;
 mod ord;
@@ -22,11 +23,24 @@ pub enum DerivingError {
     CannotDeriveNonempty(Name),
     CannotDeriveOrd(Name),
     CannotDeriveRepr(Name),
+    UninferableParameter(Name),
+    InstanceDiamond { class: Name, target: Name },
 }
 
 impl std::fmt::Display for DerivingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::UninferableParameter(name) => write!(
+                f,
+                "failed to delta derive instance: parameter `{}` cannot be inferred from the result or instance hypotheses",
+                name.to_display_string()
+            ),
+            Self::InstanceDiamond { class, target } => write!(
+                f,
+                "failed to delta derive `{}` for `{}`: instance diamond between the target and underlying dictionaries",
+                class.to_display_string(),
+                target.to_display_string()
+            ),
             Self::UnsupportedHandler(name) => write!(
                 f,
                 "unsupported deriving handler `{}`",
@@ -82,13 +96,27 @@ impl std::fmt::Display for DerivingError {
 
 impl std::error::Error for DerivingError {}
 
+/// A named inductive handler or a delta-deriving class term. Delta terms are
+/// elaborated in the target's selected world, with their actual local context;
+/// their class head need not be a syntactic identifier (for example, a forall).
+#[derive(Debug, Clone)]
+pub enum DerivingHandler {
+    Named(Name),
+    Applied {
+        syntax: Syntax,
+        /// MutualDef.processDeriving opens the stored leading lambdas before
+        /// entering the shared delta handler. Standalone commands do not.
+        suffix: bool,
+    },
+}
+
 /// The family syntax with its suffix consumed by a caller that owns derivation.
 /// The low-level single-declaration elaborators still refuse an unconsumed suffix.
 #[derive(Debug)]
 pub struct DerivingRequest {
     pub syntax: Syntax,
     pub type_name: Name,
-    pub handlers: Vec<Name>,
+    pub handlers: Vec<DerivingHandler>,
     pub is_record: bool,
 }
 
@@ -105,9 +133,98 @@ pub struct DerivingTarget {
 /// authority. Each proposed helper and dictionary still needs ordinary admission.
 #[derive(Debug, Clone)]
 pub struct ExistingDeriving {
-    pub handlers: Vec<Name>,
+    pub handlers: Vec<DerivingHandler>,
     pub targets: Vec<DerivingTarget>,
     pub scope: SourceScope,
+}
+
+/// An atomic mutual family's stripped members and its ordered suffix requests.
+/// Each class is requested only for the members that actually named it.
+pub struct MutualDeriving {
+    pub syntax: Vec<Syntax>,
+    pub groups: Vec<ExistingDeriving>,
+}
+
+pub fn prepare_mutual(
+    members: &[Syntax],
+    environment: &Environment,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<Option<MutualDeriving>, NatDefinitionElabError> {
+    if !members.iter().all(super::is_inductive) {
+        return Ok(None);
+    }
+    let mut context = Context::scoped(environment, kernel, scope)?;
+    let mut requests = Vec::new();
+    let mut targets = Vec::new();
+    for member in members {
+        context.tick()?;
+        let request = prepare(member)?.ok_or_else(|| failure(SourceInferenceError::Scope))?;
+        let name = scope
+            .for_declaration(member)?
+            .declaration_name(&request.type_name)
+            .map_err(|error| failure(SourceInferenceError::NameScope(error)))?;
+        targets.push(DerivingTarget {
+            name,
+            is_record: request.is_record,
+        });
+        requests.push(request);
+    }
+    let same_spelling = |left: &DerivingHandler, right: &DerivingHandler| match (left, right) {
+        (DerivingHandler::Named(left), DerivingHandler::Named(right)) => left == right,
+        (
+            DerivingHandler::Applied { syntax: left, .. },
+            DerivingHandler::Applied { syntax: right, .. },
+        ) => left == right,
+        _ => false,
+    };
+    let mut processed = std::collections::HashSet::new();
+    let mut groups = Vec::new();
+    // MutualInductive.applyDerivingHandlers visits first-seen resolved classes,
+    // but selects their targets by the original class spelling. In particular,
+    // Repr and _root_.Repr do not silently request both instances at the pin.
+    for request in &requests {
+        for handler in &request.handlers {
+            context.tick()?;
+            if let DerivingHandler::Named(name) = handler {
+                let resolved = context
+                    .resolve_source_name(name)?
+                    .unwrap_or_else(|| name.clone());
+                if !processed.insert(resolved) {
+                    continue;
+                }
+            }
+            let mut selected = Vec::new();
+            for (candidate, target) in requests.iter().zip(&targets) {
+                context.tick()?;
+                if candidate
+                    .handlers
+                    .iter()
+                    .any(|candidate| same_spelling(candidate, handler))
+                {
+                    selected.push(target.clone());
+                }
+            }
+            let mut selected_scope = scope.clone();
+            let private = selected
+                .iter()
+                .any(|target| SourceScope::is_private_name(&target.name));
+            selected_scope.public_declarations = !private;
+            // The pin changes isPublic, not the surrounding module mode.
+            // Legacy mutual suffixes still generate ordinary instance names
+            // when one requested family was explicitly private; module files
+            // already carry their private_module and retain private helpers.
+            groups.push(ExistingDeriving {
+                handlers: vec![handler.clone()],
+                targets: selected,
+                scope: selected_scope,
+            });
+        }
+    }
+    Ok(Some(MutualDeriving {
+        syntax: requests.into_iter().map(|request| request.syntax).collect(),
+        groups,
+    }))
 }
 
 pub fn is_command(syntax: &Syntax) -> bool {
@@ -140,6 +257,20 @@ pub fn is_size_of_handler(
     )
 }
 
+/// Only named inductive handlers use SizeOf's staged producer. A delta term
+/// acquires its actual class by elaboration, never by inspecting its spelling.
+pub fn is_size_of_class_handler(
+    handler: &DerivingHandler,
+    environment: &Environment,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<bool, NatDefinitionElabError> {
+    match handler {
+        DerivingHandler::Named(name) => is_size_of_handler(name, environment, kernel, scope),
+        DerivingHandler::Applied { .. } => Ok(false),
+    }
+}
+
 /// Resolve aliases exactly as the handler dispatcher does before selecting
 /// which generated bodies need a checked private implementation. Hashable
 /// deliberately hides its auxiliary function even in an exposed section.
@@ -160,6 +291,20 @@ pub fn handler_publication(
     } else {
         HandlerPublication::Exposed
     })
+}
+
+/// Delta publication follows the selected alias's exposure in the module
+/// driver. Inductive helpers retain their handler-specific publication policy.
+pub fn class_handler_publication(
+    handler: &DerivingHandler,
+    environment: &Environment,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<HandlerPublication, NatDefinitionElabError> {
+    match handler {
+        DerivingHandler::Named(name) => handler_publication(name, environment, kernel, scope),
+        DerivingHandler::Applied { .. } => Ok(HandlerPublication::Exposed),
+    }
 }
 
 fn command_parts(syntax: &Syntax) -> Result<(&[Syntax], &[Syntax]), NatDefinitionElabError> {
@@ -187,6 +332,50 @@ fn command_parts(syntax: &Syntax) -> Result<(&[Syntax], &[Syntax]), NatDefinitio
     Ok((handlers, targets))
 }
 
+fn handler_request(
+    syntax: &Syntax,
+    context: Option<&mut Context>,
+    suffix: bool,
+    delta: bool,
+) -> Result<DerivingHandler, NatDefinitionElabError> {
+    if delta || !matches!(syntax, Syntax::Ident { .. }) {
+        return Ok(DerivingHandler::Applied {
+            syntax: syntax.clone(),
+            suffix,
+        });
+    }
+    let Syntax::Ident { val: written, .. } = syntax else {
+        unreachable!("non-identifiers retain their term syntax")
+    };
+    let name = if let Some(context) = context {
+        context.tick()?;
+        let resolved = context
+            .resolve_identifier_name(syntax)?
+            .0
+            .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(written.clone())))?;
+        named("_root_").append_core(&resolved)
+    } else {
+        written.clone()
+    };
+    Ok(DerivingHandler::Named(name))
+}
+
+fn resolve_deriving_target(
+    context: &mut Context,
+    syntax: &Syntax,
+) -> Result<Name, NatDefinitionElabError> {
+    context.tick()?;
+    let Syntax::Ident { val, .. } = syntax else {
+        return Err(NatDefinitionElabError::UnexpectedSyntax {
+            expected: "a global deriving target name",
+        });
+    };
+    context
+        .resolve_identifier_name(syntax)?
+        .0
+        .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(val.clone())))
+}
+
 /// Resolve all types before selecting the command's public/private world, as
 /// `Lean.Elab.Deriving.Basic.elabDeriving` does. A private member makes the
 /// entire group private. Section variables are not global deriving targets.
@@ -198,19 +387,60 @@ pub fn prepare_existing(
 ) -> Result<ExistingDeriving, NatDefinitionElabError> {
     let (classes, types) = command_parts(syntax)?;
     let mut context = Context::scoped(environment, kernel, scope)?;
+    // Targets and named inductive handlers use global lookup. Delta class
+    // terms are retained below and elaborate in a fresh scoped context later.
     context.txn.lctx = LocalContext::new();
-    let mut resolve = |syntax: &Syntax| {
-        context.tick()?;
-        let Syntax::Ident { val, .. } = syntax else {
+    let structures = crate::records::imported::ImportedStructures::read(environment)
+        .map_err(|error| failure(SourceInferenceError::Record(error)))?;
+    let mut targets = Vec::new();
+    let mut private = false;
+    for (index, target) in types.iter().enumerate() {
+        if index % 2 == 1 {
+            expect_atom(target, ",", "deriving target separator")?;
+            continue;
+        }
+        let name = resolve_deriving_target(&mut context, target)?;
+        if !matches!(
+            environment.find(&name),
+            Some(ConstantInfo::Induct(_) | ConstantInfo::Defn(_))
+        ) {
+            return Err(unsupported(&name));
+        }
+        let mut prefix = name.clone();
+        while !prefix.is_anonymous() {
+            private |= prefix == named("_private");
+            prefix = prefix.parent();
+        }
+        targets.push(DerivingTarget {
+            is_record: structures.get(&name).is_some(),
+            name,
+        });
+    }
+    // The pin selects one deriving protocol for the whole target group.
+    if let Some(first) = targets.first() {
+        let delta = matches!(environment.find(&first.name), Some(ConstantInfo::Defn(_)));
+        if targets.iter().any(|target| {
+            matches!(environment.find(&target.name), Some(ConstantInfo::Defn(_))) != delta
+        }) {
+            return Err(unsupported(&first.name));
+        }
+        // Definition targets choose visibility individually at the pin. This
+        // command-level publication path supports a uniform visibility group;
+        // do not silently make a public alias's dictionary private.
+        if delta
+            && private
+            && targets
+                .iter()
+                .any(|target| !SourceScope::is_private_name(&target.name))
+        {
             return Err(NatDefinitionElabError::UnexpectedSyntax {
-                expected: "a global deriving class or inductive name",
+                expected: "delta deriving targets with the same visibility",
             });
-        };
-        context
-            .resolve_identifier_name(syntax)?
-            .0
-            .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(val.clone())))
-    };
+        }
+    }
+    let delta = targets.first().is_some_and(|target| {
+        matches!(environment.find(&target.name), Some(ConstantInfo::Defn(_)))
+    });
     let mut handlers = Vec::new();
     for (index, class) in classes.iter().enumerate() {
         if index % 2 == 1 {
@@ -224,34 +454,12 @@ pub fn prepare_existing(
             "deriving handler",
         )?;
         expect_empty_null(&class[0], "unsupported deriving attributes")?;
-        // Keep the exact global lookup when the handler enters another world;
-        // a same-named section variable or local namespace cannot recapture it.
-        handlers.push(named("_root_").append_core(&resolve(&class[1])?));
-    }
-    let structures = crate::records::imported::ImportedStructures::read(environment)
-        .map_err(|error| failure(SourceInferenceError::Record(error)))?;
-    let mut targets = Vec::new();
-    let mut private = false;
-    for (index, target) in types.iter().enumerate() {
-        if index % 2 == 1 {
-            expect_atom(target, ",", "deriving target separator")?;
-            continue;
-        }
-        let name = resolve(target)?;
-        if !matches!(environment.find(&name), Some(ConstantInfo::Induct(_))) {
-            // Delta deriving of definitions is a different pin protocol; never
-            // unfold an arbitrary declaration and pretend it was an inductive.
-            return Err(unsupported(&name));
-        }
-        let mut prefix = name.clone();
-        while !prefix.is_anonymous() {
-            private |= prefix == named("_private");
-            prefix = prefix.parent();
-        }
-        targets.push(DerivingTarget {
-            is_record: structures.get(&name).is_some(),
-            name,
-        });
+        handlers.push(handler_request(
+            &class[1],
+            Some(&mut context),
+            false,
+            delta,
+        )?);
     }
     let mut scope = scope.clone();
     scope.public_declarations = !private;
@@ -273,7 +481,11 @@ pub fn prepare_existing(
 
 pub fn prepare(syntax: &Syntax) -> Result<Option<DerivingRequest>, NatDefinitionElabError> {
     let is_record = super::is_record(syntax);
-    if !is_record && !super::is_inductive(syntax) {
+    let is_definition = matches!(syntax,
+        Syntax::Node { args, .. }
+            if args.get(1).and_then(Syntax::kind)
+                == Some(&parser_kind(&["Command", "definition"])));
+    if !is_record && !super::is_inductive(syntax) && !is_definition {
         return Ok(None);
     }
     let root = expect_node(
@@ -292,6 +504,16 @@ pub fn prepare(syntax: &Syntax) -> Result<Option<DerivingRequest>, NatDefinition
                 "derived family",
             )?,
         )
+    } else if is_definition {
+        (
+            false,
+            expect_node(
+                &root[1],
+                &parser_kind(&["Command", "definition"]),
+                5,
+                "derived definition",
+            )?,
+        )
     } else {
         super::inductive::command_parts(&root[1])?
     };
@@ -305,12 +527,16 @@ pub fn prepare(syntax: &Syntax) -> Result<Option<DerivingRequest>, NatDefinition
         return Err(NatDefinitionElabError::AnonymousDeclarationName);
     };
     let suffix_index = parts.len() - 1;
-    let suffix = expect_node(
-        &parts[suffix_index],
-        &parser_kind(&["Command", "optDeriving"]),
-        1,
-        "deriving suffix",
-    )?;
+    let suffix = if is_definition {
+        &parts[suffix_index..]
+    } else {
+        expect_node(
+            &parts[suffix_index],
+            &parser_kind(&["Command", "optDeriving"]),
+            1,
+            "deriving suffix",
+        )?
+    };
     let mut handlers = Vec::new();
     // Lean v4.32.0 parses this suffix on class inductives but ignores it:
     // Inductive.inductiveSyntaxToView reads slot 6, absent from that grammar.
@@ -333,17 +559,19 @@ pub fn prepare(syntax: &Syntax) -> Result<Option<DerivingRequest>, NatDefinition
                     expect_atom(class, ",", "deriving separator")?;
                     continue;
                 }
-                let class = expect_node(
-                    class,
-                    &parser_kind(&["Command", "derivingClass"]),
-                    2,
-                    "deriving handler",
-                )?;
-                expect_empty_null(&class[0], "unsupported deriving attributes")?;
-                let Syntax::Ident { val, .. } = &class[1] else {
-                    return Err(failure(SourceInferenceError::Scope));
+                let class = if is_definition && matches!(class, Syntax::Ident { .. }) {
+                    class
+                } else {
+                    let class = expect_node(
+                        class,
+                        &parser_kind(&["Command", "derivingClass"]),
+                        2,
+                        "deriving handler",
+                    )?;
+                    expect_empty_null(&class[0], "unsupported deriving attributes")?;
+                    &class[1]
                 };
-                handlers.push(val.clone());
+                handlers.push(handler_request(class, None, is_definition, is_definition)?);
             }
         }
         _ => return Err(failure(SourceInferenceError::Scope)),
@@ -355,10 +583,12 @@ pub fn prepare(syntax: &Syntax) -> Result<Option<DerivingRequest>, NatDefinition
     let Syntax::Node { args: parts, .. } = &mut root[1] else {
         unreachable!("validated family node")
     };
-    parts[suffix_index] = Syntax::node(
-        parser_kind(&["Command", "optDeriving"]),
-        vec![Syntax::node(Name::from_components(["null"]), Vec::new())],
-    );
+    let empty = Syntax::node(Name::from_components(["null"]), Vec::new());
+    parts[suffix_index] = if is_definition {
+        empty
+    } else {
+        Syntax::node(parser_kind(&["Command", "optDeriving"]), vec![empty])
+    };
     Ok(Some(DerivingRequest {
         syntax: stripped,
         type_name: type_name.clone(),
@@ -811,6 +1041,59 @@ pub fn elaborate_handler(
     )
 }
 
+pub fn elaborate_class_handler(
+    handler: &DerivingHandler,
+    type_name: &Name,
+    is_record: bool,
+    environment: &Environment,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<DerivedInstance, NatDefinitionElabError> {
+    elaborate_class_handler_with_names(
+        handler,
+        type_name,
+        is_record,
+        environment,
+        None,
+        kernel,
+        scope,
+    )
+}
+
+/// Applied class terms use delta deriving; builtin inductive handlers continue
+/// to accept their class names through the existing public API.
+pub fn elaborate_class_handler_with_names(
+    handler: &DerivingHandler,
+    type_name: &Name,
+    is_record: bool,
+    environment: &Environment,
+    names: Option<&Environment>,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<DerivedInstance, NatDefinitionElabError> {
+    match handler {
+        DerivingHandler::Named(handler) => elaborate_handler_with_names(
+            handler,
+            type_name,
+            is_record,
+            environment,
+            names,
+            kernel,
+            scope,
+        ),
+        DerivingHandler::Applied { syntax, suffix } => {
+            let Some(ConstantInfo::Defn(definition)) = environment.find(type_name) else {
+                return Err(NatDefinitionElabError::UnexpectedSyntax {
+                    expected: "a named deriving handler for an inductive target",
+                });
+            };
+            let mut context = Context::scoped(environment, kernel, scope)?;
+            context.generated_name_environment = names.cloned();
+            delta::elaborate_application(&mut context, definition, syntax, *suffix)
+        }
+    }
+}
+
 /// Elaborate against one semantic world while reserving generated names from
 /// its complete predecessor. The extra environment has no role in resolution,
 /// instance synthesis, reduction, or checking of the proposed declarations.
@@ -826,6 +1109,12 @@ pub fn elaborate_handler_with_names(
     let mut context = Context::scoped(environment, kernel, scope)?;
     context.generated_name_environment = names.cloned();
     let handler_name = context.resolve_source_name(handler)?;
+    if let Some(ConstantInfo::Defn(definition)) = environment.find(type_name) {
+        let handler = handler_name
+            .as_ref()
+            .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(handler.clone())))?;
+        return delta::elaborate(&mut context, definition, handler);
+    }
     let is_repr = handler_name.as_ref() == Some(&named("Repr"));
     let is_beq = handler_name.as_ref() == Some(&named("BEq"));
     let is_decidable_eq = handler_name.as_ref() == Some(&named("DecidableEq"));

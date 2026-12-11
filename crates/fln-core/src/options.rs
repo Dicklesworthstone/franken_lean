@@ -188,6 +188,38 @@ pub mod limits {
     }
 }
 
+/// Definition-time options saved by Lean.Meta.saveEqnAffectingOptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EquationOptions {
+    pub nonrecursive: bool,
+    pub deep_recursive_split: bool,
+    pub use_backward: bool,
+}
+
+impl Default for EquationOptions {
+    fn default() -> Self {
+        Self {
+            nonrecursive: true,
+            deep_recursive_split: true,
+            use_backward: false,
+        }
+    }
+}
+
+impl EquationOptions {
+    /// Order in Lean.Meta.eqnAffectingOptions.
+    pub fn entries(self) -> [(&'static str, bool); 3] {
+        [
+            ("backward.eqns.nonrecursive", self.nonrecursive),
+            (
+                "backward.eqns.deepRecursiveSplit",
+                self.deep_recursive_split,
+            ),
+            ("backward.defeqAttrib.useBackward", self.use_backward),
+        ]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

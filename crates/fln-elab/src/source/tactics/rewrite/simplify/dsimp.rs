@@ -29,6 +29,7 @@ struct DsimpSet<'a> {
     /// `failIfUnchanged`: a call that changes nothing fails, rather than leaving its goal.
     fail_if_unchanged: bool,
     unfold_partial_app: bool,
+    reductions: crate::source::reduce::SimpReductionConfig,
 }
 
 impl Default for DsimpSet<'_> {
@@ -41,6 +42,7 @@ impl Default for DsimpSet<'_> {
             procedures: super::NatSimprocs::default(),
             fail_if_unchanged: true,
             unfold_partial_app: false,
+            reductions: crate::source::reduce::SimpReductionConfig::default(),
         }
     }
 }
@@ -69,6 +71,19 @@ impl DsimpSet<'_> {
 }
 
 impl Context {
+    /// Definitional normalization only, using the simplifier's scoped binder
+    /// traversal when its configuration retains lets. No theorem is selected.
+    pub(super) fn dsimp_normalize_retained_lets(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let set = DsimpSet {
+            reductions: self.simp_reductions.unwrap_or_default(),
+            ..DsimpSet::default()
+        };
+        self.dsimp_expression(expression, &set)
+    }
+
     pub(in crate::source) fn dsimplify_proof_goal(
         &mut self,
         proof: &mut ProofState<'_>,
@@ -141,87 +156,94 @@ impl Context {
         )?;
         self.txn.lctx = goal.lctx.clone();
         let set = self.dsimp_set(args)?;
-        let locations = self.rewrite_locations(location)?;
-        let (hypotheses, target) = match locations {
-            None => (Vec::new(), true),
-            Some(locations) if locations.all => (self.dsimp_nondependent_hypotheses(&goal)?, true),
-            Some(locations) => {
-                let mut ids = Vec::new();
-                for name in locations.hypotheses {
-                    self.tick()?;
-                    let local = self
-                        .txn
-                        .lctx
-                        .find_by_user_name(&name)
-                        .ok_or_else(|| error(TacticError::RewriteLocation))?;
-                    if !ids.contains(&local.id) {
-                        ids.push(local.id.clone());
-                    }
+        let previous_reductions = self.simp_reductions.replace(set.reductions);
+        let result = (|| {
+            let locations = self.rewrite_locations(location)?;
+            let (hypotheses, target) = match locations {
+                None => (Vec::new(), true),
+                Some(locations) if locations.all => {
+                    (self.dsimp_nondependent_hypotheses(&goal)?, true)
                 }
-                (ids, locations.target)
-            }
-        };
-        let mut changed = false;
-        for id in hypotheses {
-            self.tick()?;
-            let local = self
-                .txn
-                .lctx
-                .find(&id)
-                .cloned()
-                .ok_or_else(|| error(TacticError::RewriteLocation))?;
-            let original = self.instantiate(&local.type_)?;
-            let next = self.dsimp_expression(&original, &set)?;
-            if !self.simp_same_up_to_ascriptions(&original, &next)? {
-                // Identity is preserved only for definitional equality. In
-                // particular, this path never calls replace_rewritten_local.
-                let mut context = LocalContext::new();
-                for declaration in self.txn.lctx.decls().to_vec() {
-                    self.tick()?;
-                    let mut declaration = declaration;
-                    if declaration.id == id {
-                        declaration.type_ = next.clone();
+                Some(locations) => {
+                    let mut ids = Vec::new();
+                    for name in locations.hypotheses {
+                        self.tick()?;
+                        let local = self
+                            .txn
+                            .lctx
+                            .find_by_user_name(&name)
+                            .ok_or_else(|| error(TacticError::RewriteLocation))?;
+                        if !ids.contains(&local.id) {
+                            ids.push(local.id.clone());
+                        }
                     }
-                    eliminate::add_local(&mut context, &declaration);
+                    (ids, locations.target)
                 }
-                self.txn.lctx = context.clone();
-                goal.lctx = context;
-                changed = true;
-            }
-            if matches!(next.node(), ExprNode::Const { name, levels }
+            };
+            let mut changed = false;
+            for id in hypotheses {
+                self.tick()?;
+                let local = self
+                    .txn
+                    .lctx
+                    .find(&id)
+                    .cloned()
+                    .ok_or_else(|| error(TacticError::RewriteLocation))?;
+                let original = self.instantiate(&local.type_)?;
+                let next = self.dsimp_expression(&original, &set)?;
+                if !self.simp_same_up_to_ascriptions(&original, &next)? {
+                    // Identity is preserved only for definitional equality. In
+                    // particular, this path never calls replace_rewritten_local.
+                    let mut context = LocalContext::new();
+                    for declaration in self.txn.lctx.decls().to_vec() {
+                        self.tick()?;
+                        let mut declaration = declaration;
+                        if declaration.id == id {
+                            declaration.type_ = next.clone();
+                        }
+                        eliminate::add_local(&mut context, &declaration);
+                    }
+                    self.txn.lctx = context.clone();
+                    goal.lctx = context;
+                    changed = true;
+                }
+                if matches!(next.node(), ExprNode::Const { name, levels }
                 if name == &Name::from_components(["False"]) && levels.is_empty())
-            {
-                let sort = self
-                    .known_type(&goal.target)?
-                    .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
-                let level = self.sort_level(&Typed {
-                    value: goal.target.clone(),
-                    type_: sort,
-                })?;
-                // Resolve first, so an absent eliminator is a typed refusal.
-                self.constant(&Name::from_components(["False", "elim"]))?;
-                let value = app(
-                    Expr::const_(Name::from_components(["False", "elim"]), vec![level]),
-                    [goal.target.clone(), Expr::fvar(id)],
-                );
-                self.close_proof_goal(goal, value)?;
-                return Ok(None);
+                {
+                    let sort = self
+                        .known_type(&goal.target)?
+                        .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+                    let level = self.sort_level(&Typed {
+                        value: goal.target.clone(),
+                        type_: sort,
+                    })?;
+                    // Resolve first, so an absent eliminator is a typed refusal.
+                    self.constant(&Name::from_components(["False", "elim"]))?;
+                    let value = app(
+                        Expr::const_(Name::from_components(["False", "elim"]), vec![level]),
+                        [goal.target.clone(), Expr::fvar(id)],
+                    );
+                    self.close_proof_goal(goal, value)?;
+                    return Ok(None);
+                }
             }
-        }
-        if target {
-            let original = self.instantiate(&goal.target)?;
-            let next = self.dsimp_expression(&original, &set)?;
-            changed |= !self.simp_same_up_to_ascriptions(&original, &next)?;
-            goal.target = next;
-            if let Some(value) = self.dsimp_reflexivity(&goal.target)? {
-                self.close_proof_goal(goal, value)?;
-                return Ok(None);
+            if target {
+                let original = self.instantiate(&goal.target)?;
+                let next = self.dsimp_expression(&original, &set)?;
+                changed |= !self.simp_same_up_to_ascriptions(&original, &next)?;
+                goal.target = next;
+                if let Some(value) = self.dsimp_reflexivity(&goal.target)? {
+                    self.close_proof_goal(goal, value)?;
+                    return Ok(None);
+                }
             }
-        }
-        if !changed && set.fail_if_unchanged {
-            return Err(error(TacticError::DefinitionalSimplificationNoProgress));
-        }
-        Ok(Some(goal))
+            if !changed && set.fail_if_unchanged {
+                return Err(error(TacticError::DefinitionalSimplificationNoProgress));
+            }
+            Ok(Some(goal))
+        })();
+        self.simp_reductions = previous_reductions;
+        result
     }
 
     /// The pin's wildcard selects non-let, nondependent proposition hypotheses,

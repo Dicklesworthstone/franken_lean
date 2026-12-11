@@ -8,6 +8,8 @@ mod imported_smart;
 mod meta;
 pub(in crate::source) use meta::ReduceConfig;
 #[cfg(test)]
+mod demand_tests;
+#[cfg(test)]
 mod projection_tests;
 mod quotient;
 #[cfg(test)]
@@ -15,6 +17,45 @@ mod selected_k_tests;
 
 use super::*;
 use fln_env::constants::{ConstantInfo, DefinitionVal, RecursorVal};
+
+/// The pin's `Simp.mkMetaConfig`: simplification uses the same reduction rules for
+/// normalization and definitional equality. This does not change kernel reduction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::source) struct SimpReductionConfig {
+    pub(in crate::source) beta: bool,
+    pub(in crate::source) iota: bool,
+    pub(in crate::source) zeta: bool,
+    pub(in crate::source) zeta_have: bool,
+    pub(in crate::source) zeta_unused: bool,
+    pub(in crate::source) zeta_delta: bool,
+    pub(in crate::source) proj: bool,
+}
+
+impl Default for SimpReductionConfig {
+    fn default() -> Self {
+        Self {
+            beta: true,
+            iota: true,
+            zeta: true,
+            zeta_have: true,
+            zeta_unused: true,
+            zeta_delta: false,
+            proj: true,
+        }
+    }
+}
+
+impl SimpReductionConfig {
+    pub(in crate::source) fn configure(self, budget: &mut UnificationBudget) {
+        budget.beta = self.beta;
+        budget.iota = self.iota;
+        budget.zeta = self.zeta;
+        budget.zeta_have = self.zeta_have;
+        budget.zeta_unused = self.zeta_unused;
+        budget.zeta_delta = self.zeta_delta;
+        budget.proj = self.proj;
+    }
+}
 
 enum Continuation {
     Quotient {
@@ -25,6 +66,7 @@ enum Continuation {
     Projection {
         structure: Name,
         index: u64,
+        receiver: Expr,
         arguments: Vec<Expr>,
     },
     ClassProjection {
@@ -37,6 +79,16 @@ enum Continuation {
         recursor: RecursorVal,
         arguments: Vec<Expr>,
     },
+}
+
+/// A demanded major uses full WHNF at the ambient transparency even when the
+/// enclosing expression is reduced by `whnfCore`. Restore the caller's policy
+/// before reducing the selected branch; failed probes preserve the original
+/// expression, including any sharing it had before the demand.
+struct DemandFrame {
+    continuation: Continuation,
+    transparency: UnificationTransparency,
+    changed: bool,
 }
 
 /// Ordinary WHNF keeps its syntactic K gate. Explicitly selected unfolding
@@ -78,16 +130,66 @@ enum SelectedUnfolding {
 }
 
 impl Context {
+    /// `withSimpMetaConfig` is local to reduction queries. Rule elaboration and
+    /// generated proof checking retain their ordinary reduction behavior.
+    pub(in crate::source) fn with_simp_reduction_config<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, NatDefinitionElabError>,
+    ) -> Result<T, NatDefinitionElabError> {
+        let Some(config) = self.simp_reductions else {
+            return run(self);
+        };
+        let previous = self.simp_active_reductions.replace(config);
+        let result = run(self);
+        self.simp_active_reductions = previous;
+        result
+    }
+
     pub(super) fn reduce_source_head(
         &mut self,
         expr: &Expr,
         transparency: UnificationTransparency,
         zeta_delta: bool,
     ) -> Result<Expr, NatDefinitionElabError> {
+        self.reduce_source_head_with_demand(expr, transparency, transparency, zeta_delta)
+    }
+
+    /// `whnfCore` does not delta-reduce the head, but recursor/quotient majors
+    /// and projection receivers still use `whnf` at the ambient transparency
+    /// (`Lean/Meta/WHNF.lean`). Keep those policies distinct for `simp only`.
+    pub(super) fn reduce_source_core(
+        &mut self,
+        expr: &Expr,
+        transparency: UnificationTransparency,
+        zeta_delta: bool,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        self.reduce_source_head_with_demand(
+            expr,
+            UnificationTransparency::None,
+            transparency,
+            zeta_delta,
+        )
+    }
+
+    fn reduce_source_head_with_demand(
+        &mut self,
+        expr: &Expr,
+        mut transparency: UnificationTransparency,
+        demand_transparency: UnificationTransparency,
+        zeta_delta: bool,
+    ) -> Result<Expr, NatDefinitionElabError> {
         let mut head = self.instantiate(expr)?;
+        let reductions = self.simp_active_reductions.unwrap_or_default();
+        let zeta_delta = self
+            .simp_active_reductions
+            .map_or(zeta_delta, |config| config.zeta_delta);
         let original = head.clone();
         let mut changed = false;
         let mut arguments = Vec::new();
+        // A reduction exposing a lambda may consume the application's existing
+        // arguments even with `beta := false` (the pin's `whnfCore`). Newly
+        // encountered lambda-headed applications still obey the beta switch.
+        let mut exposed_arguments = 0;
         let mut continuations = Vec::new();
         'reduce: loop {
             loop {
@@ -97,30 +199,63 @@ impl Context {
                         struct_name,
                         idx,
                         expr,
-                    } => {
-                        continuations.push(Continuation::Projection {
-                            structure: struct_name.clone(),
-                            index: *idx,
-                            arguments: std::mem::take(&mut arguments),
+                    } if reductions.proj => {
+                        continuations.push(DemandFrame {
+                            continuation: Continuation::Projection {
+                                structure: struct_name.clone(),
+                                index: *idx,
+                                receiver: expr.clone(),
+                                arguments: std::mem::take(&mut arguments),
+                            },
+                            transparency,
+                            changed,
                         });
+                        transparency = demand_transparency;
                         head = expr.clone();
+                        exposed_arguments = 0;
                     }
                     ExprNode::MData { expr, .. } => {
                         changed = true;
                         head = expr.clone();
+                        exposed_arguments = arguments.len();
                     }
                     ExprNode::App { f, a } => {
                         arguments.push(a.clone());
                         head = f.clone();
                     }
-                    ExprNode::LetE { body, value, .. } => {
+                    ExprNode::LetE {
+                        decl_name,
+                        body,
+                        value,
+                        non_dep,
+                        ..
+                    } if reductions.zeta && (!non_dep || reductions.zeta_have)
+                        || reductions.zeta_unused && !body.has_loose_bvars()
+                        // Source ascriptions are checking scaffolding. Lean
+                        // erases the annotation, so -zeta must not retain it.
+                        || decl_name.is_anonymous()
+                            && !non_dep
+                            && matches!(body.node(), ExprNode::BVar { idx: 0 }) =>
+                    {
+                        let ascription = decl_name.is_anonymous()
+                            && !non_dep
+                            && matches!(body.node(), ExprNode::BVar { idx: 0 });
                         changed = true;
                         head = self.substitute(body, value)?;
+                        // Erasing source scaffolding must not turn a direct
+                        // lambda application into a beta-exempt let reduction.
+                        if !ascription {
+                            exposed_arguments = arguments.len();
+                        }
                     }
-                    ExprNode::Lam { body, .. } if !arguments.is_empty() => {
+                    ExprNode::Lam { body, .. }
+                        if !arguments.is_empty()
+                            && (reductions.beta || arguments.len() <= exposed_arguments) =>
+                    {
                         changed = true;
                         let value = arguments.pop().expect("guarded application");
                         head = self.substitute(body, &value)?;
+                        exposed_arguments = exposed_arguments.min(arguments.len());
                     }
                     ExprNode::FVar { id } if zeta_delta => {
                         let value = self.txn.lctx.find(id).and_then(|local| local.value.clone());
@@ -128,6 +263,7 @@ impl Context {
                             Some(value) => {
                                 changed = true;
                                 head = value;
+                                exposed_arguments = arguments.len();
                             }
                             None => break,
                         }
@@ -137,8 +273,9 @@ impl Context {
                             // `whnfCore` unfolds applied auxiliary recursors even
                             // when ordinary delta is disabled. Their admitted
                             // journal, not a casesOn/brecOn suffix, selects them.
-                            let auxiliary =
-                                !arguments.is_empty() && self.is_auxiliary_recursor(name)?;
+                            let auxiliary = reductions.iota
+                                && !arguments.is_empty()
+                                && self.is_auxiliary_recursor(name)?;
                             if definition.safety != DefinitionSafety::Safe || !auxiliary && !match transparency {
                                 UnificationTransparency::None => false,
                                 UnificationTransparency::Abbreviations => {
@@ -187,7 +324,8 @@ impl Context {
                                 // whose constructor is exposed at instances
                                 // transparency. Do not unfold a named ordinary
                                 // definition supplying that dictionary.
-                                if transparency != UnificationTransparency::Instances
+                                if !reductions.proj
+                                    || transparency != UnificationTransparency::Instances
                                     || definition.base.level_params.len() != levels.len()
                                 {
                                     break;
@@ -217,12 +355,18 @@ impl Context {
                                 }
                                 let receiver =
                                     arguments[arguments.len() - projection.parameters - 1].clone();
-                                continuations.push(Continuation::ClassProjection {
-                                    head,
-                                    arguments: std::mem::take(&mut arguments),
-                                    projection,
+                                continuations.push(DemandFrame {
+                                    continuation: Continuation::ClassProjection {
+                                        head,
+                                        arguments: std::mem::take(&mut arguments),
+                                        projection,
+                                    },
+                                    transparency,
+                                    changed,
                                 });
+                                transparency = demand_transparency;
                                 head = receiver;
+                                exposed_arguments = 0;
                                 continue;
                             }
                             if definition.base.level_params.len() != levels.len() {
@@ -242,6 +386,7 @@ impl Context {
                                     changed = true;
                                     arguments.truncate(arguments.len() - consumed);
                                     head = value;
+                                    exposed_arguments = arguments.len();
                                     continue;
                                 }
                             }
@@ -251,21 +396,28 @@ impl Context {
                                 &definition.base.level_params,
                                 levels,
                             )?;
+                            exposed_arguments = arguments.len();
                         }
-                        Some(ConstantInfo::Quot(_)) => {
+                        Some(ConstantInfo::Quot(_)) if reductions.iota => {
                             let Some(major) = self.source_quotient_major(&head, arguments.len())?
                             else {
                                 break;
                             };
                             let value = arguments[arguments.len() - major - 1].clone();
-                            continuations.push(Continuation::Quotient {
-                                head,
-                                arguments: std::mem::take(&mut arguments),
-                                major,
+                            continuations.push(DemandFrame {
+                                continuation: Continuation::Quotient {
+                                    head,
+                                    arguments: std::mem::take(&mut arguments),
+                                    major,
+                                },
+                                transparency,
+                                changed,
                             });
+                            transparency = demand_transparency;
                             head = value;
+                            exposed_arguments = 0;
                         }
-                        Some(ConstantInfo::Rec(recursor)) => {
+                        Some(ConstantInfo::Rec(recursor)) if reductions.iota => {
                             let major = recursor_major(&recursor)?;
                             let Some(ConstantInfo::Induct(owner)) = recursor
                                 .all
@@ -284,20 +436,33 @@ impl Context {
                                 break;
                             }
                             let major_value = arguments[arguments.len() - major - 1].clone();
-                            continuations.push(Continuation::Recursor {
-                                head,
-                                recursor,
-                                arguments: std::mem::take(&mut arguments),
+                            continuations.push(DemandFrame {
+                                continuation: Continuation::Recursor {
+                                    head,
+                                    recursor,
+                                    arguments: std::mem::take(&mut arguments),
+                                },
+                                transparency,
+                                changed,
                             });
+                            transparency = demand_transparency;
                             head = major_value;
+                            exposed_arguments = 0;
                         }
                         _ => break,
                     },
                     _ => break,
                 }
             }
-            while let Some(continuation) = continuations.pop() {
+            while let Some(DemandFrame {
+                continuation,
+                transparency: caller_transparency,
+                changed: caller_changed,
+            }) = continuations.pop()
+            {
                 self.tick()?;
+                transparency = caller_transparency;
+                changed = caller_changed;
                 match continuation {
                     Continuation::Quotient {
                         head: eliminator,
@@ -311,16 +476,16 @@ impl Context {
                             outer.truncate(outer.len() - major - 1);
                             head = reduced;
                             arguments = outer;
+                            exposed_arguments = arguments.len();
                             continue 'reduce;
                         }
-                        let position = outer.len() - major - 1;
-                        outer[position] = self.rebuild_application(head, arguments)?;
                         head = eliminator;
                         arguments = outer;
                     }
                     Continuation::Projection {
                         structure,
                         index,
+                        receiver,
                         arguments: outer,
                     } => {
                         if let Some(field) = crate::records::constructor_field(
@@ -333,10 +498,10 @@ impl Context {
                             changed = true;
                             head = field;
                             arguments = outer;
+                            exposed_arguments = arguments.len();
                             continue 'reduce;
                         }
-                        head = self.rebuild_application(head, arguments)?;
-                        head = Expr::proj(structure, index, head);
+                        head = Expr::proj(structure, index, receiver);
                         arguments = outer;
                     }
                     Continuation::ClassProjection {
@@ -355,6 +520,7 @@ impl Context {
                             outer.truncate(outer.len() - projection.parameters - 1);
                             head = field;
                             arguments = outer;
+                            exposed_arguments = arguments.len();
                             continue 'reduce;
                         }
                         head = projection_head;
@@ -377,11 +543,9 @@ impl Context {
                             outer.truncate(outer.len() - prefix - 1);
                             head = reduced;
                             arguments = outer;
+                            exposed_arguments = arguments.len();
                             continue 'reduce;
                         }
-                        let major = recursor_major(&recursor)?;
-                        let position = outer.len() - major - 1;
-                        outer[position] = self.rebuild_application(head, arguments)?;
                         head = rec_head;
                         arguments = outer;
                     }
@@ -414,11 +578,13 @@ impl Context {
         definition: &DefinitionVal,
         unfold_partial: bool,
     ) -> Result<Expr, NatDefinitionElabError> {
-        self.unfold_definition_at_spine(
-            term,
-            definition,
-            SelectedUnfolding::Simp { unfold_partial },
-        )
+        self.with_simp_reduction_config(|this| {
+            this.unfold_definition_at_spine(
+                term,
+                definition,
+                SelectedUnfolding::Simp { unfold_partial },
+            )
+        })
     }
 
     /// One tagged coercion step. The caller checks instances transparency;
@@ -430,6 +596,68 @@ impl Context {
         definition: &DefinitionVal,
     ) -> Result<Expr, NatDefinitionElabError> {
         self.unfold_definition_at_spine(term, definition, SelectedUnfolding::Coercion)
+    }
+
+    /// `Simp.reduceProjFn?` selects class fields at instances transparency.
+    /// Semireducible fields use `unfoldProjInst?`: the receiver must expose its
+    /// admitted constructor, or the named application stays unchanged. Only
+    /// the receiver receives that transparency; the returned field does not.
+    fn unfold_simp_class_projection(
+        &mut self,
+        term: &Expr,
+        definition: &DefinitionVal,
+        arguments: &[Expr],
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let env = self.txn.env.clone();
+        let Some(projection) =
+            crate::records::projection::class_projection(&env, definition, || self.tick())?
+        else {
+            return Ok(None);
+        };
+        if !self.instance_registry()?.is_class(&projection.structure) {
+            return Ok(None);
+        }
+        let status = crate::reducibility::table(&env)
+            .map_err(|error| {
+                failure(SourceInferenceError::Unification(Box::new(
+                    UnificationError::Reducibility(error),
+                )))
+            })?
+            .status(&definition.base.name);
+        if self
+            .simp_active_reductions
+            .is_some_and(|config| !config.proj)
+            || arguments.len() <= projection.parameters
+            || status == crate::reducibility::Reducibility::Irreducible
+        {
+            return Ok(Some(term.clone()));
+        }
+        // A field already unfoldable at instances transparency takes the
+        // ordinary delta branch of `unfoldDefinition?`, not its conditional
+        // class-projection fallback. Its exposed `.proj` retains simp policy.
+        if status.unfolds_at_instances() {
+            return Ok(None);
+        }
+        let receiver = &arguments[arguments.len() - projection.parameters - 1];
+        let mut receiver =
+            self.reduce_source_head(receiver, UnificationTransparency::Instances, false)?;
+        let mut receiver_arguments = Vec::new();
+        while let ExprNode::App { f, a } = receiver.node() {
+            self.tick()?;
+            receiver_arguments.push(a.clone());
+            receiver = f.clone();
+        }
+        let Some(field) = crate::records::constructor_field(
+            &env,
+            &projection.structure,
+            projection.index,
+            &receiver,
+            &receiver_arguments,
+        ) else {
+            return Ok(Some(term.clone()));
+        };
+        let trailing = arguments[..arguments.len() - projection.parameters - 1].to_vec();
+        Ok(Some(self.rebuild_unfolded_application(field, trailing)?))
     }
 
     fn unfold_definition_at_spine(
@@ -453,6 +681,12 @@ impl Context {
         }
         if definition.base.level_params.len() != levels.len() {
             return Err(failure(SourceInferenceError::Scope));
+        }
+        if matches!(mode, SelectedUnfolding::Simp { .. })
+            && let Some(projected) =
+                self.unfold_simp_class_projection(term, definition, &arguments)?
+        {
+            return Ok(projected);
         }
         let (transparency, zeta_delta, endpoint) = match mode {
             SelectedUnfolding::Coercion => (
@@ -532,7 +766,7 @@ impl Context {
                 value
             }
         };
-        self.rebuild_application(value, arguments)
+        self.rebuild_unfolded_application(value, arguments)
     }
 
     /// Automatic simplification unfolds only a selected source match or a structural smart
@@ -540,6 +774,17 @@ impl Context {
     /// arbitrary definition. Source match selection never contributes a replacement term:
     /// this function instantiates only the admitted definition's actual value.
     pub(in crate::source) fn unfold_auto_definition(
+        &mut self,
+        term: &Expr,
+        definition: &DefinitionVal,
+        selected_match: bool,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        self.with_simp_reduction_config(|this| {
+            this.unfold_auto_definition_with_config(term, definition, selected_match)
+        })
+    }
+
+    fn unfold_auto_definition_with_config(
         &mut self,
         term: &Expr,
         definition: &DefinitionVal,
@@ -585,7 +830,24 @@ impl Context {
                 value
             }
         };
-        self.rebuild_application(value, arguments)
+        self.rebuild_unfolded_application(value, arguments)
+    }
+
+    /// Delta reduction instantiates the definition's own parameters even when
+    /// the simplifier has disabled reduction of existing lambda applications.
+    fn rebuild_unfolded_application(
+        &mut self,
+        mut head: Expr,
+        mut arguments: Vec<Expr>,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        while let ExprNode::Lam { body, .. } = head.node() {
+            let Some(argument) = arguments.pop() else {
+                break;
+            };
+            self.tick()?;
+            head = self.substitute(body, &argument)?;
+        }
+        self.rebuild_application(head, arguments)
     }
 
     /// The pin's smart unfolding (vendored Lean/Meta/WHNF.lean:871-930) of a source structural
@@ -670,11 +932,23 @@ impl Context {
             }
             current = match head.node() {
                 ExprNode::MData { expr, .. } => self.rebuild_application(expr.clone(), spine)?,
-                ExprNode::LetE { value, body, .. } => {
+                ExprNode::LetE {
+                    value,
+                    body,
+                    non_dep,
+                    ..
+                } if self.simp_active_reductions.is_none_or(|config| {
+                    config.zeta && (!non_dep || config.zeta_have)
+                        || config.zeta_unused && !body.has_loose_bvars()
+                }) =>
+                {
                     let body = self.substitute(body, value)?;
                     self.rebuild_application(body, spine)?
                 }
-                ExprNode::Lam { body, .. } if !spine.is_empty() => {
+                ExprNode::Lam { body, .. }
+                    if !spine.is_empty()
+                        && self.simp_active_reductions.is_none_or(|config| config.beta) =>
+                {
                     let argument = spine.pop().expect("nonempty application spine");
                     let body = self.substitute(body, &argument)?;
                     self.rebuild_application(body, spine)?
@@ -752,6 +1026,12 @@ impl Context {
         arguments: &[Expr],
         endpoints: KEndpointCheck,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        if self
+            .simp_active_reductions
+            .is_some_and(|config| !config.iota)
+        {
+            return Ok(None);
+        }
         if !recursor.k
             || recursor.all.len() != 1
             || recursor.num_motives != 1
@@ -858,6 +1138,12 @@ impl Context {
         major_head: &Expr,
         major_arguments: &[Expr],
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        if self
+            .simp_active_reductions
+            .is_some_and(|config| !config.iota)
+        {
+            return Ok(None);
+        }
         let ExprNode::Const { levels, .. } = rec_head.node() else {
             return Ok(None);
         };
@@ -1366,6 +1652,66 @@ mod tests {
         assert_eq!(context.txn.mvars, metavariables);
         assert_eq!(context.txn.universes, universes);
         assert_eq!(context.txn.env, env);
+    }
+
+    #[test]
+    fn source_ascriptions_do_not_enable_disabled_beta_reduction() {
+        let env = environment();
+        let mut ctx = Context::new(&env, Budget::DEFAULT);
+        let identity = Expr::lam(
+            Name::anonymous(),
+            bool_(),
+            Expr::bvar(0).unwrap(),
+            BinderInfo::Default,
+        );
+        let function_type =
+            Expr::forall_e(Name::anonymous(), bool_(), bool_(), BinderInfo::Default);
+        let ascription = Expr::let_e(
+            Name::anonymous(),
+            function_type.clone(),
+            identity.clone(),
+            Expr::bvar(0).unwrap(),
+            false,
+        );
+        let input = Expr::app(ascription.clone(), truth());
+        ctx.simp_reductions = Some(SimpReductionConfig {
+            beta: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            ctx.with_simp_reduction_config(|this| {
+                this.whnf_with_transparency(&input, UnificationTransparency::None, false)
+            })
+            .unwrap(),
+            Expr::app(identity, truth())
+        );
+        // A genuine let still exposes a function, including through an erased
+        // annotation. Preserve that step's permission to consume its arguments.
+        let named_let = Expr::app(
+            Expr::let_e(
+                Name::from_components(["function"]),
+                function_type,
+                ascription,
+                Expr::bvar(0).unwrap(),
+                false,
+            ),
+            truth(),
+        );
+        assert_eq!(
+            ctx.with_simp_reduction_config(|this| {
+                this.whnf_with_transparency(&named_let, UnificationTransparency::None, false)
+            })
+            .unwrap(),
+            truth()
+        );
+        ctx.simp_reductions = Some(SimpReductionConfig::default());
+        assert_eq!(
+            ctx.with_simp_reduction_config(|this| {
+                this.whnf_with_transparency(&input, UnificationTransparency::None, false)
+            })
+            .unwrap(),
+            truth()
+        );
     }
 
     #[test]

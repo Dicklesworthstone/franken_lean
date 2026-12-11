@@ -267,24 +267,14 @@ impl ModuleMacroSession {
     /// bindings without replaying or executing source predecessors. Only this
     /// module's external import order enters its grammar. Actual execution
     /// rechecks the same bindings against the module's projected engine.
-    pub(super) fn install_parsers_for_preflight(
+    pub(super) fn parsers_for_preflight(
         &self,
         ordered_imports: &[Name],
         artifacts: &Engine,
-        grammar: &mut grammar::SourceGrammar,
-    ) -> Result<(), SourceCheckError> {
-        let parsers = self
-            .parsers
-            .project_imports(ordered_imports, artifacts)
-            .map_err(parser_binding_error)?;
-        grammar
-            .import_artifact(&parsers)
-            .map_err(|error| SourceCheckError::Command {
-                file: 0,
-                command: 0,
-                offset: 0,
-                error: Box::new(error),
-            })
+    ) -> Result<crate::imported_parsers::SourceParserProjection, SourceCheckError> {
+        self.parsers
+            .project_source_imports(ordered_imports, artifacts)
+            .map_err(parser_binding_error)
     }
 
     /// The driver supplies the authoritative mixed import order after replay,
@@ -310,7 +300,7 @@ impl ModuleMacroSession {
         registry
             .validate_source_engine(engine)
             .map_err(binding_error)?;
-        let parsers = match self.parsers.project_imports(ordered_imports, engine) {
+        let parsers = match self.parsers.project_source_imports(ordered_imports, engine) {
             Ok(parsers) => parsers,
             Err(error) => {
                 let error = parser_binding_error(error);

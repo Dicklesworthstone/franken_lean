@@ -32,7 +32,10 @@ pub(super) struct PreTactic<'a> {
 }
 pub(super) enum EliminationSyntax<'a> {
     Tactic(&'a [Syntax]),
-    Match(matching::MatchParts<'a>),
+    Match(
+        matching::MatchParts<'a>,
+        Option<Box<matching::SourceMatchTyping>>,
+    ),
     RecursiveMatch(matching::MatchParts<'a>),
     /// Retain each live branch as another empty-matrix obligation.
     EmptyMatrix(HashMap<Name, Vec<Name>>),
@@ -77,6 +80,7 @@ struct EliminationContext<'a> {
     recursive_source: bool,
     source_match: bool,
     trace_pattern: Option<&'a (Option<FVarId>, HashSet<FVarId>)>,
+    source_typing: Option<&'a matching::SourceMatchTyping>,
     empty_fields: Option<&'a [Name]>,
     track_substitutions: bool,
 }
@@ -266,7 +270,7 @@ impl Context {
         }
         Ok(found)
     }
-    pub(super) fn specialize_locals(
+    pub(in crate::source) fn specialize_locals(
         &mut self,
         expr: &Expr,
         replacements: &[(FVarId, Expr)],
@@ -377,7 +381,14 @@ impl Context {
         alternative: Option<&Alternative<'_>>,
         hypotheses: &mut Vec<(Name, Name)>,
         induction_hypotheses: &mut HashSet<FVarId>,
-    ) -> Result<(ProofGoal, Option<CaseBranch>), NatDefinitionElabError> {
+    ) -> Result<
+        (
+            ProofGoal,
+            Option<CaseBranch>,
+            Option<matching::SourceBranchTyping>,
+        ),
+        NatDefinitionElabError,
+    > {
         let &EliminationContext {
             parameters,
             levels,
@@ -390,6 +401,7 @@ impl Context {
             recursive_source,
             source_match,
             trace_pattern,
+            source_typing,
             empty_fields,
             track_substitutions,
         } = context;
@@ -404,6 +416,7 @@ impl Context {
         let mut used = 0;
         let mut recursive_fields = Vec::new();
         let mut fields = Vec::new();
+        let mut source_fields = Vec::new();
         for recursive_field in self.constructor_recursive_fields(constructor)? {
             self.tick()?;
             let consumes_name = !explicit_fields
@@ -425,6 +438,9 @@ impl Context {
                 Name::anonymous()
             };
             let local = self.elimination_binder(&mut branch, name, true)?;
+            if source_typing.is_some() {
+                source_fields.push(local.clone());
+            }
             if recursive_field {
                 recursive_fields.push(local.clone());
             }
@@ -555,22 +571,32 @@ impl Context {
             add_local(&mut self.txn.lctx, &local);
             branch.introduced.push(local);
         }
+        let mut whole_local = None;
         if let Some(whole) = alternative.and_then(|alt| alt.whole.as_ref()) {
             let local = LocalDecl {
                 id: FVarId(self.fresh_name()?),
                 user_name: whole.clone(),
                 type_: ctor_type,
-                value: Some(ctor),
+                value: Some(ctor.clone()),
                 binder_info: BinderInfo::Default,
                 index: self.txn.lctx.len(),
             };
             add_local(&mut self.txn.lctx, &local);
+            whole_local = Some(local.clone());
             branch.introduced.push(local);
         }
         if source_match {
             self.bind_record_matrix_projections(&mut branch.introduced)?;
         }
         branch.lctx = self.txn.lctx.clone();
+        let mut source = source_typing
+            .map(|source| {
+                self.source_match_branch_typing(source, &ctor, &source_fields, whole_local.as_ref())
+            })
+            .transpose()?;
+        if let Some(source) = &mut source {
+            source.replacements.extend(replacements.iter().cloned());
+        }
         let tracked = track_substitutions.then(|| CaseBranch {
             constructor: constructor.base.name.clone(),
             fields,
@@ -579,7 +605,7 @@ impl Context {
                 replacements,
             }],
         });
-        Ok((branch, tracked))
+        Ok((branch, tracked, source))
     }
 
     pub(in crate::source) fn eliminate_proof_term<'a>(
@@ -639,6 +665,11 @@ impl Context {
                 let sort = self.type_expected()?;
                 self.hole(sort)?
             }
+        };
+        let source_match = if recursive {
+            None
+        } else {
+            self.source_match_typing(parts, &major, &target)?
         };
         let (root, mut goal) = self.proof_goal(target.clone())?;
         let mut proof = ProofState {
@@ -707,7 +738,7 @@ impl Context {
             &if recursive {
                 EliminationSyntax::RecursiveMatch(parts)
             } else {
-                EliminationSyntax::Match(parts)
+                EliminationSyntax::Match(parts, source_match.map(Box::new))
             },
             recursive,
             Some(&local.id),
@@ -865,7 +896,7 @@ impl Context {
                     parts.rows,
                 )
             }
-            EliminationSyntax::Match(_) | EliminationSyntax::RecursiveMatch(_) => {
+            EliminationSyntax::Match(..) | EliminationSyntax::RecursiveMatch(_) => {
                 (Name::anonymous(), &[][..], true, None, &[][..])
             }
             EliminationSyntax::EmptyMatrix(_)
@@ -1014,7 +1045,7 @@ impl Context {
         if equations.is_none() {
             if matches!(
                 input,
-                EliminationSyntax::Match(_) | EliminationSyntax::EmptyMatrix(_)
+                EliminationSyntax::Match(..) | EliminationSyntax::EmptyMatrix(_)
             ) && self.match_has_field_indices(&family)?
             {
                 return self.eliminate_constrained_indices(
@@ -1255,7 +1286,8 @@ impl Context {
 
         let mut scripts = HashMap::new();
         let mut fallback = None;
-        if let EliminationSyntax::Match(parts) | EliminationSyntax::RecursiveMatch(parts) = input {
+        if let EliminationSyntax::Match(parts, _) | EliminationSyntax::RecursiveMatch(parts) = input
+        {
             let patterns = self.match_patterns(*parts, name, &family.ctors, &family_type)?;
             for (ctor, (fields, syntax)) in patterns.constructors {
                 scripts.insert(
@@ -1382,11 +1414,11 @@ impl Context {
         }
         let is_source_match = matches!(
             input,
-            EliminationSyntax::Match(_) | EliminationSyntax::RecursiveMatch(_)
+            EliminationSyntax::Match(..) | EliminationSyntax::RecursiveMatch(_)
         );
         let mut trace_pattern = None;
         if self.traces.enabled()
-            && matches!(input, EliminationSyntax::Match(_))
+            && matches!(input, EliminationSyntax::Match(..))
             && indices.is_empty()
             && major.is_param()
             && matches!(
@@ -1433,6 +1465,11 @@ impl Context {
             return Err(error(TacticError::EliminationCoverage));
         }
         let mut branches = Vec::new();
+        let source_typing = if let EliminationSyntax::Match(_, source) = input {
+            source.as_deref()
+        } else {
+            None
+        };
         let mut tracked_branches = CaseBranches::new();
         let mut fallback_used = false;
         let mut seen = HashSet::new();
@@ -1492,7 +1529,7 @@ impl Context {
             }
             let mut hypotheses = Vec::new();
             let mut induction_hypotheses = HashSet::new();
-            let (branch, mut tracked) = self.elimination_branch(
+            let (branch, mut tracked, mut source) = self.elimination_branch(
                 branch,
                 &constructor,
                 &EliminationContext {
@@ -1512,6 +1549,7 @@ impl Context {
                             | EliminationSyntax::RCases(_)
                             | EliminationSyntax::SplitMatch { .. }
                     ),
+                    source_typing,
                     empty_fields: match input {
                         EliminationSyntax::EmptyMatrix(fields)
                         | EliminationSyntax::RCases(fields)
@@ -1533,6 +1571,14 @@ impl Context {
                 (Some(branch), Vec::new())
             };
             if let Some(mut branch) = branch {
+                if let Some(source) = &mut source {
+                    for step in &substitutions {
+                        self.tick()?;
+                        source
+                            .replacements
+                            .extend(step.replacements.iter().cloned());
+                    }
+                }
                 for step in &substitutions {
                     for (old, new) in &step.replacements {
                         if induction_hypotheses.contains(old)
@@ -1624,7 +1670,7 @@ impl Context {
                         Some(AlternativeBody::Script(syntax)) => {
                             Work::Script(branch, self.proof_instructions(syntax)?)
                         }
-                        Some(AlternativeBody::Term(syntax)) => Work::Term(branch, syntax),
+                        Some(AlternativeBody::Term(syntax)) => Work::Term(branch, syntax, source),
                         None => Work::Goal(branch),
                     }
                 });
@@ -1682,7 +1728,7 @@ impl Context {
             }
         }
         proof.work.push(Work::Close(goal, recursor.value));
-        if matches!(input, EliminationSyntax::Match(parts) if parts.is_conditional()) {
+        if matches!(input, EliminationSyntax::Match(parts, _) if parts.is_conditional()) {
             // The recursor's minor order is false/true, but source conditionals
             // elaborate then/else. In particular explicit refine holes must be
             // presented in source order with the corresponding branch evidence.

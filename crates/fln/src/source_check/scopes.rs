@@ -947,8 +947,8 @@ impl Scopes {
             ScopeCommand::OpenScoped(_) => {
                 return Err("scoped opening requires an environment transition".into());
             }
-            ScopeCommand::Variable(_) => {
-                return Err("variable commands require checked telescope elaboration".into());
+            ScopeCommand::Variable(_) | ScopeCommand::OmitBinders(_) => {
+                return Err("section binder commands require checked telescope elaboration".into());
             }
             ScopeCommand::Include(names) => self
                 .current
@@ -1049,7 +1049,11 @@ impl Scopes {
                     return Err("end label does not match the innermost scope(s)".into());
                 }
                 for _ in labels {
-                    let frame = self.stack.pop().expect("validated end depth");
+                    let mut frame = self.stack.pop().expect("validated end depth");
+                    frame
+                        .saved
+                        .variables
+                        .retain_capture_supply(&self.current.variables);
                     self.current = frame.saved;
                     self.public_instances = frame.public_instances;
                     self.public_symm = frame.public_symm;

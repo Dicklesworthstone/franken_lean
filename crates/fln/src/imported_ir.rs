@@ -34,6 +34,8 @@ use fln_vm::interpreter::{CancellationProbe, ExecutionLimits, VmExit};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use native_effects::StreamCapabilities;
+
 mod boxed_library;
 mod captured_output;
 mod constructor_updates;
@@ -277,6 +279,7 @@ pub struct CompiledIr {
     reference_functions: Vec<ReferenceFunction>,
     native_externs: Vec<String>,
     output_byte_limit: Option<usize>,
+    stdin: Option<Box<[u8]>>,
     initialization: Option<globals::InitializationPlan>,
     float_result: Option<crate::FloatWidth>,
     callable_entry: Option<(flbc::FunctionId, usize)>,
@@ -428,17 +431,18 @@ impl CompiledIr {
         limits: ExecutionLimits,
         cancellation: Option<&dyn CancellationProbe>,
     ) -> IrExecution {
-        let (outcome, captured_output) = match self.output_byte_limit {
-            Some(max_bytes) => {
+        let (outcome, captured_output) = match (self.output_byte_limit, self.stdin.as_deref()) {
+            (Some(_), _) | (_, Some(_)) => {
                 let (outcome, output) = captured_output::execute(
                     self.program.program(),
                     limits,
                     cancellation,
-                    max_bytes,
+                    self.output_byte_limit.unwrap_or(0),
+                    self.stdin.as_deref(),
                 );
-                (outcome, Some(output))
+                (outcome, self.output_byte_limit.map(|_| output))
             }
-            None => (
+            (None, None) => (
                 fln_vm::interpreter::execute(self.program.program(), limits, cancellation),
                 None,
             ),
@@ -670,8 +674,10 @@ pub fn compile(
 
 /// Compile with an explicit, per-execution native output capture allowance.
 ///
-/// This admits the exact native `IO.getStdout`/`IO.getStderr` getters and their
-/// first-class boxed actions in addition to the effects allowed by [`compile`].
+/// This admits the exact native `IO.getStdout`/`IO.getStderr` getters, recoverable
+/// `panicCore` and strict `dbgTrace`, including their first-class boxed forms,
+/// in addition to the effects allowed by [`compile`]. Diagnostic calls retain
+/// their output effects even when their return values are unused.
 /// Both streams append to one ordered, bounded sink. Native putStr callbacks
 /// require the capture
 /// and return the compiled Reference IO-result ABI. Stream reads, filesystem,
@@ -746,7 +752,7 @@ pub fn compile_callable_with_options(
         &[],
         partition,
         user_declarations,
-        options,
+        (options, None),
         true,
     )?;
     let (function, arity) = compiled
@@ -770,13 +776,59 @@ pub fn compile_with_options(
     user_declarations: &BTreeSet<Name>,
     options: IrExecutionOptions,
 ) -> Result<CompiledIr, IrExecutionError> {
-    compile_with_policy(
+    compile_with_stdio(
         modules,
         entry,
         arguments,
         partition,
         user_declarations,
         options,
+        None,
+    )
+}
+
+/// Compile a selected entry with a UTF-8 transcript for its stdin stream.
+pub fn compile_with_stdio(
+    modules: &[IrModule],
+    entry: &Name,
+    arguments: &[EntryArgument],
+    partition: &VerifiedPartition,
+    user_declarations: &BTreeSet<Name>,
+    options: IrExecutionOptions,
+    stdin: Option<&str>,
+) -> Result<CompiledIr, IrExecutionError> {
+    compile_with_stdin_bytes(
+        modules,
+        entry,
+        arguments,
+        partition,
+        user_declarations,
+        options,
+        stdin.map(str::as_bytes),
+    )
+}
+
+pub use fln_vm::interpreter::MAX_REFERENCE_STDIN_BYTES;
+
+/// Compile with an optional byte transcript. Stream.read and Stream.getLine
+/// advance one cursor per execution. A present empty transcript grants EOF.
+/// Output authorization is independent and uses `options.capture_output_bytes`.
+pub fn compile_with_stdin_bytes(
+    modules: &[IrModule],
+    entry: &Name,
+    arguments: &[EntryArgument],
+    partition: &VerifiedPartition,
+    user_declarations: &BTreeSet<Name>,
+    options: IrExecutionOptions,
+    stdin: Option<&[u8]>,
+) -> Result<CompiledIr, IrExecutionError> {
+    compile_with_policy(
+        modules,
+        entry,
+        arguments,
+        partition,
+        user_declarations,
+        (options, stdin),
         false,
     )
 }
@@ -787,15 +839,22 @@ fn compile_with_policy(
     arguments: &[EntryArgument],
     partition: &VerifiedPartition,
     user_declarations: &BTreeSet<Name>,
-    options: IrExecutionOptions,
+    (options, stdin): (IrExecutionOptions, Option<&[u8]>),
     callable: bool,
 ) -> Result<CompiledIr, IrExecutionError> {
+    if stdin.is_some_and(|input| input.len() > fln_vm::interpreter::MAX_REFERENCE_STDIN_BYTES) {
+        return Err(IrExecutionError::Limit("Reference stdin bytes"));
+    }
     let IrExecutionOptions {
         limits,
         capture_output_bytes: output_byte_limit,
         initialize_globals,
         initialize_modules,
     } = options;
+    let streams = StreamCapabilities {
+        stdin: stdin.is_some(),
+        output: output_byte_limit.is_some(),
+    };
     let count = modules
         .iter()
         .try_fold(0usize, |n, m| {
@@ -885,10 +944,7 @@ fn compile_with_policy(
                 }
                 _ => native_signature::ir_arity(row)?,
             };
-            natives.insert(
-                name,
-                Native::with_output(row, arity, output_byte_limit.is_some())?,
-            );
+            natives.insert(name, Native::with_streams(row, arity, streams)?);
             continue;
         }
         if let Some(row) = native_signature::boxed_row(&name) {
@@ -907,10 +963,7 @@ fn compile_with_policy(
             // function forwards to it natively, with the original ownership
             // contract, and never executes a supplied Reference wrapper body.
             pending.insert(name.parent());
-            natives.insert(
-                name,
-                Native::boxed(row, boxed, output_byte_limit.is_some())?,
-            );
+            natives.insert(name, Native::boxed(row, boxed, streams)?);
             continue;
         }
         if let Some(row) = fln_vm::macro_native::row_for_name(&name) {
@@ -1066,6 +1119,7 @@ fn compile_with_policy(
         callable,
     )?;
     compiled.output_byte_limit = output_byte_limit;
+    compiled.stdin = stdin.map(Box::from);
     compiled.initialization = initialization;
     Ok(compiled)
 }
@@ -1173,6 +1227,7 @@ struct Native {
     boxed: Option<native_signature::BoxedNative>,
     reference_state_telescope: bool,
     reference_base_io_task_telescope: bool,
+    reference_diagnostic_telescope: bool,
     state_runtime_arity: Option<usize>,
     arguments: Vec<flbc::ArgumentOwnership>,
     result: flbc::ResultOwnership,
@@ -1187,6 +1242,7 @@ impl Native {
             boxed: None,
             reference_state_telescope: false,
             reference_base_io_task_telescope: false,
+            reference_diagnostic_telescope: false,
             state_runtime_arity: None,
             arguments: row.argument_ownership(),
             result: row.result_ownership(),
@@ -1195,27 +1251,27 @@ impl Native {
     }
 
     fn new(row: &'static GeneratedExternRow, arity: usize) -> Result<Self, IrExecutionError> {
-        Self::with_output(row, arity, false)
+        Self::with_streams(row, arity, StreamCapabilities::default())
     }
 
     fn boxed(
         row: &'static GeneratedExternRow,
         boxed: native_signature::BoxedNative,
-        captured_output: bool,
+        streams: StreamCapabilities,
     ) -> Result<Self, IrExecutionError> {
-        let mut native = Self::with_output(row, native_signature::ir_arity(row)?, captured_output)?;
+        let mut native = Self::with_streams(row, native_signature::ir_arity(row)?, streams)?;
         native.ir_arity = boxed.arity();
         native.boxed = Some(boxed);
         Ok(native)
     }
 
-    fn with_output(
+    fn with_streams(
         row: &'static GeneratedExternRow,
         arity: usize,
-        captured_output: bool,
+        streams: StreamCapabilities,
     ) -> Result<Self, IrExecutionError> {
         let name = Name::from_components(row.name.split('.'));
-        let effect = native_effects::classify(row, captured_output)?;
+        let effect = native_effects::classify(row, streams)?;
         if matches!(
             row.id,
             "extern:isExclusiveUnsafe" | "extern:dbgTraceIfShared" | "extern:ptrAddrUnsafe"
@@ -1240,17 +1296,18 @@ impl Native {
             state_runtime_arity.is_some_and(|runtime| arity == runtime + 3);
         let reference_base_io_task_telescope =
             native_signature::base_io_task_reference_telescope(row, arity)?;
-        let arguments = contract
-            .argument_ownership(native_signature::inferred_arity(row)?)
-            .map_err(error)?
-            .into_iter()
-            .map(|o| match o {
-                extern_row::ArgumentOwnership::Owned => flbc::ArgumentOwnership::Owned,
-                extern_row::ArgumentOwnership::Borrowed => flbc::ArgumentOwnership::Borrowed,
-                extern_row::ArgumentOwnership::Unique => flbc::ArgumentOwnership::Unique,
-                extern_row::ArgumentOwnership::Scalar => flbc::ArgumentOwnership::Scalar,
-            })
-            .collect();
+        let reference_diagnostic_telescope =
+            native_signature::diagnostic_reference_telescope(row, arity)?;
+        let arguments =
+            native_signature::argument_ownership(row, native_signature::inferred_arity(row)?)?
+                .into_iter()
+                .map(|o| match o {
+                    extern_row::ArgumentOwnership::Owned => flbc::ArgumentOwnership::Owned,
+                    extern_row::ArgumentOwnership::Borrowed => flbc::ArgumentOwnership::Borrowed,
+                    extern_row::ArgumentOwnership::Unique => flbc::ArgumentOwnership::Unique,
+                    extern_row::ArgumentOwnership::Scalar => flbc::ArgumentOwnership::Scalar,
+                })
+                .collect();
         let result = match contract.result_ownership().map_err(error)? {
             extern_row::ResultOwnership::Owned => flbc::ResultOwnership::Owned,
             extern_row::ResultOwnership::Borrowed => flbc::ResultOwnership::Borrowed,
@@ -1263,6 +1320,7 @@ impl Native {
             boxed: None,
             reference_state_telescope,
             reference_base_io_task_telescope,
+            reference_diagnostic_telescope,
             state_runtime_arity,
             arguments,
             result,

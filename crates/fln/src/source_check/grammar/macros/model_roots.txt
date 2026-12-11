@@ -1,0 +1,73 @@
+# Logical and native operations used by the dedicated scalar-quotation compiler.
+# A leading ? also records absence of compiler-generated symbols at the pin.
+Lean.Macro
+Lean.MacroM
+Lean.Macro.Context
+Lean.Macro.State
+Lean.Macro.Exception
+Lean.Macro.Exception.unsupportedSyntax
+Lean.Macro.Context.ref
+Lean.Macro.Context.quotContext
+Lean.Macro.Context.currMacroScope
+Lean.Macro.throwUnsupported
+?Lean.Macro.throwUnsupported._redArg
+# Direct macro sugar constructs typed quotations and projects their raw Syntax.
+# These Prelude helpers are required even without an implicit CoeOut conversion.
+Lean.TSyntax.mk
+Lean.TSyntax.raw
+# Whole repetition forwarding preserves the pin's logical wrappers. Native
+# lowering erases their exact implemented_by identities only after validation.
+Lean.TSyntaxArray
+Lean.TSyntaxArray.mk
+Lean.TSyntaxArray.raw
+Lean.Syntax.TSepArray
+Lean.Syntax.TSepArray.mk
+Lean.Syntax.TSepArray.elemsAndSeps
+Lean.Syntax
+Lean.SyntaxNodeKind
+Lean.Syntax.node
+Lean.Syntax.atom
+Lean.Syntax.ident
+Lean.Syntax.getArg
+Lean.Syntax.getArgs
+Lean.Syntax.isOfKind
+Lean.Syntax.matchesNull
+Lean.Syntax.matchesIdent
+Lean.Syntax.matchesLit
+Lean.Syntax.Preresolved
+Lean.Syntax.Preresolved.namespace
+Lean.Syntax.Preresolved.decl
+Lean.SourceInfo.fromRef
+Lean.addMacroScope
+Lean.Name.anonymous
+Lean.Name.str
+Lean.Name.num
+?Lean.Name.str._override
+?Lean.Name.num._override
+EStateM.Result
+EStateM.Result.ok
+EStateM.Result.error
+List.nil
+List.cons
+Array.mk
+Array.emptyWithCapacity
+Array.push
+String
+String.Pos.Raw.mk
+Substring.Raw.mk
+Bool
+Bool.false
+Bool.rec
+# Dictionaries selected by the pin's scalar macro quotation/wrapper lowering.
+Applicative.toPure
+Monad.toBind
+ReaderT.instApplicativeOfMonad
+ReaderT.instFunctorOfMonad
+ReaderT.instMonad
+EStateM.instMonad
+Lean.Macro.instMonadRefMacroM
+Lean.Macro.instMonadQuotationMacroM
+instMonadExceptOfMonadExceptOf
+ReaderT.instMonadExceptOf
+EStateM.instMonadExceptOfOfBacktrackable
+EStateM.nonBacktrackable

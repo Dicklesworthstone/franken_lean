@@ -174,6 +174,11 @@ pub(super) struct PendingArtifact {
     compiler: Arc<ir::CompilerInput>,
 }
 
+pub(super) struct ArtifactImports<'a> {
+    pub environment: &'a Environment,
+    pub parsers: Option<&'a crate::imported_parsers::SourceParserProjection>,
+}
+
 #[derive(Debug)]
 struct ArtifactData {
     name: Name,
@@ -236,10 +241,8 @@ impl ArtifactData {
         computed: &[computed::Family],
         meter: &mut Meter,
     ) -> Result<Self, SourceModuleCheckError> {
-        // Default equation policies and realization provenance are local
-        // compilation facts: the pin reconstructs their result from the actual
-        // checked equation declarations. Nondefault definition-time options
-        // require its persistent eqnOptionsExt and cannot be silently dropped.
+        // The pin reconstructs equation provenance from the checked theorems.
+        // Its persistent eqnOptionsExt stores only nondefault definition-time choices.
         if let Some(journal) =
             checked.extension(&fln_elab::source::scope::simp::equations::journal_name())
         {
@@ -248,20 +251,13 @@ impl ArtifactData {
             }
         }
         let remaining = meter.limits.max_work.saturating_sub(meter.work);
-        let work =
-            fln_elab::source::scope::simp::equations::validate_export(checked, remaining)
+        let (equation_options, work) =
+            fln_elab::source::scope::simp::equations::export_options(base, checked, remaining)
                 .map_err(|error| match error {
                     fln_elab::source::scope::simp::SimpSetError::Limit => {
                         SourceModuleCheckError::Limit {
                             resource: "module work",
                             limit: meter.limits.max_work,
-                        }
-                    }
-                    fln_elab::source::scope::simp::SimpSetError::UnsupportedDeclaration(_) => {
-                        SourceModuleCheckError::Extension {
-                            module: name.clone(),
-                            extension: fln_elab::source::scope::simp::equations::journal_name(),
-                            reason: "nondefault equation-generation options require pinned persistent metadata that the writer cannot yet serialize",
                         }
                     }
                     _ => SourceModuleCheckError::Extension {
@@ -300,7 +296,10 @@ impl ArtifactData {
         })?;
         meter.work(work)?;
         meter.bytes(registrations.bytes_examined)?;
-        let mut metadata = SourceMetadata::default();
+        let mut metadata = SourceMetadata {
+            equation_options,
+            ..SourceMetadata::default()
+        };
         for class in registrations.classes {
             meter.bytes(
                 4 * (class.parameters.out_params.len() + class.parameters.out_level_params.len()),
@@ -1395,12 +1394,14 @@ impl PendingArtifact {
     pub(super) fn capture(
         name: &Name,
         header: &SourceHeader,
-        base: &Environment,
+        imports: ArtifactImports<'_>,
         checked: &Engine,
         public: Option<(&Environment, &Environment)>,
         options: &KVMap,
         meter: &mut Meter,
     ) -> Result<Self, SourceModuleCheckError> {
+        let base = imports.environment;
+        let imported_parsers = imports.parsers;
         let computed = computed::models(name, base, checked.environment(), meter)?;
         // The imported `meta` annotations and the journal diffs below read the whole import
         // world, which `meter` does not charge; `replay::Export::capture` already charged
@@ -1423,8 +1424,9 @@ impl PendingArtifact {
         let parser_data = parsers::capture(
             name,
             base,
-            checked.environment(),
+            checked,
             public.map(|(_, checked)| checked),
+            imported_parsers,
             meter,
         )?;
         let public_environment = public

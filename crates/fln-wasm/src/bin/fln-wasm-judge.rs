@@ -1,7 +1,8 @@
 //! Standalone WASM/WASI and native offline sealed-capsule Judge CLI (`fln-wasm-judge`).
 //!
-//! Reads a sealed `.flnpack` capsule (default / `--flnpack`) or standalone `.olean`
-//! artifact (`--olean`) from `stdin` up to the configured byte budget, runs the
+//! Reads a sealed `.flnpack` capsule (default / `--flnpack`), a standalone `.olean`
+//! (`--olean`), or its concatenated public, server and private parts (`--olean-parts`)
+//! from `stdin` up to the configured total byte budget, runs the
 //! independent `fln-checker` seat via `fln-wasm`, prints the deterministic
 //! `fln.wasm-judge-verdict/1` JSON report (or `fln.wasm-judge-browse/1` under
 //! `--browse`, or `fln.wasm-judge-deps/1` under `--deps <DECL>`) to `stdout`,
@@ -18,15 +19,17 @@ use std::process::ExitCode;
 
 use fln_core::name::Name;
 use fln_wasm::{
-    BrowseError, BrowseQuery, DEFAULT_MAX_DEP_SLICE_DEPTH, DEFAULT_MAX_DEP_SLICE_NODES,
-    DeclarationKind, PIN_COMMIT, PIN_TAG, PINNED_EPOCH, SCHEMA_WASM_JUDGE_VERDICT, Verdict,
-    VerificationBudget, inspect_flnpack_capsule, verify_flnpack_capsule, verify_olean_parts,
+    BrowseError, BrowseQuery, CapsuleError, DEFAULT_MAX_DEP_SLICE_DEPTH,
+    DEFAULT_MAX_DEP_SLICE_NODES, DeclarationKind, PIN_COMMIT, PIN_TAG, PINNED_EPOCH,
+    SCHEMA_WASM_JUDGE_VERDICT, Verdict, VerificationBudget, inspect_flnpack_capsule,
+    verify_flnpack_capsule, verify_olean_parts,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputMode {
     Flnpack,
     Olean,
+    OleanParts { public: u64, server: u64 },
 }
 
 enum OutputMode {
@@ -111,17 +114,28 @@ where
         match arg.as_str() {
             "-h" | "--help" => return Ok(Action::Help),
             "-V" | "--version" => return Ok(Action::Version),
-            "--flnpack" => {
-                if matches!(mode, Some(InputMode::Olean)) {
-                    return Err("--flnpack and --olean are mutually exclusive".to_owned());
+            "--flnpack" | "--olean" | "--olean-parts" => {
+                let selected = match arg.as_str() {
+                    "--flnpack" => InputMode::Flnpack,
+                    "--olean" => InputMode::Olean,
+                    _ => {
+                        let mut length = |part| {
+                            iter.next()
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .ok_or_else(|| {
+                                    format!("--olean-parts requires an unsigned {part} byte count")
+                                })
+                        };
+                        InputMode::OleanParts {
+                            public: length("public")?,
+                            server: length("server")?,
+                        }
+                    }
+                };
+                if mode.is_some_and(|old| old != selected) {
+                    return Err("select one verifier input mode".to_owned());
                 }
-                mode = Some(InputMode::Flnpack);
-            }
-            "--olean" => {
-                if matches!(mode, Some(InputMode::Flnpack)) {
-                    return Err("--flnpack and --olean are mutually exclusive".to_owned());
-                }
-                mode = Some(InputMode::Olean);
+                mode = Some(selected);
             }
             "--browse" => {
                 want_browse = true;
@@ -241,7 +255,7 @@ where
 
     let resolved_mode = mode.unwrap_or(InputMode::Flnpack);
     let output = if want_browse {
-        if resolved_mode == InputMode::Olean {
+        if resolved_mode != InputMode::Flnpack {
             return Err("--browse is only supported for --flnpack capsules".to_owned());
         }
         OutputMode::Browse(BrowseQuery {
@@ -252,7 +266,7 @@ where
             kind_filter,
         })
     } else if let Some(root) = deps_root {
-        if resolved_mode == InputMode::Olean {
+        if resolved_mode != InputMode::Flnpack {
             return Err("--deps is only supported for --flnpack capsules".to_owned());
         }
         OutputMode::Deps {
@@ -305,7 +319,7 @@ fn main() -> ExitCode {
         Action::Help => {
             let _ = writeln!(
                 io::stdout(),
-                "Usage: fln-wasm-judge [--flnpack | --olean] [--browse [--offset N] [--page-size N] [--module M] [--prefix P] [--kind K] | --deps DECL [--max-nodes N] [--max-depth N]] [--max-declarations N] [--max-payload-bytes N] [--max-steps N] < input"
+                "Usage: fln-wasm-judge [--flnpack | --olean | --olean-parts PUBLIC_BYTES SERVER_BYTES] [--browse [--offset N] [--page-size N] [--module M] [--prefix P] [--kind K] | --deps DECL [--max-nodes N] [--max-depth N]] [--max-declarations N] [--max-payload-bytes N] [--max-steps N] < input"
             );
             ExitCode::SUCCESS
         }
@@ -345,6 +359,19 @@ fn main() -> ExitCode {
                     let verdict = match mode {
                         InputMode::Flnpack => verify_flnpack_capsule(&bytes, budget),
                         InputMode::Olean => verify_olean_parts(&[&bytes], budget),
+                        InputMode::OleanParts { public, server } => {
+                            let parts = || {
+                                let (p, rest) =
+                                    bytes.split_at_checked(usize::try_from(public).ok()?)?;
+                                let (s, private) =
+                                    rest.split_at_checked(usize::try_from(server).ok()?)?;
+                                (!private.is_empty()).then_some([p, s, private])
+                            };
+                            match parts() {
+                                Some(parts) => verify_olean_parts(&parts, budget),
+                                None => Verdict::Malformed(CapsuleError::Truncated),
+                            }
+                        }
                     };
                     emit_verdict(&verdict)
                 }

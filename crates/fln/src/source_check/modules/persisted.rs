@@ -850,7 +850,10 @@ pub(super) fn readmit(
         let Ok(artifact) = artifacts::PendingArtifact::capture(
             module,
             header,
-            imported.environment(),
+            artifacts::ArtifactImports {
+                environment: imported.environment(),
+                parsers: None,
+            },
             &engine,
             Some((public_imported.environment(), public_engine.environment())),
             options,
@@ -902,7 +905,10 @@ pub(super) fn readmit(
         let Ok(artifact) = artifacts::PendingArtifact::capture(
             module,
             header,
-            imported.environment(),
+            artifacts::ArtifactImports {
+                environment: imported.environment(),
+                parsers: None,
+            },
             &engine,
             None,
             options,

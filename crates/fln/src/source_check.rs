@@ -426,6 +426,21 @@ pub(crate) fn apply_control_command(
                 Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
             });
         }
+        ScopeCommand::OmitBinders(syntax) => {
+            let variables =
+                source_records::elaboration_outcome(fln_elab::source::scope::variables::omit(
+                    &syntax,
+                    engine.environment(),
+                    limits.kernel,
+                    scope,
+                ))
+                .map_err(|error| command_error(file, command, fln_parse::BytePos(offset), error))?;
+            scope.variables = match variables {
+                Outcome::Complete(variables) => variables,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+        }
         ScopeCommand::Variable(syntax) => {
             let variables =
                 source_records::elaboration_outcome(fln_elab::source::scope::variables::declare(
@@ -894,6 +909,7 @@ pub(crate) fn apply_module_control_command(
     if !matches!(
         control,
         ScopeCommand::Variable(_)
+            | ScopeCommand::OmitBinders(_)
             | ScopeCommand::InitQuot
             | ScopeCommand::Instance(_)
             | ScopeCommand::Reducibility(_)
@@ -1225,7 +1241,7 @@ impl Engine {
             } else {
                 None
             };
-            let mut grammar = grammar::SourceGrammar::for_engine_with_header(
+            let mut grammar = grammar::SourceGrammar::for_engine_with_parsers(
                 &engine,
                 source_module,
                 private_module.is_some(),
@@ -1236,15 +1252,16 @@ impl Engine {
                 grammar_header
                     .as_ref()
                     .map_or(&[], |header| header.imports.as_slice()),
+                macros.as_deref().map(|session| session.parsers()),
             )
             .map_err(|error| command_error(file, count, fln_parse::BytePos(0), error))?;
             if let Some(session) = macros.as_deref() {
-                grammar
-                    .import_artifact(session.parsers())
-                    .map_err(|error| command_error(file, count, fln_parse::BytePos(0), error))?;
                 grammar.bind_imported_macros(&session.registry());
             }
             grammar.extend_scopes(&mut scopes);
+            grammar
+                .reserve_section_captures(&mut scopes.current.variables)
+                .map_err(|error| command_error(file, count, fln_parse::BytePos(0), error))?;
             let commands = grammar.enter(|| partition_commands(source, file, count))?;
             if commands.len() > limits.max_commands.saturating_sub(count) {
                 return Err(SourceCheckError::Limit {
@@ -1544,7 +1561,8 @@ impl Engine {
                 // Syntax registration also admits its generated parser definition when
                 // the checked parser algebra is available in this source world.
                 if grammar
-                    .declare(
+                    .declare_checked(
+                        &engine,
                         command,
                         grammar::resolver(engine.environment(), &scopes.current),
                         |name| engine.environment().contains(name),

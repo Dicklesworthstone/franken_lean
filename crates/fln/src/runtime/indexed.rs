@@ -210,8 +210,8 @@ impl Preparation<'_> {
                 return Ok(None);
             };
             let domain = self.normalize_type(binder_type)?;
-            let type_index = family.all.len() == 1
-                && matches!(domain.node(), ExprNode::Sort { level } if level.is_never_zero());
+            let type_index =
+                matches!(domain.node(), ExprNode::Sort { level } if level.is_never_zero());
             if domain.has_loose_bvars()
                 || domain.has_fvar()
                 || (!type_index
@@ -619,18 +619,19 @@ impl Preparation<'_> {
         Ok(Some(result))
     }
 
-    /// Open a constructor's parameter telescope at its layout's family. Static
-    /// type arguments come from the layout key, which carries no value
-    /// parameter: `values` supplies each value parameter in order (a runtime
-    /// value the caller threads), and any one not supplied is the pending
-    /// marker, so nothing computed from it can reach executable code.
+    /// Open a constructor's parameter telescope at the supplied family prefix.
+    /// Nested recursors retain logical indices inside static type arguments;
+    /// erasing those to a layout key would lose the indices of recursive fields.
+    /// `values` supplies each value parameter in order (a runtime value the
+    /// caller threads), and any one not supplied is the pending marker, so
+    /// nothing computed from it can reach executable code.
     pub(super) fn indexed_constructor_telescope(
         &mut self,
-        shape: &records::Shape,
+        family_type: &Expr,
         ctor: &records::ShapeConstructor,
         values: &[Expr],
     ) -> Result<Expr, IngressError> {
-        let (head, args) = self.spine(&shape.source)?;
+        let (head, args) = self.spine(family_type)?;
         let ExprNode::Const { name, levels } = head.node() else {
             return Err(unsupported("constructor family head"));
         };
@@ -708,30 +709,31 @@ impl Preparation<'_> {
         &mut self,
         type_: &Expr,
         family: &Expr,
-        count: usize,
+        domains: &[Expr],
     ) -> Result<Vec<Expr>, IngressError> {
         let normal = self.type_head(type_)?;
         let (head, args) = self.spine(&normal)?;
         let (family_head, parameters) = self.spine(family)?;
         if head != family_head
-            || args.len() != parameters.len().saturating_add(count)
+            || args.len() != parameters.len().saturating_add(domains.len())
             || self.erase_data_indices(&normal)? != *family
         {
             return Err(unsupported("dependent or function-valued indexed child"));
         }
         let mut indices = Vec::new();
-        for index in &args[parameters.len()..] {
+        for (domain, index) in domains.iter().zip(&args[parameters.len()..]) {
             self.tick()?;
             // The pending marker is the only free variable in an opened
             // constructor telescope. An index computed from a value parameter
             // the caller does not thread has no runtime value here.
-            if index.has_fvar() {
+            let argument = runtime_index_argument(domain, index);
+            if argument.has_fvar() {
                 return Err(unsupported(
                     "index computed from an unthreaded value parameter",
                 ));
             }
             reserve(&mut indices, self.limits.max_application_args)?;
-            indices.push(index.clone());
+            indices.push(argument);
         }
         Ok(indices)
     }

@@ -103,6 +103,22 @@ impl StdoutCapture {
         })
     }
 
+    /// Append raw bytes to the isolated capture owning this stream's exact
+    /// putStr callback. Flush uses an empty slice to validate the same sink.
+    pub fn write_stream_bytes(callback: &Obj, bytes: &[u8]) -> Result<(), StdoutCaptureError> {
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            let frame = state
+                .frames
+                .iter_mut()
+                .rev()
+                .find(|frame| frame.matches(callback))
+                .filter(|frame| frame.count_raw)
+                .ok_or(StdoutCaptureError::ScopeUnavailable)?;
+            frame.append(bytes)
+        })
+    }
+
     fn begin_streams(
         max_escaped_bytes: usize,
         capture_stderr: bool,

@@ -661,6 +661,15 @@ impl ImportActivation {
         Ok(self)
     }
 
+    /// Restore the module's equation-generation options after its declarations pass admission.
+    pub fn register_equation_options(
+        mut self,
+        rows: &[(Name, fln_core::options::EquationOptions)],
+    ) -> Result<Self, crate::source::scope::simp::SimpSetError> {
+        self.env = crate::source::scope::simp::equations::register_options(&self.env, rows)?;
+        Ok(self)
+    }
+
     /// Record one imported module's `@[deprecated]` entries. This journal, which name
     /// resolution reports from, does not affect the kept class or instance state.
     pub fn register_deprecations(

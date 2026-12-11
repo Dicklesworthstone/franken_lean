@@ -10,7 +10,6 @@
 //! has the same Prop-only elimination policy but still obeys field-universe
 //! bounds. Nested recursion is translated first by the nested route.
 use super::*;
-use crate::whnf::{WhnfContext, WhnfOutcome, whnf_core_at_with};
 
 struct Family<'a> {
     entry: &'a ConstantEntry,
@@ -347,58 +346,6 @@ impl Block<'_> {
     }
 }
 
-/// `term`'s telescope with its codomain in weak head normal form (no delta), or
-/// `None` when nothing reduces or the reduction does not complete. The binders
-/// are kept as written, as the pin keeps a recursive field's own type and reads
-/// only the reduced form.
-fn reduced_codomain(
-    audit: &mut Audit<'_>,
-    term: &WireExpr,
-) -> Result<Option<WireExpr>, InductiveVerdict> {
-    let mut binders = Vec::new();
-    let mut tail = term.root();
-    loop {
-        audit.tick()?;
-        match term.node(tail) {
-            Some(ExprNode::Metadata { expression, .. }) => tail = *expression,
-            Some(ExprNode::Forall {
-                binder_name,
-                binder_type,
-                body,
-                style,
-            }) => {
-                binders.push(Binder {
-                    name: binder_name.clone(),
-                    style: *style,
-                    domain: audit.piece(term, *binder_type)?,
-                });
-                tail = *body;
-            }
-            _ => break,
-        }
-    }
-    let budget = audit.budget.inference.whnf;
-    let WhnfOutcome::Complete(result) = whnf_core_at_with(
-        term,
-        tail,
-        &WhnfContext::default(),
-        budget,
-        &mut *audit.cancelled,
-    ) else {
-        return Ok(None);
-    };
-    if result.reductions == 0 {
-        return Ok(None);
-    }
-    let mut builder = StructuralTermBuilder::new();
-    let mut root = audit.import(&mut builder, &result.term)?;
-    for binder in binders.iter().rev() {
-        let domain = audit.import(&mut builder, &binder.domain)?;
-        root = builder.forall_name(&binder.name, binder.style, domain, root);
-    }
-    audit.finish(builder, root).map(Some)
-}
-
 pub(in crate::admit) fn admit(
     environment: &ConstantEnvironment,
     declarations: &[ConstantEntry],
@@ -539,13 +486,6 @@ pub(super) fn check(
         if binders > MAX_NONRECURSIVE_FIELDS {
             return Err(field_limit(binders));
         }
-        if !peel_binders_at(declaration.type_(), declaration.type_().root(), p + q)
-            .is_some_and(|(_, tail)| is_sort_at(declaration.type_(), tail))
-        {
-            return Err(InductiveVerdict::Deferred(
-                InductiveSupportLimit::ResultUniverse,
-            ));
-        }
         // NO sibling is visible here. Otherwise a cyclic signature could use
         // the staging environment to justify itself before constructor checking.
         declared_type_is_a_type(
@@ -556,7 +496,8 @@ pub(super) fn check(
             audit.cancelled,
         )
         .map_err(|v| map_member_preamble(name, v))?;
-        let (parameters, tail) = audit.peel(declaration.type_(), p)?;
+        let family_type = audit.family_telescope(environment, entry, p + q)?;
+        let (parameters, tail) = audit.peel(&family_type, p)?;
         let (indices, sort) = audit.peel(&tail, q)?;
         if let Some(expected) = &result_sort {
             if !audit.equal(&sort, expected)? {
@@ -640,7 +581,7 @@ pub(super) fn check(
     }
     let mut constructor_names = BTreeSet::new();
     let mut total_fields = 0usize;
-    let mut unsafe_flags = (false, false);
+    let mut occurrence_flags = (false, false);
     for family in 0..block.families.len() {
         let info = &block.families[family];
         let metadata = info
@@ -704,11 +645,9 @@ pub(super) fn check(
                 return Err(constructor_error(name));
             }
             let (fields, result) = audit.peel(&tail, f)?;
-            if audit.safety == ConstantSafety::Unsafe {
-                let (recursive, reflexive) = audit.occurrence_flags(&fields, &block.names)?;
-                unsafe_flags.0 |= recursive;
-                unsafe_flags.1 |= reflexive;
-            }
+            let (recursive, reflexive) = audit.occurrence_flags(&fields, &block.names)?;
+            occurrence_flags.0 |= recursive;
+            occurrence_flags.1 |= reflexive;
             let result_indices = audit
                 .family_indices(
                     &result,
@@ -773,18 +712,7 @@ pub(super) fn check(
             });
         }
     }
-    let (recursive, reflexive) = if audit.safety == ConstantSafety::Unsafe {
-        unsafe_flags
-    } else {
-        (
-            block.minors.iter().any(|c| !c.children.is_empty()),
-            block
-                .minors
-                .iter()
-                .flat_map(|c| &c.children)
-                .any(|c| !c.recursive.arguments.is_empty()),
-        )
-    };
+    let (recursive, reflexive) = occurrence_flags;
     for family in &block.families {
         let metadata = family
             .entry

@@ -795,6 +795,13 @@ pub fn source_seed_declarations_iter() -> impl Iterator<Item = Declaration> {
         || SourceSeedBatch::Many(Vec::from(collections::option_seed_declarations()).into_iter()),
         || SourceSeedBatch::Many(Vec::from(collections::list_seed_declarations()).into_iter()),
         || {
+            // Nat.add only needs the PProd family. The source structure also
+            // exposes its checked getters for field notation and registration.
+            let mut declarations = nat_recursion::pprod_declarations().into_iter();
+            declarations.next();
+            SourceSeedBatch::Many(declarations)
+        },
+        || {
             SourceSeedBatch::One(Some(
                 decidable_option::option_equality_decision_seed_declaration(),
             ))
@@ -948,7 +955,7 @@ mod tests {
             .name("bounded-source-seed".into())
             .stack_size(64 * 1024)
             .spawn(move || {
-                assert_eq!(expected.len(), 102);
+                assert_eq!(expected.len(), 104);
                 // Include every boundary inside a multi-declaration batch and
                 // the exhausted iterator, not just a completed traversal.
                 for prefix in 0..=expected.len() {

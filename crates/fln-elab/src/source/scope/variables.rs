@@ -23,6 +23,11 @@ struct Inference {
 pub struct SectionVariables {
     locals: LocalContext,
     next: u64,
+    /// Quotation captures name a declaration, not its spelling or a reusable
+    /// elaboration-local FVar. Only written binders receive these identities.
+    captures: Vec<(Name, FVarId)>,
+    /// A file's supply survives `end`, even though the captures do not.
+    next_capture: u64,
     levels: Vec<Name>,
     included: HashSet<FVarId>,
     omitted: HashSet<FVarId>,
@@ -33,6 +38,31 @@ pub struct SectionVariables {
 }
 
 impl SectionVariables {
+    /// The allocator survives lexical scope exits, but is not an active scope
+    /// effect. In particular it must not disable ordinary declaration batches
+    /// after `end`. Keep full state equality available for replay checks.
+    pub(super) fn same_scope(&self, other: &Self) -> bool {
+        let Self {
+            locals,
+            next,
+            captures,
+            next_capture: _,
+            levels,
+            included,
+            omitted,
+            commands,
+            inference,
+        } = self;
+        locals == &other.locals
+            && next == &other.next
+            && captures == &other.captures
+            && levels == &other.levels
+            && included == &other.included
+            && omitted == &other.omitted
+            && commands == &other.commands
+            && inference == &other.inference
+    }
+
     pub fn len(&self) -> usize {
         self.locals.len()
     }
@@ -45,6 +75,68 @@ impl SectionVariables {
     /// name it; a later one with an earlier one's name shadows it.
     pub fn declared(&self) -> &[LocalDecl] {
         self.locals.decls()
+    }
+
+    /// The pin's `resolveSectionVariable`: resolve the longest local prefix,
+    /// preserving macro scopes on that prefix and structural field components.
+    pub fn quotation_capture(&self, name: &Name) -> Option<(Name, Vec<String>)> {
+        if is_root_qualified(name) {
+            return None;
+        }
+        let view = fln_syntax::hygiene::extract_macro_scopes(name).ok()?;
+        let mut prefix = view.name.clone();
+        let mut fields = Vec::new();
+        while let LeafView::Str(field) = prefix.leaf_view() {
+            let scoped = fln_syntax::hygiene::MacroScopesView {
+                name: prefix.clone(),
+                ..view.clone()
+            }
+            .review();
+            if let Some(local) = self.locals.find_by_user_name(&scoped)
+                && let Some((identity, _)) = self.captures.iter().find(|(_, id)| id == &local.id)
+            {
+                fields.reverse();
+                return Some((identity.clone(), fields));
+            }
+            fields.push(field.to_owned());
+            prefix = prefix.parent();
+        }
+        None
+    }
+
+    /// Restore lexical variables without reusing identities allocated inside
+    /// the scope being left. The supply is deterministic and file-local.
+    pub fn retain_capture_supply(&mut self, newer: &Self) {
+        self.next_capture = self.next_capture.max(newer.next_capture);
+    }
+
+    /// Imported quotation metadata may contain expired captures from an
+    /// earlier check of this module. Reserve their supply without reviving
+    /// their locals, so resuming an engine cannot accidentally capture them.
+    pub fn reserve_capture_identity(&mut self, identity: &Name) -> Result<(), ScopeError> {
+        if !identity.has_macro_scopes() {
+            return Ok(());
+        }
+        let view = fln_syntax::hygiene::extract_macro_scopes(identity)
+            .map_err(|_| ScopeError::InvalidName)?;
+        if matches!(view.context.leaf_view(), LeafView::Str("_fln_section_vars")) {
+            self.next_capture = self
+                .next_capture
+                .max(view.scopes.into_iter().max().unwrap_or(0));
+        }
+        Ok(())
+    }
+
+    pub(in crate::source) fn captured_id(&self, identity: &Name) -> Option<&FVarId> {
+        self.captures
+            .iter()
+            .find_map(|(name, id)| (name == identity).then_some(id))
+    }
+
+    pub(in crate::source) fn is_capture_identity(identity: &Name) -> bool {
+        fln_syntax::hygiene::extract_macro_scopes(identity).is_ok_and(|view| {
+            matches!(view.context.leaf_view(), LeafView::Str("_fln_section_vars"))
+        })
     }
 
     /// Selection refers to declared identities, not namespace lookup or future
@@ -326,20 +418,118 @@ pub fn declare(
     kernel: Budget,
     scope: &SourceScope,
 ) -> Result<SectionVariables, NatDefinitionElabError> {
-    elaborate_command(syntax, env, kernel, scope, true)
+    elaborate_command(syntax, env, kernel, scope, None)
 }
 
-/// [`declare`]'s elaboration. Without `kernel_check` the closed telescope is not checked again:
-/// a declaration elaborates the commands again only to compare each local with the one
-/// [`declare`] checked, and refuses on any difference. Fresh names are drawn exactly as
-/// [`declare`] draws them, so equal elaborations yield equal locals.
+/// Elaborate bracketed selectors in the current section, as in
+/// `BuiltinCommand.elabOmit`. A named binder selects by name alone. An
+/// anonymous binder matches the type of any section variable, including an
+/// ordinary explicit parameter. Each comparison gets its own metavariable state.
+pub fn omit(
+    syntax: &Syntax,
+    env: &Environment,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<SectionVariables, NatDefinitionElabError> {
+    enum Selector {
+        Name(Name),
+        Type(Expr),
+    }
+    let parts = expect_node(syntax, &parser_kind(&["Command", "omit"]), 2, "omit")?;
+    expect_atom(&parts[0], "omit", "omit keyword")?;
+    let entries = expect_null_args(&parts[1], "omit selectors")?;
+    if entries.len() > MAX_SECTION_VARIABLES {
+        return Err(error(ScopeError::VariableSelectionLimit));
+    }
+    // Re-elaborate the telescope under the opens and environment at the omit
+    // command. The stored capture identities link these locals to their
+    // original section binders.
+    let mut replay = scope.clone();
+    replay.variables = SectionVariables::default();
+    for (command, _) in &scope.variables.commands {
+        replay.variables =
+            elaborate_command(command, env, kernel, &replay, Some(&scope.variables))?;
+    }
+    let mut context = Context::scoped(env, kernel, &replay)?;
+    context.declare_levels(&Syntax::node(Name::from_components(["null"]), vec![]))?;
+    context.infer_level_params = true;
+    let mut selectors = Vec::with_capacity(entries.len());
+    for entry in entries {
+        context.tick()?;
+        let selector = if let Syntax::Ident { val, .. } = entry {
+            Selector::Name(val.clone())
+        } else {
+            let binder = variable_binder(entry)?;
+            if binder.style != BinderInfo::InstImplicit {
+                return Err(failure(SourceInferenceError::Scope));
+            }
+            if let [Syntax::Ident { val, .. }] = binder.names {
+                Selector::Name(val.clone())
+            } else {
+                let ty = binder
+                    .type_
+                    .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                let term = context.term(ty, None)?;
+                context.resolve_instances(true)?;
+                context.flush(true)?;
+                Selector::Type(context.instantiate(&term.value)?)
+            }
+        };
+        selectors.push(selector);
+    }
+
+    let mut used = vec![false; selectors.len()];
+    let mut result = scope.variables.clone();
+    for local in replay.variables.declared() {
+        for (i, selector) in selectors.iter().enumerate() {
+            context.tick()?;
+            let matched = match selector {
+                Selector::Name(name) => *name == local.user_name,
+                Selector::Type(ty) => {
+                    let mut trial = context.clone();
+                    let comparison = trial.coercion_eq(ty, &local.type_);
+                    context.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+                    match comparison {
+                        Ok(equal) => equal,
+                        Err(err) if operators::probe_says_no(&err) => false,
+                        Err(err) => return Err(err),
+                    }
+                }
+            };
+            if matched {
+                if !replay
+                    .variables
+                    .captures
+                    .iter()
+                    .any(|(_, id)| id == &local.id)
+                {
+                    return Err(error(ScopeError::UnknownVariable(local.user_name.clone())));
+                }
+                result.included.remove(&local.id);
+                result.omitted.insert(local.id.clone());
+                used[i] = true;
+                break;
+            }
+        }
+    }
+    if let Some(index) = used.iter().position(|matched| !matched) {
+        return Err(error(ScopeError::UnmatchedOmitSelector(index + 1)));
+    }
+    Ok(result)
+}
+
+/// [`declare`]'s elaboration. A capture template marks replay: the telescope
+/// need not be kernel-checked again, but each local must agree with the one
+/// [`declare`] checked. Reuse its quotation identities while drawing fresh
+/// elaboration names exactly as before, so equal elaborations yield equal locals.
 fn elaborate_command(
     syntax: &Syntax,
     env: &Environment,
     kernel: Budget,
     scope: &SourceScope,
-    kernel_check: bool,
+    capture_template: Option<&SectionVariables>,
 ) -> Result<SectionVariables, NatDefinitionElabError> {
+    let kernel_check = capture_template.is_none();
     let mut context = Context::scoped(env, kernel, scope)?;
     context.declare_levels(&Syntax::node(Name::from_components(["null"]), vec![]))?;
     context.infer_level_params = true;
@@ -401,9 +591,40 @@ fn elaborate_command(
     // Even an update-only command consumes the temporary telescope-check name
     // above. Replay its empty residue too, so later variables keep their IDs.
     commands.push((syntax, lctx.len()));
+    let mut captures = context.source_scope.variables.captures.clone();
+    let mut next_capture = context.source_scope.variables.next_capture;
+    let capture_context = Name::str(
+        scope
+            .source_module
+            .clone()
+            .unwrap_or_else(|| Name::from_components(["Main"])),
+        "_fln_section_vars",
+    );
+    for local in written {
+        context.tick()?;
+        let identity = if let Some(template) = capture_template {
+            // Replay may expose a changed binder telescope. Preserve only
+            // identities with the same checked local; the ordinary replay
+            // comparison still rejects a declaration using changed variables.
+            let Some((identity, _)) = template.captures.iter().find(|(_, id)| id == &local.id)
+            else {
+                continue;
+            };
+            identity.clone()
+        } else {
+            next_capture = next_capture
+                .checked_add(1)
+                .ok_or_else(|| failure(SourceInferenceError::ResourceLimit))?;
+            fln_syntax::hygiene::add_macro_scope(&capture_context, &local.user_name, next_capture)
+                .map_err(|_| failure(SourceInferenceError::Scope))?
+        };
+        captures.push((identity, local.id));
+    }
     Ok(SectionVariables {
         locals: lctx,
         next: context.next,
+        captures,
+        next_capture,
         levels: context.level_params,
         included: scope.variables.included.clone(),
         omitted: scope.variables.omitted.clone(),
@@ -705,7 +926,7 @@ impl Context {
         for (syntax, _) in &stored.commands {
             self.tick()?;
             if let Ok(variables) =
-                elaborate_command(syntax, &self.txn.env, self.kernel, &scope, false)
+                elaborate_command(syntax, &self.txn.env, self.kernel, &scope, Some(&stored))
             {
                 scope.variables = variables;
                 continue;
@@ -716,9 +937,13 @@ impl Context {
                 for end in (1..args.len()).rev() {
                     self.tick()?;
                     let prefix = Syntax::node(kind.clone(), args[..end].to_vec());
-                    if let Ok(variables) =
-                        elaborate_command(&prefix, &self.txn.env, self.kernel, &scope, false)
-                    {
+                    if let Ok(variables) = elaborate_command(
+                        &prefix,
+                        &self.txn.env,
+                        self.kernel,
+                        &scope,
+                        Some(&stored),
+                    ) {
                         scope.variables = variables;
                         break;
                     }
@@ -771,6 +996,24 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_capture_supply_does_not_leave_an_active_source_scope() {
+        let identity = fln_syntax::hygiene::add_macro_scope(
+            &Name::from_components(["Main", "_fln_section_vars"]),
+            &Name::from_components(["x"]),
+            12,
+        )
+        .unwrap();
+        let mut scope = SourceScope::default();
+        scope.variables.reserve_capture_identity(&identity).unwrap();
+        assert_eq!(scope, SourceScope::default());
+        // Scope equality must not actually reset the supply or make the
+        // expired identity resolve to a local.
+        assert_eq!(scope.variables.next_capture, 12);
+        assert!(scope.variables.captured_id(&identity).is_none());
+        assert_ne!(scope.variables, SectionVariables::default());
+    }
 
     #[test]
     fn selection_is_atomic_bounded_and_idempotent() {

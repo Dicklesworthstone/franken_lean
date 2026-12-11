@@ -479,3 +479,47 @@ fn recursively_staged_nested_results_run_as_at_the_pin() {
         );
     }
 }
+
+#[test]
+fn type_indices_have_inert_slots_at_mutual_case_and_fold_boundaries() {
+    run(
+        r#"mutual
+inductive TypedTree : Type → Nat → Type 1 where
+  | leaf (n : Nat) : TypedTree Nat 0
+  | step (i : Nat) (xs : TypedForest i) : TypedTree String (Nat.succ i)
+inductive TypedForest : Nat → Type 1 where
+  | nil : TypedForest 0
+  | cons (A : Type) (i : Nat) (x : TypedTree A i) (xs : TypedForest i) : TypedForest (Nat.succ i)
+end
+def inspect (A : Type) (i : Nat) (t : TypedTree A i) : Nat := match t with
+  | .leaf n => n
+  | .step j _ => Nat.succ j
+def total (A : Type) (i : Nat) (t : TypedTree A i) : Nat :=
+  @TypedTree.rec (fun (A : Type) (i : Nat) (_ : TypedTree A i) => Nat) (fun (i : Nat) (_ : TypedForest i) => Nat)
+    (fun (n : Nat) => n) (fun (i : Nat) (_ : TypedForest i) (ih : Nat) => Nat.add i ih) 0 (fun (A : Type) (i : Nat) (_ : TypedTree A i) (_ : TypedForest i) (x xs : Nat) => Nat.add x xs) A i t
+#eval let t := TypedTree.step 1 (TypedForest.cons Nat 0 (TypedTree.leaf 41) TypedForest.nil); Nat.add (inspect String 2 t) (total String 2 t)
+"#,
+        "44",
+    );
+}
+
+#[test]
+fn type_indices_have_inert_slots_across_nested_container_peers() {
+    run(
+        r#"inductive NestKids (A : Type 1) where
+  | nil
+  | cons (x : A) (xs : NestKids A)
+inductive TypedNest : Type → Nat → Type 1 where
+  | leaf (v : Nat) : TypedNest Nat 0
+  | step (A : Type) (i : Nat) (child : TypedNest A i) : TypedNest String (Nat.succ i)
+  | node (xs : NestKids (TypedNest String 1)) : TypedNest Bool 2
+def visit (A : Type) (i : Nat) (x : TypedNest A i) : Nat :=
+  @TypedNest.rec (fun (A : Type) (i : Nat) (_ : TypedNest A i) => Nat) (fun (_ : NestKids (TypedNest String 1)) => Nat)
+    (fun (v : Nat) => v) (fun (A : Type) (i : Nat) (_ : TypedNest A i) (ih : Nat) => Nat.add (Nat.succ i) ih)
+    (fun (_ : NestKids (TypedNest String 1)) (ih : Nat) => ih) 0
+    (fun (_ : TypedNest String 1) (_ : NestKids (TypedNest String 1)) (x xs : Nat) => Nat.add x xs) A i x
+#eval visit Bool 2 (TypedNest.node (NestKids.cons (TypedNest.step Nat 0 (TypedNest.leaf 41)) NestKids.nil))
+"#,
+        "42",
+    );
+}

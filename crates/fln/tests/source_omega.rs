@@ -118,6 +118,22 @@ fn import_receipt_in_mode(lib: &Path, mode: fln::Mode) -> SourceOleanImport {
 // They exercise independent atoms, integer (not rational) rounding, and branches.
 const PROOFS: &[(&str, &str)] = &[
     (
+        "minMaxChain",
+        "theorem minMaxChain (a b c : Int) : min a b + 3 ≤ max b c + 3 := by omega",
+    ),
+    (
+        "otherMinMaxBounds",
+        "theorem otherMinMaxBounds (a b c : Int) : min a b ≤ max c a := by omega",
+    ),
+    (
+        "natAbsNegBound",
+        "theorem natAbsNegBound (x y : Int) (h : (Int.natAbs x : Int) ≤ y) : -x ≤ y := by omega",
+    ),
+    (
+        "natAbsPosBound",
+        "theorem natAbsPosBound (x y : Int) (h : (Int.natAbs x : Int) ≤ y) : x ≤ y := by omega",
+    ),
+    (
         "natChain",
         "theorem natChain (i j k : Nat) (h₁ : i + 3 ≤ j) (h₂ : j + 4 ≤ k) : i + 7 ≤ k := by omega",
     ),
@@ -408,6 +424,8 @@ const REFUSALS: &[&str] = &[
     "def hiddenSuccessor (n : Nat) : Nat := n + 1\ntheorem hiddenBody (n : Nat) : n < hiddenSuccessor n := by omega",
     "def customOrder : LE Nat := ⟨fun _ _ => True⟩\ntheorem customDictionary (n : Nat) (h : @LE.le Nat customOrder (n + 1) n) : False := by omega",
     "theorem extraTactic (n : Nat) : n = n := by\n  try omega\n  rfl",
+    "theorem reversedNatAbs (x : Int) : (Int.natAbs x : Int) ≤ x := by omega",
+    "def arbitraryMin : Min Int := ⟨fun _ _ => 5⟩\ntheorem customMinControl (x y : Int) : @Min.min Int arbitraryMin x y ≤ x := by omega",
     "theorem divisionRawConstant (n : Nat) : Nat.div n 7 ≤ n := by omega",
     "theorem divisionRawZero (n : Nat) : Nat.div n 0 = 0 := by omega",
     "theorem divisionVariable (n k : Nat) (h : 0 < k) : n / k ≤ n := by omega",

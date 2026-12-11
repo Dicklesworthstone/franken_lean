@@ -43,6 +43,7 @@ fn rule(rhs: Syntax, pattern: Option<Syntax>) -> NotationRule {
     NotationRule {
         variables: variables(),
         rhs,
+        throws_unsupported: false,
         prechecked: false,
         pattern,
         source: None,

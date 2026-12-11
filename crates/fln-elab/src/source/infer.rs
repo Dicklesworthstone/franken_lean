@@ -208,7 +208,7 @@ impl Context {
     /// can expose these primitive projections, including dependent ones.
     /// This reconstructs a type only; ordinary declaration admission still
     /// checks the receiver and every projection.
-    fn projection_type(
+    pub(super) fn projection_type(
         &mut self,
         structure: &Name,
         index: u64,

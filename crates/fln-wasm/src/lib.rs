@@ -15,9 +15,10 @@
 //!   consensus gating, and service-worker cache generation guarding.
 //!
 //! Resource exhaustion and checker deferrals always yield `Verdict::Inconclusive`
-//! (FL-INV-07) and are never promoted to acceptance or rejection. Browser HTML/JS
-//! shell delivery, a second K1 WASM seat, and stock-browser E2E remain tracked
-//! under `fln-wasm-judge-browser-kvj` and
+//! (FL-INV-07) and are never promoted to acceptance or rejection.
+//! The offline browser package in `crates/fln-wasm/browser` runs this independent
+//! seat. A second K1 WASM seat, live transparency-log verification, and
+//! stock-browser E2E remain tracked under `fln-wasm-judge-browser-kvj` and
 //! `franken_lean-wasm-judge-packaging-contract-xte`.
 
 #![forbid(unsafe_code)]
@@ -643,24 +644,67 @@ fn decode_module_parts(parts: &[&[u8]], max_objects: u64) -> Result<OleanReading
             "companion imports differ from the exported module".to_owned(),
         )));
     }
-    let private_by_name: BTreeMap<_, _> = private
-        .constants
-        .iter()
-        .map(|entry| (entry.name(), entry))
-        .collect();
-    for exported in &public.constants {
-        let Some(counterpart) = private_by_name.get(exported.name()) else {
-            return Err(Verdict::Malformed(CapsuleError::Truncated));
-        };
-        // Public declarations may erase a body to an axiom. Replacing a
-        // public body by a private axiom would silently evade proof checking.
-        if counterpart.declaration().kind() == ConstantKind::Axiom
-            && exported.declaration().kind() != ConstantKind::Axiom
-        {
-            return Err(Verdict::Malformed(CapsuleError::Truncated));
+    let mut private_by_name = BTreeMap::new();
+    for entry in &private.constants {
+        if private_by_name.insert(entry.name(), entry).is_some() {
+            return Err(companion_disagreement(
+                "private",
+                entry,
+                "duplicate declaration",
+            ));
+        }
+    }
+    for (part, view) in [("public", public), ("server", server)] {
+        let mut seen = BTreeSet::new();
+        for entry in &view.constants {
+            if !seen.insert(entry.name()) {
+                return Err(companion_disagreement(part, entry, "duplicate declaration"));
+            }
+            let Some(checked) = private_by_name.get(entry.name()) else {
+                return Err(companion_disagreement(
+                    part,
+                    entry,
+                    "absent from the private part",
+                ));
+            };
+            if !agrees_with_private(entry, checked) {
+                return Err(companion_disagreement(
+                    part,
+                    entry,
+                    "differs from the private declaration",
+                ));
+            }
         }
     }
     Ok(private)
+}
+
+fn companion_disagreement(part: &str, entry: &ConstantEntry, reason: &str) -> Verdict {
+    Verdict::Malformed(CapsuleError::ModuleGraph(format!(
+        "{part} declaration {}: {reason}",
+        wire_name_to_core(entry.name()).to_display_string()
+    )))
+}
+
+// Lean/AddDecl.lean strips theorem, definition and opaque bodies by exporting
+// an axiom with the same ConstantVal and safety. Every body that a part does
+// expose must be the one we actually check. Reading digests ignore arena
+// layout and sharing, while binding the statement, body and kind metadata.
+fn agrees_with_private(exported: &ConstantEntry, private: &ConstantEntry) -> bool {
+    let a = exported.declaration();
+    let b = private.declaration();
+    if a.kind() == b.kind() {
+        return exported.reading_digest() == private.reading_digest();
+    }
+    a.kind() == ConstantKind::Axiom
+        && matches!(
+            b.kind(),
+            ConstantKind::Theorem | ConstantKind::Definition | ConstantKind::Opaque
+        )
+        && a.safety() == b.safety()
+        && a.level_parameters() == b.level_parameters()
+        && fln_checker::reading::expr_digest(a.type_())
+            == fln_checker::reading::expr_digest(b.type_())
 }
 
 /// Single shared decode path for `.flnpack` capsules used by both

@@ -168,6 +168,22 @@ impl Context {
         &mut self,
         root: &Expr,
         occurrence: &Expr,
+        evidence: Typed,
+        reverse: bool,
+    ) -> Result<(Expr, Typed), NatDefinitionElabError> {
+        // The rewrite has already been selected. Congruence proof construction
+        // uses ordinary conversion, independently of the matching policy.
+        let previous = self.simp_reductions.take();
+        let result =
+            self.simp_occurrence_equality_unconfigured(root, occurrence, evidence, reverse);
+        self.simp_reductions = previous;
+        result
+    }
+
+    fn simp_occurrence_equality_unconfigured(
+        &mut self,
+        root: &Expr,
+        occurrence: &Expr,
         mut evidence: Typed,
         reverse: bool,
     ) -> Result<(Expr, Typed), NatDefinitionElabError> {
@@ -338,6 +354,80 @@ impl Context {
         ))
     }
 
+    /// A retained `have` keeps its value and binder after rewriting the body.
+    /// Abstract the actual body equality under that same let: its type is
+    /// definitionally the equality of the original and rebuilt expressions.
+    fn simp_close_have(
+        &mut self,
+        frame: &BinderFrame,
+        body: Expr,
+        evidence: Typed,
+    ) -> Result<(Expr, Typed), NatDefinitionElabError> {
+        let ExprNode::LetE {
+            decl_name,
+            type_,
+            value,
+            non_dep: true,
+            ..
+        } = frame.binder.node()
+        else {
+            return Err(error(TacticError::MalformedScript));
+        };
+        let close = |expression: &Expr, non_dep| {
+            expression
+                .abstract_fvar(&frame.local.id, 0)
+                .map(|body| {
+                    Expr::let_e(
+                        decl_name.clone(),
+                        type_.clone(),
+                        value.clone(),
+                        body,
+                        non_dep,
+                    )
+                })
+                .map_err(|_| failure(SourceInferenceError::Scope))
+        };
+        let next = close(&body, true)?;
+        // The equation proved by the evidence mentions the opened local even
+        // though the rewritten expression's result type does not.
+        let proof = close(&evidence.value, false)?;
+        self.txn.lctx = frame.outer.clone();
+        let result_type = self
+            .known_type(&frame.binder)?
+            .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+        let sort = self
+            .known_type(&result_type)?
+            .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+        let level = self.sort_level(&Typed {
+            value: result_type.clone(),
+            type_: sort,
+        })?;
+        Ok((
+            next.clone(),
+            Typed {
+                value: proof,
+                type_: equality::equation(level, result_type, frame.binder.clone(), next),
+            },
+        ))
+    }
+
+    fn simp_close_binder_equality(
+        &mut self,
+        frame: &BinderFrame,
+        body: Expr,
+        evidence: Typed,
+    ) -> Result<Typed, NatDefinitionElabError> {
+        let previous = self.simp_reductions.take();
+        let result = match frame.binder.node() {
+            ExprNode::Lam { .. } => self.simp_close_lambda(frame, body, evidence),
+            ExprNode::ForallE { .. } => self.simp_close_forall(frame, body, evidence),
+            ExprNode::LetE { non_dep: true, .. } => self.simp_close_have(frame, body, evidence),
+            _ => unreachable!("only opened binders have frames"),
+        };
+        self.simp_reductions = previous;
+        result.map(|(_, evidence)| evidence)
+    }
+
     fn simp_binder_walk(
         &mut self,
         target: &Expr,
@@ -378,19 +468,29 @@ impl Context {
                     continue;
                 }
             }
-            if let ExprNode::Lam {
-                binder_type,
-                body,
-                binder_info,
-                ..
-            }
-            | ExprNode::ForallE {
-                binder_type,
-                body,
-                binder_info,
-                ..
-            } = scan.term.node()
-            {
+            let binding = match scan.term.node() {
+                ExprNode::Lam {
+                    binder_type,
+                    body,
+                    binder_info,
+                    ..
+                }
+                | ExprNode::ForallE {
+                    binder_type,
+                    body,
+                    binder_info,
+                    ..
+                } => Some((binder_type, body, *binder_info, None)),
+                ExprNode::LetE {
+                    type_,
+                    value,
+                    body,
+                    non_dep: true,
+                    ..
+                } => Some((type_, body, BinderInfo::Default, Some(value))),
+                _ => None,
+            };
+            if let Some((binder_type, body, binder_info, value)) = binding {
                 // Applications share an arena context index; cloning a whole
                 // local telescope at every expression edge is unnecessary.
                 self.txn.lctx = match scan.parent {
@@ -406,7 +506,8 @@ impl Context {
                 }
                 let enclosing = self.txn.lctx.clone();
                 let mut local = self.equality_local(binder_type.clone())?;
-                local.binder_info = *binder_info;
+                local.binder_info = binder_info;
+                local.value = value.cloned();
                 // Generated names cannot capture a selected source lemma.
                 let opened = self.substitute(body, &Expr::fvar(local.id.clone()))?;
                 eliminate::add_local(&mut self.txn.lctx, &local);
@@ -427,15 +528,7 @@ impl Context {
                         while let Some(at) = current {
                             self.tick()?;
                             let frame = &frames[at];
-                            let (_, lifted) = match frame.binder.node() {
-                                ExprNode::Lam { .. } => {
-                                    self.simp_close_lambda(frame, next, evidence)?
-                                }
-                                ExprNode::ForallE { .. } => {
-                                    self.simp_close_forall(frame, next, evidence)?
-                                }
-                                _ => unreachable!("only opened binders have frames"),
-                            };
+                            let lifted = self.simp_close_binder_equality(frame, next, evidence)?;
                             (next, evidence) = self.simp_occurrence_equality(
                                 &frame.root,
                                 &frame.binder,
@@ -456,8 +549,8 @@ impl Context {
                 });
                 continue;
             }
-            // Binder bodies are entered only by the scoped path above. Domains
-            // and arbitrary type-level Pi congruence are not rewrite targets.
+            // Dependent lets only admit definitional simplification at the pin.
+            // Domains and arbitrary type-level Pi congruence are not rewrite targets.
             if matches!(scan.term.node(), ExprNode::LetE { .. }) {
                 continue;
             }

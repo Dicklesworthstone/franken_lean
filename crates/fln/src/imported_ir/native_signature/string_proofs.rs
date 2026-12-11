@@ -1,4 +1,4 @@
-//! Native string operations whose Reference IR retains a bounds proof.
+//! Native string operations whose Reference IR retains bounds proofs.
 //!
 //! The proof is a literal erased operand on direct calls and a real arity slot
 //! on boxed closures. Neither form supplies proof authority: Golem still checks
@@ -8,8 +8,10 @@
 use super::{ErasedOperands, GeneratedExternRow, IrExecutionError, IrType, Name, inferred_arity};
 
 pub(super) struct StringProofSignature {
+    pub(super) parameters: &'static [IrType],
     pub(super) result: &'static IrType,
     pub(super) borrowed: &'static [bool],
+    pub(super) proof_suffix: usize,
 }
 
 pub(super) fn signature(
@@ -97,19 +99,47 @@ pub(super) fn signature(
             &IrType::TObject,
             &[true, true],
         ),
+        "extern:String.Slice.Pattern.Internal.memcmpStr" => (
+            "String.Slice.Pattern.Internal.memcmpStr",
+            "lean_string_memcmp",
+            "Init.Data.String.Pattern.Basic",
+            "defn",
+            &IrType::UInt8,
+            &[true, true, true, true, true],
+        ),
         _ => return Ok(None),
     };
-    let ownership = if symbol == "lean_string_utf8_next_fast" {
-        "abi((s: borrowed_arg, i: borrowed_arg) -> owned_res)"
+    let (parameters, proof_suffix, ownership): (&'static [IrType], _, _) = if symbol
+        == "lean_string_memcmp"
+    {
+        (
+            &[
+                IrType::Object,
+                IrType::Object,
+                IrType::TObject,
+                IrType::TObject,
+                IrType::TObject,
+            ],
+            2,
+            "abi((s1: borrowed_arg, s2: borrowed_arg, lstart: borrowed_arg, rstart: borrowed_arg, len: borrowed_arg) -> value)",
+        )
     } else {
-        "abi((s: borrowed_arg, i: borrowed_arg) -> value)"
+        (
+            &[IrType::Object, IrType::TObject],
+            1,
+            if symbol == "lean_string_utf8_next_fast" {
+                "abi((s: borrowed_arg, i: borrowed_arg) -> owned_res)"
+            } else {
+                "abi((s: borrowed_arg, i: borrowed_arg) -> value)"
+            },
+        )
     };
     if row.name != name
         || row.symbol != symbol
         || row.module != module
         || row.kind != kind
         || row.levels != 0
-        || row.arity != 3
+        || row.arity as usize != parameters.len() + proof_suffix
         || row.effect != "pure"
         || row.safety != "safe"
         || row.ownership != ownership
@@ -118,22 +148,27 @@ pub(super) fn signature(
         || row.partition != "toolchain-api"
         || row.mode != "all"
         || row.profile != "faithful,sound"
-        || inferred_arity(row)? != 2
+        || inferred_arity(row)? != parameters.len()
     {
         return Err(IrExecutionError::NativeContract {
             declaration: Name::from_components(row.name.split('.')),
             detail: "string primitive differs from its reviewed erased proof bridge".to_owned(),
         });
     }
-    Ok(Some(StringProofSignature { result, borrowed }))
+    Ok(Some(StringProofSignature {
+        parameters,
+        result,
+        borrowed,
+        proof_suffix,
+    }))
 }
 
 pub(super) fn erased_operands(
     row: &GeneratedExternRow,
 ) -> Result<Option<ErasedOperands>, IrExecutionError> {
-    Ok(signature(row)?.map(|_| ErasedOperands {
-        runtime: 2,
+    Ok(signature(row)?.map(|signature| ErasedOperands {
+        runtime: signature.parameters.len(),
         type_prefix: 0,
-        proof_suffix: 1,
+        proof_suffix: signature.proof_suffix,
     }))
 }

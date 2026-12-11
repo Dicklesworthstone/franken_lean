@@ -122,7 +122,13 @@ fn live_pinned_output_matches_reference_and_consumes_native_io_results() {
         flbc::encode_canonical(compiled.program.program(), flbc::CodecLimits::default()).unwrap();
     let replay = flbc::decode_canonical(&canonical, flbc::CodecLimits::default()).unwrap();
     for program in [compiled.program.program(), &replay] {
-        let (outcome, output) = execute(program, ExecutionLimits::default(), None, expected.len());
+        let (outcome, output) = execute(
+            program,
+            ExecutionLimits::default(),
+            None,
+            expected.len(),
+            None,
+        );
         let Outcome::Complete(VmExit::Returned(result)) = outcome else {
             panic!("{outcome:?}; {dir:?}")
         };
@@ -217,8 +223,13 @@ fn live_pinned_output_matches_reference_and_consumes_native_io_results() {
     let replay = flbc::decode_canonical(&bytes, flbc::CodecLimits::default()).unwrap();
     for _ in 0..2 {
         for program in [compiled.program.program(), &replay] {
-            let (outcome, output) =
-                execute(program, ExecutionLimits::default(), None, expected.len());
+            let (outcome, output) = execute(
+                program,
+                ExecutionLimits::default(),
+                None,
+                expected.len(),
+                None,
+            );
             let Outcome::Complete(VmExit::Returned(result)) = outcome else {
                 panic!("{outcome:?}; {dir:?}")
             };

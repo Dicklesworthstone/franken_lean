@@ -960,3 +960,59 @@ fn type_positions_preserve_named_class_inputs_through_ascriptions() {
         );
     }
 }
+
+#[test]
+fn braces_require_a_registered_structure_for_targets_and_every_update_source() {
+    let base = check(
+        &engine(),
+        r#"
+inductive Plain where
+  | mk (value : Nat)
+def Plain.value (n : Nat) (_ : Plain) : Nat := n
+theorem method (p : Plain) : p.value 99 = 99 := by rfl
+inductive EmptyPlain where
+  | mk
+structure Record where
+  value : Nat
+structure Wrapped where
+  inner : Plain
+def RecordAlias := Record
+def PlainAlias := Plain
+def good : RecordAlias := { value := 42 }
+def copied (r : Record) : Record := { r with value := 7 }
+def nested : Wrapped := { inner := Plain.mk 42 }
+theorem good_result : good.value = 42 := by rfl
+"#,
+    )
+    .engine;
+    for source in [
+        "def bad : Plain := { value := 42 }",
+        "def bad : PlainAlias := { value := 42 }",
+        "def bad : EmptyPlain := {}",
+        "def bad : Wrapped := { inner.value := 42 }",
+        "def bad (p : Plain) : Plain := { p with value := 42 }",
+        "def bad (p : Plain) (r : Record) : Record := { r, p with value := 42 }",
+    ] {
+        let result = base.check_source_files(
+            &[source.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        );
+        assert!(result.is_err(), "accepted {source}: {result:?}");
+    }
+}
+
+#[test]
+fn seeded_records_have_checked_structure_metadata() {
+    check(
+        &engine(),
+        r#"
+def seedPair : PProd Nat Nat := { fst := 4, snd := 7 }
+theorem first : seedPair.fst = 4 := by rfl
+theorem second : seedPair.2 = 7 := by rfl
+def seedDefault : Inhabited Nat := { default := 42 }
+def seedAdd : Add Nat := { add := Nat.add }
+theorem conj (p q : Prop) (hp : p) (hq : q) : And p q := { left := hp, right := hq }
+"#,
+    );
+}

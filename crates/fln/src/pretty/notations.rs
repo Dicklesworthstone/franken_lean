@@ -13,7 +13,7 @@
 //! they would lex as one, read against the active tokens. Where that cannot be told, the term
 //! is refused.
 use super::*;
-use fln_parse::extensions::{Notations, Unexpander, UnexpanderItem};
+use fln_parse::extensions::{Notations, UnexpanderItem};
 use fln_syntax::token::is_id_rest;
 
 /// One printed piece of a notation: its layout, its text on one line, whether it is an atom,
@@ -62,29 +62,72 @@ impl<'a> Printer<'a> {
             })
             .map(|(_, arg)| arg)
             .collect();
-        let candidates = || {
-            notations
-                .unexpanders
-                .iter()
-                .filter(|notation| notation.head == *name && notation.arity <= explicit.len())
-        };
-        if candidates().any(|notation| notation.items.is_none()) {
-            return Some(Err(Unsupported(
-                "an application a notation of this file may print",
-            )));
+        let mut candidates: Vec<_> = notations
+            .unexpanders
+            .iter()
+            .filter(|notation| notation.head == *name && notation.arity <= explicit.len())
+            .collect();
+        // Stable sorting keeps the newest registration first for equal-length prefixes.
+        candidates.sort_by_key(|notation| std::cmp::Reverse(notation.arity));
+        'candidate: for notation in candidates {
+            let (operands, rest) = explicit.split_at(notation.arity);
+            for (position, pattern) in &notation.fixed_idents {
+                let Some(operand) = operands.get(*position) else {
+                    return Some(Err(Unsupported("a notation argument out of range")));
+                };
+                match self.matches_notation_ident(pattern, operand) {
+                    Ok(true) => {}
+                    Ok(false) => continue 'candidate,
+                    Err(reason) => return Some(Err(reason)),
+                }
+            }
+            let Some(items) = &notation.items else {
+                return Some(Err(Unsupported(
+                    "an application a notation of this file may print",
+                )));
+            };
+            return Some(self.unexpanded(
+                &notations.tokens,
+                notation.precedence,
+                items,
+                operands,
+                rest,
+                outer,
+            ));
         }
-        let arity = candidates().map(|notation| notation.arity).max()?;
-        let notation: &Unexpander = candidates().find(|notation| notation.arity == arity)?;
-        let items = notation.items.as_deref()?;
-        let (operands, rest) = explicit.split_at(arity);
-        Some(self.unexpanded(
-            &notations.tokens,
-            notation.precedence,
-            items,
-            operands,
-            rest,
-            outer,
-        ))
+        None
+    }
+
+    /// `Syntax.matchesIdent` compares the delaborated identifier, not the
+    /// kernel declaration or the lexical identity captured by the quotation.
+    /// In particular, a shadowed section variable prints as `x✝`, not `x`.
+    fn matches_notation_ident(&self, pattern: &Name, operand: &Expr) -> Result<bool, Unsupported> {
+        let expected = escaped_name(pattern);
+        match strip_mdata(operand).node() {
+            ExprNode::BVar { idx } => {
+                let shown = self
+                    .names
+                    .iter()
+                    .rev()
+                    .nth(*idx as usize)
+                    .ok_or(Unsupported("a loose bound variable"))?;
+                Ok(*shown == expected)
+            }
+            ExprNode::Const { name, levels }
+                if !matches!(self.env.find(name), Some(ConstantInfo::Ctor(_)))
+                    && !self.notation_prints(name)
+                    && !self.unexpander_in_force(name) =>
+            {
+                Ok(self.constant_at(name, levels)? == expected)
+            }
+            ExprNode::Lit { .. } | ExprNode::Sort { .. } => Ok(false),
+            _ if self.numerals() && ofnat_literal(strip_mdata(operand)) => Ok(false),
+            // Other expressions can themselves delaborate to an identifier
+            // (for example via an omitted coercion). Keep that boundary explicit.
+            _ => Err(Unsupported(
+                "an application a notation of this file may print",
+            )),
+        }
     }
 
     fn unexpanded(
@@ -197,4 +240,64 @@ fn joined(tokens: &[String], previous: &Piece, next: &str) -> Option<bool> {
             candidate.len() > token.len() && written.starts_with(candidate.as_str())
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_identifier_patterns_match_the_delaborated_operand_in_priority_order() {
+        let source = br#"
+def keep (n : Nat) : Nat := n
+def x : Nat := 1
+notation "via!" a => keep a
+section
+variable (x y : Nat)
+notation "fixed!" => keep x
+#check keep x
+#check keep y
+section
+variable (x : Nat)
+#check fixed!
+end
+end
+#check keep x
+#check keep 3
+"#;
+        let budget = Budget::for_stack_bytes(2 * 1024 * 1024);
+        let base = Engine::with_source_seed(EngineAdmissionLimits::new(budget))
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let result = base
+            .execute_source_commands_with_checks(
+                source,
+                &KVMap::new(),
+                EngineExecutionLimits::new(budget),
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let mut printed = Vec::new();
+        for check in &result.checks {
+            let mut printer = Printer::in_scope(result.batch.engine.environment(), &check.scope)
+                .with_notations(&check.notations);
+            let Declaration::Defn(definition) = &check.declaration else {
+                panic!("expected query")
+            };
+            let (value, _) = printer
+                .open_section_variables(
+                    check.scope.variables.declared(),
+                    &check.section_variables,
+                    &definition.value,
+                    &check.checked_type,
+                )
+                .unwrap();
+            printed.push(printer.expr(&value, 0).unwrap());
+        }
+        // A fixed identifier is a syntax pattern. Thus the unrelated global
+        // named x matches as printed, but the shadowed local (shown x✝) does not.
+        assert_eq!(printed, ["fixed!", "via! y", "via! x✝", "fixed!", "via! 3"]);
+    }
 }

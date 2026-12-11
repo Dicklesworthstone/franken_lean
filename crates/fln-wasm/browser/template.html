@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-__SCRIPT_HASH__' 'wasm-unsafe-eval'; worker-src blob:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FrankenLean offline Judge</title>
+<style>
+:root { color-scheme: light dark; font: 1rem/1.5 system-ui,sans-serif; }
+main { max-width: 46rem; margin: 7vh auto; padding: 1rem; }
+button,input { font: inherit; margin: .4rem .25rem .4rem 0; }
+label { display: block; font-weight: 600; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+</head>
+<body><main>
+<h1>Offline Judge</h1>
+<p>Run the FrankenLean independent checker on a local sealed capsule or a standalone module. The complete verifier runs in this browser.</p>
+<label for="artifact">Capsule or module files (up to 64 MiB total)</label>
+<input id="artifact" type="file" multiple accept=".flnpack,.olean,.server,.private" aria-describedby="companions">
+<p id="companions">For a split module, select its .olean, .olean.server and .olean.private files together.</p>
+<div><button type="button" id="run" disabled>Verify</button>
+<button type="button" id="stop" disabled>Cancel</button></div>
+<p role="status" id="status">Select an artifact.</p>
+<a id="download" download="frankenlean-verdict.json" hidden>Download verdict JSON</a>
+<pre aria-label="Verifier JSON report" id="report"></pre>
+</main>
+<script type="application/octet-stream" id="core">__CORE_B64__</script>
+<script type="application/octet-stream" id="worker">__WORKER_B64__</script>
+<script>__SCRIPT__</script>
+</body></html>

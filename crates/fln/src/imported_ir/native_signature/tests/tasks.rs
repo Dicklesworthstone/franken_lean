@@ -277,7 +277,7 @@ fn task_contracts_bind_full_and_native_telescopes_boxing_and_effects() {
         params[prefix].borrow = true;
         assert!(bridge.validate_declaration(&wrong).is_err());
         assert_eq!(
-            native_effects::classify(row, false).unwrap(),
+            native_effects::classify(row, Default::default()).unwrap(),
             if target == "Task.get" {
                 crate::imported_ir::fir::EffectClass::Pure
             } else {
@@ -350,7 +350,10 @@ fn task_contracts_bind_full_and_native_telescopes_boxing_and_effects() {
     }
     for target in ["IO.cancel", "IO.checkCanceled", "IO.monoMsNow"] {
         let row = crate::imported_ir::native_row(&name(target)).unwrap();
-        assert!(native_effects::classify(row, false).is_err(), "{target}");
+        assert!(
+            native_effects::classify(row, Default::default()).is_err(),
+            "{target}"
+        );
     }
 }
 

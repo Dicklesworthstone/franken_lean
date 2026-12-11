@@ -142,6 +142,14 @@ fn checked(engine: &Engine, source: &str) -> Engine {
 
 fn alpha_type(expr: &Expr) -> Expr {
     match expr.node() {
+        // The reference treats levels such as max u v and max v u as
+        // equivalent. Preserve every type node and binder style while
+        // comparing their ordinary universe normal forms.
+        ExprNode::Sort { level } => Expr::sort(level.normalize()),
+        ExprNode::Const { name, levels } => Expr::const_(
+            name.clone(),
+            levels.iter().map(|level| level.normalize()).collect(),
+        ),
         ExprNode::ForallE {
             binder_type,
             body,
@@ -751,6 +759,8 @@ def gridPrinter {A : Type} {m n : Nat} [Repr A] : Repr (Grid A m n) := inferInst
 
 #[test]
 fn repr_helpers_are_checked_and_match_reference_statements_and_module_replay() {
+    use fln_env::constants::DefinitionSafety;
+
     std::thread::Builder::new()
         .stack_size(STACK)
         .spawn(|| {
@@ -855,11 +865,32 @@ theorem chain_ne : Not (Chain.cons 7 (Chain.cons 9 Chain.nil) = Chain.cons 7 (Ch
                 assert_eq!(fln::nat_decimal(&value.value).as_deref(), Some(expected));
             }
 
+            // The pin accepts this nested family without a leaf constructor:
+            // an empty child list supplies the base value. Its generated
+            // helper is opaque, while the partial companion prints both nodes.
+            let nested = checked(
+                base,
+                "inductive Nested where\n | node (children : List Nested)\nderiving Repr",
+            );
+            let nested_helper = name("instReprNested.repr");
+            let nested_executable = Name::str(nested_helper.clone(), "_unsafe_rec");
+            assert!(matches!(nested.environment().find(&nested_helper),
+                Some(ConstantInfo::Opaque(value)) if !value.is_unsafe));
+            assert!(matches!(nested.environment().find(&nested_executable),
+                Some(ConstantInfo::Defn(value))
+                    if value.safety == DefinitionSafety::Partial
+                        && value.all == vec![nested_executable.clone()]));
+            rendered(
+                &nested,
+                "reprStr (Nested.node [.node []])",
+                "Nested.node [Nested.node []]",
+            );
+            assert_eq!(root, base.logical_root(&KVMap::new()));
+
             for invalid in [
                 "structure Bad where\n  run : Nat → Nat\nderiving Repr",
                 "structure DictBox (A : Type) [Repr A] where\n  val : A\nderiving Repr",
                 "inductive HigherOrder where\n | node (next : Nat → HigherOrder)\nderiving Repr",
-                "inductive Nested where\n | node (children : List Nested)\nderiving Repr",
                 "inductive Indexed : Type -> Type 1 where\n | nat : Indexed Nat\n | bool : Indexed Bool\nderiving Repr",
                 "structure Partial where\n n : Nat\nderiving Repr, BEq, UnknownHandler",
                 "inductive Partial where\n | leaf\n | node (child : Partial)\nderiving Repr, BEq, UnknownHandler",
@@ -1057,7 +1088,6 @@ theorem implicit_recursive_field_is_not_printed :
             }
 
             for invalid in [
-                "inductive Nested where\n | node (children : List Nested)\nderiving Repr",
                 "inductive HigherOrder where\n | node (next : Nat → HigherOrder)\nderiving Repr",
                 "inductive Rollback where\n | nil\n | cons (tail : Rollback)\nderiving Repr, UnknownHandler",
             ] {
@@ -1070,11 +1100,641 @@ theorem implicit_recursive_field_is_not_printed :
                     "the unsupported recursive family or handler must refuse atomically: {invalid}",
                 );
                 assert_eq!(base.logical_root(&KVMap::new()), original);
-                for generated in ["Nested", "HigherOrder", "Rollback", "instReprRollback.repr"] {
+                for generated in ["HigherOrder", "Rollback", "instReprRollback.repr"] {
                     assert!(!base.environment().contains(&name(generated)), "{generated}");
                 }
             }
             assert_eq!(base.logical_root(&KVMap::new()), original);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+const NESTED_REPR: &str = r#"
+namespace Nested
+universe u
+inductive Rose (A : Type u) : Type u where
+  | leaf (value : A)
+  | node (children : List (Rose A))
+deriving Repr
+inductive MaybeTree where
+  | leaf (value : Nat)
+  | node (child : Option MaybeTree)
+  | direct (child : MaybeTree)
+deriving Repr
+inductive Children (A : Type u) : Type u where
+  | nil
+  | cons (head : A) (tail : Children A)
+deriving Repr
+inductive CustomTree where
+  | leaf (value : Bool)
+  | node (children : Children CustomTree)
+deriving Repr
+inductive Deep where
+  | leaf
+  | node (children : List (List Deep))
+deriving Repr
+def dictionaryExpected {A : Type u} [Repr A] : Repr (Rose A) := inferInstance
+def helperExpected {A : Type u} [Repr A] : Rose A → Nat → Std.Format := instReprRose.repr
+end Nested
+def unusualNat : Repr Nat := ⟨fun _ _ => Std.Format.text "payload"⟩
+"#;
+
+#[test]
+fn nested_repr_executes_partial_helpers_and_preserves_recursive_dictionaries() {
+    use fln_env::constants::DefinitionSafety;
+
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let Some(imported) = imported() else {
+                return;
+            };
+            let base = &imported.engine;
+            let before = base.logical_root(&KVMap::new());
+            let result = checked(base, NESTED_REPR);
+            for family in ["Rose", "MaybeTree", "CustomTree", "Deep"] {
+                let helper = name(&format!("Nested.instRepr{family}.repr"));
+                let executable = Name::str(helper.clone(), "_unsafe_rec");
+                assert!(matches!(result.environment().find(&helper),
+                    Some(ConstantInfo::Opaque(value)) if !value.is_unsafe));
+                assert!(matches!(result.environment().find(&executable),
+                    Some(ConstantInfo::Defn(value))
+                        if value.safety == DefinitionSafety::Partial
+                            && value.all == vec![executable.clone()]));
+                assert!(matches!(result.environment().find(&name(&format!("Nested.instRepr{family}"))),
+                    Some(ConstantInfo::Defn(value)) if value.safety == DefinitionSafety::Safe));
+            }
+            for (generated, expected) in [
+                ("Nested.instReprRose", "Nested.dictionaryExpected"),
+                ("Nested.instReprRose.repr", "Nested.helperExpected"),
+            ] {
+                let actual = result.environment().find(&name(generated)).unwrap().constant_val();
+                let expected = result.environment().find(&name(expected)).unwrap().constant_val();
+                assert_eq!(actual.level_params, expected.level_params);
+                assert_eq!(alpha_type(&actual.type_), alpha_type(&expected.type_));
+            }
+            // These exact strings were executed with the pinned v4.32.0.
+            // Each native result is also replayed from serialized FLBC with
+            // no source engine or printer generation callback available.
+            for (expression, expected) in [
+                (
+                    "reprStr (Nested.Rose.node [.leaf 1, .node [.leaf 2]])",
+                    "Nested.Rose.node [Nested.Rose.leaf 1, Nested.Rose.node [Nested.Rose.leaf 2]]",
+                ),
+                (
+                    "reprStr (Nested.MaybeTree.node (some (.direct (.leaf 7))))",
+                    "Nested.MaybeTree.node (some (Nested.MaybeTree.direct (Nested.MaybeTree.leaf 7)))",
+                ),
+                ("reprStr (Nested.MaybeTree.node none)", "Nested.MaybeTree.node none"),
+                (
+                    "reprStr (Nested.CustomTree.node (.cons (.leaf true) .nil))",
+                    "Nested.CustomTree.node (Nested.Children.cons (Nested.CustomTree.leaf true) (Nested.Children.nil))",
+                ),
+                (
+                    "reprStr (Nested.Deep.node [[.leaf], []])",
+                    "Nested.Deep.node [[Nested.Deep.leaf], []]",
+                ),
+                (
+                    "@reprStr (Nested.Rose Nat) (@Nested.instReprRose Nat unusualNat) (.node [.leaf 9])",
+                    "Nested.Rose.node [Nested.Rose.leaf payload]",
+                ),
+            ] {
+                rendered(&result, expression, expected);
+            }
+            // The nil logical witness is not the executable result, and the
+            // executable companion never becomes a safe source definition.
+            for source in [
+                "theorem leakedWitness : Nested.instReprRose.repr (Nested.Rose.leaf 1) 0 = Std.Format.nil := by rfl",
+                "def leakedImplementation := @Nested.instReprRose.repr._unsafe_rec Nat inferInstance (Nested.Rose.leaf 1) 0",
+            ] {
+                assert!(result.check_source_files(
+                    &[source.as_bytes()],
+                    &KVMap::new(),
+                    SourceCheckLimits::new(admission()),
+                ).is_err(), "partial helper opacity must survive execution: {source}");
+            }
+            let again = checked(base, NESTED_REPR);
+            assert_eq!(result.logical_root(&KVMap::new()), again.logical_root(&KVMap::new()));
+            assert_eq!(base.logical_root(&KVMap::new()), before);
+            assert!(!base.environment().contains(&name("Nested.Rose")));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn nested_repr_standalone_derivation_and_failures_are_atomic() {
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let Some(imported) = imported() else {
+                return;
+            };
+            let base = checked(&imported.engine, r#"
+inductive DeferredTree where
+  | leaf (n : Nat)
+  | node (children : List DeferredTree)
+inductive NoRepr where | mk
+inductive MissingField where
+  | leaf (value : NoRepr)
+  | node (children : List MissingField)
+"#);
+            let before = base.logical_root(&KVMap::new());
+            let derived = checked(&base, "deriving instance Repr for DeferredTree");
+            rendered(&derived, "reprStr (DeferredTree.node [.leaf 4])", "DeferredTree.node [DeferredTree.leaf 4]");
+            for source in [
+                "deriving instance Repr for MissingField",
+                "inductive RollbackNested where\n | leaf\n | node (children : List RollbackNested)\nderiving Repr, UnknownHandler",
+                "inductive MissingFunction where\n | leaf (fn : Nat → Nat)\n | node (children : List MissingFunction)\nderiving Repr",
+            ] {
+                assert!(base.check_source_files(
+                    &[source.as_bytes()],
+                    &KVMap::new(),
+                    SourceCheckLimits::new(admission()),
+                ).is_err(), "a rejected nested deriving command must not publish helpers: {source}");
+                assert_eq!(base.logical_root(&KVMap::new()), before);
+                for candidate in [
+                    "instReprMissingField.repr", "instReprMissingField.repr._unsafe_rec",
+                    "instReprMissingField", "RollbackNested", "MissingFunction",
+                ] {
+                    assert!(!base.environment().contains(&name(candidate)));
+                }
+            }
+            let stopped = fln_elab::source::deriving::elaborate_handler(
+                &name("Repr"),
+                &name("DeferredTree"),
+                false,
+                base.environment(),
+                admission().kernel.narrowed(0, admission().kernel.depth),
+                &fln_elab::source::scope::SourceScope::default(),
+            ).expect_err("a zero-step deriving kernel budget cannot publish a result");
+            let error = fln::SourceCheckError::Command {
+                file: 0, command: 0, offset: 0,
+                error: Box::new(fln::EngineExecutionError::Frontend(
+                    fln_elab::DefinitionFrontendError::Elaborate(stopped),
+                )),
+            };
+            assert_eq!(error.disposition(), ("inconclusive", false, 3), "{error}");
+            assert_eq!(base.logical_root(&KVMap::new()), before);
+            assert!(!base.environment().contains(&name("instReprDeferredTree")));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn nested_repr_generalizes_data_indices_and_executes_the_checked_helper() {
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let Some(imported) = imported() else {
+                return;
+            };
+            // The fixed nested index is permitted by the pin's nested
+            // parameter rule. The direct recursive child changes its index,
+            // so its printer cannot capture the original receiver's index.
+            // Both the logical helper telescope and its executable companion
+            // retain the actual indices across direct and nested children.
+            let source = r#"
+universe u
+inductive IndexedRose (A : Type u) : Nat → Type u where
+  | leaf (value : A) : IndexedRose A 0
+  | direct {n : Nat} (child : IndexedRose A n) : IndexedRose A (n + 1)
+  | node (children : List (IndexedRose A 0)) : IndexedRose A 1
+deriving Repr
+def indexedDictionary {A : Type u} {n : Nat} [Repr A] : Repr (IndexedRose A n) := inferInstance
+def indexedPrinter {A : Type u} {n : Nat} [Repr A] : IndexedRose A n → Nat → Std.Format := instReprIndexedRose.repr
+"#;
+            let base = &imported.engine;
+            let before = base.logical_root(&KVMap::new());
+            let result = checked(base, source);
+            for (generated, expected) in [
+                ("instReprIndexedRose", "indexedDictionary"),
+                ("instReprIndexedRose.repr", "indexedPrinter"),
+            ] {
+                let actual = result.environment().find(&name(generated)).unwrap().constant_val();
+                let expected = result.environment().find(&name(expected)).unwrap().constant_val();
+                assert_eq!(actual.level_params, expected.level_params);
+                assert_eq!(alpha_type(&actual.type_), alpha_type(&expected.type_));
+            }
+            assert!(matches!(result.environment().find(&name("instReprIndexedRose.repr")),
+                Some(ConstantInfo::Opaque(value)) if !value.is_unsafe));
+            rendered(
+                &result,
+                "reprStr (IndexedRose.direct (IndexedRose.node [IndexedRose.leaf 40, IndexedRose.leaf 2]))",
+                "IndexedRose.direct (IndexedRose.node [IndexedRose.leaf 40, IndexedRose.leaf 2])",
+            );
+            rendered(
+                &result,
+                "reprStr (IndexedRose.node [IndexedRose.leaf \"kept\"])",
+                "IndexedRose.node [IndexedRose.leaf \"kept\"]",
+            );
+            assert_eq!(base.logical_root(&KVMap::new()), before);
+            assert!(!base.environment().contains(&name("IndexedRose")));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+const MUTUAL_REPR: &str = r#"
+namespace Mutual
+universe u v
+mutual
+  inductive Tree (A : Type u) (B : Type v) : Type (max u v) where
+    | leaf (value : A)
+    | node (children : Forest A B)
+  inductive Forest (A : Type u) (B : Type v) : Type (max u v) where
+    | nil
+    | label (value : B)
+    | cons (head : Tree A B) (tail : Forest A B)
+end
+deriving instance Repr for Tree
+def dictionaryExpected {A : Type u} {B : Type v} [Repr A] [Repr B] : Repr (Tree A B) := inferInstance
+def treePrinterExpected {A : Type u} {B : Type v} [Repr A] [Repr B] : Tree A B → Nat → Std.Format := instReprTree.repr_1
+def forestPrinterExpected {A : Type u} {B : Type v} [Repr A] [Repr B] : Forest A B → Nat → Std.Format := instReprTree.repr_2
+def sample : Tree Nat String := .node (.cons (.leaf 7) (.label "end"))
+@[reducible] def ownNat : Repr Nat := ⟨fun _ _ => Std.Format.text "payload"⟩
+end Mutual
+"#;
+
+fn assert_mutual_repr_group(engine: &Engine, instance: &str, count: usize) {
+    use fln_env::constants::DefinitionSafety;
+
+    let helpers: Vec<_> = (1..=count)
+        .map(|index| name(&format!("{instance}.repr_{index}")))
+        .collect();
+    let executables: Vec<_> = helpers
+        .iter()
+        .map(|helper| Name::str(helper.clone(), "_unsafe_rec"))
+        .collect();
+    for (helper, executable) in helpers.iter().zip(&executables) {
+        let Some(ConstantInfo::Opaque(logical)) = engine.environment().find(helper) else {
+            panic!("expected checked opaque Repr helper {helper:?}")
+        };
+        assert!(!logical.is_unsafe);
+        assert_eq!(logical.all, helpers);
+        let Some(ConstantInfo::Defn(implementation)) = engine.environment().find(executable) else {
+            panic!("expected checked executable Repr companion {executable:?}")
+        };
+        assert_eq!(implementation.safety, DefinitionSafety::Partial);
+        assert_eq!(implementation.all, executables);
+        assert_eq!(implementation.base.level_params, logical.base.level_params);
+        assert_eq!(implementation.base.type_, logical.base.type_);
+    }
+    assert!(matches!(engine.environment().find(&name(instance)),
+        Some(ConstantInfo::Defn(value)) if value.safety == DefinitionSafety::Safe));
+}
+
+#[test]
+fn mutual_repr_builds_checked_groups_and_executes_shared_parameter_dictionaries() {
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let Some(imported) = imported() else {
+                return;
+            };
+            let base = &imported.engine;
+            let before = base.logical_root(&KVMap::new());
+            let result = checked(base, MUTUAL_REPR);
+            assert_mutual_repr_group(&result, "Mutual.instReprTree", 2);
+            assert!(!result.environment().contains(&name("Mutual.instReprForest")));
+            for (generated, expected) in [
+                ("Mutual.instReprTree", "Mutual.dictionaryExpected"),
+                ("Mutual.instReprTree.repr_1", "Mutual.treePrinterExpected"),
+                ("Mutual.instReprTree.repr_2", "Mutual.forestPrinterExpected"),
+            ] {
+                let actual = result.environment().find(&name(generated)).unwrap().constant_val();
+                let expected = result.environment().find(&name(expected)).unwrap().constant_val();
+                assert_eq!(actual.level_params, expected.level_params);
+                assert_eq!(alpha_type(&actual.type_), alpha_type(&expected.type_));
+            }
+            // Both strings were executed by the exact pinned Reference. The
+            // second supplies a nondefault A dictionary through a peer, while
+            // the distinct B dictionary still prints the forest's String.
+            rendered(
+                &result,
+                "reprStr Mutual.sample",
+                "Mutual.Tree.node (Mutual.Forest.cons (Mutual.Tree.leaf 7) (Mutual.Forest.label \"end\"))",
+            );
+            rendered(
+                &result,
+                "@reprStr (Mutual.Tree Nat String) (@Mutual.instReprTree Nat String Mutual.ownNat inferInstance) Mutual.sample",
+                "Mutual.Tree.node (Mutual.Forest.cons (Mutual.Tree.leaf payload) (Mutual.Forest.label \"end\"))",
+            );
+            let forest = checked(
+                &result,
+                "namespace Mutual\nderiving instance Repr for Forest\nend Mutual",
+            );
+            assert_mutual_repr_group(&forest, "Mutual.instReprForest", 2);
+            rendered(
+                &forest,
+                "reprStr (Mutual.Forest.cons (Mutual.Tree.leaf 9) (Mutual.Forest.label \"kept\"))",
+                "Mutual.Forest.cons (Mutual.Tree.leaf 9) (Mutual.Forest.label \"kept\")",
+            );
+
+            let ordinary = checked(base, r#"
+namespace Three
+mutual
+  inductive A where
+    | leaf (value : Nat)
+    | wrap (child : B)
+  inductive B where
+    | wrap (child : C)
+  inductive C where
+    | wrap (child : A)
+    deriving Repr
+end
+end Three
+namespace Flat
+mutual
+  inductive A where | value (n : Nat)
+  inductive B where | value (s : String)
+end
+deriving instance Repr for A
+end Flat
+"#);
+            assert_mutual_repr_group(&ordinary, "Three.instReprC", 3);
+            assert_mutual_repr_group(&ordinary, "Flat.instReprA", 2);
+            for absent in ["Three.instReprA", "Three.instReprB", "Flat.instReprB"] {
+                assert!(!ordinary.environment().contains(&name(absent)));
+            }
+            rendered(
+                &ordinary,
+                "reprStr (Three.C.wrap (.wrap (.wrap (.wrap (.leaf 42)))))",
+                "Three.C.wrap (Three.A.wrap (Three.B.wrap (Three.C.wrap (Three.A.leaf 42))))",
+            );
+            rendered(&ordinary, "reprStr (Flat.A.value 5)", "Flat.A.value 5");
+            let repeated = checked(base, MUTUAL_REPR);
+            assert_eq!(result.logical_root(&KVMap::new()), repeated.logical_root(&KVMap::new()));
+            assert_eq!(base.logical_root(&KVMap::new()), before);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn mutual_repr_generalizes_each_familys_index_telescope_and_executes_both_instances() {
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let Some(imported) = imported() else {
+                return;
+            };
+            let base = &imported.engine;
+            let before = base.logical_root(&KVMap::new());
+            let result = checked(base, r#"
+namespace Index
+universe u
+mutual
+  inductive T (A : Type u) : Nat → Type u where
+    | leaf (value : A) : T A 0
+    | wrap (n : Nat) (b : Bool) (child : F A n b) : T A (n + 1)
+  inductive F (A : Type u) : Nat → Bool → Type u where
+    | empty : F A 0 false
+    | node (n : Nat) (child : T A n) : F A (n + 1) true
+end
+deriving instance Repr for T, F
+def treePrinterExpected {A : Type u} {n : Nat} [Repr A] : T A n → Nat → Std.Format := instReprT.repr_1
+def forestPrinterExpected {A : Type u} {n : Nat} {b : Bool} [Repr A] : F A n b → Nat → Std.Format := instReprT.repr_2
+end Index
+"#);
+            for instance in ["Index.instReprT", "Index.instReprF"] {
+                assert_mutual_repr_group(&result, instance, 2);
+                for (suffix, expected) in [
+                    ("repr_1", "Index.treePrinterExpected"),
+                    ("repr_2", "Index.forestPrinterExpected"),
+                ] {
+                    let generated = name(&format!("{instance}.{suffix}"));
+                    let actual = result.environment().find(&generated).unwrap().constant_val();
+                    let expected = result.environment().find(&name(expected)).unwrap().constant_val();
+                    assert_eq!(actual.level_params, expected.level_params);
+                    assert_eq!(alpha_type(&actual.type_), alpha_type(&expected.type_));
+                }
+            }
+            rendered(
+                &result,
+                "reprStr (Index.T.wrap 1 true (Index.F.node 0 (Index.T.leaf 42)))",
+                "Index.T.wrap 1 true (Index.F.node 0 (Index.T.leaf 42))",
+            );
+            rendered(
+                &result,
+                "reprStr (Index.F.node 1 (Index.T.wrap 0 false (Index.F.empty : Index.F String 0 false)))",
+                "Index.F.node 1 (Index.T.wrap 0 false (Index.F.empty))",
+            );
+            assert_eq!(base.logical_root(&KVMap::new()), before);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn mutual_repr_preserves_opacity_requested_instances_and_atomic_failures() {
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let Some(imported) = imported() else {
+                return;
+            };
+            let result = checked(&imported.engine, MUTUAL_REPR);
+            let before = result.logical_root(&KVMap::new());
+            for source in [
+                "def missingPeerInstance : Repr (Mutual.Forest Nat String) := inferInstance",
+                "theorem leakedMutualWitness : Mutual.instReprTree.repr_1 Mutual.sample 0 = Std.Format.nil := by rfl",
+                "def leakedMutualExecutable := @Mutual.instReprTree.repr_2._unsafe_rec Nat String inferInstance inferInstance (Mutual.Forest.nil : Mutual.Forest Nat String) 0",
+            ] {
+                assert!(result.check_source_files(
+                    &[source.as_bytes()], &KVMap::new(), SourceCheckLimits::new(admission()),
+                ).is_err(), "mutual helper boundaries must remain checked: {source}");
+                assert_eq!(result.logical_root(&KVMap::new()), before);
+            }
+            let pending = checked(&imported.engine, r#"
+inductive Unprintable where | mk
+mutual
+  inductive PendingTree where | node (child : PendingForest)
+  inductive PendingForest where
+    | nil
+    | bad (value : Unprintable)
+    | cons (child : PendingTree)
+end
+mutual
+  inductive ReadyTree where | node (child : ReadyForest)
+  inductive ReadyForest where | nil | cons (child : ReadyTree)
+end
+"#);
+            let before = pending.logical_root(&KVMap::new());
+            for source in [
+                "deriving instance Repr for PendingTree",
+                "deriving instance Repr, UnknownHandler for ReadyTree",
+                "mutual\n  inductive SuffixFailedA where\n    | leaf\n    deriving Repr\n  inductive SuffixFailedB where\n    | bad (payload : Unprintable)\nend",
+                "mutual\n  inductive SuffixLaterA where\n    | leaf\n    deriving Repr\n  inductive SuffixLaterB where\n    | leaf\n    deriving UnknownHandler\nend",
+            ] {
+                assert!(pending.check_source_files(
+                    &[source.as_bytes()], &KVMap::new(), SourceCheckLimits::new(admission()),
+                ).is_err(), "a failed mutual deriving group must publish no prefix: {source}");
+                assert_eq!(pending.logical_root(&KVMap::new()), before);
+                for generated in [
+                    "instReprPendingTree", "instReprPendingTree.repr_1", "instReprPendingTree.repr_2._unsafe_rec",
+                    "instReprReadyTree", "instReprReadyTree.repr_1", "instReprReadyTree.repr_2._unsafe_rec",
+                    "SuffixFailedA", "SuffixFailedB", "SuffixFailedA.leaf", "instReprSuffixFailedA", "instReprSuffixFailedA.repr_1",
+                    "SuffixLaterA", "SuffixLaterB", "SuffixLaterA.leaf", "instReprSuffixLaterA", "instReprSuffixLaterA.repr_1",
+                ] {
+                    assert!(!pending.environment().contains(&name(generated)));
+                }
+            }
+            let stopped = fln_elab::source::deriving::elaborate_handler(
+                &name("Repr"), &name("ReadyTree"), false, pending.environment(),
+                admission().kernel.narrowed(0, admission().kernel.depth),
+                &fln_elab::source::scope::SourceScope::default(),
+            ).expect_err("an exhausted deriving budget must not publish mutual helpers");
+            let error = fln::SourceCheckError::Command {
+                file: 0, command: 0, offset: 0,
+                error: Box::new(fln::EngineExecutionError::Frontend(
+                    fln_elab::DefinitionFrontendError::Elaborate(stopped),
+                )),
+            };
+            assert_eq!(error.disposition(), ("inconclusive", false, 3), "{error}");
+            assert_eq!(pending.logical_root(&KVMap::new()), before);
+            let recovered = checked(&pending, "deriving instance Repr for ReadyTree");
+            assert_mutual_repr_group(&recovered, "instReprReadyTree", 2);
+            rendered(
+                &recovered,
+                "reprStr (ReadyTree.node (ReadyForest.cons (ReadyTree.node ReadyForest.nil)))",
+                "ReadyTree.node (ReadyForest.cons (ReadyTree.node (ReadyForest.nil)))",
+            );
+            assert_eq!(pending.logical_root(&KVMap::new()), before);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+const MUTUAL_SUFFIX: &str = r#"
+mutual
+  inductive SuffixA where
+    | leaf
+    | wrap (child : SuffixB)
+    deriving Repr, Nonempty
+  inductive SuffixB where
+    | leaf
+    | wrap (child : SuffixA)
+    deriving Repr
+end
+"#;
+
+#[test]
+fn mutual_deriving_suffixes_group_requested_members_and_preserve_module_visibility() {
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let Some(imported) = imported() else {
+                return;
+            };
+            let base = &imported.engine;
+            let before = base.logical_root(&KVMap::new());
+            let batch = base
+                .admit_source_command(MUTUAL_SUFFIX.as_bytes(), &KVMap::new(), admission())
+                .expect("the whole mutual suffix command elaborates")
+                .into_complete()
+                .expect("the family and every requested suffix pass both checkers");
+            let position = |wanted: &str| {
+                batch
+                    .admissions
+                    .iter()
+                    .position(|admitted| match &admitted.declaration {
+                        Declaration::Defn(value) => value.base.name == name(wanted),
+                        Declaration::Thm(value) => value.base.name == name(wanted),
+                        _ => false,
+                    })
+                    .expect("requested dictionary occurs in the checked batch")
+            };
+            assert!(position("instReprSuffixA") < position("instReprSuffixB"));
+            assert!(position("instReprSuffixB") < position("instNonemptySuffixA"));
+            for instance in ["instReprSuffixA", "instReprSuffixB"] {
+                assert_mutual_repr_group(&batch.engine, instance, 2);
+            }
+            assert!(!batch.engine.environment().contains(&name("instNonemptySuffixB")));
+            rendered(&batch.engine, "reprStr (SuffixB.wrap SuffixA.leaf)", "SuffixB.wrap (SuffixA.leaf)");
+
+            // The pin deduplicates a resolved class but selects the first
+            // request's members by its written class spelling.
+            let qualified = checked(base, r#"
+mutual
+  inductive QualifiedA where | leaf
+    deriving Repr, Repr
+  inductive QualifiedB where | leaf
+    deriving _root_.Repr
+end
+"#);
+            assert_mutual_repr_group(&qualified, "instReprQualifiedA", 2);
+            assert!(!qualified.environment().contains(&name("instReprQualifiedB")));
+
+            // Explicit private declarations require a file identity even in
+            // legacy mode; this input intentionally has no `module` keyword.
+            let legacy = name("MutualSuffixLegacy");
+            let mixed_source = br#"prelude
+import Init.Data.Repr
+mutual
+  private inductive HiddenSuffix where | leaf
+    deriving Repr
+  inductive VisibleSuffix where | leaf
+    deriving Repr
+end
+def mixedDictionary : Repr VisibleSuffix := inferInstance
+"#;
+            let mixed = imported
+                .check_source_modules(
+                    &[SourceModuleInput { name: &legacy, source: mixed_source }],
+                    &legacy,
+                    &KVMap::new(),
+                    SourceModuleCheckLimits::new(SourceCheckLimits::new(admission())),
+                    None,
+                )
+                .expect("named legacy input supplies the private family's identity")
+                .into_complete()
+                .expect("legacy mutual suffix instances pass both checkers");
+            for instance in ["instReprHiddenSuffix", "instReprVisibleSuffix"] {
+                assert_mutual_repr_group(&mixed.checked.engine, instance, 2);
+            }
+
+            let library = name("MutualSuffixLibrary");
+            let main = name("MutualSuffixMain");
+            let source = format!(
+                "module\nprelude\npublic import Init.Data.Repr\npublic section\n{MUTUAL_SUFFIX}"
+            );
+            let main_source = b"module\nprelude\npublic import MutualSuffixLibrary\npublic section\ndef printer : Repr SuffixB := inferInstance\ntheorem inhabited : Nonempty SuffixA := inferInstance";
+            let modules = [
+                SourceModuleInput { name: &library, source: source.as_bytes() },
+                SourceModuleInput { name: &main, source: main_source },
+            ];
+            let replayed = imported
+                .check_source_modules(
+                    &modules,
+                    &main,
+                    &KVMap::new(),
+                    SourceModuleCheckLimits::new(SourceCheckLimits::new(admission())),
+                    None,
+                )
+                .expect("public mutual suffixes retain their ordinary publication rules")
+                .into_complete()
+                .expect("public mutual suffixes replay through both checkers");
+            let replayed = &replayed.checked.engine;
+            for instance in ["instReprSuffixA", "instReprSuffixB"] {
+                assert_mutual_repr_group(replayed, instance, 2);
+            }
+            assert!(matches!(
+                replayed.environment().find(&name("instNonemptySuffixA")),
+                Some(ConstantInfo::Axiom(_))
+            ), "the derived Nonempty proof body remains hidden on import");
+            assert!(!replayed.environment().contains(&name("instNonemptySuffixB")));
+            rendered(replayed, "reprStr (SuffixB.wrap SuffixA.leaf)", "SuffixB.wrap (SuffixA.leaf)");
+            assert_eq!(base.logical_root(&KVMap::new()), before);
         })
         .unwrap()
         .join()

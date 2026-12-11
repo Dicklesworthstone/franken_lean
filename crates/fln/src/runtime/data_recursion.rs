@@ -138,7 +138,7 @@ impl Preparation<'_> {
         recursive: &RecursiveField,
         type_: &Expr,
         family: &Expr,
-        count: usize,
+        domains: &[Expr],
     ) -> Result<Vec<Expr>, IngressError> {
         let mut result = type_.clone();
         for (_, domain, _) in &recursive.binders {
@@ -157,7 +157,7 @@ impl Preparation<'_> {
             }
             result = body.clone();
         }
-        self.indexed_field_arguments(&result, family, count)
+        self.indexed_field_arguments(&result, family, domains)
     }
 
     pub(super) fn data_recursion(
@@ -364,7 +364,8 @@ impl Preparation<'_> {
                 .lift_loose(0, lift)
                 .map_err(|_| unsupported("recursive data minor scope"))?;
             let mut hypotheses = Vec::new();
-            let mut logical_fields = self.indexed_constructor_telescope(&shape, ctor, &values)?;
+            let mut logical_fields =
+                self.indexed_constructor_telescope(&shape.source, ctor, &values)?;
             for (field_index, field_type) in ctor.fields.iter().enumerate() {
                 self.tick()?;
                 let field = Expr::proj(
@@ -410,11 +411,11 @@ impl Preparation<'_> {
                             &recursive,
                             logical_type,
                             &family,
-                            rec.num_indices as usize,
+                            &index_domains,
                         )?;
-                        for (domain, index) in index_domains.iter().zip(&child_indices) {
+                        for index in child_indices {
                             reserve(&mut indices, self.limits.max_application_args)?;
-                            indices.push(indexed::runtime_index_argument(domain, index));
+                            indices.push(index);
                         }
                         indices
                     };

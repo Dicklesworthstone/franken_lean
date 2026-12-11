@@ -6,6 +6,32 @@ fn context() -> Context {
     let env = crate::seed::bootstrap_nat_environment(budget).unwrap();
     Context::new(&env, budget)
 }
+fn context_with_nat_recursor() -> Context {
+    use fln_core::outcome::Outcome;
+    use fln_env::environment::{DeclarationBudget, Environment};
+    use fln_env::pmap::CollisionBudget;
+    use fln_kernel::capability::{Published, admit};
+    use fln_kernel::council::{Council, CouncilOutcome, convene};
+
+    let budget = Budget::for_stack_bytes(2 * 1024 * 1024);
+    let env = Environment::new();
+    let Outcome::Complete(admitted) =
+        admit(&env, crate::seed::nat_inductive_seed_declaration(), budget)
+    else {
+        panic!("Nat recursor fixture admission did not complete");
+    };
+    let CouncilOutcome::Agreed(checked) = convene(&Council::nobody_was_asked(), admitted) else {
+        panic!("Nat recursor fixture was rejected");
+    };
+    let Outcome::Complete(Published::BlockCommitted(publication)) = checked.publish(
+        DeclarationBudget::default(),
+        CollisionBudget::default(),
+        None,
+    ) else {
+        panic!("Nat recursor fixture publication did not complete");
+    };
+    Context::new(&publication.environment, budget)
+}
 fn local(context: &mut Context, text: &str, type_: Expr) -> Expr {
     let name = Name::from_components([text]);
     let id = FVarId(name.clone());
@@ -22,6 +48,200 @@ fn lambda(type_: Expr, body: Expr) -> Expr {
         body,
         BinderInfo::Default,
     )
+}
+
+#[test]
+fn beta_configuration_preserves_redexes_and_restores_the_callers_policy() {
+    let mut ctx = context();
+    let x = local(&mut ctx, "n", nat_const());
+    let redex = Expr::app(lambda(nat_const(), Expr::bvar(0).unwrap()), x.clone());
+    let mut disabled = DsimpSet::default();
+    disabled.reductions.beta = false;
+    assert_eq!(ctx.dsimp_expression(&redex, &disabled).unwrap(), redex);
+    assert_eq!(ctx.simp_reductions, None);
+    assert_eq!(
+        ctx.dsimp_expression(&redex, &DsimpSet::default()).unwrap(),
+        x
+    );
+}
+
+#[test]
+fn zeta_disabled_still_simplifies_a_retained_lets_value_and_scoped_body() {
+    let mut ctx = context();
+    let x = local(&mut ctx, "n", nat_const());
+    let identity = lambda(nat_const(), Expr::bvar(0).unwrap());
+    let name = Name::from_components(["retained"]);
+    let expression = Expr::let_e(
+        name.clone(),
+        nat_const(),
+        Expr::app(identity.clone(), x.clone()),
+        Expr::app(identity, Expr::bvar(0).unwrap()),
+        false,
+    );
+    let expected = Expr::let_e(name, nat_const(), x.clone(), Expr::bvar(0).unwrap(), false);
+    let saved = ctx.txn.lctx.clone();
+    let mut disabled = DsimpSet::default();
+    disabled.reductions.zeta = false;
+    let result = ctx.dsimp_expression(&expression, &disabled).unwrap();
+    assert_eq!(result, expected);
+    assert!(!result.has_loose_bvars());
+    assert_eq!(ctx.txn.lctx, saved);
+    assert_eq!(
+        ctx.dsimp_expression(&expression, &DsimpSet::default())
+            .unwrap(),
+        x
+    );
+}
+
+#[test]
+fn zeta_unused_is_independent_of_used_let_substitution() {
+    let mut ctx = context();
+    let x = local(&mut ctx, "n", nat_const());
+    let expression = Expr::let_e(
+        Name::from_components(["unused"]),
+        nat_const(),
+        x.clone(),
+        x.clone(),
+        true,
+    );
+    let mut disabled = DsimpSet::default();
+    disabled.reductions.zeta = false;
+    disabled.reductions.zeta_unused = false;
+    assert_eq!(
+        ctx.dsimp_expression(&expression, &disabled).unwrap(),
+        expression
+    );
+    disabled.reductions.zeta_unused = true;
+    assert_eq!(ctx.dsimp_expression(&expression, &disabled).unwrap(), x);
+}
+
+#[test]
+fn iota_configuration_keeps_a_constructor_recursor_application() {
+    let mut ctx = context_with_nat_recursor();
+    let x = local(&mut ctx, "n", nat_const());
+    let recursor = app(
+        Expr::const_(Name::from_components(["Nat", "rec"]), vec![Level::one()]),
+        [
+            lambda(nat_const(), nat_const()),
+            x.clone(),
+            lambda(nat_const(), lambda(nat_const(), Expr::bvar(0).unwrap())),
+            Expr::const_(Name::from_components(["Nat", "zero"]), Vec::new()),
+        ],
+    );
+    let mut disabled = DsimpSet::default();
+    disabled.reductions.iota = false;
+    assert_eq!(
+        ctx.dsimp_expression(&recursor, &disabled).unwrap(),
+        recursor
+    );
+    assert_eq!(
+        ctx.dsimp_expression(&recursor, &DsimpSet::default())
+            .unwrap(),
+        x
+    );
+}
+
+#[test]
+fn simp_matching_honors_reduction_flags_without_restricting_ordinary_inference() {
+    let mut ctx = context();
+    let x = local(&mut ctx, "n", nat_const());
+    let redex = Expr::app(lambda(nat_const(), Expr::bvar(0).unwrap()), x.clone());
+    let mut config = crate::source::reduce::SimpReductionConfig {
+        beta: false,
+        ..Default::default()
+    };
+    ctx.simp_reductions = Some(config);
+    assert_eq!(ctx.simp_beta_zeta(&redex).unwrap(), redex);
+    assert!(!ctx.proof_types_match(&redex, &x).unwrap());
+    // Type inference and elaboration remain outside withSimpMetaConfig.
+    assert_eq!(ctx.whnf(&redex).unwrap(), x);
+    ctx.simp_reductions = None;
+    assert!(ctx.proof_types_match(&redex, &x).unwrap());
+
+    config.beta = true;
+    config.zeta = false;
+    ctx.simp_reductions = Some(config);
+    let user_let = Expr::let_e(
+        Name::from_components(["retained"]),
+        nat_const(),
+        x.clone(),
+        Expr::bvar(0).unwrap(),
+        false,
+    );
+    assert!(!ctx.proof_types_match(&user_let, &x).unwrap());
+    let ascription = Expr::let_e(
+        Name::anonymous(),
+        nat_const(),
+        x.clone(),
+        Expr::bvar(0).unwrap(),
+        false,
+    );
+    assert!(ctx.proof_types_match(&ascription, &x).unwrap());
+}
+
+#[test]
+fn iota_does_not_enable_beta_for_a_new_application_in_the_selected_minor() {
+    let mut ctx = context_with_nat_recursor();
+    let x = local(&mut ctx, "n", nat_const());
+    let application = Expr::app(lambda(nat_const(), Expr::bvar(0).unwrap()), x.clone());
+    let motive = lambda(nat_const(), nat_const());
+    let successor = lambda(nat_const(), lambda(nat_const(), Expr::bvar(0).unwrap()));
+    let recursor = app(
+        Expr::const_(Name::from_components(["Nat", "rec"]), vec![Level::one()]),
+        [
+            motive.clone(),
+            application.clone(),
+            successor.clone(),
+            Expr::const_(Name::from_components(["Nat", "zero"]), Vec::new()),
+        ],
+    );
+    let config = crate::source::reduce::SimpReductionConfig {
+        beta: false,
+        ..Default::default()
+    };
+    ctx.simp_reductions = Some(config);
+    // The pin's reduceRec applies the admitted rule with mkAppRange. With
+    // beta disabled, both the rule lambda and its minor's redex remain intact.
+    let reduced = ctx.simp_beta_zeta(&recursor).unwrap();
+    let mut head = &reduced;
+    let mut reversed_arguments = Vec::new();
+    while let ExprNode::App { f, a } = head.node() {
+        reversed_arguments.push(a.clone());
+        head = f;
+    }
+    assert_eq!(reversed_arguments, vec![successor, application, motive]);
+    for _ in 0..3 {
+        let ExprNode::Lam { body, .. } = head.node() else {
+            panic!("iota must retain the rule lambda when beta is disabled");
+        };
+        head = body;
+    }
+    // Nat.rec's zero rule is `fun motive zero succ => zero`.
+    assert_eq!(head, &Expr::bvar(1).unwrap());
+    ctx.simp_reductions = None;
+    assert_eq!(ctx.simp_beta_zeta(&recursor).unwrap(), x);
+}
+
+#[test]
+fn unused_let_reduction_waits_for_the_outer_binder_scope() {
+    let mut ctx = context();
+    let raw = Expr::let_e(
+        Name::from_components(["unused"]),
+        nat_const(),
+        Expr::bvar(0).unwrap(),
+        Expr::bvar(1).unwrap(),
+        true,
+    );
+    let config = crate::source::reduce::SimpReductionConfig {
+        zeta: false,
+        ..Default::default()
+    };
+    ctx.simp_reductions = Some(config);
+    // The pin's raw reduceStep only drops a let whose body has no loose variables.
+    assert_eq!(ctx.simp_beta_zeta(&raw).unwrap(), raw);
+    let expression = lambda(nat_const(), raw);
+    let expected = lambda(nat_const(), Expr::bvar(0).unwrap());
+    assert_eq!(ctx.simp_normalize(&expression).unwrap(), Some(expected));
 }
 
 #[test]

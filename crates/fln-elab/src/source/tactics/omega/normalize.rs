@@ -5,6 +5,7 @@
 //! meaning of a previously constructed coordinate proof. Definitions and
 //! arbitrary instance dictionaries are never unfolded to guess arithmetic.
 
+mod atom_bounds;
 mod divmod;
 
 use super::super::*;
@@ -279,6 +280,7 @@ impl Normalization {
             self.atom_index
                 .try_reserve(1)
                 .map_err(|_| resource(OmegaResource::Allocation, 0, 1))?;
+            self.record_atom_bounds(&expression)?;
             self.atoms.push(expression.clone());
             self.atom_index.insert(expression.clone(), index);
             index

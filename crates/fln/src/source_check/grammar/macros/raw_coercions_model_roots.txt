@@ -1,0 +1,13 @@
+# Runtime operations selected when standalone macro_rules returns typed syntax.
+# Observe only the exact Init.Notation import closure; no Init.Meta.Defs roots.
+Lean.instCoeOutTSyntaxSyntax
+Lean.TSyntax.raw
+Lean.TSyntax.mk
+CoeT.coe
+instCoeTOfCoeHTCT
+instCoeHTCTOfCoeHTC
+instCoeHTCOfCoeOTC
+instCoeOTCOfCoeOut
+instCoeOTC
+instCoeTOfCoeDep
+instCoeT

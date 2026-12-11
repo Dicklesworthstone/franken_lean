@@ -13,9 +13,10 @@
 //! authority for runtime ownership, effects and bounds checks.
 
 use super::{
-    ErasedOperands, GeneratedExternRow, IrDecl, IrExecutionError, IrParam, IrType, Name, Ownership,
-    array_proofs, base_io_tasks, erased_type_runtime_arity, extern_row, natural_division_operands,
-    primitives, state_runtime_arity, string_proofs, tasks, word_literal_operands,
+    ErasedOperands, GeneratedExternRow, IrDecl, IrExecutionError, IrParam, IrType, Name,
+    array_proofs, base_io_tasks, diagnostics, erased_type_runtime_arity, extern_row,
+    natural_division_operands, primitives, state_runtime_arity, string_proofs, tasks,
+    word_literal_signature,
 };
 
 /// Recognize the compiler's structural suffix, not a dotted-name string or
@@ -42,7 +43,7 @@ impl BoxedNative {
     pub(in crate::imported_ir) fn from_row(
         row: &GeneratedExternRow,
     ) -> Result<Option<Self>, IrExecutionError> {
-        if super::output_getter(row)? {
+        if super::stream_getter(row)? {
             // BaseIO's world survives in the boxed calling convention. The
             // native getter returns FS.Stream directly, without an IO.Result
             // envelope, and cannot execute until that final slot is supplied.
@@ -53,6 +54,16 @@ impl BoxedNative {
                 parameters: &[],
                 result: &IrType::Object,
                 exact_borrowed: None,
+            }));
+        }
+        if let Some(signature) = diagnostics::signature(row)? {
+            return Ok(Some(Self {
+                erased_prefix: 1,
+                erased_suffix: 0,
+                world_suffix: false,
+                parameters: signature.parameters,
+                result: &IrType::TObject,
+                exact_borrowed: Some(signature.borrowed),
             }));
         }
         if let Some(signature) = tasks::signature(row)? {
@@ -95,22 +106,22 @@ impl BoxedNative {
                 exact_borrowed: None,
             }));
         }
-        if let Some(operands) = word_literal_operands(row)? {
+        if let Some((result, operands)) = word_literal_signature(row)? {
             return Ok(Some(Self {
                 erased_prefix: 0,
                 erased_suffix: operands.proof_suffix,
                 world_suffix: false,
                 parameters: &[IrType::TObject],
-                result: &IrType::UInt64,
+                result,
                 exact_borrowed: None,
             }));
         }
         if let Some(signature) = string_proofs::signature(row)? {
             return Ok(Some(Self {
                 erased_prefix: 0,
-                erased_suffix: 1,
+                erased_suffix: signature.proof_suffix,
                 world_suffix: false,
-                parameters: &[IrType::Object, IrType::TObject],
+                parameters: signature.parameters,
                 result: signature.result,
                 exact_borrowed: Some(signature.borrowed),
             }));
@@ -273,12 +284,7 @@ impl BoxedNative {
         params: &[IrParam],
         result: &IrType,
     ) -> Result<(), IrExecutionError> {
-        let ownership = Ownership::parse(row.ownership)
-            .and_then(|ownership| ownership.argument_ownership(self.parameters.len()))
-            .map_err(|error| IrExecutionError::NativeContract {
-                declaration: Name::from_components(row.name.split('.')),
-                detail: error.to_string(),
-            })?;
+        let ownership = super::argument_ownership(row, self.parameters.len())?;
         let runtime = self.runtime_parameters();
         if params.len() != self.arity()
             || result != self.result

@@ -15,6 +15,7 @@ on:
       - 'crates/fln/tests/source_simp_auto_unfold.lean'
       - 'crates/fln/tests/source_as_aux_lemma.rs'
       - 'crates/fln/tests/source_parser_descr_auxiliaries.rs'
+      - 'crates/fln/tests/source_parser_descr_auxiliaries/**'
       - 'crates/fln/src/lib.rs'
       - 'crates/fln/src/runtime.rs'
       - 'crates/fln/src/runtime/**'
@@ -73,7 +74,10 @@ jobs:
       - name: Preserve work accounting across failed goal attempts
         run: cargo test --locked -p fln-elab --lib source::tactics::backtrack::tests::nonprogressing_repetitions_and_backtracking_cannot_refund_work -- --exact
       - name: Check native command macros, hygiene and journal replay
-        run: cargo test --locked -p fln --test source_command_macros --test source_command_macro_hygiene --no-fail-fast -- --test-threads=1
+        run: |
+          cargo test --locked -p fln --test source_command_macros --test source_command_macro_hygiene --no-fail-fast -- --test-threads=1
+          cargo test --locked -p fln --lib source_check::grammar::journal::tests --no-fail-fast -- --test-threads=1
+          cargo test --locked -p fln --lib source_check::grammar::macro_primitives --no-fail-fast -- --test-threads=1
       - name: Check quotation expansion through the native elaborator and kernel
         run: cargo test --locked -p fln --test source_quoted_capture_kinds --test source_quotation_repetitions --no-fail-fast
       - name: Install the pinned Reference for compiler parity

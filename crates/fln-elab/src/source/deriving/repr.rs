@@ -2,6 +2,7 @@
 //! ordinary checked library code, including the actual Format layout functions.
 use super::*;
 use fln_env::constants::ConstructorVal;
+mod nested;
 
 fn typed(context: &mut Context, value: Expr) -> Result<Typed, NatDefinitionElabError> {
     let type_ = context
@@ -264,7 +265,7 @@ fn inductive_format(
     constructor: &ConstructorVal,
     parameters: &[LocalDecl],
     fields: &[LocalDecl],
-    hypotheses: &[Option<LocalDecl>],
+    hypotheses: &[Option<Typed>],
     precedence: &LocalDecl,
 ) -> Result<Typed, NatDefinitionElabError> {
     let mut result = text(context, &constructor.base.name.to_display_string())?;
@@ -290,7 +291,7 @@ fn inductive_format(
             .iter()
             .zip(hypotheses)
             .filter(|(field, _)| field.binder_info == BinderInfo::Default)
-            .map(|(field, hypothesis)| (value(field), hypothesis.as_ref().map(value))),
+            .map(|(field, hypothesis)| (value(field), hypothesis.clone())),
     );
     for (field, hypothesis) in arguments {
         context.tick()?;
@@ -432,7 +433,7 @@ fn inductive_body(
                 let hypothesis = open_binder(context, &mut cursor)?;
                 context.constrain_type(&hypothesis.type_, &result_type)?;
                 branch_locals.push(hypothesis.clone());
-                hypotheses.push(Some(hypothesis));
+                hypotheses.push(Some(value(&hypothesis)));
             } else {
                 hypotheses.push(None);
             }
@@ -507,7 +508,7 @@ pub(super) fn elaborate(
     target: &Expr,
     is_record: bool,
 ) -> Result<DerivedInstance, NatDefinitionElabError> {
-    if family.all.len() != 1 || family.num_nested != 0 {
+    if is_record && (family.all.len() != 1 || family.num_nested != 0) {
         return Err(unsupported(&family.base.name));
     }
     let mut parameter_type = &family.base.type_;
@@ -558,6 +559,11 @@ pub(super) fn elaborate(
             Err(error) if normal_failure(&error) => {}
             Err(error) => return Err(error),
         }
+    }
+    if family.num_nested != 0 || family.all.len() != 1 {
+        return nested::elaborate(
+            context, family, parameters, &indices, &target, &header, instance,
+        );
     }
     let receiver = local(context, named("x"), target.clone(), BinderInfo::Default)?;
     let precedence = local(context, named("prec"), nat_const(), BinderInfo::Default)?;

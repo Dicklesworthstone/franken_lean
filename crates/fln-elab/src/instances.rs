@@ -483,6 +483,28 @@ impl InstanceRegistry {
     pub fn candidates(&self, class: &Name) -> &[InstanceEntry] {
         self.instances.get(class).map_or(&[], Vec::as_slice)
     }
+    /// Conservative candidates for a structural goal in this exact active view.
+    /// Metavariables are wildcards; unreadable or exhausted query keys retain
+    /// candidates. This is the same index used by ordinary instance search,
+    /// and proves only possible applicability, never successful synthesis.
+    pub fn potential_candidates<'a>(
+        &'a self,
+        env: &Environment,
+        class: &Name,
+        goal: &Expr,
+        work_left: &mut usize,
+    ) -> Result<Vec<&'a InstanceEntry>, InstanceRegistryError> {
+        *work_left = work_left
+            .checked_sub(self.candidates(class).len())
+            .ok_or(InstanceRegistryError::Limit)?;
+        let index = self.instance_index(env, work_left)?;
+        Ok(index.narrow(
+            env,
+            &crate::lctx::LocalContext::new(),
+            goal,
+            self.candidates(class),
+        ))
+    }
     /// The pin's discrimination tree over imported paths and supported native
     /// models. Derivation reads the admitted environment, spends caller work,
     /// and publishes the cache only after the complete active view succeeds.

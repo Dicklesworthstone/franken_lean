@@ -475,7 +475,8 @@ impl imported::SourceOleanImport {
                 modules,
                 limits.modules,
                 implicit_init,
-                |module, grammar| {
+                self.contexts.complete.environment(),
+                |module| {
                     let index = *indices.get(module).expect("planned source module");
                     let steps = self.contexts.order(index, &plan, modules, &mut meter)?;
                     self.contexts.require_syntax_views(&steps)?;
@@ -487,7 +488,7 @@ impl imported::SourceOleanImport {
                         })
                         .collect();
                     session
-                        .install_parsers_for_preflight(&imports, &self.contexts.complete, grammar)
+                        .parsers_for_preflight(&imports, &self.contexts.complete)
                         .map_err(|error| SourceModuleCheckError::Source {
                             module: module.clone(),
                             error,
@@ -631,26 +632,26 @@ impl imported::SourceOleanImport {
             let mut public = public_imports.map(|engine| {
                 visibility::PublicWorld::new(module.name, engine, &mut meter, cancellation)
             });
-            let retain_evaluation_candidates = artifacts.is_none();
+            let capture_artifacts = artifacts.is_some();
+            let mut physical_parsers = None;
             let execute = |session: Option<&mut FileSession<'_>>| {
+                if capture_artifacts {
+                    physical_parsers = session.as_deref().map(|session| session.parsers().clone());
+                }
                 // Binding and complete-journal validation precede even the
                 // first partition, including an empty forwarding module.
-                let mut grammar = match ordinary_grammar {
+                let grammar = match ordinary_grammar {
                     Some(grammar) => grammar,
-                    None => grammar::SourceGrammar::for_engine_with_header(
+                    None => grammar::SourceGrammar::for_engine_with_parsers(
                         &engine,
                         Some(module.name),
                         header.module_system,
                         header.prelude,
                         &header.imports,
+                        session.as_deref().map(|session| session.parsers()),
                     )
                     .map_err(source_command_error)?,
                 };
-                if let Some(session) = session.as_deref() {
-                    grammar
-                        .import_artifact(session.parsers())
-                        .map_err(source_command_error)?;
-                }
                 let body = grammar
                     .enter(|| command_bytes(module.source, header))
                     .map_err(|error| {
@@ -697,7 +698,11 @@ impl imported::SourceOleanImport {
                             observing.then_some(
                                 &mut report as &mut dyn FnMut(crate::SourceCommandObservation<'_>),
                             ),
-                            retain_evaluation_candidates,
+                            // Query candidates retain their checked engine and
+                            // FLBC in execution evidence only. Exporting their
+                            // metadata without their anonymous declarations
+                            // would poison a downstream module's journals.
+                            false,
                         )
                         .map_err(source_command_error)
                 }
@@ -793,7 +798,10 @@ impl imported::SourceOleanImport {
                     let product = super::artifacts::PendingArtifact::capture(
                         module.name,
                         header,
-                        engine.environment(),
+                        super::artifacts::ArtifactImports {
+                            environment: engine.environment(),
+                            parsers: physical_parsers.as_ref(),
+                        },
                         &checked,
                         public_artifact_base
                             .as_ref()

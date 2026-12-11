@@ -969,3 +969,74 @@ fn dotted_name_on_declared_function_reports_unknown_constant_as_at_the_pin() {
          theorem readFirst_eq : readFirst { fst := 3, snd := 4 } = 3 := by rfl\n",
     );
 }
+
+#[test]
+fn numeric_inductive_projections_keep_constructor_order_and_dependent_types() {
+    check(
+        r#"
+inductive Payload where
+  | mk (carrier : Type) (value : carrier)
+def Payload.value (_ : Payload) : Nat := 99
+def unpack (p : Payload) : p.1 := p.2
+theorem unpack_mk : unpack (Payload.mk Nat 42) = (42 : Nat) := by rfl
+theorem named_method (p : Payload) : p.value = 99 := by rfl
+
+inductive Cell (A : Type) where
+  | mk (run : A → A)
+def use (p : Cell Nat) := p.1 41
+theorem use_mk : use (Cell.mk (fun n => n + 1)) = 42 := by rfl
+
+inductive Link where
+  | step (tag : Nat) (next : Link)
+def head (p : Link) : Nat := p.1
+def tail (p : Link) : Link := p.2
+theorem head_step (p : Link) : head (Link.step 42 p) = 42 := by rfl
+
+inductive Holds (p : Prop) : Prop where
+  | intro (proof : p)
+theorem recover_proof {p : Prop} (h : Holds p) : p := h.1
+
+structure Registered where
+  first : Nat
+  second : Nat
+theorem registered (p : Registered) : p.2 = p.second := by rfl
+"#,
+    );
+}
+
+#[test]
+fn numeric_inductive_projections_refuse_invalid_positions_and_data_from_proofs() {
+    let base = engine()
+        .check_source_files(
+            &[b"inductive Hidden : Prop where\n  | witness (value : Nat)\ninductive Packet where\n  | mk (tag : Nat)"],
+            &KVMap::new(),
+            limits(),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .engine;
+    // A consumer may inspect the elaborated term without attempting kernel
+    // admission. A proof-to-data projection must already fail at that boundary.
+    let parsed = fln_parse::parse_definition(b"def leak (h : Hidden) : Nat := h.1").unwrap();
+    let error = fln_elab::elaborate_definition_in_with_budget(
+        parsed.syntax(),
+        base.environment(),
+        limits().admission.kernel,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Cannot project a value of non-propositional type")
+    );
+    for source in [
+        "def bad (p : Packet) := p.0",
+        "def bad (p : Packet) := p.2",
+        "def bad (b : Bool) := b.1",
+        "def bad (h : Hidden) : Nat := h.1",
+    ] {
+        let result = base.check_source_files(&[source.as_bytes()], &KVMap::new(), limits());
+        assert!(result.is_err(), "accepted {source}: {result:?}");
+    }
+}

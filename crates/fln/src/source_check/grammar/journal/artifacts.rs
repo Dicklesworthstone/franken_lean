@@ -1,8 +1,9 @@
 //! Receipt-bound source parser data for physical module publication.
 //!
-//! The append-only native journal is the authority for imported descriptions,
-//! including aliases whose public logical declaration is an axiom. The exact
-//! predecessor prefix is checked before collecting that data. The owned suffix
+//! The append-only native journal or a live checked parser receipt supplies
+//! imported descriptions, including aliases whose public declaration is an
+//! axiom. The exact predecessor prefix and receipt interfaces are checked
+//! before collecting that data. The owned suffix
 //! additionally needs the source driver's complete-parser marker and the
 //! independently admitted private definition/public signature pair.
 
@@ -12,10 +13,28 @@ use fln_core::name::LeafView;
 use fln_env::constants::{ConstantInfo, ConstantVal, DefinitionSafety};
 use fln_olean::source_extensions::parsers::{PARSER_DESCR_TYPE, TRAILING_PARSER_DESCR_TYPE};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::source_check) struct ArtifactCategory {
+    pub category: Name,
+    pub declaration: Name,
+    pub behavior: IdentBehavior,
+    pub quotation: Name,
+}
+
 #[derive(Debug, Default)]
 pub(in crate::source_check) struct ArtifactParserData {
     pub own: NativeSyntaxModule,
+    /// Exact checked MacroM producers, separately keyed from pure parser data.
+    pub own_macros: Vec<super::super::SourceMacroDefinition>,
+    /// Category commands in source order, identified by their checked quotation
+    /// parser's position among the owned declarations. Journal category rows
+    /// alone are sorted by name and cannot establish that chronology.
+    pub own_categories: Vec<ArtifactCategory>,
     pub imported_descriptions: BTreeMap<Name, SyntaxDecl>,
+    /// Static executable dependencies of flattened physical aliases. These
+    /// edges survive data reduction so later source overrides cannot make
+    /// inlining silently differ from the imported implementation.
+    pub imported_code_dependencies: BTreeMap<Name, BTreeSet<Name>>,
     pub all_meta_names: BTreeSet<Name>,
     /// Journal byte visits, prefix comparisons and structural description work.
     pub work: usize,
@@ -66,6 +85,27 @@ impl Meter {
         self.charge(size.saturating_add(1))
     }
 
+    fn macro_limits(&self) -> super::super::MacroDeclarationLimits {
+        super::super::MacroDeclarationLimits {
+            max_nodes: self.max_work.saturating_sub(self.work),
+            max_depth: 64,
+            max_bytes: self.max_bytes.saturating_sub(self.bytes),
+        }
+    }
+
+    fn macro_usage(
+        &mut self,
+        usage: super::super::macros::Usage,
+    ) -> Result<(), EngineExecutionError> {
+        self.charge(usage.work)?;
+        self.bytes = self
+            .bytes
+            .checked_add(usage.bytes)
+            .filter(|bytes| *bytes <= self.max_bytes)
+            .ok_or_else(|| limit("source macro artifact bytes", self.max_bytes))?;
+        Ok(())
+    }
+
     fn structural_name(&mut self, name: &Name) -> Result<(), EngineExecutionError> {
         let mut current = name.clone();
         let mut depth = 0;
@@ -94,13 +134,13 @@ impl Meter {
     ) -> Result<BTreeSet<Name>, EngineExecutionError> {
         self.structural_name(&declaration.module)?;
         self.structural_name(&declaration.decl)?;
+        let mut dependencies = BTreeSet::new();
         if let Some(category) = &declaration.category {
-            self.structural_name(category)?;
+            self.category(category, &mut dependencies)?;
         }
         if let Some(scope) = &declaration.scope {
             self.structural_name(scope)?;
         }
-        let mut dependencies = BTreeSet::new();
         let mut pending = vec![(&declaration.descr, 0usize)];
         while let Some((descr, depth)) = pending.pop() {
             self.charge(1)?;
@@ -108,7 +148,8 @@ impl Meter {
                 return Err(limit("source parser artifact description depth", 64));
             }
             match descr {
-                Descr::Const(value) | Descr::Cat(value, _) => self.structural_name(value)?,
+                Descr::Const(value) => self.structural_name(value)?,
+                Descr::Cat(value, _) => self.category(value, &mut dependencies)?,
                 Descr::Parser(target) => {
                     self.structural_name(target)?;
                     dependencies.insert(target.clone());
@@ -149,6 +190,23 @@ impl Meter {
         }
         Ok(dependencies)
     }
+
+    fn category(
+        &mut self,
+        category: &Name,
+        dependencies: &mut BTreeSet<Name>,
+    ) -> Result<(), EngineExecutionError> {
+        self.structural_name(category)?;
+        if !fln_parse::builtin_table::reference_builtin_parser_table()
+            .categories
+            .contains_key(category)
+        {
+            let owner = super::super::categories::owner(category);
+            self.structural_name(&owner)?;
+            dependencies.insert(owner);
+        }
+        Ok(())
+    }
 }
 
 enum Row {
@@ -161,7 +219,67 @@ enum Row {
         module: bool,
         pure: bool,
     },
+    Category {
+        category: Name,
+        behavior: IdentBehavior,
+    },
+    Macro(super::super::SourceMacroDefinition),
     Other,
+}
+
+#[derive(Default)]
+struct Categories {
+    seen: BTreeSet<Name>,
+    pending: BTreeMap<Name, IdentBehavior>,
+}
+
+impl Categories {
+    fn register(
+        &mut self,
+        category: Name,
+        behavior: IdentBehavior,
+        meter: &mut Meter,
+    ) -> Result<Name, EngineExecutionError> {
+        meter.structural_name(&category)?;
+        let declaration = super::super::categories::owner(&category);
+        meter.structural_name(&declaration)?;
+        if !matches!(category.leaf_view(), LeafView::Str(_)) || !self.seen.insert(category.clone())
+        {
+            return Err(unsupported(
+                "duplicate or unnamed source parser artifact categories",
+            ));
+        }
+        self.pending.insert(category, behavior);
+        Ok(declaration)
+    }
+
+    fn quotation(
+        &mut self,
+        declaration: &SyntaxDecl,
+    ) -> Result<Option<ArtifactCategory>, EngineExecutionError> {
+        let Some(category) = super::super::categories::quotation_category(declaration) else {
+            return Ok(None);
+        };
+        let behavior = self.pending.remove(&category).ok_or_else(|| {
+            unsupported("a category quotation without its own earlier category journal row")
+        })?;
+        Ok(Some(ArtifactCategory {
+            declaration: super::super::categories::owner(&category),
+            category,
+            behavior,
+            quotation: declaration.decl.clone(),
+        }))
+    }
+
+    fn complete(&self) -> Result<(), EngineExecutionError> {
+        if self.pending.is_empty() {
+            Ok(())
+        } else {
+            Err(unsupported(
+                "a source parser artifact category without its exact quotation",
+            ))
+        }
+    }
 }
 
 /// Decode one bounded journal row using the same codec, structural Names and
@@ -190,6 +308,15 @@ fn row(payload: &[u8], meter: &mut Meter) -> Result<Row, EngineExecutionError> {
             return Err(malformed());
         }
         return Ok(Row::Usage { module, complete });
+    }
+    if trees.header.kind() == Some(&Name::str(name(), "moduleMacro")) {
+        if !source.is_empty() {
+            return Err(malformed());
+        }
+        let definition = decode_macro(&trees.header)?;
+        let usage = super::super::macros::validate_shape(&definition, meter.macro_limits())?;
+        meter.macro_usage(usage)?;
+        return Ok(Row::Macro(definition));
     }
     let module = trees.header.kind() == Some(&Name::str(name(), "moduleParser"));
     if module || trees.header.kind() == Some(&Name::str(name(), "declaration")) {
@@ -233,10 +360,27 @@ fn row(payload: &[u8], meter: &mut Meter) -> Result<Row, EngineExecutionError> {
             pure,
         });
     }
-    if let Ok([category, behavior]) = children(&trees.header, "category") {
-        let _ = as_name(category)?;
-        if as_u32(behavior)? > 2 {
-            return Err(malformed());
+    let module_category = trees.header.kind() == Some(&Name::str(name(), "moduleCategory"));
+    if let Ok([category, behavior]) = children(
+        &trees.header,
+        if module_category {
+            "moduleCategory"
+        } else {
+            "category"
+        },
+    ) {
+        let category = as_name(category)?;
+        let behavior = match as_u32(behavior)? {
+            0 => IdentBehavior::Default,
+            1 => IdentBehavior::Symbol,
+            2 => IdentBehavior::Both,
+            _ => return Err(malformed()),
+        };
+        if module_category {
+            if !source.is_empty() {
+                return Err(malformed());
+            }
+            return Ok(Row::Category { category, behavior });
         }
         return Ok(Row::Other);
     }
@@ -280,12 +424,36 @@ fn signature<'a>(
     Ok(base)
 }
 
+/// Imported syntax can be opaque in the public source world. The receipt
+/// binds its parser identity and module; compare the visible checked interface
+/// and any exposed body against the implementation used when parsing the rule.
+pub(in crate::source_check::grammar) fn bind_public_macro_key(
+    key: &SyntaxDecl,
+    private: &Environment,
+    public: &Environment,
+) -> Result<(), EngineExecutionError> {
+    let actual = signature(private, key)?;
+    if !super::super::macros::registration_key(key)
+        || signature(public, key)? != actual
+        || matches!(public.find(&key.decl), Some(ConstantInfo::Defn(visible))
+            if !matches!(private.find(&key.decl), Some(ConstantInfo::Defn(checked)) if checked == visible))
+    {
+        return Err(unsupported(
+            "a source macro registration key unavailable through public imports",
+        ));
+    }
+    Ok(())
+}
+
 fn root_is_valid(declaration: &SyntaxDecl) -> bool {
     if declaration.module.is_anonymous()
         || declaration.decl.is_anonymous()
         || declaration.scope.as_ref().is_some_and(Name::is_anonymous)
     {
         return false;
+    }
+    if super::super::categories::quotation_category(declaration).is_some() {
+        return true;
     }
     match (
         &declaration.category,
@@ -301,6 +469,170 @@ fn root_is_valid(declaration: &SyntaxDecl) -> bool {
         }
         _ => false,
     }
+}
+
+fn category_signature<'a>(
+    environment: &'a Environment,
+    category: &Name,
+) -> Result<&'a ConstantVal, EngineExecutionError> {
+    let expected = super::super::categories::definition(
+        category,
+        environment,
+        super::super::declarations::Limits::default(),
+    )?;
+    match environment.find(&expected.base.name) {
+        Some(ConstantInfo::Axiom(value)) if !value.is_unsafe && value.base == expected.base => {
+            Ok(&value.base)
+        }
+        Some(ConstantInfo::Defn(value)) if *value == expected => Ok(&value.base),
+        _ => Err(unsupported(
+            "a source artifact category without its exact checked marker interface",
+        )),
+    }
+}
+
+/// The caller obtains this complete projection from a live FileSession, whose
+/// RegisteredParsers receipt checked import membership and every dependency
+/// against the original engine. Rebind its category interfaces to this exact
+/// predecessor; an environment containing same-named constants alone is not
+/// sufficient. Parser aliases are bound separately below, with the static
+/// executable dependencies retained by their checked receipt.
+fn physical_categories(
+    physical: Option<&fln_parse::extensions::ImportedSyntaxModule>,
+    base: &Environment,
+    private: &Environment,
+    result: &mut ArtifactParserData,
+    meter: &mut Meter,
+) -> Result<(), EngineExecutionError> {
+    use fln_parse::extensions::ImportedSyntaxEntry;
+    let Some(physical) = physical else {
+        return Ok(());
+    };
+    for entry in &physical.entries {
+        meter.charge(1)?;
+        let ImportedSyntaxEntry::Category {
+            scope,
+            category,
+            declaration,
+            ..
+        } = entry
+        else {
+            continue;
+        };
+        meter.structural_name(category)?;
+        meter.structural_name(declaration)?;
+        if scope.is_some() || *declaration != super::super::categories::owner(category) {
+            return Err(unsupported(
+                "source category artifacts require global canonical imported category owners",
+            ));
+        }
+        if category_signature(base, category)? != category_signature(private, category)? {
+            return Err(malformed());
+        }
+        if !result.all_meta_names.insert(declaration.clone()) {
+            return Err(unsupported("duplicate physical source category imports"));
+        }
+    }
+    Ok(())
+}
+
+/// A receipt alias may be represented by its exact checked body or by the
+/// independently admitted public signature. A different safe definition with
+/// the same type is not the implementation that supplied the flattened value.
+pub(in crate::source_check::grammar) fn bind_physical_alias<'a>(
+    environment: &'a Environment,
+    name: &Name,
+    alias: &crate::imported_parsers::SourceParserAlias,
+) -> Result<&'a ConstantVal, EngineExecutionError> {
+    let declaration = alias.declaration().as_ref();
+    let owner = alias.owner();
+    if &declaration.decl != name
+        || declaration.category.is_some()
+        || !declaration.leading
+        || declaration.scope.is_some()
+        || !root_is_valid(declaration)
+        || owner.safety != DefinitionSafety::Safe
+    {
+        return Err(unsupported(
+            "a physical source parser alias without its exact identity",
+        ));
+    }
+    let actual = signature(environment, declaration)?;
+    if actual != &owner.base
+        || matches!(environment.find(name), Some(ConstantInfo::Defn(value)) if value != owner)
+    {
+        return Err(unsupported(
+            "a physical source parser alias differs from its checked implementation",
+        ));
+    }
+    Ok(actual)
+}
+
+/// A physical parser key keeps the checked implementation in its receipt;
+/// its public logical view can independently expose the matching safe axiom.
+pub(in crate::source_check::grammar) fn bind_physical_rule_key<'a>(
+    environment: &'a Environment,
+    name: &Name,
+    key: &crate::imported_parsers::SourceParserKey,
+) -> Result<&'a ConstantVal, EngineExecutionError> {
+    let parser = key.declaration();
+    let owner = key.owner();
+    if &parser.decl != name
+        || !super::super::macros::registration_key(parser)
+        || !root_is_valid(parser)
+        || owner.safety != DefinitionSafety::Safe
+    {
+        return Err(unsupported(
+            "a physical macro rule key without its checked parser registration",
+        ));
+    }
+    let actual = signature(environment, parser)?;
+    if actual != &owner.base
+        || matches!(environment.find(name), Some(ConstantInfo::Defn(value)) if value != owner)
+    {
+        return Err(unsupported(
+            "a physical macro rule key differs from its checked implementation",
+        ));
+    }
+    Ok(actual)
+}
+
+fn physical_aliases(
+    physical: Option<&crate::imported_parsers::SourceParserProjection>,
+    base: &Environment,
+    private: &Environment,
+    result: &mut ArtifactParserData,
+    meter: &mut Meter,
+) -> Result<(), EngineExecutionError> {
+    let Some(physical) = physical else {
+        return Ok(());
+    };
+    for (name, alias) in physical.aliases() {
+        meter.charge(1)?;
+        if bind_physical_alias(base, name, alias)? != bind_physical_alias(private, name, alias)? {
+            return Err(malformed());
+        }
+        let declaration = alias.declaration().as_ref();
+        let dependencies = meter.description(declaration)?;
+        if !dependencies.is_subset(&result.all_meta_names) {
+            return Err(unsupported(
+                "a physical source parser alias lacks checked category provenance",
+            ));
+        }
+        if !result.all_meta_names.insert(name.clone()) {
+            return Err(unsupported("duplicate physical source parser aliases"));
+        }
+        for dependency in alias.code_dependencies() {
+            meter.structural_name(dependency)?;
+        }
+        result
+            .imported_descriptions
+            .insert(name.clone(), declaration.clone());
+        result
+            .imported_code_dependencies
+            .insert(name.clone(), alias.code_dependencies().clone());
+    }
+    Ok(())
 }
 
 /// Structural permission for the replay/artifact support gate. This does not
@@ -321,6 +653,10 @@ pub(in crate::source_check) fn supports_artifact_journal<'a>(
     let mut seen = false;
     let mut owner = None;
     let mut own = NativeSyntaxModule::default();
+    let mut categories = Categories::default();
+    let mut registered_keys = BTreeSet::new();
+    let mut imported_keys = BTreeSet::new();
+    let mut names = BTreeSet::new();
     for (index, payload) in entries.into_iter().enumerate() {
         if index >= MAX_ROWS {
             return Err(limit("native grammar journal entries", MAX_ROWS));
@@ -330,7 +666,14 @@ pub(in crate::source_check) fn supports_artifact_journal<'a>(
             Row::Usage {
                 module: true,
                 complete: true,
-            } => complete = true,
+            } => {
+                categories.complete()?;
+                complete = true;
+            }
+            Row::Category { category, behavior } if complete => {
+                categories.register(category.clone(), behavior, &mut meter)?;
+                own.categories.insert(category, behavior);
+            }
             Row::Parser {
                 declaration,
                 module: true,
@@ -344,40 +687,81 @@ pub(in crate::source_check) fn supports_artifact_journal<'a>(
                     return Ok(false);
                 }
                 meter.description(&declaration)?;
+                categories.quotation(&declaration)?;
                 owner = Some(declaration.module.clone());
+                if !names.insert(declaration.decl.clone()) {
+                    return Ok(false);
+                }
+                if super::super::macros::registration_key(&declaration) {
+                    registered_keys.insert(declaration.decl.clone());
+                }
                 own.declarations.push(Arc::new(declaration));
+            }
+            Row::Macro(definition) if complete => {
+                if owner
+                    .as_ref()
+                    .is_some_and(|owner| owner != &definition.module)
+                    || !names.insert(definition.declaration)
+                {
+                    return Ok(false);
+                }
+                if definition.key_module == definition.module {
+                    if !registered_keys.contains(&definition.key) {
+                        return Ok(false);
+                    }
+                } else {
+                    // A suffix contains no predecessor declarations. Actual capture
+                    // must bind this key to that exact earlier module and public view.
+                    imported_keys.insert(definition.key);
+                }
+                owner = Some(definition.module);
             }
             _ => return Ok(false),
         }
     }
+    categories.complete()?;
     // The independent scanner enforces the same description/category subset
     // and duplicate-name bounds used by actual module parser admission.
     super::super::export::parser_dependencies(&own)?;
-    Ok(seen && complete)
+    Ok(seen && complete && names.is_disjoint(&imported_keys))
 }
 
 /// Collect a module's exact checked parser records and its imported data closure.
 /// All work is read-only; any malformed, unsupported or exhausted batch returns
 /// no usable prefix. An imported axiom is usable only with its existing
-/// moduleParser journal identity and an earlier checked phase dependency chain.
+/// moduleParser journal or live physical alias receipt, and a checked phase
+/// dependency chain. Imported alias ownership is never added to the own suffix.
 pub(in crate::source_check) fn artifact_export(
     module: &Name,
     base: &Environment,
     private: &Environment,
     public: Option<&Environment>,
+    physical_imports: Option<&crate::imported_parsers::SourceParserProjection>,
     max_work: usize,
     max_bytes: usize,
 ) -> Result<ArtifactParserData, EngineExecutionError> {
     if module.is_anonymous() {
         return Err(unsupported("an unnamed source parser artifact module"));
     }
+    let mut result = ArtifactParserData::default();
+    let mut meter = Meter::new(max_work, max_bytes);
+    physical_categories(
+        physical_imports.map(crate::imported_parsers::SourceParserProjection::syntax),
+        base,
+        private,
+        &mut result,
+        &mut meter,
+    )?;
+    physical_aliases(physical_imports, base, private, &mut result, &mut meter)?;
     let base_state = base.extension(&name());
     let private_state = private.extension(&name());
     let Some(state) = private_state else {
         if base_state.is_some() {
             return Err(malformed());
         }
-        return Ok(ArtifactParserData::default());
+        result.work = meter.work;
+        result.bytes = meter.bytes;
+        return Ok(result);
     };
     if state.descriptor != descriptor()
         || base_state.is_some_and(|base| base.descriptor != descriptor())
@@ -392,16 +776,19 @@ pub(in crate::source_check) fn artifact_export(
         return Err(malformed());
     }
     let mut previous = base_state.into_iter().flat_map(|base| base.entries());
-    let mut result = ArtifactParserData::default();
-    let mut meter = Meter::new(max_work, max_bytes);
     let mut module_phase = false;
     let mut complete = false;
+    let mut categories = Categories::default();
+    let mut journal_owner: Option<Name> = None;
+    let mut parser_owners = BTreeMap::new();
     for (index, entry) in state.entries().enumerate() {
         let imported = index < base_len;
         if index == base_len {
+            categories.complete()?;
             // A predecessor marker cannot certify this module's own suffix.
             module_phase = false;
             complete = false;
+            journal_owner = None;
         }
         if imported {
             let prior = previous.next().ok_or_else(malformed)?;
@@ -415,12 +802,29 @@ pub(in crate::source_check) fn artifact_export(
                 module,
                 complete: certified,
             } => {
+                categories.complete()?;
                 module_phase = module;
                 complete = certified;
+                journal_owner = None;
                 if !imported && (!module || !certified) {
                     return Err(unsupported(
                         "source parser artifact export without a complete module parser journal",
                     ));
+                }
+            }
+            Row::Category { category, behavior } => {
+                if !module_phase || (!imported && !complete) {
+                    return Err(unsupported(
+                        "a source artifact category outside its checked module journal",
+                    ));
+                }
+                let actual = category_signature(private, &category)?;
+                if imported && category_signature(base, &category)? != actual {
+                    return Err(malformed());
+                }
+                categories.register(category.clone(), behavior, &mut meter)?;
+                if !imported {
+                    result.own.categories.insert(category, behavior);
                 }
             }
             Row::Parser {
@@ -431,15 +835,35 @@ pub(in crate::source_check) fn artifact_export(
                 if !module_phase || !root_is_valid(&declaration) {
                     return Err(malformed());
                 }
+                if journal_owner
+                    .as_ref()
+                    .is_some_and(|owner| owner != &declaration.module)
+                {
+                    return Err(malformed());
+                }
+                journal_owner = Some(declaration.module.clone());
                 if !imported && (!complete || !pure || &declaration.module != module) {
                     return Err(unsupported(
                         "source parser artifact entries outside its complete owned suffix",
                     ));
                 }
                 let dependencies = meter.description(&declaration)?;
+                if let Some(category) = categories.quotation(&declaration)? {
+                    // The journal stores category rows before parser rows.
+                    // Activate each category at its quotation's original
+                    // declaration position, not before earlier source syntax.
+                    if !result.all_meta_names.insert(category.declaration.clone()) {
+                        return Err(unsupported(
+                            "duplicate source parser artifact category owners",
+                        ));
+                    }
+                    if !imported {
+                        result.own_categories.push(category);
+                    }
+                }
                 if !dependencies.is_subset(&result.all_meta_names) {
                     return Err(unsupported(
-                        "a source parser artifact alias without earlier checked meta provenance",
+                        "a source parser artifact dependency without earlier checked meta provenance",
                     ));
                 }
                 let actual = signature(private, &declaration)?;
@@ -449,12 +873,88 @@ pub(in crate::source_check) fn artifact_export(
                 if !result.all_meta_names.insert(declaration.decl.clone()) {
                     return Err(unsupported("duplicate source parser artifact declarations"));
                 }
+                if super::super::macros::registration_key(&declaration) {
+                    if physical_imports.is_some_and(|physical| {
+                        physical.rule_keys().contains_key(&declaration.decl)
+                    }) {
+                        return Err(malformed());
+                    }
+                    parser_owners.insert(declaration.decl.clone(), declaration.module.clone());
+                }
                 if imported {
                     result
                         .imported_descriptions
                         .insert(declaration.decl.clone(), declaration);
                 } else {
                     result.own.declarations.push(Arc::new(declaration));
+                }
+            }
+            Row::Macro(definition) => {
+                let physical_key =
+                    physical_imports.and_then(|physical| physical.rule_keys().get(&definition.key));
+                let key_owner = if let Some(key) = physical_key {
+                    meter.charge(1)?;
+                    if definition.module == definition.key_module
+                        || bind_physical_rule_key(base, &definition.key, key)?
+                            != bind_physical_rule_key(private, &definition.key, key)?
+                    {
+                        return Err(malformed());
+                    }
+                    Some(&key.declaration().module)
+                } else {
+                    parser_owners.get(&definition.key)
+                };
+                if !module_phase
+                    || journal_owner
+                        .as_ref()
+                        .is_some_and(|owner| owner != &definition.module)
+                    || key_owner != Some(&definition.key_module)
+                    || (!imported
+                        && (!complete
+                            || &definition.module != module
+                            || base.contains(&definition.declaration)))
+                {
+                    return Err(unsupported(
+                        "a source macro artifact without its earlier registered parser and fresh owned producer",
+                    ));
+                }
+                journal_owner = Some(definition.module.clone());
+                if !imported && definition.key_module != definition.module {
+                    let key = physical_key
+                        .map(|key| key.declaration().as_ref())
+                        .or_else(|| result.imported_descriptions.get(&definition.key))
+                        .ok_or_else(malformed)?;
+                    if let Some(public) = public {
+                        bind_public_macro_key(key, private, public)?;
+                    }
+                }
+                if imported {
+                    let usage = super::super::macros::validate_imported(
+                        &definition,
+                        base,
+                        meter.macro_limits(),
+                    )?;
+                    meter.macro_usage(usage)?;
+                    let usage = super::super::macros::validate_imported(
+                        &definition,
+                        private,
+                        meter.macro_limits(),
+                    )?;
+                    meter.macro_usage(usage)?;
+                } else {
+                    let usage = super::super::validate_source_macro(
+                        &definition,
+                        private,
+                        public,
+                        meter.macro_limits(),
+                    )?;
+                    meter.macro_usage(usage)?;
+                }
+                if !result.all_meta_names.insert(definition.declaration.clone()) {
+                    return Err(unsupported("duplicate source macro artifact declarations"));
+                }
+                if !imported {
+                    result.own_macros.push(definition);
                 }
             }
             Row::Parser { .. } | Row::Other if imported => {}
@@ -465,9 +965,18 @@ pub(in crate::source_check) fn artifact_export(
             }
         }
     }
+    categories.complete()?;
     // This binds every owned description to the independently checked logical
     // body and public signature, including public visibility of alias targets.
     super::super::export::validate_module_parsers(private, public, &result.own)?;
+    if !result.own_macros.is_empty() {
+        let usage = super::super::macros::validate_contracts(
+            base,
+            private,
+            meter.max_work.saturating_sub(meter.work),
+        )?;
+        meter.charge(usage)?;
+    }
     result.work = meter.work;
     result.bytes = meter.bytes;
     Ok(result)

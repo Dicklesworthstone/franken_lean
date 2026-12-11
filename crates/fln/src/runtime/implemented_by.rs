@@ -18,6 +18,50 @@ const NAME_OPERATIONS: [&str; 4] = [
 ];
 
 impl Preparation<'_> {
+    /// Closed parser data uses the logical Name layout, just as ordinary
+    /// native constructor lowering does. Recognize only an actual Name
+    /// constructor backed by the complete pinned computed-field adapter;
+    /// this is not permission to ignore arbitrary executable replacements.
+    /// Consume this bounded preparation so callers can debit every metadata
+    /// read and model visit before continuing their own analysis.
+    pub(crate) fn checked_logical_name_constructor(
+        mut self,
+        requested: &Name,
+    ) -> Result<(bool, usize, usize), IngressError> {
+        if !NAME_OPERATIONS[..3]
+            .iter()
+            .any(|label| requested == &name(label))
+            || !matches!(self.environment.find(requested), Some(ConstantInfo::Ctor(value))
+                if !value.is_unsafe && value.induct == name("Lean.Name"))
+        {
+            return Ok((false, 0, 0));
+        }
+        let mut bytes = 0usize;
+        for journal in [
+            fln_elab::externs::journal_name(),
+            fln_elab::implemented_by::journal_name(),
+            fln_elab::noncomputable::journal_name(),
+            fln_elab::computed_fields::journal_name(),
+        ] {
+            self.tick()?;
+            if let Some(state) = self.environment.extension(&journal) {
+                for entry in state.entries() {
+                    self.tick()?;
+                    bytes = bytes.saturating_add(entry.payload.len());
+                    if bytes > self.limits.max_literal_bytes {
+                        return Err(IngressError::ResourceLimit {
+                            resource: IngressResource::LiteralBytes,
+                            limit: self.limits.max_literal_bytes,
+                            observed: bytes,
+                        });
+                    }
+                }
+            }
+        }
+        let matched = self.logical_name_implementation(requested)?;
+        Ok((matched, self.visited, bytes))
+    }
+
     /// Inert-value inspection may retain an extern name but must not replace it
     /// with its logical body. Actual execution still needs a complete native
     /// contract; this query grants no implementation or ABI authority.

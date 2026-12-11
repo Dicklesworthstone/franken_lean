@@ -236,6 +236,31 @@ pub(super) struct BranchBinders {
     locals: Vec<LocalDecl>,
     type_: Expr,
     minor: Option<usize>,
+    source_target: Option<Expr>,
+    specializations: Vec<(FVarId, Expr)>,
+}
+
+/// The written branch is typed before the equation compiler relates its fresh
+/// constructor fields to the original inputs. Those equations justify the
+/// eventual recursor term; they do not change the types of names in the source.
+#[derive(Clone)]
+pub(super) struct SourceMatchTyping {
+    saved: LocalContext,
+    target: Expr,
+    major: FVarId,
+    family: Name,
+    parameters: usize,
+    indices: Vec<LocalDecl>,
+    generalized: Vec<LocalDecl>,
+}
+
+#[derive(Clone)]
+pub(super) struct SourceBranchTyping {
+    pub(super) lctx: LocalContext,
+    pub(super) target: Expr,
+    /// Source-only generalized locals first, followed by the checked equation
+    /// compiler's substitutions, in the order in which it performed them.
+    pub(super) replacements: Vec<(FVarId, Expr)>,
 }
 pub(super) enum MatchStep<'a> {
     Branch {
@@ -586,6 +611,237 @@ impl Context {
             );
         }
         Ok(motive)
+    }
+
+    /// Save the ordinary source telescope before constrained case analysis
+    /// introduces and solves its private index equations. Fixed expressions,
+    /// repeated indices, named equations and generated matrix columns retain
+    /// their existing dedicated refinement paths.
+    pub(super) fn source_match_typing(
+        &mut self,
+        parts: MatchParts<'_>,
+        major: &Typed,
+        target: &Expr,
+    ) -> Result<Option<SourceMatchTyping>, NatDefinitionElabError> {
+        if !parts.written
+            || parts.generated
+            || !parts.generalizing
+            || parts.equation.is_some()
+            || parts.conditional.is_some()
+        {
+            return Ok(None);
+        }
+        let ExprNode::FVar { id: major_id } = major.value.node() else {
+            return Ok(None);
+        };
+        let family_type = self.whnf(&major.type_)?;
+        let mut head = &family_type;
+        let mut arguments = Vec::new();
+        while let ExprNode::App { f, a } = head.node() {
+            self.tick()?;
+            arguments.push(a.clone());
+            head = f;
+        }
+        arguments.reverse();
+        let ExprNode::Const { name, .. } = head.node() else {
+            return Ok(None);
+        };
+        let Some(ConstantInfo::Induct(family)) = self.txn.env.find(name).cloned() else {
+            return Ok(None);
+        };
+        if family.num_indices == 0
+            || arguments.len() != family.num_params as usize + family.num_indices as usize
+        {
+            return Ok(None);
+        }
+        let index_values = arguments.split_off(family.num_params as usize);
+        let indices = match self.elimination_index_locals(&index_values) {
+            Ok(indices) => indices,
+            Err(NatDefinitionElabError::Inference(SourceInferenceError::Match(
+                MatchError::UnrefinedIndices,
+            ))) => return Ok(None),
+            Err(problem) => return Err(problem),
+        };
+        let mut dependencies: HashSet<_> = indices.iter().map(|local| local.id.clone()).collect();
+        for parameter in &arguments {
+            if !self
+                .elimination_reads(parameter)?
+                .is_disjoint(&dependencies)
+            {
+                return Ok(None);
+            }
+        }
+        dependencies.insert(major_id.clone());
+        let saved = self.txn.lctx.clone();
+        let mut generalized = Vec::new();
+        for local in saved.decls() {
+            self.tick()?;
+            if local.value.is_none()
+                && local.binder_info != BinderInfo::InstImplicit
+                && local.id != *major_id
+                && !indices.iter().any(|index| index.id == local.id)
+                && !self
+                    .elimination_reads(&local.type_)?
+                    .is_disjoint(&dependencies)
+            {
+                dependencies.insert(local.id.clone());
+                generalized.push(local.clone());
+            }
+        }
+        Ok(Some(SourceMatchTyping {
+            saved,
+            target: target.clone(),
+            major: major_id.clone(),
+            family: name.clone(),
+            parameters: family.num_params as usize,
+            indices,
+            generalized,
+        }))
+    }
+
+    /// Open the source alternative using the constructor's original fresh
+    /// fields. In particular, `v : P a` remains at that type when the branch
+    /// expects `P x`; only an actual pattern binder named `v` shadows it.
+    pub(super) fn source_match_branch_typing(
+        &mut self,
+        source: &SourceMatchTyping,
+        constructor: &Expr,
+        fields: &[LocalDecl],
+        whole: Option<&LocalDecl>,
+    ) -> Result<SourceBranchTyping, NatDefinitionElabError> {
+        let backend = self.txn.lctx.clone();
+        let result = (|| {
+            self.txn.lctx = source.saved.clone();
+            for local in fields {
+                self.tick()?;
+                tactics::eliminate::add_local(&mut self.txn.lctx, local);
+            }
+            let constructor_type = self
+                .known_type(constructor)?
+                .ok_or_else(|| error(MatchError::UnsupportedFamily))?;
+            let indices = self.elimination_result_indices(
+                &constructor_type,
+                &source.family,
+                source.parameters,
+                source.indices.len(),
+            )?;
+            let mut specialization: Vec<_> = source
+                .indices
+                .iter()
+                .zip(indices)
+                .map(|(local, value)| (local.id.clone(), value))
+                .collect();
+            specialization.push((source.major.clone(), constructor.clone()));
+            let mut replacements = Vec::new();
+            for old in &source.generalized {
+                self.tick()?;
+                let type_ = self.specialize_locals(&old.type_, &specialization)?;
+                let id = FVarId(self.fresh_name()?);
+                let name = if fields.iter().any(|field| field.user_name == old.user_name)
+                    || whole.is_some_and(|whole| whole.user_name == old.user_name)
+                {
+                    Name::anonymous()
+                } else {
+                    old.user_name.clone()
+                };
+                self.txn
+                    .lctx
+                    .add_param(id.clone(), name, type_, old.binder_info);
+                specialization.push((old.id.clone(), Expr::fvar(id.clone())));
+                replacements.push((id, Expr::fvar(old.id.clone())));
+            }
+            if let Some(whole) = whole {
+                tactics::eliminate::add_local(&mut self.txn.lctx, whole);
+            }
+            let target = self.specialize_locals(&source.target, &specialization)?;
+            self.prune_generalized_match_locals(&source.generalized, &target)?;
+            Ok(SourceBranchTyping {
+                lctx: self.txn.lctx.clone(),
+                target,
+                replacements,
+            })
+        })();
+        self.txn.lctx = backend;
+        result
+    }
+
+    /// A generalized source local is replaced by the branch's new binder.
+    /// Keep an old identity only when a retained type or let value needs it;
+    /// otherwise tactics and instance search must not recover old evidence
+    /// through a shadowed local that the reference branch no longer contains.
+    fn prune_generalized_match_locals(
+        &mut self,
+        generalized: &[LocalDecl],
+        expected: &Expr,
+    ) -> Result<(), NatDefinitionElabError> {
+        if generalized.is_empty() {
+            return Ok(());
+        }
+        let candidates: HashSet<_> = generalized.iter().map(|local| local.id.clone()).collect();
+        let context = self.txn.lctx.clone();
+        let target_reads = self.elimination_reads(expected)?;
+        let mut reads = Vec::new();
+        for local in context.decls() {
+            let mut dependencies = self.elimination_reads(&local.type_)?;
+            if let Some(value) = &local.value {
+                dependencies.extend(self.elimination_reads(value)?);
+            }
+            reads.push(dependencies);
+        }
+        let mut retained = vec![true; context.len()];
+        for (index, local) in context.decls().iter().enumerate().rev() {
+            self.tick()?;
+            if !candidates.contains(&local.id) || target_reads.contains(&local.id) {
+                continue;
+            }
+            let mut needed = false;
+            for (other, dependencies) in reads.iter().enumerate() {
+                self.tick()?;
+                if other != index && retained[other] && dependencies.contains(&local.id) {
+                    needed = true;
+                    break;
+                }
+            }
+            if !needed {
+                retained[index] = false;
+            }
+        }
+        self.txn.lctx = LocalContext::new();
+        for (local, keep) in context.decls().iter().zip(retained) {
+            if keep {
+                tactics::eliminate::add_local(&mut self.txn.lctx, local);
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate under the source snapshot, then translate the term through the
+    /// equation compiler's recorded transformations. The closed proof stays
+    /// outside those substitutions, so lowering cannot repair a bad annotation
+    /// or a use of an original local at a constructor's dependent type.
+    pub(super) fn finish_source_match_branch(
+        &mut self,
+        source: SourceBranchTyping,
+        term: Typed,
+    ) -> Result<Typed, NatDefinitionElabError> {
+        self.txn.lctx = source.lctx;
+        self.resolve_instances(false)?;
+        self.flush(false)?;
+        self.ensure_tactic_term_type(&term.type_, &source.target)?;
+        let (captured, obligation) =
+            self.source_branch_typing_obligation(&term.value, &source.target)?;
+        let value = self.specialize_locals(&captured.value, &source.replacements)?;
+        let type_ = self.specialize_locals(&captured.type_, &source.replacements)?;
+        Ok(Typed {
+            value: Expr::let_e(
+                Name::anonymous(),
+                obligation.type_,
+                obligation.value,
+                value,
+                false,
+            ),
+            type_,
+        })
     }
 
     /// The pin waits for an unavailable discriminant type before elaborating
@@ -1729,6 +1985,8 @@ impl Context {
                     locals,
                     type_: state.target.clone(),
                     minor: None,
+                    source_target: None,
+                    specializations: Vec::new(),
                 },
             });
         }
@@ -1910,13 +2168,14 @@ impl Context {
             // hypotheses from ordinary proof and instance search.
             self.register_matrix_hypotheses(&mut locals, &hypotheses)?;
         }
-        if state.recursive {
+        let mut specializations = if state.recursive {
             let constructor_type = self
                 .known_type(&constructor)?
                 .ok_or_else(|| error(MatchError::UnsupportedFamily))?;
-            self.recursive_index_aliases(&mut locals, &constructor_type)?;
-            self.recursive_major_alias(&mut locals, &constructor, &constructor_type)?;
-        }
+            self.recursive_branch_specializations(&mut locals, &constructor, &constructor_type)?
+        } else {
+            Vec::new()
+        };
         if let Some(whole) = branch.whole {
             let id = FVarId(self.fresh_name()?);
             let type_ = self
@@ -1965,7 +2224,7 @@ impl Context {
             target = self.substitute(body, &Expr::fvar(id))?;
         }
         if state.recursive {
-            target = self.recursive_parameters(&mut locals, target)?;
+            target = self.recursive_parameters(&mut locals, &mut specializations, target)?;
         }
         // Expose the instantiated motive, but preserve the branch's named
         // result type. Eagerly unfolding State/Reader here loses the monad
@@ -1984,70 +2243,20 @@ impl Context {
         if !state.generalized.is_empty()
             && !self.hide_well_founded_match_locals(&state.generalized)?
         {
-            let candidates: HashSet<_> = state
-                .generalized
-                .iter()
-                .map(|local| local.id.clone())
-                .collect();
-            let context = self.txn.lctx.clone();
-            let target_reads = self.elimination_reads(&expected)?;
-            let mut reads = Vec::new();
-            for local in context.decls() {
-                let mut dependencies = self.elimination_reads(&local.type_)?;
-                if let Some(value) = &local.value {
-                    dependencies.extend(self.elimination_reads(value)?);
-                }
-                reads.push(dependencies);
-            }
-            let mut retained = vec![true; context.len()];
-            for (index, local) in context.decls().iter().enumerate().rev() {
-                self.tick()?;
-                if !candidates.contains(&local.id) || target_reads.contains(&local.id) {
-                    continue;
-                }
-                let mut needed = false;
-                for (other, dependencies) in reads.iter().enumerate() {
-                    self.tick()?;
-                    if other != index && retained[other] && dependencies.contains(&local.id) {
-                        needed = true;
-                        break;
-                    }
-                }
-                if !needed {
-                    retained[index] = false;
-                }
-            }
-            self.txn.lctx = LocalContext::new();
-            for (local, keep) in context.decls().iter().zip(retained) {
-                if keep {
-                    if let Some(value) = &local.value {
-                        self.txn.lctx.add_let(
-                            local.id.clone(),
-                            local.user_name.clone(),
-                            local.type_.clone(),
-                            value.clone(),
-                        );
-                    } else {
-                        self.txn.lctx.add_param(
-                            local.id.clone(),
-                            local.user_name.clone(),
-                            local.type_.clone(),
-                            local.binder_info,
-                        );
-                    }
-                }
-            }
+            self.prune_generalized_match_locals(&state.generalized, &expected)?;
         }
         self.bind_record_matrix_projections(&mut locals)?;
         Ok(MatchStep::Branch {
             syntax: branch.syntax,
-            expected,
+            expected: expected.clone(),
             binders: BranchBinders {
                 unrefined,
                 hypotheses,
                 locals,
                 type_: minor_type.clone(),
                 minor: Some(branch.minor),
+                source_target: (state.recursive && !state.indices.is_empty()).then_some(expected),
+                specializations,
             },
         })
     }
@@ -2060,11 +2269,29 @@ impl Context {
     ) -> Result<(), NatDefinitionElabError> {
         self.resolve_instances(false)?;
         self.flush(false)?;
-        let mut value = self.instantiate(&branch.value)?;
+        let (mut value, obligation) = if let Some(expected) = &binders.source_target {
+            let (captured, obligation) =
+                self.source_branch_typing_obligation(&branch.value, expected)?;
+            (captured.value, Some(obligation))
+        } else {
+            (self.instantiate(&branch.value)?, None)
+        };
         if state.recursive {
+            if binders.source_target.is_some() {
+                value = self.specialize_locals(&value, &binders.specializations)?;
+            }
             value = self.lower_recursive_calls(&value, &binders.hypotheses)?;
         } else {
             value = self.lower_deferred_matrix_calls(&value)?;
+        }
+        if let Some(obligation) = obligation {
+            value = Expr::let_e(
+                Name::anonymous(),
+                obligation.type_,
+                obligation.value,
+                value,
+                false,
+            );
         }
         for local in binders.locals.into_iter().rev() {
             self.tick()?;

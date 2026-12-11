@@ -3,9 +3,23 @@
 
 use fln::source_check::modules::{SourceModuleCheck, SourceModuleCheckLimits};
 use fln::{
-    Budget, Engine, EngineAdmissionLimits, EngineExecutionLimits, KVMap, Name, SourceCheckLimits,
-    SourceModuleInput,
+    Budget, ClosedVmValue, Engine, EngineAdmissionLimits, EngineExecutionLimits,
+    EvaluationPresentation, KVMap, Name, OLEAN_PIN_COMMIT, OleanCheckLimits, OleanModuleInput,
+    OleanWalkBudget, OleanWriteBudget, Outcome, SourceCheckLimits, SourceModuleInput,
+    closed_vm_value, decode_ir_artifact, imported_ir, imported_macros, imported_parsers,
+    source_check,
 };
+
+// Exercise the same physical acceptance suite through the public ordinary
+// library, independently of the monolithic private library-test binary.
+#[path = "../src/source_check/modules/artifacts/parsers/macro_source_tests.rs"]
+mod compiled_artifacts;
+
+fn macro_fixture_partition() -> imported_ir::VerifiedPartition {
+    panic!(
+        "physical macro integration requires FLN_REFERENCE_PARTITION alongside FLN_REFERENCE_LIB"
+    )
+}
 
 fn name(text: &str) -> Name {
     Name::from_components(text.split('.'))

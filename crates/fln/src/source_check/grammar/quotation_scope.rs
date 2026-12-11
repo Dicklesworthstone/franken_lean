@@ -690,7 +690,10 @@ pub(super) fn preresolve(
             }
             Task::Visit(
                 ident @ Syntax::Ident {
-                    info, raw_val, val, ..
+                    info,
+                    raw_val,
+                    val,
+                    preresolved,
                 },
             ) => {
                 if val.is_anonymous()
@@ -751,9 +754,35 @@ pub(super) fn preresolve(
                         });
                     }
                     Resolution::Unchecked => built.push(ident.clone()),
-                    Resolution::SectionVariable => {
-                        return Err(EngineExecutionError::NotImplemented {
-                            feature: "quotation capture of a section variable",
+                    Resolution::SectionVariable {
+                        identity,
+                        fields,
+                        globals,
+                        precheck_allowed,
+                    } => {
+                        if rule.prechecked && !precheck_allowed && preresolved.is_empty() {
+                            return Err(EngineExecutionError::ScopeTransition {
+                                message: format!(
+                                    "unknown identifier '{}' at quotation precheck",
+                                    val.to_display_string()
+                                ),
+                            });
+                        }
+                        let mut captured: Vec<_> = globals
+                            .into_iter()
+                            .rev()
+                            .map(|(name, fields)| Preresolved::Decl { name, fields })
+                            .collect();
+                        captured.push(Preresolved::Decl {
+                            name: identity,
+                            fields,
+                        });
+                        captured.extend(preresolved.iter().cloned());
+                        built.push(Syntax::Ident {
+                            info: *info,
+                            raw_val: raw_val.clone(),
+                            val: val.clone(),
+                            preresolved: captured,
                         });
                     }
                     Resolution::Nothing if !rule.prechecked => built.push(ident.clone()),
@@ -884,20 +913,46 @@ mod tests {
     }
 
     #[test]
-    fn a_quotation_binder_shadows_a_section_variable_but_a_free_capture_refuses() {
+    fn a_quotation_binder_shadows_a_section_variable_but_free_names_capture_it() {
+        let identity = fln_syntax::hygiene::add_macro_scope(
+            &Name::from_components(["CaptureModule"]),
+            &Name::from_components(["x"]),
+            17,
+        )
+        .unwrap();
         let resolve = |name: &Name| {
             if *name == Name::from_components(["x"]) {
-                Resolution::SectionVariable
+                Resolution::SectionVariable {
+                    identity: identity.clone(),
+                    fields: Vec::new(),
+                    globals: vec![(Name::from_components(["x"]), Vec::new())],
+                    precheck_allowed: true,
+                }
             } else {
                 global(name)
             }
         };
-        assert!(matches!(
-            preresolve(&rule("notation \"captured\" => x"), &resolve),
-            Err(EngineExecutionError::NotImplemented {
-                feature: "quotation capture of a section variable"
-            })
-        ));
+        let captured = preresolve(&rule("notation \"captured\" => x"), &resolve).unwrap();
+        let Syntax::Ident {
+            val, preresolved, ..
+        } = &captured
+        else {
+            panic!("the capture retains its identifier syntax");
+        };
+        assert_eq!(val, &Name::from_components(["x"]));
+        assert_eq!(
+            preresolved.as_slice(),
+            &[
+                Preresolved::Decl {
+                    name: Name::from_components(["x"]),
+                    fields: Vec::new(),
+                },
+                Preresolved::Decl {
+                    name: identity.clone(),
+                    fields: Vec::new(),
+                },
+            ]
+        );
         assert!(preresolve(&rule("notation \"bound\" => fun x : Nat => x"), &resolve).is_ok());
         assert_eq!(
             names(
@@ -908,6 +963,41 @@ mod tests {
                 .unwrap()
             ),
             ["x", "_root_.Declared.Nat", "x.succ"]
+        );
+    }
+
+    #[test]
+    fn section_only_captures_obey_quotation_precheck_and_preserve_field_metadata() {
+        let identity = Name::from_components(["sectionIdentity"]);
+        let resolve = |_: &Name| Resolution::SectionVariable {
+            identity: identity.clone(),
+            fields: vec!["inner".to_owned(), "value".to_owned()],
+            globals: Vec::new(),
+            precheck_allowed: false,
+        };
+        let mut template = rule("notation \"capturedField\" => box.inner.value");
+        assert!(matches!(
+            preresolve(&template, &resolve),
+            Err(EngineExecutionError::ScopeTransition { message })
+                if message.contains("quotation precheck")
+        ));
+        // Single-backtick macro quotations do not perform notation's eager
+        // precheck, but they carry exactly the same lexical capture metadata.
+        template.prechecked = false;
+        let checked = preresolve(&template, &resolve).unwrap();
+        let Syntax::Ident {
+            val, preresolved, ..
+        } = &checked
+        else {
+            panic!("the field capture retains its identifier syntax");
+        };
+        assert_eq!(val, &Name::from_components(["box", "inner", "value"]));
+        assert_eq!(
+            preresolved.as_slice(),
+            &[Preresolved::Decl {
+                name: identity,
+                fields: vec!["inner".to_owned(), "value".to_owned()],
+            }]
         );
     }
 

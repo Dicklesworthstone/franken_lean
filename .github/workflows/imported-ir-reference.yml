@@ -9,9 +9,16 @@ on:
       - 'crates/fln/src/imported_ir/**'
       - 'crates/fln/src/imported_macros.rs'
       - 'crates/fln/src/imported_macros/**'
+      - 'crates/fln/src/ir.rs'
+      - 'crates/fln/src/ir/source_macros/**'
+      - 'crates/fln/src/ir/source_macros.rs'
+      - 'crates/fln-olean/src/write/**'
+      - 'crates/fln-olean/examples/source_macro_contracts.rs'
       - 'crates/fln/src/lib.rs'
       - 'crates/fln/src/source_check.rs'
       - 'crates/fln/src/source_check/**'
+      - 'crates/fln/src/source_records.rs'
+      - 'crates/fln/src/source_evaluation.rs'
       - 'crates/fln-cli/src/lib.rs'
       - 'crates/fln-cli/src/source_check.rs'
       - 'crates/fln-cli/src/source_check/**'
@@ -19,6 +26,7 @@ on:
       - 'crates/fln/tests/source_imported_macros.rs'
       - 'crates/fln/tests/source_imported_atomic_macros.rs'
       - 'crates/fln/tests/source_imported_syntax_methods.rs'
+      - 'crates/fln/tests/source_delta_deriving*.rs'
       - 'crates/fln/tests/source_grind.rs'
       - 'crates/fln/tests/source_grind/**'
       - 'crates/fln/src/source_records/equation_theorems.rs'
@@ -94,6 +102,59 @@ jobs:
           test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
           printf 'FLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\n' \
             "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+      - name: Verify native slice equality and erased proof closures
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p fln --lib native_signature::tests::string_memcmp:: \
+            -- --nocapture --test-threads=1 --skip live_pinned_slice_equality_and_partial_memcmp_match_reference \
+            2>&1 | tee target/imported-ir-reference/string-memcmp.log
+          cargo test --locked -p fln --lib native_signature::tests::string_proofs:: \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/string-proofs.log
+          cargo test --locked -p fln --lib native_signature::tests::string_views:: \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/string-views.log
+          scripts/extract/census_materialize.sh
+          cargo test --locked -p fln --lib live_pinned_slice_equality_and_partial_memcmp_match_reference \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/string-slice-reference.log
+      - name: Verify alias deriving and reference replay
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p fln \
+            --test source_delta_deriving \
+            --test source_delta_deriving_visibility \
+            --test source_delta_deriving_multiparam \
+            --test source_delta_deriving_reference \
+            --test source_delta_deriving_applications \
+            --test source_delta_deriving_applications_reference \
+            --test source_deriving_standalone --no-fail-fast \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/delta-deriving.log
+      - name: Verify native source macro publication and physical execution
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked -p fln-olean --example source_macro_contracts -- --check \
+            2>&1 | tee target/imported-ir-reference/source-macro-model.log
+          cargo run --locked -p fln-olean --example source_macro_contracts -- --check-coercions \
+            2>&1 | tee target/imported-ir-reference/source-macro-coercion-model.log
+          cargo test --locked -p fln-olean --lib write::source::macros \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/source-macro-journal.log
+          cargo test --locked -p fln --lib ir::source_macros:: \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/source-macro-ir.log
+          cargo test --locked -p fln --lib source_check::grammar::macros:: \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/source-macro-contracts.log
+          cargo test --locked -p fln --lib parsers::macro_source_tests:: \
+            -- --nocapture --test-threads=1 \
+            2>&1 | tee target/imported-ir-reference/source-macro-artifacts.log
       - name: Check native Thunk linkage against real pinned IR
         shell: bash
         run: |

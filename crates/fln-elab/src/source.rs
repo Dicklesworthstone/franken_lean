@@ -965,6 +965,11 @@ struct Context {
     unfold_tactic: bool,
     // Per-invocation simp settings, restored after nested simplifier and discharger calls.
     simp_unfold_partial_app: bool,
+    // The simplifier's reduction policy also constrains its definitional matching.
+    // Ordinary elaboration keeps its existing reduction settings outside this scope.
+    simp_reductions: Option<reduce::SimpReductionConfig>,
+    // Activated only by simplifier reduction queries, never by rule elaboration.
+    simp_active_reductions: Option<reduce::SimpReductionConfig>,
     // The ambient transparency `with_reducible`, `with_reducible_and_instances` and
     // `with_unfolding_none` set for the tactics they run (`withReducible` &c., vendored
     // src/Lean/Elab/Tactic/BuiltinTactic.lean). `None` is the elaborator's own default.
@@ -1156,6 +1161,8 @@ impl Context {
             declaration_is_noncomputable: false,
             unfold_tactic: false,
             simp_unfold_partial_app: false,
+            simp_reductions: None,
+            simp_active_reductions: None,
             tactic_transparency: None,
             enclosing_recursions: Vec::new(),
             postponed_eliminators: Vec::new(),
@@ -1563,6 +1570,9 @@ impl Context {
                 && !scope::is_root_qualified(name)
                 && let Some(term) = self.hygienic_record_field(name, expected, syntax)?
             {
+                return Ok(term);
+            }
+            if preresolved && let Some(term) = self.captured_section_reference(syntax, expected)? {
                 return Ok(term);
             }
             let (resolved, explicit_target) = if column.is_some() && !preresolved {
@@ -1988,6 +1998,9 @@ impl Context {
             // `Rewrite.Config`: reducible transparency, offset constraints on.
             budget.transparency = UnificationTransparency::Abbreviations;
             budget.offset_constraints = true;
+            if let Some(config) = self.simp_reductions {
+                config.configure(&mut budget);
+            }
         } else if !allow_delta {
             // A selection query (an instance candidate against its goal, including
             // `elabNumLit`'s `OfNat α n` goal from `Lean/Elab/BuiltinTerm.lean:229-248`)
@@ -2000,9 +2013,28 @@ impl Context {
         } else {
             budget = self.ambient_budget(UnificationTransparency::Abbreviations);
         }
+        // Source annotations are erased at the pin. Keep them as kernel typing
+        // obligations, but do not mistake their synthetic lets for user lets
+        // when a simplification match has disabled zeta reduction.
+        let stripped = if rewrite && self.simp_reductions.is_some() {
+            let mut stripped = Vec::with_capacity(pairs.len());
+            for (left, right) in pairs {
+                stripped.push((
+                    self.without_source_ascriptions(left)?,
+                    self.without_source_ascriptions(right)?,
+                ));
+            }
+            Some(stripped)
+        } else {
+            None
+        };
+        let pairs = stripped.as_deref().unwrap_or(pairs);
         let first = budget.transparency;
         let mut result = self.unify_pending(pairs, budget)?;
-        let retry = self.ambient_budget(UnificationTransparency::Default);
+        let mut retry = self.ambient_budget(UnificationTransparency::Default);
+        if rewrite && let Some(config) = self.simp_reductions {
+            config.configure(&mut retry);
+        }
         if allow_delta && retry.transparency != first && retries_with_delta(&result) {
             result = self.unify_pending(pairs, retry)?;
         }
@@ -2834,8 +2866,9 @@ impl Context {
             ProofGeneralize(
                 tactics::ProofState<'a>,
                 tactics::ProofGoal,
-                Name,
-                Option<Name>,
+                Vec<(Name, Option<Name>)>,
+                Vec<FVarId>,
+                usize,
             ),
             ProofBindingType(
                 tactics::ProofState<'a>,
@@ -2856,7 +2889,11 @@ impl Context {
                 Option<usize>,
                 Option<usize>,
             ),
-            MatchTerm(tactics::ProofState<'a>, tactics::ProofGoal),
+            MatchTerm(
+                tactics::ProofState<'a>,
+                tactics::ProofGoal,
+                Option<matching::SourceBranchTyping>,
+            ),
             RefineTerm(tactics::ProofState<'a>, tactics::ProofGoal, usize),
         }
         let mut values: Vec<Typed> = Vec::new();
@@ -4809,6 +4846,19 @@ impl Context {
                                         self.accept_record_field(&mut state, &target, value)?;
                                         tasks.push(Task::RecordNext(state));
                                     }
+                                    record_terms::RecordStep::Nested {
+                                        parts,
+                                        domain,
+                                        sources,
+                                        target,
+                                    } => {
+                                        tasks.push(Task::RecordField(state, target));
+                                        tasks.push(Task::RecordPrepare(
+                                            parts,
+                                            Some(domain),
+                                            sources,
+                                        ));
+                                    }
                                     record_terms::RecordStep::Complete(term) => {
                                         if state.empty_braces()
                                             && self.empty_braces_ambiguous(&term.type_)?
@@ -4981,13 +5031,24 @@ impl Context {
                                 }
                                 tactics::ProofAction::Generalize {
                                     goal,
-                                    name,
-                                    equality,
-                                    expression,
+                                    arguments,
+                                    hypotheses,
                                 } => {
                                     self.txn.lctx = goal.lctx.clone();
-                                    tasks.push(Task::ProofGeneralize(proof, goal, name, equality));
-                                    tasks.push(Task::Visit(expression, None, true));
+                                    let names = arguments
+                                        .iter()
+                                        .map(|(name, eq, _)| (name.clone(), eq.clone()))
+                                        .collect();
+                                    tasks.push(Task::ProofGeneralize(
+                                        proof,
+                                        goal,
+                                        names,
+                                        hypotheses,
+                                        values.len(),
+                                    ));
+                                    for (_, _, expression) in arguments.into_iter().rev() {
+                                        tasks.push(Task::Visit(expression, None, true));
+                                    }
                                 }
                                 tactics::ProofAction::Rewrite {
                                     goal,
@@ -5020,9 +5081,20 @@ impl Context {
                                         tasks.push(Task::Visit(rule.syntax, None, true));
                                     }
                                 }
-                                tactics::ProofAction::MatchTerm { syntax, goal } => {
-                                    self.txn.lctx = goal.lctx.clone();
-                                    let mut expected = self.instantiate(&goal.target)?;
+                                tactics::ProofAction::MatchTerm {
+                                    syntax,
+                                    goal,
+                                    source,
+                                } => {
+                                    self.txn.lctx = source.as_ref().map_or_else(
+                                        || goal.lctx.clone(),
+                                        |source| source.lctx.clone(),
+                                    );
+                                    let mut expected = self.instantiate(
+                                        source
+                                            .as_ref()
+                                            .map_or(&goal.target, |source| &source.target),
+                                    )?;
                                     let mut head = &expected;
                                     while let ExprNode::App { f, .. } = head.node() {
                                         self.tick()?;
@@ -5043,7 +5115,7 @@ impl Context {
                                         expected = proxy;
                                     }
                                     let check = self.begin_application_typing(syntax, &expected)?;
-                                    tasks.push(Task::MatchTerm(proof, goal));
+                                    tasks.push(Task::MatchTerm(proof, goal, source));
                                     if let Some(check) = check {
                                         tasks.push(Task::ApplicationTyping(syntax, check));
                                     }
@@ -5121,9 +5193,19 @@ impl Context {
                                 self.split_decision_goal(&mut proof, goal, name, proposition)?;
                                 tasks.push(Task::Proof(proof));
                             }
-                            Task::ProofGeneralize(mut proof, goal, name, equality) => {
-                                let term = values.pop().expect("generalized expression visit");
-                                self.generalize_proof_term(&mut proof, goal, name, equality, term)?;
+                            Task::ProofGeneralize(mut proof, goal, names, hypotheses, start) => {
+                                let terms = values.split_off(start);
+                                assert_eq!(
+                                    names.len(),
+                                    terms.len(),
+                                    "generalized expression visits"
+                                );
+                                let targets = names
+                                    .into_iter()
+                                    .zip(terms)
+                                    .map(|((name, eq), term)| (name, eq, term))
+                                    .collect();
+                                self.generalize_proof_terms(&mut proof, goal, targets, hypotheses)?;
                                 tasks.push(Task::Proof(proof));
                             }
                             Task::ProofBindingType(proof, goal, binding, value) => {
@@ -5163,8 +5245,14 @@ impl Context {
                                 self.finish_refinement(&mut proof, goal, term, depth)?;
                                 tasks.push(Task::Proof(proof));
                             }
-                            Task::MatchTerm(proof, goal) => {
+                            Task::MatchTerm(proof, goal, source) => {
                                 let term = values.pop().expect("match branch term visit");
+                                let term = match source {
+                                    Some(source) => {
+                                        self.finish_source_match_branch(source, term)?
+                                    }
+                                    None => term,
+                                };
                                 self.txn.lctx = goal.lctx.clone();
                                 self.resolve_instances(false)?;
                                 self.flush(false)?;
@@ -8863,12 +8951,12 @@ fn definition_elaboration(
     let equations = definition[3].kind() == Some(&parser_kind(&["Command", "declValEqns"]));
     let struct_instance;
     let empty_suffix;
-    let empty_where;
     // `whereStructInst` is any declaration's value (`declVal`, `Lean/Parser/Command.lean`).
     let (body, termination, where_clause) =
         // ubs:ignore[rust.security.constant-time-compare] Public parser-node kinds carry no secret.
         if definition[3].kind() == Some(&parser_kind(&["Command", "whereStructInst"])) {
-            struct_instance = where_struct_instance(&definition[3])?;
+            let where_clause;
+            (struct_instance, where_clause) = where_struct_instance(&definition[3])?;
             empty_suffix = Syntax::node(
                 parser_kind(&["Termination", "suffix"]),
                 vec![
@@ -8876,8 +8964,7 @@ fn definition_elaboration(
                     Syntax::node(Name::from_components(["null"]), Vec::new()),
                 ],
             );
-            empty_where = Syntax::node(Name::from_components(["null"]), Vec::new());
-            (&struct_instance, &empty_suffix, &empty_where)
+            (&struct_instance, &empty_suffix, where_clause)
         } else if equations {
             let parts = expect_node(
                 &definition[3],
@@ -8930,18 +9017,6 @@ fn definition_elaboration(
             expected: "no termination_by or decreasing_by on partial def",
         });
     }
-    // `where` declarations scope over the body as `let rec` declarations, the pin's
-    // `expandWhereDecls`; each is its own group here, so a later one may call an
-    // earlier one.
-    let with_where;
-    let body = match expect_null_args(where_clause, "where clause")? {
-        [] => body,
-        [where_decls] if !equations => {
-            with_where = where_body(where_decls, body)?;
-            &with_where
-        }
-        _ => return Err(failure(SourceInferenceError::Scope)),
-    };
     if !is_theorem && !is_instance && !is_abbrev && !is_opaque {
         expect_empty_null(&definition[4], "absent definition clauses")?;
     }
@@ -8963,6 +9038,18 @@ fn definition_elaboration(
         &generated
     } else {
         body
+    };
+    // `where` declarations scope over the body as `let rec` declarations, the pin's
+    // `expandWhereDecls`; each is its own group here, so a later one may call an
+    // earlier one.
+    let with_where;
+    let body = match expect_null_args(where_clause, "where clause")? {
+        [] => body,
+        [where_decls] => {
+            with_where = where_body(where_decls, body)?;
+            &with_where
+        }
+        _ => return Err(failure(SourceInferenceError::Scope)),
     };
     context.watch_equation_patterns(body);
     // The pin cleans the ambient section locals as well as the freshly opened
@@ -10320,7 +10407,7 @@ fn field_equations_as_lambda(field: &Syntax) -> Syntax {
     )
 }
 
-fn where_struct_instance(syntax: &Syntax) -> Result<Syntax, NatDefinitionElabError> {
+fn where_struct_instance(syntax: &Syntax) -> Result<(Syntax, &Syntax), NatDefinitionElabError> {
     let parts = expect_node(
         syntax,
         &parser_kind(&["Command", "whereStructInst"]),
@@ -10328,7 +10415,6 @@ fn where_struct_instance(syntax: &Syntax) -> Result<Syntax, NatDefinitionElabErr
         "instance where block",
     )?;
     expect_atom(&parts[0], "where", "instance where keyword")?;
-    expect_empty_null(&parts[2], "instance deriving clause")?;
     let fields = expect_node(
         &parts[1],
         &parser_kind(&["Term", "structInstFields"]),
@@ -10353,19 +10439,22 @@ fn where_struct_instance(syntax: &Syntax) -> Result<Syntax, NatDefinitionElabErr
         )?;
         rows.push(field_equations_as_lambda(item));
     }
-    Ok(Syntax::node(
-        parser_kind(&["Term", "structInst"]),
-        vec![
-            atom("{"),
-            null(Vec::new()),
-            Syntax::node(parser_kind(&["Term", "structInstFields"]), vec![null(rows)]),
-            Syntax::node(
-                parser_kind(&["Term", "optEllipsis"]),
-                vec![null(Vec::new())],
-            ),
-            null(Vec::new()),
-            atom("}"),
-        ],
+    Ok((
+        Syntax::node(
+            parser_kind(&["Term", "structInst"]),
+            vec![
+                atom("{"),
+                null(Vec::new()),
+                Syntax::node(parser_kind(&["Term", "structInstFields"]), vec![null(rows)]),
+                Syntax::node(
+                    parser_kind(&["Term", "optEllipsis"]),
+                    vec![null(Vec::new())],
+                ),
+                null(Vec::new()),
+                atom("}"),
+            ],
+        ),
+        &parts[2],
     ))
 }
 

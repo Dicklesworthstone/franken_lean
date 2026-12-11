@@ -2,7 +2,7 @@
 //!
 //! The pinned Quotation.getHeadInfo binds a sole suffix splice unconditionally
 //! as an Option, TSyntaxArray or TSepArray. In particular, the annotation on
-//! `$xs:num,*` is NOT a per-element pattern test. Keep the original null node
+//! `$xs:num,*` is NOT a per-element pattern test. Keep the original child array
 //! (including separator source information) as the captured sequence.
 use super::*;
 
@@ -13,22 +13,48 @@ pub(in crate::extensions) const DUPLICATE_ITERATION_CAPTURE: &str =
     "a repeated capture in one bracketed template iteration";
 
 #[derive(Clone, Copy)]
-pub(super) struct Iteration<'a> {
-    pub(super) body: &'a Syntax,
-    pub(super) suffix_node: &'a Syntax,
+pub(in crate::extensions) struct Iteration<'a> {
+    pub(in crate::extensions) body: &'a Syntax,
+    pub(super) suffix_syntax: &'a Syntax,
     pub(super) kind: &'a Name,
     pub(super) suffix: &'a str,
 }
 
-pub(super) fn iteration(syntax: &Syntax) -> Result<Option<Iteration<'_>>, &'static str> {
+/// Descriptor parsing retains the pin's dollar/bracket framing; native
+/// templates use the compact body/suffix pair. An escaped scope belongs to
+/// a later quotation stage and must never execute as a current iteration.
+fn scope_parts(args: &[Syntax]) -> Result<(&Syntax, &Syntax), &'static str> {
+    match args {
+        [body, suffix @ Syntax::Atom { .. }] => Ok((body, suffix)),
+        [
+            Syntax::Atom { val: dollar, .. },
+            escapes,
+            Syntax::Atom { val: open, .. },
+            body,
+            Syntax::Atom { val: close, .. },
+            suffix @ Syntax::Atom { .. },
+        ] if dollar == "$" && open == "[" && close == "]" => {
+            if !null_args(escapes).is_some_and(<[Syntax]>::is_empty) {
+                return Err("an escaped bracketed repetition splice");
+            }
+            Ok((body, suffix))
+        }
+        _ => Err("a malformed bracketed repetition splice"),
+    }
+}
+
+pub(in crate::extensions) fn iteration(
+    syntax: &Syntax,
+) -> Result<Option<Iteration<'_>>, &'static str> {
     let Syntax::Node { kind, args, .. } = syntax else {
         return Ok(None);
     };
     if kind.leaf_view() != LeafView::Str("antiquot_scope") {
         return Ok(None);
     }
-    let [body, Syntax::Atom { val: suffix, .. }] = args.as_slice() else {
-        return Err("a malformed bracketed repetition splice");
+    let (body, suffix_syntax) = scope_parts(args)?;
+    let Syntax::Atom { val: suffix, .. } = suffix_syntax else {
+        unreachable!("scope_parts requires a suffix atom")
     };
     let parent = kind.parent();
     let valid = if parent == Name::from_components(["sepBy"]) {
@@ -45,7 +71,7 @@ pub(super) fn iteration(syntax: &Syntax) -> Result<Option<Iteration<'_>>, &'stat
     }
     Ok(Some(Iteration {
         body,
-        suffix_node: syntax,
+        suffix_syntax,
         kind,
         suffix,
     }))
@@ -82,8 +108,9 @@ pub(super) fn suffix(suffix_node: &Syntax) -> Result<Option<Sequence<'_>>, &'sta
             (capture, suffix.as_str(), false)
         }
         LeafView::Str("antiquot_scope") => {
-            let [body, Syntax::Atom { val: suffix, .. }] = args.as_slice() else {
-                return Err("a malformed bracketed repetition splice");
+            let (body, suffix_syntax) = scope_parts(args)?;
+            let Syntax::Atom { val: suffix, .. } = suffix_syntax else {
+                unreachable!("scope_parts requires a suffix atom")
             };
             let Some([capture]) = null_args(body) else {
                 return Ok(None);
@@ -144,15 +171,10 @@ impl Iteration<'_> {
         if self.is_optional() && items.len() > 1 {
             return Err("a bracketed optional binding with more than one element");
         }
-        if let Some(separator) = self.separator() {
-            if items
-                .iter()
-                .skip(1)
-                .step_by(2)
-                .any(|item| !matches!(item, Syntax::Atom { val, .. } if val == separator))
-            {
-                return Err("a bracketed repetition binding with incompatible separators");
-            }
+        if self.separator().is_some() {
+            // quoteSyntax maps TSepArray.getElems, which selects the even
+            // positions without testing the original separator spelling.
+            // The output quotation constructs its own separator atoms.
             Ok(items.iter().step_by(2).collect())
         } else {
             Ok(items.iter().collect())
@@ -273,55 +295,71 @@ pub(super) fn resolve<'a>(
         return Err("a capture path past the depth budget");
     }
     templates::charge(visited)?;
-    let (first, rest) = path.split_first().ok_or("an empty capture path")?;
-    let mut value = args.get(*first).ok_or("a capture without its operand")?;
-    let mut pattern = match pattern {
-        Some(p) => Some(
-            node_args(p)
-                .and_then(|p| p.get(*first))
-                .ok_or("a capture outside its pattern")?,
-        ),
-        None => None,
-    };
-    for index in rest {
-        templates::charge(visited)?;
-        let value_args = node_args(value).ok_or("a capture through a syntax leaf")?;
-        let mut actual = *index;
-        if let Some(p) = pattern {
-            // Scanning the same pattern for several suffix captures is real
-            // work too. Charge it before allocating a projected capture.
-            for _ in node_args(p).unwrap_or(&[]) {
-                templates::charge(visited)?;
-            }
-            if let Some(slice) = slice(p)? {
-                let range = slice
-                    .range(value_args.len())
-                    .ok_or("a capture without fixed ends")?;
-                if *index == slice.prefix.len() {
-                    return Err("a capture path into a repetition marker");
-                }
-                if *index > slice.prefix.len() {
-                    let offset = *index - slice.prefix.len() - 1;
-                    if offset >= slice.fixed_suffix.len() {
-                        return Err("a capture beyond its pattern suffix");
-                    }
-                    actual = range.end + offset;
-                }
-            }
-        }
-        value = value_args
-            .get(actual)
-            .ok_or("a capture without its matched child")?;
-        pattern = match pattern {
-            Some(p) => Some(
-                node_args(p)
-                    .and_then(|p| p.get(*index))
-                    .ok_or("a capture outside its pattern")?,
-            ),
-            None => None,
-        };
+    if path.is_empty() {
+        return Err("an empty capture path");
     }
-    project_metered(pattern, value, visited)
+    let mut pattern = pattern;
+    let mut value = None;
+    let mut value_args = args;
+    for (depth, index) in path.iter().enumerate() {
+        templates::charge(visited)?;
+        if depth != 0 {
+            value_args = value.and_then(node_args).unwrap_or(&[]);
+        }
+        let mut actual = *index;
+        let parent_pattern = pattern;
+        if let Some(p) = pattern {
+            let pattern_args = node_args(p).ok_or("a capture outside its pattern")?;
+            if depth != 0 {
+                // Scanning the same pattern for several suffix captures is
+                // real work too. Keep all scans in the expansion's budget.
+                for _ in pattern_args {
+                    templates::charge(visited)?;
+                }
+                if let Some(slice) = slice(p)? {
+                    let range = slice
+                        .range(value_args.len())
+                        .ok_or("a capture without fixed ends")?;
+                    if *index == slice.prefix.len() {
+                        return Err("a capture path into a repetition marker");
+                    }
+                    if *index > slice.prefix.len() {
+                        let offset = *index - slice.prefix.len() - 1;
+                        if offset >= slice.fixed_suffix.len() {
+                            return Err("a capture beyond its pattern suffix");
+                        }
+                        actual = range.end + offset;
+                    }
+                }
+            }
+            pattern = Some(
+                pattern_args
+                    .get(*index)
+                    .ok_or("a capture outside its pattern")?,
+            );
+        }
+        value = value_args.get(actual);
+        // Only ordinary quoted nodes use getArg's Missing default. Null
+        // sequences, atomic wrappers and non-quotation rules stay structural.
+        if value.is_none() && !parent_pattern.is_some_and(super::ordinary_pattern) {
+            return Err("a capture without its matched child");
+        }
+    }
+    match value {
+        Some(value) => project_metered(pattern, value, visited),
+        None if pattern.and_then(antiquotation_name).is_some() => {
+            Ok(std::borrow::Cow::Owned(Syntax::Missing))
+        }
+        None if let Some(pattern) = pattern
+            && let Some(sequence) = whole(pattern)?
+            && sequence.is_array() =>
+        {
+            Ok(std::borrow::Cow::Owned(
+                sequence.copy_value(&Syntax::Missing, visited)?,
+            ))
+        }
+        None => Err("a missing child outside a scalar capture"),
+    }
 }
 
 /// Match first, then extract the exact middle, including original source
@@ -334,6 +372,17 @@ fn project_metered<'a>(
     if let Some(pattern) = pattern {
         for _ in node_args(pattern).unwrap_or(&[]) {
             templates::charge(visited)?;
+        }
+        if let Some(sequence) = whole(pattern)?
+            && sequence.is_array()
+            && null_args(value).is_none()
+        {
+            // A whole array binding is Syntax.getArgs, even for another
+            // node kind or a non-node. Keep the internal array carrier null
+            // so mapped uses see the same array as direct forwarding.
+            return Ok(std::borrow::Cow::Owned(
+                sequence.copy_value(value, visited)?,
+            ));
         }
     }
     if let Some(pattern) = pattern
@@ -362,6 +411,36 @@ fn project<'a>(
 }
 
 impl Sequence<'_> {
+    fn is_array(&self) -> bool {
+        !self.elementwise
+            && matches!(
+                self.kind.parent().leaf_view(),
+                LeafView::Str("many" | "sepBy")
+            )
+    }
+
+    /// A plain whole array splice reads getArgs, not the carrier's kind or
+    /// source information. Copy only its children, charging before allocation.
+    pub(super) fn copy_value(
+        &self,
+        value: &Syntax,
+        visited: &mut usize,
+    ) -> Result<Syntax, &'static str> {
+        if !self.is_array() {
+            return templates::copy_capture(value, visited);
+        }
+        templates::charge(visited)?;
+        let items = node_args(value).unwrap_or(&[]);
+        if items.len() > MAX_TEMPLATE_NODES.saturating_sub(*visited) {
+            return Err("a captured template value past the node budget");
+        }
+        let copied = items
+            .iter()
+            .map(|item| templates::copy_capture(item, visited))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(null_node(copied))
+    }
+
     pub(in super::super) fn name(&self) -> Result<Name, &'static str> {
         if let Some(name) = antiquotation_name(self.capture) {
             return Ok(name);
@@ -391,6 +470,35 @@ impl Sequence<'_> {
     /// alone, and instantiation appends the capture at this sequence slot.
     pub(in super::super) fn template(&self) -> Result<Syntax, &'static str> {
         let variable = synthetic_ident(macro_variable(&self.name()?));
+        let Syntax::Node {
+            info: suffix_info,
+            kind: suffix_kind,
+            args: suffix_args,
+        } = self.suffix_node
+        else {
+            return Err("a repetition suffix without syntax children");
+        };
+        if self.elementwise {
+            let (body, suffix) = scope_parts(suffix_args)?;
+            let Syntax::Node { info, kind, .. } = body else {
+                return Err("a bracketed repetition without its body");
+            };
+            // Even a single mapped capture must remain an iteration:
+            // sepBy maps getElems and rebuilds separators, whereas a plain
+            // suffix splice forwards elemsAndSeps without changing them.
+            return Ok(Syntax::Node {
+                info: *suffix_info,
+                kind: suffix_kind.clone(),
+                args: vec![
+                    Syntax::Node {
+                        info: *info,
+                        kind: kind.clone(),
+                        args: vec![variable],
+                    },
+                    suffix.clone(),
+                ],
+            });
+        }
         let Syntax::Node { info, kind, args } = self.capture else {
             return Err("a repetition capture without syntax children");
         };
@@ -407,37 +515,38 @@ impl Sequence<'_> {
                 annotation.clone(),
             ],
         };
-        let Syntax::Node { info, kind, args } = self.suffix_node else {
-            return Err("a repetition suffix without syntax children");
-        };
-        let kind = if self.elementwise {
-            Name::str(kind.parent(), "antiquot_suffix_splice")
-        } else {
-            kind.clone()
-        };
         Ok(Syntax::Node {
-            info: *info,
-            kind,
-            args: vec![capture, args[1].clone()],
+            info: *suffix_info,
+            kind: suffix_kind.clone(),
+            args: vec![capture, suffix_args[1].clone()],
         })
     }
 
-    /// Check sequence framing, not the captured elements' syntax kinds. The
-    /// ordinary parser owns those. Charge even wildcard/empty captures and
-    /// share the work counter across all captures in a match or expansion.
+    /// Plain many/sepBy suffixes bind getArgs unconditionally; their annotated
+    /// element kind is not a pattern guard. Mapped and optional patterns keep
+    /// their separate shape checks. Charge even wildcard/empty captures.
     pub(in super::super) fn accepts(
         &self,
         value: &Syntax,
         visited: &mut usize,
     ) -> Result<bool, &'static str> {
-        let Some(items) = null_args(value) else {
-            return Ok(false);
+        let array = self.is_array();
+        let items = if array {
+            node_args(value).unwrap_or(&[])
+        } else {
+            let Some(items) = null_args(value) else {
+                return Ok(false);
+            };
+            items
         };
         *visited = visited
             .checked_add(items.len() + 1)
             .ok_or("repetition work overflow")?;
         if *visited > MAX_TEMPLATE_NODES {
             return Err("quoted repetition past the node budget");
+        }
+        if array {
+            return Ok(true);
         }
         let parent = self.kind.parent();
         if parent == Name::from_components(["optional"]) && items.len() > 1 {
@@ -463,7 +572,7 @@ impl Sequence<'_> {
                 };
             for value in values {
                 templates::charge(visited)?;
-                if !super::capture_kind_matches(self.capture, value)? {
+                if !super::capture_kind_matches(self.capture, value, visited)? {
                     return Ok(false);
                 }
             }
@@ -515,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn optional_and_separated_sequences_preserve_their_actual_framing() {
+    fn optional_framing_and_unconditional_array_bindings_stay_distinct() {
         let name = synthetic_ident(Name::from_components(["xs"]));
         let opt = sequence("optional", "?", name.clone());
         assert!(
@@ -539,14 +648,59 @@ mod tests {
             assert!(captured.accepts(&null_node(items), &mut 0).unwrap());
         }
         assert!(
-            !captured
+            captured
                 .accepts(
                     &null_node(vec![Syntax::Missing, Syntax::atom(SourceInfo::None, ";")]),
                     &mut 0
                 )
                 .unwrap()
         );
-        assert!(!captured.accepts(&Syntax::Missing, &mut 0).unwrap());
+        assert!(captured.accepts(&Syntax::Missing, &mut 0).unwrap());
+        let values = vec![Syntax::Missing, Syntax::atom(SourceInfo::None, ";")];
+        let other = Syntax::node(Name::from_components(["other"]), values.clone());
+        assert!(captured.accepts(&other, &mut 0).unwrap());
+        assert_eq!(captured.copy_value(&other, &mut 0), Ok(null_node(values)));
+        assert_eq!(
+            captured.copy_value(&Syntax::Missing, &mut 0),
+            Ok(null_node(vec![]))
+        );
+        let oversized = Syntax::node(
+            Name::from_components(["other"]),
+            vec![Syntax::Missing; MAX_TEMPLATE_NODES],
+        );
+        assert!(captured.copy_value(&oversized, &mut 0).is_err());
+    }
+
+    #[test]
+    fn lossless_scopes_normalize_without_activating_escaped_iterations() {
+        let binding = synthetic_ident(Name::from_components(["xs"]));
+        let plain = sequence("sepBy", ",*", binding);
+        let capture = node_args(&null_args(&plain).unwrap()[0]).unwrap()[0].clone();
+        let raw = |escapes| {
+            Syntax::node(
+                Name::from_components(["sepBy", "antiquot_scope"]),
+                vec![
+                    Syntax::atom(SourceInfo::None, "$"),
+                    escapes,
+                    Syntax::atom(SourceInfo::None, "["),
+                    null_node(vec![capture.clone()]),
+                    Syntax::atom(SourceInfo::None, "]"),
+                    Syntax::atom(SourceInfo::None, ",*"),
+                ],
+            )
+        };
+        let scoped = raw(null_node(vec![]));
+        let compiled = suffix(&scoped).unwrap().unwrap().template().unwrap();
+        assert_eq!(node_args(&compiled).unwrap().len(), 2);
+        assert!(suffix(&compiled).unwrap().is_none());
+        let mapped = iteration(&compiled).unwrap().unwrap();
+        assert!(
+            matches!(null_args(mapped.body).unwrap(), [Syntax::Ident { val, .. }]
+            if *val == macro_variable(&Name::from_components(["xs"])))
+        );
+        let escaped = raw(null_node(vec![Syntax::atom(SourceInfo::None, "$")]));
+        assert!(iteration(&escaped).is_err());
+        assert!(suffix(&escaped).is_err());
     }
 
     #[test]

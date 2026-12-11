@@ -51,6 +51,7 @@ impl RegisteredMacros {
                 let clause = NotationRule {
                     variables: case.variables.clone(),
                     rhs: case.rhs.clone(),
+                    throws_unsupported: case.throws_unsupported,
                     prechecked: case.prechecked,
                     pattern: case.pattern.clone(),
                     source: case.source.clone(),

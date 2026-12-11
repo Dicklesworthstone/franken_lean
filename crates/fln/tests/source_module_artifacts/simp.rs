@@ -595,6 +595,40 @@ fn registered_definition_unfolding_survives_physical_import() {
 }
 
 #[test]
+fn permutative_default_rule_orders_rewrites_after_physical_import() {
+    let source = format!(
+        "prelude\n{EQUALITY}\
+         axiom N : Type\n\
+         axiom combine : N → N → N\n\
+         axiom swapLaw (x y : N) : Eq (combine x y) (combine y x)\n\
+         @[simp] theorem swap (x y : N) : Eq (combine x y) (combine y x) := swapLaw x y"
+    );
+    let built = compiled(&[("Main", &source)]);
+    let rows = metadata(&built.artifacts[0].bytes).simps;
+    assert!(matches!(
+        rows.as_slice(),
+        [row] if matches!(&row.kind, SimpKind::Theorem(rule)
+            if rule.origin == name("swap") && rule.permutation)
+    ));
+
+    let receipt = imported(&built);
+    assert_eq!(receipt.modules[0].activated_simps, 1);
+    assert_eq!(receipt.modules[0].deferred_simps, 0);
+    let proof = "theorem rearrange (x y : N) : Eq (combine x y) (combine y x) := by simp";
+    accepted(&receipt.engine, proof);
+    let erased = format!("attribute [-simp] swap\n{proof}");
+    refused(&receipt.engine, &erased);
+    reference_simp_artifacts(
+        &built,
+        &[("Main", &source)],
+        &[
+            (&format!("prelude\nimport Main\n{proof}"), true),
+            (&format!("prelude\nimport Main\n{erased}"), false),
+        ],
+    );
+}
+
+#[test]
 fn pre_theorem_phase_survives_physical_export_and_fresh_import() {
     let source = format!(
         "prelude\n{EQUALITY}\
@@ -1125,13 +1159,20 @@ fn checked_equations_replay_across_fresh_module_sessions() {
 }
 
 #[test]
-fn nondefault_equation_policy_cannot_disappear_from_an_artifact() {
+fn definition_time_equation_options_survive_compilation_and_physical_import() {
     let initial = Engine::builder().build_empty();
     let module = name("Main");
-    let files = [SourceModuleInput {
-        name: &module,
-        source: b"prelude\ndef plain.{u} {A : Sort u} (x : A) : A := x",
-    }];
+    let imported_module = name("Base");
+    let files = [
+        SourceModuleInput {
+            name: &imported_module,
+            source: b"prelude\ndef plain.{u} {A : Sort u} (x : A) : A := x",
+        },
+        SourceModuleInput {
+            name: &module,
+            source: b"prelude\nimport Base\ntheorem keep (p : Prop) (h : p) : p := h\nopaque hidden.{u} {A : Sort u} (x : A) : A := plain x\naxiom unrelated : Prop",
+        },
+    ];
     for (option, value) in [
         ("backward.eqns.nonrecursive", false),
         ("backward.eqns.deepRecursiveSplit", false),
@@ -1139,7 +1180,7 @@ fn nondefault_equation_policy_cannot_disappear_from_an_artifact() {
     ] {
         let mut options = KVMap::new();
         options.insert(name(option), fln::DataValue::OfBool(value));
-        let error = initial
+        let built = initial
             .compile_source_modules(
                 &files,
                 &module,
@@ -1147,13 +1188,39 @@ fn nondefault_equation_policy_cannot_disappear_from_an_artifact() {
                 limits(),
                 OleanWriteBudget::default(),
             )
-            .expect_err("the pinned persistent equation options must not be omitted");
-        assert!(
-            matches!(error,
-            SourceModuleBuildError::Check(SourceModuleCheckError::Extension { extension, .. })
-                if extension == simp::equations::journal_name()),
-            "{option}"
-        );
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let mut rows = Vec::new();
+        for artifact in &built.artifacts {
+            let owned = metadata(&artifact.bytes).equation_options;
+            if artifact.name == imported_module {
+                assert_eq!(owned.len(), 1);
+                assert_eq!(owned[0].0, name("plain"));
+            } else {
+                assert_eq!(owned.len(), 2);
+                assert!(owned.iter().all(|(n, _)| *n != name("plain")));
+            }
+            rows.extend(owned);
+        }
+        rows.sort_by(|a, b| a.0.quick_cmp(&b.0));
+        assert_eq!(rows.len(), 3);
+        for decl in ["plain", "keep", "hidden"] {
+            let (_, saved) = rows.iter().find(|(n, _)| *n == name(decl)).unwrap();
+            assert_eq!(
+                saved.entries().into_iter().find(|(key, _)| *key == option),
+                Some((option, value))
+            );
+        }
+        let receipt = imported(&built);
+        let (mut restored, _) = simp::equations::export_options(
+            initial.environment(),
+            receipt.engine.environment(),
+            1 << 20,
+        )
+        .unwrap();
+        restored.sort_by(|a, b| a.0.quick_cmp(&b.0));
+        assert_eq!(restored, rows);
         assert!(initial.environment().is_empty());
     }
 }

@@ -140,19 +140,21 @@ fn installed_command_does_not_reclassify_native_api_or_missing_census_rows() {
     let Some(policy) = partition() else {
         return;
     };
-    let overridden = command(
-        "Nat.blt",
-        &["--nat", "2", "--nat", "3", "--user", "Nat.blt"],
-        &policy,
-    );
-    assert_eq!(overridden.status.code(), Some(1));
-    assert!(overridden.stdout.is_empty());
-    assert!(
-        String::from_utf8(overridden.stderr)
-            .unwrap()
-            .contains("policy-refusal")
-    );
-    let unknown = command("Nat.blt._boxed", &["--nat", "2", "--nat", "3"], &policy);
+    for entry in ["Nat.blt", "Nat.blt._boxed"] {
+        let overridden = command(
+            entry,
+            &["--nat", "2", "--nat", "3", "--user", entry],
+            &policy,
+        );
+        assert_eq!(overridden.status.code(), Some(1));
+        assert!(overridden.stdout.is_empty());
+        assert!(
+            String::from_utf8(overridden.stderr)
+                .unwrap()
+                .contains("policy-refusal")
+        );
+    }
+    let unknown = command("Nat.fold._redArg", &["--nat", "2", "--nat", "3"], &policy);
     assert_eq!(unknown.status.code(), Some(3));
     assert!(unknown.stdout.is_empty());
     assert!(
@@ -558,6 +560,22 @@ fn installed_capture_runs_pinned_io_preserving_output_raw_return_and_stopped_pre
     assert_eq!(
         run("localOutputAction", &arguments, Some(12)).stdout,
         stdout.as_bytes()
+    );
+
+    let echo = run(
+        "localInputEcho",
+        &["--stdin-text", "α\r\nlast", "--erased"],
+        Some(8),
+    );
+    assert!(
+        echo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&echo.stderr)
+    );
+    assert!(
+        String::from_utf8(echo.stdout)
+            .unwrap()
+            .contains(r#""data":"α\r\nlast","byteLength":8"#)
     );
 
     let read = run("localOutputRead", &["--erased"], Some(12));

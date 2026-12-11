@@ -119,6 +119,8 @@ pub(super) fn encode(
     if namespaces.is_empty() {
         return if metadata.classes.is_empty()
             && metadata.parsers.is_empty()
+            && metadata.parser_attributes.is_empty()
+            && metadata.macros.is_empty()
             && metadata.meta.is_empty()
             && metadata.decl_meta.is_empty()
             && metadata.original_const_kinds.is_empty()
@@ -150,6 +152,7 @@ pub(super) fn encode(
             && metadata.implemented_by.is_empty()
             && metadata.externs.is_empty()
             && metadata.deprecations.is_empty()
+            && metadata.equation_options.is_empty()
             && metadata.structures.is_empty()
             && metadata.projections.is_empty()
             && metadata.compiler_signatures.is_empty()

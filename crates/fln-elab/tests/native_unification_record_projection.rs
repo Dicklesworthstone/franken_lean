@@ -131,10 +131,9 @@ fn transaction_with_large_instance_journal() -> ElabTxn {
     // Its effective instance set has no bearing on the unrelated Box equation.
     let class_text = format!("Unrelated{}", "x".repeat(1024));
     let class = name(&class_text);
-    add_record(
-        &mut txn,
-        spec(&class_text, vec![], vec![binder("value", constant("Nat"))]),
-    );
+    // A nullary constructor has a supported registration index, so priority
+    // updates exercise the journal without failing checkImpossibleInstance.
+    add_record(&mut txn, spec(&class_text, vec![], vec![]));
     txn.env = fln_elab::instances::register_class(&txn.env, &class).unwrap();
     let constructor = Name::str(class.clone(), "mk");
     for priority in 0..64 {

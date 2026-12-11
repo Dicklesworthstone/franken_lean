@@ -56,11 +56,11 @@ fn malformed() -> NatDefinitionElabError {
     error(TacticError::MalformedScript)
 }
 
-fn separated<'a>(
+pub(super) fn separated<'a>(
     syntax: &'a Syntax,
     separator: &str,
 ) -> Result<Vec<&'a Syntax>, NatDefinitionElabError> {
-    let items = expect_null_args(syntax, "recursive case patterns")?;
+    let items = expect_null_args(syntax, "separated tactic arguments")?;
     if !items.is_empty() && items.len() % 2 == 0 {
         return Err(malformed());
     }
@@ -328,7 +328,7 @@ impl Context {
             });
         }
         if !generalized.is_empty() {
-            let (child, ids) = self.generalize_rcases_targets(proof, goal, generalized)?;
+            let (child, ids) = self.generalize_targets(proof, goal, generalized)?;
             goal = child;
             for (position, id) in positions.into_iter().zip(ids) {
                 self.tick()?;

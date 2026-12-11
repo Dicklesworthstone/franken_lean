@@ -724,8 +724,10 @@ pub(super) fn run_collecting(
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
             // Header-only modules and persisted hits still import a grammar
-            // world; neither may bypass its visibility and phase boundary.
-            if plan.headers[index].module_system {
+            // world. Receipt-bound macro runs perform this check below after
+            // binding the physical category prerequisites for native replay;
+            // those runs cannot consult caches or persisted records.
+            if plan.headers[index].module_system && macros.is_none() {
                 grammar::SourceGrammar::for_environment(
                     imported.environment(),
                     Some(module.name),
@@ -884,63 +886,64 @@ pub(super) fn run_collecting(
                 let source = &module.source[header.body_start.0..];
                 let mut source_limits = limits.source;
                 source_limits.max_commands = source_limits.max_commands.saturating_sub(commands);
-                let mut check =
-                    |session: Option<&mut crate::imported_macros::source::FileSession<'_>>| {
-                        if source.is_empty() {
-                            if let Some(session) = session {
-                                let mut grammar = grammar::SourceGrammar::for_engine(
-                                    &imported,
-                                    Some(module.name),
-                                    header.module_system,
-                                )
-                                .map_err(|error| SourceCheckError::Command {
+                let mut physical_parsers = None;
+                let mut check = |session: Option<
+                    &mut crate::imported_macros::source::FileSession<'_>,
+                >| {
+                    if collect_artifacts {
+                        physical_parsers =
+                            session.as_deref().map(|session| session.parsers().clone());
+                    }
+                    if source.is_empty() {
+                        if let Some(session) = session {
+                            grammar::SourceGrammar::for_engine_with_parsers(
+                                &imported,
+                                Some(module.name),
+                                header.module_system,
+                                header.prelude,
+                                &header.imports,
+                                Some(session.parsers()),
+                            )
+                            .map_err(|error| {
+                                SourceCheckError::Command {
                                     file: 0,
                                     command: 0,
                                     offset: 0,
                                     error: Box::new(error),
-                                })?;
-                                grammar
-                                    .import_artifact(session.parsers())
-                                    .map_err(|error| SourceCheckError::Command {
-                                        file: 0,
-                                        command: 0,
-                                        offset: 0,
-                                        error: Box::new(error),
-                                    })?;
-                            }
-                            let root = imported.logical_root(options);
-                            Ok(Outcome::Complete(SourceFileCheck {
-                                engine: imported.clone(),
-                                files: 1,
-                                commands: 0,
-                                theorems: 0,
-                                base_logical_root: root,
-                                result_logical_root: root,
-                                scope: fln_elab::source::scope::SourceScope {
-                                    private_module: header
-                                        .module_system
-                                        .then(|| module.name.clone()),
-                                    source_module: Some(module.name.clone()),
-                                    import_all_modules: import_all_modules.clone(),
-                                    ..imported.base_source_scope()
-                                },
-                            }))
-                        } else {
-                            imported.check_source_files_recording(
-                                &[source],
-                                options,
-                                source_limits,
-                                Some(&mut declarations),
-                                header.module_system.then_some(module.name),
-                                Some(module.name),
-                                &import_all_modules,
-                                public.as_mut(),
-                                Some((module.source, header.body_start)),
-                                session,
-                                cancellation,
-                            )
+                                }
+                            })?;
                         }
-                    };
+                        let root = imported.logical_root(options);
+                        Ok(Outcome::Complete(SourceFileCheck {
+                            engine: imported.clone(),
+                            files: 1,
+                            commands: 0,
+                            theorems: 0,
+                            base_logical_root: root,
+                            result_logical_root: root,
+                            scope: fln_elab::source::scope::SourceScope {
+                                private_module: header.module_system.then(|| module.name.clone()),
+                                source_module: Some(module.name.clone()),
+                                import_all_modules: import_all_modules.clone(),
+                                ..imported.base_source_scope()
+                            },
+                        }))
+                    } else {
+                        imported.check_source_files_recording(
+                            &[source],
+                            options,
+                            source_limits,
+                            Some(&mut declarations),
+                            header.module_system.then_some(module.name),
+                            Some(module.name),
+                            &import_all_modules,
+                            public.as_mut(),
+                            Some((module.source, header.body_start)),
+                            session,
+                            cancellation,
+                        )
+                    }
+                };
                 let result = match macros.as_deref_mut() {
                     Some(macros) => macros.check_module(
                         module.name,
@@ -1000,7 +1003,10 @@ pub(super) fn run_collecting(
                     let artifact = Arc::new(artifacts::PendingArtifact::capture(
                         module.name,
                         header,
-                        imported.environment(),
+                        artifacts::ArtifactImports {
+                            environment: imported.environment(),
+                            parsers: physical_parsers.as_ref(),
+                        },
                         &checked.engine,
                         public_base.as_ref().zip(public_environment.as_ref()),
                         options,

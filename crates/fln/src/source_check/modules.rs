@@ -30,6 +30,27 @@ pub use imported_macros::{
     SourceModuleDeferredMacroInputs, SourceModuleMacroInputs,
 };
 
+/// Actual imported meta annotations, with their bounded receipt-reading cost.
+/// Compiler declMeta closure is not a source-phase authority.
+pub(crate) struct ImportedMetaAnnotations {
+    pub names: std::collections::BTreeSet<Name>,
+    pub work: usize,
+    pub bytes: usize,
+}
+
+pub(crate) fn imported_meta_annotations(
+    environment: &Environment,
+    max_work: usize,
+    max_bytes: usize,
+) -> Result<ImportedMetaAnnotations, EngineExecutionError> {
+    let annotations = phase::read_metered(environment, max_work, max_bytes)?;
+    Ok(ImportedMetaAnnotations {
+        names: annotations.names,
+        work: annotations.work,
+        bytes: annotations.bytes,
+    })
+}
+
 /// Keep import identities bound to their parsed visibility and phase modifiers.
 /// Planning may prepend the implicit Init dependency, but never alter explicit
 /// rows. The pin gives meta imports the same logical visibility as ordinary

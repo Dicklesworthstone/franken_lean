@@ -43,6 +43,159 @@ fn arrow(domain: Expr, body: Expr) -> Expr {
     Expr::forall_e(Name::anonymous(), domain, body, BinderInfo::Default)
 }
 
+fn have_fixture() -> (Context, Expr, Expr, Expr, Expr) {
+    let mut ctx = context();
+    ctx.simp_reductions = Some(crate::source::reduce::SimpReductionConfig {
+        zeta: false,
+        ..Default::default()
+    });
+    let a = local(&mut ctx, "A", Expr::sort(Level::one()));
+    let value = local(&mut ctx, "value", a.clone());
+    let f = local(&mut ctx, "f", arrow(a.clone(), a.clone()));
+    let g = local(&mut ctx, "g", arrow(a.clone(), a.clone()));
+    let variable = Expr::bvar(0).unwrap();
+    local(
+        &mut ctx,
+        "h",
+        arrow(
+            a.clone(),
+            equality::equation(
+                Level::one(),
+                a.clone(),
+                Expr::app(f.clone(), variable.clone()),
+                Expr::app(g.clone(), variable),
+            ),
+        ),
+    );
+    (ctx, a, value, f, g)
+}
+
+#[test]
+fn retained_haves_rewrite_their_bodies_with_kernel_checked_evidence() {
+    let (initial, a, value, f, g) = have_fixture();
+    let rule = SimpRule::Local(FVarId(Name::from_components(["h"])));
+    let have =
+        |value, body| Expr::let_e(Name::from_components(["h"]), a.clone(), value, body, true);
+    let left = Expr::app(f, Expr::bvar(0).unwrap());
+    let right = Expr::app(g, Expr::bvar(0).unwrap());
+    for (target, expected) in [
+        (
+            have(value.clone(), left.clone()),
+            have(value.clone(), right.clone()),
+        ),
+        (
+            have(value.clone(), have(Expr::bvar(0).unwrap(), left.clone())),
+            have(value, have(Expr::bvar(0).unwrap(), right.clone())),
+        ),
+        (
+            Expr::lam(
+                Name::anonymous(),
+                a.clone(),
+                have(Expr::bvar(0).unwrap(), left),
+                BinderInfo::Default,
+            ),
+            Expr::lam(
+                Name::anonymous(),
+                a.clone(),
+                have(Expr::bvar(0).unwrap(), right),
+                BinderInfo::Default,
+            ),
+        ),
+    ] {
+        let mut ctx = initial.clone();
+        let evidence = ctx.simp_binder_rule(&target, &rule, &[]).unwrap().unwrap();
+        let (_, _, actual_left, actual_right) = equality_target(&evidence.type_).unwrap();
+        assert_eq!(actual_left, target);
+        assert_eq!(actual_right, expected);
+        assert_eq!(ctx.txn.lctx, initial.txn.lctx);
+        assert_eq!(ctx.simp_reductions, initial.simp_reductions);
+        assert!(!evidence.value.has_expr_mvar());
+        assert!(!evidence.value.has_loose_bvars());
+        // This crosses the ordinary assignment/K1 barrier: the proof's actual
+        // type, not just the advertised Typed.type_, must establish the endpoints.
+        let hole = ctx.hole(evidence.type_.clone()).unwrap();
+        let report = ctx
+            .txn
+            .unify(&hole, &evidence.value, UnificationBudget::new(ctx.kernel))
+            .unwrap();
+        assert!(report.kernel_checks >= 2);
+    }
+}
+
+#[test]
+fn retained_have_interruption_restores_context_and_matching_policy() {
+    let (mut initial, a, value, f, _) = have_fixture();
+    initial.hole(a.clone()).unwrap();
+    let target = Expr::let_e(
+        Name::from_components(["h"]),
+        a,
+        value,
+        Expr::app(f, Expr::bvar(0).unwrap()),
+        true,
+    );
+    let rule = SimpRule::Local(FVarId(Name::from_components(["h"])));
+    let start = initial.txn.budget.heartbeats_consumed;
+    let mut control = initial.clone();
+    assert!(
+        control
+            .simp_binder_rule(&target, &rule, &[])
+            .unwrap()
+            .is_some()
+    );
+    let used = control.txn.budget.heartbeats_consumed - start;
+    assert!(used > 1);
+    for allowance in [0, used / 2, used - 1] {
+        let mut limited = initial.clone();
+        limited.txn.budget.max_heartbeats = start + allowance;
+        let problem = limited
+            .simp_binder_rule(&target, &rule, &[])
+            .err()
+            .expect("interrupted have rewrite must fail");
+        assert!(
+            !backtrack::recoverable(&problem),
+            "{allowance}: {problem:?}"
+        );
+        limited.txn.budget = initial.txn.budget.clone();
+        assert_eq!(limited.txn, initial.txn);
+        assert_eq!(limited.simp_reductions, initial.simp_reductions);
+        assert_eq!(
+            limited.simp_active_reductions,
+            initial.simp_active_reductions
+        );
+        assert_eq!(limited.next, initial.next);
+        assert_eq!(limited.instance_goals, initial.instance_goals);
+    }
+}
+
+#[test]
+fn dependent_let_bodies_do_not_gain_theorem_rewriting() {
+    let (mut ctx, a, _, f, _) = have_fixture();
+    // The result type `(x : Carrier) → A` depends on the let-bound carrier.
+    // The pin's simpLet leaves such a body to dsimp.
+    let target = Expr::let_e(
+        Name::from_components(["Carrier"]),
+        Expr::sort(Level::one()),
+        a.clone(),
+        Expr::lam(
+            Name::from_components(["x"]),
+            Expr::bvar(0).unwrap(),
+            Expr::app(f, Expr::bvar(0).unwrap()),
+            BinderInfo::Default,
+        ),
+        false,
+    );
+    let hole = ctx.hole(arrow(a.clone(), a)).unwrap();
+    ctx.txn
+        .unify(&hole, &target, UnificationBudget::new(ctx.kernel))
+        .unwrap();
+    let before = ctx.clone();
+    let rule = SimpRule::Local(FVarId(Name::from_components(["h"])));
+    assert!(ctx.simp_binder_rule(&target, &rule, &[]).unwrap().is_none());
+    ctx.txn.budget = before.txn.budget.clone();
+    assert_eq!(ctx.txn, before.txn);
+    assert_eq!(ctx.simp_reductions, before.simp_reductions);
+}
+
 #[test]
 fn every_lambda_rewrite_cutoff_restores_the_entire_transaction() {
     let mut original = context();

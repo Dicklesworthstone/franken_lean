@@ -401,7 +401,7 @@ fn anonymous_syntax_names_check_exact_public_and_private_environment_names() {
         })
         .unwrap();
         let declaration = grammar
-            .try_declare_with_macro_pure(parsed.syntax(), &|_| false, &|candidate| {
+            .try_declare_with_macro_builtins(parsed.syntax(), &|_| None, &|candidate| {
                 taken.contains(candidate)
             })
             .unwrap()
@@ -419,7 +419,7 @@ fn anonymous_syntax_names_check_exact_public_and_private_environment_names() {
     })
     .unwrap();
     let declaration = grammar
-        .try_declare_with_macro_pure(parsed.syntax(), &|_| false, &|candidate| {
+        .try_declare_with_macro_builtins(parsed.syntax(), &|_| None, &|candidate| {
             taken.contains(candidate)
         })
         .unwrap()
@@ -434,7 +434,7 @@ fn exhausting_anonymous_syntax_names_is_bounded_and_publishes_no_parser() {
     let parsed = parse_source_command(b"syntax \"boundedGeneratedMarker\" : term").unwrap();
     let attempts = std::cell::Cell::new(0);
     let error = grammar
-        .try_declare_with_macro_pure(parsed.syntax(), &|_| false, &|_| {
+        .try_declare_with_macro_builtins(parsed.syntax(), &|_| None, &|_| {
             attempts.set(attempts.get() + 1);
             true
         })
@@ -446,7 +446,7 @@ fn exhausting_anonymous_syntax_names_is_bounded_and_publishes_no_parser() {
     assert!(grammar.declared().is_empty());
     assert!(std::rc::Rc::ptr_eq(&before, &grammar.grammar()));
     let declaration = grammar
-        .try_declare_with_macro_pure(parsed.syntax(), &|_| false, &|_| false)
+        .try_declare_with_macro_builtins(parsed.syntax(), &|_| None, &|_| false)
         .unwrap()
         .unwrap();
     assert_eq!(declaration.decl, name("termBoundedGeneratedMarker"));

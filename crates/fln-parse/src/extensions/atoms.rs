@@ -27,6 +27,9 @@ pub(super) fn valid_pattern(kind: &Name, operands: &[Syntax]) -> bool {
 }
 
 pub(super) fn captures_whole_kind(rule: &NotationRule) -> bool {
+    if rule.throws_unsupported {
+        return false;
+    }
     rule.pattern
         .as_ref()
         .and_then(node_args)
@@ -47,6 +50,22 @@ pub(super) fn anchor_preresolved(syntax: &mut Syntax) -> Result<(), &'static str
                 if let [Preresolved::Decl { name, fields }] = preresolved.as_slice()
                     && fields.is_empty()
                 {
+                    // Section variables use unique macro-scoped identities in
+                    // `.decl` metadata, not names of global declarations. Keep
+                    // their written spelling for lexical lookup. Other scoped
+                    // names still denote generated globals and retain the
+                    // same absolute spelling as ordinary global targets.
+                    if name.has_macro_scopes()
+                        && matches!(
+                            fln_syntax::hygiene::extract_macro_scopes(name)
+                                .map_err(|_| "a preresolved name with malformed macro scopes")?
+                                .context
+                                .leaf_view(),
+                            fln_core::name::LeafView::Str("_fln_section_vars")
+                        )
+                    {
+                        continue;
+                    }
                     let mut scopes = fln_syntax::hygiene::extract_macro_scopes(val)
                         .map_err(|_| "a preresolved name with malformed macro scopes")?;
                     scopes.name = Name::from_components(["_root_"]).append_core(name);
@@ -269,4 +288,50 @@ pub(super) fn child(kind: &Name, index: usize, position: Position) -> Position {
         return Raw;
     }
     Term
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn section_capture_targets_preserve_spelling_but_generated_globals_still_anchor() {
+        let spelling = Name::from_components(["x"]);
+        for (context, local) in [
+            (Name::from_components(["Main", "_fln_section_vars"]), true),
+            (Name::from_components(["Main"]), false),
+        ] {
+            let target = fln_syntax::hygiene::add_macro_scope(&context, &spelling, 17).unwrap();
+            let mut syntax = synthetic_ident(spelling.clone());
+            let Syntax::Ident { preresolved, .. } = &mut syntax else {
+                unreachable!();
+            };
+            preresolved.push(Preresolved::Decl {
+                name: target.clone(),
+                fields: Vec::new(),
+            });
+            anchor_preresolved(&mut syntax).unwrap();
+            let Syntax::Ident {
+                val, preresolved, ..
+            } = &syntax
+            else {
+                unreachable!();
+            };
+            assert_eq!(
+                val,
+                &if local {
+                    spelling.clone()
+                } else {
+                    Name::from_components(["_root_"]).append_core(&target)
+                }
+            );
+            assert_eq!(
+                preresolved.as_slice(),
+                &[Preresolved::Decl {
+                    name: target,
+                    fields: Vec::new(),
+                }]
+            );
+        }
+    }
 }

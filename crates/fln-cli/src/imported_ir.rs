@@ -20,10 +20,17 @@ pub(super) struct Arguments {
     search_paths: Vec<PathBuf>,
     max_bytes: usize,
     capture_output: Option<usize>,
+    stdin: Option<StdinSource>,
     initialize_globals: bool,
     initialize_modules: bool,
     json: bool,
     vm: fln::VmExecutionLimits,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StdinSource {
+    Text(String),
+    File(PathBuf),
 }
 
 fn text(value: OsString, option: &str) -> Result<String, UsageError> {
@@ -110,6 +117,7 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usag
     let mut search_paths = Vec::new();
     let mut max_bytes = OLEAN_INSPECT_DEFAULT_MAX_BYTES;
     let mut capture_output = None;
+    let mut stdin = None;
     let mut initialize_globals = false;
     let mut initialize_modules = false;
     let mut json = false;
@@ -186,6 +194,18 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usag
                 }
                 initialize_modules = true;
             }
+            "--stdin-text" | "--stdin-file" => {
+                if stdin.is_some() {
+                    return Err(UsageError(
+                        "supply only one of --stdin-text and --stdin-file, once".to_owned(),
+                    ));
+                }
+                stdin = Some(if flag == "--stdin-file" {
+                    StdinSource::File(PathBuf::from(value()?))
+                } else {
+                    StdinSource::Text(text(value()?, &flag)?)
+                });
+            }
             "--capture-output" => {
                 if capture_output.is_some() {
                     return Err(UsageError(
@@ -250,6 +270,7 @@ pub(super) fn parse(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usag
         search_paths,
         max_bytes,
         capture_output,
+        stdin,
         initialize_globals,
         initialize_modules,
         json,
@@ -537,7 +558,23 @@ fn run_uncaptured(arguments: Arguments) -> MultiplexerOutput {
             loaded.into_modules()
         };
     }
-    let compiled = fln::imported_ir::compile_with_options(
+    let file_input;
+    let stdin = match &arguments.stdin {
+        None => None,
+        Some(StdinSource::Text(text)) => Some(text.as_bytes()),
+        Some(StdinSource::File(path)) => {
+            file_input = match read_bounded(
+                path,
+                fln::imported_ir::MAX_REFERENCE_STDIN_BYTES,
+                "stdin transcript",
+            ) {
+                Ok(bytes) => bytes,
+                Err(error) => return failure(error.class(), &error.to_string(), arguments.json, 3),
+            };
+            Some(file_input.as_slice())
+        }
+    };
+    let compiled = fln::imported_ir::compile_with_stdin_bytes(
         &modules,
         &arguments.entry,
         &arguments.values,
@@ -549,6 +586,7 @@ fn run_uncaptured(arguments: Arguments) -> MultiplexerOutput {
             initialize_globals: arguments.initialize_globals,
             initialize_modules: arguments.initialize_modules,
         },
+        stdin,
     );
     let compiled = match compiled {
         Ok(compiled) => compiled,
@@ -909,7 +947,51 @@ mod tests {
         assert_eq!(parsed.vm.max_steps, 42);
         assert_eq!(parsed.paths, vec![PathBuf::from("input.ir")]);
         assert_eq!(parsed.capture_output, None);
+        assert_eq!(parsed.stdin, None);
         assert!(!parsed.initialize_globals);
+    }
+
+    #[test]
+    fn stdin_text_is_independent_of_output_and_keeps_empty_input_distinct() {
+        for input in ["", "α\r\nlast", "--json"] {
+            let args = [
+                "--entry",
+                "Reader",
+                "--partition",
+                "p",
+                "--stdin-text",
+                input,
+                "a.ir",
+            ];
+            let MultiplexerCommand::IrRun(parsed) =
+                parse(args.map(OsString::from).to_vec()).unwrap()
+            else {
+                panic!("expected an IR run");
+            };
+            assert_eq!(parsed.stdin, Some(StdinSource::Text(input.to_owned())));
+            assert_eq!(parsed.capture_output, None);
+        }
+        let args = ["--stdin-text", "", "--stdin-text", "more"];
+        assert!(parse(args.map(OsString::from).to_vec()).is_err());
+        let args = ["--stdin-file", "input.bin", "--stdin-text", "more"];
+        assert!(parse(args.map(OsString::from).to_vec()).is_err());
+        let args = [
+            "--entry",
+            "Reader",
+            "--partition",
+            "p",
+            "--stdin-file",
+            "input.bin",
+            "a.ir",
+        ];
+        let MultiplexerCommand::IrRun(parsed) = parse(args.map(OsString::from).to_vec()).unwrap()
+        else {
+            panic!("ir run");
+        };
+        assert_eq!(
+            parsed.stdin,
+            Some(StdinSource::File(PathBuf::from("input.bin")))
+        );
     }
 
     #[test]

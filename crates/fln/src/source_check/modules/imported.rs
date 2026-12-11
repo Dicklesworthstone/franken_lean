@@ -236,6 +236,8 @@ pub struct SourceMetadataReport {
     /// `@[deprecated]` entries on this module's own declarations (the pin's `deprecatedAttr`),
     /// which name resolution reports from.
     pub deprecations: usize,
+    /// Number of definition-time equation option maps supplied by this module.
+    pub equation_options: usize,
     /// Unsupported scope, phase or proof forms; also named in `uninterpreted`.
     pub deferred_simps: usize,
     /// Validated named method-specification entries, retaining dormant scopes.
@@ -250,9 +252,10 @@ pub struct SourceOleanImport {
     /// journals used by admission, in import replay order. Keep these private:
     /// callers need not pair artifact payloads with public checking records.
     pub(super) macro_journals: Vec<(Name, Vec<OpaqueExtensionBlock>)>,
-    /// Parser rows from those same complete journals. They remain inert on
-    /// ordinary source paths. The imported-macro adapter installs only modules
-    /// explicitly enabled by `enable_imported_syntax`.
+    /// Parser rows and their attribute-builder companions from those same
+    /// complete journals. They remain inert on ordinary source paths. The
+    /// imported-macro adapter installs only modules explicitly enabled by
+    /// `enable_imported_syntax`; it never executes an attribute builder.
     pub(super) parser_journals: Vec<(Name, Vec<OpaqueExtensionBlock>)>,
     /// Whole journals selected by the caller, never a filtered set of rows.
     /// Empty by default so native syntax and imported macros remain usable when
@@ -270,7 +273,8 @@ pub struct SourceOleanImport {
 }
 
 impl SourceOleanImport {
-    /// Enable the complete parser journals of named admitted artifact modules.
+    /// Enable the complete parser journals and checked data aliases of named
+    /// admitted artifact modules.
     ///
     /// Every selected row is decoded, reconstructed from checked declarations
     /// and validated against the native grammar, including inactive scoped
@@ -313,7 +317,7 @@ impl SourceOleanImport {
                 .iter()
                 .map(|(name, _)| name.clone())
                 .collect();
-            let syntax = prepared.project_imports(&order, &self.contexts.complete)?;
+            let projection = prepared.project_source_imports(&order, &self.contexts.complete)?;
             let mut grammar =
                 fln_parse::extensions::FileGrammar::new(false, &[], Some(Name::anonymous()))
                     .expect("invariant: the grammar census describes Init")
@@ -321,22 +325,28 @@ impl SourceOleanImport {
             grammar.retain_imported_expansions(|module| {
                 self.contexts.complete.imported_modules().contains(module)
             });
-            grammar.import_artifact(&syntax).map_err(|reason| {
-                if matches!(
-                    reason,
-                    "artifact parser description work past the budget"
-                        | "artifact parser description depth past the budget"
-                        | "artifact syntax token past the budget"
-                ) {
-                    ParserRegistrationError::Limit("artifact parser descriptions")
-                } else {
-                    ParserRegistrationError::Description {
-                        module: Name::anonymous(),
-                        declaration: Name::anonymous(),
-                        reason,
+            let aliases = fln_parse::extensions::NativeSyntaxModule {
+                declarations: projection
+                    .aliases()
+                    .values()
+                    .map(|alias| std::sync::Arc::clone(alias.declaration()))
+                    .collect(),
+                ..Default::default()
+            };
+            grammar
+                .import_artifact(projection.syntax())
+                .and_then(|()| grammar.import_native(&aliases))
+                .map_err(|reason| {
+                    if reason.ends_with("past the budget") {
+                        ParserRegistrationError::Limit("artifact parser descriptions")
+                    } else {
+                        ParserRegistrationError::Description {
+                            module: Name::anonymous(),
+                            declaration: Name::anonymous(),
+                            reason,
+                        }
                     }
-                }
-            })?;
+                })?;
         }
         self.parser_selection = selected;
         Ok(())
@@ -429,7 +439,36 @@ impl SourceOleanImport {
                     })
                 })
                 .collect::<std::result::Result<Vec<_>, ParserRegistrationError>>()?;
-        RegisteredParsers::prepare(&modules, self.contexts.complete.environment(), limits)
+        let Some(selected) = selected.filter(|selected| !selected.is_empty()) else {
+            return RegisteredParsers::prepare(
+                &modules,
+                self.contexts.complete.environment(),
+                limits,
+            );
+        };
+        let meta = super::imported_meta_annotations(
+            self.contexts.complete.environment(),
+            limits.max_steps,
+            limits.max_bytes,
+        )
+        .map_err(|error| match error {
+            EngineExecutionError::SourceScopeLimit { resource, .. } => {
+                ParserRegistrationError::Limit(resource)
+            }
+            _ => ParserRegistrationError::Owner {
+                module: Name::anonymous(),
+                declaration: Name::anonymous(),
+                reason: "selected parser aliases require valid imported meta annotations",
+            },
+        })?;
+        RegisteredParsers::prepare_source(
+            &modules,
+            &self.contexts.complete,
+            limits,
+            selected,
+            &meta,
+            Some(&self.macro_journals),
+        )
     }
 
     /// Compile this import closure's complete macro table from its captured
@@ -1204,6 +1243,7 @@ fn prepare_source_metadata_view<'artifact>(
             Name::from_components(metadata::COE_DECL_EXTENSION.split('.')),
             metadata::tagged_return_extension_name(),
             metadata::meta_extension_name(),
+            Name::from_components(metadata::EQUATION_OPTIONS_EXTENSION.split('.')),
         ])
         .collect();
     let mut blocks: Vec<_> = selected
@@ -1220,6 +1260,7 @@ fn prepare_source_metadata_view<'artifact>(
         Name::from_components(metadata::macros::NO_FALLBACK_EXTENSION.split('.'));
     let mut parser_journals = Vec::new();
     let parser_extension = metadata::parsers::extension_name();
+    let parser_attribute_extension = metadata::parser_attribute_extension_name();
     let retained: BTreeSet<_> = selected
         .iter()
         .cloned()
@@ -1227,6 +1268,7 @@ fn prepare_source_metadata_view<'artifact>(
             macro_extension.clone(),
             no_fallback_extension.clone(),
             parser_extension.clone(),
+            parser_attribute_extension.clone(),
         ])
         .collect();
     let MetadataBudget {
@@ -1303,6 +1345,7 @@ fn prepare_source_metadata_view<'artifact>(
             app_unexpanders: 0,
             coercions: 0,
             deprecations: 0,
+            equation_options: 0,
             uninterpreted: Vec::new(),
         };
         let mut seen = BTreeSet::new();
@@ -1395,6 +1438,7 @@ fn prepare_source_metadata_view<'artifact>(
                     33 => report.coe_decls = entries.len(),
                     34 => report.tagged_returns = entries.len(),
                     35 => report.meta = entries.len(),
+                    36 => report.equation_options = entries.len(),
                     _ => {
                         return Err(SourceOleanImportError::Internal(
                             "unknown selected metadata kind",
@@ -1414,7 +1458,8 @@ fn prepare_source_metadata_view<'artifact>(
                 };
                 if block.name == macro_extension || block.name == no_fallback_extension {
                     macro_blocks.push(block);
-                } else if block.name == parser_extension {
+                } else if block.name == parser_extension || block.name == parser_attribute_extension
+                {
                     parser_blocks.push(block);
                 }
             }
@@ -1632,6 +1677,7 @@ impl Engine {
         )?;
         let mut coercions = decoded.coercions.into_iter();
         let mut deprecations = decoded.deprecations.into_iter();
+        let mut equation_options = decoded.equation_options.into_iter();
         let mut reducibility_scopes = reducibility::Scopes::new(
             &checked,
             &decoded.reducibility_extra,
@@ -1966,6 +2012,49 @@ impl Engine {
                             module: report.module.clone(),
                             declaration: row.declaration,
                             reason: "a coercion registration cannot be recorded",
+                        },
+                    })?;
+            }
+            if report.equation_options != 0 {
+                let rows: Vec<_> = equation_options
+                    .by_ref()
+                    .take(report.equation_options)
+                    .collect();
+                if rows.len() != report.equation_options {
+                    return Err(SourceOleanImportError::Internal(
+                        "missing equation option rows",
+                    ));
+                }
+                if rows
+                    .windows(2)
+                    .any(|pair| pair[0].0.quick_cmp(&pair[1].0) != std::cmp::Ordering::Less)
+                {
+                    return Err(SourceOleanImportError::Metadata {
+                        module: report.module.clone(),
+                        declaration: report.module.clone(),
+                        reason: "equation option map is not in Lean name search order",
+                    });
+                }
+                let mut owners = AttributeOwners::new(
+                    &checked.modules[index].decoded.constants,
+                    rows.len(),
+                    limits.check.max_declarations,
+                    limits.metadata.max_entries,
+                )?;
+                for (declaration, _) in &rows {
+                    cancelled!("source-olean/equation-option-owner");
+                    owners.validate(activation.environment(), &report.module, declaration)?;
+                }
+                activation = activation
+                    .register_equation_options(&rows)
+                    .map_err(|error| match error {
+                        fln_elab::source::scope::simp::SimpSetError::Limit => {
+                            SourceOleanImportError::Limit("saved equation options")
+                        }
+                        _ => SourceOleanImportError::Metadata {
+                            module: report.module.clone(),
+                            declaration: report.module.clone(),
+                            reason: "invalid saved equation options",
                         },
                     })?;
             }
@@ -2680,6 +2769,7 @@ impl Engine {
             || app_unexpanders.next().is_some()
             || coercions.next().is_some()
             || deprecations.next().is_some()
+            || equation_options.next().is_some()
             || reducibility.next().is_some()
             || reducibility_extra.next().is_some()
             || externs.next().is_some()
@@ -3042,6 +3132,10 @@ trait Registrar: Sized {
         self,
         rows: &[(Name, fln_elab::delaborator_tags::CoeFnInfo)],
     ) -> std::result::Result<Self, fln_elab::delaborator_tags::DelaboratorTagError>;
+    fn register_equation_options(
+        self,
+        rows: &[(Name, fln_core::options::EquationOptions)],
+    ) -> std::result::Result<Self, fln_elab::source::scope::simp::SimpSetError>;
     fn register_deprecations(
         self,
         entries: &[fln_elab::deprecations::Deprecation],
@@ -3197,6 +3291,12 @@ impl Registrar for instances::imported::ImportActivation {
         rows: &[(Name, fln_elab::delaborator_tags::CoeFnInfo)],
     ) -> std::result::Result<Self, fln_elab::delaborator_tags::DelaboratorTagError> {
         self.register_coercions(rows)
+    }
+    fn register_equation_options(
+        self,
+        rows: &[(Name, fln_core::options::EquationOptions)],
+    ) -> std::result::Result<Self, fln_elab::source::scope::simp::SimpSetError> {
+        self.register_equation_options(rows)
     }
     fn register_deprecations(
         self,
@@ -4129,6 +4229,7 @@ pub(super) mod tests {
 
         let first = n("Foreign.first");
         let empty = n("Foreign.empty");
+        let attribute = metadata::parser_attribute_extension_name();
         let last = n("Foreign.last");
         let encode = |imports: &[OleanModuleImport]| {
             encode_module_with_extensions(
@@ -4146,6 +4247,12 @@ pub(super) mod tests {
                     ModuleExtensionInput {
                         name: &empty,
                         entries: &[],
+                    },
+                    ModuleExtensionInput {
+                        name: &attribute,
+                        // Retention does not interpret or execute even malformed
+                        // attribute builders on ordinary source-import paths.
+                        entries: &[Obj::mk_string("retained attribute builder")],
                     },
                     ModuleExtensionInput {
                         name: &last,
@@ -4211,7 +4318,19 @@ pub(super) mod tests {
                 vec![&base, &main]
             );
             for report in &prepared.reports {
-                assert_eq!(report.uninterpreted, vec![first.clone(), last.clone()]);
+                assert_eq!(
+                    report.uninterpreted,
+                    vec![first.clone(), attribute.clone(), last.clone()]
+                );
+            }
+            for (_, blocks) in &prepared.parser_journals {
+                assert_eq!(blocks.len(), 1);
+                assert_eq!(blocks[0].name, attribute);
+                assert_eq!(blocks[0].entries.len(), 1);
+                assert!(matches!(
+                    metadata::decode_parser_attribute_entries(blocks, DecodeLimits::default()),
+                    Err(metadata::DecodeError::Shape { .. })
+                ));
             }
             assert_eq!(prepared.decoded, metadata::SourceExtensions::default());
             bounds.max_capture_bytes -= 1;
@@ -5364,6 +5483,13 @@ pub(super) mod tests {
             rows: &[(Name, fln_elab::delaborator_tags::CoeFnInfo)],
         ) -> std::result::Result<Self, fln_elab::delaborator_tags::DelaboratorTagError> {
             fln_elab::delaborator_tags::coercions::register(&self.0, rows).map(Sequential)
+        }
+        fn register_equation_options(
+            self,
+            rows: &[(Name, fln_core::options::EquationOptions)],
+        ) -> std::result::Result<Self, fln_elab::source::scope::simp::SimpSetError> {
+            fln_elab::source::scope::simp::equations::register_options(&self.0, rows)
+                .map(Sequential)
         }
         fn register_deprecations(
             self,

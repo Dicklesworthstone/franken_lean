@@ -10,11 +10,13 @@
 //!   a structurally or well-founded recursive one (standalone or mutual), and `mutual_induct`,
 //!   `mutual_induct_unfolding` of the first member of a mutual recursive block
 //!   (Meta/Tactic/FunInd.lean:1500-1534);
-//! - `hinj` of a constructor (Meta/Injective.lean:288-291);
-//! - `hcongr_<n>` and `congr_simp` of any constant (Meta/CongrTheorems.lean:395-406).
+//! - `hinj` of a constructor or an inductive family's `ctorIdx` (Meta/Injective.lean:288-291,
+//!   Meta/CtorIdxHInj.lean:58-61);
+//! - `hcongr_<n>` and `congr_simp` of any constant (Meta/CongrTheorems.lean:395-406);
+//! - the three enum conversion suffixes (Meta/Tactic/BVDecide/Normalize/Enums.lean).
 //!
 //! Not yet ported: the predicates keyed on constants FrankenLean does not declare: matchers
-//! (Meta/Match/MatchEqs.lean:341,355), `ctorIdx` (Meta/CtorIdxHInj.lean:58), method specs
+//! (Meta/Match/MatchEqs.lean:341,355 and BVDecide match-to-conditional lemmas), method specs
 //! (Meta/MethodSpecs.lean:221), sparse `casesOn` (Meta/Constructions/SparseCasesOnEq.lean:92)
 //! and partial fixpoints (Elab/PreDefinition/PartialFixpoint/Induction.lean:306).
 use fln_core::expr::ExprNode;
@@ -160,7 +162,14 @@ pub fn is_reserved(env: &Environment, name: &Name) -> bool {
             safe_definition(env, &parent)
                 && mutual_recursive_first(env, &parent).is_some_and(|first| first == &parent)
         }
-        "hinj" => matches!(env.find(&parent), Some(ConstantInfo::Ctor(_))),
+        "hinj" => {
+            matches!(env.find(&parent), Some(ConstantInfo::Ctor(_)))
+                || (matches!(parent.leaf_view(), LeafView::Str("ctorIdx"))
+                    && matches!(env.find(&parent.parent()), Some(ConstantInfo::Induct(_))))
+        }
+        // The pin checks the enum type when realizing the helper. Its declaration-name
+        // predicate reserves these suffixes even before the parent exists.
+        "enumToBitVec" | "eq_iff_enumToBitVec_eq" | "enumToBitVec_le" => true,
         "congr_simp" => env.contains(&parent),
         _ if indexed(suffix, "eq_") => safe_definition(env, &parent),
         _ if indexed(suffix, "hcongr_") => env.contains(&parent),

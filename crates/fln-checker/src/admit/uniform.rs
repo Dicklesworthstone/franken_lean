@@ -4,9 +4,11 @@
 //! telescopes, never copied from the recursor being checked. Recursive fields
 //! must use the original parameters and universes; indices may change. Their
 //! actual index expressions determine every induction hypothesis and recursive
-//! call. Strictly positive function-valued children retain their argument telescopes.
-//! A single family whose written type does not reach its sort is read through
-//! weak head normalization, as the pin reads it; mutual and nested blocks are not.
+//! call. Strictly positive function-valued children retain their argument telescopes,
+//! including binders and recursive applications exposed by no-delta reduction.
+//! Single and mutual family signatures whose written type does not reach its
+//! sort are read through weak head normalization in the predecessor environment.
+//! Nested translation still requires an exposed original family telescope.
 //! Nested occurrences under unrelated type constructors remain unsupported.
 mod mutual;
 mod nested;
@@ -19,7 +21,7 @@ use crate::term::{
     TermBudget, TermOutcome, copy_compact_subterm_with, raise_external_bounds_with,
     substitute_bound_with,
 };
-use crate::whnf::{WhnfContext, whnf_at_with};
+use crate::whnf::{WhnfContext, whnf_at_with, whnf_core_at_with};
 use std::collections::BTreeMap;
 
 /// A family's telescope as the pin reads it. `check_inductive_types` takes the
@@ -41,7 +43,7 @@ enum Telescope {
     Miscounted,
     /// Reduction completed at a head that is neither a binder nor a sort.
     Stuck,
-    /// The independent reducer did not complete: no answer either way.
+    /// The independent reducer refused an unsupported operation.
     Unreduced,
 }
 
@@ -156,9 +158,11 @@ impl Audit<'_> {
         }
     }
 
-    /// KR-607 inspects occurrences, not the induction hypotheses generated for
-    /// them. In unsafe blocks a negative/nonuniform field can mention a family
-    /// without being a recursive argument of its recursor (KR-605/801).
+    /// KR-607 inspects the written fields, not their reduced types or generated
+    /// induction hypotheses (`inductive.cpp:264-310`). A head redex can expose
+    /// function binders without making the written field reflexive. In unsafe
+    /// blocks a negative/nonuniform field can mention a family without being
+    /// a recursive argument of its recursor (KR-605/801).
     fn occurrence_flags(
         &mut self,
         fields: &[Binder],
@@ -700,6 +704,34 @@ impl Audit<'_> {
         builder.finish(root).ok_or_else(overflow)
     }
 
+    /// Use the written telescope when it already exposes the claimed binders
+    /// and result sort; otherwise read it through WHNF as the pin does. The
+    /// caller must still check the ORIGINAL declaration in this predecessor
+    /// environment before staging the family or any of its siblings.
+    fn family_telescope(
+        &mut self,
+        environment: &ConstantEnvironment,
+        inductive: &ConstantEntry,
+        count: usize,
+    ) -> Result<WireExpr, InductiveVerdict> {
+        let declaration = inductive.declaration();
+        let type_ = declaration.type_();
+        let written = peel_binders_at(type_, type_.root(), count);
+        match written {
+            Some((_, tail)) if is_sort_at(type_, tail) => Ok(type_.clone()),
+            _ => match self.reduced_telescope(environment, declaration, count)? {
+                Telescope::Exposed(reduced) => Ok(reduced),
+                // A completed reduction can establish that the claimed binder
+                // count is wrong. An unavailable reduction cannot reject it.
+                Telescope::Miscounted => Err(constructor_error(inductive.name())),
+                Telescope::Stuck if written.is_none() => Err(constructor_error(inductive.name())),
+                Telescope::Stuck | Telescope::Unreduced => Err(InductiveVerdict::Deferred(
+                    InductiveSupportLimit::ResultUniverse,
+                )),
+            },
+        }
+    }
+
     /// Read `declaration`'s telescope through weak head normalization, as the
     /// pin does (see [`Telescope`]): reduce the remaining type, take a binder
     /// while one is exposed, and stop at a sort. The reduction runs on the
@@ -728,16 +760,21 @@ impl Audit<'_> {
                 &mut *self.cancelled,
             ) {
                 WhnfOutcome::Complete(result) => result.term,
-                WhnfOutcome::Inconclusive(stop) if stop.missing_theorem_body().is_some() => {
+                WhnfOutcome::Inconclusive(stop) => {
                     return Err(InductiveVerdict::Inconclusive(
                         InductiveStop::TelescopeWhnf {
                             stop: Box::new(stop),
                         },
                     ));
                 }
-                WhnfOutcome::Refused(_)
-                | WhnfOutcome::Inconclusive(_)
-                | WhnfOutcome::InternalFault(_) => return Ok(Telescope::Unreduced),
+                WhnfOutcome::InternalFault(fault) => {
+                    return Err(InductiveVerdict::InternalFault(
+                        InductiveFault::TelescopeWhnf {
+                            fault: Box::new(fault),
+                        },
+                    ));
+                }
+                WhnfOutcome::Refused(_) => return Ok(Telescope::Unreduced),
             };
             match reduced.node(reduced.root()) {
                 Some(ExprNode::Forall {
@@ -773,6 +810,73 @@ impl Audit<'_> {
             }
         }
     }
+}
+
+/// `term`'s telescope with its codomain in weak head normal form (no delta), or
+/// `None` when nothing reduces or a required operation is unsupported. Callers
+/// recheck every exposed function domain for positivity before classifying the
+/// child. Only that classification uses this term: the constructor's written
+/// field type is retained in the reconstructed minor and computation rule.
+fn reduced_codomain(
+    audit: &mut Audit<'_>,
+    term: &WireExpr,
+) -> Result<Option<WireExpr>, InductiveVerdict> {
+    let mut binders = Vec::new();
+    let mut tail = term.root();
+    loop {
+        audit.tick()?;
+        match term.node(tail) {
+            Some(ExprNode::Metadata { expression, .. }) => tail = *expression,
+            Some(ExprNode::Forall {
+                binder_name,
+                binder_type,
+                body,
+                style,
+            }) => {
+                binders.push(Binder {
+                    name: binder_name.clone(),
+                    style: *style,
+                    domain: audit.piece(term, *binder_type)?,
+                });
+                tail = *body;
+            }
+            _ => break,
+        }
+    }
+    let result = match whnf_core_at_with(
+        term,
+        tail,
+        &WhnfContext::default(),
+        audit.budget.inference.whnf,
+        &mut *audit.cancelled,
+    ) {
+        WhnfOutcome::Complete(result) => result,
+        WhnfOutcome::Refused(_) => return Ok(None),
+        WhnfOutcome::Inconclusive(stop) => {
+            return Err(InductiveVerdict::Inconclusive(
+                InductiveStop::TelescopeWhnf {
+                    stop: Box::new(stop),
+                },
+            ));
+        }
+        WhnfOutcome::InternalFault(fault) => {
+            return Err(InductiveVerdict::InternalFault(
+                InductiveFault::TelescopeWhnf {
+                    fault: Box::new(fault),
+                },
+            ));
+        }
+    };
+    if result.reductions == 0 {
+        return Ok(None);
+    }
+    let mut builder = StructuralTermBuilder::new();
+    let mut root = audit.import(&mut builder, &result.term)?;
+    for binder in binders.iter().rev() {
+        let domain = audit.import(&mut builder, &binder.domain)?;
+        root = builder.forall_name(&binder.name, binder.style, domain, root);
+    }
+    audit.finish(builder, root).map(Some)
 }
 
 /// Whether a single family whose WRITTEN telescope does not reach its result
@@ -1217,28 +1321,7 @@ fn check(
             },
         ));
     }
-    // The family telescope as the pin reads it (`Telescope`). A written
-    // telescope that reaches its sort after the claimed binders is read as
-    // written; reduction leaves a binder or a sort unchanged.
-    let written = peel_binders_at(declaration.type_(), declaration.type_().root(), p + q);
-    let family_type = match written {
-        Some((_, tail)) if is_sort_at(declaration.type_(), tail) => declaration.type_().clone(),
-        _ => match audit.reduced_telescope(environment, declaration, p + q)? {
-            Telescope::Exposed(reduced) => reduced,
-            // Reject an impossible claimed telescope rather than treating
-            // malformed parameter metadata as an unsupported unsafe
-            // declaration: the completed reduction exposes a different
-            // number of binders, or too few are written and it stops at a
-            // head that is neither a binder nor a sort.
-            Telescope::Miscounted => return Err(constructor_error(name)),
-            Telescope::Stuck if written.is_none() => return Err(constructor_error(name)),
-            Telescope::Stuck | Telescope::Unreduced => {
-                return Err(InductiveVerdict::Deferred(
-                    InductiveSupportLimit::ResultUniverse,
-                ));
-            }
-        },
-    };
+    let family_type = audit.family_telescope(environment, inductive, p + q)?;
     if !sort_result(&family_type, (p + q) as u32) {
         return Err(InductiveVerdict::Deferred(
             InductiveSupportLimit::ResultUniverse,
@@ -1321,7 +1404,7 @@ fn check(
     let mut constructors = Vec::with_capacity(n);
     let mut seen_constructors = BTreeSet::new();
     let mut total_fields = 0usize;
-    let mut unsafe_flags = (false, false);
+    let mut occurrence_flags = (false, false);
     for (index, ctor_name) in metadata.constructors().iter().enumerate() {
         audit.tick()?;
         if !seen_constructors.insert(ctor_name) {
@@ -1383,31 +1466,41 @@ fn check(
             return Err(constructor_error(ctor_name));
         }
         let (fields, result) = audit.peel(&field_tail, f)?;
-        if audit.safety == ConstantSafety::Unsafe {
-            let (recursive, reflexive) =
-                audit.occurrence_flags(&fields, std::slice::from_ref(name))?;
-            unsafe_flags.0 |= recursive;
-            unsafe_flags.1 |= reflexive;
-        }
+        let (recursive, reflexive) = audit.occurrence_flags(&fields, std::slice::from_ref(name))?;
+        occurrence_flags.0 |= recursive;
+        occurrence_flags.1 |= reflexive;
         let result_indices = audit
             .family_indices(&result, name, levels, p, f, q)?
             .ok_or_else(|| constructor_error(ctor_name))?;
         let mut field_locals = locals.clone();
         let mut recursive = Vec::new();
         for (field_index, field) in fields.iter().enumerate() {
-            if let Some(child) =
-                audit.recursive_field(&field.domain, name, levels, p, field_index, q)?
-            {
-                recursive.push(child);
-            } else if audit.safety == ConstantSafety::Safe {
+            let mut reduced = None;
+            loop {
+                let domain = reduced.as_ref().unwrap_or(&field.domain);
+                if let Some(child) =
+                    audit.recursive_field(domain, name, levels, p, field_index, q)?
+                {
+                    recursive.push(child);
+                    break;
+                }
                 let probe = ConstructorField {
-                    source: &field.domain,
+                    source: domain,
                     name: &field.name,
                     style: field.style,
-                    type_root: field.domain.root(),
+                    type_root: domain.root(),
                 };
-                if field_mentions_inductive(&probe, name, audit.comparison, audit.cancelled)? {
+                if !field_mentions_inductive(&probe, name, audit.comparison, audit.cancelled)? {
+                    break;
+                }
+                // Like the mutual route, retry classification after exposing
+                // a head redex. Newly exposed binders must pass positivity too.
+                if let Some(next) = reduced_codomain(audit, domain)? {
+                    reduced = Some(next);
+                } else if audit.safety == ConstantSafety::Safe {
                     return Err(InductiveVerdict::Deferred(InductiveSupportLimit::Recursive));
+                } else {
+                    break;
                 }
             }
             let open = audit.open(&field.domain, &field_locals)?;
@@ -1463,17 +1556,7 @@ fn check(
             result_indices,
         });
     }
-    let (recursive, reflexive) = if audit.safety == ConstantSafety::Unsafe {
-        unsafe_flags
-    } else {
-        (
-            constructors.iter().any(|c| !c.recursive.is_empty()),
-            constructors
-                .iter()
-                .flat_map(|c| &c.recursive)
-                .any(|field| !field.arguments.is_empty()),
-        )
-    };
+    let (recursive, reflexive) = occurrence_flags;
     if metadata.is_reflexive() != reflexive || metadata.is_recursive() != recursive {
         return Err(constructor_error(name));
     }

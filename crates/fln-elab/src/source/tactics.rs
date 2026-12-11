@@ -716,7 +716,7 @@ enum Work<'a> {
     Close(ProofGoal, Expr),
     Script(ProofGoal, Vec<&'a Syntax>),
     EliminationPreTactic(ProofGoal, eliminate::PreTactic<'a>),
-    Term(ProofGoal, &'a Syntax),
+    Term(ProofGoal, &'a Syntax, Option<matching::SourceBranchTyping>),
     EndScript(Vec<&'a Syntax>, usize),
 }
 #[derive(Clone)]
@@ -826,9 +826,8 @@ pub(super) enum ProofAction<'a> {
     },
     Generalize {
         goal: ProofGoal,
-        name: Name,
-        equality: Option<Name>,
-        expression: &'a Syntax,
+        arguments: Vec<(Name, Option<Name>, &'a Syntax)>,
+        hypotheses: Vec<FVarId>,
     },
     Cases {
         goal: ProofGoal,
@@ -870,6 +869,7 @@ pub(super) enum ProofAction<'a> {
     MatchTerm {
         syntax: &'a Syntax,
         goal: ProofGoal,
+        source: Option<matching::SourceBranchTyping>,
     },
     Complete(Typed),
     OwnedComplete(imported_macros::TacticCompletion),
@@ -1088,8 +1088,20 @@ impl Context {
         &mut self,
         left: &Expr,
         right: &Expr,
-        budget: UnificationBudget,
+        mut budget: UnificationBudget,
     ) -> Result<bool, NatDefinitionElabError> {
+        let stripped = if let Some(config) = self.simp_reductions {
+            config.configure(&mut budget);
+            Some((
+                self.without_source_ascriptions(left)?,
+                self.without_source_ascriptions(right)?,
+            ))
+        } else {
+            None
+        };
+        let (left, right) = stripped
+            .as_ref()
+            .map_or((left, right), |(left, right)| (left, right));
         match self.txn.unify(left, right, budget) {
             Ok(report) => {
                 assert!(report.awakened.is_empty(), "private source queue");
@@ -1571,10 +1583,14 @@ impl Context {
                     self.finish_tactic_options(proof, *scope)?;
                     continue;
                 }
-                Work::Term(mut goal, syntax) => {
+                Work::Term(mut goal, syntax, source) => {
                     self.txn.lctx = goal.lctx.clone();
                     goal.target = self.instantiate(&goal.target)?;
-                    return Ok(ProofAction::MatchTerm { syntax, goal });
+                    return Ok(ProofAction::MatchTerm {
+                        syntax,
+                        goal,
+                        source,
+                    });
                 }
                 Work::Script(goal, instructions) => {
                     let parent = std::mem::replace(&mut proof.instructions, instructions);
@@ -2500,43 +2516,46 @@ impl Context {
         } else if kind == &parser_kind(&["Tactic", "revert"]) {
             self.revert_proof_locals(proof, goal, args)?;
         } else if kind == &parser_kind(&["Tactic", "generalize"]) {
-            // `"generalize " generalizeArg,+ (location)?`: one argument, at the goal.
             let [keyword, arguments, location] = args.as_slice() else {
                 return Err(error(TacticError::MalformedScript));
             };
             expect_atom(keyword, "generalize", "generalize keyword")?;
-            expect_empty_null(location, "goal-only generalize location")?;
-            let [argument] = expect_null_args(arguments, "generalize arguments")? else {
+            let mut parsed = Vec::new();
+            for argument in rcases::separated(arguments, ",")? {
+                self.tick()?;
+                let [
+                    witness,
+                    expression,
+                    equality,
+                    Syntax::Ident { val: name, .. },
+                ] = expect_node(
+                    argument,
+                    &parser_kind(&["Tactic", "generalizeArg"]),
+                    4,
+                    "generalize argument",
+                )?
+                else {
+                    return Err(error(TacticError::MalformedScript));
+                };
+                expect_atom(equality, "=", "generalize equality")?;
+                let equation = match expect_null_args(witness, "generalize witness")? {
+                    [] => None,
+                    [Syntax::Ident { val, .. }, colon] => {
+                        expect_atom(colon, ":", "generalize witness colon")?;
+                        Some(val.clone())
+                    }
+                    _ => return Err(error(TacticError::MalformedScript)),
+                };
+                parsed.push((name.clone(), equation, expression));
+            }
+            if parsed.is_empty() {
                 return Err(error(TacticError::MalformedScript));
-            };
-            let [
-                witness,
-                expression,
-                equality,
-                Syntax::Ident { val: name, .. },
-            ] = expect_node(
-                argument,
-                &parser_kind(&["Tactic", "generalizeArg"]),
-                4,
-                "generalize argument",
-            )?
-            else {
-                return Err(error(TacticError::MalformedScript));
-            };
-            expect_atom(equality, "=", "generalize equality")?;
-            let equality = match expect_null_args(witness, "generalize witness")? {
-                [] => None,
-                [Syntax::Ident { val, .. }, colon] => {
-                    expect_atom(colon, ":", "generalize witness colon")?;
-                    Some(val.clone())
-                }
-                _ => return Err(error(TacticError::MalformedScript)),
-            };
+            }
+            let hypotheses = self.generalization_locations(location)?;
             return Ok(Some(ProofAction::Generalize {
                 goal,
-                name: name.clone(),
-                equality,
-                expression,
+                arguments: parsed,
+                hypotheses,
             }));
         } else if kind == &parser_kind(&["Tactic", "change"]) {
             let [keyword, target, location] = args.as_slice() else {

@@ -25,6 +25,40 @@ impl NativeSyntaxModule {
 }
 
 impl FileGrammar {
+    /// The current source module, independent of the modules that declared its parsers.
+    pub fn module_name(&self) -> Option<&Name> {
+        self.module.as_ref()
+    }
+
+    /// Parser declarations available for checked source macro registration.
+    /// Physical keys enter only through an independently checked source projection.
+    pub fn macro_key_declarations(&self) -> impl Iterator<Item = &SyntaxDecl> {
+        self.declared
+            .iter()
+            .filter(|declaration| !self.local_declared.contains(&declaration.decl))
+            .chain(&self.native_imported)
+            .chain(self.native_scoped.values().flatten())
+            .chain(self.artifact_macro_keys.values())
+            .map(Arc::as_ref)
+    }
+
+    /// Supply a checked physical parser as the target of later source rules.
+    /// This step adds neither parser rows nor tokens. The caller installs the
+    /// full ordered parser projection after replaying earlier source modules.
+    pub fn seed_artifact_macro_key(&mut self, parser: Arc<SyntaxDecl>) -> Result<(), &'static str> {
+        if parser.category.is_none()
+            || !matches!(&parser.descr, Descr::Node { kind, .. } | Descr::TrailingNode { kind, .. } if kind == &parser.decl)
+            || self.native_rule_counts.contains_key(&parser.decl)
+            || self.runtime_macro_kinds.contains(&parser.decl)
+            || self.constants.contains(&parser.decl)
+        {
+            return Err("an imported macro key is unavailable for native registration");
+        }
+        self.native_rule_counts.insert(parser.decl.clone(), 0);
+        self.artifact_macro_keys.insert(parser.decl.clone(), parser);
+        Ok(())
+    }
+
     /// Capture only this file's global/scoped additions. Scope activation is
     /// lexical state and is deliberately not an exported registration.
     pub fn export_native(&self) -> Result<NativeSyntaxModule, &'static str> {
@@ -103,7 +137,10 @@ impl FileGrammar {
             }
         }
         for decl in &module.declarations {
-            if self.constants.contains(&decl.decl) || !names.insert(decl.decl.clone()) {
+            if self.constants.contains(&decl.decl)
+                || self.artifact_macro_keys.contains_key(&decl.decl)
+                || !names.insert(decl.decl.clone())
+            {
                 return Err("an imported syntax declaration is already declared");
             }
             if decl.category.as_ref().is_some_and(|category| {
@@ -147,6 +184,7 @@ impl FileGrammar {
             let descr = declarations
                 .iter()
                 .chain(&self.native_imported)
+                .chain(self.artifact_macro_keys.values())
                 .chain(&self.declared)
                 .chain(self.scoped.values().flatten())
                 .chain(self.native_scoped.values().flatten())
@@ -159,6 +197,9 @@ impl FileGrammar {
                     return Err("an imported macro registration has inconsistent scopes");
                 }
                 previous_scope = scope;
+                if rule.throws_unsupported && (rule.rhs != Syntax::Missing || rule.prechecked) {
+                    return Err("an unsupported macro clause carries a syntax template");
+                }
                 if let Some(pattern) = &rule.pattern {
                     let Syntax::Node {
                         kind: pattern_kind,
@@ -179,12 +220,8 @@ impl FileGrammar {
                 } else if atoms::is_kind(kind) {
                     return Err("an imported atomic macro has no quoted pattern");
                 }
-                if !rule.is_throw_unsupported()
-                    && macro_body::contains_throw_unsupported_sentinel(&rule.rhs)
-                {
-                    return Err(
-                        "an imported macro template contains an internal throwUnsupported sentinel",
-                    );
+                if rule.throws_unsupported && (rule.rhs != Syntax::Missing || rule.prechecked) {
+                    return Err("an imported unsupported macro clause carries a syntax template");
                 }
                 quotation::capture_kinds::imported(rule, descr)?;
             }
@@ -303,6 +340,7 @@ pub(super) fn flat_case(rule: &NotationRule) -> NotationRule {
     NotationRule {
         variables: rule.variables.clone(),
         rhs: rule.rhs.clone(),
+        throws_unsupported: rule.throws_unsupported,
         prechecked: rule.prechecked,
         pattern: rule.pattern.clone(),
         source: rule.source.clone(),

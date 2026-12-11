@@ -93,19 +93,9 @@ impl<'a> PublicWorld<'a> {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<()>, EngineExecutionError> {
-        let [row] = admitted.admissions.as_slice() else {
+        if admitted.admissions.is_empty() {
             return Err(EngineExecutionError::UnexpectedPublication {
-                detail: "a source parser must have exactly one checked implementation",
-            });
-        };
-        let Declaration::Defn(definition) = &row.declaration else {
-            return Err(EngineExecutionError::UnexpectedPublication {
-                detail: "a source parser implementation must be a definition",
-            });
-        };
-        if definition.safety != DefinitionSafety::Safe {
-            return Err(EngineExecutionError::UnexpectedPublication {
-                detail: "a source parser implementation must be safe",
+                detail: "a source grammar command must have checked implementations",
             });
         }
         if self
@@ -116,19 +106,34 @@ impl<'a> PublicWorld<'a> {
                 "source-module/public-parser",
             )));
         }
-        let interface = if scope.expose_definitions {
-            Declaration::Defn(definition.clone())
-        } else {
-            Declaration::Axiom(fln_env::constants::AxiomVal {
-                base: definition.base.clone(),
-                is_unsafe: false,
+        let interfaces = admitted
+            .admissions
+            .iter()
+            .map(|row| {
+                let Declaration::Defn(definition) = &row.declaration else {
+                    return Err(EngineExecutionError::UnexpectedPublication {
+                        detail: "a source parser implementation must be a definition",
+                    });
+                };
+                if definition.safety != DefinitionSafety::Safe {
+                    return Err(EngineExecutionError::UnexpectedPublication {
+                        detail: "a source parser implementation must be safe",
+                    });
+                }
+                Ok(if scope.expose_definitions {
+                    Declaration::Defn(definition.clone())
+                } else {
+                    Declaration::Axiom(fln_env::constants::AxiomVal {
+                        base: definition.base.clone(),
+                        is_unsafe: false,
+                    })
+                })
             })
-        };
-        let checked = match self.engine.admit_declarations(
-            std::slice::from_ref(&interface),
-            options,
-            limits,
-        )? {
+            .collect::<Result<Vec<_>, EngineExecutionError>>()?;
+        let checked = match self
+            .engine
+            .admit_declarations(&interfaces, options, limits)?
+        {
             Outcome::Complete(checked) => checked,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
@@ -149,7 +154,7 @@ impl<'a> PublicWorld<'a> {
             )));
         }
         self.engine = checked.engine;
-        self.declarations.push(interface);
+        self.declarations.extend(interfaces);
         Ok(Outcome::Complete(()))
     }
 

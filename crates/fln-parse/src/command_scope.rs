@@ -40,6 +40,8 @@ pub enum ScopeCommand {
     Variable(Syntax),
     Include(Vec<Name>),
     Omit(Vec<Name>),
+    /// Mixed name and instance-type selectors in the original command tree.
+    OmitBinders(Syntax),
     Simp(attributes::SimpAttribute),
     /// Preserve the attribute kinds and source order for checked symmetry
     /// registration, including lexical `local` and namespace `scoped` entries.
@@ -963,6 +965,20 @@ pub fn parse(source: &[u8]) -> Result<Option<ScopeCommand>, DefinitionParseError
     }
     if keyword == "variable" {
         return variables::parse(&view, &tokens).map(|syntax| Some(ScopeCommand::Variable(syntax)));
+    }
+    if keyword == "omit"
+        && tokens
+            .iter()
+            .any(|token| matches!(&token.kind, TokenKind::Symbol(s) if s == "["))
+    {
+        let parsed = crate::parse_source_command(source)?;
+        if crate::extensions::is_active_command_macro(parsed.syntax()) {
+            return Ok(None);
+        }
+        return Ok(
+            (parsed.syntax().kind() == Some(&parser_kind(&["Command", "omit"])))
+                .then(|| ScopeCommand::OmitBinders(parsed.syntax().clone())),
+        );
     }
     if keyword == "attribute" {
         if let Some(attribute) = attributes::parse_constructor_elims(&view, &tokens)? {

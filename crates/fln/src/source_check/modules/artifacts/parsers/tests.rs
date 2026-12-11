@@ -53,6 +53,7 @@ fn scoped_registration_preserves_duplicate_tokens_but_exports_kinds_globally() {
     let rows = registrations(
         &name("Library"),
         &module(vec![declaration.clone()]),
+        &[],
         &BTreeMap::new(),
         &mut meter(),
     )
@@ -137,6 +138,7 @@ fn aliases_expand_their_exact_antiquotation_collectors_without_registering_the_a
     let rows = registrations(
         &name("Library"),
         &module(vec![exported.clone()]),
+        &[],
         &imported,
         &mut meter(),
     )
@@ -177,6 +179,68 @@ fn aliases_expand_their_exact_antiquotation_collectors_without_registering_the_a
 }
 
 #[test]
+fn flattened_aliases_retain_only_used_static_helpers_for_override_checks() {
+    // These are data products for the producer walk, not import receipts.
+    // The real receipt/admission door is covered by alias_source_tests.
+    let first = declaration("firstAlias", Descr::Symbol("first%".into()));
+    let second = declaration("secondAlias", Descr::Symbol("second%".into()));
+    let unused = declaration("unusedAlias", Descr::Symbol("unused%".into()));
+    let helper = Name::from_components(["Dependency", "helper"]);
+    let unused_helper = Name::from_components(["Dependency", "unusedHelper"]);
+    let imported = [first.clone(), second.clone(), unused.clone()]
+        .into_iter()
+        .map(|declaration| (declaration.decl.clone(), declaration))
+        .collect();
+    let dependencies = BTreeMap::from([
+        (
+            first.decl.clone(),
+            BTreeSet::from([second.decl.clone(), helper.clone()]),
+        ),
+        (second.decl.clone(), BTreeSet::from([helper.clone()])),
+        (unused.decl.clone(), BTreeSet::from([unused_helper.clone()])),
+    ]);
+    let own = module(vec![declaration(
+        "useAliases",
+        Descr::Binary(
+            name("andthen"),
+            Box::new(Descr::Parser(first.decl.clone())),
+            Box::new(Descr::Parser(second.decl.clone())),
+        ),
+    )]);
+    let producers = code_producers(
+        &name("Library"),
+        &own,
+        &imported,
+        &dependencies,
+        &mut meter(),
+    )
+    .unwrap();
+    assert_eq!(
+        producers,
+        BTreeSet::from([
+            own.declarations[0].decl.clone(),
+            first.decl.clone(),
+            second.decl.clone(),
+            helper,
+        ]),
+    );
+    assert!(!producers.contains(&unused.decl));
+    assert!(!producers.contains(&unused_helper));
+    let mut bounded = meter();
+    bounded.limits.max_work = 1;
+    assert!(matches!(
+        code_producers(
+            &name("Library"),
+            &own,
+            &imported,
+            &dependencies,
+            &mut bounded
+        ),
+        Err(SourceModuleCheckError::Limit { .. })
+    ));
+}
+
+#[test]
 fn repetition_registers_splice_tokens_and_kinds_in_pinned_composition_order() {
     let repeated = declaration(
         "manyAtoms",
@@ -185,6 +249,7 @@ fn repetition_registers_splice_tokens_and_kinds_in_pinned_composition_order() {
     let rows = registrations(
         &name("Library"),
         &module(vec![repeated]),
+        &[],
         &BTreeMap::new(),
         &mut meter(),
     )
@@ -215,6 +280,7 @@ fn tokens_use_the_pinned_four_character_whitespace_predicate() {
     let rows = registrations(
         &name("Library"),
         &module(vec![token]),
+        &[],
         &BTreeMap::new(),
         &mut meter(),
     )
@@ -250,6 +316,7 @@ fn unsupported_aliases_missing_receipts_and_cycles_are_capability_refusals() {
             registrations(
                 &name("Library"),
                 &module(vec![declaration("bad", body)]),
+                &[],
                 &BTreeMap::new(),
                 &mut meter(),
             )
@@ -262,6 +329,7 @@ fn unsupported_aliases_missing_receipts_and_cycles_are_capability_refusals() {
         registrations(
             &name("Library"),
             &module(vec![recursive]),
+            &[],
             &BTreeMap::new(),
             &mut meter(),
         )
@@ -278,13 +346,13 @@ fn registration_work_bytes_and_recursive_alias_expansion_remain_bounded() {
     let mut bounded = meter();
     bounded.limits.max_work = 2;
     assert!(matches!(
-        registrations(&name("Library"), &own, &BTreeMap::new(), &mut bounded),
+        registrations(&name("Library"), &own, &[], &BTreeMap::new(), &mut bounded),
         Err(SourceModuleCheckError::Limit { .. })
     ));
     let mut bounded = meter();
     bounded.limits.max_extension_bytes = 0;
     assert!(matches!(
-        registrations(&name("Library"), &own, &BTreeMap::new(), &mut bounded),
+        registrations(&name("Library"), &own, &[], &BTreeMap::new(), &mut bounded),
         Err(SourceModuleCheckError::Limit { .. })
     ));
     let mut nested = Descr::Symbol("leaf%".into());
@@ -295,6 +363,7 @@ fn registration_work_bytes_and_recursive_alias_expansion_remain_bounded() {
         registrations(
             &name("Library"),
             &module(vec![declaration("deep", nested)]),
+            &[],
             &BTreeMap::new(),
             &mut meter(),
         ),
@@ -304,6 +373,105 @@ fn registration_work_bytes_and_recursive_alias_expansion_remain_bounded() {
         })
     ));
 }
+
+#[test]
+fn categories_precede_their_quotations_and_keep_source_order_with_attribute_builders() {
+    // Qualified source names have separate components. The collector's helper
+    // deliberately constructs a single leaf for parser-combinator spellings.
+    let name = |value: &str| Name::from_components(value.split('.'));
+    let categories = [
+        ArtifactCategory {
+            category: name("Zebra.expr"),
+            declaration: name("Lean.Parser.Category.Zebra.expr"),
+            behavior: IdentBehavior::Both,
+            quotation: name("Library.Zebra.expr.quot"),
+        },
+        ArtifactCategory {
+            category: name("Alpha.expr"),
+            declaration: name("Lean.Parser.Category.Alpha.expr"),
+            behavior: IdentBehavior::Symbol,
+            quotation: name("Library.Alpha.expr.quot"),
+        },
+    ];
+    let own = module(vec![
+        declaration("before", Descr::Symbol("before%".into())),
+        declaration("Zebra.expr.quot", Descr::Cat(name("Zebra.expr"), 0)),
+        declaration("between", Descr::Symbol("between%".into())),
+        declaration("Alpha.expr.quot", Descr::Cat(name("Alpha.expr"), 0)),
+    ]);
+    // The helper's spelling is one leaf; use the real structural quotation names.
+    let mut own = own;
+    for (index, category) in [(1, &categories[0]), (3, &categories[1])] {
+        let declaration = Arc::make_mut(&mut own.declarations[index]);
+        declaration.decl = category.quotation.clone();
+        if let Descr::Node { kind, .. } = &mut declaration.descr {
+            *kind = category.quotation.clone();
+        }
+    }
+    let rows = registrations(
+        &name("Library"),
+        &own,
+        &categories,
+        &BTreeMap::new(),
+        &mut meter(),
+    )
+    .unwrap();
+    let events: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match &row.kind {
+            ParserEntryKind::Category {
+                category, behavior, ..
+            } => Some((category.clone(), Some(*behavior))),
+            ParserEntryKind::Parser { declaration, .. } => Some((declaration.clone(), None)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            (name("Library.before"), None),
+            (name("Zebra.expr"), Some(LeadingIdentBehavior::Both)),
+            (name("Library.Zebra.expr.quot"), None),
+            (name("Library.between"), None),
+            (name("Alpha.expr"), Some(LeadingIdentBehavior::Symbol)),
+            (name("Library.Alpha.expr.quot"), None),
+        ],
+    );
+    let attributes = category_attributes(&name("Library"), &categories, &mut meter()).unwrap();
+    assert_eq!(
+        attributes,
+        vec![
+            ParserAttributeEntry {
+                attribute: name("Zebra.expr_parser"),
+                category: name("Zebra.expr"),
+                declaration: name("Lean.Parser.Category.Zebra.expr"),
+            },
+            ParserAttributeEntry {
+                attribute: name("Alpha.expr_parser"),
+                category: name("Alpha.expr"),
+                declaration: name("Lean.Parser.Category.Alpha.expr"),
+            },
+        ],
+    );
+    let reversed = [categories[1].clone(), categories[0].clone()];
+    capability(
+        registrations(
+            &name("Library"),
+            &own,
+            &reversed,
+            &BTreeMap::new(),
+            &mut meter(),
+        )
+        .unwrap_err(),
+    );
+    let mut bounded = meter();
+    bounded.limits.max_extension_bytes = 0;
+    assert!(matches!(
+        category_attributes(&name("Library"), &categories, &mut bounded),
+        Err(SourceModuleCheckError::Limit { .. })
+    ));
+}
+
 #[test]
 fn hygiene_info_collects_its_ordinary_kind_before_antiquotation_kinds() {
     let owner = name("Library");

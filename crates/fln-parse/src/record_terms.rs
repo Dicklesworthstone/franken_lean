@@ -7,6 +7,7 @@ pub(super) struct RecordFrame {
     rows: Vec<Syntax>,
     field: Option<Field>,
     colon: Option<usize>,
+    ellipsis: Option<usize>,
     sources: Vec<Syntax>,
     source_mode: bool,
     with_token: Option<usize>,
@@ -41,6 +42,21 @@ fn frame(record: RecordFrame) -> BoundedTermFrame {
         argument_floor: None,
     }
 }
+fn take_ellipsis(
+    record: &mut RecordFrame,
+    view: &SourceView,
+    tokens: &[LexedToken],
+    cursor: &mut usize,
+    end: usize,
+) -> Result<(), NatDefinitionParseError> {
+    record.ellipsis = Some(*cursor);
+    *cursor += 1;
+    if *cursor < end && (symbol(tokens, *cursor, "}") || symbol(tokens, *cursor, ":")) {
+        Ok(())
+    } else {
+        Err(refuse(view, tokens, *cursor))
+    }
+}
 fn push_field(
     mut record: RecordFrame,
     frames: &mut Vec<BoundedTermFrame>,
@@ -53,6 +69,11 @@ fn push_field(
     if record.source_mode
         || (*cursor < end && (symbol(tokens, *cursor, "}") || symbol(tokens, *cursor, ":")))
     {
+        frames.push(frame(record));
+        return Ok(());
+    }
+    if *cursor < end && symbol(tokens, *cursor, "..") {
+        take_ellipsis(&mut record, view, tokens, cursor, end)?;
         frames.push(frame(record));
         return Ok(());
     }
@@ -77,11 +98,15 @@ fn push_field(
         && (symbol(tokens, *cursor, ",")
             || symbol(tokens, *cursor, "}")
             || symbol(tokens, *cursor, ":")
+            || symbol(tokens, *cursor, "..")
             || line_ends)
     {
         // A colon after a field abbreviation is the enclosing record's type,
         // as in `{ value : Box Nat }`.
         record.field = Some(Field::Abbreviation(name));
+        if symbol(tokens, *cursor, "..") && !(line_ends && column(view, tokens, *cursor) == floor) {
+            take_ellipsis(&mut record, view, tokens, cursor, end)?;
+        }
         frames.push(frame(record));
     } else {
         let prefix = term_binders::Prefix::field(leaves, view, tokens, name, cursor, end)?;
@@ -146,6 +171,7 @@ pub(super) fn open(
         rows: Vec::new(),
         field: None,
         colon: None,
+        ellipsis: None,
         sources: Vec::new(),
         source_mode,
         with_token: None,
@@ -214,7 +240,8 @@ pub(super) fn delimiter(
         frames.push(frame(record));
     } else {
         let open = record.open;
-        let plain = record.with_token.is_none() && record.colon.is_none();
+        let plain =
+            record.with_token.is_none() && record.colon.is_none() && record.ellipsis.is_none();
         let term = Syntax::node(
             parser_kind(&["Term", "structInst"]),
             vec![
@@ -229,7 +256,10 @@ pub(super) fn delimiter(
                 ),
                 Syntax::node(
                     parser_kind(&["Term", "optEllipsis"]),
-                    vec![null_node(Vec::new())],
+                    vec![null_node(match record.ellipsis {
+                        Some(at) => vec![leaves.leaf(at)?],
+                        None => Vec::new(),
+                    })],
                 ),
                 annotation,
                 leaves.leaf(at)?,
@@ -414,7 +444,8 @@ pub(super) fn layout(
         && at > 0
         && view.normalized().line_of(tokens[at].extent.start())
             > view.normalized().line_of(tokens[at - 1].extent.end())
-        && column(view, tokens, at) == field_column
+        && (column(view, tokens, at) == field_column
+            || (symbol(tokens, at, "..") && column(view, tokens, at) < field_column))
 }
 
 /// A line break that [`layout`] found: the field ends, an empty separator follows it, and the
@@ -432,7 +463,10 @@ pub(super) fn line_break(
     let mut current = frames.pop().expect("record term frame");
     let mut record = current.record.take().expect("record line break");
     finish_field(leaves, view, tokens, current, &mut record, at)?;
-    record.rows.push(null_node(Vec::new()));
+    // An outdented `..` follows the field list without a line-break separator.
+    if record.field_column == Some(column(view, tokens, at)) {
+        record.rows.push(null_node(Vec::new()));
+    }
     let mut cursor = at;
     if symbol(tokens, at, "}") {
         frames.push(frame(record));
@@ -470,6 +504,11 @@ mod tests {
             "def x : Factory := { make (x : Nat) : Box := { value := x } }",
             "def x (value : Nat) := { value : Box Nat }",
             "def x := { prior with f x _ := x, g (n : Nat) := n + 1 }",
+            "def x := { .. : Point }",
+            "def x (value : Nat) := { value .. : Box Nat }",
+            "def x := { value := 7, .. : Box Nat }",
+            "def x := { prior with value := 7, .. }",
+            "def x := {\n    value := 7\n  .. : Box Nat }",
         ] {
             let parsed = parse_definition(text.as_bytes()).unwrap();
             assert_eq!(parsed.reconstruct_original(), text.as_bytes());
@@ -540,6 +579,8 @@ mod tests {
             "def x := { value := 1 : Box Nat : Box Nat }",
             "def x := (1 : Nat : Nat)",
             "def x : Box Nat := { value := 1,, }",
+            "def x := { .., value := 3 : Box Nat }",
+            "def x := { value := 3, .. .. : Box Nat }",
         ] {
             assert!(
                 parse_definition(text.as_bytes()).is_err(),

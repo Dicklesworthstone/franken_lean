@@ -1,7 +1,7 @@
 //! The configuration slot of `simp`, `simp_all` and `dsimp` (`Lean.Meta.Simp.Config`,
 //! `Lean.Meta.DSimp.Config`, vendored `src/Init/MetaTypes.lean`): a field set to its declared
-//! default is accepted and changes nothing; `decide` (the pin's `simpUsingDecide`,
-//! `Lean/Meta/Tactic/Simp/Rewrite.lean:286`) and `failIfUnchanged` are honoured; any other field
+//! default is accepted and changes nothing; reduction controls, `decide` (the pin's
+//! `simpUsingDecide`, `Lean/Meta/Tactic/Simp/Rewrite.lean:286`) and `failIfUnchanged` are honoured; other fields
 //! set away from its default is refused as unsupported. Through `fln check-source` over
 //! `prelude`, `Init.SimpLemmas` and `Init.Guard`. Every accepted and rejected program is compared
 //! with the pinned `lean` v4.32.0 whenever it is present.
@@ -14,6 +14,61 @@ const HEADER: &str = "prelude\nimport Init.SimpLemmas\nimport Init.Guard\n";
 
 /// Accepted at the pin and here.
 const ACCEPTED: &[(&str, &str)] = &[
+    // `tests/elab/betaSimp.lean`: disabled reductions constrain matching too.
+    (
+        "beta_controls_normalization_and_matching",
+        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f ((fun z => z) x) = y := by\n  fail_if_success simp -beta only [h]\n  simp only [h]\n",
+    ),
+    (
+        "iota_controls_normalization_and_matching",
+        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f (Nat.rec (motive := fun _ => Nat) x (fun (_ : Nat) (r : Nat) => r) Nat.zero) = y := by\n  fail_if_success simp -iota only [h]\n  simp only [h]\n",
+    ),
+    // `reduceRec` demands full reducible WHNF for its major; it does not
+    // enable global head delta for simp or the selected branch.
+    (
+        "constructor_demands_unfold_reducible_aliases",
+        "abbrev demandedFlag : Bool := Bool.true\nabbrev keptValue (n : Nat) : Nat := n\nexample (f : Nat → Nat) (x y z : Nat) (h : f z = y) : f (Bool.rec (motive := fun _ => Nat) x z demandedFlag) = y := by\n  simp only [h]\nexample (f : Nat → Nat) (x y z : Nat) (h : f (keptValue z) = y) : f (Bool.rec (motive := fun _ => Nat) x (keptValue z) demandedFlag) = y := by\n  dsimp only\n  guard_target =ₛ f (keptValue z) = y\n  exact h\n",
+    ),
+    (
+        "zeta_controls_normalization_and_matching",
+        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f (have n := x; n) = y := by\n  fail_if_success simp -zeta only [h]\n  simp only [h]\n",
+    ),
+    (
+        "zeta_unused_is_independent",
+        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : (have unused := x; f x) = y := by\n  fail_if_success simp -zeta -zetaUnused only\n  simp -zeta only\n  guard_target =ₛ f x = y\n  exact h\n",
+    ),
+    (
+        "disabled_beta_does_not_restrict_rule_elaboration",
+        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f x = y := by\n  simp -beta only [(show (fun p : Prop => p) (f x = y) from h)]\n",
+    ),
+    (
+        "selected_delta_instantiates_its_parameters_without_beta",
+        "def configuredId (n : Nat) : Nat := n\nexample (f : Nat → Nat) (x y : Nat) (h : f x = y) : f (configuredId x) = y := by\n  simp -beta only [configuredId, h]\n",
+    ),
+    (
+        "dsimp_beta_is_scoped_to_one_call",
+        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f ((fun z => z) x) = y := by\n  fail_if_success dsimp -beta only\n  dsimp only\n  exact h\n",
+    ),
+    (
+        "dsimp_iota_is_scoped_to_one_call",
+        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f (Nat.rec (motive := fun _ => Nat) x (fun (_ : Nat) (r : Nat) => r) Nat.zero) = y := by\n  fail_if_success dsimp -iota only\n  dsimp only\n  exact h\n",
+    ),
+    (
+        "dsimp_retains_have_but_simplifies_its_value_and_body",
+        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : (have n : Nat := (fun z => z) x; f ((fun z => z) n)) = y := by\n  dsimp -zeta only\n  guard_target =ₛ (have n : Nat := x; f n) = y\n  simpa only using h\n",
+    ),
+    (
+        "simpa_respects_beta_during_target_and_evidence_simplification",
+        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f ((fun z => z) x) = y := by\n  fail_if_success simpa -beta only using h\n  simpa only using h\n",
+    ),
+    (
+        "simp_all_respects_beta",
+        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f ((fun z => z) x) = y := by\n  simp_all -beta -failIfUnchanged only\n  guard_target =ₛ f ((fun z => z) x) = y\n  simp_all only\n",
+    ),
+    (
+        "conv_respects_beta_without_requiring_progress",
+        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f ((fun z => z) x) = y := by\n  conv => lhs; simp -beta only\n  guard_target =ₛ f ((fun z => z) x) = y\n  conv => lhs; simp only\n  exact h\n",
+    ),
     // `tests/elab/simpDecide.lean`.
     (
         "decide_closes_the_goal",
@@ -101,11 +156,11 @@ const REJECTED: &[(&str, &str)] = &[
 const REFUSED: &[(&str, &str)] = &[
     (
         "unhonoured_field",
-        "example (x : Nat) : x = x := by simp (config := { zeta := false })\n",
+        "example (x : Nat) : x = x := by simp (config := { contextual := true })\n",
     ),
     (
         "unhonoured_negative_item",
-        "example (x : Nat) : x = x := by simp -zeta\n",
+        "example (x : Nat) : x = x := by simp -memoize\n",
     ),
     (
         "configuration_term",

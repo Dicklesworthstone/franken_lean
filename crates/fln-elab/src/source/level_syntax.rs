@@ -300,6 +300,15 @@ impl Context {
         {
             return Err(error(LevelSyntaxError::LocalUniverseArguments));
         }
+        if let Some((_, _, fields)) = self.captured_section_local(head)? {
+            if fields.is_empty() {
+                return Err(error(LevelSyntaxError::LocalUniverseArguments));
+            }
+            return Err(failure(SourceInferenceError::PreresolvedReference {
+                name: name.clone(),
+                feature: "explicit universes on a captured section-variable field",
+            }));
+        }
         let name = &self
             .resolve_identifier_name(head)?
             .0

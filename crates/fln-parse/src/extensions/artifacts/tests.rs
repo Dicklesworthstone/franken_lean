@@ -3,6 +3,7 @@
 use super::*;
 
 mod abbreviations;
+mod categories;
 mod nullable_heads;
 mod precedence;
 mod shared_heads;

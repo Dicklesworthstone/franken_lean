@@ -13,8 +13,8 @@ use fln_checker::admit::{
 use fln_checker::defeq::DefEqBudget;
 use fln_checker::environment::{
     ConstantDeclaration, ConstantEntry, ConstantEnvironment, ConstantSafety,
-    ConstructorDeclaration, EnvironmentBudget, EnvironmentOutcome, InductiveDeclaration,
-    RecursorDeclaration, RecursorRule,
+    ConstructorDeclaration, DefinitionBody, DefinitionSafety, EnvironmentBudget,
+    EnvironmentOutcome, InductiveDeclaration, RecursorDeclaration, RecursorRule, ReducibilityHint,
 };
 use fln_checker::wire::{
     DecodeBudget, DecodeOutcome, WireExpr, WireName, decode_expr, decode_name,
@@ -197,6 +197,224 @@ fn convertible_mutual_parameters(family: bool, constructor: bool) -> Fixture {
 #[test]
 fn mutually_defined_families_convert_their_shared_dependent_parameter_domains() {
     accepts(&convertible_mutual_parameters(true, false));
+}
+
+fn map_family_tail(
+    type_: &Expr,
+    parameters: usize,
+    lambda: bool,
+    map: impl FnOnce(&Expr) -> Expr,
+) -> Expr {
+    if parameters == 0 {
+        return map(type_);
+    }
+    let ExprNode::ForallE {
+        binder_name,
+        binder_type,
+        body,
+        binder_info,
+    } = type_.node()
+    else {
+        panic!("fixture family parameter missing");
+    };
+    let body = map_family_tail(body, parameters - 1, lambda, map);
+    if lambda {
+        Expr::lam(binder_name.clone(), binder_type.clone(), body, *binder_info)
+    } else {
+        Expr::forall_e(binder_name.clone(), binder_type.clone(), body, *binder_info)
+    }
+}
+
+/// Each alias is an ordinary definition returning the family's index telescope
+/// and result sort. The second family's two indices are dependent. Constructors
+/// and recursors remain the original independently written comparison subjects.
+fn aliased_family_headers(aliases: &[usize]) -> (Fixture, ConstantEnvironment) {
+    let mut f = fixture(true, true, true, 2, Mutation::None);
+    let mut definitions = Vec::new();
+    for &index in aliases {
+        let original = f.types[index].ty.clone();
+        let name = fixtures::name(&format!("FamilyHeaderAlias{index}"));
+        let type_ = map_family_tail(&original, f.parameters, false, |_| {
+            Expr::sort(
+                Level::succ(Level::succ(Level::param(fixtures::name("u"))).unwrap()).unwrap(),
+            )
+        });
+        let value = map_family_tail(&original, f.parameters, true, Expr::clone);
+        let definition = ConstantEntry::new(
+            wn(&name),
+            ConstantDeclaration::definition(
+                f.levels.iter().map(wn).collect(),
+                we(&type_),
+                ConstantSafety::Safe,
+                DefinitionBody::new(
+                    we(&value),
+                    ReducibilityHint::Abbrev,
+                    DefinitionSafety::Safe,
+                    Vec::new(),
+                ),
+            ),
+        );
+        let checked =
+            fln_checker::admit::admit(&empty(), &definition, AdmissionBudget::unlimited());
+        assert!(
+            checked.is_admitted(),
+            "header alias definition: {checked:?}"
+        );
+        definitions.push(definition);
+        let mut applied = Expr::const_(name, f.levels.iter().cloned().map(Level::param).collect());
+        for parameter in (0..f.parameters).rev() {
+            applied = Expr::app(applied, Expr::bvar(parameter as u32).unwrap());
+        }
+        f.types[index].ty = map_family_tail(&original, f.parameters, false, |_| applied);
+    }
+    let environment = match ConstantEnvironment::build(definitions, EnvironmentBudget::unlimited())
+    {
+        EnvironmentOutcome::Complete { environment, .. } => environment,
+        other => panic!("alias environment: {other:?}"),
+    };
+    (f, environment)
+}
+
+#[test]
+fn mutual_family_header_aliases_expose_dependent_indices_and_result_sorts() {
+    accepts(&fixture(true, true, true, 2, Mutation::None));
+    for aliases in [&[0][..], &[1][..], &[0, 1][..]] {
+        let (f, environment) = aliased_family_headers(aliases);
+        let entries = rows(&f);
+        for entries in [entries.clone(), safety::unsafe_rows(&entries)] {
+            let result = admit_inductive(
+                &environment,
+                &entries,
+                AdmissionBudget::unlimited(),
+                EnvironmentBudget::unlimited(),
+            );
+            assert!(result.is_admitted(), "aliases {aliases:?}: {result:?}");
+        }
+    }
+}
+
+#[test]
+fn reducing_a_mutual_header_cannot_hide_an_unavailable_sibling_reference() {
+    let mut f = fixture(false, false, false, 2, Mutation::None);
+    // WHNF erases the argument and exposes a valid Sort. The ORIGINAL header
+    // must still be checked before any sibling family is privately staged.
+    f.types[1].ty = Expr::app(
+        Expr::lam(
+            fixtures::name("ignored"),
+            Expr::sort(Level::one()),
+            Expr::sort(Level::one()),
+            BinderInfo::Default,
+        ),
+        Expr::const_(f.names[0].clone(), Vec::new()),
+    );
+    let result = verdict(&rows(&f));
+    assert!(
+        matches!(
+            result,
+            InductiveVerdict::Rejected(InductiveRejection::MemberPreamble { ref name, .. })
+                if *name == wn(&f.names[1])
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn reduced_mutual_headers_still_require_exact_index_metadata_and_recursors() {
+    for claimed_indices in [1, 3] {
+        let (mut f, environment) = aliased_family_headers(&[0, 1]);
+        f.types[1].indices = claimed_indices;
+        let result = admit_inductive(
+            &environment,
+            &rows(&f),
+            AdmissionBudget::unlimited(),
+            EnvironmentBudget::unlimited(),
+        );
+        assert!(
+            matches!(
+                result,
+                InductiveVerdict::Rejected(InductiveRejection::ConstructorShape { ref name })
+                    if *name == wn(&f.names[1])
+            ),
+            "claimed indices {claimed_indices}: {result:?}"
+        );
+    }
+    let (mut f, environment) = aliased_family_headers(&[0, 1]);
+    f.recs[1].rules[0].rhs = f.recs[0].rules[0].rhs.clone();
+    let result = admit_inductive(
+        &environment,
+        &rows(&f),
+        AdmissionBudget::unlimited(),
+        EnvironmentBudget::unlimited(),
+    );
+    assert!(
+        matches!(
+            result,
+            InductiveVerdict::Rejected(InductiveRejection::RecursorShape { .. })
+        ),
+        "forged recursor: {result:?}"
+    );
+}
+
+#[test]
+fn mutual_header_reduction_stops_are_nonanswers_and_leave_the_predecessor_unchanged() {
+    let (f, environment) = aliased_family_headers(&[0, 1]);
+    let entries = rows(&f);
+    let mut budget = AdmissionBudget::unlimited();
+    budget.inference.whnf.max_reductions = 0;
+    let stopped = admit_inductive(
+        &environment,
+        &entries,
+        budget,
+        EnvironmentBudget::unlimited(),
+    );
+    assert!(
+        matches!(
+            stopped,
+            InductiveVerdict::Inconclusive(InductiveStop::TelescopeWhnf { .. })
+        ),
+        "{stopped:?}"
+    );
+    let mut polls = 0usize;
+    let result = admit_inductive_with(
+        &environment,
+        &entries,
+        AdmissionBudget::unlimited(),
+        EnvironmentBudget::unlimited(),
+        || {
+            polls += 1;
+            false
+        },
+    );
+    assert!(result.is_admitted(), "{result:?}");
+    for cut in [1, polls / 2, polls - 1] {
+        let mut seen = 0usize;
+        let stopped = admit_inductive_with(
+            &environment,
+            &entries,
+            AdmissionBudget::unlimited(),
+            EnvironmentBudget::unlimited(),
+            || {
+                seen += 1;
+                seen >= cut
+            },
+        );
+        assert!(
+            matches!(stopped, InductiveVerdict::Inconclusive(_)),
+            "cut {cut}: {stopped:?}"
+        );
+    }
+    for name in &f.names {
+        assert!(environment.find(&wn(name)).is_none());
+    }
+    assert!(
+        admit_inductive(
+            &environment,
+            &entries,
+            AdmissionBudget::unlimited(),
+            EnvironmentBudget::unlimited(),
+        )
+        .is_admitted()
+    );
 }
 
 #[test]
@@ -414,6 +632,93 @@ fn function_valued_mutual_children_preserve_their_dependent_argument_telescopes(
     accepts(&fixture(true, false, true, 3, Mutation::None));
     accepts(&fixture(true, true, true, 2, Mutation::None));
 }
+
+/// Wrap only the two recursive fields, wherever their original types occur in
+/// the constructor, minor, or rule. The independently written IH and recursive
+/// call keep the same dependent argument telescope.
+fn beta_function_children(term: &Expr) -> Expr {
+    match term.node() {
+        ExprNode::ForallE {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        }
+        | ExprNode::Lam {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } => {
+            let mut domain = beta_function_children(binder_type);
+            if binder_name == &fixtures::name("children0")
+                || binder_name == &fixtures::name("children1")
+            {
+                domain = Expr::app(
+                    Expr::lam(
+                        fixtures::name("field_alias"),
+                        Expr::sort(Level::succ(Level::param(fixtures::name("u"))).unwrap()),
+                        Expr::bvar(0).unwrap(),
+                        BinderInfo::Default,
+                    ),
+                    domain,
+                );
+            }
+            let body = beta_function_children(body);
+            if matches!(term.node(), ExprNode::Lam { .. }) {
+                Expr::lam(binder_name.clone(), domain, body, *binder_info)
+            } else {
+                Expr::forall_e(binder_name.clone(), domain, body, *binder_info)
+            }
+        }
+        ExprNode::App { f, a } => Expr::app(beta_function_children(f), beta_function_children(a)),
+        _ => term.clone(),
+    }
+}
+
+fn reduced_function_children_fixture(mutation: Mutation) -> Fixture {
+    let mut f = fixture(true, false, true, 2, mutation);
+    for constructor in &mut f.ctors {
+        constructor.ty = beta_function_children(&constructor.ty);
+    }
+    for recursor in &mut f.recs {
+        recursor.ty = beta_function_children(&recursor.ty);
+        for rule in &mut recursor.rules {
+            rule.rhs = beta_function_children(&rule.rhs);
+        }
+    }
+    // The pin's KR-607 flag inspects the written field head; its recursor
+    // still takes the function-valued IH exposed by WHNF (KR-605/801).
+    f.reflexive = false;
+    f
+}
+
+#[test]
+fn reduced_mutual_function_fields_keep_written_reflexivity_and_positivity() {
+    accepts(&reduced_function_children_fixture(Mutation::None));
+
+    let mut forged = reduced_function_children_fixture(Mutation::None);
+    forged.reflexive = true;
+    let result = verdict(&rows(&forged));
+    assert!(
+        matches!(
+            result,
+            InductiveVerdict::Rejected(InductiveRejection::ConstructorShape { .. })
+        ),
+        "forged reflexivity: {result:?}"
+    );
+
+    let negative = reduced_function_children_fixture(Mutation::NegativeCrossFamily);
+    let result = verdict(&rows(&negative));
+    assert!(
+        matches!(
+            result,
+            InductiveVerdict::Rejected(InductiveRejection::ConstructorShape { .. })
+        ),
+        "hidden negative cross-family occurrence: {result:?}"
+    );
+}
+
 #[test]
 fn decoded_row_order_cannot_change_the_declared_mutual_order() {
     let rs = rows(&fixture(true, true, true, 2, Mutation::None));
