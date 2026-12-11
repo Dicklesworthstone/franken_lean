@@ -1,4 +1,4 @@
-{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":784,"projection_hash":"a3aae4a6b863356a3368ae21bb2ac927dd924e9ac1326e7c95fea83b350d1eeb"}
+{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":786,"projection_hash":"69df960800299d3c884ba05f4c681b4f8eb6c43b1224ba4474b72673ca408c87"}
 {"id":"fln-0bw5"}
 {"id":"fln-0eq8"}
 {"id":"fln-0rxm"}
@@ -113,6 +113,7 @@
 {"id":"fln-ci-fixture-root-dev-host-path-8gdb"}
 {"id":"fln-ci-tests-need-pin-d3ci"}
 {"id":"fln-class-def-reducibility-warnings-3hbf"}
+{"id":"fln-cli-tests-assert-non-pin-output-ly3m"}
 {"id":"fln-coercion-arrow-elaboration-chb4"}
 {"id":"fln-coercion-value-zeta-whnf-q5v1"}
 {"id":"fln-command-offset-loss-l7ij"}
@@ -278,6 +279,7 @@
 {"id":"fln-lean-door-frontend-refusal-route-2pxy"}
 {"id":"fln-lean-door-stale-expectations-conv-proof-lhs-alyi"}
 {"id":"fln-lean-door-stops-at-first-refusal-uyyc"}
+{"id":"fln-lean-o-legacy-module-refused-un3u"}
 {"id":"fln-lexical-error-position-qh7z"}
 {"id":"fln-library-elab-inconclusive-typing-yj3w"}
 {"id":"fln-lld"}
