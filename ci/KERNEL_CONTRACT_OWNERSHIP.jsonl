@@ -1,4 +1,4 @@
-{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":782,"projection_hash":"0d4cc66a5f9d0bce9a62f061996b17078544c1cc4230f2d98e61658723cf736e"}
+{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":784,"projection_hash":"a3aae4a6b863356a3368ae21bb2ac927dd924e9ac1326e7c95fea83b350d1eeb"}
 {"id":"fln-0bw5"}
 {"id":"fln-0eq8"}
 {"id":"fln-0rxm"}
@@ -277,6 +277,7 @@
 {"id":"fln-layout-column-false-accepts-cbfm"}
 {"id":"fln-lean-door-frontend-refusal-route-2pxy"}
 {"id":"fln-lean-door-stale-expectations-conv-proof-lhs-alyi"}
+{"id":"fln-lean-door-stops-at-first-refusal-uyyc"}
 {"id":"fln-lexical-error-position-qh7z"}
 {"id":"fln-library-elab-inconclusive-typing-yj3w"}
 {"id":"fln-lld"}
@@ -383,6 +384,7 @@
 {"id":"fln-rgha"}
 {"id":"fln-rk6"}
 {"id":"fln-run-autoparam-no-syntax-k7cm"}
+{"id":"fln-run-limits-reported-as-rejections-i3l2"}
 {"id":"fln-runtime-specialization-catalog-dw08"}
 {"id":"fln-rw-def-head-overaccept-nwvf"}
 {"id":"fln-rw-offset-closing-false-accept-ruk6"}
