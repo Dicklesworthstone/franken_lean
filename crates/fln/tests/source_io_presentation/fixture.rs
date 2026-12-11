@@ -548,6 +548,7 @@ pub(super) fn admitted(library: &Path) -> Engine {
             continue;
         }
         assert!(matches!(decoded.independent, IndependentReading::Read(_)));
+        actual::narrow_independent_reading(&mut decoded, check_limits);
         let checked = engine
             .check_decoded_olean(decoded, &KVMap::new(), check_limits)
             .unwrap_or_else(|error| panic!("selected declarations from {module:?}: {error:?}"))

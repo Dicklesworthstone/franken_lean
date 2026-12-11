@@ -341,6 +341,7 @@ pub(super) fn run(library: &Path) {
             continue;
         }
         assert!(matches!(decoded.independent, IndependentReading::Read(_)));
+        actual::narrow_independent_reading(&mut decoded, limits);
         let checked = engine
             .check_decoded_olean(decoded.clone(), &options, limits)
             .unwrap_or_else(|error| panic!("selected declarations from {module:?}: {error:?}"))

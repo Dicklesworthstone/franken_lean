@@ -19,6 +19,28 @@ pub(super) struct SourceFixture {
     pub(super) owners: BTreeMap<Name, BTreeSet<Name>>,
 }
 
+/// Keep in the independent reading exactly the declarations kept in the primary
+/// decode. `fln_admission::ArtifactReadings::for_module` requires the two readers
+/// to account for the same declarations, so a selection from one reading is the
+/// same selection from the other. Each kept declaration is still judged against
+/// the checker's own reading of the actual bytes.
+pub(super) fn narrow_independent_reading(
+    decoded: &mut fln::DecodedOlean,
+    limits: fln::OleanCheckLimits,
+) {
+    let kept: std::collections::HashSet<_> = decoded
+        .constants
+        .iter()
+        .map(|info| {
+            fln_admission::decode_checker_name(info.name(), limits.admission.checker.decode)
+                .unwrap()
+        })
+        .collect();
+    if let fln::IndependentReading::Read(entries) = &mut decoded.independent {
+        entries.retain(|(name, _)| kept.contains(name));
+    }
+}
+
 fn replay_order(modules: &BTreeMap<Name, Module>, root: &Name) -> Vec<Name> {
     let mut colors = BTreeMap::new();
     colors.insert(root.clone(), 1u8);
