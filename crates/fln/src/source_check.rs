@@ -172,7 +172,10 @@ pub(crate) fn classify_parse_error(
     }
 }
 
-pub(crate) fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8) {
+/// The class, authority and exit code this module reports for an engine error. A rejection
+/// exits 1; a nonanswer (inconclusive, cancelled, resource, capability, internal fault) exits 3,
+/// 4 or 5 and claims no authority.
+pub fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8) {
     use fln_elab::constraint::unify::UnificationError;
     use fln_elab::universe::UniverseInstantiationError;
     use fln_elab::{NatDefinitionElabError, source::SourceInferenceError};
@@ -224,6 +227,13 @@ pub(crate) fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8)
                 }
             },
             SourceInferenceError::OwnedMacroSuspension { .. } => ("capability", false, 5),
+            // The option table's own reading: an option without a row "may exist at the pin", and a
+            // value it cannot honor "would make the pin behave differently". Neither judges the
+            // source. A value of the wrong type, which the pin refuses too, keeps its class.
+            SourceInferenceError::Option(
+                fln_elab::source::scope::options::OptionRefusal::Unknown { .. }
+                | fln_elab::source::scope::options::OptionRefusal::Unsupported { .. },
+            ) => ("capability", false, 5),
             SourceInferenceError::Tactic(
                 fln_elab::source::TacticError::SimprocUnsupported(_)
                 | fln_elab::source::TacticError::SimpSetUnsupported(_)

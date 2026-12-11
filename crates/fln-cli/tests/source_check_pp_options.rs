@@ -454,7 +454,8 @@ fn coercions_numerals_exists_and_subtypes_print_as_the_pin() {
     prints_as_the_pin("Coercions", COERCIONS, COERCIONS_EXPECTED);
 }
 
-/// Each program is refused, naming `what`, where the pin prints it.
+/// Each program is refused, naming `what`, where the pin prints it. The pin accepts each one,
+/// so the refusal is a capability stop (exit 5), not a verdict on the program.
 #[test]
 fn an_option_this_door_does_not_reproduce_is_refused() {
     let Some(lib) = pinned_lib() else { return };
@@ -469,7 +470,7 @@ fn an_option_this_door_does_not_reproduce_is_refused() {
         ("Raw", RAW, "set_option `pp.raw`: no option row"),
     ] {
         let (code, stdout, stderr) = ours(&lib, &root, name, program);
-        assert_ne!(code, Some(0), "{name}: stdout: {stdout}");
+        assert_eq!(code, Some(5), "{name}: stdout: {stdout}\nstderr: {stderr}");
         assert!(stdout.is_empty(), "{name}: stdout: {stdout}");
         assert!(stderr.contains(what), "{name}: stderr: {stderr}");
         if let Some((code, _)) = pinned(&lib, &root, name) {

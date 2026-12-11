@@ -15182,6 +15182,12 @@ fn execution_error_disposition(error: &fln::EngineExecutionError) -> (&'static s
         fln::EngineExecutionError::NotImplemented { .. } => {
             ("capability", false, CAPABILITY_NOT_IMPLEMENTED_EXIT)
         }
+        // The frontend classifies its own refusals. Where it reads one as a nonanswer (an option
+        // this engine cannot honor, or one of its own parse or elaboration stops), the run reports
+        // that class; a rejection keeps this route's class.
+        fln::EngineExecutionError::Frontend(_) if fln::source_check::classify(error).2 != 1 => {
+            fln::source_check::classify(error)
+        }
         _ => ("execution", true, 1),
     }
 }
@@ -20491,6 +20497,59 @@ mod tests {
                 .stdout
                 .contains("\"finalGround\":\"body-checked-against-declared-type\"")
         );
+    }
+
+    #[test]
+    fn source_run_reports_an_option_it_cannot_honor_as_a_capability_stop() {
+        // The pin prints 42 for the first two programs and refuses the third (v4.32.0, measured
+        // 2026-12-11): only the mistyped value is a verdict on the program.
+        let root = unique_scratch_root("option-refusal");
+        for (name, program, class, authority, exit_code, detail) in [
+            (
+                "Lowered.lean",
+                "set_option maxRecDepth 64\n#eval 6 * 7\n",
+                "capability",
+                false,
+                super::CAPABILITY_NOT_IMPLEMENTED_EXIT,
+                "a limit below the pin's default",
+            ),
+            (
+                "Traced.lean",
+                "set_option trace.Meta.synthInstance true\n#eval 6 * 7\n",
+                "capability",
+                false,
+                super::CAPABILITY_NOT_IMPLEMENTED_EXIT,
+                "no option row",
+            ),
+            (
+                "Mistyped.lean",
+                "set_option maxRecDepth true\n#eval 6 * 7\n",
+                "execution",
+                true,
+                1,
+                "the value is not a Nat",
+            ),
+        ] {
+            let source = root.join(name);
+            std::fs::write(&source, program).expect("write the program");
+            let output = run([
+                OsString::from("run"),
+                OsString::from("--json"),
+                source.into_os_string(),
+            ]);
+            assert_eq!(output.exit_code, exit_code, "{name}: {}", output.stderr);
+            assert!(output.stdout.is_empty(), "{name}: {}", output.stdout);
+            let stderr = &output.stderr;
+            assert!(
+                stderr.contains(&format!("\"class\":\"{class}\"")),
+                "{name}: {stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("\"authority\":{authority}")),
+                "{name}: {stderr}"
+            );
+            assert!(stderr.contains(detail), "{name}: {stderr}");
+        }
     }
 
     #[test]

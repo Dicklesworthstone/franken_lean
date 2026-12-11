@@ -6,6 +6,13 @@
 //! and under `set_option autoLift false in`, a bind that needs a lift is a `Type mismatch`; after
 //! `end`, and for the command after the `in` one, it is accepted. `Unknown option `foo.bar`` and
 //! `set_option value type mismatch` are errors there too.
+//!
+//! Only a value of the wrong type is a rejection (exit 1), because the pin refuses it too. An
+//! option without a row, or a value this engine cannot honor, is a capability stop (exit 5; bead
+//! `fln-option-refusal-exit-class-9rfr`). Measured 2026-12-11: the pin accepts `pp.analyze true`,
+//! `maxHeartbeats 1000` and `maxRecDepth 64` in each position used below. It rejects `foo.bar`
+//! because no such option is registered there, but this engine's option table cannot tell that
+//! apart from a registered option it has no row for.
 #![forbid(unsafe_code)]
 use fln::{
     Budget, Engine, EngineAdmissionLimits, EngineExecutionLimits, KVMap, SourceCheckLimits, VmExit,
@@ -49,13 +56,22 @@ fn lift_definition(body: &str) -> String {
     )
 }
 
-fn elaboration_refusal(base: &Engine, source: &str) -> String {
+const ELABORATION: (&str, bool, u8) = ("elaboration", false, 1);
+const INPUT: (&str, bool, u8) = ("input", false, 1);
+const CAPABILITY: (&str, bool, u8) = ("capability", false, 5);
+
+/// `source` is refused with `disposition`, and the engine is unchanged.
+fn refusal(base: &Engine, source: &str, disposition: (&str, bool, u8)) -> String {
     let root = base.logical_root(&KVMap::new());
     let result = base.check_source_files(&[source.as_bytes()], &KVMap::new(), limits());
     let error = result.expect_err("the scoped option must refuse this source");
-    assert_eq!(error.disposition(), ("elaboration", false, 1), "{error:?}");
+    assert_eq!(error.disposition(), disposition, "{source}\n{error:?}");
     assert_eq!(base.logical_root(&KVMap::new()), root);
     error.to_string()
+}
+
+fn elaboration_refusal(base: &Engine, source: &str) -> String {
+    refusal(base, source, ELABORATION)
 }
 
 #[test]
@@ -130,7 +146,9 @@ fn tactic_options_control_lifting_and_restore_after_failed_alternatives() {
         run(&base, source).unwrap_or_else(|error| panic!("{source}\n{error}"));
     }
     // Refusals for options outside this implementation's admitted policy
-    // stay visible even when a later tactic alternative would succeed.
+    // stay visible even when a later tactic alternative would succeed. The pin
+    // accepts both programs (measured 2026-12-11: its `first` falls through to
+    // `rfl`), so each refusal is a capability stop, not a verdict on the program.
     for (option, name) in [
         ("foo.bar true", "`foo.bar`"),
         ("pp.analyze true", "`pp.analyze`"),
@@ -138,7 +156,7 @@ fn tactic_options_control_lifting_and_restore_after_failed_alternatives() {
         let source = format!(
             "theorem refused : 1 = 1 := by\n  first\n  | set_option {option} in rfl\n  | rfl"
         );
-        let error = elaboration_refusal(&base, &source);
+        let error = refusal(&base, &source, CAPABILITY);
         assert!(error.contains(name), "{source}\n{error}");
     }
 }
@@ -305,19 +323,19 @@ fn option_wrappers_return_unsolved_goals_and_allow_goal_free_bodies() {
 #[test]
 fn term_and_tactic_option_refusals_are_named_and_atomic_even_after_goals_close() {
     let base = seed();
-    for (option, named) in [
-        ("foo.bar true", "`foo.bar`"),
-        ("maxHeartbeats true", "`maxHeartbeats`"),
-        ("autoLift 1", "`autoLift`"),
-        ("pp.analyze true", "`pp.analyze`"),
-        ("maxHeartbeats 1000", "`maxHeartbeats`"),
+    for (option, named, class) in [
+        ("foo.bar true", "`foo.bar`", CAPABILITY),
+        ("maxHeartbeats true", "`maxHeartbeats`", ELABORATION),
+        ("autoLift 1", "`autoLift`", ELABORATION),
+        ("pp.analyze true", "`pp.analyze`", CAPABILITY),
+        ("maxHeartbeats 1000", "`maxHeartbeats`", CAPABILITY),
     ] {
         for source in [
             format!("def value : Nat := set_option {option} in 1"),
             format!("theorem same : 1 = 1 := by\n  set_option {option} in rfl"),
             format!("theorem same : 1 = 1 := by\n  rfl\n  set_option {option} in skip"),
         ] {
-            let error = elaboration_refusal(&base, &source);
+            let error = refusal(&base, &source, class);
             assert!(error.contains(named), "{source}\n{error}");
         }
     }
@@ -345,26 +363,35 @@ fn silenced_and_inert_options_are_admitted_and_change_nothing() {
 #[test]
 fn unknown_mistyped_and_unimplemented_options_are_refused_by_name() {
     let base = seed();
-    let root = base.logical_root(&KVMap::new());
-    for (source, named) in [
-        ("set_option foo.bar true", "`foo.bar`"),
-        ("set_option maxHeartbeats true", "`maxHeartbeats`"),
-        ("set_option autoLift 1", "`autoLift`"),
-        ("set_option pp.analyze true", "`pp.analyze`"),
-        ("set_option maxHeartbeats 1000", "`maxHeartbeats`"),
-        ("set_option linter.missingDocs 1", "`linter.missingDocs`"),
+    for (source, named, class) in [
+        ("set_option foo.bar true", "`foo.bar`", CAPABILITY),
+        ("set_option maxHeartbeats true", "`maxHeartbeats`", INPUT),
+        ("set_option autoLift 1", "`autoLift`", INPUT),
+        ("set_option pp.analyze true", "`pp.analyze`", CAPABILITY),
+        (
+            "set_option maxHeartbeats 1000",
+            "`maxHeartbeats`",
+            CAPABILITY,
+        ),
+        ("set_option maxRecDepth 64", "`maxRecDepth`", CAPABILITY),
+        (
+            "set_option linter.missingDocs 1",
+            "`linter.missingDocs`",
+            INPUT,
+        ),
         (
             "set_option trace.Meta.synthInstance true",
             "`trace.Meta.synthInstance`",
+            CAPABILITY,
         ),
         (
             "set_option pp.analyze true in\ndef x : Nat := 1",
             "`pp.analyze`",
+            CAPABILITY,
         ),
     ] {
-        let error = run(&base, &format!("{source}\ndef y : Nat := 2\n")).unwrap_err();
+        let error = refusal(&base, &format!("{source}\ndef y : Nat := 2\n"), class);
         assert!(error.contains(named), "{source}: {error}");
-        assert_eq!(base.logical_root(&KVMap::new()), root);
     }
 }
 
@@ -474,10 +501,31 @@ fn options_reach_golem_through_the_execution_path() {
             "{source}"
         );
     }
-    let refused = seed().execute_source_definitions(
-        &[b"set_option pp.analyze true in\n#eval 6 * 7\n"],
-        &KVMap::new(),
-        EngineExecutionLimits::new(limits().admission.kernel),
+    // The command stream keeps the refusal's kind too: it is the option table's refusal, as on
+    // the check path, not a scope transition's message.
+    let refused = seed()
+        .execute_source_definitions(
+            &[b"set_option pp.analyze true in\n#eval 6 * 7\n"],
+            &KVMap::new(),
+            EngineExecutionLimits::new(limits().admission.kernel),
+        )
+        .expect_err("an option this engine cannot honor is refused");
+    let inner = match &refused {
+        fln::EngineExecutionError::BatchCommand { error, .. } => error.as_ref(),
+        other => other,
+    };
+    assert!(
+        matches!(
+            inner,
+            fln::EngineExecutionError::Frontend(fln_elab::NatDefinitionFrontendError::Elaborate(
+                fln_elab::NatDefinitionElabError::Inference(
+                    fln_elab::source::SourceInferenceError::Option(
+                        fln_elab::source::scope::options::OptionRefusal::Unsupported { .. }
+                    )
+                )
+            ))
+        ),
+        "{refused:?}"
     );
-    assert!(format!("{refused:?}").contains("pp.analyze"), "{refused:?}");
+    assert!(refused.to_string().contains("`pp.analyze`"), "{refused}");
 }

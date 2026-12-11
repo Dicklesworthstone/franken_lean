@@ -3409,9 +3409,7 @@ impl Engine {
                                 engine.environment(),
                                 public.as_ref().map(|world| world.engine().environment()),
                             )
-                            .map_err(|error| {
-                                scope_error(index, fln_parse::BytePos(0), error.message())
-                            })?;
+                            .map_err(|error| error.into_command(index, fln_parse::BytePos(0)))?;
                         continue;
                     }
                 };
@@ -4122,7 +4120,7 @@ impl Engine {
                                         None,
                                     )
                                     .map_err(|error| {
-                                        scope_error(command_index, original_offset, error.message())
+                                        error.into_command(command_index, original_offset)
                                     })?;
                                 engine = admission.engine.clone();
                                 source_records::push_command_admission(
@@ -4360,9 +4358,7 @@ impl Engine {
                             engine.environment(),
                             Some(public.engine().environment()),
                         )
-                        .map_err(|error| {
-                            scope_error(command_index, original_offset, error.message())
-                        })?;
+                        .map_err(|error| error.into_command(command_index, original_offset))?;
                     source_records::push_command_admission(
                         &mut source_admissions,
                         SourceCommandAdmission {
@@ -4439,9 +4435,7 @@ impl Engine {
                     )?;
                     scopes
                         .admitted_batch(&admission, admission.engine.environment(), None)
-                        .map_err(|error| {
-                            scope_error(command_index, original_offset, error.message())
-                        })?;
+                        .map_err(|error| error.into_command(command_index, original_offset))?;
                     engine = admission.engine.clone();
                     source_records::push_command_admission(
                         &mut source_admissions,
@@ -4652,9 +4646,7 @@ impl Engine {
                             result.engine.environment(),
                             Some(public.engine().environment()),
                         )
-                        .map_err(|error| {
-                            scope_error(command_index, original_offset, error.message())
-                        })?;
+                        .map_err(|error| error.into_command(command_index, original_offset))?;
                     engine = result.engine;
                     source_records::push_command_admission(
                         &mut source_admissions,
@@ -4934,9 +4926,7 @@ impl Engine {
                     )?;
                     scopes
                         .admitted_batch(&admission, admission.engine.environment(), None)
-                        .map_err(|error| {
-                            scope_error(command_index, original_offset, error.message())
-                        })?;
+                        .map_err(|error| error.into_command(command_index, original_offset))?;
                     engine = admission.engine.clone();
                     source_records::push_command_admission(
                         &mut source_admissions,
@@ -5512,9 +5502,7 @@ impl Engine {
                     )?;
                     scopes
                         .admitted_batch(&admission, admission.engine.environment(), None)
-                        .map_err(|error| {
-                            scope_error(command_index, original_offset, error.message())
-                        })?;
+                        .map_err(|error| error.into_command(command_index, original_offset))?;
                     engine = admission.engine.clone();
                     source_records::push_command_admission(
                         &mut source_admissions,
@@ -5743,9 +5731,7 @@ impl Engine {
                 if let Some(auxiliaries) = source_auxiliaries {
                     scopes
                         .admitted_batch(&auxiliaries, auxiliaries.engine.environment(), None)
-                        .map_err(|error| {
-                            scope_error(command_index, original_offset, error.message())
-                        })?;
+                        .map_err(|error| error.into_command(command_index, original_offset))?;
                     source_records::push_command_admission(
                         &mut source_admissions,
                         SourceCommandAdmission {

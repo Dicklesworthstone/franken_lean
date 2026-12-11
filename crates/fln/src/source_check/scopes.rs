@@ -3,6 +3,7 @@
 use super::*;
 use crate::imported_macros::registrations::{MacroRegistrationError, RegisteredMacros};
 use fln_elab::instances::scoped::ActiveScopes;
+use fln_elab::source::scope::options::OptionRefusal;
 use fln_elab::source::scope::{SourceScope, components};
 use fln_parse::command_scope::ScopeCommand;
 use std::collections::BTreeSet;
@@ -36,6 +37,9 @@ pub(crate) struct Scopes {
 
 pub(crate) enum TransitionError {
     Scope(String),
+    /// An option the table refuses without judging the source: no row, or a value this engine
+    /// cannot honor. A value of the wrong type is a `Scope` refusal, as the pin refuses it too.
+    Option(OptionRefusal),
     Registry(fln_elab::instances::InstanceRegistryError),
     Symm(fln_elab::symm::SymmRegistryError),
     NamedSimp(fln_elab::source::scope::simp::SimpSetError),
@@ -47,10 +51,26 @@ impl TransitionError {
     pub fn message(self) -> String {
         match self {
             Self::Scope(message) => message,
+            Self::Option(refusal) => refusal.to_string(),
             Self::Registry(error) => format!("{error:?}"),
             Self::Symm(error) => error.to_string(),
             Self::NamedSimp(error) => error.to_string(),
             Self::Macro(error) => error.to_string(),
+        }
+    }
+    /// The refusal as the error of command `index` in a command stream. An option refusal keeps
+    /// its kind, as in [`Self::into_source`]; any other refusal is the scope transition's message.
+    pub fn into_command(self, index: usize, at: fln_parse::BytePos) -> EngineExecutionError {
+        let error = match self {
+            Self::Option(refusal) => option_refusal(refusal),
+            other => EngineExecutionError::ScopeTransition {
+                message: other.message(),
+            },
+        };
+        EngineExecutionError::BatchCommand {
+            index,
+            error: Box::new(error),
+            at: Some(at),
         }
     }
     pub fn into_source(self, file: usize, command: usize, offset: usize) -> SourceCheckError {
@@ -107,6 +127,12 @@ impl TransitionError {
                     ),
                 )),
             },
+            Self::Option(refusal) => SourceCheckError::Command {
+                file,
+                command,
+                offset,
+                error: Box::new(option_refusal(refusal)),
+            },
             Self::Macro(error) => SourceCheckError::ImportedMacro {
                 file,
                 command,
@@ -119,7 +145,33 @@ impl TransitionError {
     }
 }
 
+/// An option refusal as the elaborator reports one inside a term, so that a `set_option` command
+/// and a `set_option … in` term are classed alike.
+fn option_refusal(refusal: OptionRefusal) -> EngineExecutionError {
+    EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+        fln_elab::NatDefinitionElabError::Inference(
+            fln_elab::source::SourceInferenceError::Option(refusal),
+        ),
+    ))
+}
+
 impl Scopes {
+    /// Only the option table admits an option; a refusal names it and keeps its kind. An honored
+    /// option is kept in the scope, so `end` restores the value the enclosing scope had.
+    fn set_option(
+        &mut self,
+        name: Name,
+        value: fln_core::options::DataValue,
+    ) -> Result<(), OptionRefusal> {
+        match fln_elab::source::scope::options::admit(&name, &value)? {
+            fln_elab::source::scope::options::Effect::Honored => {
+                self.current.options.insert(name, value);
+            }
+            fln_elab::source::scope::options::Effect::NoChange => {}
+        }
+        Ok(())
+    }
+
     /// Apply lexical effects against the exact predecessor environment. Keep
     /// activation times in each saved frame, not in the persistent registry.
     /// A failed command discards its enclosing private source-check batch.
@@ -235,6 +287,15 @@ impl Scopes {
             }
             ScopeCommand::OpenScoped(names) => {
                 return self.transition_open(names, true, None, env, public_env);
+            }
+            ScopeCommand::SetOption { name, value } => {
+                self.set_option(name, value)
+                    .map_err(|refusal| match refusal {
+                        OptionRefusal::WrongType { .. } => {
+                            TransitionError::Scope(refusal.to_string())
+                        }
+                        refusal => TransitionError::Option(refusal),
+                    })?;
             }
             other => self.apply(other).map_err(TransitionError::Scope)?,
         }
@@ -1014,17 +1075,9 @@ impl Scopes {
                 }
                 self.current.universes.extend(names);
             }
-            // Only the option table admits an option; a refusal names it. An honored option is
-            // kept in the scope, so `end` restores the value the enclosing scope had.
             ScopeCommand::SetOption { name, value } => {
-                match fln_elab::source::scope::options::admit(&name, &value)
-                    .map_err(|refusal| refusal.to_string())?
-                {
-                    fln_elab::source::scope::options::Effect::Honored => {
-                        self.current.options.insert(name, value);
-                    }
-                    fln_elab::source::scope::options::Effect::NoChange => {}
-                }
+                self.set_option(name, value)
+                    .map_err(|refusal| refusal.to_string())?;
             }
             ScopeCommand::SetOptionIn { .. } => {
                 return Err(
