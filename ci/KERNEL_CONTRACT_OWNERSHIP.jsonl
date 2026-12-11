@@ -1,4 +1,4 @@
-{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":770,"projection_hash":"1dbd9e47473967441fcec53366ca7ab8487923a06e04c78cf6007a1fde9cd42a"}
+{"schema":"fln.kernel-contract-ownership/1","source":".beads/issues.jsonl","projection":"sorted-canonical-issue-ids-v1","hash_algorithm":"fln-domain-registry-v1","hash_domain":"fln 2026 domain fixture/1","hash_preimage":"fln.kernel-contract-ownership.ids/1+nul+u64le-length-prefixed-utf8","record_count":773,"projection_hash":"33b33335bd07998b0a8c86fac749fe594ff11f6f13a551e3e5db9d9f0fbe7dae"}
 {"id":"fln-0bw5"}
 {"id":"fln-0eq8"}
 {"id":"fln-0rxm"}
@@ -292,6 +292,7 @@
 {"id":"fln-matcher-auxiliary-definitions-lzxm"}
 {"id":"fln-merkle-decl-digest-80ni"}
 {"id":"fln-mirror-price-cszo"}
+{"id":"fln-module-artifacts-pin-probe-reds-g59j"}
 {"id":"fln-module-budget-charges-import-closure-gxk9"}
 {"id":"fln-module-header-tric"}
 {"id":"fln-module-mutual-definitions-refused-8bry"}
@@ -409,6 +410,7 @@
 {"id":"fln-source-notation-printing-regression-luf8"}
 {"id":"fln-source-notation-unexpanders-727b"}
 {"id":"fln-split-tactic-o28s"}
+{"id":"fln-splitton-private-congr-matcher-absent-kj8c"}
 {"id":"fln-sr2z"}
 {"id":"fln-staged-closure-partial-application-ug55"}
 {"id":"fln-stc1"}
@@ -445,6 +447,7 @@
 {"id":"fln-vokf"}
 {"id":"fln-vpfi"}
 {"id":"fln-w0b"}
+{"id":"fln-warm-build-artifact-logical-root-drift-2g8d"}
 {"id":"fln-wasm-judge-browser-kvj"}
 {"id":"fln-wf-compile-without-wfcomputable-htbx"}
 {"id":"fln-wf-omitted-result-type-wqu9"}
