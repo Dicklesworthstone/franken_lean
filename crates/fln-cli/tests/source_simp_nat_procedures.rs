@@ -140,9 +140,17 @@ fn refused(lib: &Path, root: &Path, tag: &str, programs: &[&str]) {
         if let Some((code, _)) = pinned(lib, &entry) {
             assert_eq!(code, 1, "the pin rejects {program}");
         }
+        // An elaboration error is positioned on stdout, as the pin prints it. A frontend
+        // (parse) refusal is still reported on stderr with an empty stdout, where the pin
+        // prints a positioned parse error on stdout: a known difference
+        // (fln-lean-door-frontend-refusal-route-2pxy).
         let (code, stdout, stderr) = ours(lib, root, &entry);
-        assert_ne!(code, 0, "{program}: {stdout}");
-        assert!(stderr.contains("refused"), "{program}: {stderr}");
+        assert_eq!(code, 1, "{program}: {stdout}{stderr}");
+        let positioned = stdout.starts_with(&format!("{}:", entry.display()))
+            && stdout.contains(": error")
+            && stderr.is_empty();
+        let frontend = stdout.is_empty() && stderr.contains("frontend refused source");
+        assert!(positioned || frontend, "{program}: {stdout}{stderr}");
     }
 }
 
