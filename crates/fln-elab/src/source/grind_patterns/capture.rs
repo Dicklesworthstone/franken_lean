@@ -301,6 +301,17 @@ impl Context {
         }
         arguments.reverse();
         let ExprNode::Const { name, .. } = head.node() else {
+            // A root pattern headed by a theorem parameter (`x`, or `f a` with `f` a
+            // parameter): the pin's `getPatternFn?` returns `none` and `go` throws "invalid
+            // pattern, (non-forbidden) application expected" (vendored
+            // `Lean/Meta/Tactic/Grind/EMatchTheorem.lean:600-659`), so the pin rejects the rule.
+            // Below the root the pin's `goArg` turns the same shape into `dontCare` (lines
+            // 703-707) and accepts it, so there it stays a capability gap of ours.
+            if depth == 0 && matches!(head.node(), ExprNode::BVar { .. }) {
+                return Err(registry_error(GrindPatternError::Invalid(
+                    "(non-forbidden) application expected",
+                )));
+            }
             return Err(unsupported("a captured pattern without a constant head"));
         };
         if !registry::supported_head(name) {

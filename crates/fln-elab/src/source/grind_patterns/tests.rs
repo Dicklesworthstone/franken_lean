@@ -160,6 +160,31 @@ fn ground_wrappers_and_symbol_order_come_from_registration_not_a_later_match() {
     .unwrap();
 }
 
+/// A root pattern headed by a parameter is no application: the pin's `getPatternFn?` returns
+/// `none` for it and refuses the rule ("invalid pattern, (non-forbidden) application expected").
+/// That is the program's error, so it is `Invalid`, never the capability gap `Unsupported`. Below
+/// the root the pin's `goArg` turns the same shape into a wildcard and accepts the rule, so there
+/// it stays `Unsupported`.
+#[test]
+fn a_parameter_headed_pattern_is_invalid_only_at_the_root() {
+    let env = fixture();
+    let mut context = Context::new(&env, budget());
+    for raw in [b(0), Expr::app(b(1), b(0))] {
+        assert_eq!(
+            context.capture_grind_patterns(std::slice::from_ref(&raw)),
+            Err(registry_error(GrindPatternError::Invalid(
+                "(non-forbidden) application expected"
+            ))),
+            "{raw:?}"
+        );
+    }
+    let nested = pattern(Level::param(n("u")), b(1), Expr::app(b(2), b(0)));
+    assert_eq!(
+        context.capture_grind_patterns(std::slice::from_ref(&nested)),
+        Err(unsupported("a captured pattern without a constant head"))
+    );
+}
+
 #[test]
 fn forged_proof_counts_symbols_and_application_types_are_invalid_not_deferred() {
     let env = fixture();

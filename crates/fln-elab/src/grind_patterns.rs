@@ -61,7 +61,11 @@ pub enum GrindPatternError {
     Malformed,
     Limit,
     UnknownDeclaration(Name),
+    /// A pattern the pin may accept but native matching does not cover: a capability gap.
     Unsupported(&'static str),
+    /// A pattern the pin itself rejects (vendored `Lean/Meta/Tactic/Grind/EMatchTheorem.lean`):
+    /// a definite refusal of the program, never a gap in native coverage.
+    Invalid(&'static str),
 }
 
 impl std::fmt::Display for GrindPatternError {
@@ -75,6 +79,7 @@ impl std::fmt::Display for GrindPatternError {
                 name.to_display_string()
             ),
             Self::Unsupported(feature) => write!(f, "unsupported grind pattern: {feature}"),
+            Self::Invalid(reason) => write!(f, "invalid pattern, {reason}"),
         }
     }
 }
