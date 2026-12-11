@@ -26,6 +26,13 @@ struct ExternalModule {
     public: Option<PublicModule>,
 }
 
+/// The private parts of the modules one external module transitively imports, keyed by each
+/// module's `_private.<module>.0` prefix (`ImportContexts::foreign_private_entry`).
+struct ForeignPrivate<'s> {
+    prefixes: BTreeMap<Name, &'s Name>,
+    entries: BTreeMap<&'s Name, BTreeMap<&'s Name, &'s ConstantInfo>>,
+}
+
 /// Private provenance, independent of the public, caller-editable import report.
 #[derive(Debug)]
 pub(super) struct ImportContexts {
@@ -998,6 +1005,67 @@ impl ImportContexts {
         Ok(())
     }
 
+    /// A `_private` equation theorem of `name` may unfold a private auxiliary of a module it
+    /// imports. The pin's `Init.Data.Array.Basic` exports
+    /// `_private.Init.Data.Array.Basic.0.List.toArrayAux.eq_def`, whose proof cites
+    /// `_private.Init.Data.List.ToArrayImpl.0.List.toArrayAux.match_1`, which exists only in
+    /// `Init.Data.List.ToArrayImpl`'s private part. That auxiliary already passed admission in
+    /// its own module's complete world, so the caller resolves it there under the same rules as
+    /// `name`'s own private entries. Only modules `name` transitively imports are consulted; the
+    /// prefix table is built on the first such reference and each module's entries on demand.
+    fn foreign_private_entry<'s>(
+        &'s self,
+        name: &Name,
+        cache: &mut Option<ForeignPrivate<'s>>,
+        dependency: &Name,
+    ) -> Option<&'s ConstantInfo> {
+        let cache = cache.get_or_insert_with(|| {
+            let mut closure = BTreeSet::new();
+            let mut pending: Vec<&Name> = self
+                .modules
+                .get(name)
+                .map(|module| module.imports.iter().collect())
+                .unwrap_or_default();
+            while let Some(import) = pending.pop() {
+                let Some((import, imported)) = self.modules.get_key_value(import) else {
+                    continue;
+                };
+                if import != name && closure.insert(import) {
+                    pending.extend(imported.imports.iter());
+                }
+            }
+            ForeignPrivate {
+                prefixes: closure
+                    .into_iter()
+                    .map(|import| {
+                        let prefix = Name::from_components(["_private"]).append_core(import);
+                        (Name::num(prefix, 0), import)
+                    })
+                    .collect(),
+                entries: BTreeMap::new(),
+            }
+        });
+        let mut current = dependency.parent();
+        while !current.is_anonymous() {
+            if let Some(&owner) = cache.prefixes.get(&current) {
+                return cache
+                    .entries
+                    .entry(owner)
+                    .or_insert_with(|| {
+                        self.modules[owner]
+                            .entries
+                            .iter()
+                            .map(|entry| (entry.declaration().name(), entry.declaration()))
+                            .collect()
+                    })
+                    .get(dependency)
+                    .copied();
+            }
+            current = current.parent();
+        }
+        None
+    }
+
     /// The pin can export an unsafe implementation body while keeping its
     /// compiler-generated dependencies in the private companion. It can also
     /// export a theorem whose proof needed to unfold a definition that the
@@ -1041,6 +1109,7 @@ impl ImportContexts {
             .iter()
             .map(ConstantInfo::name)
             .collect();
+        let mut foreign = None;
         let mut presentations = 0;
         let collect = |expression: &fln_core::expr::Expr,
                        references: &mut BTreeSet<Name>,
@@ -1114,7 +1183,11 @@ impl ImportContexts {
                 if !visited.insert(dependency.clone()) {
                     continue;
                 }
-                let Some(info) = module_entries.get(&dependency).copied() else {
+                let Some(info) = module_entries
+                    .get(&dependency)
+                    .copied()
+                    .or_else(|| self.foreign_private_entry(name, &mut foreign, &dependency))
+                else {
                     missing.insert(dependency);
                     continue;
                 };

@@ -459,3 +459,177 @@ fn private_exported_equation_theorems_project_checked_private_definitions_but_no
         &private("assumption"),
     );
 }
+
+fn private_of(module: &str, label: &str) -> Name {
+    Name::str(Name::num(name(&format!("_private.{module}")), 0), label)
+}
+
+/// `Upper` publicly imports `Lower`; each is a real three-part module-system artifact.
+fn upper_over_lower(
+    lower: &[ConstantInfo],
+    upper_exported: &[ConstantInfo],
+    upper_complete: &[ConstantInfo],
+) -> SourceOleanImport {
+    let lower_import = [crate::OleanModuleImport {
+        module: name("Lower"),
+        import_all: false,
+        is_exported: true,
+        is_meta: false,
+    }];
+    // A module's name, its imports, and its exported, server and private constants.
+    type ModuleSpec<'a> = (
+        Name,
+        &'a [crate::OleanModuleImport],
+        [&'a [ConstantInfo]; 3],
+    );
+    let specs: [ModuleSpec<'_>; 2] = [
+        (name("Lower"), &[], [&[], &[], lower]),
+        (
+            name("Upper"),
+            &lower_import,
+            [upper_exported, upper_exported, upper_complete],
+        ),
+    ];
+    let bytes: Vec<Vec<Vec<u8>>> = specs
+        .iter()
+        .enumerate()
+        .map(|(module, (_, imports, parts))| {
+            parts
+                .iter()
+                .enumerate()
+                .map(|(part, constants)| {
+                    encode_module(
+                        ModuleWriteInput {
+                            is_module: true,
+                            imports,
+                            constants,
+                            extra_const_names: &[],
+                        },
+                        OleanWriteHeader {
+                            version: format::OLEAN_ACCEPTED_VERSIONS[0],
+                            flags: 1,
+                            lean_version: format::PIN_TAG.strip_prefix('v').unwrap(),
+                            githash: format::PIN_COMMIT,
+                            base_addr: (1_u64 << 40)
+                                + ((module as u64) << 34)
+                                + ((part as u64) << 30),
+                        },
+                        WriteBudget::default(),
+                    )
+                    .unwrap()
+                    .bytes
+                })
+                .collect()
+        })
+        .collect();
+    let inputs: Vec<_> = specs
+        .iter()
+        .zip(&bytes)
+        .map(|((module, _, _), parts)| OleanModuleInput {
+            name: module,
+            artifact: &parts[0],
+            server_artifact: Some(&parts[1]),
+            private_artifact: Some(&parts[2]),
+        })
+        .collect();
+    Engine::with_source_seed(limits().source.admission)
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .import_olean_modules_for_source(
+            &inputs,
+            &[name("Upper")],
+            &KVMap::new(),
+            SourceOleanImportLimits::new(OleanCheckLimits::new(
+                8 << 20,
+                limits().source.admission.kernel,
+            )),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap()
+}
+
+fn project_upper(
+    receipt: &SourceOleanImport,
+) -> Result<Outcome<SourceModuleCheck>, SourceModuleCheckError> {
+    let main = name("Main");
+    receipt.check_source_modules(
+        &[SourceModuleInput {
+            name: &main,
+            source: b"module\nprelude\npublic import Upper\npublic def answer : Nat := 42\n",
+        }],
+        &main,
+        &KVMap::new(),
+        limits(),
+        None,
+    )
+}
+
+/// The pin's `Init.Data.Array.Basic` exports `_private.Init.Data.Array.Basic.0.List.toArrayAux.eq_def`,
+/// whose proof cites `_private.Init.Data.List.ToArrayImpl.0.List.toArrayAux.match_1`: a definition
+/// that exists only in the private part of the module it comes from. Measured on the pinned
+/// v4.32.0 (`ConstantInfo.getUsedConstantsAsSet`, `Environment.getModuleIdxFor?`, 2026-12-10).
+#[test]
+fn private_exported_equation_theorems_project_checked_private_definitions_of_imported_modules() {
+    let helper = definition(
+        private_of("Lower", "loop"),
+        constant(name("True")),
+        constant(name("True.intro")),
+        DefinitionSafety::Safe,
+    );
+    let eq_def = ConstantInfo::Thm(TheoremVal {
+        base: ConstantVal {
+            name: private_of("Upper", "loop.eq_def"),
+            level_params: Vec::new(),
+            type_: constant(name("True")),
+        },
+        value: constant(private_of("Lower", "loop")),
+        all: vec![private_of("Upper", "loop.eq_def")],
+    });
+    let receipt = upper_over_lower(
+        &[helper],
+        std::slice::from_ref(&eq_def),
+        std::slice::from_ref(&eq_def),
+    );
+    let projected = project_upper(&receipt).unwrap().into_complete().unwrap();
+    let environment = projected.checked.engine.environment();
+    assert!(environment.contains(&private_of("Upper", "loop.eq_def")));
+    assert!(!environment.contains(&private_of("Lower", "loop")));
+    assert!(environment.contains(&name("answer")));
+
+    // The imported module's private axioms stay out of reach, as this module's own do.
+    let private_axiom = ConstantInfo::Axiom(AxiomVal {
+        base: ConstantVal {
+            name: private_of("Lower", "assumption"),
+            level_params: Vec::new(),
+            type_: constant(name("True")),
+        },
+        is_unsafe: false,
+    });
+    let bad_eq_def = ConstantInfo::Thm(TheoremVal {
+        base: ConstantVal {
+            name: private_of("Upper", "bad.eq_def"),
+            level_params: Vec::new(),
+            type_: constant(name("True")),
+        },
+        value: constant(private_of("Lower", "assumption")),
+        all: vec![private_of("Upper", "bad.eq_def")],
+    });
+    let receipt = upper_over_lower(
+        &[private_axiom],
+        std::slice::from_ref(&bad_eq_def),
+        std::slice::from_ref(&bad_eq_def),
+    );
+    let error = project_upper(&receipt).unwrap_err();
+    let SourceModuleCheckError::ImportDeclarations { module, error } = error else {
+        panic!("expected exported dependency refusal: {error:?}")
+    };
+    assert_eq!(module, name("Upper"));
+    assert!(
+        matches!(error.as_ref(), OleanCheckError::MissingConstants { declaration, names }
+            if *declaration == private_of("Upper", "bad.eq_def")
+                && names == &[private_of("Lower", "assumption")]),
+        "{error:?}"
+    );
+}
