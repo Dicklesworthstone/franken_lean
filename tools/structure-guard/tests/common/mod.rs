@@ -232,13 +232,13 @@ suite-dep asupersync
 
 pub const EMPTY_LEDGER: &str = "schema fln-unsafe-ledger/1\n";
 
-pub const TOOLCHAIN_PIN: &str = "[toolchain]\nchannel = \"nightly-2026-12-11\"\n";
+pub const TOOLCHAIN_PIN: &str = "[toolchain]\nchannel = \"nightly-2026-12-12\"\n";
 
 pub const SUITE_LOCK_FIXTURE: &str = "\
 schema fln-suite-lock/1
-rust-nightly nightly-2026-12-11
+rust-nightly nightly-2026-12-12
 rust-release 1.102.0-nightly
-rust-commit e25a27c333ec51e8c440bb867f8f2995dcca69c3
+rust-commit cb1dc3302d6e598161c726988f4a6257fe5f2a74
 target x86_64-unknown-linux-gnu
 suite asupersync commit=e464a484cb65c1a55be0d9c925e6e9c20318edcb path=/dp/asupersync
 crate asupersync repo=asupersync

@@ -20,9 +20,9 @@
 schema fln-suite-lock/1
 
 # ---- the Rust toolchain (exact; no or-later) ------------------------------------------
-rust-nightly nightly-2026-12-11
+rust-nightly nightly-2026-12-12
 rust-release 1.102.0-nightly
-rust-commit e25a27c333ec51e8c440bb867f8f2995dcca69c3
+rust-commit cb1dc3302d6e598161c726988f4a6257fe5f2a74
 target x86_64-unknown-linux-gnu
 
 # ---- the FrankenSuite (D1 closed universe), pinned at exact commits --------------------
@@ -31,15 +31,15 @@ target x86_64-unknown-linux-gnu
 # live developer checkout: other agents commit there continuously, and structure-guard
 # requires the bound checkout's HEAD to equal the pin.
 suite asupersync       commit=48af8f9ca3b7da32841d5606b4847377984ebae4 path=/data/projects/franken_lean-suite/asupersync
-suite frankensqlite    commit=bc189a5429bc153cd2160a8ff002544f63bfcda6 path=/dp/frankensqlite
-suite franken_networkx commit=9d710b1c33e99412c94de7fa4de2f7ce4954110f path=/dp/franken_networkx
-suite frankensearch    commit=4302c377169c97d52296efa77fc37e66429aad44 path=/dp/frankensearch
-suite frankentui       commit=af2df3e6bdd06abafe03a0ef1e4960114918b26b path=/dp/frankentui
-suite franken_markdown commit=236454e26f17fdd1b9e23902cc11633146bba95d path=/dp/franken_markdown
-suite fastmcp_rust     commit=52839d30887b41623c78ca7a28545c8c7a55f28a path=/data/projects/franken_lean-suite/fastmcp_rust
+suite frankensqlite    commit=4ef7c17511d8a7082dd99cc070803225bdce7d4e path=/dp/frankensqlite
+suite franken_networkx commit=cf57d7ea372ea5629f18db1d9f95d4f0c2e271f2 path=/dp/franken_networkx
+suite frankensearch    commit=5fdeab373a9d36342203103165bb045f4465a0e8 path=/dp/frankensearch
+suite frankentui       commit=f39454a0a3cab9bc7caabf8ab0894ee42019e82b path=/dp/frankentui
+suite franken_markdown commit=a39b7a1cd0ef67b8b858b591af1b603ec106eeb3 path=/dp/franken_markdown
+suite fastmcp_rust     commit=71f670c0124e69d24e6f033aa3f2d3adc18b02ee path=/data/projects/franken_lean-suite/fastmcp_rust
 suite atp              commit=1df65ca1f483418ccdf9c6c977184a83df4df531 path=/dp/atp
 # optional tier — feature-gated, never on the critical path (plan §2):
-suite frankentorch     commit=e4c6bdd5ec629ae70b40da9314da345ade012ca7 path=/dp/frankentorch
+suite frankentorch     commit=dc6a5f3d5bfd5c3249274d871c653b721cbb83c8 path=/dp/frankentorch
 # franken_node is NOT pinned: it is absent from this machine and unused. It enters this
 # lock (and the WORKSPACE_GRAPH suite-dep allowlist) via its own pin ceremony on first use.
 

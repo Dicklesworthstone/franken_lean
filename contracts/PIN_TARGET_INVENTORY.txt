@@ -1,9 +1,9 @@
 schema fln-contract-inventory/1
 schema-root fnv1a64:df3a038b267eec03
-suite-lock-root fnv1a64:022a78a207cab855
+suite-lock-root fnv1a64:563703766d0be591
 abi-target-layout-root fnv1a64:26d379c05e73ac34
 olean-ilean-format-root fnv1a64:cbd9ea9e5a9266f9
-raw-root fnv1a64:13a10ca086afebf4
+raw-root fnv1a64:266c054112ed7e82
 policy-root fnv1a64:98d6f6aef69fbe5f
 reference-root fnv1a64:0dca4e845de27c1d
 extractor suite-lock version=1
@@ -15,22 +15,22 @@ target-row-count 1
 abi-row-count 1
 format-row-count 2
 unresolved-row-count 0
-row abi-layout:target:0001 kind=abi-layout extractor=lean-h-clang-layout extractor-version=1 source=contracts/ABI_TARGET_LAYOUT.txt:target:0001 target-class=certified abi-class=lp64-le raw-evidence-hash=fnv1a64:7c6c573071e91fef identity=fnv1a64:1e581c3cc74f5de0 authority=observed support=required
-row artifact-format:ilean kind=artifact-format extractor=lean-format-source-and-pin-artifacts extractor-version=1 source=contracts/OLEAN_ILEAN_FORMAT.txt:ilean target-class=none abi-class=none raw-evidence-hash=fnv1a64:5044f643d085856a identity=fnv1a64:0df735620011afea authority=observed support=required
-row artifact-format:olean:target:0001 kind=artifact-format extractor=lean-format-source-and-pin-artifacts extractor-version=1 source=contracts/OLEAN_ILEAN_FORMAT.txt:olean:target:0001 target-class=certified abi-class=lp64-le raw-evidence-hash=fnv1a64:a1811adcdb43626a identity=fnv1a64:18ff092533ca57be authority=observed support=required
-row corpus kind=corpus extractor=suite-lock extractor-version=1 source=SUITE.lock:corpus target-class=none abi-class=none raw-evidence-hash=fnv1a64:b530cf292f84b65f identity=fnv1a64:8c156a678caadb3f authority=observed support=required
-row environment-census:builtin kind=environment-census extractor=lean-reference-environment-walk extractor-version=2 source=contracts/EXTERN_BUILTIN_ENVIRONMENT.txt:builtin target-class=none abi-class=none raw-evidence-hash=fnv1a64:0aa0bd3e1d833be7 identity=fnv1a64:e384434941be61b9 authority=observed support=required
-row environment-census:extern kind=environment-census extractor=lean-reference-environment-walk extractor-version=2 source=contracts/EXTERN_BUILTIN_ENVIRONMENT.txt:extern target-class=none abi-class=none raw-evidence-hash=fnv1a64:fe29edd8151d1953 identity=fnv1a64:ac60ee500f47ed04 authority=observed support=required
-row reference kind=reference extractor=suite-lock extractor-version=1 source=SUITE.lock:reference target-class=none abi-class=none raw-evidence-hash=fnv1a64:168dd2c7d5bdb227 identity=fnv1a64:c04140f24e8a7765 authority=observed support=required
-row suite:asupersync kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:asupersync target-class=none abi-class=none raw-evidence-hash=fnv1a64:124f42e8d0d2fca7 identity=fnv1a64:063586d3986aabb4 authority=observed support=required
-row suite:atp kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:atp target-class=none abi-class=none raw-evidence-hash=fnv1a64:708f167475754f90 identity=fnv1a64:0ece53c0c17857c1 authority=observed support=required
-row suite:fastmcp_rust kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:fastmcp_rust target-class=none abi-class=none raw-evidence-hash=fnv1a64:14df68eec37622cd identity=fnv1a64:fd428887043ea10c authority=observed support=required
-row suite:franken_markdown kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:franken_markdown target-class=none abi-class=none raw-evidence-hash=fnv1a64:c164b1a7be49cca4 identity=fnv1a64:c6b3b42b0c1e6f59 authority=observed support=required
-row suite:franken_networkx kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:franken_networkx target-class=none abi-class=none raw-evidence-hash=fnv1a64:2d5ca4b2a7ca9795 identity=fnv1a64:08d37a7ccaa55280 authority=observed support=required
-row suite:frankensearch kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:frankensearch target-class=none abi-class=none raw-evidence-hash=fnv1a64:bfb1338cc3f16138 identity=fnv1a64:059d914d977b2ea8 authority=observed support=required
-row suite:frankensqlite kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:frankensqlite target-class=none abi-class=none raw-evidence-hash=fnv1a64:a1dcbc2a5283a666 identity=fnv1a64:9b8d2d93c532bbe7 authority=observed support=required
-row suite:frankentorch kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:frankentorch target-class=none abi-class=none raw-evidence-hash=fnv1a64:a8eaa3de8694f70c identity=fnv1a64:621e4ed831ec0f13 authority=observed support=optional
-row suite:frankentui kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:frankentui target-class=none abi-class=none raw-evidence-hash=fnv1a64:bc21aef797d001e6 identity=fnv1a64:aef953c222923344 authority=observed support=required
-row target:0001 kind=target extractor=suite-lock extractor-version=1 source=SUITE.lock:target:0001 target-class=certified abi-class=none raw-evidence-hash=fnv1a64:b6a4c7c3dac6fc5e identity=fnv1a64:cfb913f177ad5171 authority=observed support=required
-row toolchain kind=toolchain extractor=suite-lock extractor-version=1 source=SUITE.lock:rust-toolchain target-class=none abi-class=none raw-evidence-hash=fnv1a64:8417b6d870aeb282 identity=fnv1a64:f79bef06210e2615 authority=observed support=required
-inventory-root fnv1a64:eb0eda89e8f347b1
+row abi-layout:target:0001 kind=abi-layout extractor=lean-h-clang-layout extractor-version=1 source=contracts/ABI_TARGET_LAYOUT.txt:target:0001 target-class=certified abi-class=lp64-le raw-evidence-hash=fnv1a64:7c6c573071e91fef identity=fnv1a64:39de80205420feed authority=observed support=required
+row artifact-format:ilean kind=artifact-format extractor=lean-format-source-and-pin-artifacts extractor-version=1 source=contracts/OLEAN_ILEAN_FORMAT.txt:ilean target-class=none abi-class=none raw-evidence-hash=fnv1a64:5044f643d085856a identity=fnv1a64:b30d64bce698b04f authority=observed support=required
+row artifact-format:olean:target:0001 kind=artifact-format extractor=lean-format-source-and-pin-artifacts extractor-version=1 source=contracts/OLEAN_ILEAN_FORMAT.txt:olean:target:0001 target-class=certified abi-class=lp64-le raw-evidence-hash=fnv1a64:a1811adcdb43626a identity=fnv1a64:c3671625e58fc2e3 authority=observed support=required
+row corpus kind=corpus extractor=suite-lock extractor-version=1 source=SUITE.lock:corpus target-class=none abi-class=none raw-evidence-hash=fnv1a64:b530cf292f84b65f identity=fnv1a64:06527537c2da39f0 authority=observed support=required
+row environment-census:builtin kind=environment-census extractor=lean-reference-environment-walk extractor-version=2 source=contracts/EXTERN_BUILTIN_ENVIRONMENT.txt:builtin target-class=none abi-class=none raw-evidence-hash=fnv1a64:0aa0bd3e1d833be7 identity=fnv1a64:6d2cfd1c586dc0e6 authority=observed support=required
+row environment-census:extern kind=environment-census extractor=lean-reference-environment-walk extractor-version=2 source=contracts/EXTERN_BUILTIN_ENVIRONMENT.txt:extern target-class=none abi-class=none raw-evidence-hash=fnv1a64:fe29edd8151d1953 identity=fnv1a64:ff7206366b06882f authority=observed support=required
+row reference kind=reference extractor=suite-lock extractor-version=1 source=SUITE.lock:reference target-class=none abi-class=none raw-evidence-hash=fnv1a64:168dd2c7d5bdb227 identity=fnv1a64:d95774eb1154b1f8 authority=observed support=required
+row suite:asupersync kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:asupersync target-class=none abi-class=none raw-evidence-hash=fnv1a64:124f42e8d0d2fca7 identity=fnv1a64:1b9d1c7f4bd8c465 authority=observed support=required
+row suite:atp kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:atp target-class=none abi-class=none raw-evidence-hash=fnv1a64:708f167475754f90 identity=fnv1a64:c1ebe256f5de16b0 authority=observed support=required
+row suite:fastmcp_rust kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:fastmcp_rust target-class=none abi-class=none raw-evidence-hash=fnv1a64:8f86d13e7a6309da identity=fnv1a64:3845757ffd98a482 authority=observed support=required
+row suite:franken_markdown kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:franken_markdown target-class=none abi-class=none raw-evidence-hash=fnv1a64:9eab0a223d226750 identity=fnv1a64:19440078cc34cc45 authority=observed support=required
+row suite:franken_networkx kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:franken_networkx target-class=none abi-class=none raw-evidence-hash=fnv1a64:64e6ae8ee494c9e4 identity=fnv1a64:8304da0fe69dd509 authority=observed support=required
+row suite:frankensearch kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:frankensearch target-class=none abi-class=none raw-evidence-hash=fnv1a64:5182fd24eafc03dc identity=fnv1a64:9393d848d6950567 authority=observed support=required
+row suite:frankensqlite kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:frankensqlite target-class=none abi-class=none raw-evidence-hash=fnv1a64:c21fe6d23eaab734 identity=fnv1a64:2dd1186acc57e997 authority=observed support=required
+row suite:frankentorch kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:frankentorch target-class=none abi-class=none raw-evidence-hash=fnv1a64:cbb4053c650a4a54 identity=fnv1a64:76e9070d20a3426d authority=observed support=optional
+row suite:frankentui kind=suite extractor=suite-lock extractor-version=1 source=SUITE.lock:suite:frankentui target-class=none abi-class=none raw-evidence-hash=fnv1a64:e6cd4b2e7f0c9661 identity=fnv1a64:9625c00b09f76533 authority=observed support=required
+row target:0001 kind=target extractor=suite-lock extractor-version=1 source=SUITE.lock:target:0001 target-class=certified abi-class=none raw-evidence-hash=fnv1a64:b6a4c7c3dac6fc5e identity=fnv1a64:b5863052ee933894 authority=observed support=required
+row toolchain kind=toolchain extractor=suite-lock extractor-version=1 source=SUITE.lock:rust-toolchain target-class=none abi-class=none raw-evidence-hash=fnv1a64:a7eb4bfbb63cc533 identity=fnv1a64:4ec89ab2d512969c authority=observed support=required
+inventory-root fnv1a64:0472f9fd8d315725

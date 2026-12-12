@@ -20,7 +20,7 @@ cancellation-outcome typed-inconclusive
 resource-outcome typed-inconclusive
 raw-begin
 reference repo=leanprover/lean4 tag=v4.36.0 commit=611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9 tree=0110413ada2cdec045b398b219cf2916dbcb8831
-source path=SUITE.lock hash=fnv1a64:7eb4d785c405dfaa
+source path=SUITE.lock hash=fnv1a64:c9f36b15896f2521
 source path=contracts/CLI_LAKE_TRANSCRIPTS.txt hash=fnv1a64:deb085bbce0ea340
 source path=crates/fln-conformance/src/cli_lake_census.rs hash=fnv1a64:5e7fdc16dd0005fc
 source path=crates/fln-conformance/tests/cli_lake_census.rs hash=fnv1a64:0779de6cbf0f58a2
@@ -390,7 +390,7 @@ transcript key=leanc:version personality=leanc argv=--version stdin=none exit=0 
 transcript key=leanc:unknown-option personality=leanc argv=--fln-census-unknown stdin=none exit=1 stdout=fnv1a64:cbf29ce484222325 stderr=fnv1a64:c2ea5af023beaf6c stdout-bytes=0 stderr-bytes=55 channel=stderr normalizer=paths-crlf-ansi-v1
 transcript key=leanc:unknown-option-alt personality=leanc argv=--fln-other-unknown-option stdin=none exit=1 stdout=fnv1a64:cbf29ce484222325 stderr=fnv1a64:07cabaf1bdfe4d49 stdout-bytes=0 stderr-bytes=61 channel=stderr normalizer=paths-crlf-ansi-v1
 raw-end
-raw-root fnv1a64:c3f6e5559b165fd2
+raw-root fnv1a64:c9748d471b062f90
 policy-root fnv1a64:9f73ecf2b616814c
 transcript-root fnv1a64:b303eb5e929c3165
-inventory-root fnv1a64:0b7f9578ee168b53
+inventory-root fnv1a64:e2a4afbec40d4b28

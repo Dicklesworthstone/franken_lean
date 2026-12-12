@@ -18,7 +18,7 @@ unknown-object-fields ignored-by-derived-decoders
 malformed-known-fields typed-invalid-params
 raw-begin
 reference repo=leanprover/lean4 tag=v4.36.0 commit=611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9 tree=0110413ada2cdec045b398b219cf2916dbcb8831
-source path=SUITE.lock hash=fnv1a64:7eb4d785c405dfaa
+source path=SUITE.lock hash=fnv1a64:c9f36b15896f2521
 source path=crates/fln-conformance/tests/lsp_census_no_mock_e2e.rs hash=fnv1a64:1db913632b240649
 source path=scripts/evidence.py hash=fnv1a64:12eb3f28ee97987f
 source path=scripts/extract/gen_lsp_wire_census.py hash=fnv1a64:bc522ad0d6983a01
@@ -908,6 +908,6 @@ fixture name=plainTermGoal.lean source=vendor/lean4-src/tests/server_interactive
 fixture name=semanticTokens.lean source=vendor/lean4-src/tests/server_interactive/semanticTokens.lean source-hash=fnv1a64:05d34991de81810e expected=vendor/lean4-src/tests/server_interactive/semanticTokens.lean.out.expected expected-hash=fnv1a64:9e6c393f4c1e8f60 normalizer=lean-test-suite-normalized-v1 directives=collectDiagnostics%2CtextDocument/semanticTokens/full
 fixture name=userWidget.lean source=vendor/lean4-src/tests/server_interactive/userWidget.lean source-hash=fnv1a64:0661094e6ab5c39f expected=vendor/lean4-src/tests/server_interactive/userWidget.lean.out.expected expected-hash=fnv1a64:140d4d89d6bfdcee normalizer=lean-test-suite-normalized-v1 directives=widgets
 raw-end
-raw-root fnv1a64:a358b160b9c644a4
+raw-root fnv1a64:00aa3501dde67cc6
 policy-root fnv1a64:85170c7de27b0f02
-inventory-root fnv1a64:dc66e724d3cbabb5
+inventory-root fnv1a64:bbf8f1700e764c4d

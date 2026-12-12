@@ -3,40 +3,42 @@
 ## Summary — 2026-12-11 / 2026-12-12
 
 - **Branch & Worktree Rationalization**: Merged `origin/main` cleanly onto canonical `main` (`d494a69d3`), eliminated all linked worktrees (`git worktree list` = 1 canonical checkout), recorded the strict zero-worktree policy in `AGENTS.md`, salvaged `stash@{1}` regression fixes (`05a402f33`), and synchronized `master` / `origin/master` to `main`.
-- **Rust Toolchain**: `nightly-2026-12-10` (`4d56d8a17`) → **`nightly-2026-12-11`** (`1.102.0-nightly`, `e25a27c333ec51e8c440bb867f8f2995dcca69c3`, LLVM 23.1.7; components `rustfmt`, `clippy`, `miri`, `rust-src`).
+- **Rust Toolchain**: `nightly-2026-12-10` (`4d56d8a17`) → `nightly-2026-12-11` (`e25a27c33`) → **`nightly-2026-12-12`** (`1.102.0-nightly`, `cb1dc3302d6e598161c726988f4a6257fe5f2a74`, LLVM 23.1.7; components `rustfmt`, `clippy`, `miri`, `rust-src`).
 - **Lean 4 & Mathlib4 Pin (`SUITE.lock`)**:
-  - **Reference (`leanprover/lean4`)**: `v4.32.0` (`8c9756b28d`) → **`v4.36.0`** (`611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, tree `0110413ada2cdec045b398b219cf2916dbcb8831`)
-  - **Corpus (`leanprover-community/mathlib4`)**: `v4.32.0` (`81a5d257c8`) → **`v4.36.0`** (`fc4f59e577feb1a4956671bc04ac18aaaf8cd842`, materialized at `/data/ssd/data/mathlib4-v4.36.0`)
-- **FrankenSuite (`SUITE.lock` linked repos)**:
-  - **`asupersync`**: `6a434c402d` → `11484db7e3` → **`48af8f9ca3b7da32841d5606b4847377984ebae4`** (upstream `/dp/asupersync` fixes for reduced-profile `dead_code` gating + 3 `nightly-2026-12-11` warnings + 0-CVE/0-yanked lock refresh, pushed & mirrored to `origin/main` + `origin/master`; dropped unused `"process"` / `"service-protocols"` features from `crates/fln-cli/Cargo.toml`).
-  - **`fastmcp_rust`**: `3e9b981fac` → **`52839d30887b41623c78ca7a28545c8c7a55f28a`**.
+  - **Reference (`leanprover/lean4`)**: `v4.32.0` (`8c9756b28d`) → **`v4.36.0`** (`611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, tree `0110413ada2cdec045b398b219cf2916dbcb8831`) — latest released Lean 4 tag (`v4.37.0-rc2` is still RC).
+  - **Corpus (`leanprover-community/mathlib4`)**: `v4.32.0` (`81a5d257c8`) → **`v4.36.0`** (`fc4f59e577feb1a4956671bc04ac18aaaf8cd842`, materialized at `/data/ssd/data/mathlib4-v4.36.0`).
+- **FrankenSuite (`SUITE.lock`)**:
+  - **`asupersync`** (linked): `6a434c402d` → `11484db7e3` → **`48af8f9ca3b7da32841d5606b4847377984ebae4`** (upstream `/dp/asupersync` fixes for reduced-profile `dead_code` gating + 3 `nightly-2026-12-11` warnings + 0-CVE/0-yanked lock refresh, pushed & mirrored to `origin/main` + `origin/master`; dropped unused `"process"` / `"service-protocols"` features from `crates/fln-cli/Cargo.toml`).
+  - **`fastmcp_rust`** (linked): `3e9b981fac` → `52839d3088` → **`71f670c0124e69d24e6f033aa3f2d3adc18b02ee`** (0 `Cargo.lock` churn).
+  - **Unlinked suite pins refreshed to `origin/main` (2026-12-12)**: `frankensqlite` (`4ef7c17511`), `franken_networkx` (`cf57d7ea37`), `frankensearch` (`5fdeab373a`), `frankentui` (`f39454a0a3`), `franken_markdown` (`a39b7a1cd0`), `frankentorch` (`dc6a5f3d5b`); `atp` retained at `1df65ca1f4`.
 - **Crates.io transitive closure (`Cargo.lock`, `ci/CLOSURE_ALLOWLIST.txt`, `vendor/cargo/`)**: **41** vendored crates updated additively (zero deletions under RULE 1); **0 CVEs, 0 yanked** across both root `Cargo.lock` and `tribunal/epoch-lab/Cargo.lock`.
-- **Web (`web/package.json`, `web/bun.lock`, `web/src/`)**: **4/4** outdated packages updated (`@fontsource-variable/inter` `5.3.1`, `@fontsource-variable/jetbrains-mono` `5.3.1`, `playwright-core` `1.66.0`, `typescript` `7.0.2`), `bun outdated` clean, and site artifacts/epochs ratcheted to `v4.36.0`.
+- **Web (`web/package.json`, `web/bun.lock`, `web/src/`)**: **4/4** outdated packages updated (`@fontsource-variable/inter` `5.3.2`, `@fontsource-variable/jetbrains-mono` `5.3.1`, `playwright-core` `1.66.0`, `typescript` `7.0.2`), `bun outdated` clean, and site artifacts/epochs ratcheted to `v4.36.0`.
 
 ---
 
 ## Detailed Log
 
 ### 1. Rust Toolchain Pin (`rust-toolchain.toml`, `SUITE.lock`, `tools/structure-guard`, `contracts/*`)
-- **Upgrade**: `nightly-2026-12-10` (`4d56d8a174171b8c8cdb218d8c633e3aa280b647`) → `nightly-2026-12-11` (`e25a27c333ec51e8c440bb867f8f2995dcca69c3`, `rustc 1.102.0-nightly`, LLVM 23.1.7).
-- **Commits**: `7e73ae645`, `00a7614b5`.
+- **Upgrade**: `nightly-2026-12-10` (`4d56d8a174171b8c8cdb218d8c633e3aa280b647`) → `nightly-2026-12-11` (`e25a27c333ec51e8c440bb867f8f2995dcca69c3`) → **`nightly-2026-12-12`** (`cb1dc3302d6e598161c726988f4a6257fe5f2a74`, `rustc 1.102.0-nightly`, LLVM 23.1.7).
+- **Contracts republished**: `contracts/PIN_TARGET_INVENTORY.txt`, `contracts/CONTRACT_HANDOFF.txt`, `contracts/CLI_LAKE_INVENTORY.txt`, `contracts/LSP_WIRE_INVENTORY.txt`.
 - **Verification**:
   - `structure-guard --root .`: **PASS — 0 finding(s)** (`fln-kernel` 11,946/12,000 SLOC).
-  - `cargo clippy --workspace --all-targets --offline --locked -- -D warnings`: **PASS — 0 warnings** across all 34 crates.
+  - `cargo clippy --workspace --all-targets --offline --locked -- -D warnings`: **PASS — 0 warnings** across workspace crates.
 
 ### 2. Web (`web/package.json`, `web/bun.lock`, `web/src/{data,home}.ts`)
-- `@fontsource-variable/inter`: `5.2.8` → `5.3.1`
+- `@fontsource-variable/inter`: `5.2.8` → `5.3.1` → `5.3.2`
 - `@fontsource-variable/jetbrains-mono`: `5.2.8` → `5.3.1`
 - `playwright-core` (devDependency): `1.65.1` → `1.66.0`
 - `typescript` (devDependency): `5.9.3` → `7.0.2` (MAJOR — Go-native Project Corsa compiler; `web/tsconfig.json` already compliant)
 - Updated `web/src/data.ts` and `web/src/home.ts` to read `v4.36.0` evidence receipts (`stdlib_frontier`, `corpus_thread_matrix`, `pg1_baseline`) and parse `RECOGNIZED_EPOCH_TAGS` in ascending order (`v4.32.0` … `v4.36.0`).
 
-### 3. FrankenSuite Linked Pins & Upstream Fixes (`SUITE.lock`, `/dp/asupersync`, `UPSTREAM_LEDGER.md`)
+### 3. FrankenSuite Pins & Upstream Fixes (`SUITE.lock`, `/dp/asupersync`, `UPSTREAM_LEDGER.md`)
 - **`asupersync`**: `6a434c402d` → `48af8f9ca3b7da32841d5606b4847377984ebae4` (commit `9293938f9`).
   - Fixed reduced-profile `dead_code` gating and 3 `nightly-2026-12-11` compiler warnings upstream in `/dp/asupersync`, refreshed its `Cargo.lock` (0 CVEs, 0 yanked), and re-pinned `SUITE.lock` + `/data/projects/franken_lean-suite/asupersync`.
   - Simplified `crates/fln-cli/Cargo.toml` to `features = ["slim-runtime-profile", "full-runtime"]`.
   - Verified `asupersync_lab_determinism` (3/3 PASS) and 0 warnings across `asupersync` + workspace under `clippy --workspace --all-targets -- -D warnings`.
-- **`fastmcp_rust`**: `3e9b981fac` → `52839d30887b41623c78ca7a28545c8c7a55f28a` (0 `Cargo.lock` churn).
+- **`fastmcp_rust`**: `3e9b981fac` → `52839d3088` → `71f670c0124e69d24e6f033aa3f2d3adc18b02ee` (0 `Cargo.lock` churn).
+- **Unlinked `SUITE.lock` pins refreshed**: `frankensqlite` (`4ef7c17511`), `franken_networkx` (`cf57d7ea37`), `frankensearch` (`5fdeab373a`), `frankentui` (`f39454a0a3`), `franken_markdown` (`a39b7a1cd0`), `frankentorch` (`dc6a5f3d5b`).
 
 ### 4. Crates.io Vendored Closure (`Cargo.lock`, `ci/CLOSURE_ALLOWLIST.txt`, `vendor/cargo/`)
 - Updated **41** crates additively in `Cargo.lock`, `ci/CLOSURE_ALLOWLIST.txt`, and `vendor/cargo/` (commit `b52af9c46`, preserving older `vendor/cargo/` directories per RULE 1).
