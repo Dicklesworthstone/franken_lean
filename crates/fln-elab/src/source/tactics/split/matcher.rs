@@ -19,6 +19,16 @@ use fln_env::constants::DefinitionVal;
 
 const MAX_REFUTE_DEPTH: usize = 32;
 
+pub(super) enum DeclaredMatcherPlanResult {
+    Plan(Box<DeclaredMatcherPlan>),
+    /// The pin's `split` itself fails to split this site (e.g. `let`-bound discriminant or
+    /// `let`-bound hypothesis), so `split` should report `Could not split ...` rather than a
+    /// capability refusal.
+    CannotSplit,
+    /// Outside the declared-matcher fragment modeled here; report `SplitMatchUnsupported`.
+    Unsupported,
+}
+
 pub(super) struct DeclaredMatcherPlan {
     matcher: DefinitionVal,
     row: Row,
@@ -129,16 +139,17 @@ impl Context {
         goal: &ProofGoal,
         subject: &Subject,
         selected: &Expr,
-    ) -> Result<Option<DeclaredMatcherPlan>, NatDefinitionElabError> {
+    ) -> Result<DeclaredMatcherPlanResult, NatDefinitionElabError> {
+        use DeclaredMatcherPlanResult::{CannotSplit, Plan, Unsupported};
         let (head, arguments) = spine(selected);
         let ExprNode::Const { name, levels } = head.node() else {
-            return Ok(None);
+            return Ok(Unsupported);
         };
         let Some(row) = journal::find(&self.txn.env, name)? else {
-            return Ok(None);
+            return Ok(Unsupported);
         };
         let Some(ConstantInfo::Defn(matcher)) = self.txn.env.find(name).cloned() else {
-            return Ok(None);
+            return Ok(Unsupported);
         };
         if matcher.safety != DefinitionSafety::Safe
             || levels.len() != matcher.base.level_params.len()
@@ -146,7 +157,7 @@ impl Context {
             || row.num_discrs == 0
             || row.alt_fields.is_empty()
         {
-            return Ok(None);
+            return Ok(Unsupported);
         }
         for required in [
             &["Eq"][..],
@@ -157,12 +168,12 @@ impl Context {
             &["Unit", "unit"],
         ] {
             if !self.txn.env.contains(&super::name(required)) {
-                return Ok(None);
+                return Ok(Unsupported);
             }
         }
         let goal_level = self.split_sort_level(&goal.target)?;
         if row.u_elim_pos.is_none() && !goal_level.is_always_zero() {
-            return Ok(None);
+            return Ok(Unsupported);
         }
         let params = arguments[..row.num_params].to_vec();
         let prefix = arguments[..row.num_params + 1]
@@ -176,12 +187,17 @@ impl Context {
             self.tick()?;
             let discr = self.instantiate(&arguments[row.num_params + 1 + r])?;
             if discr.has_loose_bvars() {
-                return Ok(None);
+                return Ok(CannotSplit);
             }
             match discr.node() {
                 ExprNode::FVar { id } => {
-                    if goal.lctx.find(id).is_none_or(|local| local.value.is_some()) {
-                        return Ok(None);
+                    let Some(local) = goal.lctx.find(id) else {
+                        return Ok(Unsupported);
+                    };
+                    if local.value.is_some() {
+                        // A `let`-bound local cannot be generalized as a match discriminant
+                        // (`Lean/Meta/Tactic/Split.lean:337-343`); the pin reports `Could not split`.
+                        return Ok(CannotSplit);
                     }
                     if !seen_fvars.insert(id.clone()) {
                         has_computed = true;
@@ -190,7 +206,7 @@ impl Context {
                 _ => has_computed = true,
             }
             let Some(type_) = self.known_type(&discr)? else {
-                return Ok(None);
+                return Ok(Unsupported);
             };
             discriminants.push(Typed {
                 value: discr,
@@ -199,11 +215,11 @@ impl Context {
         }
         if let Subject::Hypothesis(local) = subject {
             if local.value.is_some() {
-                return Ok(None);
+                return Ok(CannotSplit);
             }
             if has_computed {
                 if self.elimination_reads(&goal.target)?.contains(&local.id) {
-                    return Ok(None);
+                    return Ok(Unsupported);
                 }
                 for other in goal.lctx.decls() {
                     if other.id == local.id {
@@ -217,7 +233,7 @@ impl Context {
                             .transpose()?
                             .is_some_and(|reads| reads.contains(&local.id))
                     {
-                        return Ok(None);
+                        return Ok(Unsupported);
                     }
                 }
             }
@@ -228,7 +244,7 @@ impl Context {
             self.instantiate_params(&matcher.base.type_, &matcher.base.level_params, levels)?;
         for arg in &arguments[..row.num_params + 1] {
             let ExprNode::ForallE { body, .. } = type_.node() else {
-                return Ok(None);
+                return Ok(Unsupported);
             };
             type_ = self.substitute(body, arg)?;
         }
@@ -238,7 +254,7 @@ impl Context {
                 binder_name, body, ..
             } = type_.node()
             else {
-                return Ok(None);
+                return Ok(Unsupported);
             };
             let binder_name = binder_name.clone();
             let body = body.clone();
@@ -256,7 +272,7 @@ impl Context {
                 ExprNode::ForallE {
                     binder_type, body, ..
                 } => (binder_type.clone(), body.clone()),
-                _ => return Ok(None),
+                _ => return Ok(Unsupported),
             };
             type_ = self.substitute(&body, &arguments[alt_offset + index])?;
             let mut fallback = Vec::with_capacity(field_count);
@@ -267,7 +283,7 @@ impl Context {
                     ..
                 } = alt_type.node()
                 else {
-                    return Ok(None);
+                    return Ok(Unsupported);
                 };
                 fallback.push(if binder_name.is_anonymous() {
                     super::name(&["x"])
@@ -282,7 +298,7 @@ impl Context {
                 field_count,
             ));
         }
-        Ok(Some(DeclaredMatcherPlan {
+        Ok(Plan(Box::new(DeclaredMatcherPlan {
             matcher,
             row,
             levels: levels.clone(),
@@ -291,7 +307,7 @@ impl Context {
             discriminants,
             motive_names,
             alt_binder_names,
-        }))
+        })))
     }
 
     pub(super) fn split_apply_declared_matcher(
@@ -530,8 +546,8 @@ impl Context {
             branch_terms.push(branch_term);
             branches.push(branch);
         }
-        // Step G: walk the matcher's own `casesOn` value to synthesize the checked proof closing
-        // `goal`.
+        // Step G: walk the matcher's own `casesOn`/`dite` value to synthesize the checked proof
+        // closing `goal`.
         self.txn.lctx = goal.lctx.clone();
         let proof_term = self.synthesize_declared_matcher_proof(
             &plan,
@@ -540,6 +556,7 @@ impl Context {
             &vars,
             &opened,
             &branch_terms,
+            &level_params,
         )?;
         // Step H: commit the closure and subgoals in written alternative order.
         proof.work.push(Work::Close(goal, proof_term));
@@ -1437,6 +1454,7 @@ impl Context {
         Ok((next, changed))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn synthesize_declared_matcher_proof(
         &mut self,
         plan: &DeclaredMatcherPlan,
@@ -1445,6 +1463,7 @@ impl Context {
         vars: &[DiscrVar],
         opened: &[OpenedAlt],
         branch_terms: &[Expr],
+        level_params: &[Name],
     ) -> Result<Expr, NatDefinitionElabError> {
         let mut body = self.instantiate_params(
             &plan.matcher.value,
@@ -1476,9 +1495,19 @@ impl Context {
             body = self.substitute(inner, &Expr::fvar(marker.clone()))?;
             alt_markers.push(marker);
         }
-        self.instantiate_splitter_tree(&body, plan, &alt_markers, opened, branch_terms, 0)
+        self.instantiate_splitter_tree(
+            &body,
+            plan,
+            &alt_markers,
+            opened,
+            branch_terms,
+            &[],
+            level_params,
+            0,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn instantiate_splitter_tree(
         &mut self,
         node: &Expr,
@@ -1486,6 +1515,8 @@ impl Context {
         alt_markers: &[FVarId],
         opened: &[OpenedAlt],
         branch_terms: &[Expr],
+        neg_hyps: &[FVarId],
+        level_params: &[Name],
         depth: usize,
     ) -> Result<Expr, NatDefinitionElabError> {
         const MAX_TREE_DEPTH: usize = 128;
@@ -1500,6 +1531,8 @@ impl Context {
                 alt_markers,
                 opened,
                 branch_terms,
+                neg_hyps,
+                level_params,
                 depth + 1,
             );
         }
@@ -1530,15 +1563,99 @@ impl Context {
                 for (field, value) in alt.fields.iter().zip(leaf_fields) {
                     concrete = replace_fvar(&concrete, &field.id, value)?;
                 }
-                let proof = self.prove_overlap_hypothesis(&concrete)?;
+                let proof = self.prove_overlap_hypothesis(&concrete, neg_hyps, level_params)?;
                 leaf = Expr::app(leaf, proof);
             }
             return Ok(leaf);
         }
-        // Branch: `T.casesOn params' motive' major minor_1 ... minor_c`.
+        // Branch: `dite`, `Eq.ndrec_symm`, or `T.casesOn`.
         let ExprNode::Const { name, .. } = head.node() else {
             return Err(unsupported());
         };
+        if *name == super::name(&["dite"]) && args.len() == 5 {
+            let new_then = self.transform_dite_then(
+                &args[3],
+                plan,
+                alt_markers,
+                opened,
+                branch_terms,
+                neg_hyps,
+                level_params,
+                depth + 1,
+            )?;
+            let new_else = match args[4].node() {
+                ExprNode::Lam {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } => {
+                    let (binder_name, binder_type, body, binder_info) = (
+                        binder_name.clone(),
+                        binder_type.clone(),
+                        body.clone(),
+                        *binder_info,
+                    );
+                    let checkpoint = self.txn.lctx.len();
+                    let transformed = (|| {
+                        let id = FVarId(self.fresh_name()?);
+                        self.txn.lctx.add_param(
+                            id.clone(),
+                            binder_name.clone(),
+                            binder_type.clone(),
+                            binder_info,
+                        );
+                        let opened_body = self.substitute(&body, &Expr::fvar(id.clone()))?;
+                        let mut next_neg = neg_hyps.to_vec();
+                        next_neg.push(id.clone());
+                        let inner = self.instantiate_splitter_tree(
+                            &opened_body,
+                            plan,
+                            alt_markers,
+                            opened,
+                            branch_terms,
+                            &next_neg,
+                            level_params,
+                            depth + 1,
+                        )?;
+                        Ok(Expr::lam(
+                            binder_name,
+                            binder_type,
+                            inner.abstract_fvar(&id, 0).map_err(|_| unsupported())?,
+                            binder_info,
+                        ))
+                    })();
+                    self.txn.lctx.truncate(checkpoint);
+                    transformed?
+                }
+                _ => return Err(unsupported()),
+            };
+            return Ok(apps(
+                head,
+                [
+                    args[0].clone(),
+                    args[1].clone(),
+                    args[2].clone(),
+                    new_then,
+                    new_else,
+                ],
+            ));
+        }
+        if *name == super::name(&["Eq", "ndrec_symm"]) && (args.len() == 5 || args.len() == 6) {
+            let new_inner = self.instantiate_splitter_tree(
+                &args[3],
+                plan,
+                alt_markers,
+                opened,
+                branch_terms,
+                neg_hyps,
+                level_params,
+                depth + 1,
+            )?;
+            let mut new_args = args;
+            new_args[3] = new_inner;
+            return Ok(new_args.into_iter().fold(head, Expr::app));
+        }
         if !matches!(name.leaf_view(), LeafView::Str("casesOn")) {
             return Err(unsupported());
         }
@@ -1591,6 +1708,8 @@ impl Context {
                     alt_markers,
                     opened,
                     branch_terms,
+                    neg_hyps,
+                    level_params,
                     depth + 1,
                 )?;
                 for (id, binder_name, binder_type, binder_info) in binders.into_iter().rev() {
@@ -1609,10 +1728,105 @@ impl Context {
         Ok(new_args.into_iter().fold(head, Expr::app))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn transform_dite_then(
+        &mut self,
+        then_fn: &Expr,
+        plan: &DeclaredMatcherPlan,
+        alt_markers: &[FVarId],
+        opened: &[OpenedAlt],
+        branch_terms: &[Expr],
+        neg_hyps: &[FVarId],
+        level_params: &[Name],
+        depth: usize,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        if let ExprNode::MData { data, expr } = then_fn.node() {
+            let inner = self.transform_dite_then(
+                expr,
+                plan,
+                alt_markers,
+                opened,
+                branch_terms,
+                neg_hyps,
+                level_params,
+                depth,
+            )?;
+            return Ok(Expr::mdata(data.clone(), inner));
+        }
+        let (head, args) = spine(then_fn);
+        if matches!(head.node(), ExprNode::Const { name, .. } if *name == super::name(&["Eq", "ndrec_symm"]))
+            && args.len() == 5
+        {
+            let new_inner = self.instantiate_splitter_tree(
+                &args[3],
+                plan,
+                alt_markers,
+                opened,
+                branch_terms,
+                neg_hyps,
+                level_params,
+                depth,
+            )?;
+            let mut new_args = args;
+            new_args[3] = new_inner;
+            return Ok(new_args.into_iter().fold(head, Expr::app));
+        }
+        if let ExprNode::Lam {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } = then_fn.node()
+        {
+            let (binder_name, binder_type, body, binder_info) = (
+                binder_name.clone(),
+                binder_type.clone(),
+                body.clone(),
+                *binder_info,
+            );
+            let checkpoint = self.txn.lctx.len();
+            let transformed = (|| {
+                let id = FVarId(self.fresh_name()?);
+                self.txn.lctx.add_param(
+                    id.clone(),
+                    binder_name.clone(),
+                    binder_type.clone(),
+                    binder_info,
+                );
+                let opened_body = self.substitute(&body, &Expr::fvar(id.clone()))?;
+                let inner = self.instantiate_splitter_tree(
+                    &opened_body,
+                    plan,
+                    alt_markers,
+                    opened,
+                    branch_terms,
+                    neg_hyps,
+                    level_params,
+                    depth,
+                )?;
+                Ok(Expr::lam(
+                    binder_name,
+                    binder_type,
+                    inner.abstract_fvar(&id, 0).map_err(|_| unsupported())?,
+                    binder_info,
+                ))
+            })();
+            self.txn.lctx.truncate(checkpoint);
+            return transformed;
+        }
+        Err(unsupported())
+    }
+
     /// Prove a leaf's instantiated overlap hypothesis `∀ ys, e_1 = p_1 → ... → e_t = p_t → False`
     /// by finding a constructor clash (possibly beneath matching outer constructors via
-    /// `constructor_injection_evidence`) among the equality premises.
-    fn prove_overlap_hypothesis(&mut self, prop: &Expr) -> Result<Expr, NatDefinitionElabError> {
+    /// `constructor_injection_evidence`) or a contradiction with an ambient `dite` else-branch
+    /// hypothesis `h_ne : ¬(x = v)`.
+    fn prove_overlap_hypothesis(
+        &mut self,
+        prop: &Expr,
+        neg_hyps: &[FVarId],
+        level_params: &[Name],
+    ) -> Result<Expr, NatDefinitionElabError> {
         let checkpoint = self.txn.lctx.len();
         let result = (|| {
             let mut cursor = prop.clone();
@@ -1647,7 +1861,9 @@ impl Context {
                     value: Expr::fvar(id.clone()),
                     type_: binder_type.clone(),
                 };
-                if let Some(proof) = self.refute_constructor_equality(&ev, 0)? {
+                if let Some(proof) =
+                    self.refute_constructor_equality(&ev, neg_hyps, level_params, 0)?
+                {
                     contradiction = Some(proof);
                     break;
                 }
@@ -1667,9 +1883,108 @@ impl Context {
         result
     }
 
+    fn refute_with_neg_hyps(
+        &mut self,
+        evidence: &Typed,
+        neg_hyps: &[FVarId],
+        level_params: &[Name],
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        if neg_hyps.is_empty() {
+            return Ok(None);
+        }
+        let eq_name = super::name(&["Eq"]);
+        let not_name = super::name(&["Not"]);
+        let false_name = super::name(&["False"]);
+        for neg_id in neg_hyps {
+            let Some(neg_decl) = self.txn.lctx.find(neg_id).cloned() else {
+                continue;
+            };
+            let negated = {
+                let (head, args) = spine(&neg_decl.type_);
+                match (head.node(), args.as_slice()) {
+                    (ExprNode::Const { name, .. }, [inner]) if *name == not_name => inner.clone(),
+                    _ => match neg_decl.type_.node() {
+                        ExprNode::ForallE {
+                            binder_type, body, ..
+                        } if matches!(body.node(), ExprNode::Const { name, .. } if *name == false_name) => {
+                            binder_type.clone()
+                        }
+                        _ => continue,
+                    },
+                }
+            };
+            if self.closed_defeq(&negated, &evidence.type_, level_params)? {
+                return Ok(Some(Expr::app(
+                    Expr::fvar(neg_id.clone()),
+                    evidence.value.clone(),
+                )));
+            }
+            let (ev_head, ev_args) = spine(&evidence.type_);
+            let (neg_head, neg_args) = spine(&negated);
+            if let (
+                (
+                    ExprNode::Const {
+                        name: ev_name,
+                        levels: ev_levels,
+                    },
+                    [ev_ty, ev_lhs, ev_rhs],
+                ),
+                (ExprNode::Const { name: neg_name, .. }, [_, neg_lhs, neg_rhs]),
+            ) = (
+                (ev_head.node(), ev_args.as_slice()),
+                (neg_head.node(), neg_args.as_slice()),
+            ) && *ev_name == eq_name
+                && *neg_name == eq_name
+                && ev_levels.len() == 1
+                && self.closed_defeq(ev_lhs, neg_rhs, level_params)?
+                && self.closed_defeq(ev_rhs, neg_lhs, level_params)?
+            {
+                let u = ev_levels[0].clone();
+                let z = FVarId(self.fresh_name()?);
+                let eq_z = apps(
+                    constant("Eq", vec![u.clone()]),
+                    [ev_ty.clone(), Expr::fvar(z.clone()), ev_lhs.clone()],
+                );
+                let eq_lhs_z = apps(
+                    constant("Eq", vec![u.clone()]),
+                    [ev_ty.clone(), ev_lhs.clone(), Expr::fvar(z.clone())],
+                );
+                let symm_motive = Expr::lam(
+                    super::name(&["z"]),
+                    ev_ty.clone(),
+                    Expr::lam(
+                        Name::anonymous(),
+                        eq_lhs_z.abstract_fvar(&z, 0).map_err(|_| unsupported())?,
+                        eq_z.abstract_fvar(&z, 1).map_err(|_| unsupported())?,
+                        BinderInfo::Default,
+                    ),
+                    BinderInfo::Default,
+                );
+                let eq_symm = apps(
+                    constant("Eq.rec", vec![Level::zero(), u.clone()]),
+                    [
+                        ev_ty.clone(),
+                        ev_lhs.clone(),
+                        symm_motive,
+                        apps(
+                            constant("Eq.refl", vec![u]),
+                            [ev_ty.clone(), ev_lhs.clone()],
+                        ),
+                        ev_rhs.clone(),
+                        evidence.value.clone(),
+                    ],
+                );
+                return Ok(Some(Expr::app(Expr::fvar(neg_id.clone()), eq_symm)));
+            }
+        }
+        Ok(None)
+    }
+
     fn refute_constructor_equality(
         &mut self,
         evidence: &Typed,
+        neg_hyps: &[FVarId],
+        level_params: &[Name],
         depth: usize,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
         self.tick()?;
@@ -1678,6 +1993,9 @@ impl Context {
         }
         if let Some(clash) = self.constructor_clash_evidence(evidence)? {
             return Ok(Some(clash.value));
+        }
+        if let Some(proof) = self.refute_with_neg_hyps(evidence, neg_hyps, level_params)? {
+            return Ok(Some(proof));
         }
         let type_ = self.whnf(&evidence.type_)?;
         let (head, args) = spine(&type_);
@@ -1713,7 +2031,8 @@ impl Context {
         };
         for field_idx in 0..num_fields {
             if let Some(field_ev) = self.constructor_injection_evidence(evidence, field_idx)?
-                && let Some(proof) = self.refute_constructor_equality(&field_ev, depth + 1)?
+                && let Some(proof) =
+                    self.refute_constructor_equality(&field_ev, neg_hyps, level_params, depth + 1)?
             {
                 return Ok(Some(proof));
             }

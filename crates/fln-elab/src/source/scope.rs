@@ -1319,6 +1319,8 @@ pub fn elaborate_example_with_auxiliaries(
     let mut context = Context::scoped(env, kernel, scope)?;
     context.native = scope.native.clone();
     context.allow_auxiliary_declarations = true;
+    context.allow_inline_matchers = true;
+    context.inline_matcher_as_auxiliary = true;
     let declaration = example_in_context(syntax, name, &mut context)?;
     Ok((
         declaration,

@@ -29,6 +29,10 @@ pub(in crate::source) struct AuxNames {
 }
 
 impl AuxNames {
+    pub(in crate::source) fn prefix(&self) -> &Name {
+        &self.prefix
+    }
+
     pub(in crate::source) fn new(prefix: Name, child: bool) -> Self {
         Self {
             prefix,

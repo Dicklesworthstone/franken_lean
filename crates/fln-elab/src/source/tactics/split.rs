@@ -535,6 +535,7 @@ impl Context {
             return Err(error(TacticError::SplitHypothesis {
                 local: local.user_name,
                 hint,
+                trace_failure: self.trace_split_failure_enabled(),
             }));
         };
         self.split_apply(proof, goal, &subject, plan)
@@ -547,7 +548,10 @@ impl Context {
     ) -> Result<(), NatDefinitionElabError> {
         let Some(plan) = self.split_plan(&goal, &Subject::Target)? else {
             let hint = self.split_cases_hint(&goal.target)?;
-            return Err(error(TacticError::SplitGoal { hint }));
+            return Err(error(TacticError::SplitGoal {
+                hint,
+                trace_failure: self.trace_split_failure_enabled(),
+            }));
         };
         self.split_apply(proof, goal, &Subject::Target, plan)
     }
@@ -586,15 +590,29 @@ impl Context {
         if let Some(plan) = self.split_plan(&goal, &Subject::Target)? {
             return self.split_apply(proof, goal, &Subject::Target, plan);
         }
-        Err(error(TacticError::SplitWildcard(
-            candidates
+        Err(error(TacticError::SplitWildcard {
+            hypotheses: candidates
                 .into_iter()
                 .map(|local| local.user_name)
                 .collect(),
-        )))
+            trace_failure: self.trace_split_failure_enabled(),
+        }))
     }
 
-    /// `mkCasesHint`: a conjunction or a pair. (The pin also names a structure.)
+    fn backward_split_enabled(&self) -> bool {
+        self.txn
+            .options
+            .get_bool(&name(&["backward", "split"]), true)
+    }
+
+    fn trace_split_failure_enabled(&self) -> bool {
+        self.txn
+            .options
+            .get_bool(&name(&["trace", "split", "failure"]), false)
+    }
+
+    /// `mkCasesHint`: a conjunction, pair, or structure with at least one field
+    /// (`Lean/Elab/Tactic/Split.lean:94-109`).
     fn split_cases_hint(
         &mut self,
         type_: &Expr,
@@ -604,9 +622,55 @@ impl Context {
             Some("conjunction")
         } else if is_head(&type_, &["Prod"]) {
             Some("pair")
+        } else if self.is_nonempty_structure_head(&type_) {
+            Some("structure")
         } else {
             None
         })
+    }
+
+    fn is_nonempty_structure_head(&self, type_: &Expr) -> bool {
+        let (head, _) = spine(type_);
+        let ExprNode::Const {
+            name: struct_name, ..
+        } = head.node()
+        else {
+            return false;
+        };
+        let Some(ConstantInfo::Induct(inductive)) = self.txn.env.find(struct_name) else {
+            return false;
+        };
+        if inductive.is_rec || inductive.num_indices != 0 {
+            return false;
+        }
+        let [ctor_name] = inductive.ctors.as_slice() else {
+            return false;
+        };
+        let Some(ConstantInfo::Ctor(ctor)) = self.txn.env.find(ctor_name) else {
+            return false;
+        };
+        if ctor.num_fields == 0 {
+            return false;
+        }
+        let mut cursor = &ctor.base.type_;
+        let mut idx = 0usize;
+        while let ExprNode::ForallE {
+            binder_name, body, ..
+        } = cursor.node()
+        {
+            if idx == ctor.num_params as usize {
+                return match binder_name.leaf_view() {
+                    LeafView::Str(field) => self
+                        .txn
+                        .env
+                        .contains(&Name::str(struct_name.clone(), field)),
+                    _ => false,
+                };
+            }
+            cursor = body;
+            idx += 1;
+        }
+        false
     }
 
     fn split_is_proposition(&mut self, type_: &Expr) -> Result<bool, NatDefinitionElabError> {
@@ -647,10 +711,15 @@ impl Context {
                         .split_match_plan(goal, subject, &selected)
                         .map(|plan| Some(Plan::Match(plan)));
                 }
-                if let Some(plan) = self.split_declared_matcher_plan(goal, subject, &selected)? {
-                    return Ok(Some(Plan::DeclaredMatcher(plan)));
+                match self.split_declared_matcher_plan(goal, subject, &selected)? {
+                    matcher::DeclaredMatcherPlanResult::Plan(plan) => {
+                        return Ok(Some(Plan::DeclaredMatcher(*plan)));
+                    }
+                    matcher::DeclaredMatcherPlanResult::CannotSplit => return Ok(None),
+                    matcher::DeclaredMatcherPlanResult::Unsupported => {
+                        return Err(error(TacticError::SplitMatchUnsupported));
+                    }
                 }
-                return Err(error(TacticError::SplitMatchUnsupported));
             }
             Some(Candidate::Conditional(selected)) => selected,
         };
@@ -928,7 +997,13 @@ impl Context {
                     }
                     return Ok(Some((found, side, proof)));
                 }
-                pending.extend(conditional_parts(&expr, found.form));
+                if self.backward_split_enabled() {
+                    pending.extend(conditional_parts(&expr, found.form));
+                } else {
+                    // `backward.split false` (`SplitIf.lean:207, 235`): only descend into the
+                    // condition `c` of an unreduced `ite`/`dite`, not into `tb`/`eb`.
+                    pending.push(found.condition);
+                }
                 continue;
             }
             match expr.node() {
@@ -1173,11 +1248,15 @@ impl Context {
             Reach::Simp | Reach::Branch => {
                 if let Some(found) = conditional(expr, false) {
                     use Reach::{Binder, Branch, Simp, Whole};
+                    let backward = self.backward_split_enabled();
                     let mut plan = match found.form {
-                        Form::Ite => {
+                        Form::Ite if backward => {
                             vec![None, None, Some(Simp), Some(Whole), Some(Simp), Some(Simp)]
                         }
-                        Form::Dite => {
+                        Form::Ite => {
+                            vec![None, None, Some(Simp), Some(Whole), None, None]
+                        }
+                        Form::Dite if backward => {
                             vec![
                                 None,
                                 None,
@@ -1185,6 +1264,16 @@ impl Context {
                                 Some(Whole),
                                 Some(Branch),
                                 Some(Branch),
+                            ]
+                        }
+                        Form::Dite => {
+                            vec![
+                                None,
+                                None,
+                                Some(Simp),
+                                Some(Whole),
+                                Some(Binder),
+                                Some(Binder),
                             ]
                         }
                         Form::Recursor => vec![

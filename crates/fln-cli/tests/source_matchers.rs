@@ -396,6 +396,16 @@ fun n =>
 plain.match_1 : Nat
 ",
     ),
+    (
+        "a_literal_test",
+        "def isZero : Nat → Bool | 0 => true | _ => false\n#print isZero\n",
+        "def isZero : Nat → Bool :=
+fun x =>
+  match x with
+  | 0 => true
+  | x => false
+",
+    ),
 ];
 
 /// Programs the pin refuses because the definition's auxiliary was already declared or reserved.
@@ -468,20 +478,12 @@ const CONFLICTS: &[(&str, &str, &str)] = &[
 ];
 
 /// Programs the pin accepts whose `match` this engine still compiles to recursor applications:
-/// one needing a literal test, which would not be definitionally equal to a `match` written
-/// in a statement, and a recursive definition's own `#print`. Each is refused with the capability exit.
-const COMPILED: &[(&str, &str, &str)] = &[
-    (
-        "a_literal_test",
-        "def isZero : Nat → Bool | 0 => true | _ => false\n#print isZero\n",
-        "#print cannot print a compiled `match` or recursion the way the pin does",
-    ),
-    (
-        "structural_recursion",
-        "def len : List Nat → Nat\n  | [] => 0\n  | _ :: t => len t + 1\n#print len\n",
-        "#print cannot print a compiled `match` or recursion the way the pin does",
-    ),
-];
+/// a recursive definition's own `#print`. Refused with the capability exit.
+const COMPILED: &[(&str, &str, &str)] = &[(
+    "structural_recursion",
+    "def len : List Nat → Nat\n  | [] => 0\n  | _ :: t => len t + 1\n#print len\n",
+    "#print cannot print a compiled `match` or recursion the way the pin does",
+)];
 
 fn pinned_lib() -> Option<PathBuf> {
     let lib = std::env::var_os("FLN_REFERENCE_LIB")

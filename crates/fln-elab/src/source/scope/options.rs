@@ -170,6 +170,12 @@ pub const ROWS: &[Row] = &[
         Honored,
     ),
     row(
+        "backward.split",
+        Bool(true),
+        "Lean/Meta/Tactic/SplitIf.lean:131",
+        Honored,
+    ),
+    row(
         "bootstrap.genMatcherCode",
         Bool(true),
         "Lean/Meta/Match/Match.lean:1076",
@@ -685,6 +691,12 @@ pub const ROWS: &[Row] = &[
         "Lean/Meta/Tactic/Simp.lean:29",
         Honored,
     ),
+    row(
+        "trace.split.failure",
+        Bool(false),
+        "Lean/Meta/Tactic/Split.lean:387",
+        Honored,
+    ),
 ];
 
 /// The row for `name`, if this engine has one.
@@ -1164,6 +1176,7 @@ mod tests {
                 "bootstrap.inductiveCheckResultingUniverse",
                 "backward.match.rowMajor",
                 "backward.inferInstanceAs.wrap",
+                "backward.split",
                 "checkBinderAnnotations",
                 "allowUnsafeReducibility",
                 "simprocs",
@@ -1214,7 +1227,8 @@ mod tests {
                 "pp.explicit",
                 "pp.proofs",
                 "trace.Meta.Tactic.simp.discharge",
-                "trace.Meta.Tactic.simp.rewrite"
+                "trace.Meta.Tactic.simp.rewrite",
+                "trace.split.failure"
             ]
         );
     }

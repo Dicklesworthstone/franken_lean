@@ -2144,6 +2144,7 @@ impl Context {
                     } else if pattern_function(&node) {
                         self.compile_pattern_function(node)?
                     } else if self.complex_pattern_match(&node)?
+                        && !self.should_defer_for_inline_matcher(&node, original)
                         && (std::ptr::eq(original, root)
                             || !self.has_unresolved_dot_definition_pattern(&node)?)
                     {

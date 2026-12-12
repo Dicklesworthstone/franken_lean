@@ -741,8 +741,8 @@ struct GuardedInstanceRecovery {
 }
 
 #[derive(Clone, Default)]
-struct MatcherState {
-    matchers: Vec<matcher::Matcher>,
+pub(in crate::source) struct MatcherState {
+    pub(in crate::source) matchers: Vec<matcher::Matcher>,
     compiled_value: Option<Expr>,
     sunfold_matcher: Option<(Expr, matcher::journal::Row)>,
     compiled_sunfold: Option<DefinitionVal>,
@@ -1032,6 +1032,15 @@ struct Context {
     auxiliary_visibility: AuxiliaryVisibility,
     // Only entry points that return all ordered effects may create auxiliaries.
     allow_auxiliary_declarations: bool,
+    // Only entry points that admit matchers (or scratch-admit example auxiliaries) may emit
+    // declared matchers for inline `match` expressions.
+    allow_inline_matchers: bool,
+    // Inside `example`, inline matchers are scratch-only auxiliaries (pushed to
+    // `auxiliary_declarations`) rather than persistent module matchers.
+    inline_matcher_as_auxiliary: bool,
+    // Pointer identity of a `def` body's root `Term.match` so `capture_equation_info` remains
+    // its sole matcher/equation producer (preserving `compiled_value` and `equation_info`).
+    root_def_match_syntax: Option<usize>,
     // A public owner's hidden body creates private auxiliaries even though the
     // owner's declaration scope still exports its frozen public signature.
     private_auxiliary_declarations: bool,
@@ -1193,6 +1202,9 @@ impl Context {
             auxiliary_declarations: Vec::new(),
             auxiliary_visibility: AuxiliaryVisibility::default(),
             allow_auxiliary_declarations: false,
+            allow_inline_matchers: false,
+            inline_matcher_as_auxiliary: false,
+            root_def_match_syntax: None,
             private_auxiliary_declarations: false,
             aux_lemma_cache: Default::default(),
             aux_names: None,
@@ -2604,12 +2616,19 @@ impl Context {
                 .map(|expected| self.begin_application_typing(syntax, expected))
                 .transpose()?
                 .flatten();
+            let original_addr = std::ptr::from_ref(syntax).addr();
             let syntax = self.lower_pattern_matrices(syntax)?;
+            let saved_root_match = self.root_def_match_syntax;
+            if saved_root_match == Some(original_addr) {
+                self.root_def_match_syntax = Some(std::ptr::from_ref(syntax.as_ref()).addr());
+            }
             if let Some(check) = &check {
                 self.bind_application_typing(&syntax, check)?;
             }
             self.block_root_implicit_lambda = !implicit_lambda;
-            let term = self.term_prepared(&syntax, expected)?;
+            let term = self.term_prepared(&syntax, expected);
+            self.root_def_match_syntax = saved_root_match;
+            let term = term?;
             if let Some(check) = check {
                 self.finish_application_typing(&syntax, check)?;
             }
@@ -3837,6 +3856,16 @@ impl Context {
                                         )?;
                                         self.recheck_identifiers(identifiers)?;
                                         tasks.push(Task::Visit(value, expected, finish));
+                                        continue;
+                                    }
+                                    if kind == &parser_kind(&["Term", "match"])
+                                        && let Some(term) = self.try_elaborate_inline_matcher(
+                                            syntax,
+                                            expected.as_ref(),
+                                            finish,
+                                        )?
+                                    {
+                                        values.push(term);
                                         continue;
                                     }
                                     if kind == &parser_kind(&["Term", "match"])
@@ -7957,6 +7986,9 @@ fn definition_scoped_elaboration(
     let scope = scope.for_declaration(syntax)?;
     let mut context = Context::scoped(environment, kernel, &scope)?;
     context.allow_auxiliary_declarations = native;
+    context.allow_inline_matchers = native
+        && !(context.source_scope.exports_declaration()
+            && !context.source_scope.expose_definitions);
     if native {
         context.native = scope.native.clone();
     }
@@ -9137,6 +9169,13 @@ fn definition_elaboration(
         _ => return Err(failure(SourceInferenceError::Scope)),
     };
     context.watch_equation_patterns(body);
+    let root_body = equation_theorems::capture::under_lambdas(body);
+    context.root_def_match_syntax = (!is_theorem
+        && !is_example
+        && !is_opaque
+        && !is_axiom
+        && root_body.kind() == Some(&parser_kind(&["Term", "match"])))
+    .then_some(std::ptr::from_ref(root_body).addr());
     // The pin cleans the ambient section locals as well as the freshly opened
     // header domains when it enters the declaration's value (MutualDef.lean).
     if context.traces.enabled() {
@@ -9156,6 +9195,7 @@ fn definition_elaboration(
         termination.as_ref(),
         header_parameters,
     );
+    context.root_def_match_syntax = None;
     if let Some(recovery) = &mut context.guarded_instance {
         recovery.in_body = false;
     }

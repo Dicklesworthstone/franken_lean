@@ -256,7 +256,7 @@ impl Context {
     }
 
     /// Whether `a` and `b` are definitionally equal: the kernel, closed over the context.
-    fn closed_defeq(
+    pub(in crate::source) fn closed_defeq(
         &mut self,
         a: &Expr,
         b: &Expr,
@@ -778,6 +778,19 @@ impl Context {
         if depth >= MAX_DEPTH {
             return Ok(None);
         }
+        if let Some((dite_levels, dite_args)) = self.unfold_head_to_dite(lhs)?
+            && let Some(proof) = self.split_dite(
+                &dite_levels,
+                &dite_args,
+                lhs,
+                rhs,
+                hypotheses,
+                level_params,
+                depth,
+            )?
+        {
+            return Ok(Some(proof));
+        }
         let unfolded = self.unfold_head(lhs)?;
         let stuck = self.stuck(&unfolded)?;
         match stuck {
@@ -844,6 +857,438 @@ impl Context {
             term = self.whnf(&app_n(value, rest.iter().cloned()))?;
         }
         Ok(term)
+    }
+
+    /// Unfold the head definition / stuck matchers without unfolding `dite` (which is
+    /// `@[implicit_reducible]`), returning its universe levels and 5 arguments when the
+    /// case tree is stuck on a literal-test `dite`.
+    fn unfold_head_to_dite(
+        &mut self,
+        term: &Expr,
+    ) -> Result<Option<DiteHead>, NatDefinitionElabError> {
+        let dite_name = Name::from_components(["dite"]);
+        let mut current = term.clone();
+        for step in 0..16 {
+            self.tick()?;
+            current =
+                self.whnf_with_transparency(&current, UnificationTransparency::None, false)?;
+            let (head, args) = spine(&current);
+            let ExprNode::Const { name, levels } = head.node() else {
+                return Ok(None);
+            };
+            if *name == dite_name && levels.len() == 1 && args.len() == 5 {
+                return Ok(Some((levels.clone(), args)));
+            }
+            let Some(ConstantInfo::Defn(definition)) = self.txn.env.find(name).cloned() else {
+                return Ok(None);
+            };
+            if definition.base.level_params.len() != levels.len() {
+                return Ok(None);
+            }
+            let is_matcher = super::super::matcher::journal::find(&self.txn.env, name)?.is_some();
+            if step > 0 && !is_matcher {
+                return Ok(None);
+            }
+            let mut value =
+                self.instantiate_params(&definition.value, &definition.base.level_params, levels)?;
+            let mut rest = args.as_slice();
+            while let (ExprNode::Lam { body, .. }, Some((first, tail))) =
+                (value.node(), rest.split_first())
+            {
+                value = self.substitute(body, first)?;
+                rest = tail;
+            }
+            current = app_n(value, rest.iter().cloned());
+        }
+        Ok(None)
+    }
+
+    /// Split a literal-test `dite` node directly via `Decidable.byCases`, `dite_eq_left`,
+    /// `dite_eq_right`, and `Eq.rec` (when the condition is `x = v` on a local `x`).
+    #[allow(clippy::too_many_arguments)]
+    fn split_dite(
+        &mut self,
+        dite_levels: &[Level],
+        dite_args: &[Expr],
+        lhs: &Expr,
+        rhs: &Expr,
+        hypotheses: &[FVarId],
+        level_params: &[Name],
+        depth: usize,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let [alpha, cond, dec, then_fn, else_fn] = dite_args else {
+            return Ok(None);
+        };
+        let [u] = dite_levels else {
+            return Ok(None);
+        };
+        for required in [
+            &["Decidable", "byCases"][..],
+            &["dite_eq_left"],
+            &["dite_eq_right"],
+            &["Eq", "trans"],
+            &["Eq", "symm"],
+            &["Not"],
+        ] {
+            if !self
+                .txn
+                .env
+                .contains(&Name::from_components(required.iter().copied()))
+            {
+                return Ok(None);
+            }
+        }
+        let goal = self.equation_type(lhs, rhs)?;
+
+        // True branch: `fun (hc : cond) => Eq.trans (dite_eq_left hc) rest_proof`.
+        let (cond_head, cond_args) = spine(cond);
+        let subst_var = match (cond_head.node(), cond_args.as_slice()) {
+            (ExprNode::Const { name, levels }, [ty, eq_lhs, eq_rhs])
+                if *name == Name::from_components(["Eq"]) && levels.len() == 1 =>
+            {
+                if let Some(x_id) = as_fvar(eq_lhs)
+                    && !mentions(eq_rhs, x_id)
+                    && let Some(local_x) = self.txn.lctx.find(x_id).cloned()
+                    && !local_x.is_let()
+                {
+                    let dependents: Vec<FVarId> = self
+                        .txn
+                        .lctx
+                        .decls()
+                        .iter()
+                        .filter(|other| {
+                            other.index > local_x.index
+                                && (mentions(&other.type_, x_id)
+                                    || other.value.as_ref().is_some_and(|v| mentions(v, x_id)))
+                        })
+                        .map(|other| other.id.clone())
+                        .collect();
+                    if dependents.iter().all(|other| hypotheses.contains(other)) {
+                        Some((
+                            local_x,
+                            ty.clone(),
+                            eq_rhs.clone(),
+                            levels[0].clone(),
+                            dependents,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        let true_branch = if let Some((local_x, ty, val, u_eq, dependents)) = subst_var {
+            let x_id = local_x.id.clone();
+            let generalized: Vec<LocalDecl> = dependents
+                .iter()
+                .map(|other| self.txn.lctx.find(other).cloned().ok_or_else(scope_error))
+                .collect::<Result<_, _>>()?;
+            let then_at_val = {
+                let (th_head, th_args) = spine(then_fn);
+                let ndrec_inner = match (th_head.node(), th_args.as_slice()) {
+                    (ExprNode::Const { name, .. }, [_, v, _, inner, b])
+                        if *name == Name::from_components(["Eq", "ndrec_symm"])
+                            && as_fvar(b) == Some(&x_id)
+                            && !mentions(inner, &x_id)
+                            && self.closed_defeq(v, &val, level_params)? =>
+                    {
+                        Some(inner.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(inner) = ndrec_inner {
+                    inner
+                } else {
+                    let refl = app_n(
+                        Expr::const_(Name::from_components(["Eq", "refl"]), vec![u_eq.clone()]),
+                        [ty.clone(), val.clone()],
+                    );
+                    let tf_v = replace(then_fn, &x_id, &val)?;
+                    match tf_v.node() {
+                        ExprNode::Lam { body, .. } => self.substitute(body, &refl)?,
+                        _ => Expr::app(tf_v, refl),
+                    }
+                }
+            };
+            let rhs_at_val = replace(rhs, &x_id, &val)?;
+            let saved = self.txn.lctx.clone();
+            let mut lctx = LocalContext::new();
+            for local in saved.decls() {
+                if generalized.iter().any(|g| g.id == local.id) {
+                    continue;
+                }
+                match &local.value {
+                    Some(value) => {
+                        lctx.add_let(
+                            local.id.clone(),
+                            local.user_name.clone(),
+                            local.type_.clone(),
+                            value.clone(),
+                        );
+                    }
+                    None => {
+                        lctx.add_param(
+                            local.id.clone(),
+                            local.user_name.clone(),
+                            local.type_.clone(),
+                            local.binder_info,
+                        );
+                    }
+                }
+            }
+            self.txn.lctx = lctx;
+            let mut new_hypotheses: Vec<FVarId> = hypotheses
+                .iter()
+                .filter(|other| !generalized.iter().any(|g| &g.id == *other))
+                .cloned()
+                .collect();
+            let mut new_generalized = Vec::with_capacity(generalized.len());
+            for hyp in &generalized {
+                let id = FVarId(self.fresh_name()?);
+                let type_ = replace(&hyp.type_, &x_id, &val)?;
+                self.txn.lctx.add_param(
+                    id.clone(),
+                    hyp.user_name.clone(),
+                    type_.clone(),
+                    BinderInfo::Default,
+                );
+                new_generalized.push((id.clone(), hyp.user_name.clone(), type_));
+                new_hypotheses.push(id);
+            }
+            let base = self.prove(
+                &then_at_val,
+                &rhs_at_val,
+                &new_hypotheses,
+                level_params,
+                depth + 1,
+            )?;
+            self.txn.lctx = saved;
+            let Some(mut base_proof) = base else {
+                return Ok(None);
+            };
+            for (id, user_name, type_) in new_generalized.into_iter().rev() {
+                base_proof = Expr::lam(
+                    user_name,
+                    type_,
+                    base_proof
+                        .abstract_fvar(&id, 0)
+                        .map_err(|_| scope_error())?,
+                    BinderInfo::Default,
+                );
+            }
+            let y_id = FVarId(self.fresh_name()?);
+            let h_vy_id = FVarId(self.fresh_name()?);
+            let symm_h_vy = app_n(
+                Expr::const_(Name::from_components(["Eq", "symm"]), vec![u_eq.clone()]),
+                [
+                    ty.clone(),
+                    val.clone(),
+                    Expr::fvar(y_id.clone()),
+                    Expr::fvar(h_vy_id.clone()),
+                ],
+            );
+            let then_y = replace(then_fn, &x_id, &Expr::fvar(y_id.clone()))?;
+            let alpha_y = replace(alpha, &x_id, &Expr::fvar(y_id.clone()))?;
+            let rhs_y = replace(rhs, &x_id, &Expr::fvar(y_id.clone()))?;
+            let mut motive_body = app_n(
+                Expr::const_(Name::from_components(["Eq"]), vec![u.clone()]),
+                [alpha_y, Expr::app(then_y, symm_h_vy), rhs_y],
+            );
+            for hyp in generalized.iter().rev() {
+                let hyp_ty_y = replace(&hyp.type_, &x_id, &Expr::fvar(y_id.clone()))?;
+                motive_body = Expr::forall_e(
+                    hyp.user_name.clone(),
+                    hyp_ty_y,
+                    motive_body
+                        .abstract_fvar(&hyp.id, 0)
+                        .map_err(|_| scope_error())?,
+                    BinderInfo::Default,
+                );
+            }
+            let eq_val_y = app_n(
+                Expr::const_(Name::from_components(["Eq"]), vec![u_eq.clone()]),
+                [ty.clone(), val.clone(), Expr::fvar(y_id.clone())],
+            );
+            let inner_lam = Expr::lam(
+                Name::from_components(["h"]),
+                eq_val_y,
+                motive_body
+                    .abstract_fvar(&h_vy_id, 0)
+                    .map_err(|_| scope_error())?,
+                BinderInfo::Default,
+            );
+            let motive_eq = Expr::lam(
+                local_x.user_name,
+                ty.clone(),
+                inner_lam
+                    .abstract_fvar(&y_id, 0)
+                    .map_err(|_| scope_error())?,
+                BinderInfo::Default,
+            );
+            let hc_id = FVarId(self.fresh_name()?);
+            let eq_left = app_n(
+                Expr::const_(Name::from_components(["dite_eq_left"]), vec![u.clone()]),
+                [
+                    cond.clone(),
+                    dec.clone(),
+                    Expr::fvar(hc_id.clone()),
+                    alpha.clone(),
+                    then_fn.clone(),
+                    else_fn.clone(),
+                ],
+            );
+            let symm_hc = app_n(
+                Expr::const_(Name::from_components(["Eq", "symm"]), vec![u_eq.clone()]),
+                [
+                    ty.clone(),
+                    Expr::fvar(x_id.clone()),
+                    val.clone(),
+                    Expr::fvar(hc_id.clone()),
+                ],
+            );
+            let eq_rec = app_n(
+                Expr::const_(
+                    Name::from_components(["Eq", "rec"]),
+                    vec![Level::zero(), u_eq],
+                ),
+                [ty, val, motive_eq, base_proof, Expr::fvar(x_id), symm_hc],
+            );
+            let rest_proof = app_n(
+                eq_rec,
+                generalized.iter().map(|hyp| Expr::fvar(hyp.id.clone())),
+            );
+            let true_body = app_n(
+                Expr::const_(Name::from_components(["Eq", "trans"]), vec![u.clone()]),
+                [
+                    alpha.clone(),
+                    lhs.clone(),
+                    Expr::app(then_fn.clone(), Expr::fvar(hc_id.clone())),
+                    rhs.clone(),
+                    eq_left,
+                    rest_proof,
+                ],
+            );
+            Expr::lam(
+                Name::from_components(["hc"]),
+                cond.clone(),
+                true_body
+                    .abstract_fvar(&hc_id, 0)
+                    .map_err(|_| scope_error())?,
+                BinderInfo::Default,
+            )
+        } else {
+            let hc_id = FVarId(self.fresh_name()?);
+            let saved = self.txn.lctx.len();
+            self.txn.lctx.add_param(
+                hc_id.clone(),
+                Name::from_components(["hc"]),
+                cond.clone(),
+                BinderInfo::Default,
+            );
+            let then_applied = match then_fn.node() {
+                ExprNode::Lam { body, .. } => self.substitute(body, &Expr::fvar(hc_id.clone()))?,
+                _ => Expr::app(then_fn.clone(), Expr::fvar(hc_id.clone())),
+            };
+            let rest = self.prove(&then_applied, rhs, hypotheses, level_params, depth + 1)?;
+            self.txn.lctx.truncate(saved);
+            let Some(rest_proof) = rest else {
+                return Ok(None);
+            };
+            let eq_left = app_n(
+                Expr::const_(Name::from_components(["dite_eq_left"]), vec![u.clone()]),
+                [
+                    cond.clone(),
+                    dec.clone(),
+                    Expr::fvar(hc_id.clone()),
+                    alpha.clone(),
+                    then_fn.clone(),
+                    else_fn.clone(),
+                ],
+            );
+            let true_body = app_n(
+                Expr::const_(Name::from_components(["Eq", "trans"]), vec![u.clone()]),
+                [
+                    alpha.clone(),
+                    lhs.clone(),
+                    then_applied,
+                    rhs.clone(),
+                    eq_left,
+                    rest_proof,
+                ],
+            );
+            Expr::lam(
+                Name::from_components(["hc"]),
+                cond.clone(),
+                true_body
+                    .abstract_fvar(&hc_id, 0)
+                    .map_err(|_| scope_error())?,
+                BinderInfo::Default,
+            )
+        };
+
+        // False branch: `fun (hnc : ¬cond) => Eq.trans (dite_eq_right hnc) rest_proof`.
+        let not_cond = Expr::app(
+            Expr::const_(Name::from_components(["Not"]), Vec::new()),
+            cond.clone(),
+        );
+        let hnc_id = FVarId(self.fresh_name()?);
+        let saved = self.txn.lctx.len();
+        self.txn.lctx.add_param(
+            hnc_id.clone(),
+            Name::from_components(["hnc"]),
+            not_cond.clone(),
+            BinderInfo::Default,
+        );
+        let else_applied = match else_fn.node() {
+            ExprNode::Lam { body, .. } => self.substitute(body, &Expr::fvar(hnc_id.clone()))?,
+            _ => Expr::app(else_fn.clone(), Expr::fvar(hnc_id.clone())),
+        };
+        let rest = self.prove(&else_applied, rhs, hypotheses, level_params, depth + 1)?;
+        self.txn.lctx.truncate(saved);
+        let Some(rest_proof) = rest else {
+            return Ok(None);
+        };
+        let eq_right = app_n(
+            Expr::const_(Name::from_components(["dite_eq_right"]), vec![u.clone()]),
+            [
+                cond.clone(),
+                dec.clone(),
+                Expr::fvar(hnc_id.clone()),
+                alpha.clone(),
+                then_fn.clone(),
+                else_fn.clone(),
+            ],
+        );
+        let false_body = app_n(
+            Expr::const_(Name::from_components(["Eq", "trans"]), vec![u.clone()]),
+            [
+                alpha.clone(),
+                lhs.clone(),
+                else_applied,
+                rhs.clone(),
+                eq_right,
+                rest_proof,
+            ],
+        );
+        let false_branch = Expr::lam(
+            Name::from_components(["hnc"]),
+            not_cond,
+            false_body
+                .abstract_fvar(&hnc_id, 0)
+                .map_err(|_| scope_error())?,
+            BinderInfo::Default,
+        );
+        Ok(Some(app_n(
+            Expr::const_(
+                Name::from_components(["Decidable", "byCases"]),
+                vec![Level::zero()],
+            ),
+            [cond.clone(), goal, dec.clone(), true_branch, false_branch],
+        )))
     }
 
     /// A hypothesis `∀ ys, a = b → … → False` whose equations hold here by reflexivity, applied:
@@ -1577,6 +2022,8 @@ impl Context {
         Ok(result)
     }
 }
+
+type DiteHead = (Vec<Level>, Vec<Expr>);
 
 enum Stuck {
     Variable(FVarId),

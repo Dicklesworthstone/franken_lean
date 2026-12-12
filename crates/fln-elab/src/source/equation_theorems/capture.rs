@@ -486,7 +486,7 @@ impl Context {
         result: &Expr,
         recorded: Option<std::sync::Arc<super::macro_replay::Row>>,
     ) -> Result<Option<Alternative>, NatDefinitionElabError> {
-        let mut builder = Builder::default();
+        let mut builder = PatternBuilder::default();
         let mut elaborated: Vec<Expr> = Vec::new();
         for (column, syntax) in patterns.iter().enumerate() {
             let mut expected = discriminants[column].type_.clone();
@@ -587,10 +587,21 @@ impl Context {
         }))
     }
 
+    /// Expose `capture`'s pattern elaborator for inline `match` declared-matcher elaboration.
+    pub(in crate::source) fn capture_pattern(
+        &mut self,
+        builder: &mut PatternBuilder,
+        syntax: &Syntax,
+        expected: &Expr,
+        name: &Name,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        self.pattern(builder, syntax, expected, name)
+    }
+
     /// A pattern against `expected`: its value, with its variables added as locals.
     fn pattern(
         &mut self,
-        builder: &mut Builder,
+        builder: &mut PatternBuilder,
         syntax: &Syntax,
         expected: &Expr,
         name: &Name,
@@ -622,7 +633,7 @@ impl Context {
 
     fn pattern_inner(
         &mut self,
-        builder: &mut Builder,
+        builder: &mut PatternBuilder,
         syntax: &Syntax,
         expected: &Expr,
         name: &Name,
@@ -764,7 +775,7 @@ impl Context {
 
     fn list_pattern(
         &mut self,
-        builder: &mut Builder,
+        builder: &mut PatternBuilder,
         items: &[&Syntax],
         expected: &Expr,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
@@ -984,7 +995,7 @@ impl Context {
     /// each explicit field and a variable for each other.
     fn constructor_pattern(
         &mut self,
-        builder: &mut Builder,
+        builder: &mut PatternBuilder,
         constructor: &fln_env::constants::ConstructorVal,
         arguments: &[&Syntax],
         expected: &Expr,
@@ -1128,12 +1139,12 @@ impl Context {
 }
 
 #[derive(Default)]
-struct Builder {
-    fields: Vec<(FVarId, Name)>,
-    named: Vec<(Name, Expr)>,
+pub(in crate::source) struct PatternBuilder {
+    pub fields: Vec<(FVarId, Name)>,
+    pub named: Vec<(Name, Expr)>,
 }
 
-impl Builder {
+impl PatternBuilder {
     fn variable(
         &mut self,
         cx: &mut Context,
@@ -1357,14 +1368,14 @@ fn rename_lambdas(expr: &Expr, skip: usize, names: &[Name]) -> Expr {
 }
 
 /// A written `match` alternative: its patterns and right-hand side.
-type WrittenAlternative<'a> = (Vec<&'a Syntax>, &'a Syntax);
+pub(in crate::source) type WrittenAlternative<'a> = (Vec<&'a Syntax>, &'a Syntax);
 
 /// An inductive type, or a constructor's type, at the levels and parameters of an instance.
 type Instance<T> = (T, Vec<Level>, Vec<Expr>);
 
 /// `body` under `fun x y =>` binders that are plain identifiers: the definition's value
 /// lambdas, which [`Context::capture`] opens with the parameters.
-pub(super) fn under_lambdas(mut body: &Syntax) -> &Syntax {
+pub(in crate::source) fn under_lambdas(mut body: &Syntax) -> &Syntax {
     while let Some([keyword, basic]) = node_args(body, &parser_kind(&["Term", "fun"])) {
         let Some([binders, type_, arrow, inner]) =
             node_args(basic, &parser_kind(&["Term", "basicFun"]))
@@ -1387,7 +1398,9 @@ pub(super) fn under_lambdas(mut body: &Syntax) -> &Syntax {
 
 /// The discriminant term syntaxes and alternatives (patterns, right-hand side) of a `match`
 /// with no motive, generalization or `h :` annotations.
-fn match_parts(body: &Syntax) -> Option<(Vec<&Syntax>, Vec<WrittenAlternative<'_>>)> {
+pub(in crate::source) fn match_parts(
+    body: &Syntax,
+) -> Option<(Vec<&Syntax>, Vec<WrittenAlternative<'_>>)> {
     let args = node_args(body, &parser_kind(&["Term", "match"]))?;
     let [
         keyword,

@@ -301,9 +301,10 @@ const REFUSED: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
-/// A catch-all `match` whose second splitter branch needs an exclusion premise, rather than
-/// a successor constructor. This remains outside the explicit-constructor implementation.
-const MATCH: &str = "prelude\nimport Init.SimpLemmas\nexample (x : Nat) : (match x with | 0 => 1 | _ => 2) > 0 := by\n  split\n  all_goals sorry\n";
+/// A `String`-literal catch-all `match` whose matcher is not yet compiled to `dite` here.
+/// Constructor splitting must refuse it with a typed capability error rather than dropping
+/// overlap/exclusion premises.
+const MATCH: &str = "prelude\nimport Init.SimpLemmas\nexample (s : String) : (match s with | \"a\" => 1 | _ => 2) > 0 := by\n  split\n  all_goals sorry\n";
 
 const CONSTRUCTOR_MATCHES: &str = r#"prelude
 import Init.SimpLemmas
@@ -1118,13 +1119,13 @@ fn split_on_a_match_is_refused_typed() {
         );
     }
     let (code, stdout, stderr) = ours(&lib, &root, "Match.lean");
-    assert_eq!(code, 1, "{stdout}{stderr}");
-    assert!(stdout.starts_with("Match.lean:"), "{stdout}{stderr}");
+    assert_eq!(code, 5, "{stdout}{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
     assert!(
-        stdout.contains(": error: split on a `match` expression is not implemented"),
-        "{stdout}{stderr}"
+        stderr.contains("lean: capability:")
+            && stderr.contains("split on a `match` expression is not implemented"),
+        "{stderr}"
     );
-    assert!(stderr.is_empty(), "{stderr}");
 }
 
 /// Declared `f.match_<n>` matchers split in the goal and `at h`: local, computed, nested,
@@ -1864,5 +1865,244 @@ fn split_imported_init_matchers_matches_the_pin() {
     assert!(
         !format!("{stdout}{stderr}").contains("split on a `match` expression is not implemented"),
         "imported matcher must split and reject false branch: {stdout}{stderr}"
+    );
+}
+
+const DITE_AND_INLINE_PROOFS: &str = r#"prelude
+import Init.SimpLemmas
+set_option linter.unusedVariables false
+
+-- simpMatch.lean: 2-column literal-test `dite` matcher.
+def fLit (x y : Nat) : Nat :=
+  match x, y with
+  | 0, 0 => 1
+  | _, _ => 2
+
+theorem fLit_inline_rfl (x y : Nat) :
+    fLit x y = (match x, y with | 0, 0 => 1 | _, _ => 2) := rfl
+
+example (h : fLit x y = 1) : fLit x y ≠ 2 := by
+  simp [fLit] at *
+  split
+  next => decide
+  next x' y' hnp =>
+    set_option linter.unusedSimpArgs false in
+    simp [hnp] at h
+
+-- Multi-literal 1-column `dite` matcher + def/inline `rfl`.
+def gLit (x : Nat) : Nat :=
+  match x with
+  | 0 => 10
+  | 1 => 20
+  | _ => 30
+
+theorem gLit_inline_rfl (x : Nat) :
+    gLit x = (match x with | 0 => 10 | 1 => 20 | _ => 30) := rfl
+
+theorem gLit_split (x : Nat) : gLit x ≥ 10 := by
+  unfold gLit
+  split
+  next => decide
+  next => decide
+  next => decide
+
+-- Inline `Nat` literal catch-all `match` (formerly refused as `MATCH`).
+example (x : Nat) : (match x with | 0 => 1 | _ => 2) > 0 := by
+  split
+  next => decide
+  next => decide
+
+-- 1168.lean: 1-arm wildcard inline `match` in theorem signature.
+theorem ex_1168 : True ∧ (match True with | _ => True) := by
+  constructor; exact trivial
+  split; trivial
+
+-- 1200.lean: inline `match` on polymorphic `none` with auto-bound `{α}`.
+example
+(h : match none (α := α) with
+  | some _ => True
+  | _ => True) : True := by
+  split at h <;> trivial
+
+-- splitAtCode.lean: inline tuple `match` inside `Decidable (...)` return type.
+inductive FooCode where
+  | ctor1 (s : Nat)
+  | ctor2 (s : String)
+
+def test_splitAtCode (x y : FooCode) : Decidable (match (x, y) with
+  | (.ctor1 s₁, .ctor1 s₂) => ¬s₁ = s₂
+  | _ => False) := by
+  split <;> infer_instance
+
+-- 4313.lean: Prop `if`, Type `if`, and auto-bound Type inline `match`.
+example {A B : Prop} {p : Prop} [Decidable p] (h : if p then A else B) : A ∨ B := by
+  split at h
+  next => exact .inl h
+  next => exact .inr h
+
+example {A B : Type} {p : Prop} [Decidable p] (h : if p then A else B) : Sum A B := by
+  split at h
+  next => exact .inl h
+  next => exact .inr h
+
+example {A B : Type} (h : match b with | true => A | false => B) : Sum A B := by
+  split at h
+  next => exact .inl h
+  next => exact .inr h
+
+-- 3229.lean: cached `discharge?` across nested `if`.
+example (b : Bool) : (if b then 1 else if b then 1 else 0) = (if b then 1 else 0) := by
+  split <;> rfl
+"#;
+
+const OVERAPPLIED_AND_BACKWARD_TRACES: &str = r#"prelude
+import Init.SimpLemmas
+
+example {P} [Decidable P] {f g : Nat → Nat} {x : Nat} : (if P then f else g) x = 37 := by
+  split
+  next => trace_state; sorry
+  next => trace_state; sorry
+
+example {P} [Decidable P] {f g : Nat → Nat} {x : Nat} {b : Bool} :
+    (match b with | true => f | false => g) x = 37 := by
+  split
+  next => trace_state; sorry
+  next => trace_state; sorry
+
+example (p q r : Prop) [Decidable p] [Decidable q] [Decidable r] (hp : p) :
+    (if q then 0 else 1) + (if r then (if p then 1 else 2) else 3) = 0 := by
+  split
+  next => trace_state; sorry
+  next => trace_state; sorry
+
+set_option backward.split false
+
+example (p q r : Prop) [Decidable p] [Decidable q] [Decidable r] (hp : p) :
+    (if q then 0 else 1) + (if r then (if p then 1 else 2) else 3) = 0 := by
+  split
+  next => trace_state; sorry
+  next => trace_state; sorry
+"#;
+
+const OVERAPPLIED_AND_BACKWARD_EXPECTED: &str = r#"P : Prop
+inst✝ : Decidable P
+f g : Nat → Nat
+x : Nat
+h✝ : P
+⊢ f x = 37
+P : Prop
+inst✝ : Decidable P
+f g : Nat → Nat
+x : Nat
+h✝ : ¬P
+⊢ g x = 37
+OverappliedAndBackward.lean:4:0: warning: declaration uses `sorry`
+P : Prop
+inst✝ : Decidable P
+f g : Nat → Nat
+x : Nat
+b✝ : Bool
+⊢ f x = 37
+P : Prop
+inst✝ : Decidable P
+f g : Nat → Nat
+x : Nat
+b✝ : Bool
+⊢ g x = 37
+OverappliedAndBackward.lean:9:0: warning: declaration uses `sorry`
+p q r : Prop
+inst✝² : Decidable p
+inst✝¹ : Decidable q
+inst✝ : Decidable r
+hp : p
+h✝ : q
+⊢ 0 + ite r 1 3 = 0
+p q r : Prop
+inst✝² : Decidable p
+inst✝¹ : Decidable q
+inst✝ : Decidable r
+hp : p
+h✝ : ¬q
+⊢ 1 + ite r 1 3 = 0
+OverappliedAndBackward.lean:15:0: warning: declaration uses `sorry`
+p q r : Prop
+inst✝² : Decidable p
+inst✝¹ : Decidable q
+inst✝ : Decidable r
+hp : p
+h✝ : q
+⊢ 0 + ite r (ite p 1 2) 3 = 0
+p q r : Prop
+inst✝² : Decidable p
+inst✝¹ : Decidable q
+inst✝ : Decidable r
+hp : p
+h✝ : ¬q
+⊢ 1 + ite r (ite p 1 2) 3 = 0
+OverappliedAndBackward.lean:23:0: warning: declaration uses `sorry`
+"#;
+
+#[test]
+fn split_dite_inline_and_options_matches_the_pin() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace();
+    accepted(
+        &lib,
+        &root,
+        "DiteAndInlineProofs.lean",
+        DITE_AND_INLINE_PROOFS,
+        "",
+    );
+    accepted(
+        &lib,
+        &root,
+        "OverappliedAndBackward.lean",
+        OVERAPPLIED_AND_BACKWARD_TRACES,
+        OVERAPPLIED_AND_BACKWARD_EXPECTED,
+    );
+    // `splitErrors.lean`: structure cases hint (`Equivalence R`) and `trace.split.failure true`
+    // suppressing the `Use set_option trace.split.failure true` hint.
+    let struct_hint = "prelude\nimport Init.SimpLemmas\nexample {R : α → α → Prop} (h : Equivalence R) : False := by\n  split at h\n";
+    std::fs::write(root.join("StructHint.lean"), struct_hint).unwrap();
+    if let Some((code, stdout)) = pinned(&lib, &root, "StructHint.lean") {
+        assert_eq!(code, 1, "StructHint.lean: the pin moved: {stdout}");
+        assert!(
+            stdout.contains(
+                "If you meant to destruct this structure, use the `cases` tactic instead"
+            ),
+            "StructHint.lean: pin moved: {stdout}"
+        );
+    }
+    let (code, stdout, stderr) = ours(&lib, &root, "StructHint.lean");
+    assert_eq!(code, 1, "StructHint.lean: {stdout}{stderr}");
+    assert!(
+        stdout.contains("If you meant to destruct this structure, use the `cases` tactic instead"),
+        "StructHint.lean: {stdout}{stderr}"
+    );
+    assert!(
+        stdout.contains("Use `set_option trace.split.failure true`"),
+        "StructHint.lean: {stdout}{stderr}"
+    );
+
+    let trace_opt = "prelude\nimport Init.SimpLemmas\nexample : False := by\n  have t : True := trivial\n  set_option trace.split.failure true in\n  split at *\n";
+    std::fs::write(root.join("TraceSplitOpt.lean"), trace_opt).unwrap();
+    if let Some((code, stdout)) = pinned(&lib, &root, "TraceSplitOpt.lean") {
+        assert_eq!(code, 1, "TraceSplitOpt.lean: the pin moved: {stdout}");
+        assert!(
+            !stdout.contains("Use `set_option trace.split.failure true`"),
+            "TraceSplitOpt.lean: pin moved: {stdout}"
+        );
+    }
+    let (code, stdout, stderr) = ours(&lib, &root, "TraceSplitOpt.lean");
+    assert_eq!(code, 1, "TraceSplitOpt.lean: {stdout}{stderr}");
+    assert!(
+        stdout.contains("Could not split the goal or any of the following hypotheses: `t`"),
+        "TraceSplitOpt.lean: {stdout}{stderr}"
+    );
+    assert!(
+        !stdout.contains("Use `set_option trace.split.failure true`"),
+        "TraceSplitOpt.lean must omit the hint when trace.split.failure is true: {stdout}{stderr}"
     );
 }

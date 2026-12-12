@@ -559,7 +559,14 @@ impl Context {
                             self.source_iota(&rec_head, &recursor, &outer, &head, &arguments)?;
                         let reduced = match reduced {
                             Some(reduced) => Some(reduced),
-                            None => self.source_k_iota(&rec_head, &recursor, &outer)?,
+                            None => {
+                                let endpoints = if self.matcher_unfold {
+                                    KEndpointCheck::Kernel
+                                } else {
+                                    KEndpointCheck::Syntactic
+                                };
+                                self.source_k_iota_checked(&rec_head, &recursor, &outer, endpoints)?
+                            }
                         };
                         if let Some(reduced) = reduced {
                             changed = true;

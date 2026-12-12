@@ -6970,15 +6970,30 @@ impl Engine {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        // This entry point executes one declaration and has no place for a matcher before it.
-        let elaborated = elaborated.without_matchers();
+        // If a root-match fallback exists, strip the root matcher; otherwise admit any inline
+        // matchers onto a scratch engine before executing.
+        let (scratch_matchers, elaborated) =
+            if elaborated.compiled_value.is_some() || elaborated.matchers.is_empty() {
+                (None, elaborated.without_matchers())
+            } else {
+                let admitted =
+                    match self.admit_matchers(&elaborated.matchers, options, limits.admission())? {
+                        Outcome::Complete(batch) => batch,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                (admitted, elaborated)
+            };
         if !elaborated.auxiliary_declarations.is_empty() {
             return Err(EngineExecutionError::NotImplemented {
                 feature: "auxiliary declarations in a direct executable source definition",
             });
         }
+        let execution_engine = scratch_matchers
+            .as_ref()
+            .map_or(self, |batch| &batch.engine);
         Ok(
-            match self.execute_definition_entry_with_helpers(
+            match execution_engine.execute_definition_entry_with_helpers(
                 elaborated.declaration,
                 &elaborated.local_functions,
                 options,

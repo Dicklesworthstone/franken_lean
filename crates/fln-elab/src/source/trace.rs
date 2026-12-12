@@ -154,6 +154,8 @@ pub fn elaborate_definition(
     let mut context = Context::scoped(environment, kernel, &scope)?;
     context.traces.enable();
     context.allow_auxiliary_declarations = true;
+    context.allow_inline_matchers =
+        !(context.source_scope.exports_declaration() && !context.source_scope.expose_definitions);
     context.native = scope.native.clone();
     let declaration = definition_in_context(syntax, &mut context)?;
     let local_functions = context.lift_local_functions(&declaration)?;
@@ -203,6 +205,8 @@ pub fn elaborate_example_with_auxiliaries(
     let mut context = Context::scoped(environment, kernel, scope)?;
     context.native = scope.native.clone();
     context.allow_auxiliary_declarations = true;
+    context.allow_inline_matchers = true;
+    context.inline_matcher_as_auxiliary = true;
     context.traces.enable();
     let declaration = scope::example_in_context(syntax, name, &mut context)?;
     let traces = context.observations()?;

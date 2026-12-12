@@ -28,9 +28,10 @@
 //! one's is shared, as the pin's `matcherExt` cache shares it within a module.
 use super::*;
 use crate::source::equation_theorems::capture::{erase_names, mentions};
-use fln_core::level::LevelView;
+use fln_core::level::{LMVarId, LevelView};
 use fln_env::constants::{ConstantInfo, DefinitionVal};
 
+pub(in crate::source) mod inline;
 pub mod journal;
 
 /// One recorded alternative over the definition's opened parameters: its pattern variables,
@@ -87,6 +88,7 @@ enum Pattern {
     },
     Value {
         number: u64,
+        expr: Expr,
     },
 }
 
@@ -164,27 +166,47 @@ fn universe_name(index: usize) -> Name {
     Name::from_components([format!("u_{}", index + 1).as_str()])
 }
 
-/// The level parameters `level` mentions, in order of first occurrence.
-fn level_params(level: &Level, order: &mut Vec<Name>) {
+/// Universe atoms (parameters or unassigned level metavariables) collected in first-occurrence
+/// order so a matcher is always closed over fresh `u_1, u_2, ...` while call sites pass back
+/// the original param or level metavariable.
+#[derive(Clone, PartialEq, Eq)]
+enum LevelAtom {
+    Param(Name),
+    MVar(LMVarId),
+}
+
+/// The level atoms `level` mentions, in order of first occurrence.
+fn level_atoms(level: &Level, order: &mut Vec<LevelAtom>) {
     match level.view() {
-        LevelView::Succ(inner) => level_params(inner, order),
+        LevelView::Succ(inner) => level_atoms(inner, order),
         LevelView::Max(a, b) | LevelView::IMax(a, b) => {
-            level_params(a, order);
-            level_params(b, order);
+            level_atoms(a, order);
+            level_atoms(b, order);
         }
-        LevelView::Param(param) if !order.contains(param) => order.push(param.clone()),
-        _ => {}
+        LevelView::Param(param) => {
+            let atom = LevelAtom::Param(param.clone());
+            if !order.contains(&atom) {
+                order.push(atom);
+            }
+        }
+        LevelView::MVar(mvar) => {
+            let atom = LevelAtom::MVar(mvar.clone());
+            if !order.contains(&atom) {
+                order.push(atom);
+            }
+        }
+        LevelView::Zero => {}
     }
 }
 
-fn expr_level_params(expr: &Expr, order: &mut Vec<Name>) {
+fn expr_level_atoms(expr: &Expr, order: &mut Vec<LevelAtom>) {
     let mut pending = vec![expr];
     while let Some(expr) = pending.pop() {
         match expr.node() {
-            ExprNode::Sort { level } => level_params(level, order),
+            ExprNode::Sort { level } => level_atoms(level, order),
             ExprNode::Const { levels, .. } => {
                 for level in levels {
-                    level_params(level, order);
+                    level_atoms(level, order);
                 }
             }
             // Left to right: the stack takes the later child first.
@@ -204,6 +226,108 @@ fn expr_level_params(expr: &Expr, order: &mut Vec<Name>) {
     }
 }
 
+fn replace_level_atoms(
+    level: &Level,
+    order: &[LevelAtom],
+    renamed: &[Level],
+) -> Result<Level, NatDefinitionElabError> {
+    let scope = || failure(SourceInferenceError::Scope);
+    match level.view() {
+        LevelView::Zero => Ok(Level::zero()),
+        LevelView::Succ(inner) => replace_level_atoms(inner, order, renamed)?
+            .succ()
+            .map_err(|_| scope()),
+        LevelView::Max(a, b) => Level::max(
+            replace_level_atoms(a, order, renamed)?,
+            replace_level_atoms(b, order, renamed)?,
+        )
+        .map_err(|_| scope()),
+        LevelView::IMax(a, b) => Level::imax(
+            replace_level_atoms(a, order, renamed)?,
+            replace_level_atoms(b, order, renamed)?,
+        )
+        .map_err(|_| scope()),
+        LevelView::Param(param) => Ok(order
+            .iter()
+            .position(|atom| matches!(atom, LevelAtom::Param(p) if p == param))
+            .map_or_else(|| level.clone(), |index| renamed[index].clone())),
+        LevelView::MVar(mvar) => Ok(order
+            .iter()
+            .position(|atom| matches!(atom, LevelAtom::MVar(m) if m == mvar))
+            .map_or_else(|| level.clone(), |index| renamed[index].clone())),
+    }
+}
+
+fn replace_expr_level_atoms(
+    expr: &Expr,
+    order: &[LevelAtom],
+    renamed: &[Level],
+) -> Result<Expr, NatDefinitionElabError> {
+    match expr.node() {
+        ExprNode::Sort { level } => Ok(Expr::sort(replace_level_atoms(level, order, renamed)?)),
+        ExprNode::Const { name, levels } => {
+            let new_levels: Vec<Level> = levels
+                .iter()
+                .map(|l| replace_level_atoms(l, order, renamed))
+                .collect::<Result<_, _>>()?;
+            Ok(Expr::const_(name.clone(), new_levels))
+        }
+        ExprNode::App { f, a } => Ok(Expr::app(
+            replace_expr_level_atoms(f, order, renamed)?,
+            replace_expr_level_atoms(a, order, renamed)?,
+        )),
+        ExprNode::Lam {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } => Ok(Expr::lam(
+            binder_name.clone(),
+            replace_expr_level_atoms(binder_type, order, renamed)?,
+            replace_expr_level_atoms(body, order, renamed)?,
+            *binder_info,
+        )),
+        ExprNode::ForallE {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } => Ok(Expr::forall_e(
+            binder_name.clone(),
+            replace_expr_level_atoms(binder_type, order, renamed)?,
+            replace_expr_level_atoms(body, order, renamed)?,
+            *binder_info,
+        )),
+        ExprNode::LetE {
+            decl_name,
+            type_,
+            value,
+            body,
+            non_dep,
+        } => Ok(Expr::let_e(
+            decl_name.clone(),
+            replace_expr_level_atoms(type_, order, renamed)?,
+            replace_expr_level_atoms(value, order, renamed)?,
+            replace_expr_level_atoms(body, order, renamed)?,
+            *non_dep,
+        )),
+        ExprNode::MData { data, expr } => Ok(Expr::mdata(
+            data.clone(),
+            replace_expr_level_atoms(expr, order, renamed)?,
+        )),
+        ExprNode::Proj {
+            struct_name,
+            idx,
+            expr,
+        } => Ok(Expr::proj(
+            struct_name.clone(),
+            *idx,
+            replace_expr_level_atoms(expr, order, renamed)?,
+        )),
+        _ => Ok(expr.clone()),
+    }
+}
+
 impl Context {
     /// The matcher of `site`'s match and the definition's value applying it, or `None` when
     /// its patterns, types or the environment are outside what this models.
@@ -217,17 +341,95 @@ impl Context {
         built
     }
 
+    /// Build a matcher and its call-site application for an inline `match` expression in the
+    /// current local context, without abstracting over `parameters`.
+    pub(in crate::source) fn build_inline_matcher(
+        &mut self,
+        owner_name: &Name,
+        parameters: &[FVarId],
+        discriminants: &[Discriminant],
+        motive_names: &[Name],
+        result: &Expr,
+        arms: &[Arm],
+    ) -> Result<Option<(Matcher, Expr)>, NatDefinitionElabError> {
+        let checkpoint = self.txn.lctx.len();
+        let built = self.build_matcher_core(
+            owner_name,
+            parameters,
+            discriminants,
+            motive_names,
+            result,
+            arms,
+        );
+        self.txn.lctx.truncate(checkpoint);
+        built
+    }
+
     fn build_matcher_in(
         &mut self,
         site: &Site<'_>,
     ) -> Result<Option<Built>, NatDefinitionElabError> {
-        if !self.allow_auxiliary_declarations
-            || site
-                .definition
-                .base
-                .name
-                .to_display_string()
-                .starts_with("_fln")
+        let Some((matcher, application)) = self.build_matcher_core(
+            &site.definition.base.name,
+            site.parameters,
+            site.discriminants,
+            site.motive_names,
+            site.result,
+            site.arms,
+        )?
+        else {
+            return Ok(None);
+        };
+        let local = |cx: &Context, id: &FVarId| {
+            cx.txn
+                .lctx
+                .find(id)
+                .cloned()
+                .ok_or_else(|| failure(SourceInferenceError::Scope))
+        };
+        // The pin names an equation-style parameter `x✝`, an anonymous instance `inst✝`.
+        let mut value = application;
+        for id in site.parameters.iter().rev() {
+            let decl = local(self, id)?;
+            let generated = matches!(decl.user_name.leaf_view(), LeafView::Num(_))
+                || decl.user_name.to_display_string().starts_with("_fln")
+                || decl.user_name.is_anonymous();
+            let binder_name = if generated {
+                let stem = if decl.binder_info == BinderInfo::InstImplicit {
+                    "inst"
+                } else {
+                    "x"
+                };
+                self.fresh_inaccessible(&name(stem))?
+            } else {
+                decl.user_name.clone()
+            };
+            let type_ = self.instantiate(&decl.type_)?;
+            value = Expr::lam(
+                binder_name,
+                type_,
+                value
+                    .abstract_fvar(id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                decl.binder_info,
+            );
+        }
+        if value.has_fvar() || value.has_expr_mvar() || value.has_level_mvar() {
+            return Ok(None);
+        }
+        Ok(Some(Built { matcher, value }))
+    }
+
+    fn build_matcher_core(
+        &mut self,
+        owner_name: &Name,
+        parameters: &[FVarId],
+        discriminants: &[Discriminant],
+        motive_names: &[Name],
+        result: &Expr,
+        arms: &[Arm],
+    ) -> Result<Option<(Matcher, Expr)>, NatDefinitionElabError> {
+        if !self.allow_auxiliary_declarations || owner_name.to_display_string().starts_with("_fln")
         {
             return Ok(None);
         }
@@ -236,14 +438,9 @@ impl Context {
                 return Ok(None);
             }
         }
-        let param_discriminants: Vec<FVarId> = site
-            .discriminants
+        let param_discriminants: Vec<FVarId> = discriminants
             .iter()
-            .filter_map(|discr| {
-                discr
-                    .parameter
-                    .map(|position| site.parameters[position].clone())
-            })
+            .filter_map(|discr| discr.parameter.map(|position| parameters[position].clone()))
             .collect();
         let local = |cx: &Context, id: &FVarId| {
             cx.txn
@@ -253,7 +450,7 @@ impl Context {
                 .ok_or_else(|| failure(SourceInferenceError::Scope))
         };
         let mut discriminant_types = Vec::new();
-        for discr in site.discriminants {
+        for discr in discriminants {
             let type_ = self.instantiate(&discr.type_)?;
             if param_discriminants
                 .iter()
@@ -266,14 +463,14 @@ impl Context {
         // The closure: the parameters the discriminants' types, the patterns and the fields'
         // types mention, and those their own types mention (`Closure.mkValueTypeClosure`).
         let mut roots: Vec<Expr> = discriminant_types.clone();
-        for arm in site.arms {
+        for arm in arms {
             roots.extend(arm.patterns.iter().cloned());
             roots.extend(arm.fields.iter().map(|field| field.type_.clone()));
         }
         let mut closure: Vec<FVarId> = Vec::new();
         loop {
             let mut grew = false;
-            for id in site.parameters {
+            for id in parameters {
                 if closure.contains(id) || !roots.iter().any(|root| mentions(root, id)) {
                     continue;
                 }
@@ -288,14 +485,14 @@ impl Context {
                 break;
             }
         }
-        closure.sort_by_key(|id| site.parameters.iter().position(|p| p == id));
+        closure.sort_by_key(|id| parameters.iter().position(|p| p == id));
         for id in &closure {
             if local(self, id)?.is_let() {
                 return Ok(None);
             }
         }
         // The motive's universe: `0` for a proof, else a fresh parameter (`uElimGen`).
-        let Some(result_sort) = self.known_type(site.result)? else {
+        let Some(result_sort) = self.known_type(result)? else {
             return Ok(None);
         };
         let result_sort = self.whnf(&result_sort)?;
@@ -315,7 +512,7 @@ impl Context {
         };
         // Patterns as the compiler reads them.
         let mut rows = Vec::new();
-        for (index, arm) in site.arms.iter().enumerate() {
+        for (index, arm) in arms.iter().enumerate() {
             let mut patterns = Vec::new();
             for pattern in &arm.patterns {
                 let pattern = self.instantiate(pattern)?;
@@ -324,7 +521,7 @@ impl Context {
                 };
                 patterns.push(pattern);
             }
-            if patterns.len() != site.discriminants.len() {
+            if patterns.len() != discriminants.len() {
                 return Ok(None);
             }
             rows.push(Row {
@@ -335,7 +532,7 @@ impl Context {
         }
         // The matcher's own locals: motive, discriminants, alternatives.
         let mut motive_type = Expr::sort(motive_level.clone());
-        for (type_, binder) in discriminant_types.iter().zip(site.motive_names).rev() {
+        for (type_, binder) in discriminant_types.iter().zip(motive_names).rev() {
             motive_type = Expr::forall_e(
                 binder.clone(),
                 type_.clone(),
@@ -351,7 +548,7 @@ impl Context {
             BinderInfo::Default,
         );
         let mut matcher_discriminants = Vec::new();
-        for (type_, binder) in discriminant_types.iter().zip(site.motive_names) {
+        for (type_, binder) in discriminant_types.iter().zip(motive_names) {
             let id = FVarId(self.fresh_name()?);
             self.txn.lctx.add_param(
                 id.clone(),
@@ -362,7 +559,7 @@ impl Context {
             matcher_discriminants.push(id);
         }
         let mut alternatives = Vec::new();
-        for (index, arm) in site.arms.iter().enumerate() {
+        for (index, arm) in arms.iter().enumerate() {
             let goal = arm
                 .patterns
                 .iter()
@@ -396,7 +593,7 @@ impl Context {
                 Expr::app(head, Expr::fvar(id.clone()))
             });
         let plan = Plan {
-            arms: site.arms,
+            arms,
             alternatives: alternatives.clone(),
             motive_level: motive_level.clone(),
         };
@@ -418,27 +615,27 @@ impl Context {
             return Ok(None);
         }
         // Universe parameters `u_1, …` by first occurrence in the type, the motive's among
-        // them where its `Sort` first appears.
+        // them where its `Sort` first appears, generalizing both params and level mvars.
         let mut order = Vec::new();
-        expr_level_params(&type_, &mut order);
-        expr_level_params(&value, &mut order);
+        expr_level_atoms(&type_, &mut order);
+        expr_level_atoms(&value, &mut order);
         let renamed: Vec<Level> = (0..order.len())
             .map(|index| Level::param(universe_name(index)))
             .collect();
-        let value = self.instantiate_params(&value, &order, &renamed)?;
-        let type_ = self.instantiate_params(&type_, &order, &renamed)?;
+        let value = replace_expr_level_atoms(&value, &order, &renamed)?;
+        let type_ = replace_expr_level_atoms(&type_, &order, &renamed)?;
+        if value.has_level_mvar() || type_.has_level_mvar() {
+            return Ok(None);
+        }
         let level_params: Vec<Name> = (0..order.len()).map(universe_name).collect();
-        let u_elim_pos = order.iter().position(|param| *param == motive_param);
+        let u_elim_pos = order
+            .iter()
+            .position(|atom| matches!(atom, LevelAtom::Param(param) if *param == motive_param));
         if !eliminates_to_prop && u_elim_pos.is_none() {
             return Ok(None);
         }
         let key = erase_names(&value, &level_params);
-        let is_private_def = site
-            .definition
-            .base
-            .name
-            .to_display_string()
-            .starts_with("_private");
+        let is_private_def = owner_name.to_display_string().starts_with("_private");
         // In module mode, a public definition cannot reuse a private matcher
         // (`Match.lean:1101-1107`). Outside module mode, private matchers are
         // visible in the same file, so `pv.match_1` can be shared by later defs.
@@ -453,8 +650,7 @@ impl Context {
             None => {
                 let mut index = 1usize;
                 let matcher_name = loop {
-                    let candidate =
-                        Name::str(site.definition.base.name.clone(), format!("match_{index}"));
+                    let candidate = Name::str(owner_name.clone(), format!("match_{index}"));
                     if !self.txn.env.contains(&candidate)
                         && !self
                             .generated_name_environment
@@ -482,55 +678,52 @@ impl Context {
         let info = journal::Row {
             matcher: matcher_name.clone(),
             num_params: closure.len(),
-            num_discrs: site.discriminants.len(),
-            alt_fields: site.arms.iter().map(|arm| arm.fields.len()).collect(),
+            num_discrs: discriminants.len(),
+            alt_fields: arms.iter().map(|arm| arm.fields.len()).collect(),
             u_elim_pos,
             key,
         };
-        // The definition's value: the matcher at the definition's universes and the motive's,
+        // The call-site application: the matcher at the enclosing universes and the motive's,
         // the closure, `fun discrs => type`, the discriminants, then each alternative.
         let levels: Vec<Level> = order
             .iter()
-            .map(|param| {
-                if *param == motive_param {
-                    result_level.clone()
-                } else {
-                    Level::param(param.clone())
-                }
+            .map(|atom| match atom {
+                LevelAtom::Param(param) if *param == motive_param => result_level.clone(),
+                LevelAtom::Param(param) => Level::param(param.clone()),
+                LevelAtom::MVar(mvar) => Level::mvar(mvar.clone()),
             })
             .collect();
         let mut application = Expr::const_(matcher_name, levels);
         for id in &closure {
             application = Expr::app(application, Expr::fvar(id.clone()));
         }
-        let mut motive_value = site.result.clone();
-        for ((discr, type_), binder) in site
-            .discriminants
+        let mut motive_value = result.clone();
+        for ((discr, type_), binder) in discriminants
             .iter()
             .zip(&discriminant_types)
-            .zip(site.motive_names)
+            .zip(motive_names)
             .rev()
         {
             let body = match discr.parameter {
                 Some(position) => motive_value
-                    .abstract_fvar(&site.parameters[position], 0)
+                    .abstract_fvar(&parameters[position], 0)
                     .map_err(|_| failure(SourceInferenceError::Scope))?,
                 None => motive_value,
             };
             motive_value = Expr::lam(binder.clone(), type_.clone(), body, BinderInfo::Default);
         }
         application = Expr::app(application, motive_value);
-        for discr in site.discriminants {
+        for discr in discriminants {
             application = Expr::app(application, discr.value.clone());
         }
-        for arm in site.arms {
+        for arm in arms {
             // In an alternative a local parameter discriminant is its pattern, as the pin's
             // `match` generalizes a discriminant that is a local; computed discriminants stay
             // untouched in branch bodies (`tests/elab/splitIssue.lean`).
             let mut rhs = self.instantiate(&arm.rhs)?;
-            for (discr, pattern) in site.discriminants.iter().zip(&arm.patterns) {
+            for (discr, pattern) in discriminants.iter().zip(&arm.patterns) {
                 if let Some(position) = discr.parameter {
-                    rhs = replace(&rhs, &site.parameters[position], pattern)?;
+                    rhs = replace(&rhs, &parameters[position], pattern)?;
                 }
             }
             let alternative = if arm.fields.is_empty() {
@@ -545,40 +738,7 @@ impl Context {
             };
             application = Expr::app(application, alternative);
         }
-        // The pin names an equation-style parameter `x✝`, an anonymous instance `inst✝`.
-        let mut value = application;
-        for id in site.parameters.iter().rev() {
-            let decl = local(self, id)?;
-            let generated = matches!(decl.user_name.leaf_view(), LeafView::Num(_))
-                || decl.user_name.to_display_string().starts_with("_fln")
-                || decl.user_name.is_anonymous();
-            let binder_name = if generated {
-                let stem = if decl.binder_info == BinderInfo::InstImplicit {
-                    "inst"
-                } else {
-                    "x"
-                };
-                self.fresh_inaccessible(&name(stem))?
-            } else {
-                decl.user_name.clone()
-            };
-            let type_ = self.instantiate(&decl.type_)?;
-            value = Expr::lam(
-                binder_name,
-                type_,
-                value
-                    .abstract_fvar(id, 0)
-                    .map_err(|_| failure(SourceInferenceError::Scope))?,
-                decl.binder_info,
-            );
-        }
-        if value.has_fvar() || value.has_expr_mvar() || value.has_level_mvar() {
-            return Ok(None);
-        }
-        Ok(Some(Built {
-            matcher: Matcher { declaration, info },
-            value,
-        }))
+        Ok(Some((Matcher { declaration, info }, application)))
     }
 
     fn instantiate_level(&mut self, level: &Level) -> Result<Level, NatDefinitionElabError> {
@@ -601,8 +761,14 @@ impl Context {
                 .any(|field| field.id == *id)
                 .then(|| Pattern::Variable(Some(id.clone()))));
         }
-        if let Some(number) = literal(pattern) {
-            return Ok(Some(Pattern::Value { number }));
+        if let Some(number) = literal(pattern)
+            && !pattern.has_fvar()
+            && !pattern.has_loose_bvars()
+        {
+            return Ok(Some(Pattern::Value {
+                number,
+                expr: pattern.clone(),
+            }));
         }
         let (head, args) = spine(pattern);
         let ExprNode::Const { name: head, .. } = head.node() else {
@@ -688,7 +854,9 @@ impl Context {
         if constructors {
             // `expandNatValuePattern`: beside a constructor a literal is `Nat.zero`/`Nat.succ`.
             for row in &mut rows {
-                if let Pattern::Value { number } = row.patterns[0] {
+                if let Pattern::Value { number, expr } = &row.patterns[0] {
+                    let number = *number;
+                    let expr = expr.clone();
                     row.patterns[0] = if number == 0 {
                         Pattern::Constructor {
                             name: name("Nat.zero"),
@@ -697,18 +865,182 @@ impl Context {
                     } else {
                         Pattern::Constructor {
                             name: name("Nat.succ"),
-                            fields: vec![Pattern::Value { number: number - 1 }],
+                            fields: vec![Pattern::Value {
+                                number: number - 1,
+                                expr,
+                            }],
                         }
                     };
                 }
             }
             return self.compile_constructors(plan, &variable, rest, rows, goal, depth + 1);
         }
-        // A column of literals and variables: the pin tests the first literal with
-        // `dite (x = v) (Eq.ndrec_symm …)`, while a `match` written elsewhere and compiled here
-        // tests `Nat.beq`, and the two are not definitionally equal. Such a matcher waits for
-        // every `match` to share it.
-        Ok(None)
+        self.compile_values(plan, &variable, rest, rows, goal, depth + 1)
+    }
+
+    /// `processValue` + `caseValues` (`Match.lean:675-705`, `CaseValues.lean:57-81`):
+    /// compile a column of `Nat` literals and wildcards into nested
+    /// `dite (x = v) (Eq.ndrec_symm ...) (fun h => ...)`.
+    fn compile_values(
+        &mut self,
+        plan: &Plan<'_>,
+        variable: &FVarId,
+        rest: Vec<Expr>,
+        rows: Vec<Row>,
+        goal: Expr,
+        depth: usize,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let Some(decl) = self.txn.lctx.find(variable).cloned() else {
+            return Ok(None);
+        };
+        let variable_type = self.instantiate(&decl.type_)?;
+        let variable_type = self.whnf(&variable_type)?;
+        if variable_type != nat_type() {
+            return Ok(None);
+        }
+        for required in ["dite", "Eq", "Eq.ndrec_symm", "Not", "instDecidableEqNat"] {
+            if !self.txn.env.contains(&name(required)) {
+                return Ok(None);
+            }
+        }
+        let mut values: Vec<(u64, Expr)> = Vec::new();
+        for row in &rows {
+            if let Pattern::Value { number, expr } = &row.patterns[0]
+                && !values.iter().any(|(existing, _)| existing == number)
+            {
+                values.push((*number, expr.clone()));
+            }
+        }
+        if values.is_empty() {
+            return Ok(None);
+        }
+        self.compile_value_chain(plan, &decl, &values, 0, &rest, &rows, &goal, depth)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_value_chain(
+        &mut self,
+        plan: &Plan<'_>,
+        decl: &LocalDecl,
+        values: &[(u64, Expr)],
+        index: usize,
+        rest: &[Expr],
+        rows: &[Row],
+        goal: &Expr,
+        depth: usize,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        self.tick()?;
+        let (num_i, val_i) = &values[index];
+        let one = Level::zero()
+            .succ()
+            .map_err(|_| failure(SourceInferenceError::Scope))?;
+        let variable = &decl.id;
+
+        // `then` branch: `x = val_i`, with `x` replaced by `val_i`.
+        let mut then_rows = Vec::new();
+        for row in rows {
+            match &row.patterns[0] {
+                Pattern::Value { number, .. } if number == num_i => {}
+                Pattern::Variable(_) => {}
+                _ => continue,
+            }
+            let mut assigned = Vec::with_capacity(row.assigned.len() + 1);
+            for (id, assignment) in &row.assigned {
+                assigned.push((id.clone(), replace(assignment, variable, val_i)?));
+            }
+            if let Pattern::Variable(Some(id)) = &row.patterns[0] {
+                assigned.push((id.clone(), val_i.clone()));
+            }
+            then_rows.push(Row {
+                arm: row.arm,
+                patterns: row.patterns[1..].to_vec(),
+                assigned,
+            });
+        }
+        let mut then_vars = Vec::with_capacity(rest.len());
+        for var in rest {
+            then_vars.push(replace(var, variable, val_i)?);
+        }
+        let then_goal = replace(goal, variable, val_i)?;
+        let Some(then_body) =
+            self.compile_match(plan, then_vars, then_rows, then_goal, depth + 1)?
+        else {
+            return Ok(None);
+        };
+        let eq_motive = Expr::lam(
+            decl.user_name.clone(),
+            nat_type(),
+            goal.abstract_fvar(variable, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?,
+            BinderInfo::Default,
+        );
+        let then_fn = app(
+            constant(
+                "Eq.ndrec_symm",
+                vec![plan.motive_level.clone(), one.clone()],
+            ),
+            [
+                nat_type(),
+                val_i.clone(),
+                eq_motive,
+                then_body,
+                Expr::fvar(variable.clone()),
+            ],
+        );
+
+        let eq_x_v = app(
+            constant("Eq", vec![one]),
+            [nat_type(), Expr::fvar(variable.clone()), val_i.clone()],
+        );
+        let dec_x_v = app(
+            constant("instDecidableEqNat", Vec::new()),
+            [Expr::fvar(variable.clone()), val_i.clone()],
+        );
+        let not_eq = Expr::app(constant("Not", Vec::new()), eq_x_v.clone());
+
+        // `else` branch: `fun (h_{i+1} : ¬(x = val_i)) => ...`.
+        let checkpoint = self.txn.lctx.len();
+        let h_name = Name::from_components([format!("h_{}", index + 1).as_str()]);
+        let h_id = FVarId(self.fresh_name()?);
+        self.txn.lctx.add_param(
+            h_id.clone(),
+            h_name.clone(),
+            not_eq.clone(),
+            BinderInfo::Default,
+        );
+        let else_body = if index + 1 < values.len() {
+            self.compile_value_chain(plan, decl, values, index + 1, rest, rows, goal, depth)
+        } else {
+            let else_rows: Vec<Row> = rows
+                .iter()
+                .filter(|row| matches!(row.patterns[0], Pattern::Variable(_)))
+                .cloned()
+                .collect();
+            if else_rows.is_empty() {
+                Ok(None)
+            } else {
+                let mut else_vars = Vec::with_capacity(1 + rest.len());
+                else_vars.push(Expr::fvar(variable.clone()));
+                else_vars.extend(rest.iter().cloned());
+                self.compile_match(plan, else_vars, else_rows, goal.clone(), depth + 1)
+            }
+        };
+        self.txn.lctx.truncate(checkpoint);
+        let Some(else_body) = else_body? else {
+            return Ok(None);
+        };
+        let else_fn = Expr::lam(
+            h_name,
+            not_eq,
+            else_body
+                .abstract_fvar(&h_id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?,
+            BinderInfo::Default,
+        );
+        Ok(Some(app(
+            constant("dite", vec![plan.motive_level.clone()]),
+            [goal.clone(), eq_x_v, dec_x_v, then_fn, else_fn],
+        )))
     }
 
     fn compile_constructors(
