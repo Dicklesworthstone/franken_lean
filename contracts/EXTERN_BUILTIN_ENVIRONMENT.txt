@@ -2,7 +2,7 @@
 schema fln-extern-builtin-environment/1
 extractor	lean-reference-environment-walk-v2
 extern-census-sha256	452eb1b82ea3df43894e817d45663304a2e12e3f8699ee603f1bfb8a88a7291b
-builtin-environment-sha256	889a0402bb435e6d6f67eb51fd649020497974b7e60f3e812e003af6d2fda43b
+builtin-environment-sha256	9d132f772496985f7e0fa7ccca73c41d5ba057f64299e562282fa82026b023c6
 builtin-partition-sha256	21bd1dc7903cacc696c25e9a8ab6bf86e1452213fe5f4052bb008f19b5cdeb95
 partition-policy-sha256	db2d3d1688cd767534521912fb8b399b2efcceb7322b2d5adceaf210480df288
 constant-count	212552
@@ -13,4 +13,4 @@ toolchain-api-count	82945
 library-code-count	118545
 user-facing-data-count	11062
 unresolved-count	0
-manifest-root	sha256:258d8d1d11e8ddfc7ad10243a26bf3964a068bfb11b90733ea219ed3eb4b2966
+manifest-root	sha256:a89c44ee5ae95ee6af3de3f25ee96687f9ba498e39042c31542d8ad0334bf264

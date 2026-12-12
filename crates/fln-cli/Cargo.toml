@@ -11,11 +11,10 @@ default-run = "fln"
 [dependencies]
 # The SUITE.lock-pinned asupersync checkout (scripts/ci/checkout_asupersync.sh), never the
 # live developer checkout. `full-runtime` carries `asupersync::lab`, which the lab-runtime
-# determinism test (tests/asupersync_lab_determinism.rs) drives; at the 0.7.0 pin `lab` is
-# gated on it. Under `slim-runtime-profile`, `full-runtime` alone fails asupersync's own
-# `deny(dead_code)` (two helpers whose callers are gated on `process` / `service-protocols`),
-# so both are requested; neither adds a package to the closure at this pin.
-asupersync = { path = "../../../franken_lean-suite/asupersync", default-features = false, features = ["slim-runtime-profile", "full-runtime", "process", "service-protocols"] }
+# determinism test (tests/asupersync_lab_determinism.rs) drives. Commit 48af8f9ca gated the
+# reduced-profile dead_code helpers upstream and resolved nightly-2026-12-11 warnings, so
+# `process` and `service-protocols` are no longer required.
+asupersync = { path = "../../../franken_lean-suite/asupersync", default-features = false, features = ["slim-runtime-profile", "full-runtime"] }
 # Envoy's MCP framework (`fln serve-mcp`), from the SUITE.lock-pinned fastmcp_rust checkout. It
 # serves stdio only, so both crates' TLS default (rustls, ring) is off, as is the server's terminal
 # console; of the server's defaults only the 2024-11-05 adapter that current MCP hosts open with is
