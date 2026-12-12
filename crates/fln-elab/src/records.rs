@@ -62,6 +62,8 @@ impl Default for RecordBudget {
 pub enum RecordError {
     InvalidName,
     DuplicateField,
+    /// Two default value overrides for the same inherited field in one structure.
+    DuplicateDefaultValue(Name),
     InvalidTelescope,
     UnsupportedSort,
     NonProofField,
@@ -71,9 +73,17 @@ pub enum RecordError {
 }
 impl std::fmt::Display for RecordError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Self::DuplicateDefaultValue(name) = self {
+            return write!(
+                f,
+                "A default value for field `{}` has already been set for this structure",
+                name.to_display_string()
+            );
+        }
         f.write_str(match self {
             Self::InvalidName => "record or field has an invalid or reserved name",
             Self::DuplicateField => "duplicate record field",
+            Self::DuplicateDefaultValue(_) => unreachable!("handled above"),
             Self::InvalidTelescope => {
                 "record field escapes its preceding telescope or remains unresolved"
             }

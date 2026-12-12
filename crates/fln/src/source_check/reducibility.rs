@@ -70,6 +70,7 @@ pub(super) fn apply(
         ReducibilityStatus::Semireducible => Reducibility::Semireducible,
         ReducibilityStatus::Irreducible => Reducibility::Irreducible,
         ReducibilityStatus::ImplicitReducible => Reducibility::ImplicitReducible,
+        ReducibilityStatus::InstanceReducible => Reducibility::InstanceReducible,
     };
     let mut next = environment.clone();
     let mut overrides = scope.local_reducibility.clone();
@@ -108,9 +109,11 @@ pub(super) fn apply(
             .status(&name);
         let allowed = match status {
             Reducibility::Reducible => !local && old == Reducibility::Semireducible,
-            Reducibility::ImplicitReducible | Reducibility::InstanceReducible => {
-                old == Reducibility::Semireducible
-            }
+            Reducibility::InstanceReducible => old == Reducibility::Semireducible,
+            Reducibility::ImplicitReducible => matches!(
+                old,
+                Reducibility::Semireducible | Reducibility::InstanceReducible
+            ),
             Reducibility::Irreducible => matches!(
                 old,
                 Reducibility::Semireducible

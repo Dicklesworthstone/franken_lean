@@ -1407,7 +1407,7 @@ impl EngineBuilder {
             ),
             (
                 "Nat.add.match_1",
-                fln_elab::reducibility::Reducibility::ImplicitReducible,
+                fln_elab::reducibility::Reducibility::InstanceReducible,
             ),
             (
                 "Nat.add._f",
@@ -1415,7 +1415,7 @@ impl EngineBuilder {
             ),
             (
                 "Nat.add",
-                fln_elab::reducibility::Reducibility::ImplicitReducible,
+                fln_elab::reducibility::Reducibility::InstanceReducible,
             ),
         ] {
             engine.environment = fln_elab::reducibility::register(
@@ -9666,7 +9666,8 @@ fn field_receiver_message(
 /// and is not reproduced: its name is no deprecated constant. `addInstance`'s `@[expose]`
 /// warning is not reproduced, and its text does not match here.
 fn reproduced_warning(line: &str, environment: &Environment) -> bool {
-    const MARKED: &str = " must be marked with `@[reducible]` or `@[implicit_reducible]`";
+    const CLASS_DEF_SEMIR: &str = "` of class type is semireducible. Most type class instances \
+        should be instance-reducible, so consider marking this";
     const EXACT: [&str; 5] = [
         "warning: `inductive ... :=` has been deprecated in favor of `inductive ... where`",
         "warning: `structure ... :=` has been deprecated in favor of `structure ... where`.",
@@ -9697,12 +9698,8 @@ fn reproduced_warning(line: &str, environment: &Environment) -> bool {
         || deprecated_constant()
         || line
             .strip_prefix("warning: Definition `")
-            .and_then(|rest| rest.strip_suffix(MARKED))
-            .is_some_and(|name| name.ends_with("` of class type"))
-        || line
-            .strip_prefix("warning: instance `")
-            .and_then(|rest| rest.strip_suffix(MARKED))
-            .is_some_and(|name| name.ends_with('`'))
+            .and_then(|rest| rest.strip_suffix(CLASS_DEF_SEMIR))
+            .is_some()
 }
 
 /// `scope` with the command's engine as `native_decide`'s evaluator (`fln_elab::native`), for a
@@ -10125,7 +10122,7 @@ fn declaration_reducibility_warnings(
         let mut attributes: Vec<(usize, String)> = Vec::new();
         if matches!(environment.find(name), Some(ConstantInfo::Defn(_))) {
             attributes.extend(
-                linters::unmarked_instance_attributes(syntax)
+                linters::unmarked_instance_attributes(syntax, options)
                     .into_iter()
                     .map(|at| (at, linters::unmarked_instance_message(name))),
             );
@@ -18610,7 +18607,7 @@ mod tests {
             fln_elab::reducibility::table(engine.environment())
                 .unwrap()
                 .status(&Name::from_components(["Nat", "add"])),
-            fln_elab::reducibility::Reducibility::ImplicitReducible,
+            fln_elab::reducibility::Reducibility::InstanceReducible,
         );
     }
 

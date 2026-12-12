@@ -491,3 +491,135 @@ example [OneHom R A] : Subalgebra R A where
         assert_eq!((pin_code, pin_stdout.as_str()), (0, ""), "the pin moved");
     }
 }
+
+/// Upstream `tests/elab/diamond4.lean`: direct and copied class parents both receive
+/// `@[instance_reducible]` in Lean v4.36.0 (`Lean/Elab/Structure.lean:1568-1579`).
+#[test]
+fn diamond4_prints_instance_reducible_for_direct_and_copied_class_parents() {
+    let Some(lib) = pinned_lib() else { return };
+    let root = workspace();
+    let program = r#"prelude
+import Init.Core
+class A (α : Type) where
+  one : α
+class B (α : Type) extends A α where
+  add : α → α → α
+class C (α : Type) extends A α where
+  mul : α → α → α
+class D (α : Type) extends B α, C α
+set_option pp.all true in
+#print D.toB
+set_option pp.all true in
+#print D.toC
+"#;
+    let expected = "@[instance_reducible] def D.toB : {α : Type} → [self : D α] → B α :=
+fun (α : Type) [self : D α] => self.1
+@[instance_reducible] def D.toC : {α : Type} → [self : D α] → C α :=
+fun (α : Type) (self : D α) => @C.mk α (@B.toA α (@D.toB α self)) (@D.mul α self)
+";
+    let (code, stdout, stderr) = ours(&lib, &root, program);
+    assert_eq!(
+        (code, stdout.as_str()),
+        (Some(0), expected),
+        "stderr: {stderr}"
+    );
+    if let Some((pin_code, pin_stdout)) = pinned(&lib, &root.join("Diamonds.lean")) {
+        assert_eq!(
+            (pin_code, pin_stdout.as_str()),
+            (0, expected),
+            "the pin moved"
+        );
+    }
+}
+
+/// Mathlib's diamond algebraic hierarchy (`tests/elab/mathlibetaissue.lean` through
+/// `IsDomain.toCancelCommMonoidWithZero`, `DivisionRing`, `Field`) and duplicate default
+/// override diagnostics (`tests/elab_fail/structDefValueOverride.lean`).
+#[test]
+fn mathlib_is_domain_diamond_hierarchy_and_duplicate_default_override_match_pin() {
+    let Some(lib) = pinned_lib() else { return };
+    if !lib.join("Init/Data/Zero.olean").is_file() {
+        return;
+    }
+    let root = workspace();
+    let program = r#"prelude
+import Init.Data.Zero
+class NatCast2 (R : Type u) where
+class IntCast2 (R : Type u) where
+class RatCast (K : Type u) where
+class Semigroup (G : Type u) extends Mul G where
+class AddSemigroup (G : Type u) extends Add G where
+class CommSemigroup (G : Type u) extends Semigroup G where
+  mul_comm : ∀ a b : G, a * b = b * a
+class AddCommSemigroup (G : Type u) extends AddSemigroup G where
+class MulOneClass (M : Type u) extends One M, Mul M where
+  mul_one : ∀ a : M, a * 1 = a
+class AddZeroClass (M : Type u) extends Zero M, Add M where
+  add_zero : ∀ a : M, a + 0 = a
+class AddMonoid (M : Type u) extends AddSemigroup M, AddZeroClass M where
+class Monoid (M : Type u) extends Semigroup M, MulOneClass M where
+class AddCommMonoid (M : Type u) extends AddMonoid M, AddCommSemigroup M
+class CommMonoid (M : Type u) extends Monoid M, CommSemigroup M
+class DivInvMonoid (G : Type u) extends Monoid G, Inv G, Div G where
+class SubNegMonoid (G : Type u) extends AddMonoid G, Neg G, Sub G where
+class Group (G : Type u) extends DivInvMonoid G where
+class AddGroup (A : Type u) extends SubNegMonoid A where
+class AddCommGroup (G : Type u) extends AddGroup G, AddCommMonoid G
+class Nontrivial (α : Type _) : Prop where
+class MulZeroClass (M₀ : Type u) extends Mul M₀, Zero M₀ where
+class IsLeftCancelMulZero (M₀ : Type u) [Mul M₀] [Zero M₀] : Prop where
+class IsRightCancelMulZero (M₀ : Type u) [Mul M₀] [Zero M₀] : Prop where
+class IsCancelMulZero (M₀ : Type u) [Mul M₀] [Zero M₀] : Prop
+  extends IsLeftCancelMulZero M₀, IsRightCancelMulZero M₀
+class SemigroupWithZero (S₀ : Type u) extends Semigroup S₀, MulZeroClass S₀
+class MulZeroOneClass (M₀ : Type u) extends MulOneClass M₀, MulZeroClass M₀
+class MonoidWithZero (M₀ : Type u) extends Monoid M₀, MulZeroOneClass M₀, SemigroupWithZero M₀
+class CommMonoidWithZero (M₀ : Type _) extends CommMonoid M₀, MonoidWithZero M₀
+class CancelCommMonoidWithZero (M₀ : Type _) extends CommMonoidWithZero M₀, IsLeftCancelMulZero M₀
+class AddMonoidWithOne (R : Type u) extends NatCast2 R, AddMonoid R, One R where
+class AddCommMonoidWithOne (R : Type _) extends AddMonoidWithOne R, AddCommMonoid R
+class AddGroupWithOne (R : Type u) extends IntCast2 R, AddMonoidWithOne R, AddGroup R where
+class NonUnitalNonAssocSemiring (α : Type u) extends AddCommMonoid α, MulZeroClass α
+class NonUnitalSemiring (α : Type u) extends NonUnitalNonAssocSemiring α, SemigroupWithZero α
+class NonAssocSemiring (α : Type u) extends NonUnitalNonAssocSemiring α, MulZeroOneClass α,
+    AddCommMonoidWithOne α
+class Semiring (α : Type u) extends NonUnitalSemiring α, NonAssocSemiring α, MonoidWithZero α
+class Ring (R : Type u) extends Semiring R, AddCommGroup R, AddGroupWithOne R
+class CommSemiring (R : Type u) extends Semiring R, CommMonoid R
+class CommRing (α : Type u) extends Ring α, CommMonoid α
+instance CommRing.toCommSemiring [s : CommRing α] : CommSemiring α := { s with }
+class IsDomain (α : Type u) [Semiring α] : Prop extends IsCancelMulZero α, Nontrivial α
+instance IsDomain.toCancelCommMonoidWithZero [CommSemiring α] [IsDomain α] :
+    CancelCommMonoidWithZero α := { }
+class DivisionRing (K : Type u) extends Ring K, DivInvMonoid K, Nontrivial K, RatCast K where
+class Field (K : Type u) extends CommRing K, DivisionRing K
+"#;
+    let (code, stdout, stderr) = ours(&lib, &root, program);
+    assert_eq!((code, stdout.as_str()), (Some(0), ""), "stderr: {stderr}");
+    if let Some((pin_code, pin_stdout)) = pinned(&lib, &root.join("Diamonds.lean")) {
+        assert_eq!((pin_code, pin_stdout.as_str()), (0, ""), "the pin moved");
+    }
+
+    let duplicate_override = r#"prelude
+import Init.Core
+structure A where
+  x : Nat
+structure B extends A where
+  x := 1
+  x := 2
+"#;
+    let (code, stdout, stderr) = ours(&lib, &root, duplicate_override);
+    assert_eq!(code, Some(1), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        stdout.contains("A default value for field `x` has already been set for this structure"),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    if let Some((pin_code, pin_stdout)) = pinned(&lib, &root.join("Diamonds.lean")) {
+        assert_eq!(pin_code, 1, "the pin moved");
+        assert!(
+            pin_stdout
+                .contains("A default value for field `x` has already been set for this structure"),
+            "{pin_stdout}"
+        );
+    }
+}

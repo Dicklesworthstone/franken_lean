@@ -373,7 +373,8 @@ fn reducibility_attribute(
         "reducible" => Reducibility::Reducible,
         "irreducible" => Reducibility::Irreducible,
         "semireducible" => Reducibility::Semireducible,
-        "implicit_reducible" | "instance_reducible" => Reducibility::ImplicitReducible,
+        "implicit_reducible" => Reducibility::ImplicitReducible,
+        "instance_reducible" => Reducibility::InstanceReducible,
         _ => return Ok(None),
     };
     expect_empty_null(argument, "reducibility attribute without arguments")?;

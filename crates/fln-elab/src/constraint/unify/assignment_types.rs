@@ -139,11 +139,16 @@ impl Engine<'_> {
     /// The caller gates this once per assignment generation, so an unsupported
     /// hint cannot reschedule itself indefinitely. Candidate declaration order
     /// is the assignment ledger's order, never hash-map iteration order.
-    pub(super) fn retry_assignment_types(
+    ///
+    /// Nested congruence subtrials pass their entry `start` index so they only
+    /// check assignments introduced within the subtrial and cannot re-emit an
+    /// outer assignment's typing equation that is already being solved above.
+    pub(super) fn retry_assignment_types_from(
         &mut self,
+        start: usize,
     ) -> Result<VecDeque<Equation>, UnificationError> {
         let mut equations = VecDeque::new();
-        for index in 0..self.assigned.len() {
+        for index in start..self.assigned.len() {
             self.meter.node()?;
             let id = self.assigned[index].clone();
             let declaration = self.work.mvars.get_decl(&id).ok_or_else(|| {

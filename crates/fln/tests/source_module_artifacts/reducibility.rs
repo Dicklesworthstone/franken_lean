@@ -68,7 +68,7 @@ fn default_statuses_survive_cache_and_physical_import_without_inventing_attribut
         );
     }
     for (declaration, status) in [
-        ("dataChoice", ReducibilityStatus::ImplicitReducible),
+        ("dataChoice", ReducibilityStatus::InstanceReducible),
         ("explicit", ReducibilityStatus::Semireducible),
     ] {
         assert!(
@@ -104,7 +104,7 @@ fn default_statuses_survive_cache_and_physical_import_without_inventing_attribut
         }
         assert_eq!(
             statuses.status(&name("dataChoice")),
-            Reducibility::ImplicitReducible
+            Reducibility::InstanceReducible
         );
         engine
             .check_source_files(
@@ -226,7 +226,7 @@ instance existing : Choice := Choice.chosen
                 ("ordinary", Reducibility::Semireducible),
                 ("transparent", Reducibility::Reducible),
                 ("opaqueChoice", Reducibility::Irreducible),
-                ("existing", Reducibility::ImplicitReducible),
+                ("existing", Reducibility::InstanceReducible),
             ] {
                 assert_eq!(statuses.status(&name(declaration)), status, "{declaration}");
             }

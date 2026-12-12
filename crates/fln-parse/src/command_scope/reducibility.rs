@@ -8,6 +8,7 @@ pub enum ReducibilityStatus {
     Semireducible,
     Irreducible,
     ImplicitReducible,
+    InstanceReducible,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,10 +52,10 @@ pub(super) fn parse(
         ReducibilityStatus::Irreducible
     } else if name == &Name::from_components(["semireducible"]) {
         ReducibilityStatus::Semireducible
-    } else if name == &Name::from_components(["implicit_reducible"])
-        || name == &Name::from_components(["instance_reducible"])
-    {
+    } else if name == &Name::from_components(["implicit_reducible"]) {
         ReducibilityStatus::ImplicitReducible
+    } else if name == &Name::from_components(["instance_reducible"]) {
+        ReducibilityStatus::InstanceReducible
     } else {
         return Ok(None);
     };
@@ -97,7 +98,7 @@ mod tests {
             ("irreducible", ReducibilityStatus::Irreducible),
             ("semireducible", ReducibilityStatus::Semireducible),
             ("implicit_reducible", ReducibilityStatus::ImplicitReducible),
-            ("instance_reducible", ReducibilityStatus::ImplicitReducible),
+            ("instance_reducible", ReducibilityStatus::InstanceReducible),
         ] {
             for (modifier, scope) in [
                 ("", AttributeScope::Global),

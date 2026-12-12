@@ -698,3 +698,32 @@ fn proof_irrelevance_closes_deep_let_telescope_linearly() {
         Err(UnificationError::Deferred(_))
     ));
 }
+
+#[test]
+fn non_prop_filter_preserves_prop_class_irrelevance_and_skips_type_valued_values() {
+    let mut tx = txn();
+    let prop_class = fln_kernel::Declaration::Axiom(AxiomVal {
+        base: ConstantVal {
+            name: name("IsDomain"),
+            level_params: vec![],
+            type_: pi(nat(), prop()),
+        },
+        is_unsafe: false,
+    });
+    checked_constant(&mut tx, prop_class);
+    let n = local(&mut tx, "n", nat());
+    let domain_ty = Expr::app(Expr::const_(name("IsDomain"), vec![]), n);
+    let d1 = local(&mut tx, "d1", domain_ty.clone());
+    let d2 = local(&mut tx, "d2", domain_ty);
+    // Prop-valued class proofs still unify by proof irrelevance.
+    let report = tx.clone().unify(&d1, &d2, budget()).unwrap();
+    assert_eq!(report.kernel_checks, 1);
+
+    // Distinct Type-valued terms (`Nat` locals) must be rejected without invoking kernel PI checks.
+    let a = local(&mut tx, "a", nat());
+    let b = local(&mut tx, "b", nat());
+    assert!(matches!(
+        tx.unify(&a, &b, budget()),
+        Err(UnificationError::Deferred(_))
+    ));
+}

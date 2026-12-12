@@ -787,7 +787,8 @@ fn reducibility_attribute(attribute: &Syntax) -> Option<Reducibility> {
         "reducible" => Reducibility::Reducible,
         "irreducible" => Reducibility::Irreducible,
         "semireducible" => Reducibility::Semireducible,
-        "implicit_reducible" | "instance_reducible" => Reducibility::ImplicitReducible,
+        "implicit_reducible" => Reducibility::ImplicitReducible,
+        "instance_reducible" => Reducibility::InstanceReducible,
         _ => return None,
     })
 }
@@ -803,23 +804,34 @@ fn instance_attribute(attribute: &Syntax) -> Option<usize> {
         .flatten()
 }
 
-/// The pin's text when the `instance` attribute is added to `name`, a definition that is
-/// neither `@[reducible]` nor `@[implicit_reducible]` (`Lean/Meta/Instances.lean:288`).
+/// The pin's `warn.classDefReducibility` text (`Lean/Elab/MutualDef.lean:1255-1258`,
+/// `Lean/Meta/Instances.lean:297-300`), used both for a semireducible class-typed `def` and
+/// when `addInstance` adds a semireducible definition.
 pub(crate) fn unmarked_instance_message(name: &Name) -> String {
     format!(
-        "instance `{}` must be marked with `@[reducible]` or `@[implicit_reducible]`",
+        "Definition `{}` of class type is semireducible. Most type class instances should be \
+         instance-reducible, so consider marking this\ndefinition with `@[instance_reducible]`. \
+         If it is intentionally semireducible, this warning can be disabled with \
+         `set_option warn.classDefReducibility false`.",
         crate::pretty::message_name(name)
     )
 }
 
 /// The offsets of the `instance` attributes in a `def`'s or an `abbrev`'s own attribute list
-/// that the pin's `addInstance` warns about (`Lean/Meta/Instances.lean:281-289`): attributes
-/// apply in list order, so an `instance` before any `@[reducible]` or `@[implicit_reducible]`
-/// finds the declaration unmarked. An `abbrev`'s own `reducible` is added after its list
-/// (`mkDefViewOfAbbrev`), so it marks nothing in time. The caller decides that the declaration
-/// is a definition. An `instance` command marks its declaration `implicitReducible` before its
-/// attributes apply, and a `theorem` or an `opaque` is no definition: none of them is read.
-pub(crate) fn unmarked_instance_attributes(command: &Syntax) -> Vec<usize> {
+/// that the pin's `addInstance` warns about (`Lean/Meta/Instances.lean:292-300`): attributes
+/// apply in list order, so an `instance` before any reducibility attribute finds the
+/// declaration `semireducible`, and `warn.classDefReducibility` gates the warning. An
+/// `abbrev`'s own `reducible` is added after its list (`mkDefViewOfAbbrev`), so it marks
+/// nothing in time. The caller decides that the declaration is a definition. An `instance`
+/// command marks its declaration `instanceReducible` before its attributes apply, and a
+/// `theorem` or an `opaque` is no definition: none of them is read.
+pub(crate) fn unmarked_instance_attributes(command: &Syntax, options: &KVMap) -> Vec<usize> {
+    if !options.get_bool(
+        &Name::from_components(["warn", "classDefReducibility"]),
+        true,
+    ) {
+        return Vec::new();
+    }
     let [_, declaration] = args(command) else {
         return Vec::new();
     };
@@ -834,7 +846,7 @@ pub(crate) fn unmarked_instance_attributes(command: &Syntax) -> Vec<usize> {
         if let Some(next) = reducibility_attribute(attribute) {
             status = next;
         } else if let Some(at) = instance_attribute(attribute)
-            && !status.unfolds_at_instances()
+            && status == Reducibility::Semireducible
         {
             sites.push(at);
         }
@@ -891,11 +903,7 @@ pub(crate) fn class_definition_reducibility(
     }
     Some(Lint {
         at: first_position(command)?,
-        message: format!(
-            "Definition `{}` of class type must be marked with `@[reducible]` or \
-             `@[implicit_reducible]`",
-            crate::pretty::message_name(name)
-        ),
+        message: unmarked_instance_message(name),
     })
 }
 

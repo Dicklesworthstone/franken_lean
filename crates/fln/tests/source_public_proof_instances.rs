@@ -421,7 +421,7 @@ fn proof_exposure_attributes_and_section_defaults_choose_the_correct_body_world(
     assert!(!env.contains(&private("Api", "restored")));
     let statuses = ReducibilityTable::effective(env).unwrap();
     assert_eq!(statuses.status(&n("exposed")), Reducibility::Semireducible);
-    assert_eq!(statuses.status(&n("data")), Reducibility::ImplicitReducible);
+    assert_eq!(statuses.status(&n("data")), Reducibility::InstanceReducible);
 }
 
 #[test]

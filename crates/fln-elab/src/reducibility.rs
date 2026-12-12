@@ -329,9 +329,9 @@ impl ReducibilityTable {
         Ok(table)
     }
 
-    /// The journal's statuses, plus `ImplicitReducible` for each instance declared
+    /// The journal's statuses, plus `InstanceReducible` for each instance declared
     /// here (not imported) that the journal does not record: the status the pin's
-    /// `instance` command gives it.
+    /// `instance` command gives it (`Lean/Meta/Instances.lean:330`).
     pub fn effective(env: &Environment) -> Result<Self, ReducibilityError> {
         let mut table = Self::read(env)?;
         let registry =
@@ -340,7 +340,7 @@ impl ReducibilityTable {
             table
                 .statuses
                 .entry(name.clone())
-                .or_insert(Reducibility::ImplicitReducible);
+                .or_insert(Reducibility::InstanceReducible);
         }
         Ok(table)
     }

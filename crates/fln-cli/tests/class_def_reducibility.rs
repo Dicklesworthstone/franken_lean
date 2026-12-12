@@ -101,11 +101,11 @@ def off : Inhabited Nat := ⟨1⟩
 attribute [instance] off
 ";
 
-const PROGRAMS: &[(&str, &str, usize, usize)] = &[
-    ("definitions", DEFINITIONS, 11, 0),
-    ("attributes", ATTRIBUTES, 8, 8),
-    ("inline", INLINE, 3, 5),
-    ("switched_off", SWITCHED_OFF, 1, 1),
+const PROGRAMS: &[(&str, &str, usize)] = &[
+    ("definitions", DEFINITIONS, 11),
+    ("attributes", ATTRIBUTES, 15),
+    ("inline", INLINE, 8),
+    ("switched_off", SWITCHED_OFF, 1),
 ];
 
 fn pinned_toolchain() -> Option<PathBuf> {
@@ -185,7 +185,10 @@ fn outputs(lib: &Path, root: &Path, name: &str, program: &str) -> (String, Strin
 const GUARDED: &str = "class Foo where
   x : Nat
 
-/-- warning: Definition `baz` of class type must be marked with `@[reducible]` or `@[implicit_reducible]` -/
+/--
+warning: Definition `baz` of class type is semireducible. Most type class instances should be instance-reducible, so consider marking this
+definition with `@[instance_reducible]`. If it is intentionally semireducible, this warning can be disabled with `set_option warn.classDefReducibility false`.
+-/
 #guard_msgs in
 def baz : Foo := ⟨42⟩
 
@@ -193,11 +196,17 @@ def baz : Foo := ⟨42⟩
 @[reducible]
 def quux : Foo := ⟨42⟩
 
-/-- warning: Definition `unm` of class type must be marked with `@[reducible]` or `@[implicit_reducible]` -/
+/--
+warning: Definition `unm` of class type is semireducible. Most type class instances should be instance-reducible, so consider marking this
+definition with `@[instance_reducible]`. If it is intentionally semireducible, this warning can be disabled with `set_option warn.classDefReducibility false`.
+-/
 #guard_msgs in
 def unm : Inhabited Nat := ⟨2⟩
 
-/-- warning: instance `unm` must be marked with `@[reducible]` or `@[implicit_reducible]` -/
+/--
+warning: Definition `unm` of class type is semireducible. Most type class instances should be instance-reducible, so consider marking this
+definition with `@[instance_reducible]`. If it is intentionally semireducible, this warning can be disabled with `set_option warn.classDefReducibility false`.
+-/
 #guard_msgs in
 attribute [instance] unm
 ";
@@ -206,7 +215,10 @@ attribute [instance] unm
 const MISGUARDED: &str = "class Foo where
   x : Nat
 
-/-- warning: Definition `other` of class type must be marked with `@[reducible]` or `@[implicit_reducible]` -/
+/--
+warning: Definition `other` of class type is semireducible. Most type class instances should be instance-reducible, so consider marking this
+definition with `@[instance_reducible]`. If it is intentionally semireducible, this warning can be disabled with `set_option warn.classDefReducibility false`.
+-/
 #guard_msgs in
 def baz : Foo := ⟨42⟩
 ";
@@ -251,7 +263,8 @@ error: failed to synthesize instance of type class
 
 Hint: Type class instance resolution failures can be inspected with the `set_option trace.Meta.synthInstance true` command.
 ---
-warning: Definition `withMissing` of class type must be marked with `@[reducible]` or `@[implicit_reducible]`
+warning: Definition `withMissing` of class type is semireducible. Most type class instances should be instance-reducible, so consider marking this
+definition with `@[instance_reducible]`. If it is intentionally semireducible, this warning can be disabled with `set_option warn.classDefReducibility false`.
 -/
 #guard_msgs in
 def withMissing : RecordClass where
@@ -273,18 +286,13 @@ fn reducibility_warnings_match_the_pin() {
         return;
     };
     let root = workspace();
-    for &(name, program, definitions, instances) in PROGRAMS {
+    for &(name, program, warnings) in PROGRAMS {
         let (ours, pinned) = outputs(&lib, &root, name, program);
         assert_eq!(ours, pinned, "{name}: {program}");
-        // The programs must actually exercise both warnings.
+        // The programs must actually exercise the warning.
         assert_eq!(
-            ours.matches("of class type must be marked with").count(),
-            definitions,
-            "{name}: {ours}"
-        );
-        assert_eq!(
-            ours.matches("warning: instance `").count(),
-            instances,
+            ours.matches("of class type is semireducible.").count(),
+            warnings,
             "{name}: {ours}"
         );
     }

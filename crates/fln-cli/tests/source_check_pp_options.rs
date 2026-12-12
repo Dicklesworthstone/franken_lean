@@ -193,11 +193,12 @@ Nat → True : Prop
 Foo.mk (@OfNat.ofNat.{0} Nat (nat_lit 10) (instOfNatNat (nat_lit 10))) Bool.true : Foo
 { x := OfNat.ofNat 10, b := Bool.true : Foo } : Foo
 fun f => Foo.x f : Foo → Nat
-@[implicit_reducible] def D.toB : {α : Type} → [self : D α] → B α :=
+@[instance_reducible] def D.toB : {α : Type} → [self : D α] → B α :=
 fun (α : Type) [self : D α] => self.1
-@[implicit_reducible] def D.toC : {α : Type} → [self : D α] → C α :=
+@[instance_reducible] def D.toC : {α : Type} → [self : D α] → C α :=
 fun (α : Type) (self : D α) => @C.mk α (@B.toA α (@D.toB α self)) (@D.three α self)
-All.lean:64:0: warning: Definition `foo` of class type must be marked with `@[reducible]` or `@[implicit_reducible]`
+All.lean:64:0: warning: Definition `foo` of class type is semireducible. Most type class instances should be instance-reducible, so consider marking this
+definition with `@[instance_reducible]`. If it is intentionally semireducible, this warning can be disabled with `set_option warn.classDefReducibility false`.
 def foo : {α : Type} → [D α] → A α :=
 fun {α : Type} [inst : D α] => @inferInstance.{1} (A α) (@C.toA α (@D.toC α inst))
 "##;

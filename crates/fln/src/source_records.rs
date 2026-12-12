@@ -1559,12 +1559,12 @@ impl Engine {
                 fln_elab::reducibility::register_default(engine.environment(), name)
             } else {
                 // Local data instances have no persistent instance row
-                // from which the usual implicit-reducibility fallback
+                // from which the usual instance-reducibility fallback
                 // could be derived. The status belongs to the declaration.
                 fln_elab::reducibility::register(
                     engine.environment(),
                     name,
-                    fln_elab::reducibility::Reducibility::ImplicitReducible,
+                    fln_elab::reducibility::Reducibility::InstanceReducible,
                 )
             };
             engine.environment = registered.map_err(|error| {
@@ -1949,7 +1949,7 @@ impl Engine {
                     fln_elab::reducibility::register(
                         successor.engine.environment(),
                         &derived.instance,
-                        fln_elab::reducibility::Reducibility::ImplicitReducible,
+                        fln_elab::reducibility::Reducibility::InstanceReducible,
                     )
                 };
                 successor.engine.environment = registered.map_err(|error| {

@@ -991,7 +991,7 @@ fn print_shows_declarations_as_the_pin_does() {
         (printed.code, printed.stdout.as_str()),
         (
             0,
-            "@[implicit_reducible] def foo : Inhabited Nat :=\n{ default := 7 }\n"
+            "@[instance_reducible] def foo : Inhabited Nat :=\n{ default := 7 }\n"
         ),
         "{printed:?}"
     );

@@ -542,9 +542,16 @@ fn elaborate_record_in_world(
             return Err(failure(SourceInferenceError::Scope));
         };
         if !written_fields.insert(user_name.clone()) {
-            return Err(failure(SourceInferenceError::Record(
-                crate::records::RecordError::DuplicateField,
-            )));
+            let error = if default.is_some()
+                && overrides
+                    .iter()
+                    .any(|item: &DefaultOverride| &item.name == user_name)
+            {
+                crate::records::RecordError::DuplicateDefaultValue(user_name.clone())
+            } else {
+                crate::records::RecordError::DuplicateField
+            };
+            return Err(failure(SourceInferenceError::Record(error)));
         }
         if !labels.insert(user_name.clone()) {
             let Some(value) = default else {

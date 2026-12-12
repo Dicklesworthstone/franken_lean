@@ -584,7 +584,7 @@ impl ArtifactData {
                     .reducibility
                     .push(fln_olean::source_extensions::ReducibilityEntry {
                         declaration: instance.declaration.clone(),
-                        status: fln_olean::source_extensions::ReducibilityStatus::ImplicitReducible,
+                        status: fln_olean::source_extensions::ReducibilityStatus::InstanceReducible,
                     });
             }
         }
@@ -1815,7 +1815,7 @@ pub fn extract_native_module_attributes(
                 {
                     tag(
                         instance.declaration,
-                        "reducibility:implicit_reducible".to_owned(),
+                        "reducibility:instance_reducible".to_owned(),
                     );
                 }
             }

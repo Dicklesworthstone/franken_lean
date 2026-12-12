@@ -11,20 +11,37 @@ use fln_parse::command_scope::instances::InstanceAttribute;
 const MAX_DECLARATIONS: usize = 4096;
 
 /// The declarations of `attribute` the pin's `addInstance` warns about
-/// (vendored `src/Lean/Meta/Instances.lean:281-289`): a definition whose reducibility status in
-/// `environment`, before the attribute applies, is neither `reducible` nor `implicitReducible`.
-/// Erasure and default candidates add no instance. A name that does not resolve is left to
-/// [`apply`], which refuses it. The `@[expose]` warning for a constant that was originally a
-/// definition (module system) is not reproduced.
+/// (vendored `src/Lean/Meta/Instances.lean:292-300`): a definition whose reducibility status in
+/// `environment` (with local overrides), before the attribute applies, is `semireducible`, when
+/// `warn.classDefReducibility` is enabled. Erasure and default candidates add no instance. A name
+/// that does not resolve is left to [`apply`], which refuses it. The `@[expose]` warning for a
+/// constant that was originally a definition (module system) is not reproduced.
 pub(crate) fn unmarked_definitions(
     environment: &Environment,
     scope: &SourceScope,
     attribute: &InstanceAttribute,
 ) -> Vec<Name> {
-    if attribute.erase || attribute.is_default {
+    if attribute.erase
+        || attribute.is_default
+        || !scope.options.get_bool(
+            &Name::from_components(["warn", "classDefReducibility"]),
+            true,
+        )
+    {
         return Vec::new();
     }
-    let Ok(statuses) = fln_elab::reducibility::table(environment) else {
+    let effective = if scope.exports_declaration() {
+        scope
+            .local_reducibility
+            .visible_in(environment)
+            .environment(environment)
+    } else {
+        scope.local_reducibility.environment(environment)
+    };
+    let Ok(effective) = effective else {
+        return Vec::new();
+    };
+    let Ok(statuses) = fln_elab::reducibility::table(&effective) else {
         return Vec::new();
     };
     attribute
@@ -38,7 +55,7 @@ pub(crate) fn unmarked_definitions(
         })
         .filter(|name| {
             matches!(environment.find(name), Some(ConstantInfo::Defn(_)))
-                && !statuses.status(name).unfolds_at_instances()
+                && statuses.status(name) == fln_elab::reducibility::Reducibility::Semireducible
         })
         .collect()
 }

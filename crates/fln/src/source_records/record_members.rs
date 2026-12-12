@@ -427,15 +427,46 @@ impl Engine {
             Outcome::Complete(mut batch) => {
                 // Projection hints and reducibility status are different facts.
                 // Non-class data projections are reducible, class fields remain
-                // semireducible, and parent instances are implicitReducible.
+                // semireducible, and direct class parent instances plus promoted
+                // class subobject projections are instanceReducible
+                // (`Lean/Elab/Structure.lean:1568-1579`).
                 // Default helpers remain semireducible despite Abbrev hints
-                // (Lean/Elab/Structure.lean:1363–1386).
+                // (`Lean/Elab/Structure.lean:1363–1386`).
+                let class_subobject_projections: std::collections::HashSet<&Name> =
+                    if record.is_class {
+                        let classes = fln_elab::instances::InstanceRegistry::read(
+                            batch.engine.environment(),
+                        )
+                        .map_err(|error| {
+                            EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+                                fln_elab::NatDefinitionElabError::Inference(
+                                    fln_elab::source::SourceInferenceError::InstanceRegistry(error),
+                                ),
+                            ))
+                        })?;
+                        record
+                            .structure
+                            .fields
+                            .iter()
+                            .filter(|field| {
+                                field
+                                    .subobject
+                                    .as_ref()
+                                    .is_some_and(|parent| classes.is_class(parent))
+                            })
+                            .map(|field| &field.projection)
+                            .collect()
+                    } else {
+                        std::collections::HashSet::new()
+                    };
                 for declaration in &record.declarations {
                     let Declaration::Defn(definition) = declaration else {
                         continue;
                     };
-                    let status = if record.parent_instances.contains(&definition.base.name) {
-                        fln_elab::reducibility::Reducibility::ImplicitReducible
+                    let status = if record.parent_instances.contains(&definition.base.name)
+                        || class_subobject_projections.contains(&definition.base.name)
+                    {
+                        fln_elab::reducibility::Reducibility::InstanceReducible
                     } else if definition.base.name == record.flat_constructor {
                         fln_elab::reducibility::Reducibility::Reducible
                     } else if record.is_class

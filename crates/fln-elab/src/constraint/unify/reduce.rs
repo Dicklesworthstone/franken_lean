@@ -849,6 +849,112 @@ impl Engine<'_> {
         }
     }
 
+    /// At `Instances` transparency, a stuck class field call `Mul.mul α inst a b`
+    /// stays named while an identical field projected from a structure instance
+    /// (`inst.1 a b`) is an `Expr::Proj`. When one side is already a kernel
+    /// projection `(S, i)` and the other side is that exact generated class
+    /// projection function (not `@[irreducible]`), lower the named call to the
+    /// same `Expr::Proj` so the two spellings align without arity peeling.
+    pub(super) fn align_class_projection_with_proj(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<Option<(Expr, Expr)>, UnificationError> {
+        if !self.budget.proj
+            || !self.budget.beta
+            || self.budget.transparency != UnificationTransparency::Instances
+        {
+            return Ok(None);
+        }
+        if let Some((structure, idx)) = self.proj_application_head(left)?
+            && let Some(rewritten) = self.lower_matching_class_proj(right, &structure, idx)?
+        {
+            return Ok(Some((left.clone(), rewritten)));
+        }
+        if let Some((structure, idx)) = self.proj_application_head(right)?
+            && let Some(rewritten) = self.lower_matching_class_proj(left, &structure, idx)?
+        {
+            return Ok(Some((rewritten, right.clone())));
+        }
+        Ok(None)
+    }
+
+    fn proj_application_head(
+        &mut self,
+        mut expr: &Expr,
+    ) -> Result<Option<(Name, u64)>, UnificationError> {
+        loop {
+            self.meter.node()?;
+            match expr.node() {
+                ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } => expr = f,
+                ExprNode::Proj {
+                    struct_name, idx, ..
+                } => return Ok(Some((struct_name.clone(), *idx))),
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    fn lower_matching_class_proj(
+        &mut self,
+        mut expr: &Expr,
+        structure: &Name,
+        idx: u64,
+    ) -> Result<Option<Expr>, UnificationError> {
+        let mut args = Vec::new();
+        let (name, levels) = loop {
+            self.meter.node()?;
+            match expr.node() {
+                ExprNode::App { f, a } => {
+                    args.push(a.clone());
+                    expr = f;
+                }
+                ExprNode::MData { expr: inner, .. } => expr = inner,
+                ExprNode::Const { name, levels } => break (name, levels),
+                _ => return Ok(None),
+            }
+        };
+        let Some(ConstantInfo::Defn(definition)) = self.work.env.find(name) else {
+            return Ok(None);
+        };
+        if definition.base.level_params.len() != levels.len() {
+            return Ok(None);
+        }
+        let Some(projection) =
+            crate::records::projection::class_projection(&self.work.env, definition, || {
+                self.meter.node()
+            })?
+        else {
+            return Ok(None);
+        };
+        if projection.structure != *structure
+            || projection.index != idx
+            || args.len() <= projection.parameters
+            || crate::reducibility::table(&self.work.env)
+                .map_err(UnificationError::Reducibility)?
+                .status(name)
+                == crate::reducibility::Reducibility::Irreducible
+            || !self
+                .projection_registry
+                .read(&self.work.env)
+                .map_err(UnificationError::InstanceRegistry)?
+                .is_class(&projection.structure)
+        {
+            return Ok(None);
+        }
+        args.reverse();
+        let mut projected = Expr::proj(
+            projection.structure,
+            projection.index,
+            args[projection.parameters].clone(),
+        );
+        for extra in &args[projection.parameters + 1..] {
+            self.meter.node()?;
+            projected = Expr::app(projected, extra.clone());
+        }
+        Ok(Some(projected))
+    }
+
     fn iota(
         &mut self,
         rec_head: &Expr,

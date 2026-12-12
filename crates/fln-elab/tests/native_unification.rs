@@ -2208,3 +2208,74 @@ fn a_saturated_lambda_is_instantiated_in_one_substitution() {
     // Measured 2026-10-20: 1364 nodes; one substitution per binder visits 2132.
     assert!(report.visited_nodes < 1700, "{}", report.visited_nodes);
 }
+
+/// At `Instances` transparency, a stuck class projection call `Add.add α inst a b`
+/// aligns directly with the identical kernel projection `inst.1 a b` without peeling
+/// arguments across arity levels, while `@[irreducible]` still blocks alignment.
+#[test]
+fn class_projection_aligns_with_kernel_proj_at_instances_transparency() {
+    let mut txn = class_offset_transaction();
+    let alpha = local(
+        &mut txn,
+        "α",
+        Expr::sort(Level::succ(Level::zero()).unwrap()),
+    );
+    let add_alpha = Expr::app(
+        Expr::const_(name("Add"), vec![Level::zero()]),
+        alpha.clone(),
+    );
+    let inst = local(&mut txn, "inst", add_alpha.clone());
+    let a = local(&mut txn, "a", alpha.clone());
+    let b = local(&mut txn, "b", alpha.clone());
+    let alias_inst = Expr::app(
+        Expr::lam(
+            name("x"),
+            add_alpha,
+            Expr::bvar(0).unwrap(),
+            BinderInfo::Default,
+        ),
+        inst.clone(),
+    );
+    let proj_call = Expr::app(
+        Expr::app(Expr::proj(name("Add"), 0, inst), a.clone()),
+        b.clone(),
+    );
+    let named_call = Expr::app(
+        Expr::app(
+            Expr::app(
+                Expr::app(
+                    Expr::const_(Name::from_components(["Add", "add"]), vec![Level::zero()]),
+                    alpha,
+                ),
+                alias_inst,
+            ),
+            a,
+        ),
+        b,
+    );
+    let mut inst_budget = budget();
+    inst_budget.transparency = UnificationTransparency::Instances;
+    // Register `Add` as a class so `align_class_projection_with_proj` recognizes `Add.add`.
+    txn.env = fln_elab::instances::register_class(&txn.env, &name("Add")).unwrap();
+
+    // Both orientations succeed cleanly at `Instances` transparency.
+    txn.clone()
+        .unify(&proj_call, &named_call, inst_budget)
+        .expect("Proj =?= Add.add must unify at Instances transparency");
+    txn.clone()
+        .unify(&named_call, &proj_call, inst_budget)
+        .expect("Add.add =?= Proj must unify at Instances transparency");
+
+    // Negative control: `@[irreducible]` on `Add.add` must still refuse alignment.
+    let mut irreducible = txn;
+    irreducible.env = fln_elab::reducibility::register(
+        &irreducible.env,
+        &Name::from_components(["Add", "add"]),
+        fln_elab::reducibility::Reducibility::Irreducible,
+    )
+    .unwrap();
+    assert!(matches!(
+        irreducible.unify(&proj_call, &named_call, inst_budget),
+        Err(UnificationError::Deferred(_))
+    ));
+}

@@ -90,7 +90,7 @@ end Alternative
         ));
         assert_eq!(
             statuses.status(&instance.declaration),
-            Reducibility::ImplicitReducible
+            Reducibility::InstanceReducible
         );
     }
     assert!(!base.environment().contains(&n("Alternative.Nested.named")));

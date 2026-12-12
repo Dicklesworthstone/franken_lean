@@ -530,10 +530,10 @@ fn standalone_instance_attributes_preserve_reducibility_until_explicitly_changed
         let result = checked(&engine(), &source);
         assert_eq!(
             fln_elab::reducibility::known_status(result.environment(), &n("dictionary")),
-            Ok(Some(if attribute == "reducible" {
-                fln_elab::reducibility::Reducibility::Reducible
-            } else {
-                fln_elab::reducibility::Reducibility::ImplicitReducible
+            Ok(Some(match attribute {
+                "reducible" => fln_elab::reducibility::Reducibility::Reducible,
+                "instance_reducible" => fln_elab::reducibility::Reducibility::InstanceReducible,
+                _ => fln_elab::reducibility::Reducibility::ImplicitReducible,
             })),
         );
     }

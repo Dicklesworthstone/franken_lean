@@ -29,6 +29,17 @@ impl Engine<'_> {
         locals: &LocalContext,
         pending: &mut VecDeque<Equation>,
     ) -> Result<ProofIrrelevance, UnificationError> {
+        // Fast syntactic check (analogous to Lean's `isProofQuick`): terms whose
+        // type is syntactically a `Sort` or a `Type`-valued inductive (e.g.
+        // structure constructors, class projections, and `Type`-valued instances)
+        // can never inhabit `Prop` by the CIC `imax` law. Skipping `eta_neutral_type`
+        // avoids repeated `eta_specialize`/`substitute`/`whnf` walks on deep
+        // typeclass diamonds.
+        if self.is_definitely_non_prop(left, locals)?
+            || self.is_definitely_non_prop(right, locals)?
+        {
+            return Ok(ProofIrrelevance::NotAProof);
+        }
         // Neutral synthesis is a hint; the final guard still checks BOTH original
         // proofs. In particular, synthesizing an application type does not prove
         // that its arguments are well-typed.
@@ -125,6 +136,132 @@ impl Engine<'_> {
         } else {
             ProofIrrelevance::Unresolved
         })
+    }
+
+    /// O(1) syntactic non-proof filter: returns `true` only when CIC typing
+    /// guarantees `expr` cannot inhabit `Prop` (i.e., its type is `Sort _` or a
+    /// `Π`-chain ending in `Sort _` or an inductive whose sort is `is_never_zero`).
+    fn is_definitely_non_prop(
+        &mut self,
+        expr: &Expr,
+        locals: &LocalContext,
+    ) -> Result<bool, UnificationError> {
+        let mut head = expr;
+        let mut arity = 0usize;
+        loop {
+            self.meter.tick()?;
+            match head.node() {
+                ExprNode::App { f, .. } => {
+                    arity += 1;
+                    head = f;
+                }
+                ExprNode::MData { expr, .. } => head = expr,
+                _ => break,
+            }
+        }
+        let head_type: &Expr = match head.node() {
+            ExprNode::Sort { .. } | ExprNode::ForallE { .. } | ExprNode::Lit { .. } => {
+                return Ok(true);
+            }
+            ExprNode::FVar { id } => {
+                let Some(local) = locals.find(id) else {
+                    return Ok(false);
+                };
+                &local.type_
+            }
+            ExprNode::MVar { id } => {
+                let Some(decl) = self.work.mvars.get_decl(id) else {
+                    return Ok(false);
+                };
+                &decl.type_
+            }
+            ExprNode::Const { name, .. } => {
+                let Some(info) = self.work.env.find(name) else {
+                    return Ok(false);
+                };
+                if matches!(info, ConstantInfo::Induct(_)) {
+                    return Ok(true);
+                }
+                &info.constant_val().type_
+            }
+            ExprNode::Proj {
+                struct_name, idx, ..
+            } => {
+                let Some(ConstantInfo::Induct(family)) = self.work.env.find(struct_name) else {
+                    return Ok(false);
+                };
+                let [ctor_name] = family.ctors.as_slice() else {
+                    return Ok(false);
+                };
+                let Some(ConstantInfo::Ctor(ctor)) = self.work.env.find(ctor_name) else {
+                    return Ok(false);
+                };
+                let target = (ctor.num_params as usize).saturating_add(*idx as usize);
+                let mut cursor = &ctor.base.type_;
+                let mut seen = 0usize;
+                loop {
+                    self.meter.tick()?;
+                    match cursor.node() {
+                        ExprNode::MData { expr, .. } => cursor = expr,
+                        ExprNode::ForallE {
+                            binder_type, body, ..
+                        } => {
+                            if seen == target {
+                                break binder_type;
+                            }
+                            seen += 1;
+                            cursor = body;
+                        }
+                        _ => return Ok(false),
+                    }
+                }
+            }
+            _ => return Ok(false),
+        };
+        let mut cursor = head_type;
+        let mut foralls = 0usize;
+        loop {
+            self.meter.tick()?;
+            match cursor.node() {
+                ExprNode::MData { expr, .. } => cursor = expr,
+                ExprNode::ForallE { body, .. } => {
+                    foralls += 1;
+                    cursor = body;
+                }
+                _ => break,
+            }
+        }
+        if arity > foralls {
+            return Ok(false);
+        }
+        let mut codomain_head = cursor;
+        loop {
+            self.meter.tick()?;
+            match codomain_head.node() {
+                ExprNode::App { f, .. } => codomain_head = f,
+                ExprNode::MData { expr, .. } => codomain_head = expr,
+                _ => break,
+            }
+        }
+        match codomain_head.node() {
+            ExprNode::Sort { .. } => Ok(true),
+            ExprNode::Const { name, .. } => {
+                let Some(ConstantInfo::Induct(induct)) = self.work.env.find(name) else {
+                    return Ok(false);
+                };
+                let mut ind_cursor = &induct.base.type_;
+                loop {
+                    self.meter.tick()?;
+                    match ind_cursor.node() {
+                        ExprNode::MData { expr, .. } => ind_cursor = expr,
+                        ExprNode::ForallE { body, .. } => ind_cursor = body,
+                        ExprNode::Sort { level } => return Ok(level.is_never_zero()),
+                        _ => return Ok(false),
+                    }
+                }
+            }
+            _ => Ok(false),
+        }
     }
 
     /// A metered selection hint, never a typing judgment. A definite Prop result

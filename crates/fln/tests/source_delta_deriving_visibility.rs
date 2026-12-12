@@ -128,7 +128,7 @@ fn delta_dictionary_exposure_follows_the_alias_for_suffix_and_standalone_derivin
                 ReducibilityTable::effective(public)
                     .unwrap()
                     .status(&dictionary_name),
-                Reducibility::ImplicitReducible
+                Reducibility::InstanceReducible
             );
             assert_eq!(
                 InstanceRegistry::read(public)

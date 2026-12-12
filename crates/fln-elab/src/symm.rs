@@ -265,13 +265,10 @@ fn header_whnf(
                                     .is_ok_and(|registry| registry.is_class(&projection.structure))
                             });
                         let reducible = if unfold_instances {
-                            status.map_or(definition.hints != ReducibilityHints::Opaque, |status| {
-                                matches!(
-                                    status,
-                                    crate::reducibility::Reducibility::Reducible
-                                        | crate::reducibility::Reducibility::ImplicitReducible
-                                )
-                            })
+                            status.map_or(
+                                definition.hints != ReducibilityHints::Opaque,
+                                crate::reducibility::Reducibility::unfolds_at_instances,
+                            )
                         } else {
                             status.map_or(
                                 definition.hints == ReducibilityHints::Abbrev || is_class_proj,

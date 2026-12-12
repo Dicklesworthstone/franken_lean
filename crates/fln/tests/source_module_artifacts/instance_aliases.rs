@@ -227,7 +227,7 @@ fn path_changing_instance_reregistration_is_an_atomic_capability_refusal() {
         ),
         (
             "before",
-            fln_elab::reducibility::Reducibility::ImplicitReducible,
+            fln_elab::reducibility::Reducibility::InstanceReducible,
         ),
     ] {
         assert_eq!(

@@ -471,13 +471,7 @@ impl Preparation<'_> {
             fln_elab::reducibility::table(self.environment)
                 .map_err(|_| unsupported("matcher reducibility"))?
                 .get(callee)
-                .is_some_and(|status| {
-                    matches!(
-                        status,
-                        fln_elab::reducibility::Reducibility::Reducible
-                            | fln_elab::reducibility::Reducibility::ImplicitReducible
-                    )
-                })
+                .is_some_and(fln_elab::reducibility::Reducibility::unfolds_at_instances)
         };
         if !eligible {
             return Ok(None);

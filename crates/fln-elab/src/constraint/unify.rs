@@ -1589,6 +1589,10 @@ impl Engine<'_> {
             pending.push_front((left, right, locals.clone()));
             return Ok(());
         }
+        if let Some((left, right)) = self.align_class_projection_with_proj(&left, &right)? {
+            pending.push_front((left, right, locals.clone()));
+            return Ok(());
+        }
         if self.record_eta(&left, &right, locals, pending)? {
             return Ok(());
         }
@@ -1979,7 +1983,19 @@ impl Engine<'_> {
         // Revisit assignment-derived typing at most once per generation. A
         // missing Pi/sort at assignment time may become known through a later
         // equation. Rechecking is worklist production, never kernel admission.
-        let mut typing_generation = None;
+        // Nested congruence subtrials start at their own assignment watermark
+        // so they cannot re-emit an enclosing assignment's typing equation and
+        // recurse back into the same congruence split.
+        let assigned_start = if self.congruence_depth > 0 {
+            self.assigned.len()
+        } else {
+            0
+        };
+        let mut typing_generation = if self.congruence_depth > 0 && typings.is_empty() {
+            Some(self.generation())
+        } else {
+            None
+        };
         let mut delayed_generation = None;
         let mut delayed_reason = None;
         loop {
@@ -2022,7 +2038,7 @@ impl Engine<'_> {
             }
             if typing_generation != Some(current_generation) {
                 typing_generation = Some(current_generation);
-                let mut typing = self.retry_assignment_types()?;
+                let mut typing = self.retry_assignment_types_from(assigned_start)?;
                 for obligation in typings {
                     self.meter.node()?;
                     if let Some(equation) = self.value_type_equation(

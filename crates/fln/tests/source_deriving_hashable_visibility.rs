@@ -180,7 +180,7 @@ fn hash_helpers_stay_hidden_while_dictionaries_remain_exposed_for_both_deriving_
                     ReducibilityTable::effective(public)
                         .unwrap()
                         .status(&dictionary_name),
-                    Reducibility::ImplicitReducible
+                    Reducibility::InstanceReducible
                 );
                 assert_eq!(
                     InstanceRegistry::read(public)

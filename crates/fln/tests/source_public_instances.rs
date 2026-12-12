@@ -147,7 +147,7 @@ fn named_and_anonymous_parameterized_public_instances_export_reducible_dictionar
         for candidate in candidates {
             assert_eq!(
                 reducibility.status(&candidate.declaration),
-                Reducibility::ImplicitReducible,
+                Reducibility::InstanceReducible,
                 "{:?}",
                 candidate.declaration
             );
@@ -176,7 +176,7 @@ fn public_instances_with_universes_and_proof_fields_are_data_instances() {
             ReducibilityTable::effective(env)
                 .unwrap()
                 .status(&n("evidence")),
-            Reducibility::ImplicitReducible
+            Reducibility::InstanceReducible
         );
     }
 }

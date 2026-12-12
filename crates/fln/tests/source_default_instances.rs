@@ -250,7 +250,7 @@ fn ordinary_search_precedes_defaults_and_anonymous_instance_attributes_keep_admi
     assert_eq!(
         fln_elab::reducibility::known_status(anonymous.environment(), &normal.declaration),
         Ok(Some(
-            fln_elab::reducibility::Reducibility::ImplicitReducible
+            fln_elab::reducibility::Reducibility::InstanceReducible
         ))
     );
 }

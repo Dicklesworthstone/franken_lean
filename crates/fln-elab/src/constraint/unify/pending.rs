@@ -415,7 +415,11 @@ impl Engine<'_> {
             // A retained equation can still name a local let whose value
             // contains its reduction blocker. Honor permitted zeta reduction
             // before relying on that expression's syntactic metavariable flag.
-            if !current.has_expr_mvar() && (!self.budget.zeta_delta || !current.has_fvar()) {
+            if !current.has_expr_mvar()
+                && (!self.budget.zeta_delta
+                    || !current.has_fvar()
+                    || !locals.decls().iter().any(|local| local.value.is_some()))
+            {
                 return Ok(None);
             }
             current = self.whnf(&current, locals)?;
