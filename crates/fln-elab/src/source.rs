@@ -9467,7 +9467,7 @@ fn definition_elaboration(
         if let Some(captured) =
             context.capture_equation_info(&definition, body, partial_captures.len())?
         {
-            context.equation_info = Some(captured.record);
+            context.equation_info = captured.record;
             // A definition with lifted local functions keeps its value: the lifting reads it.
             if let Some(built) = captured.matcher
                 && context.local_function_lifting.roots().next().is_none()

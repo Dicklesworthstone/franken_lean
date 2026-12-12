@@ -41,12 +41,21 @@ pub(in crate::source) struct Arm {
     pub rhs: Expr,
 }
 
+/// One discriminant of a recorded root `match`, over the definition's opened parameters.
+pub(in crate::source) struct Discriminant {
+    pub value: Expr,
+    pub type_: Expr,
+    /// When the discriminant is directly `parameters[pos]` (distinct from earlier
+    /// discriminants), its parameter position so alternatives and the motive substitute it.
+    pub parameter: Option<usize>,
+}
+
 /// A recorded root `match` of a definition, over its opened parameters.
 pub(in crate::source) struct Site<'a> {
     pub definition: &'a DefinitionVal,
     pub parameters: &'a [FVarId],
-    /// The parameter each discriminant is, by position.
-    pub discriminants: &'a [usize],
+    /// Each discriminant expression, type, and optional distinct parameter position.
+    pub discriminants: &'a [Discriminant],
     /// The motive's binder names.
     pub motive_names: &'a [Name],
     /// The match's type, over the parameters.
@@ -227,10 +236,14 @@ impl Context {
                 return Ok(None);
             }
         }
-        let discriminants: Vec<FVarId> = site
+        let param_discriminants: Vec<FVarId> = site
             .discriminants
             .iter()
-            .map(|&position| site.parameters[position].clone())
+            .filter_map(|discr| {
+                discr
+                    .parameter
+                    .map(|position| site.parameters[position].clone())
+            })
             .collect();
         let local = |cx: &Context, id: &FVarId| {
             cx.txn
@@ -240,9 +253,12 @@ impl Context {
                 .ok_or_else(|| failure(SourceInferenceError::Scope))
         };
         let mut discriminant_types = Vec::new();
-        for id in &discriminants {
-            let type_ = self.instantiate(&local(self, id)?.type_)?;
-            if discriminants.iter().any(|other| mentions(&type_, other)) {
+        for discr in site.discriminants {
+            let type_ = self.instantiate(&discr.type_)?;
+            if param_discriminants
+                .iter()
+                .any(|other| mentions(&type_, other))
+            {
                 return Ok(None);
             }
             discriminant_types.push(type_);
@@ -261,7 +277,7 @@ impl Context {
                 if closure.contains(id) || !roots.iter().any(|root| mentions(root, id)) {
                     continue;
                 }
-                if discriminants.contains(id) {
+                if param_discriminants.contains(id) {
                     return Ok(None);
                 }
                 roots.push(local(self, id)?.type_);
@@ -308,7 +324,7 @@ impl Context {
                 };
                 patterns.push(pattern);
             }
-            if patterns.len() != discriminants.len() {
+            if patterns.len() != site.discriminants.len() {
                 return Ok(None);
             }
             rows.push(Row {
@@ -466,7 +482,7 @@ impl Context {
         let info = journal::Row {
             matcher: matcher_name.clone(),
             num_params: closure.len(),
-            num_discrs: discriminants.len(),
+            num_discrs: site.discriminants.len(),
             alt_fields: site.arms.iter().map(|arm| arm.fields.len()).collect(),
             u_elim_pos,
             key,
@@ -488,27 +504,34 @@ impl Context {
             application = Expr::app(application, Expr::fvar(id.clone()));
         }
         let mut motive_value = site.result.clone();
-        for (id, binder) in discriminants.iter().zip(site.motive_names).rev() {
-            let type_ = local(self, id)?.type_;
-            motive_value = Expr::lam(
-                binder.clone(),
-                type_,
-                motive_value
-                    .abstract_fvar(id, 0)
+        for ((discr, type_), binder) in site
+            .discriminants
+            .iter()
+            .zip(&discriminant_types)
+            .zip(site.motive_names)
+            .rev()
+        {
+            let body = match discr.parameter {
+                Some(position) => motive_value
+                    .abstract_fvar(&site.parameters[position], 0)
                     .map_err(|_| failure(SourceInferenceError::Scope))?,
-                BinderInfo::Default,
-            );
+                None => motive_value,
+            };
+            motive_value = Expr::lam(binder.clone(), type_.clone(), body, BinderInfo::Default);
         }
         application = Expr::app(application, motive_value);
-        for id in &discriminants {
-            application = Expr::app(application, Expr::fvar(id.clone()));
+        for discr in site.discriminants {
+            application = Expr::app(application, discr.value.clone());
         }
         for arm in site.arms {
-            // In an alternative a discriminant is its pattern, as the pin's `match`
-            // generalizes a discriminant that is a local.
+            // In an alternative a local parameter discriminant is its pattern, as the pin's
+            // `match` generalizes a discriminant that is a local; computed discriminants stay
+            // untouched in branch bodies (`tests/elab/splitIssue.lean`).
             let mut rhs = self.instantiate(&arm.rhs)?;
-            for (id, pattern) in discriminants.iter().zip(&arm.patterns) {
-                rhs = replace(&rhs, id, pattern)?;
+            for (discr, pattern) in site.discriminants.iter().zip(&arm.patterns) {
+                if let Some(position) = discr.parameter {
+                    rhs = replace(&rhs, &site.parameters[position], pattern)?;
+                }
             }
             let alternative = if arm.fields.is_empty() {
                 Expr::lam(

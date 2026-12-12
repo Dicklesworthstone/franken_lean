@@ -31,6 +31,7 @@ use crate::lctx::LocalContext;
 use fln_core::expr::BinderInfo;
 use fln_env::constants::ConstantInfo;
 use std::collections::{HashMap, HashSet};
+mod matcher;
 mod matches;
 
 /// Reductions in one case: each eliminates one decided dictionary or `Bool`.
@@ -123,6 +124,7 @@ struct ConditionalPlan {
 enum Plan {
     Conditional(ConditionalPlan),
     Match(matches::MatchPlan),
+    DeclaredMatcher(matcher::DeclaredMatcherPlan),
 }
 
 fn name(components: &[&str]) -> Name {
@@ -400,6 +402,12 @@ fn is_match(env: &fln_env::environment::Environment, expr: &Expr) -> bool {
         .strip_prefix("match_")
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     {
+        if let Ok(Some(row)) = crate::source::matcher::journal::find(env, head) {
+            return args.len() >= row.arity()
+                && args[row.num_params + 1..row.prefix()]
+                    .iter()
+                    .all(|discr| !discr.has_loose_bvars());
+        }
         return true;
     }
     let major = match env.find(head) {
@@ -634,9 +642,15 @@ impl Context {
         let selected = match self.split_find(&subject_type)? {
             None => return Ok(None),
             Some(Candidate::Match(selected)) => {
-                return self
-                    .split_match_plan(goal, subject, &selected)
-                    .map(|plan| Some(Plan::Match(plan)));
+                if matches::has_annotation(&self.txn.env, &selected) {
+                    return self
+                        .split_match_plan(goal, subject, &selected)
+                        .map(|plan| Some(Plan::Match(plan)));
+                }
+                if let Some(plan) = self.split_declared_matcher_plan(goal, subject, &selected)? {
+                    return Ok(Some(Plan::DeclaredMatcher(plan)));
+                }
+                return Err(error(TacticError::SplitMatchUnsupported));
             }
             Some(Candidate::Conditional(selected)) => selected,
         };
@@ -758,7 +772,10 @@ impl Context {
                     return Ok(Some(Candidate::Conditional(found.clone())));
                 }
             } else if matches::has_annotation(&self.txn.env, &expr)
-                || is_match(&self.txn.env, &expr)
+                || match self.is_declared_matcher_candidate(&expr)? {
+                    Some(candidate) => candidate,
+                    None => is_match(&self.txn.env, &expr),
+                }
             {
                 return Ok(Some(Candidate::Match(expr)));
             }
@@ -1469,6 +1486,9 @@ impl Context {
         match plan {
             Plan::Conditional(plan) => self.split_apply_conditional(proof, goal, subject, plan),
             Plan::Match(plan) => self.split_apply_match(proof, goal, subject, plan),
+            Plan::DeclaredMatcher(plan) => {
+                self.split_apply_declared_matcher(proof, goal, subject, plan)
+            }
         }
     }
 

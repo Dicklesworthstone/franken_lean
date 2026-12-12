@@ -25,7 +25,7 @@ use fln_env::constants::{ConstantInfo, ConstantVal, DefinitionVal, TheoremVal};
 pub(in crate::source) mod capture;
 pub mod journal;
 pub(in crate::source) mod macro_replay;
-mod matched;
+pub(in crate::source) mod matched;
 
 /// Which equation-like name was asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

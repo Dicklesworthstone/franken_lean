@@ -1,0 +1,1751 @@
+//! Splitting declared `f.match_<n>` matcher applications (`Lean/Meta/Tactic/Split.lean`).
+//!
+//! A matcher declared by `source::matcher` carries its exact shape in
+//! `FrankenLean.matcherInfo.v1` and its checked `casesOn` case tree in its own value.
+//! Splitting a goal or hypothesis on such an application:
+//! 1. generalizes any computed or repeated discriminant inside matching occurrences (retaining
+//!    checked `heq` equations) and reverts locals depending on the discriminants;
+//! 2. opens each alternative's patterns from the matcher's type and builds overlap hypotheses
+//!    via `Match.simpH?` (`equation_theorems::matched::simp_hypothesis`);
+//! 3. reduces each branch's target definitionally (`reduceMatcher?`) and, when an overlapping
+//!    alternative carries exclusion hypotheses, propositionally via
+//!    `equation_theorems::matched::prove_match_equation` + `Eq.rec`;
+//! 4. synthesizes a kernel-checked proof closing the original goal by walking the matcher's
+//!    own `casesOn` tree and discharging every leaf's overlap hypotheses with checked
+//!    constructor-disjointness / injection proofs (`tactics::constructors`).
+use super::*;
+use crate::source::matcher::journal::{self, Row};
+use fln_env::constants::DefinitionVal;
+
+const MAX_REFUTE_DEPTH: usize = 32;
+
+pub(super) struct DeclaredMatcherPlan {
+    matcher: DefinitionVal,
+    row: Row,
+    levels: Vec<Level>,
+    params: Vec<Expr>,
+    /// `matcher params motive`, used to locate matching applications when generalizing a
+    /// computed or repeated discriminant.
+    prefix: Expr,
+    discriminants: Vec<Typed>,
+    motive_names: Vec<Name>,
+    alt_binder_names: Vec<Vec<Name>>,
+}
+
+struct DiscrVar {
+    local: LocalDecl,
+    from_local: bool,
+}
+
+struct OpenedAlt {
+    fields: Vec<LocalDecl>,
+    patterns: Vec<Expr>,
+    overlap_props: Vec<Expr>,
+}
+
+fn unsupported() -> NatDefinitionElabError {
+    error(TacticError::SplitMatchUnsupported)
+}
+
+fn replace_fvar(expr: &Expr, id: &FVarId, value: &Expr) -> Result<Expr, NatDefinitionElabError> {
+    expr.abstract_fvar(id, 0)
+        .map_err(|_| unsupported())?
+        .subst_loose(0, std::slice::from_ref(value))
+        .map_err(|_| unsupported())
+}
+
+fn beta_alt(
+    alternative: &Expr,
+    fields: &[Expr],
+    field_count: usize,
+) -> Result<Expr, NatDefinitionElabError> {
+    let args: Vec<Expr> = if field_count == 0 {
+        vec![constant("Unit.unit", Vec::new())]
+    } else {
+        fields.to_vec()
+    };
+    let mut result = alternative.clone();
+    for arg in args {
+        result = match result.node() {
+            ExprNode::Lam { body, .. } => body
+                .subst_loose(0, std::slice::from_ref(&arg))
+                .map_err(|_| unsupported())?,
+            _ => Expr::app(result, arg),
+        };
+    }
+    Ok(result)
+}
+
+/// Extract the leading `count` lambda binder names from `expr`, falling back to `fallback`.
+fn alt_lambda_names(expr: &Expr, fallback: &[Name], count: usize) -> Vec<Name> {
+    let mut names = Vec::with_capacity(count);
+    let mut cursor = expr;
+    while names.len() < count {
+        if let ExprNode::Lam {
+            binder_name, body, ..
+        } = cursor.node()
+        {
+            names.push(binder_name.clone());
+            cursor = body;
+        } else {
+            break;
+        }
+    }
+    for name in fallback.iter().skip(names.len()) {
+        if names.len() >= count {
+            break;
+        }
+        names.push(name.clone());
+    }
+    names
+}
+
+impl Context {
+    pub(super) fn is_declared_matcher_candidate(
+        &self,
+        expr: &Expr,
+    ) -> Result<Option<bool>, NatDefinitionElabError> {
+        let (head, args) = spine(expr);
+        let ExprNode::Const { name, .. } = head.node() else {
+            return Ok(None);
+        };
+        if !journal::matcher_shaped(name) {
+            return Ok(None);
+        }
+        let Some(row) = journal::find(&self.txn.env, name)? else {
+            return Ok(None);
+        };
+        if args.len() < row.arity() {
+            return Ok(Some(false));
+        }
+        let closed_discrs = args[row.num_params + 1..row.prefix()]
+            .iter()
+            .all(|discr| !discr.has_loose_bvars());
+        Ok(Some(closed_discrs))
+    }
+
+    pub(super) fn split_declared_matcher_plan(
+        &mut self,
+        goal: &ProofGoal,
+        subject: &Subject,
+        selected: &Expr,
+    ) -> Result<Option<DeclaredMatcherPlan>, NatDefinitionElabError> {
+        let (head, arguments) = spine(selected);
+        let ExprNode::Const { name, levels } = head.node() else {
+            return Ok(None);
+        };
+        let Some(row) = journal::find(&self.txn.env, name)? else {
+            return Ok(None);
+        };
+        let Some(ConstantInfo::Defn(matcher)) = self.txn.env.find(name).cloned() else {
+            return Ok(None);
+        };
+        if matcher.safety != DefinitionSafety::Safe
+            || levels.len() != matcher.base.level_params.len()
+            || arguments.len() < row.arity()
+            || row.num_discrs == 0
+            || row.alt_fields.is_empty()
+        {
+            return Ok(None);
+        }
+        for required in [
+            &["Eq"][..],
+            &["Eq", "refl"],
+            &["Eq", "rec"],
+            &["False"],
+            &["False", "elim"],
+            &["Unit", "unit"],
+        ] {
+            if !self.txn.env.contains(&super::name(required)) {
+                return Ok(None);
+            }
+        }
+        let goal_level = self.split_sort_level(&goal.target)?;
+        if row.u_elim_pos.is_none() && !goal_level.is_always_zero() {
+            return Ok(None);
+        }
+        let params = arguments[..row.num_params].to_vec();
+        let prefix = arguments[..row.num_params + 1]
+            .iter()
+            .cloned()
+            .fold(head.clone(), Expr::app);
+        let mut discriminants = Vec::with_capacity(row.num_discrs);
+        let mut seen_fvars = HashSet::new();
+        let mut has_computed = false;
+        for r in 0..row.num_discrs {
+            self.tick()?;
+            let discr = self.instantiate(&arguments[row.num_params + 1 + r])?;
+            if discr.has_loose_bvars() {
+                return Ok(None);
+            }
+            match discr.node() {
+                ExprNode::FVar { id } => {
+                    if goal.lctx.find(id).is_none_or(|local| local.value.is_some()) {
+                        return Ok(None);
+                    }
+                    if !seen_fvars.insert(id.clone()) {
+                        has_computed = true;
+                    }
+                }
+                _ => has_computed = true,
+            }
+            let Some(type_) = self.known_type(&discr)? else {
+                return Ok(None);
+            };
+            discriminants.push(Typed {
+                value: discr,
+                type_,
+            });
+        }
+        if let Subject::Hypothesis(local) = subject {
+            if local.value.is_some() {
+                return Ok(None);
+            }
+            if has_computed {
+                if self.elimination_reads(&goal.target)?.contains(&local.id) {
+                    return Ok(None);
+                }
+                for other in goal.lctx.decls() {
+                    if other.id == local.id {
+                        continue;
+                    }
+                    if self.elimination_reads(&other.type_)?.contains(&local.id)
+                        || other
+                            .value
+                            .as_ref()
+                            .map(|value| self.elimination_reads(value))
+                            .transpose()?
+                            .is_some_and(|reads| reads.contains(&local.id))
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        // Extract motive discriminant binder names and fallback alternative binder names from
+        // the matcher's type.
+        let mut type_ =
+            self.instantiate_params(&matcher.base.type_, &matcher.base.level_params, levels)?;
+        for arg in &arguments[..row.num_params + 1] {
+            let ExprNode::ForallE { body, .. } = type_.node() else {
+                return Ok(None);
+            };
+            type_ = self.substitute(body, arg)?;
+        }
+        let mut motive_names = Vec::with_capacity(row.num_discrs);
+        for discr in discriminants.iter().take(row.num_discrs) {
+            let ExprNode::ForallE {
+                binder_name, body, ..
+            } = type_.node()
+            else {
+                return Ok(None);
+            };
+            let binder_name = binder_name.clone();
+            let body = body.clone();
+            motive_names.push(if binder_name.is_anonymous() {
+                super::name(&["x"])
+            } else {
+                binder_name
+            });
+            type_ = self.substitute(&body, &discr.value)?;
+        }
+        let mut alt_binder_names = Vec::with_capacity(row.alt_fields.len());
+        let alt_offset = row.prefix();
+        for (index, &field_count) in row.alt_fields.iter().enumerate() {
+            let (mut alt_type, body) = match type_.node() {
+                ExprNode::ForallE {
+                    binder_type, body, ..
+                } => (binder_type.clone(), body.clone()),
+                _ => return Ok(None),
+            };
+            type_ = self.substitute(&body, &arguments[alt_offset + index])?;
+            let mut fallback = Vec::with_capacity(field_count);
+            for _ in 0..field_count {
+                let ExprNode::ForallE {
+                    binder_name,
+                    body: inner,
+                    ..
+                } = alt_type.node()
+                else {
+                    return Ok(None);
+                };
+                fallback.push(if binder_name.is_anonymous() {
+                    super::name(&["x"])
+                } else {
+                    binder_name.clone()
+                });
+                alt_type = inner.clone();
+            }
+            alt_binder_names.push(alt_lambda_names(
+                &arguments[alt_offset + index],
+                &fallback,
+                field_count,
+            ));
+        }
+        Ok(Some(DeclaredMatcherPlan {
+            matcher,
+            row,
+            levels: levels.clone(),
+            params,
+            prefix,
+            discriminants,
+            motive_names,
+            alt_binder_names,
+        }))
+    }
+
+    pub(super) fn split_apply_declared_matcher(
+        &mut self,
+        proof: &mut ProofState<'_>,
+        goal: ProofGoal,
+        subject: &Subject,
+        plan: DeclaredMatcherPlan,
+    ) -> Result<(), NatDefinitionElabError> {
+        let parent = self
+            .goal_tags
+            .get(&goal.id)
+            .cloned()
+            .unwrap_or_else(Name::anonymous);
+        // Step A: revert the selected hypothesis and its dependent cone.
+        let (mut goal, reverted_subject) = match subject {
+            Subject::Target => (goal, Vec::new()),
+            Subject::Hypothesis(local) => {
+                self.reverted_proof_goal(proof, goal, HashSet::from([local.id.clone()]))?
+            }
+        };
+        // Step B: turn every discriminant into a distinct local FVar in `goal.lctx`, generalizing
+        // computed or repeated discriminants only in matching applications of `plan.prefix`.
+        let mut vars = Vec::with_capacity(plan.row.num_discrs);
+        let mut used_fvars = HashSet::new();
+        let mut generated_heq_ids = HashSet::new();
+        for r in 0..plan.row.num_discrs {
+            self.tick()?;
+            let discr = &plan.discriminants[r];
+            let reused_local = match discr.value.node() {
+                ExprNode::FVar { id } if used_fvars.insert(id.clone()) => {
+                    goal.lctx.find(id).cloned()
+                }
+                _ => None,
+            };
+            if let Some(local) = reused_local {
+                vars.push(DiscrVar {
+                    local,
+                    from_local: true,
+                });
+            } else {
+                let discr_name = self.fresh_inaccessible(&plan.motive_names[r])?;
+                let eq_name = self.fresh_inaccessible(&super::name(&["heq"]))?;
+                let pos = plan.row.num_params + 1 + r;
+                let (next_goal, id) = self.generalized_proof_goal_with(
+                    proof,
+                    goal,
+                    discr_name,
+                    Some(eq_name),
+                    discr.clone(),
+                    |context, target, expression, marker| {
+                        context.split_generalize_declared_matcher(
+                            target, &plan, pos, expression, marker,
+                        )
+                    },
+                )?;
+                goal = next_goal;
+                goal.lctx = self.txn.lctx.clone();
+                let local = goal.lctx.find(&id).cloned().ok_or_else(unsupported)?;
+                if let Some(last) = goal.lctx.decls().last()
+                    && last.id != id
+                {
+                    generated_heq_ids.insert(last.id.clone());
+                }
+                used_fvars.insert(id);
+                vars.push(DiscrVar {
+                    local,
+                    from_local: false,
+                });
+            }
+        }
+        // Step C: revert every local depending on any discriminant FVar (including `heq` equations
+        // from computed discriminants), keeping the discriminant FVars themselves in `goal.lctx`.
+        self.txn.lctx = goal.lctx.clone();
+        let var_ids: HashSet<FVarId> = vars.iter().map(|v| v.local.id.clone()).collect();
+        let mut direct_deps = HashSet::new();
+        for local in goal.lctx.decls() {
+            self.tick()?;
+            if var_ids.contains(&local.id) {
+                continue;
+            }
+            let mut reads = self.elimination_reads(&local.type_)?;
+            if let Some(value) = &local.value {
+                reads.extend(self.elimination_reads(value)?);
+            }
+            if !reads.is_disjoint(&var_ids) {
+                direct_deps.insert(local.id.clone());
+            }
+        }
+        let (goal, reverted_deps) = if direct_deps.is_empty() {
+            (goal, Vec::new())
+        } else {
+            self.reverted_proof_goal(proof, goal, direct_deps)?
+        };
+        // Step D: build the goal motive and splitter universe levels.
+        self.txn.lctx = goal.lctx.clone();
+        let goal_target = self.instantiate(&goal.target)?;
+        let goal_level = self.split_sort_level(&goal_target)?;
+        let mut splitter_levels = plan.levels.clone();
+        if let Some(pos) = plan.row.u_elim_pos {
+            splitter_levels[pos] = goal_level.clone();
+        }
+        let mut motive = goal_target.clone();
+        for r in (0..plan.row.num_discrs).rev() {
+            motive = Expr::lam(
+                plan.motive_names[r].clone(),
+                vars[r].local.type_.clone(),
+                motive
+                    .abstract_fvar(&vars[r].local.id, 0)
+                    .map_err(|_| unsupported())?,
+                BinderInfo::Default,
+            );
+        }
+        // Step E: open every alternative's fields, patterns, and overlap hypotheses from the
+        // matcher's type.
+        let level_params = self.level_params.clone();
+        let opened =
+            self.open_declared_matcher_alternatives(&plan, &splitter_levels, &vars, &level_params)?;
+        // Step F: create each branch goal, reduce it (defeq + propositional when overlapping),
+        // close its branch term, and reintroduce reverted locals.
+        let mut branch_terms = Vec::with_capacity(opened.len());
+        let mut branches = Vec::with_capacity(opened.len());
+        for (alt_index, alt) in opened.iter().enumerate() {
+            self.tick()?;
+            let mut branch_lctx = LocalContext::new();
+            // Determine whether each field is directly a local discriminant's bare variable pattern.
+            // When it is, keep the field in the local discriminant's original slot (with the user's
+            // name) and defer the inaccessible copy of the discriminant until after `goal.lctx`,
+            // matching Lean's `generalizeTargetsEq` + `Cases.unifyEqs?` local ordering.
+            let mut var_to_field: HashMap<FVarId, LocalDecl> = HashMap::new();
+            let mut placed_fields: HashSet<FVarId> = HashSet::new();
+            for (r, var) in vars.iter().enumerate() {
+                if var.from_local
+                    && let ExprNode::FVar { id } = alt.patterns[r].node()
+                    && let Some(field) = alt.fields.iter().find(|f| &f.id == id)
+                {
+                    var_to_field
+                        .entry(var.local.id.clone())
+                        .or_insert_with(|| field.clone());
+                }
+            }
+            let mut deferred_vars: Vec<LocalDecl> = Vec::new();
+            for local in goal.lctx.decls() {
+                if let Some(pos) = vars.iter().position(|v| v.local.id == local.id)
+                    && vars[pos].from_local
+                {
+                    let mut renamed = local.clone();
+                    renamed.user_name = self.fresh_inaccessible(&plan.motive_names[pos])?;
+                    if let Some(field) = var_to_field.get(&local.id)
+                        && !placed_fields.contains(&field.id)
+                        && self
+                            .elimination_reads(&field.type_)?
+                            .iter()
+                            .all(|dep| branch_lctx.find(dep).is_some())
+                    {
+                        branch_lctx.add_param(
+                            field.id.clone(),
+                            local.user_name.clone(),
+                            field.type_.clone(),
+                            BinderInfo::Default,
+                        );
+                        placed_fields.insert(field.id.clone());
+                        deferred_vars.push(renamed);
+                        continue;
+                    }
+                    eliminate::add_local(&mut branch_lctx, &renamed);
+                    continue;
+                }
+                eliminate::add_local(&mut branch_lctx, local);
+            }
+            for deferred in deferred_vars {
+                eliminate::add_local(&mut branch_lctx, &deferred);
+            }
+            for field in &alt.fields {
+                if placed_fields.contains(&field.id) {
+                    continue;
+                }
+                let user_name = if let Some(var) = vars.iter().find(|v| {
+                    var_to_field
+                        .get(&v.local.id)
+                        .is_some_and(|f| f.id == field.id)
+                }) {
+                    var.local.user_name.clone()
+                } else {
+                    self.fresh_inaccessible(&field.user_name)?
+                };
+                branch_lctx.add_param(
+                    field.id.clone(),
+                    user_name,
+                    field.type_.clone(),
+                    BinderInfo::Default,
+                );
+            }
+            let mut introduced: Vec<LocalDecl> =
+                Vec::with_capacity(alt.fields.len() + alt.overlap_props.len());
+            for field in &alt.fields {
+                if let Some(decl) = branch_lctx.find(&field.id).cloned() {
+                    introduced.push(decl);
+                } else {
+                    return Err(unsupported());
+                }
+            }
+            let mut overlap_ids = Vec::with_capacity(alt.overlap_props.len());
+            for prop in &alt.overlap_props {
+                let id = FVarId(self.fresh_name()?);
+                let user_name = self.fresh_inaccessible(&super::name(&["x"]))?;
+                branch_lctx.add_param(id.clone(), user_name, prop.clone(), BinderInfo::Default);
+                let decl = branch_lctx.find(&id).cloned().ok_or_else(unsupported)?;
+                introduced.push(decl);
+                overlap_ids.push(id);
+            }
+            self.txn.lctx = branch_lctx.clone();
+            let mut raw_target = goal_target.clone();
+            for (var, pattern) in vars.iter().zip(&alt.patterns) {
+                raw_target = replace_fvar(&raw_target, &var.local.id, pattern)?;
+            }
+            let (reduced_target, transports) = self.split_reduce_declared_matcher_branch(
+                &raw_target,
+                &plan,
+                alt_index,
+                &alt.fields,
+                &alt.patterns,
+                &overlap_ids,
+                &level_params,
+            )?;
+            let (branch_term, branch) = self.build_declared_matcher_branch(
+                &goal.lctx,
+                branch_lctx,
+                &alt.fields,
+                &introduced,
+                &raw_target,
+                &reduced_target,
+                transports,
+                &reverted_deps,
+                &reverted_subject,
+                &generated_heq_ids,
+            )?;
+            branch_terms.push(branch_term);
+            branches.push(branch);
+        }
+        // Step G: walk the matcher's own `casesOn` value to synthesize the checked proof closing
+        // `goal`.
+        self.txn.lctx = goal.lctx.clone();
+        let proof_term = self.synthesize_declared_matcher_proof(
+            &plan,
+            &splitter_levels,
+            &motive,
+            &vars,
+            &opened,
+            &branch_terms,
+        )?;
+        // Step H: commit the closure and subgoals in written alternative order.
+        proof.work.push(Work::Close(goal, proof_term));
+        for (index, branch) in branches.into_iter().enumerate().rev() {
+            self.goal_tags.insert(
+                branch.id.clone(),
+                super::super::super::trace::append_tag(
+                    &parent,
+                    &Name::str(Name::anonymous(), format!("h_{}", index + 1)),
+                ),
+            );
+            proof.work.push(Work::Goal(branch));
+        }
+        Ok(())
+    }
+
+    /// Build a branch goal and its closed proof term, unifying any generated `heq : e = field`
+    /// or trivial `heq : t = t` equations (as `Cases.unifyEqs?` does at the pin) with `@Eq.rec`
+    /// so computed wildcard branches and repeated-discriminant branches drop redundant locals.
+    #[allow(clippy::too_many_arguments)]
+    fn build_declared_matcher_branch(
+        &mut self,
+        base_lctx: &LocalContext,
+        branch_lctx: LocalContext,
+        alt_fields: &[LocalDecl],
+        introduced: &[LocalDecl],
+        raw_target: &Expr,
+        reduced_target: &Expr,
+        transports: Vec<PropTransport>,
+        reverted_deps: &[LocalDecl],
+        reverted_subject: &[LocalDecl],
+        generated_heq_ids: &HashSet<FVarId>,
+    ) -> Result<(Expr, ProofGoal), NatDefinitionElabError> {
+        let field_count = alt_fields.len();
+        let field_decls = &introduced[..field_count];
+        let overlap_decls = &introduced[field_count..];
+        let mut raw_proof_and_branch: Option<(Expr, ProofGoal)> = None;
+
+        if !generated_heq_ids.is_empty() && !reverted_deps.is_empty() {
+            // Open the leading `reverted_deps.len()` binders of `reduced_target` in `branch_lctx`.
+            self.txn.lctx = branch_lctx.clone();
+            let mut cursor = reduced_target.clone();
+            let mut opened_deps: Vec<(LocalDecl, bool)> = Vec::with_capacity(reverted_deps.len());
+            let mut opened_ok = true;
+            for dep in reverted_deps {
+                let (binder_name, binder_type, body, binder_info) = match cursor.node() {
+                    ExprNode::ForallE {
+                        binder_name,
+                        binder_type,
+                        body,
+                        binder_info,
+                    } => (
+                        binder_name.clone(),
+                        binder_type.clone(),
+                        body.clone(),
+                        *binder_info,
+                    ),
+                    _ => {
+                        opened_ok = false;
+                        break;
+                    }
+                };
+                let id = FVarId(self.fresh_name()?);
+                self.txn
+                    .lctx
+                    .add_param(id.clone(), binder_name, binder_type, binder_info);
+                let decl = self.txn.lctx.find(&id).cloned().ok_or_else(unsupported)?;
+                let is_generated_heq = generated_heq_ids.contains(&dep.id);
+                opened_deps.push((decl, is_generated_heq));
+                cursor = self.substitute(&body, &Expr::fvar(id))?;
+            }
+            if opened_ok {
+                let after_deps = cursor;
+                // Identify generated `heq` binders that are reflexive (`t = t`) or equate an
+                // expression to a bare alternative field (`e = field_id`).
+                struct FieldElim {
+                    dep_idx: usize,
+                    field_id: FVarId,
+                    type_: Expr,
+                    level: Level,
+                    lhs: Expr,
+                }
+                let mut drop_dep = vec![false; opened_deps.len()];
+                let mut elim_fields: Vec<FieldElim> = Vec::new();
+                let mut eliminated_field_ids: HashSet<FVarId> = HashSet::new();
+                let all_field_ids: HashSet<FVarId> =
+                    field_decls.iter().map(|f| f.id.clone()).collect();
+                let opened_dep_ids: HashSet<FVarId> =
+                    opened_deps.iter().map(|(d, _)| d.id.clone()).collect();
+                for (dep_idx, (dep_decl, is_gen)) in opened_deps.iter().enumerate() {
+                    if !*is_gen {
+                        continue;
+                    }
+                    // Generated `heq` must not be read by any later dep or the target.
+                    let mut used = self.elimination_reads(&after_deps)?.contains(&dep_decl.id);
+                    for (later, _) in &opened_deps[dep_idx + 1..] {
+                        if used {
+                            break;
+                        }
+                        used = self.elimination_reads(&later.type_)?.contains(&dep_decl.id);
+                    }
+                    if used {
+                        continue;
+                    }
+                    let eq_type = self.whnf(&dep_decl.type_)?;
+                    let (head, args) = spine(&eq_type);
+                    let (ExprNode::Const { name, levels }, [alpha, lhs, rhs]) =
+                        (head.node(), args.as_slice())
+                    else {
+                        continue;
+                    };
+                    if *name != super::name(&["Eq"]) || levels.len() != 1 {
+                        continue;
+                    }
+                    if lhs == rhs {
+                        drop_dep[dep_idx] = true;
+                        continue;
+                    }
+                    if let ExprNode::FVar { id: field_id } = rhs.node()
+                        && all_field_ids.contains(field_id)
+                        && !eliminated_field_ids.contains(field_id)
+                    {
+                        let lhs_reads = self.elimination_reads(lhs)?;
+                        let alpha_reads = self.elimination_reads(alpha)?;
+                        let field_used_in_other_field_type = field_decls.iter().any(|f| {
+                            f.id != *field_id
+                                && self
+                                    .elimination_reads(&f.type_)
+                                    .is_ok_and(|reads| reads.contains(field_id))
+                        });
+                        if !lhs_reads.contains(field_id)
+                            && !alpha_reads.contains(field_id)
+                            && lhs_reads.is_disjoint(&eliminated_field_ids)
+                            && alpha_reads.is_disjoint(&eliminated_field_ids)
+                            && lhs_reads.is_disjoint(&opened_dep_ids)
+                            && alpha_reads.is_disjoint(&opened_dep_ids)
+                            && !field_used_in_other_field_type
+                        {
+                            // Also make sure no earlier `elim_fields` lhs/type mentions `field_id`,
+                            // so all field eliminations commute independently.
+                            let commutes = elim_fields.iter().all(|prev| {
+                                self.elimination_reads(&prev.lhs)
+                                    .is_ok_and(|r| !r.contains(field_id))
+                                    && self
+                                        .elimination_reads(&prev.type_)
+                                        .is_ok_and(|r| !r.contains(field_id))
+                            });
+                            if commutes {
+                                drop_dep[dep_idx] = true;
+                                eliminated_field_ids.insert(field_id.clone());
+                                elim_fields.push(FieldElim {
+                                    dep_idx,
+                                    field_id: field_id.clone(),
+                                    type_: alpha.clone(),
+                                    level: levels[0].clone(),
+                                    lhs: lhs.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                if drop_dep.iter().any(|&d| d) {
+                    // Build `q_base = ∀ overlap_decls, ∀ kept_deps, after_deps` (unsubstituted,
+                    // in `branch_lctx` where all `field_decls` are in scope).
+                    let kept_dep_indices: Vec<usize> =
+                        (0..opened_deps.len()).filter(|&i| !drop_dep[i]).collect();
+                    let mut q_base = after_deps.clone();
+                    for &i in kept_dep_indices.iter().rev() {
+                        q_base = self.close_equality_binder(&opened_deps[i].0, q_base, false)?;
+                    }
+                    for ov in overlap_decls.iter().rev() {
+                        q_base = self.close_equality_binder(ov, q_base, false)?;
+                    }
+                    // Apply every `field_id := lhs` substitution to obtain the simplified branch
+                    // context, overlaps, kept deps, and target.
+                    let subst_all = |mut expr: Expr| -> Result<Expr, NatDefinitionElabError> {
+                        for elim in &elim_fields {
+                            expr = replace_fvar(&expr, &elim.field_id, &elim.lhs)?;
+                        }
+                        Ok(expr)
+                    };
+                    let mut final_lctx = LocalContext::new();
+                    for local in branch_lctx.decls() {
+                        if eliminated_field_ids.contains(&local.id) {
+                            continue;
+                        }
+                        let mut updated = local.clone();
+                        if overlap_decls.iter().any(|ov| ov.id == local.id) {
+                            updated.type_ = subst_all(updated.type_)?;
+                        }
+                        eliminate::add_local(&mut final_lctx, &updated);
+                    }
+                    let mut final_introduced = Vec::new();
+                    let mut kept_fields = Vec::new();
+                    for field in field_decls {
+                        if !eliminated_field_ids.contains(&field.id) {
+                            let decl = final_lctx
+                                .find(&field.id)
+                                .cloned()
+                                .ok_or_else(unsupported)?;
+                            kept_fields.push(decl.clone());
+                            final_introduced.push(decl);
+                        }
+                    }
+                    for ov in overlap_decls {
+                        let decl = final_lctx.find(&ov.id).cloned().ok_or_else(unsupported)?;
+                        final_introduced.push(decl);
+                    }
+                    let mut final_target_with_kept_deps = subst_all(after_deps.clone())?;
+                    for &i in kept_dep_indices.iter().rev() {
+                        let mut dep_decl = opened_deps[i].0.clone();
+                        dep_decl.type_ = subst_all(dep_decl.type_)?;
+                        final_target_with_kept_deps = self.close_equality_binder(
+                            &dep_decl,
+                            final_target_with_kept_deps,
+                            false,
+                        )?;
+                    }
+                    let mut function_type = final_target_with_kept_deps.clone();
+                    for decl in final_introduced.iter().rev() {
+                        function_type = self.close_equality_binder(decl, function_type, false)?;
+                    }
+                    self.txn.lctx = base_lctx.clone();
+                    let (hole, mut branch) = self.proof_goal(function_type)?;
+                    branch.target = final_target_with_kept_deps;
+                    branch.lctx = final_lctx.clone();
+                    branch.introduced = final_introduced;
+                    // Build `cur_proof : q_base` by unwinding each `FieldElim` in reverse with
+                    // `@Eq.rec`. `self.txn.lctx` already holds `branch_lctx + opened_deps`.
+                    self.txn.lctx = branch_lctx.clone();
+                    for (dep_decl, _) in &opened_deps {
+                        eliminate::add_local(&mut self.txn.lctx, dep_decl);
+                    }
+                    let mut cur_proof = hole;
+                    for field in &kept_fields {
+                        cur_proof = Expr::app(cur_proof, Expr::fvar(field.id.clone()));
+                    }
+                    // At step `s` (from `elim_fields.len() - 1` down to `0`), `cur_proof` has
+                    // type `q_base` with `elim_fields[0..=s]` substituted; applying `@Eq.rec`
+                    // lifts it to `q_base` with `elim_fields[0..s]` substituted.
+                    for s in (0..elim_fields.len()).rev() {
+                        let mut target_after_s = q_base.clone();
+                        for prev in &elim_fields[..s] {
+                            target_after_s =
+                                replace_fvar(&target_after_s, &prev.field_id, &prev.lhs)?;
+                        }
+                        let elim = &elim_fields[s];
+                        let p_level = self.split_sort_level(&target_after_s)?;
+                        let z_id = FVarId(self.fresh_name()?);
+                        let eq_lhs_z = apps(
+                            constant("Eq", vec![elim.level.clone()]),
+                            [
+                                elim.type_.clone(),
+                                elim.lhs.clone(),
+                                Expr::fvar(z_id.clone()),
+                            ],
+                        );
+                        let body_z = replace_fvar(
+                            &target_after_s,
+                            &elim.field_id,
+                            &Expr::fvar(z_id.clone()),
+                        )?;
+                        let motive = Expr::lam(
+                            super::name(&["z"]),
+                            elim.type_.clone(),
+                            Expr::lam(
+                                Name::anonymous(),
+                                eq_lhs_z
+                                    .abstract_fvar(&z_id, 0)
+                                    .map_err(|_| unsupported())?,
+                                body_z.abstract_fvar(&z_id, 1).map_err(|_| unsupported())?,
+                                BinderInfo::Default,
+                            ),
+                            BinderInfo::Default,
+                        );
+                        cur_proof = apps(
+                            constant("Eq.rec", vec![p_level, elim.level.clone()]),
+                            [
+                                elim.type_.clone(),
+                                elim.lhs.clone(),
+                                motive,
+                                cur_proof,
+                                Expr::fvar(elim.field_id.clone()),
+                                Expr::fvar(opened_deps[elim.dep_idx].0.id.clone()),
+                            ],
+                        );
+                    }
+                    // Apply `cur_proof : q_base` to `overlap_decls` and `kept_deps`.
+                    for ov in overlap_decls {
+                        cur_proof = Expr::app(cur_proof, Expr::fvar(ov.id.clone()));
+                    }
+                    for &i in &kept_dep_indices {
+                        cur_proof = Expr::app(cur_proof, Expr::fvar(opened_deps[i].0.id.clone()));
+                    }
+                    // Close over all `opened_deps` to recover type `reduced_target`.
+                    for (dep_decl, _) in opened_deps.iter().rev() {
+                        cur_proof = self.close_equality_binder(dep_decl, cur_proof, true)?;
+                    }
+                    // Reintroduce kept `reverted_deps` and `reverted_subject` into `branch`.
+                    self.txn.lctx = final_lctx;
+                    for &i in &kept_dep_indices {
+                        self.introduce_proof_binder(
+                            &mut branch,
+                            reverted_deps[i].user_name.clone(),
+                        )?;
+                    }
+                    for local in reverted_subject {
+                        self.introduce_proof_binder(&mut branch, local.user_name.clone())?;
+                    }
+                    branch.lctx = self.txn.lctx.clone();
+                    raw_proof_and_branch = Some((cur_proof, branch));
+                }
+            }
+        }
+
+        let (mut raw_proof, branch) = match raw_proof_and_branch {
+            Some(pair) => {
+                self.txn.lctx = branch_lctx;
+                pair
+            }
+            None => {
+                let mut function_type = reduced_target.clone();
+                for decl in introduced.iter().rev() {
+                    function_type = self.close_equality_binder(decl, function_type, false)?;
+                }
+                self.txn.lctx = base_lctx.clone();
+                let (hole, mut branch) = self.proof_goal(function_type)?;
+                branch.target = reduced_target.clone();
+                branch.lctx = branch_lctx.clone();
+                branch.introduced = introduced.to_vec();
+                self.txn.lctx = branch_lctx;
+                let mut raw_proof = hole;
+                for decl in introduced {
+                    raw_proof = Expr::app(raw_proof, Expr::fvar(decl.id.clone()));
+                }
+                for local in reverted_deps {
+                    self.introduce_proof_binder(&mut branch, local.user_name.clone())?;
+                }
+                for local in reverted_subject {
+                    self.introduce_proof_binder(&mut branch, local.user_name.clone())?;
+                }
+                branch.lctx = self.txn.lctx.clone();
+                (raw_proof, branch)
+            }
+        };
+        if transports.is_empty() {
+            self.constrain(raw_target, reduced_target)?;
+            self.flush(false)?;
+        } else {
+            for transport in transports.into_iter().rev() {
+                raw_proof = transport.apply(raw_proof);
+            }
+        }
+        let mut branch_term = raw_proof;
+        for decl in introduced.iter().rev() {
+            branch_term = self.close_equality_binder(decl, branch_term, true)?;
+        }
+        Ok((branch_term, branch))
+    }
+
+    fn split_generalize_declared_matcher(
+        &mut self,
+        target: &Expr,
+        plan: &DeclaredMatcherPlan,
+        position: usize,
+        expression: &Expr,
+        marker: &Expr,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let prefix = self.instantiate(&plan.prefix)?;
+        let mut done = HashMap::<usize, Expr>::new();
+        let mut pending = vec![(target.clone(), false)];
+        let mut found = false;
+        while let Some((expr, exit)) = pending.pop() {
+            self.tick()?;
+            let key = expr.allocation_identity();
+            if done.contains_key(&key) {
+                continue;
+            }
+            let parts = children(&expr);
+            if !exit {
+                pending.push((expr, true));
+                pending.extend(parts.into_iter().map(|part| (part, false)));
+                continue;
+            }
+            let mut moved = false;
+            let parts = parts
+                .into_iter()
+                .map(|part| {
+                    let next = done
+                        .get(&part.allocation_identity())
+                        .expect("split generalization child")
+                        .clone();
+                    moved |= next.allocation_identity() != part.allocation_identity();
+                    next
+                })
+                .collect();
+            let mut value = if moved {
+                rebuild(&expr, parts)
+            } else {
+                expr.clone()
+            };
+            let (head, arguments) = spine(&expr);
+            if matches!(head.node(), ExprNode::Const { name, .. } if name == &plan.matcher.base.name)
+                && arguments.len() >= plan.row.arity()
+                && arguments.get(position) == Some(expression)
+                && arguments[..plan.row.num_params + 1]
+                    .iter()
+                    .cloned()
+                    .fold(head, Expr::app)
+                    == prefix
+            {
+                let (vhead, mut vargs) = spine(&value);
+                vargs[position] = marker.clone();
+                value = vargs.into_iter().fold(vhead, Expr::app);
+                found = true;
+            }
+            done.insert(key, value);
+        }
+        if !found {
+            return Err(unsupported());
+        }
+        done.remove(&target.allocation_identity())
+            .ok_or_else(unsupported)
+    }
+
+    fn open_declared_matcher_alternatives(
+        &mut self,
+        plan: &DeclaredMatcherPlan,
+        splitter_levels: &[Level],
+        vars: &[DiscrVar],
+        level_params: &[Name],
+    ) -> Result<Vec<OpenedAlt>, NatDefinitionElabError> {
+        let checkpoint = self.txn.lctx.len();
+        let result = (|| {
+            let mut type_ = self.instantiate_params(
+                &plan.matcher.base.type_,
+                &plan.matcher.base.level_params,
+                splitter_levels,
+            )?;
+            for param in &plan.params {
+                let ExprNode::ForallE { body, .. } = type_.node() else {
+                    return Err(unsupported());
+                };
+                type_ = self.substitute(body, param)?;
+            }
+            let (motive_type, body) = match type_.node() {
+                ExprNode::ForallE {
+                    binder_type, body, ..
+                } => (binder_type.clone(), body.clone()),
+                _ => return Err(unsupported()),
+            };
+            let motive_id = FVarId(self.fresh_name()?);
+            self.txn.lctx.add_param(
+                motive_id.clone(),
+                super::name(&["motive"]),
+                motive_type,
+                BinderInfo::Default,
+            );
+            type_ = self.substitute(&body, &Expr::fvar(motive_id.clone()))?;
+            for var in vars {
+                let ExprNode::ForallE { body, .. } = type_.node() else {
+                    return Err(unsupported());
+                };
+                type_ = self.substitute(body, &Expr::fvar(var.local.id.clone()))?;
+            }
+            let mut raw_alt_types = Vec::with_capacity(plan.row.alt_fields.len());
+            for _ in 0..plan.row.alt_fields.len() {
+                let (binder_type, body) = match type_.node() {
+                    ExprNode::ForallE {
+                        binder_type, body, ..
+                    } => (binder_type.clone(), body.clone()),
+                    _ => return Err(unsupported()),
+                };
+                raw_alt_types.push(binder_type);
+                let dummy = FVarId(self.fresh_name()?);
+                type_ = self.substitute(&body, &Expr::fvar(dummy))?;
+            }
+            let mut opened = Vec::with_capacity(raw_alt_types.len());
+            for (index, alt_type) in raw_alt_types.iter().enumerate() {
+                self.tick()?;
+                let base_len = self.txn.lctx.len();
+                let (fields, patterns) = self.open_single_alt_type(
+                    alt_type,
+                    plan.row.alt_fields[index],
+                    &plan.alt_binder_names[index],
+                    &motive_id,
+                    plan.row.num_discrs,
+                )?;
+                let field_ids: Vec<FVarId> = fields.iter().map(|f| f.id.clone()).collect();
+                let mut overlap_props = Vec::new();
+                for earlier in 0..index {
+                    let earlier_checkpoint = self.txn.lctx.len();
+                    let (earlier_fields, earlier_patterns) = self.open_single_alt_type(
+                        &raw_alt_types[earlier],
+                        plan.row.alt_fields[earlier],
+                        &plan.alt_binder_names[earlier],
+                        &motive_id,
+                        plan.row.num_discrs,
+                    )?;
+                    let earlier_ids: Vec<FVarId> =
+                        earlier_fields.iter().map(|f| f.id.clone()).collect();
+                    if self.patterns_unify_columns(
+                        &patterns,
+                        &earlier_patterns,
+                        &field_ids,
+                        &earlier_ids,
+                    ) {
+                        let equations: Vec<(Expr, Expr)> =
+                            patterns.iter().cloned().zip(earlier_patterns).collect();
+                        if let Some(prop) =
+                            self.simp_hypothesis(earlier_ids, equations, level_params)?
+                        {
+                            overlap_props.push(prop);
+                        }
+                    }
+                    self.txn.lctx.truncate(earlier_checkpoint);
+                }
+                self.txn.lctx.truncate(base_len);
+                opened.push(OpenedAlt {
+                    fields,
+                    patterns,
+                    overlap_props,
+                });
+            }
+            Ok(opened)
+        })();
+        self.txn.lctx.truncate(checkpoint);
+        result
+    }
+
+    fn open_single_alt_type(
+        &mut self,
+        alt_type: &Expr,
+        field_count: usize,
+        names: &[Name],
+        motive_id: &FVarId,
+        num_discrs: usize,
+    ) -> Result<(Vec<LocalDecl>, Vec<Expr>), NatDefinitionElabError> {
+        let mut cursor = alt_type.clone();
+        let mut fields = Vec::with_capacity(field_count);
+        if field_count == 0 {
+            let ExprNode::ForallE { body, .. } = cursor.node() else {
+                return Err(unsupported());
+            };
+            cursor = self.substitute(body, &constant("Unit.unit", Vec::new()))?;
+        } else {
+            for idx in 0..field_count {
+                let (binder_name, binder_type, body) = match cursor.node() {
+                    ExprNode::ForallE {
+                        binder_name,
+                        binder_type,
+                        body,
+                        ..
+                    } => (binder_name.clone(), binder_type.clone(), body.clone()),
+                    _ => return Err(unsupported()),
+                };
+                let user_name = names.get(idx).cloned().unwrap_or(binder_name);
+                let id = FVarId(self.fresh_name()?);
+                self.txn
+                    .lctx
+                    .add_param(id.clone(), user_name, binder_type, BinderInfo::Default);
+                let decl = self.txn.lctx.find(&id).cloned().ok_or_else(unsupported)?;
+                fields.push(decl);
+                cursor = self.substitute(&body, &Expr::fvar(id))?;
+            }
+        }
+        let (head, args) = spine(&cursor);
+        if !matches!(head.node(), ExprNode::FVar { id } if id == motive_id)
+            || args.len() != num_discrs
+        {
+            return Err(unsupported());
+        }
+        Ok((fields, args))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn split_reduce_declared_matcher_branch(
+        &mut self,
+        root: &Expr,
+        plan: &DeclaredMatcherPlan,
+        alt_index: usize,
+        fields: &[LocalDecl],
+        patterns: &[Expr],
+        overlap_ids: &[FVarId],
+        level_params: &[Name],
+    ) -> Result<(Expr, Vec<PropTransport>), NatDefinitionElabError> {
+        let defeq = self.split_reduce_declared_matcher_defeq(root, plan)?;
+        if overlap_ids.is_empty() {
+            return Ok((defeq, Vec::new()));
+        }
+        // When overlap hypotheses are present, the matcher may remain stuck on a wildcard
+        // pattern until rewritten propositionally with `prove_match_equation` + `Eq.rec`.
+        let field_exprs: Vec<Expr> = fields.iter().map(|f| Expr::fvar(f.id.clone())).collect();
+        let mut current = defeq;
+        let mut transports = Vec::new();
+        let mut skipped: HashSet<Expr> = HashSet::new();
+        for _ in 0..MAX_REDUCTIONS {
+            let Some(m_app) =
+                self.find_stuck_declared_matcher(&current, plan, patterns, &skipped)?
+            else {
+                break;
+            };
+            let (_, args) = spine(&m_app);
+            let rhs = beta_alt(
+                &args[plan.row.prefix() + alt_index],
+                &field_exprs,
+                plan.row.alt_fields[alt_index],
+            )?;
+            let Some(eq_proof) =
+                self.prove_match_equation(&m_app, &rhs, overlap_ids, level_params)?
+            else {
+                skipped.insert(m_app);
+                continue;
+            };
+            let Some(m_type) = self.known_type(&m_app)? else {
+                skipped.insert(m_app);
+                continue;
+            };
+            let m_level = self.split_sort_level(&m_type)?;
+            let target_level = self.split_sort_level(&current)?;
+            let z_id = FVarId(self.fresh_name()?);
+            let (replaced, changed) =
+                self.replace_simp_reachable_term(&current, &m_app, &Expr::fvar(z_id.clone()))?;
+            if !changed {
+                skipped.insert(m_app);
+                continue;
+            }
+            let next_target = replace_fvar(&replaced, &z_id, &rhs)?;
+            let next_target = self.split_reduce_declared_matcher_defeq(&next_target, plan)?;
+            // `eq_proof : m_app = rhs`. Symmetry via `Eq.rec` requires no `Eq.symm` constant:
+            // `eq_symm : rhs = m_app := @Eq.rec α m_app (fun z _ => Eq z m_app) (Eq.refl m_app) rhs eq_proof`.
+            let symm_motive = {
+                let z = FVarId(self.fresh_name()?);
+                let eq_z = apps(
+                    constant("Eq", vec![m_level.clone()]),
+                    [m_type.clone(), Expr::fvar(z.clone()), m_app.clone()],
+                );
+                let eq_m_z = apps(
+                    constant("Eq", vec![m_level.clone()]),
+                    [m_type.clone(), m_app.clone(), Expr::fvar(z.clone())],
+                );
+                Expr::lam(
+                    super::name(&["z"]),
+                    m_type.clone(),
+                    Expr::lam(
+                        Name::anonymous(),
+                        eq_m_z.abstract_fvar(&z, 0).map_err(|_| unsupported())?,
+                        eq_z.abstract_fvar(&z, 1).map_err(|_| unsupported())?,
+                        BinderInfo::Default,
+                    ),
+                    BinderInfo::Default,
+                )
+            };
+            let eq_symm = apps(
+                constant("Eq.rec", vec![Level::zero(), m_level.clone()]),
+                [
+                    m_type.clone(),
+                    m_app.clone(),
+                    symm_motive,
+                    apps(
+                        constant("Eq.refl", vec![m_level.clone()]),
+                        [m_type.clone(), m_app.clone()],
+                    ),
+                    rhs.clone(),
+                    eq_proof,
+                ],
+            );
+            // Transport motive: `fun z (_ : rhs = z) => current[m_app := z]`.
+            let eq_rhs_z = apps(
+                constant("Eq", vec![m_level.clone()]),
+                [m_type.clone(), rhs.clone(), Expr::fvar(z_id.clone())],
+            );
+            let rw_motive = Expr::lam(
+                super::name(&["z"]),
+                m_type.clone(),
+                Expr::lam(
+                    Name::anonymous(),
+                    eq_rhs_z
+                        .abstract_fvar(&z_id, 0)
+                        .map_err(|_| unsupported())?,
+                    replaced
+                        .abstract_fvar(&z_id, 1)
+                        .map_err(|_| unsupported())?,
+                    BinderInfo::Default,
+                ),
+                BinderInfo::Default,
+            );
+            transports.push(PropTransport {
+                target_level,
+                m_level,
+                m_type,
+                rhs,
+                rw_motive,
+                m_app,
+                eq_symm,
+            });
+            current = next_target;
+        }
+        Ok((current, transports))
+    }
+
+    fn split_reduce_declared_matcher_defeq(
+        &mut self,
+        root: &Expr,
+        plan: &DeclaredMatcherPlan,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let mut current = root.clone();
+        for _ in 0..MAX_REDUCTIONS {
+            let mut parameters = HashMap::new();
+            let mut reaches = HashMap::new();
+            let mut done = HashMap::<(usize, Reach), Expr>::new();
+            let mut work = vec![(current.clone(), Reach::Simp, false)];
+            let mut changed = false;
+            while let Some((expr, reach, exit)) = work.pop() {
+                self.tick()?;
+                let key = (expr.allocation_identity(), reach);
+                if done.contains_key(&key) {
+                    continue;
+                }
+                let (head, args) = spine(&expr);
+                if matches!(head.node(), ExprNode::Const { name, .. } if name == &plan.matcher.base.name)
+                    && args.len() >= plan.row.arity()
+                {
+                    let reduced =
+                        self.whnf_with_transparency(&expr, UnificationTransparency::None, false)?;
+                    if reduced != expr {
+                        changed = true;
+                        done.insert(key, reduced);
+                        continue;
+                    }
+                }
+                let parts = children(&expr);
+                if !exit {
+                    let plan_reach = self.split_reaches(&expr, reach, &mut parameters)?;
+                    work.push((expr, reach, true));
+                    for (part, part_reach) in parts.into_iter().zip(&plan_reach) {
+                        if let Some(part_reach) = part_reach {
+                            work.push((part, *part_reach, false));
+                        }
+                    }
+                    reaches.insert(key, plan_reach);
+                    continue;
+                }
+                let plan_reach = reaches.remove(&key).expect("match reduction traversal");
+                let mut moved = false;
+                let parts = parts
+                    .into_iter()
+                    .zip(plan_reach)
+                    .map(|(part, reach)| {
+                        let value = reach
+                            .and_then(|reach| done.get(&(part.allocation_identity(), reach)))
+                            .cloned()
+                            .unwrap_or_else(|| part.clone());
+                        moved |= value.allocation_identity() != part.allocation_identity();
+                        value
+                    })
+                    .collect();
+                let value = if moved {
+                    self.head_beta(rebuild(&expr, parts))?
+                } else {
+                    expr
+                };
+                done.insert(key, value);
+            }
+            let next = done
+                .remove(&(current.allocation_identity(), Reach::Simp))
+                .expect("match reduction root");
+            if !changed {
+                return Ok(next);
+            }
+            current = next;
+        }
+        Err(failure(SourceInferenceError::ResourceLimit))
+    }
+
+    fn find_stuck_declared_matcher(
+        &mut self,
+        root: &Expr,
+        plan: &DeclaredMatcherPlan,
+        expected_discrs: &[Expr],
+        skipped: &HashSet<Expr>,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let mut parameters = HashMap::new();
+        let mut visited = HashSet::new();
+        let mut work = vec![(root.clone(), Reach::Simp)];
+        while let Some((expr, reach)) = work.pop() {
+            self.tick()?;
+            if !visited.insert((expr.allocation_identity(), reach)) {
+                continue;
+            }
+            let (head, args) = spine(&expr);
+            if matches!(head.node(), ExprNode::Const { name, .. } if name == &plan.matcher.base.name)
+                && args.len() >= plan.row.arity()
+                && args[plan.row.num_params + 1..plan.row.prefix()] == *expected_discrs
+                && args[..plan.row.arity()]
+                    .iter()
+                    .all(|arg| !arg.has_loose_bvars())
+            {
+                // Return the exact matcher application (without trailing over-applied args).
+                let exact = args[..plan.row.arity()]
+                    .iter()
+                    .cloned()
+                    .fold(head, Expr::app);
+                if !skipped.contains(&exact) {
+                    return Ok(Some(exact));
+                }
+            }
+            let parts = children(&expr);
+            let plan_reach = self.split_reaches(&expr, reach, &mut parameters)?;
+            for (part, part_reach) in parts.into_iter().zip(plan_reach).rev() {
+                if let Some(part_reach) = part_reach {
+                    work.push((part, part_reach));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn replace_simp_reachable_term(
+        &mut self,
+        root: &Expr,
+        needle: &Expr,
+        replacement: &Expr,
+    ) -> Result<(Expr, bool), NatDefinitionElabError> {
+        let (needle_head, needle_args) = spine(needle);
+        let mut parameters = HashMap::new();
+        let mut reaches = HashMap::new();
+        let mut done = HashMap::<(usize, Reach), Expr>::new();
+        let mut work = vec![(root.clone(), Reach::Simp, false)];
+        let mut changed = false;
+        while let Some((expr, reach, exit)) = work.pop() {
+            self.tick()?;
+            let key = (expr.allocation_identity(), reach);
+            if done.contains_key(&key) {
+                continue;
+            }
+            if &expr == needle {
+                changed = true;
+                done.insert(key, replacement.clone());
+                continue;
+            }
+            let (e_head, e_args) = spine(&expr);
+            let over_applied_match = !needle_args.is_empty()
+                && e_args.len() > needle_args.len()
+                && e_head == needle_head
+                && e_args[..needle_args.len()] == needle_args[..];
+            let parts = children(&expr);
+            if !exit {
+                let mut plan_reach = self.split_reaches(&expr, reach, &mut parameters)?;
+                if over_applied_match {
+                    // The prefix `needle` itself is being replaced; only recurse into trailing args.
+                    for slot in plan_reach.iter_mut().take(1 + needle_args.len()) {
+                        *slot = None;
+                    }
+                }
+                work.push((expr, reach, true));
+                for (part, part_reach) in parts.into_iter().zip(&plan_reach) {
+                    if let Some(part_reach) = part_reach {
+                        work.push((part, *part_reach, false));
+                    }
+                }
+                reaches.insert(key, plan_reach);
+                continue;
+            }
+            let plan_reach = reaches.remove(&key).expect("term replacement traversal");
+            let mut moved = false;
+            let parts: Vec<Expr> = parts
+                .into_iter()
+                .zip(plan_reach)
+                .map(|(part, reach)| {
+                    let value = reach
+                        .and_then(|reach| done.get(&(part.allocation_identity(), reach)))
+                        .cloned()
+                        .unwrap_or_else(|| part.clone());
+                    moved |= value.allocation_identity() != part.allocation_identity();
+                    value
+                })
+                .collect();
+            let value = if over_applied_match {
+                changed = true;
+                parts[1 + needle_args.len()..]
+                    .iter()
+                    .cloned()
+                    .fold(replacement.clone(), Expr::app)
+            } else if moved {
+                rebuild(&expr, parts)
+            } else {
+                expr
+            };
+            done.insert(key, value);
+        }
+        let next = done
+            .remove(&(root.allocation_identity(), Reach::Simp))
+            .expect("term replacement root");
+        Ok((next, changed))
+    }
+
+    fn synthesize_declared_matcher_proof(
+        &mut self,
+        plan: &DeclaredMatcherPlan,
+        splitter_levels: &[Level],
+        motive: &Expr,
+        vars: &[DiscrVar],
+        opened: &[OpenedAlt],
+        branch_terms: &[Expr],
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let mut body = self.instantiate_params(
+            &plan.matcher.value,
+            &plan.matcher.base.level_params,
+            splitter_levels,
+        )?;
+        for param in &plan.params {
+            let ExprNode::Lam { body: inner, .. } = body.node() else {
+                return Err(unsupported());
+            };
+            body = self.substitute(inner, param)?;
+        }
+        let ExprNode::Lam { body: inner, .. } = body.node() else {
+            return Err(unsupported());
+        };
+        body = self.substitute(inner, motive)?;
+        for var in vars {
+            let ExprNode::Lam { body: inner, .. } = body.node() else {
+                return Err(unsupported());
+            };
+            body = self.substitute(inner, &Expr::fvar(var.local.id.clone()))?;
+        }
+        let mut alt_markers = Vec::with_capacity(opened.len());
+        for _ in 0..opened.len() {
+            let ExprNode::Lam { body: inner, .. } = body.node() else {
+                return Err(unsupported());
+            };
+            let marker = FVarId(self.fresh_name()?);
+            body = self.substitute(inner, &Expr::fvar(marker.clone()))?;
+            alt_markers.push(marker);
+        }
+        self.instantiate_splitter_tree(&body, plan, &alt_markers, opened, branch_terms, 0)
+    }
+
+    fn instantiate_splitter_tree(
+        &mut self,
+        node: &Expr,
+        plan: &DeclaredMatcherPlan,
+        alt_markers: &[FVarId],
+        opened: &[OpenedAlt],
+        branch_terms: &[Expr],
+        depth: usize,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        const MAX_TREE_DEPTH: usize = 128;
+        self.tick()?;
+        if depth >= MAX_TREE_DEPTH {
+            return Err(unsupported());
+        }
+        if let ExprNode::MData { expr, .. } = node.node() {
+            return self.instantiate_splitter_tree(
+                expr,
+                plan,
+                alt_markers,
+                opened,
+                branch_terms,
+                depth + 1,
+            );
+        }
+        let (head, args) = spine(node);
+        // Leaf: `alt_marker[i] arg_1 ... arg_q` (or `alt_marker[i] Unit.unit`).
+        if let ExprNode::FVar { id } = head.node()
+            && let Some(alt_index) = alt_markers.iter().position(|marker| marker == id)
+        {
+            let alt = &opened[alt_index];
+            let field_count = plan.row.alt_fields[alt_index];
+            let mut leaf = branch_terms[alt_index].clone();
+            let leaf_fields: &[Expr] = if field_count == 0 {
+                if args.len() != 1 {
+                    return Err(unsupported());
+                }
+                &[]
+            } else {
+                if args.len() != field_count {
+                    return Err(unsupported());
+                }
+                for arg in &args {
+                    leaf = Expr::app(leaf, arg.clone());
+                }
+                &args
+            };
+            for overlap in &alt.overlap_props {
+                let mut concrete = overlap.clone();
+                for (field, value) in alt.fields.iter().zip(leaf_fields) {
+                    concrete = replace_fvar(&concrete, &field.id, value)?;
+                }
+                let proof = self.prove_overlap_hypothesis(&concrete)?;
+                leaf = Expr::app(leaf, proof);
+            }
+            return Ok(leaf);
+        }
+        // Branch: `T.casesOn params' motive' major minor_1 ... minor_c`.
+        let ExprNode::Const { name, .. } = head.node() else {
+            return Err(unsupported());
+        };
+        if !matches!(name.leaf_view(), LeafView::Str("casesOn")) {
+            return Err(unsupported());
+        }
+        let family_name = name.parent();
+        let Some(ConstantInfo::Induct(inductive)) = self.txn.env.find(&family_name).cloned() else {
+            return Err(unsupported());
+        };
+        let minor_start = inductive.num_params as usize + 1 + inductive.num_indices as usize + 1;
+        if args.len() != minor_start + inductive.ctors.len() {
+            return Err(unsupported());
+        }
+        let mut new_args = args[..minor_start].to_vec();
+        for (ctor_name, minor) in inductive.ctors.iter().zip(&args[minor_start..]) {
+            let Some(ConstantInfo::Ctor(constructor)) = self.txn.env.find(ctor_name).cloned()
+            else {
+                return Err(unsupported());
+            };
+            let checkpoint = self.txn.lctx.len();
+            let transformed = (|| {
+                let mut cursor = minor.clone();
+                let mut binders = Vec::with_capacity(constructor.num_fields as usize);
+                for _ in 0..constructor.num_fields {
+                    let (binder_name, binder_type, body, binder_info) = match cursor.node() {
+                        ExprNode::Lam {
+                            binder_name,
+                            binder_type,
+                            body,
+                            binder_info,
+                        } => (
+                            binder_name.clone(),
+                            binder_type.clone(),
+                            body.clone(),
+                            *binder_info,
+                        ),
+                        _ => return Err(unsupported()),
+                    };
+                    let id = FVarId(self.fresh_name()?);
+                    self.txn.lctx.add_param(
+                        id.clone(),
+                        binder_name.clone(),
+                        binder_type.clone(),
+                        binder_info,
+                    );
+                    binders.push((id.clone(), binder_name, binder_type, binder_info));
+                    cursor = self.substitute(&body, &Expr::fvar(id))?;
+                }
+                let mut body = self.instantiate_splitter_tree(
+                    &cursor,
+                    plan,
+                    alt_markers,
+                    opened,
+                    branch_terms,
+                    depth + 1,
+                )?;
+                for (id, binder_name, binder_type, binder_info) in binders.into_iter().rev() {
+                    body = Expr::lam(
+                        binder_name,
+                        binder_type,
+                        body.abstract_fvar(&id, 0).map_err(|_| unsupported())?,
+                        binder_info,
+                    );
+                }
+                Ok(body)
+            })();
+            self.txn.lctx.truncate(checkpoint);
+            new_args.push(transformed?);
+        }
+        Ok(new_args.into_iter().fold(head, Expr::app))
+    }
+
+    /// Prove a leaf's instantiated overlap hypothesis `∀ ys, e_1 = p_1 → ... → e_t = p_t → False`
+    /// by finding a constructor clash (possibly beneath matching outer constructors via
+    /// `constructor_injection_evidence`) among the equality premises.
+    fn prove_overlap_hypothesis(&mut self, prop: &Expr) -> Result<Expr, NatDefinitionElabError> {
+        let checkpoint = self.txn.lctx.len();
+        let result = (|| {
+            let mut cursor = prop.clone();
+            let mut binders = Vec::new();
+            while let ExprNode::ForallE {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } = cursor.node()
+            {
+                let (binder_name, binder_type, body, binder_info) = (
+                    binder_name.clone(),
+                    binder_type.clone(),
+                    body.clone(),
+                    *binder_info,
+                );
+                self.tick()?;
+                let id = FVarId(self.fresh_name()?);
+                self.txn.lctx.add_param(
+                    id.clone(),
+                    binder_name.clone(),
+                    binder_type.clone(),
+                    binder_info,
+                );
+                binders.push((id.clone(), binder_name, binder_type, binder_info));
+                cursor = self.substitute(&body, &Expr::fvar(id))?;
+            }
+            let mut contradiction = None;
+            for (id, _, binder_type, _) in &binders {
+                let ev = Typed {
+                    value: Expr::fvar(id.clone()),
+                    type_: binder_type.clone(),
+                };
+                if let Some(proof) = self.refute_constructor_equality(&ev, 0)? {
+                    contradiction = Some(proof);
+                    break;
+                }
+            }
+            let mut body = contradiction.ok_or_else(unsupported)?;
+            for (id, binder_name, binder_type, binder_info) in binders.into_iter().rev() {
+                body = Expr::lam(
+                    binder_name,
+                    binder_type,
+                    body.abstract_fvar(&id, 0).map_err(|_| unsupported())?,
+                    binder_info,
+                );
+            }
+            Ok(body)
+        })();
+        self.txn.lctx.truncate(checkpoint);
+        result
+    }
+
+    fn refute_constructor_equality(
+        &mut self,
+        evidence: &Typed,
+        depth: usize,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        self.tick()?;
+        if depth >= MAX_REFUTE_DEPTH {
+            return Ok(None);
+        }
+        if let Some(clash) = self.constructor_clash_evidence(evidence)? {
+            return Ok(Some(clash.value));
+        }
+        let type_ = self.whnf(&evidence.type_)?;
+        let (head, args) = spine(&type_);
+        let (ExprNode::Const { name, .. }, [alpha, lhs, rhs]) = (head.node(), args.as_slice())
+        else {
+            return Ok(None);
+        };
+        if *name != super::name(&["Eq"]) {
+            return Ok(None);
+        }
+        let alpha = self.whnf(alpha)?;
+        let lhs = self.whnf(lhs)?;
+        let rhs = self.whnf(rhs)?;
+        let num_fields = {
+            let (lhead, _) = spine(&lhs);
+            let (rhead, _) = spine(&rhs);
+            match (lhead.node(), rhead.node()) {
+                (ExprNode::Const { name: lname, .. }, ExprNode::Const { name: rname, .. })
+                    if lname == rname =>
+                {
+                    match self.txn.env.find(lname) {
+                        Some(ConstantInfo::Ctor(ctor)) => ctor.num_fields as usize,
+                        _ => return Ok(None),
+                    }
+                }
+                _ if matches!(alpha.node(), ExprNode::Const { name, .. } if name == &super::name(&["Nat"])) =>
+                {
+                    // `Nat` literals such as `1` are `Nat.succ`-headed under `equality_constructor`.
+                    1
+                }
+                _ => return Ok(None),
+            }
+        };
+        for field_idx in 0..num_fields {
+            if let Some(field_ev) = self.constructor_injection_evidence(evidence, field_idx)?
+                && let Some(proof) = self.refute_constructor_equality(&field_ev, depth + 1)?
+            {
+                return Ok(Some(proof));
+            }
+        }
+        Ok(None)
+    }
+}
+
+struct PropTransport {
+    target_level: Level,
+    m_level: Level,
+    m_type: Expr,
+    rhs: Expr,
+    rw_motive: Expr,
+    m_app: Expr,
+    eq_symm: Expr,
+}
+
+impl PropTransport {
+    fn apply(self, body: Expr) -> Expr {
+        apps(
+            constant("Eq.rec", vec![self.target_level, self.m_level]),
+            [
+                self.m_type,
+                self.rhs,
+                self.rw_motive,
+                body,
+                self.m_app,
+                self.eq_symm,
+            ],
+        )
+    }
+}

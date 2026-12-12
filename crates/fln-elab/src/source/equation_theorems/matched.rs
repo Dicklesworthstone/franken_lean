@@ -299,7 +299,7 @@ impl Context {
 
     /// `simpH?` (vendored Lean/Meta/Match/SimpH.lean:126-160): `∀ xs, eqs → False`, simplified;
     /// `None` when it holds (two different constructors).
-    fn simp_hypothesis(
+    pub(in crate::source) fn simp_hypothesis(
         &mut self,
         mut variables: Vec<FVarId>,
         equations: Vec<(Expr, Expr)>,
@@ -678,7 +678,7 @@ impl Context {
         self.txn.lctx = lctx;
     }
 
-    fn patterns_unify_columns(
+    pub(in crate::source) fn patterns_unify_columns(
         &self,
         patterns: &[Expr],
         others: &[Expr],
@@ -736,6 +736,16 @@ impl Context {
     }
 
     /// A proof of `lhs = rhs` in the current context, `None` when it is not found.
+    pub(in crate::source) fn prove_match_equation(
+        &mut self,
+        lhs: &Expr,
+        rhs: &Expr,
+        hypotheses: &[FVarId],
+        level_params: &[Name],
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        self.prove(lhs, rhs, hypotheses, level_params, 0)
+    }
+
     fn prove(
         &mut self,
         lhs: &Expr,

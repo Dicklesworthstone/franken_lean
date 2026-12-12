@@ -210,3 +210,30 @@ fn a_literal_test_match_keeps_its_recursor_value() {
             .is_empty()
     );
 }
+
+#[test]
+fn computed_discriminant_definition_declares_its_matcher_without_parameter_equations() {
+    let after = check(
+        &with_unit(),
+        "def bump (x : Nat) : Nat := x + 1\n\
+         def compPred (x : Nat) : Nat :=\n  match bump x with\n  | 0 => 1\n  | y + 1 => bump x\n\
+         theorem compPred_unfold_split (x : Nat) : compPred x = 1 ∨ compPred x = bump x := by\n  \
+           unfold compPred\n  \
+           split\n  \
+           next => exact Or.inl rfl\n  \
+           next _ _ => exact Or.inr rfl\n",
+    );
+    let environment = after.environment();
+    assert!(environment.contains(&name("compPred.match_1")));
+    let Some(ConstantInfo::Defn(definition)) = environment.find(&name("compPred")) else {
+        panic!("compPred is not a definition");
+    };
+    assert!(mentions(&definition.value, &name("compPred.match_1")));
+    assert!(
+        fln_elab::source::equation_theorems::journal::read(environment)
+            .unwrap()
+            .iter()
+            .all(|row| row.declaration != name("compPred")),
+        "computed-discriminant matches must not record bogus parameter-indexed equations"
+    );
+}
