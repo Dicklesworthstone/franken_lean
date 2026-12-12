@@ -106,7 +106,7 @@ use fln_kernel::council::{
 };
 use fln_kernel::verdict::{Budget, RejectClass};
 use fln_olean::decl::DeclError as OleanDeclarationError;
-use fln_olean::decl::{DeclDecoder, verify_private_superset_for_version};
+use fln_olean::decl::{DeclDecoder, verify_private_superset_for_views};
 use fln_olean::region::OleanView;
 use fln_olean::region::{
     ModuleDataView as OleanModuleData, OleanHeader, RegionError as OleanRegionError,
@@ -1110,15 +1110,11 @@ fn decode_olean_module_artifacts_with(
     // franken_lean-timy's failure mode reached by a different cause. The
     // exported array was decoded above to validate it and was previously
     // discarded; this makes that work load-bearing instead of adding a pass.
-    verify_private_superset_for_version(
-        &exported_constants,
-        &constants,
-        &public_view.header.lean_version,
-    )
-    .map_err(|error| OleanDecodeError::CompanionDeclaration {
-        part: private_part,
-        error,
-    })?;
+    verify_private_superset_for_views(&exported_constants, &constants, &public_view, &private_view)
+        .map_err(|error| OleanDecodeError::CompanionDeclaration {
+            part: private_part,
+            error,
+        })?;
 
     drop(exported_constants);
     // The pinned server part points its declaration arrays back into the
@@ -1138,10 +1134,11 @@ fn decode_olean_module_artifacts_with(
                 part: server_part,
                 error,
             })?;
-        verify_private_superset_for_version(
+        verify_private_superset_for_views(
             &server_constants,
             &constants,
-            &public_view.header.lean_version,
+            &server_view,
+            &private_view,
         )
         .map_err(|error| OleanDecodeError::CompanionDeclaration {
             part: server_part,

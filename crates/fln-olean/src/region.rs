@@ -593,6 +593,29 @@ impl<'a> OleanView<'a> {
         Ok(true)
     }
 
+    /// Return `(base_addr, payload_start, payload_end)` for `earlier`'s payload
+    /// when `self` was parsed with `earlier`'s exact region as a dependency.
+    ///
+    /// When `earlier` is decoded as its own primary view, heap
+    /// `DataValue::OfSyntax` handles inside `earlier`'s payload are recorded
+    /// as file-relative offsets in `[payload_start, payload_end)`. When `self`
+    /// decodes the same compacted object through its dependency list, `deref`
+    /// records the absolute compacted address `base_addr + offset`.
+    pub(crate) fn dependency_syntax_rebase(
+        &self,
+        earlier: &OleanView<'_>,
+    ) -> Option<(u64, u64, u64)> {
+        let region = self.dependencies.iter().find(|region| {
+            std::ptr::eq(region.bytes, earlier.bytes)
+                && region.base_addr == earlier.header.base_addr
+                && region.payload_offset == earlier.payload_offset
+                && region.payload_len == earlier.payload_len
+        })?;
+        let start = region.payload_offset as u64;
+        let end = start.checked_add(region.payload_len as u64)?;
+        Some((region.base_addr, start, end))
+    }
+
     /// Parse one module-system sidecar with the compacted regions it may
     /// reference, in load order.
     ///
