@@ -66,9 +66,9 @@ fn every_pinned_stdlib_part_carries_the_pinned_header() {
     let server = count(".olean.server");
     let private = count(".olean.private");
     eprintln!("pinned parts: {exported} .olean, {server} .olean.server, {private} .olean.private");
-    // The populations measured at the pin (v4.32.0); a different count means a
+    // The populations measured at the pin (v4.36.0); a different count means a
     // different library, not a passing scan.
-    assert_eq!((exported, server, private), (2433, 2431, 2431));
+    assert_eq!((exported, server, private), (2591, 2588, 2588));
     let mut refused = Vec::new();
     for path in &found {
         let mut header = vec![0u8; OLEAN_HEADER_SIZE];

@@ -107,5 +107,5 @@ fn pin_binding_is_present() {
     assert_eq!(format::PIN_COMMIT.len(), 40);
     assert!(format::PIN_COMMIT.chars().all(|c| c.is_ascii_hexdigit()));
     assert_eq!(format::INVENTORY_DIGEST.len(), 64);
-    assert_eq!(format::PIN_TAG, "v4.32.0");
+    assert_eq!(format::PIN_TAG, "v4.36.0");
 }
