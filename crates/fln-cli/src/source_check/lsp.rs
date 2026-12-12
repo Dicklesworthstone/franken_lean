@@ -165,12 +165,7 @@ impl Checker {
                 return CheckOutcome::Complete(project(
                     uri,
                     text,
-                    &diagnostic(
-                        uri,
-                        text.as_bytes(),
-                        error.primary_offset().map_or(0, |p| p.0),
-                        &error.to_string(),
-                    ),
+                    &header_failure(uri, text.as_bytes(), &error),
                 ));
             }
         }
@@ -602,6 +597,16 @@ fn diagnostic(uri: &str, source: &[u8], offset: usize, message: &str) -> Project
         }],
     }
 }
+fn header_failure(
+    uri: &str,
+    source: &[u8],
+    error: &fln_parse::NatDefinitionParseError,
+) -> ProjectionSnapshot {
+    let (class, _, _) = fln::source_check::classify_parse_error(error);
+    let offset = error.primary_offset().map_or(0, |p| p.0);
+    failure(uri, source, offset, class, &error.to_string())
+}
+
 fn failure(
     uri: &str,
     source: &[u8],
@@ -612,6 +617,13 @@ fn failure(
     match class {
         "internal-fault" => fault("source-check", detail),
         "resource" | "inconclusive" | "cancelled" => nonanswer(class, detail),
+        "capability" => {
+            let detail = match source_position_at(source, offset) {
+                Some(pos) => format!("{uri}:{}:{}: {detail}", pos.line, pos.column),
+                None => detail.to_owned(),
+            };
+            nonanswer(class, &detail)
+        }
         _ => diagnostic(uri, source, offset, detail),
     }
 }
@@ -866,7 +878,7 @@ fn check_sources_with_cancel(
                 cache_hit: None,
                 authoritative: !matches!(
                     class,
-                    "internal-fault" | "resource" | "inconclusive" | "cancelled"
+                    "internal-fault" | "resource" | "inconclusive" | "cancelled" | "capability"
                 ),
             }
         }
@@ -1133,4 +1145,88 @@ fn inspect_sources(
             })
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_routes_capability_to_inconclusive_with_position_and_keeps_rejections_as_errors() {
+        let uri = "file:///tmp/Cap.lean";
+        let source = b"def a : Nat := 1\nset_option foo true\n";
+        let offset = 17; // start of line 2, col 0
+
+        let cap = failure(uri, source, offset, "capability", "unknown option `foo`");
+        match cap {
+            ProjectionSnapshot::Inconclusive(value) => {
+                assert_eq!(value.cause_class, "capability");
+                assert_eq!(
+                    value.detail.text(),
+                    "file:///tmp/Cap.lean:2:0: unknown option `foo`"
+                );
+            }
+            other => panic!("capability must project as Inconclusive, got {other:?}"),
+        }
+
+        for rejection in ["input", "elaboration"] {
+            let err = failure(uri, source, offset, rejection, "bad term");
+            match err {
+                ProjectionSnapshot::Complete { diagnostics } => {
+                    assert_eq!(diagnostics.len(), 1);
+                    assert_eq!(diagnostics[0].severity, Severity::Error);
+                    assert_eq!(diagnostics[0].pos.line, 2);
+                    assert_eq!(diagnostics[0].pos.column, 0);
+                }
+                other => panic!("{rejection} must project as Error diagnostic, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn header_failure_classifies_parse_errors_before_projecting() {
+        let uri = "file:///tmp/Header.lean";
+        let source = b"module\npublic import all Foo\n";
+
+        let rejection = fln::source_check::modules::parse_source_header(source).unwrap_err();
+        assert!(matches!(
+            header_failure(uri, source, &rejection),
+            ProjectionSnapshot::Complete { diagnostics }
+                if diagnostics.len() == 1 && diagnostics[0].severity == Severity::Error
+        ));
+
+        let capability = fln_parse::NatDefinitionParseError::GeneratedParser {
+            at: fln_parse::BytePos(7),
+            error: fln_parse::builtin_interpreter::ParserFailure::Description(
+                fln_parse::builtin_interpreter::CompileError::UnresolvedDecl(
+                    "Test.unsupported".to_owned(),
+                ),
+            ),
+        };
+        match header_failure(uri, source, &capability) {
+            ProjectionSnapshot::Inconclusive(value) => {
+                assert_eq!(value.cause_class, "capability");
+                assert!(
+                    value
+                        .detail
+                        .text()
+                        .starts_with("file:///tmp/Header.lean:2:0:"),
+                    "{}",
+                    value.detail.text()
+                );
+            }
+            other => panic!("header capability stop must project as Inconclusive, got {other:?}"),
+        }
+
+        let resource = fln_parse::NatDefinitionParseError::GeneratedParser {
+            at: fln_parse::BytePos(7),
+            error: fln_parse::builtin_interpreter::ParserFailure::Description(
+                fln_parse::builtin_interpreter::CompileError::DepthExceeded("Test.deep".to_owned()),
+            ),
+        };
+        assert!(matches!(
+            header_failure(uri, source, &resource),
+            ProjectionSnapshot::Inconclusive(value) if value.cause_class == "resource"
+        ));
+    }
 }

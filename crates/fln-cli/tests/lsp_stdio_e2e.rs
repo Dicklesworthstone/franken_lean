@@ -413,3 +413,68 @@ fn installed_lsp_doors_fail_rejected_version_waits_and_resume_after_full_save() 
         );
     }
 }
+
+#[test]
+fn installed_lsp_doors_publish_capability_stops_as_inconclusive_nonanswers() {
+    const CAP_URI: &str = "file:///tmp/CapabilityStop.lean";
+    const ERR_URI: &str = "file:///tmp/ElaborationError.lean";
+    let session = [
+        r#"{"jsonrpc":"2.0","id":"init","method":"initialize","params":{}}"#,
+        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+        // Capability stop (unknown option — FL-INV-07 nonanswer, never an error diagnostic).
+        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/CapabilityStop.lean","languageId":"lean4","version":1,"text":"set_option trace.Meta.synthInstance true\ndef answer : Nat := 42"}}}"#,
+        r#"{"jsonrpc":"2.0","id":"cap-wait","method":"textDocument/waitForDiagnostics","params":{"uri":"file:///tmp/CapabilityStop.lean","version":1}}"#,
+        // Control: ordinary elaboration refusal still publishes an error diagnostic at its position.
+        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/ElaborationError.lean","languageId":"lean4","version":1,"text":"def broken : Nat := missing"}}}"#,
+        r#"{"jsonrpc":"2.0","id":"err-wait","method":"textDocument/waitForDiagnostics","params":{"uri":"file:///tmp/ElaborationError.lean","version":1}}"#,
+        r#"{"jsonrpc":"2.0","id":"shutdown","method":"shutdown"}"#,
+        r#"{"jsonrpc":"2.0","method":"exit"}"#,
+    ];
+
+    for (label, binary, arguments) in [
+        ("fln", env!("CARGO_BIN_EXE_fln"), &["serve-lsp"][..]),
+        ("lean", env!("CARGO_BIN_EXE_lean"), &["--server"][..]),
+    ] {
+        let (status, messages, stderr) = run_session(binary, arguments, &session);
+        assert!(status.success(), "{label}: {stderr}");
+        assert!(stderr.is_empty(), "{label}: {stderr}");
+
+        let cap_wait = lsp_response_index(&messages, "cap-wait");
+        let cap_slice = &messages[..cap_wait];
+        assert!(
+            cap_slice.iter().any(|message| {
+                message.contains("$/lean/diagnosticOutcome")
+                    && message.contains(r#""outcome":"inconclusive""#)
+                    && message.contains(r#""authority":false"#)
+                    && message.contains(r#""causeClass":"capability""#)
+                    && message.contains(CAP_URI)
+            }),
+            "{label}: capability stop must publish $/lean/diagnosticOutcome with authority:false and causeClass:capability: {cap_slice:#?}"
+        );
+        assert!(
+            !cap_slice.iter().any(|message| {
+                message.contains("textDocument/publishDiagnostics")
+                    && message.contains(CAP_URI)
+                    && message.contains(r#""severity":1"#)
+            }),
+            "{label}: capability stop must not publish a Severity::Error diagnostic: {cap_slice:#?}"
+        );
+
+        let err_wait = lsp_response_index(&messages, "err-wait");
+        let err_slice = &messages[cap_wait + 1..err_wait];
+        assert!(
+            err_slice.iter().any(|message| {
+                message.contains("textDocument/publishDiagnostics")
+                    && message.contains(ERR_URI)
+                    && message.contains(r#""severity":1"#)
+            }),
+            "{label}: elaboration refusal control must publish Severity::Error diagnostic: {err_slice:#?}"
+        );
+        assert!(
+            !err_slice
+                .iter()
+                .any(|message| message.contains("$/lean/diagnosticOutcome")),
+            "{label}: elaboration refusal control must not emit diagnosticOutcome: {err_slice:#?}"
+        );
+    }
+}

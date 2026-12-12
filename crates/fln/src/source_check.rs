@@ -156,7 +156,7 @@ impl SourceCheckError {
 /// Parser execution limits and unsupported descriptions are nonanswers, not
 /// judgments that the source is malformed. Keep this shared by source checking
 /// and inspection paths that retain parser errors in a module header wrapper.
-pub(crate) fn classify_parse_error(
+pub fn classify_parse_error(
     error: &fln_parse::NatDefinitionParseError,
 ) -> (&'static str, bool, u8) {
     use fln_parse::builtin_interpreter::{CompileError, ParserFailure};
