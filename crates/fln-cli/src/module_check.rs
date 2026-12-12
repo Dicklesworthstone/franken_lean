@@ -1979,6 +1979,17 @@ fn compare_challenge(config: CompareConfig) -> Result<MultiplexerOutput> {
                     format!("challenge closure does not declare theorem `{label}`"),
                 ));
             };
+            // A challenge target must itself be a theorem, not merely an axiom or
+            // definition with a matching type. Only the solution is kernel-checked
+            // in this stage, so silently accepting another declaration kind would
+            // weaken the meaning of a successful statement comparison.
+            if !matches!(ch_info, ConstantInfo::Thm(_)) {
+                return Err(Failure::new(
+                    1,
+                    "statement-mismatch",
+                    format!("challenge declaration `{label}` is not a Theorem"),
+                ));
+            }
             let sol_cv = sol_info.constant_val();
             let ch_cv = ch_info.constant_val();
             if sol_cv.level_params != ch_cv.level_params
