@@ -8,8 +8,11 @@ use std::collections::BTreeSet;
 mod group;
 mod inhabitant;
 mod local;
+pub use group::{
+    PublicOrdinaryGroup, elaborate_group, elaborate_ordinary_group,
+    elaborate_ordinary_group_public, is_ordinary_group_member,
+};
 pub(in crate::source) use group::{elaborate_computed_group, elaborate_computed_headers};
-pub use group::{elaborate_group, elaborate_ordinary_group, is_ordinary_group_member};
 #[cfg(test)]
 mod codegen_tests;
 

@@ -324,6 +324,78 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn admit_hidden_public_ordinary_group(
+        &self,
+        public: &Engine,
+        members: &[fln_syntax::tree::Syntax],
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        public_scope: &fln_elab::source::scope::SourceScope,
+        private_scope: &fln_elab::source::scope::SourceScope,
+    ) -> Result<Outcome<PublicSourceAdmission>, EngineExecutionError> {
+        let worlds = fln_elab::source::TheoremWorlds {
+            public: public.environment(),
+            private: self.environment(),
+            public_scope,
+            private_scope,
+        };
+        let group =
+            match elaboration_outcome(fln_elab::source::partial::elaborate_ordinary_group_public(
+                members,
+                &worlds,
+                limits.kernel,
+            ))? {
+                Outcome::Complete(group) => group,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+        let private_implementation =
+            match self.admit_partial_result(&group.private, options, limits)? {
+                Outcome::Complete(checked) => checked,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+        let exported: std::collections::BTreeSet<&Name> = group.exported_names.iter().collect();
+        let mut interfaces = Vec::with_capacity(group.exported_names.len());
+        for admitted in &private_implementation.admissions {
+            match &admitted.declaration {
+                Declaration::Defn(definition)
+                    if definition.safety == DefinitionSafety::Safe
+                        && exported.contains(&definition.base.name) =>
+                {
+                    interfaces.push(Declaration::Axiom(AxiomVal {
+                        base: definition.base.clone(),
+                        is_unsafe: false,
+                    }));
+                }
+                Declaration::Thm(theorem) if exported.contains(&theorem.base.name) => {
+                    interfaces.push(Declaration::Axiom(AxiomVal {
+                        base: theorem.base.clone(),
+                        is_unsafe: false,
+                    }));
+                }
+                _ => {}
+            }
+        }
+        if interfaces.len() != group.exported_names.len() {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "a hidden public ordinary mutual group must retain every exported member",
+            });
+        }
+        Ok(
+            match public.admit_declarations(&interfaces, options, limits)? {
+                Outcome::Complete(public) => Outcome::Complete(PublicSourceAdmission {
+                    public,
+                    private_implementation: Some(private_implementation),
+                    metadata_complete: true,
+                }),
+                Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
+                Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn admit_hidden_public_definition(
         &self,
         public: &Engine,

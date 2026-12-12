@@ -268,36 +268,72 @@ impl SourceScope {
     }
 
     /// Select the world of an already parsed or expanded atomic mutual group.
-    /// Only complete, uniformly public data bundles enter the exported world.
+    /// Uniformly public data bundles, uniformly exposed public ordinary groups,
+    /// and hidden public ordinary groups (including public theorems and mixed
+    /// hidden public + private siblings) enter the exported world; wholly
+    /// private groups remain in the private world.
     pub fn for_mutual_declarations(
         &self,
         members: &[Syntax],
     ) -> Result<Self, NatDefinitionElabError> {
         let mut exported = 0;
+        let mut exposed_exported = 0;
         let mut inductive = true;
+        let mut ordinary = true;
+        let mut theorem = false;
         for member in members {
-            exported += usize::from(self.for_declaration(member)?.exports_declaration());
+            let member_scope = self.for_declaration(member)?;
+            if member_scope.exports_declaration() {
+                exported += 1;
+                if member_scope.expose_definitions {
+                    exposed_exported += 1;
+                }
+            }
             let declaration = expect_node(
                 member,
                 &parser_kind(&["Command", "declaration"]),
                 2,
                 "mutual declaration",
             )?;
-            inductive &= declaration[1].kind() == Some(&parser_kind(&["Command", "inductive"]))
-                || declaration[1].kind() == Some(&parser_kind(&["Command", "classInductive"]));
+            let kind = declaration[1].kind();
+            inductive &= kind == Some(&parser_kind(&["Command", "inductive"]))
+                || kind == Some(&parser_kind(&["Command", "classInductive"]));
+            ordinary &= crate::source::partial::is_ordinary_group_member(member);
+            theorem |= kind == Some(&parser_kind(&["Command", "theorem"]));
         }
-        if exported != 0 && (exported != members.len() || !inductive) {
-            return Err(refused(
-                "uniformly public mutual inductives or wholly private mutual blocks",
-            ));
+        if exported != 0 {
+            if inductive {
+                if exported != members.len() {
+                    return Err(refused(
+                        "uniformly public mutual inductives or wholly private mutual blocks",
+                    ));
+                }
+            } else if ordinary {
+                if !theorem
+                    && exposed_exported != 0
+                    && !(exported == members.len() && exposed_exported == members.len())
+                {
+                    return Err(refused(
+                        "uniformly exposed public mutual definitions or hidden public mutual blocks",
+                    ));
+                }
+            } else {
+                return Err(refused(
+                    "uniformly public mutual inductives, ordinary mutual definitions, or wholly private mutual blocks",
+                ));
+            }
         }
-        // A complete public data bundle has one exported predecessor and
-        // one ordinary atomic admission. Never export a private sibling or
-        // expose a partial implementation just because another member is
-        // public. Explicit private members also override a public section.
+        // A complete public data bundle or uniformly exposed ordinary group has
+        // one exported predecessor and one ordinary atomic admission. Hidden
+        // public ordinary groups elaborate exported headers in the public world
+        // and full bodies in the private world, exporting only checked safe
+        // signatures. Explicit private members override a public section.
         let mut effective = self.clone();
         if effective.private_module.is_some() {
             effective.public_declarations = exported != 0;
+            if exported != 0 && ordinary {
+                effective.expose_definitions = !theorem && exposed_exported == members.len();
+            }
         }
         Ok(effective)
     }

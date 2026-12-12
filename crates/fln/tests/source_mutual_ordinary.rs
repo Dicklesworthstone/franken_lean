@@ -1422,7 +1422,7 @@ fn a_safe_mutual_body_cannot_acquire_unsafe_dependencies() {
     assert!(!base.environment().contains(&name("first")));
 }
 #[test]
-fn unhandled_modifiers_and_modern_visibility_are_not_silently_dropped() {
+fn unhandled_modifiers_are_not_silently_dropped() {
     let (base, limits) = engine();
     for source in [
         "mutual\n @[simp] theorem first : True := True.intro\nend",
@@ -1442,24 +1442,294 @@ fn unhandled_modifiers_and_modern_visibility_are_not_silently_dropped() {
             Err(fln_elab::NatDefinitionElabError::UnexpectedSyntax { .. })
         ));
     }
-    let members = fln_parse::command_scope::mutual::parse(b"mutual def first : Nat := 42 end")
-        .unwrap()
-        .unwrap();
-    let scope = fln_elab::source::scope::SourceScope {
-        private_module: Some(name("Hidden")),
-        ..Default::default()
+}
+
+#[test]
+fn module_mutual_definitions_match_pin_visibility_and_kinds() {
+    use fln::source_check::modules::SourceModuleCheckLimits;
+    use fln::{
+        ConstantInfo, OleanDecodeLimits, OleanWriteBudget, SourceModuleInput,
+        decode_olean_artifact, decode_olean_module_artifacts,
     };
-    assert!(matches!(
-        fln_elab::source::partial::elaborate_ordinary_group(
-            &members,
-            base.environment(),
-            limits.kernel,
-            &scope
+    use std::collections::BTreeMap;
+
+    let kind_of = |info: &ConstantInfo| match info {
+        ConstantInfo::Axiom(_) => "axiom",
+        ConstantInfo::Defn(_) => "defn",
+        ConstantInfo::Thm(_) => "thm",
+        ConstantInfo::Opaque(_) => "opaque",
+        ConstantInfo::Quot(_) => "quot",
+        ConstantInfo::Induct(_) => "induct",
+        ConstantInfo::Ctor(_) => "ctor",
+        ConstantInfo::Rec(_) => "rec",
+    };
+    let collect_mutual_kinds = |constants: &[ConstantInfo]| -> BTreeMap<String, &'static str> {
+        constants
+            .iter()
+            .filter_map(|info| {
+                let text = info.name().to_display_string();
+                let is_target = text == "p"
+                    || text == "q"
+                    || text == "t1"
+                    || text == "t2"
+                    || text.ends_with(".p")
+                    || text.ends_with(".q")
+                    || text.ends_with(".t1")
+                    || text.ends_with(".t2");
+                is_target.then(|| (text, kind_of(info)))
+            })
+            .collect()
+    };
+
+    struct ModuleMutualCase<'a> {
+        label: &'a str,
+        source: &'a str,
+        expected_public: &'a [(&'a str, &'a str)],
+        expected_private: &'a [(&'a str, &'a str)],
+    }
+
+    let limits = EngineAdmissionLimits::new(Budget::for_stack_bytes(8 * 1024 * 1024));
+    let base = Engine::from_environment(fln::Environment::new());
+    let build_limits = SourceModuleCheckLimits::new(SourceCheckLimits::new(limits));
+    let cases = [
+        ModuleMutualCase {
+            label: "DefaultPrivate",
+            source: "module\nprelude\ninductive N where | z : N | s : N → N\nmutual\n  def p : N := q\n  def q : N := N.z\nend\n",
+            expected_public: &[],
+            expected_private: &[
+                ("_private.DefaultPrivate.0.p", "defn"),
+                ("_private.DefaultPrivate.0.q", "defn"),
+            ],
+        },
+        ModuleMutualCase {
+            label: "BothPublic",
+            source: "module\nprelude\npublic inductive N where | z : N | s : N → N\nmutual\n  public def p : N := q\n  public def q : N := N.z\nend\n",
+            expected_public: &[("p", "axiom"), ("q", "axiom")],
+            expected_private: &[("p", "defn"), ("q", "defn")],
+        },
+        ModuleMutualCase {
+            label: "BothPrivate",
+            source: "module\nprelude\npublic inductive N where | z : N | s : N → N\nmutual\n  private def p : N := q\n  private def q : N := N.z\nend\n",
+            expected_public: &[],
+            expected_private: &[
+                ("_private.BothPrivate.0.p", "defn"),
+                ("_private.BothPrivate.0.q", "defn"),
+            ],
+        },
+        ModuleMutualCase {
+            label: "BothExposePublic",
+            source: "module\nprelude\npublic inductive N where | z : N | s : N → N\nmutual\n  @[expose] public def p : N := q\n  @[expose] public def q : N := N.z\nend\n",
+            expected_public: &[("p", "defn"), ("q", "defn")],
+            expected_private: &[("p", "defn"), ("q", "defn")],
+        },
+        ModuleMutualCase {
+            label: "PublicSection",
+            source: "module\nprelude\npublic section\ninductive N where | z : N | s : N → N\nmutual\n  def p : N := q\n  def q : N := N.z\nend\nend\n",
+            expected_public: &[("p", "axiom"), ("q", "axiom")],
+            expected_private: &[("p", "defn"), ("q", "defn")],
+        },
+        ModuleMutualCase {
+            label: "PublicTheorems",
+            source: "module\nprelude\npublic inductive P : Prop where | mk : P\nmutual\n  public theorem t1 : P := t2\n  public theorem t2 : P := P.mk\nend\n",
+            expected_public: &[("t1", "axiom"), ("t2", "axiom")],
+            expected_private: &[("t1", "thm"), ("t2", "thm")],
+        },
+        ModuleMutualCase {
+            label: "MixedHidden",
+            source: "module\nprelude\npublic inductive N where | z : N | s : N → N\nmutual\n  public def p : N := q\n  private def q : N := N.z\nend\n",
+            expected_public: &[("p", "axiom")],
+            expected_private: &[("p", "defn"), ("_private.MixedHidden.0.q", "defn")],
+        },
+    ];
+
+    for case in cases {
+        let module_label = case.label;
+        let source = case.source;
+        let expected_public = case.expected_public;
+        let expected_private = case.expected_private;
+        let module_name = name(module_label);
+        let built = base
+            .compile_source_modules(
+                &[SourceModuleInput {
+                    name: &module_name,
+                    source: source.as_bytes(),
+                }],
+                &module_name,
+                &KVMap::new(),
+                build_limits,
+                OleanWriteBudget::default(),
+            )
+            .unwrap_or_else(|error| panic!("{module_label} failed: {error:?}"))
+            .into_complete()
+            .unwrap_or_else(|outcome| panic!("{module_label} did not complete: {outcome:?}"));
+        let artifact = built
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.name == module_name)
+            .expect("emitted module artifact");
+        let companions = artifact
+            .companions
+            .as_ref()
+            .expect("module emits server/private companions");
+        let decoded_public =
+            decode_olean_artifact(&artifact.bytes, OleanDecodeLimits::new(1 << 20)).unwrap();
+        let decoded_full = decode_olean_module_artifacts(
+            &artifact.bytes,
+            &companions.server,
+            &companions.private,
+            OleanDecodeLimits::new(1 << 20),
+        )
+        .unwrap();
+        let expected_public_map: BTreeMap<String, &'static str> = expected_public
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v))
+            .collect();
+        let expected_private_map: BTreeMap<String, &'static str> = expected_private
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v))
+            .collect();
+        let actual_public = collect_mutual_kinds(&decoded_public.constants);
+        let actual_private = collect_mutual_kinds(&decoded_full.constants);
+        assert_eq!(
+            actual_public, expected_public_map,
+            "{module_label} public .olean mismatch"
+        );
+        assert_eq!(
+            actual_private, expected_private_map,
+            "{module_label} private .olean.private mismatch"
+        );
+        if let Some((pin_public, pin_private)) = oracle_module_artifacts(module_label, source) {
+            assert_eq!(
+                actual_public,
+                collect_mutual_kinds(&pin_public),
+                "{module_label} public .olean diverged from pinned lean"
+            );
+            assert_eq!(
+                actual_private,
+                collect_mutual_kinds(&pin_private),
+                "{module_label} private .olean.private diverged from pinned lean"
+            );
+        }
+    }
+
+    // Negative controls: private types cannot leak into public headers, private
+    // helpers cannot leak into exposed public bodies, mixed exposed+private is
+    // refused, and public mutual members cannot shadow local private names.
+    for (module_label, source) in [
+        (
+            "LeakHeader",
+            "module\nprelude\ninductive Secret where | mk : Secret\nmutual\n  public def p : Secret := q\n  public def q : Secret := Secret.mk\nend\n",
         ),
-        Err(fln_elab::NatDefinitionElabError::UnexpectedSyntax {
-            expected: "ordinary mutual group outside module visibility projection"
-        })
+        (
+            "LeakExposedBody",
+            "module\nprelude\npublic inductive N where | z : N | s : N → N\nprivate def secret : N := N.z\nmutual\n  @[expose] public def p : N := q\n  @[expose] public def q : N := secret\nend\n",
+        ),
+        (
+            "MixedExposed",
+            "module\nprelude\npublic inductive N where | z : N | s : N → N\nmutual\n  @[expose] public def p : N := q\n  private def q : N := N.z\nend\n",
+        ),
+        (
+            "ShadowPrivate",
+            "module\nprelude\npublic inductive N where | z : N | s : N → N\nprivate def p : N := N.z\nmutual\n  public def p : N := q\n  public def q : N := N.z\nend\n",
+        ),
+    ] {
+        oracle(source, false);
+        let module_name = name(module_label);
+        let result = base.compile_source_modules(
+            &[SourceModuleInput {
+                name: &module_name,
+                source: source.as_bytes(),
+            }],
+            &module_name,
+            &KVMap::new(),
+            build_limits,
+            OleanWriteBudget::default(),
+        );
+        assert!(
+            result.is_err(),
+            "{module_label} should have been refused: {result:?}"
+        );
+    }
+}
+
+fn oracle_module_artifacts(
+    module_label: &str,
+    source: &str,
+) -> Option<(Vec<fln::ConstantInfo>, Vec<fln::ConstantInfo>)> {
+    use fln::{OleanDecodeLimits, decode_olean_artifact, decode_olean_module_artifacts};
+    use std::{
+        path::PathBuf,
+        process::Command,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    static NEXT_MOD: AtomicUsize = AtomicUsize::new(0);
+    let pin = include_str!("../../../SUITE.lock")
+        .lines()
+        .find(|line| line.starts_with("reference leanprover/lean4 "))
+        .unwrap();
+    let field = |key: &str| {
+        pin.split_whitespace()
+            .find_map(|word| word.strip_prefix(key))
+            .unwrap()
+    };
+    let tag = field("tag=");
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| {
+                PathBuf::from(home)
+                    .join(".elan/toolchains")
+                    .join(format!("leanprover--lean4---{tag}"))
+                    .join("lib/lean")
+            })
+        });
+    let executable = lib
+        .and_then(|lib| lib.parent()?.parent().map(|p| p.join("bin/lean")))
+        .filter(|path| path.is_file());
+    let Some(executable) = executable else {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "pinned Reference required"
+        );
+        return None;
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "fln-ordinary-mutual-mod-{}-{}",
+        std::process::id(),
+        NEXT_MOD.fetch_add(1, Ordering::Relaxed)
     ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source_path = dir.join(format!("{module_label}.lean"));
+    let olean_path = dir.join(format!("{module_label}.olean"));
+    std::fs::write(&source_path, source).unwrap();
+    let output = Command::new(executable)
+        .arg("-R")
+        .arg(&dir)
+        .arg("-o")
+        .arg(&olean_path)
+        .arg(&source_path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "pinned lean rejected {module_label}:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let public_bytes = std::fs::read(&olean_path).unwrap();
+    let server_bytes = std::fs::read(olean_path.with_extension("olean.server")).unwrap();
+    let private_bytes = std::fs::read(olean_path.with_extension("olean.private")).unwrap();
+    let public_decoded =
+        decode_olean_artifact(&public_bytes, OleanDecodeLimits::new(1 << 20)).unwrap();
+    let full_decoded = decode_olean_module_artifacts(
+        &public_bytes,
+        &server_bytes,
+        &private_bytes,
+        OleanDecodeLimits::new(1 << 20),
+    )
+    .unwrap();
+    Some((public_decoded.constants, full_decoded.constants))
 }
 #[test]
 fn duplicate_names_and_invalid_late_bodies_leave_the_predecessor_unchanged() {

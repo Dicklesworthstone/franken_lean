@@ -126,12 +126,20 @@ fn member(syntax: &Syntax, computed: bool) -> Result<(&Syntax, bool), NatDefinit
             expect_empty_null(modifier, "safe computed-field getter without partial")?;
         }
     } else {
-        // Visibility and attribute publication are effects, not permission to drop
-        // syntax. Keep unsupported effects outside this atomic aperture.
-        for modifier in &modifiers[1..] {
+        // Visibility and exposure attributes are handled by module projection;
+        // other attributes and modifiers remain outside this atomic aperture.
+        for attribute in scope::visibility::attributes(&modifiers[1])? {
+            if scope::visibility::exposure_attribute(attribute)?.is_none() {
+                return Err(refusal(
+                    "ordinary mutual declaration without unsupported attributes",
+                ));
+            }
+        }
+        scope::visibility::modifier(&modifiers[2])?;
+        for modifier in &modifiers[3..] {
             expect_empty_null(
                 modifier,
-                "ordinary mutual declaration without attributes or modifiers",
+                "ordinary mutual declaration without unsupported modifiers",
             )?;
         }
     }
@@ -151,6 +159,98 @@ fn member(syntax: &Syntax, computed: bool) -> Result<(&Syntax, bool), NatDefinit
         "mutual def, abbrev, or theorem",
     )?;
     Ok((&parts[1], theorem))
+}
+
+/// A hidden-body public ordinary mutual group: every exported member's
+/// signature has already passed header elaboration in `worlds.public`, while
+/// `private` holds the complete checked candidate batch for `worlds.private`.
+pub struct PublicOrdinaryGroup {
+    pub exported_names: Vec<Name>,
+    pub private: ElaboratedPartial,
+}
+
+/// Elaborate a hidden-body public ordinary mutual group (including public
+/// theorems and mixed hidden public + private siblings). Exported headers are
+/// elaborated in `worlds.public` so no private type or constant can leak into
+/// a public signature, then the full group elaborates in `worlds.private`.
+pub fn elaborate_ordinary_group_public(
+    members: &[Syntax],
+    worlds: &TheoremWorlds<'_>,
+    kernel: Budget,
+) -> Result<PublicOrdinaryGroup, NatDefinitionElabError> {
+    if members.is_empty() || members.len() > 8 {
+        return Err(refusal("one to eight ordinary mutual declarations"));
+    }
+    let mut meter = Context::scoped(worlds.public, kernel, worlds.public_scope)?;
+    let mut exported_names = Vec::new();
+    let mut exported_members = Vec::new();
+    let mut reserved = HashSet::new();
+    for syntax in members {
+        meter.tick()?;
+        let (id, _) = member(syntax, false)?;
+        let private_member_scope = worlds.private_scope.for_declaration(syntax)?;
+        if !private_member_scope.exports_declaration() {
+            continue;
+        }
+        let mut public_member_scope = worlds.public_scope.for_declaration(syntax)?;
+        public_member_scope.public_declarations = true;
+        let parts = expect_node(
+            id,
+            &parser_kind(&["Command", "declId"]),
+            2,
+            "mutual member name",
+        )?;
+        let Syntax::Ident { val, .. } = &parts[0] else {
+            return Err(refusal("named ordinary mutual declaration"));
+        };
+        let name = public_member_scope
+            .declaration_name(val)
+            .map_err(|_| failure(SourceInferenceError::Scope))?;
+        if worlds.public.contains(&name) || !reserved.insert(name.clone()) {
+            return Err(refusal("fresh distinct ordinary mutual names"));
+        }
+        public_member_scope.check_public_name(&name, worlds.private)?;
+        exported_names.push(name);
+        exported_members.push((syntax, public_member_scope));
+    }
+    if exported_names.is_empty() {
+        return Err(refusal("at least one public ordinary mutual declaration"));
+    }
+    let prototype = Group {
+        names: exported_names.clone(),
+        header_only: true,
+        ..Group::default()
+    };
+    for (syntax, public_member_scope) in &exported_members {
+        let mut context =
+            fork_scoped_with_caches(&meter, worlds.public, kernel, public_member_scope)?;
+        context.partial = Some(State {
+            kind: Kind::Unsafe,
+            group: Some(prototype.clone()),
+            ..State::default()
+        });
+        let Declaration::Axiom(header) = definition_in_context(syntax, &mut context)? else {
+            return Err(refusal("explicit ordinary mutual header"));
+        };
+        if header.is_unsafe {
+            return Err(refusal("a safe ordinary mutual header"));
+        }
+        absorb_child_caches(&mut meter, &context);
+    }
+    let mut private_meter = Context::scoped(worlds.private, kernel, worlds.private_scope)?;
+    private_meter.txn.budget = meter.txn.budget;
+    let private = elaborate_with_meter(
+        members,
+        worlds.private,
+        kernel,
+        worlds.private_scope,
+        private_meter,
+        false,
+    )?;
+    Ok(PublicOrdinaryGroup {
+        exported_names,
+        private,
+    })
 }
 
 /// Collect all signatures before any body. The existing group's direct-name
@@ -263,11 +363,6 @@ fn elaborate_with_meter(
     if members.is_empty() || members.len() > 8 {
         return Err(refusal("one to eight ordinary mutual declarations"));
     }
-    if scope.private_module.is_some() && !computed {
-        return Err(refusal(
-            "ordinary mutual group outside module visibility projection",
-        ));
-    }
     let section_types: Vec<_> = scope
         .variables
         .locals()
@@ -280,12 +375,18 @@ fn elaborate_with_meter(
         .into_iter()
         .collect();
     let mut names = Vec::new();
+    let mut scopes = Vec::new();
     let mut reserved = HashSet::new();
     let mut proof_group = None;
     let mut level_names: Option<Vec<Name>> = None;
     for syntax in members {
         meter.tick()?;
         let (id, theorem) = member(syntax, computed)?;
+        let member_scope = if computed {
+            scope.clone()
+        } else {
+            scope.for_declaration(syntax)?
+        };
         if proof_group.is_some_and(|previous| previous != theorem) {
             return Err(refusal("mutual group cannot mix theorems and definitions"));
         }
@@ -310,13 +411,14 @@ fn elaborate_with_meter(
         let Syntax::Ident { val, .. } = &parts[0] else {
             return Err(refusal("named ordinary mutual declaration"));
         };
-        let name = scope
+        let name = member_scope
             .declaration_name(val)
             .map_err(|_| failure(SourceInferenceError::Scope))?;
         if environment.contains(&name) || !reserved.insert(name.clone()) {
             return Err(refusal("fresh distinct ordinary mutual names"));
         }
         names.push(name);
+        scopes.push(member_scope);
     }
     let prototype = Group {
         names: names.clone(),
@@ -324,8 +426,8 @@ fn elaborate_with_meter(
         ..Group::default()
     };
     let mut headers = Vec::new();
-    for syntax in members {
-        let mut context = fork_scoped_with_caches(&meter, environment, kernel, scope)?;
+    for (syntax, member_scope) in members.iter().zip(&scopes) {
+        let mut context = fork_scoped_with_caches(&meter, environment, kernel, member_scope)?;
         context.partial = Some(State {
             kind: Kind::Unsafe,
             group: Some(prototype.clone()),
@@ -351,8 +453,8 @@ fn elaborate_with_meter(
     let mut universes = Vec::new();
     let mut hints = Vec::new();
     let theorem = proof_group == Some(true);
-    for syntax in members {
-        let mut context = fork_scoped_with_caches(&meter, environment, kernel, scope)?;
+    for (syntax, member_scope) in members.iter().zip(&scopes) {
+        let mut context = fork_scoped_with_caches(&meter, environment, kernel, member_scope)?;
         context.partial = Some(State {
             kind: Kind::Unsafe,
             group: Some(group.clone()),
@@ -462,6 +564,7 @@ fn elaborate_with_meter(
                 group: &group,
                 members,
                 names: &names,
+                scopes: &scopes,
                 bodies: &bodies,
                 hints: &hints,
                 headers: &headers,
@@ -581,6 +684,7 @@ struct Parts<'a> {
     group: &'a Group,
     members: &'a [Syntax],
     names: &'a [Name],
+    scopes: &'a [SourceScope],
     bodies: &'a [DefinitionVal],
     hints: &'a [MemberHint],
     headers: &'a [ConstantVal],
@@ -680,7 +784,8 @@ fn mutual_structural(
             let mut wrappers = Vec::new();
             let mut pieces = Vec::new();
             for (position, &index) in component.iter().enumerate() {
-                let mut context = fork_scoped_with_caches(meter, environment, kernel, scope)?;
+                let mut context =
+                    fork_scoped_with_caches(meter, environment, kernel, &parts.scopes[index])?;
                 context.partial = Some(State {
                     kind: Kind::Unsafe,
                     group: Some(parts.group.clone()),
@@ -881,6 +986,7 @@ fn mutual_well_founded(
         group,
         members: _,
         names,
+        scopes: _,
         bodies,
         hints,
         headers,

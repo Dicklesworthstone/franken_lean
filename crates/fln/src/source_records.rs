@@ -153,6 +153,46 @@ pub(crate) fn elaboration_outcome<T>(
     }
 }
 
+/// The group admissions record no compiler or tactic-table attributes. Refuse
+/// unsupported member attributes here rather than silently dropping them.
+fn reject_unsupported_mutual_attributes(
+    members: &[fln_syntax::tree::Syntax],
+) -> Result<(), EngineExecutionError> {
+    for member in members {
+        if !fln_elab::source::scope::simp::named::registrations(member)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?
+            .is_empty()
+        {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "named simp registration on a member of a mutual declaration",
+            });
+        }
+        if !fln_elab::source::scope::symm::registrations(member)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?
+            .is_empty()
+        {
+            return Err(EngineExecutionError::NotImplemented {
+                feature: "symmetry registration on a member of a mutual declaration",
+            });
+        }
+        if fln_elab::source::scope::simp::macro_inline_requested(member)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?
+        {
+            return Err(EngineExecutionError::Frontend(
+                DefinitionFrontendError::Elaborate(
+                    fln_elab::NatDefinitionElabError::UnexpectedSyntax {
+                        expected: "a `macro_inline` attribute on a non-recursive definition",
+                    },
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Register the seed's explicitly declared structures, including its generated
     /// numeric and coercion dictionaries. The normal structure journal checks
@@ -473,41 +513,7 @@ impl Engine {
                 return self.admit_existing_deriving(&request, None, options, limits);
             }
             ScopedCommandSyntax::Mutual(members) => {
-                // The group admissions below record no compiler attribute. The pin refuses
-                // `[macro_inline]` on a member of a recursive group (`isValidMacroInline`);
-                // refuse it on any member here rather than drop it.
-                for member in &members {
-                    if !fln_elab::source::scope::simp::named::registrations(member)
-                        .map_err(DefinitionFrontendError::Elaborate)
-                        .map_err(EngineExecutionError::Frontend)?
-                        .is_empty()
-                    {
-                        return Err(EngineExecutionError::NotImplemented {
-                            feature: "named simp registration on a member of a mutual declaration",
-                        });
-                    }
-                    if !fln_elab::source::scope::symm::registrations(member)
-                        .map_err(DefinitionFrontendError::Elaborate)
-                        .map_err(EngineExecutionError::Frontend)?
-                        .is_empty()
-                    {
-                        return Err(EngineExecutionError::NotImplemented {
-                            feature: "symmetry registration on a member of a mutual declaration",
-                        });
-                    }
-                    if fln_elab::source::scope::simp::macro_inline_requested(member)
-                        .map_err(DefinitionFrontendError::Elaborate)
-                        .map_err(EngineExecutionError::Frontend)?
-                    {
-                        return Err(EngineExecutionError::Frontend(
-                            DefinitionFrontendError::Elaborate(
-                                fln_elab::NatDefinitionElabError::UnexpectedSyntax {
-                                    expected: "a `macro_inline` attribute on a non-recursive definition",
-                                },
-                            ),
-                        ));
-                    }
-                }
+                reject_unsupported_mutual_attributes(&members)?;
                 if members.iter().any(|member| {
                     fln_elab::source::partial::is_partial(member)
                         || fln_elab::source::partial::is_unsafe_definition(member)
@@ -688,6 +694,22 @@ impl Engine {
                         Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
                         Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
                     },
+                );
+            }
+            ScopedCommandSyntax::Mutual(members)
+                if members
+                    .iter()
+                    .all(fln_elab::source::partial::is_ordinary_group_member)
+                    && !public_scope.expose_definitions =>
+            {
+                reject_unsupported_mutual_attributes(&members)?;
+                return self.admit_hidden_public_ordinary_group(
+                    public,
+                    &members,
+                    options,
+                    limits,
+                    public_scope,
+                    private_scope,
                 );
             }
             ScopedCommandSyntax::Definition(parsed)
