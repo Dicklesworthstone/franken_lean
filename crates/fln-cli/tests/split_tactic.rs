@@ -239,12 +239,12 @@ h : x = 0
 const IMPORTED: &str = r#"prelude
 import Init.Data.Nat.Div.Basic
 example (n : Nat) : (n + 2) / 2 < n + 3 := by
-  rw [Nat.div_eq]
+  rw [Nat.div_eq_ite]
   split
   trace_state
   all_goals sorry
 example (n : Nat) (h : n / 2 = 5) : 2 ≤ n := by
-  rw [Nat.div_eq] at h
+  rw [Nat.div_eq_ite] at h
   split at h
   next hn => exact hn.2
   next => exact Nat.noConfusion h
@@ -566,6 +566,7 @@ const SOURCE_CONDITIONALS: &str = r#"prelude
 import Init.SimpLemmas
 import Init.ByCases
 set_option linter.unusedVariables false
+set_option linter.deprecated false
 example : (if True then 1 else 2) = 1 := by simp only [ite_true]
 example : (if True then 1 else 2) = 1 := by simp only [if_true]
 example : (if False then 1 else 2) = 2 := by simp only [ite_false]

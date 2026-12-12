@@ -77,7 +77,9 @@ fn conditional(term: &Expr) -> Option<Conditional> {
             dependent: name == &Name::from_components(["dite"]),
         });
     }
-    if name != &Name::from_components(["Decidable", "rec"]) {
+    if name != &Name::from_components(["Decidable", "rec"])
+        && name != &Name::from_components(["Decidable", "falseTrueCases"])
+    {
         return None;
     }
     let ExprNode::Lam { body, .. } = b.node() else {

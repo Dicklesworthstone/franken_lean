@@ -266,15 +266,26 @@ impl Preparation<'_> {
                 })?;
             self.macro_inline = Some(names);
         }
-        if !self
+        let effective = if self
             .macro_inline
             .as_ref()
             .is_some_and(|names| names.contains(callee))
         {
+            callee.clone()
+        } else if self.implementation_target(callee)?.is_none()
+            && let Some(target) = self.bool_internal_csimp_target(callee)?
+            && self
+                .macro_inline
+                .as_ref()
+                .is_some_and(|names| names.contains(&target))
+        {
+            target
+        } else {
             return Ok(None);
-        }
+        };
         // The journal read admitted only a non-mutual definition under this name.
-        let Some(ConstantInfo::Defn(definition)) = self.environment.find(callee).cloned() else {
+        let Some(ConstantInfo::Defn(definition)) = self.environment.find(&effective).cloned()
+        else {
             return Err(unsupported("macro_inline definition"));
         };
         if definition.base.level_params.len() != levels.len() {

@@ -114,12 +114,19 @@ impl Dependencies {
         arguments: &[Expr],
         named: &[Name],
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
-        if !self.macro_inline.contains(declaration) {
+        let effective = if self.macro_inline.contains(declaration) {
+            declaration.clone()
+        } else if self.implemented_by.implementation(declaration).is_none()
+            && let Some(target) = self.bool_internal_csimp_target(declaration)
+            && self.macro_inline.contains(&target)
+        {
+            target
+        } else {
             return Ok(None);
-        }
-        let Some(ConstantInfo::Defn(definition)) = self.environment.find(declaration) else {
+        };
+        let Some(ConstantInfo::Defn(definition)) = self.environment.find(&effective) else {
             return Err(failure(SourceInferenceError::MacroInlineJournal(
-                crate::macro_inline::MacroInlineError::NotADefinition(declaration.clone()),
+                crate::macro_inline::MacroInlineError::NotADefinition(effective),
             )));
         };
         if definition.base.level_params.len() != levels.len() {
@@ -177,6 +184,115 @@ impl Dependencies {
         Ok(())
     }
 
+    /// Lean v4.36+ marks `Bool.and`, `Bool.or`, and `Bool.not` `noncomputable`
+    /// with `@[csimp]` theorems equating them to computable `Bool.Internal.{and,or,not}`.
+    /// Replace only when canonical `Eq`, the admitted equation theorem, and the
+    /// safe computable target all exist in this environment.
+    fn bool_internal_csimp_target(&self, declaration: &Name) -> Option<Name> {
+        let bool_name = Name::from_components(["Bool"]);
+        let (target_label, thm_label, binary) =
+            if declaration == &Name::str(bool_name.clone(), "and") {
+                ("Bool.Internal.and", "Bool.and_eq_internalAnd", true)
+            } else if declaration == &Name::str(bool_name.clone(), "or") {
+                ("Bool.Internal.or", "Bool.or_eq_internalOr", true)
+            } else if declaration == &Name::str(bool_name.clone(), "not") {
+                ("Bool.Internal.not", "Bool.not_eq_internalNot", false)
+            } else {
+                return None;
+            };
+        let target = Name::from_components(target_label.split('.'));
+        let theorem = Name::from_components(thm_label.split('.'));
+        let Some(ConstantInfo::Defn(src_def)) = self.environment.find(declaration) else {
+            return None;
+        };
+        let Some(ConstantInfo::Defn(tgt_def)) = self.environment.find(&target) else {
+            return None;
+        };
+        let Some(ConstantInfo::Thm(eq_thm)) = self.environment.find(&theorem) else {
+            return None;
+        };
+        let eq_name = Name::from_components(["Eq"]);
+        let Some(ConstantInfo::Induct(eq_ind)) = self.environment.find(&eq_name) else {
+            return None;
+        };
+        if eq_ind.is_unsafe
+            || eq_ind.ctors.as_slice() != [Name::from_components(["Eq", "refl"])]
+            || !src_def.base.level_params.is_empty()
+            || !tgt_def.base.level_params.is_empty()
+            || !eq_thm.base.level_params.is_empty()
+            || tgt_def.safety != fln_env::constants::DefinitionSafety::Safe
+        {
+            return None;
+        }
+        let ExprNode::App { f, a: rhs } = eq_thm.base.type_.node() else {
+            return None;
+        };
+        let ExprNode::App { f, a: lhs } = f.node() else {
+            return None;
+        };
+        let ExprNode::App {
+            f: eq_head,
+            a: fn_ty,
+        } = f.node()
+        else {
+            return None;
+        };
+        let is_bool_const = |e: &Expr| {
+            matches!(
+                e.node(),
+                ExprNode::Const { name, levels } if name == &bool_name && levels.is_empty()
+            )
+        };
+        let fn_ty_matches = match fn_ty.node() {
+            ExprNode::ForallE {
+                binder_type,
+                body,
+                binder_info: BinderInfo::Default,
+                ..
+            } if is_bool_const(binder_type) => {
+                if binary {
+                    matches!(
+                        body.node(),
+                        ExprNode::ForallE {
+                            binder_type: second,
+                            body: result,
+                            binder_info: BinderInfo::Default,
+                            ..
+                        } if is_bool_const(second) && is_bool_const(result)
+                    )
+                } else {
+                    is_bool_const(body)
+                }
+            }
+            _ => false,
+        };
+        if !fn_ty_matches
+            || !matches!(
+                eq_head.node(),
+                ExprNode::Const { name, levels }
+                    if name == &eq_name && levels.as_slice() == [Level::one()]
+            )
+            || !matches!(
+                lhs.node(),
+                ExprNode::Const { name, levels } if name == declaration && levels.is_empty()
+            )
+            || !matches!(
+                rhs.node(),
+                ExprNode::Const { name, levels } if name == &target && levels.is_empty()
+            )
+        {
+            return None;
+        }
+        if self.names.contains(&target)
+            || self
+                .names
+                .contains(&Name::str(target.clone(), "_unsafe_rec"))
+        {
+            return None;
+        }
+        Some(target)
+    }
+
     /// Projection erasure cannot borrow a logical field body's semantics when
     /// another executable implementation (including a companion) was selected.
     pub(super) fn has_runtime_override(&self, declaration: &Name) -> bool {
@@ -185,13 +301,17 @@ impl Dependencies {
             || self
                 .environment
                 .contains(&Name::str(declaration.clone(), "_unsafe_rec"))
+            || self.bool_internal_csimp_target(declaration).is_some()
     }
 
     pub(super) fn check(&self, declaration: &Name) -> Result<(), NatDefinitionElabError> {
-        let selected = self
-            .implemented_by
-            .implementation(declaration)
-            .unwrap_or(declaration);
+        let explicit = self.implemented_by.implementation(declaration);
+        let csimp = if explicit.is_none() {
+            self.bool_internal_csimp_target(declaration)
+        } else {
+            None
+        };
+        let selected = explicit.or(csimp.as_ref()).unwrap_or(declaration);
         // ToLCNF.checkComputable also inspects the recursive executable sibling:
         // a tolerated compiler failure can tag only that implementation, not
         // the logical declaration. This is an exact Name child, never a display
@@ -684,5 +804,189 @@ mod tests {
             Err(NatDefinitionElabError::Inference(SourceInferenceError::NoncomputableDependency(name))) if name == n("usable")));
         context.source_scope.noncomputable_section = true;
         assert_eq!(context.check_definition_codegen(&term("usable")), Ok(true));
+    }
+
+    #[test]
+    fn bool_internal_csimp_target_requires_admitted_equation_and_computable_target() {
+        let mut env = environment();
+        let bool_ty = Expr::const_(n("Bool"), vec![]);
+        let u = Name::str(Name::anonymous(), "u");
+        let eq_ind = fln_env::constants::InductiveVal {
+            base: ConstantVal {
+                name: n("Eq"),
+                level_params: vec![u.clone()],
+                type_: Expr::forall_e(
+                    Name::str(Name::anonymous(), "α"),
+                    Expr::sort(Level::param(u)),
+                    Expr::forall_e(
+                        Name::str(Name::anonymous(), "a"),
+                        Expr::bvar(0).unwrap(),
+                        Expr::forall_e(
+                            Name::str(Name::anonymous(), "b"),
+                            Expr::bvar(1).unwrap(),
+                            Expr::sort(Level::zero()),
+                            BinderInfo::Default,
+                        ),
+                        BinderInfo::Default,
+                    ),
+                    BinderInfo::Implicit,
+                ),
+            },
+            num_params: 2,
+            num_indices: 1,
+            all: vec![n("Eq")],
+            ctors: vec![n("Eq.refl")],
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        };
+        let bool_ind = fln_env::constants::InductiveVal {
+            base: ConstantVal {
+                name: n("Bool"),
+                level_params: vec![],
+                type_: Expr::sort(Level::one()),
+            },
+            num_params: 0,
+            num_indices: 0,
+            all: vec![n("Bool")],
+            ctors: vec![n("Bool.false"), n("Bool.true")],
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        };
+        env = env.add_decl(ConstantInfo::Induct(eq_ind)).unwrap();
+        env = env.add_decl(ConstantInfo::Induct(bool_ind)).unwrap();
+        let unary_ty = Expr::forall_e(
+            Name::str(Name::anonymous(), "x"),
+            bool_ty.clone(),
+            bool_ty.clone(),
+            BinderInfo::Default,
+        );
+        let id_bool = Expr::lam(
+            Name::str(Name::anonymous(), "x"),
+            bool_ty.clone(),
+            Expr::bvar(0).unwrap(),
+            BinderInfo::Default,
+        );
+        env = definition(&env, "Bool.not", unary_ty.clone(), id_bool.clone());
+        env = definition(&env, "Bool.Internal.not", unary_ty.clone(), id_bool);
+        env = crate::noncomputable::register(&env, &n("Bool.not")).unwrap();
+        let call_not = Typed {
+            type_: bool_ty.clone(),
+            value: Expr::app(
+                Expr::const_(n("Bool.not"), vec![]),
+                Expr::const_(n("Bool.true"), vec![]),
+            ),
+        };
+        // Negative control: without the admitted Eq theorem, noncomputable Bool.not is refused.
+        assert!(matches!(
+            Context::new(&env, Budget::DEFAULT).check_definition_codegen(&call_not),
+            Err(NatDefinitionElabError::Inference(
+                SourceInferenceError::NoncomputableDependency(name)
+            )) if name == n("Bool.not")
+        ));
+        let eq_ty = Expr::app(
+            Expr::app(
+                Expr::app(Expr::const_(n("Eq"), vec![Level::one()]), unary_ty),
+                Expr::const_(n("Bool.not"), vec![]),
+            ),
+            Expr::const_(n("Bool.Internal.not"), vec![]),
+        );
+        let with_thm = env
+            .add_decl(ConstantInfo::Thm(fln_env::constants::TheoremVal {
+                base: ConstantVal {
+                    name: n("Bool.not_eq_internalNot"),
+                    level_params: vec![],
+                    type_: eq_ty,
+                },
+                value: Expr::const_(n("Eq.refl"), vec![]),
+                all: vec![n("Bool.not_eq_internalNot")],
+            }))
+            .unwrap();
+        // Positive control: with the admitted Eq theorem and safe computable target, it compiles.
+        assert_eq!(
+            Context::new(&with_thm, Budget::DEFAULT).check_definition_codegen(&call_not),
+            Ok(false)
+        );
+        // Negative control: if the target itself is noncomputable, refusal stays in force.
+        let nc_target = crate::noncomputable::register(&with_thm, &n("Bool.Internal.not")).unwrap();
+        assert!(matches!(
+            Context::new(&nc_target, Budget::DEFAULT).check_definition_codegen(&call_not),
+            Err(NatDefinitionElabError::Inference(
+                SourceInferenceError::NoncomputableDependency(name)
+            )) if name == n("Bool.not")
+        ));
+        // Positive control: Bool.and csimp forwards @[macro_inline] from Bool.Internal.and
+        // so an unused noncomputable second argument is discarded before checking.
+        let binary_ty = Expr::forall_e(
+            Name::str(Name::anonymous(), "x"),
+            bool_ty.clone(),
+            Expr::forall_e(
+                Name::str(Name::anonymous(), "y"),
+                bool_ty.clone(),
+                bool_ty.clone(),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        );
+        let drop_second = Expr::lam(
+            Name::str(Name::anonymous(), "x"),
+            bool_ty.clone(),
+            Expr::lam(
+                Name::str(Name::anonymous(), "y"),
+                bool_ty.clone(),
+                Expr::bvar(1).unwrap(),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        );
+        let with_and = definition(
+            &with_thm,
+            "Bool.and",
+            binary_ty.clone(),
+            drop_second.clone(),
+        );
+        let with_and = definition(
+            &with_and,
+            "Bool.Internal.and",
+            binary_ty.clone(),
+            drop_second,
+        );
+        let with_and = crate::noncomputable::register(&with_and, &n("Bool.and")).unwrap();
+        let with_and = crate::macro_inline::register(&with_and, &n("Bool.Internal.and")).unwrap();
+        let and_eq_ty = Expr::app(
+            Expr::app(
+                Expr::app(Expr::const_(n("Eq"), vec![Level::one()]), binary_ty),
+                Expr::const_(n("Bool.and"), vec![]),
+            ),
+            Expr::const_(n("Bool.Internal.and"), vec![]),
+        );
+        let with_and = with_and
+            .add_decl(ConstantInfo::Thm(fln_env::constants::TheoremVal {
+                base: ConstantVal {
+                    name: n("Bool.and_eq_internalAnd"),
+                    level_params: vec![],
+                    type_: and_eq_ty,
+                },
+                value: Expr::const_(n("Eq.refl"), vec![]),
+                all: vec![n("Bool.and_eq_internalAnd")],
+            }))
+            .unwrap();
+        let short_circuit = Typed {
+            type_: bool_ty,
+            value: Expr::app(
+                Expr::app(
+                    Expr::const_(n("Bool.and"), vec![]),
+                    Expr::const_(n("Bool.false"), vec![]),
+                ),
+                Expr::const_(n("hidden"), vec![]),
+            ),
+        };
+        assert_eq!(
+            Context::new(&with_and, Budget::DEFAULT).check_definition_codegen(&short_circuit),
+            Ok(false)
+        );
     }
 }

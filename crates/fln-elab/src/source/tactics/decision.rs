@@ -933,6 +933,27 @@ impl Context {
         }
     }
 
+    /// Returns the 2-branch (`isFalse`/`isTrue`) eliminator for `Decidable`:
+    /// `"Decidable.falseTrueCases"` under Lean v4.36+ (`class Decidable | intro`,
+    /// whose `Decidable.rec` takes 1 minor), and `"Decidable.rec"` under the
+    /// 2-constructor seed.
+    pub(in crate::source) fn decidable_cases_eliminator(&self) -> &'static str {
+        if matches!(
+            self.txn
+                .env
+                .find(&Name::from_components(["Decidable", "rec"])),
+            Some(fln_env::constants::ConstantInfo::Rec(rec)) if rec.num_minors == 1
+        ) && self
+            .txn
+            .env
+            .contains(&Name::from_components(["Decidable", "falseTrueCases"]))
+        {
+            "Decidable.falseTrueCases"
+        } else {
+            "Decidable.rec"
+        }
+    }
+
     pub(in crate::source) fn decision_dictionary(
         &mut self,
         proposition: &Expr,

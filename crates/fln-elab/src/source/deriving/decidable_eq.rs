@@ -412,7 +412,7 @@ fn field_telescope(
         )?;
         call(
             context,
-            "Decidable.rec",
+            context.decidable_cases_eliminator(),
             &[proposition, motive, no, yes, dictionary],
         )?
     };

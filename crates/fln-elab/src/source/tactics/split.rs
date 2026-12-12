@@ -190,7 +190,10 @@ fn conditional(expr: &Expr, applied: bool) -> Option<Conditional> {
                     decision: Decision::Dictionary(args[2].clone()),
                 });
             }
-            if head == &name(&["Decidable", "rec"]) && is_constant_motive(&args[1]) {
+            if (head == &name(&["Decidable", "rec"])
+                || head == &name(&["Decidable", "falseTrueCases"]))
+                && is_constant_motive(&args[1])
+            {
                 return Some(Conditional {
                     form: Form::Recursor,
                     condition: args[0].clone(),
@@ -211,7 +214,8 @@ fn conditional(expr: &Expr, applied: bool) -> Option<Conditional> {
                 return None;
             };
             let bound = |arg: &Expr| matches!(arg.node(), ExprNode::BVar { idx: 0 });
-            if inner == &name(&["Decidable", "rec"])
+            if (inner == &name(&["Decidable", "rec"])
+                || inner == &name(&["Decidable", "falseTrueCases"]))
                 && inner_args.len() == 5
                 && is_constant_motive(&inner_args[1])
                 && bound(&inner_args[4])
@@ -638,11 +642,26 @@ impl Context {
         };
         // What conditional case splits and their reductions are built from.
         // Constructor matches use their own admitted recursor instead.
+        let decidable_elim = match self.txn.env.find(&name(&["Decidable", "rec"])) {
+            Some(ConstantInfo::Rec(rec)) if rec.num_minors == 1 => {
+                &["Decidable", "falseTrueCases"][..]
+            }
+            _ => &["Decidable", "rec"][..],
+        };
+        let ne_true_of_eq_false = if self
+            .txn
+            .env
+            .contains(&name(&["Bool", "ne_true_of_eq_false"]))
+        {
+            &["Bool", "ne_true_of_eq_false"][..]
+        } else {
+            &["ne_true_of_eq_false"][..]
+        };
         for required in [
-            &["Decidable", "rec"][..],
+            decidable_elim,
             &["Bool", "rec"],
             &["absurd"],
-            &["ne_true_of_eq_false"],
+            ne_true_of_eq_false,
             &["Eq", "refl"],
         ] {
             if !self.txn.env.contains(&name(required)) {
@@ -1351,7 +1370,7 @@ impl Context {
                     )
                 };
                 Ok(apps(
-                    constant("Decidable.rec", vec![arrow_level]),
+                    constant(self.decidable_cases_eliminator(), vec![arrow_level]),
                     [condition, motive, no, yes, dictionary.clone()],
                 ))
             }
@@ -1391,8 +1410,17 @@ impl Context {
                 let local = self.equality_local(premise(constant(other, vec![])))?;
                 let target = at(self, constant(other, vec![]))?;
                 let refutation = if side {
+                    let ne_true_lemma = if self
+                        .txn
+                        .env
+                        .contains(&name(&["Bool", "ne_true_of_eq_false"]))
+                    {
+                        "Bool.ne_true_of_eq_false"
+                    } else {
+                        "ne_true_of_eq_false"
+                    };
                     let distinct = apps(
-                        constant("ne_true_of_eq_false", vec![]),
+                        constant(ne_true_lemma, vec![]),
                         [constant("Bool.false", vec![]), reflexive("Bool.false")],
                     );
                     apps(
@@ -1553,7 +1581,7 @@ impl Context {
             minors.next().expect("isTrue minor"),
         );
         let value = apps(
-            constant("Decidable.rec", vec![level]),
+            constant(self.decidable_cases_eliminator(), vec![level]),
             [plan.condition, motive, no, yes, plan.dictionary],
         );
         let mut children = children.into_iter();
