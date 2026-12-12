@@ -717,6 +717,18 @@ fn manifest_probe(
         (workspace_root, toolchain_root),
     )?;
 
+    // Lean's FileWorker arms `pendingRefreshInfo?` at worker start and emits
+    // refresh requests after `refreshIntervalMs` (2000ms), unless a complete
+    // `semanticTokens/full` or `inlayHint` response arrives first and clears
+    // it. Wait for those server-initiated refresh requests before issuing the
+    // corresponding client requests so fast elaboration never races the timer.
+    for refresh_method in [
+        "workspace/semanticTokens/refresh",
+        "workspace/inlayHint/refresh",
+    ] {
+        let _ = server.wait_for_method(refresh_method, Duration::from_secs(20))?;
+    }
+
     let semantic_params = format!(
         "{{\"textDocument\":{{\"uri\":{}}}}}",
         json_quote(document_uri)
