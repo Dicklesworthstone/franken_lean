@@ -9,7 +9,8 @@ use std::path::Path;
 
 /// Beside the outputs, under the package's build directory.
 pub(crate) const FILE: &str = "fln-build.snapshot";
-const SCHEMA: &str = "fln.lake-build-snapshot/5";
+const SCHEMA: &str = "fln.lake-build-snapshot/6";
+const ILEAN_SCHEMA: &str = "fln.lake-build-snapshot/5";
 const CONFIGURATION_SCHEMA: &str = "fln.lake-build-snapshot/4";
 const IR_SCHEMA: &str = "fln.lake-build-snapshot/3";
 const COMPANION_SCHEMA: &str = "fln.lake-build-snapshot/2";
@@ -53,6 +54,7 @@ pub(crate) struct ModuleRow {
     pub(crate) artifact: String,
     pub(crate) artifact_digest: String,
     pub(crate) ir_digest: Option<String>,
+    pub(crate) ir_sig_digest: Option<String>,
     pub(crate) ilean_digest: Option<String>,
     pub(crate) companions: Option<CompanionDigests>,
     pub(crate) key: Option<String>,
@@ -87,6 +89,12 @@ impl ModuleRow {
         }
         if let Some(digest) = &self.ir_digest {
             files.push((artifact.with_extension("ir").display().to_string(), digest));
+        }
+        if let Some(digest) = &self.ir_sig_digest {
+            files.push((
+                artifact.with_extension("ir.sig").display().to_string(),
+                digest,
+            ));
         }
         if let Some(digest) = &self.ilean_digest {
             files.push((
@@ -191,6 +199,9 @@ impl Snapshot {
             if let Some(digest) = &module.ir_digest {
                 text.push_str(&line(&["ir", digest]));
             }
+            if let Some(digest) = &module.ir_sig_digest {
+                text.push_str(&line(&["ir.sig", digest]));
+            }
             if let Some(digest) = &module.ilean_digest {
                 text.push_str(&line(&["ilean", digest]));
             }
@@ -216,7 +227,14 @@ impl Snapshot {
         let schema = lines.next();
         if !matches!(
             schema,
-            Some(SCHEMA | CONFIGURATION_SCHEMA | IR_SCHEMA | COMPANION_SCHEMA | LEGACY_SCHEMA)
+            Some(
+                SCHEMA
+                    | ILEAN_SCHEMA
+                    | CONFIGURATION_SCHEMA
+                    | IR_SCHEMA
+                    | COMPANION_SCHEMA
+                    | LEGACY_SCHEMA
+            )
         ) {
             return Err(format!("not a {SCHEMA} snapshot"));
         }
@@ -261,7 +279,7 @@ impl Snapshot {
                     snapshot.targets.push(fields[1].clone());
                 }
                 ("configuration", 3)
-                    if matches!(schema, Some(SCHEMA | CONFIGURATION_SCHEMA))
+                    if matches!(schema, Some(SCHEMA | ILEAN_SCHEMA | CONFIGURATION_SCHEMA))
                         && stage <= 2
                         && index >= 2 =>
                 {
@@ -291,6 +309,7 @@ impl Snapshot {
                         artifact: fields[4].clone(),
                         artifact_digest: fields[5].clone(),
                         ir_digest: None,
+                        ir_sig_digest: None,
                         ilean_digest: None,
                         companions: None,
                         key: (fields[6] != "-").then(|| fields[6].clone()),
@@ -301,7 +320,13 @@ impl Snapshot {
                 ("companions", 3)
                     if matches!(
                         schema,
-                        Some(SCHEMA | CONFIGURATION_SCHEMA | IR_SCHEMA | COMPANION_SCHEMA)
+                        Some(
+                            SCHEMA
+                                | ILEAN_SCHEMA
+                                | CONFIGURATION_SCHEMA
+                                | IR_SCHEMA
+                                | COMPANION_SCHEMA
+                        )
                     ) && stage == 3
                         && owner == Some(true) =>
                 {
@@ -328,8 +353,10 @@ impl Snapshot {
                     });
                 }
                 ("ir", 2)
-                    if matches!(schema, Some(SCHEMA | CONFIGURATION_SCHEMA | IR_SCHEMA))
-                        && stage == 3
+                    if matches!(
+                        schema,
+                        Some(SCHEMA | ILEAN_SCHEMA | CONFIGURATION_SCHEMA | IR_SCHEMA)
+                    ) && stage == 3
                         && owner == Some(true) =>
                 {
                     let module = snapshot.modules.last_mut().ok_or_else(bad)?;
@@ -341,7 +368,21 @@ impl Snapshot {
                     }
                     module.ir_digest = Some(fields[1].clone());
                 }
-                ("ilean", 2) if schema == Some(SCHEMA) && stage == 3 && owner == Some(true) => {
+                ("ir.sig", 2) if schema == Some(SCHEMA) && stage == 3 && owner == Some(true) => {
+                    let module = snapshot.modules.last_mut().ok_or_else(bad)?;
+                    if module.ir_sig_digest.is_some()
+                        || !module.imports.is_empty()
+                        || fields[1].is_empty()
+                    {
+                        return Err(bad());
+                    }
+                    module.ir_sig_digest = Some(fields[1].clone());
+                }
+                ("ilean", 2)
+                    if matches!(schema, Some(SCHEMA | ILEAN_SCHEMA))
+                        && stage == 3
+                        && owner == Some(true) =>
+                {
                     let module = snapshot.modules.last_mut().ok_or_else(bad)?;
                     if module.ilean_digest.is_some()
                         || !module.imports.is_empty()
@@ -401,6 +442,7 @@ mod tests {
                 artifact: ".lake/build/lib/lean/Lib/Top.olean".to_owned(),
                 artifact_digest: digest(b"artifact"),
                 ir_digest: None,
+                ir_sig_digest: None,
                 ilean_digest: None,
                 companions: None,
                 key: None,
@@ -478,6 +520,7 @@ mod tests {
             COMPANION_SCHEMA,
             IR_SCHEMA,
             CONFIGURATION_SCHEMA,
+            ILEAN_SCHEMA,
         ] {
             assert_eq!(
                 Snapshot::parse(&snapshot.to_text().replace(SCHEMA, schema)).unwrap(),
@@ -584,6 +627,7 @@ mod tests {
             private: digest(b"private"),
         });
         module.ir_digest = Some(digest(b"ir"));
+        module.ir_sig_digest = Some(digest(b"ir.sig"));
         module.ilean_digest = Some(digest(b"ilean"));
         let artifact = Path::new("dependency/build/lib/lean/Lib/Top.olean");
         let paths = module
@@ -604,9 +648,43 @@ mod tests {
                     .display()
                     .to_string(),
                 artifact.with_extension("ir").display().to_string(),
+                artifact.with_extension("ir.sig").display().to_string(),
                 artifact.with_extension("ilean").display().to_string(),
             ],
         );
         assert!(paths.iter().all(|path| !path.contains("untrusted")));
+    }
+
+    #[test]
+    fn ir_sig_companions_participate_in_output_change_detection_and_legacy_v5_reads() {
+        let mut snapshot = sample();
+        snapshot.targets = vec!["+Lib.Top:ir".to_owned()];
+        let ir_digest = digest(b"native executable IR");
+        let ir_sig_digest = digest(b"native IR signature companion");
+        snapshot.modules[0].ir_digest = Some(ir_digest);
+        snapshot.modules[0].ir_sig_digest = Some(ir_sig_digest.clone());
+        let text = snapshot.to_text();
+        assert_eq!(Snapshot::parse(&text).unwrap(), snapshot);
+        let artifact = Path::new("current/Lib/Top.olean");
+        assert!(
+            snapshot.modules[0]
+                .output_files(artifact)
+                .contains(&("current/Lib/Top.ir.sig".to_owned(), ir_sig_digest.as_str(),))
+        );
+        let row = format!("ir.sig\t{ir_sig_digest}");
+        for broken in [
+            text.replace(SCHEMA, ILEAN_SCHEMA),
+            text.replace(&row, "ir.sig\t"),
+            text.replace(&row, &format!("{row}\n{row}")),
+            text.replace(&row, &format!("import\tLate\n{row}")),
+            text.replace("end\n", &format!("{row}\nend\n")),
+        ] {
+            assert!(Snapshot::parse(&broken).is_err(), "{broken}");
+        }
+        snapshot.modules[0].ir_sig_digest = None;
+        assert_eq!(
+            Snapshot::parse(&snapshot.to_text().replace(SCHEMA, ILEAN_SCHEMA)).unwrap(),
+            snapshot
+        );
     }
 }

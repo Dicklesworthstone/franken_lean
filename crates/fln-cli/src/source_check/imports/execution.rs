@@ -566,7 +566,7 @@ fn run_loaded(
                     }
                     // The selected provider's code companion must survive
                     // alongside the exact logical parts used by this build.
-                    for suffix in ["ir", "ilean"] {
+                    for suffix in ["ir", "ir.sig", "ilean"] {
                         let companion = import.artifact_path.with_extension(suffix);
                         if companion.is_file() {
                             family.push(companion);

@@ -3550,7 +3550,8 @@ fn export_int_big_arithmetic_division_and_truncation_match_pin_laws() {
         let retained = export_lean_int_big_mod(neg, tagged::boxi(0));
         assert_eq!(retained, neg);
         assert_eq!(crate::rc::read_header(neg).rc, before + 1);
-        export_lean_dec_ref_cold(retained);
+        crate::rc::dec_ref(retained);
+        assert_eq!(crate::rc::read_header(neg).rc, before);
 
         assert!(export_lean_int_big_eq(pos, pos));
         assert!(!export_lean_int_big_eq(pos, neg));
@@ -3575,7 +3576,8 @@ fn export_int_big_arithmetic_division_and_truncation_match_pin_laws() {
         let retained = export_lean_int_big_emod(neg, tagged::boxi(0));
         assert_eq!(retained, neg);
         assert_eq!(crate::rc::read_header(neg).rc, before + 1);
-        export_lean_dec_ref_cold(retained);
+        crate::rc::dec_ref(retained);
+        assert_eq!(crate::rc::read_header(neg).rc, before);
 
         let minus_three = export_lean_big_int64_to_int(-3);
         assert_eq!(scalar_int(export_lean_int_big_div(minus_three, neg)), 0);
@@ -6591,5 +6593,159 @@ fn export_dbg_trio_and_mk_io_error_family_serve_the_pins_names() {
         "exactly the two if_shared s-args survive — the pin's own leak, mirrored"
     );
     std::fs::remove_file(&base).ok();
+    crate::membrane::drain_small_bins_for_test();
+}
+
+#[test]
+fn inc_ref_huge_n_and_sticky_rc_protocol_match_v4_36_0() {
+    use crate::export::export_lean_inc_ref_huge_n;
+    use crate::rc::{RC_INC_MAX, RC_STICKY, RC_STUCK_ST};
+    let _g = lock();
+    // SAFETY: exclusive test allocations under the global suite lock; every
+    // object is frozen then unfrozen and released cleanly before return.
+    // UNSAFE-LEDGER: FLN-UL-0695
+    #[allow(unsafe_code)]
+    unsafe {
+        let mk = |s: &str| crate::object::mk_string_unchecked(s.as_bytes(), s.chars().count());
+        // 1. ST huge increment below overflow advances m_rc exactly.
+        let s = mk("huge-st");
+        export_lean_inc_ref_huge_n(s, RC_INC_MAX + 5);
+        assert_eq!(crate::rc::read_header(s).rc, 1 + (RC_INC_MAX as i32) + 5);
+
+        // 2. ST overflow freezes at RC_STUCK_ST; subsequent inc_ref_n and dec_ref are no-ops.
+        export_lean_inc_ref_huge_n(s, i32::MAX as usize);
+        assert_eq!(crate::rc::read_header(s).rc, RC_STUCK_ST);
+        crate::rc::inc_ref_n(s, 1);
+        assert_eq!(crate::rc::read_header(s).rc, RC_STUCK_ST);
+        crate::rc::dec_ref(s);
+        assert_eq!(crate::rc::read_header(s).rc, RC_STUCK_ST);
+
+        // 3. mark_mt on a stuck-ST parent flips parent -> RC_STICKY AND still walks its ST child!
+        let child = mk("child-under-stuck-st");
+        let parent = crate::object::alloc_ctor(0, 1, 0);
+        crate::object::ctor_set(parent, 0, child);
+        export_lean_inc_ref_huge_n(parent, i32::MAX as usize);
+        assert_eq!(crate::rc::read_header(parent).rc, RC_STUCK_ST);
+        assert_eq!(crate::rc::read_header(child).rc, 1);
+        crate::rc::mark_mt(parent);
+        assert_eq!(crate::rc::read_header(parent).rc, RC_STICKY);
+        assert_eq!(
+            crate::rc::read_header(child).rc,
+            -1,
+            "mark_mt must still traverse ST children of a stuck-ST object"
+        );
+
+        // 4. dec_child leaves a sticky child frozen and untouched when its holder dies.
+        let holder = crate::object::alloc_ctor(0, 1, 0);
+        crate::object::ctor_set(holder, 0, parent);
+        crate::rc::dec_ref(holder);
+        assert_eq!(
+            crate::rc::read_header(parent).rc,
+            RC_STICKY,
+            "dec_child must not fetch_add a sticky child"
+        );
+
+        // 5. Large ST count whose negation falls in the sticky-drop band freezes at RC_STICKY on mark_mt.
+        let big_st = mk("big-st");
+        export_lean_inc_ref_huge_n(big_st, 0x6000_0000);
+        assert_eq!(crate::rc::read_header(big_st).rc, 0x6000_0001);
+        crate::rc::mark_mt(big_st);
+        assert_eq!(crate::rc::read_header(big_st).rc, RC_STICKY);
+
+        // 6. MT chunked huge increment advances cleanly and freezes at <= RC_STICKY without panicking.
+        let mt = mk("huge-mt");
+        crate::rc::mark_mt(mt);
+        assert_eq!(crate::rc::read_header(mt).rc, -1);
+        export_lean_inc_ref_huge_n(mt, RC_INC_MAX * 2 + 7);
+        assert_eq!(
+            crate::rc::read_header(mt).rc,
+            -1 - (RC_INC_MAX as i32 * 2) - 7
+        );
+        export_lean_inc_ref_huge_n(mt, usize::MAX);
+        let frozen_mt = crate::rc::read_header(mt).rc;
+        assert!(
+            frozen_mt <= RC_STICKY,
+            "MT huge increment must stop in sticky band: {frozen_mt}"
+        );
+        crate::rc::inc_ref_n(mt, 1);
+        assert_eq!(crate::rc::read_header(mt).rc, frozen_mt);
+        crate::rc::dec_ref(mt);
+        assert_eq!(crate::rc::read_header(mt).rc, frozen_mt);
+
+        // 7. Persistent rc == 0 is a no-op under huge increments.
+        let pers = mk("persistent");
+        crate::rc::mark_persistent(pers);
+        assert_eq!(crate::rc::read_header(pers).rc, 0);
+        export_lean_inc_ref_huge_n(pers, usize::MAX);
+        assert_eq!(crate::rc::read_header(pers).rc, 0);
+
+        // Test teardown: unfreeze the intentionally-frozen test allocations so bins stay clean.
+        for obj in [s, parent, big_st, mt, pers] {
+            (&raw mut (*obj).m_rc).write(1);
+            crate::rc::dec_ref(obj);
+        }
+    }
+    crate::membrane::drain_small_bins_for_test();
+}
+
+#[test]
+fn mark_mt_external_foreach_traverses_child_and_balances_rc() {
+    use core::ffi::c_void;
+    let _g = lock();
+
+    // UNSAFE-LEDGER: FLN-UL-0696
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn finalize_child(data: *mut c_void) {
+        let child = data.cast::<LeanObject>();
+        if !child.is_null() && !crate::tagged::is_scalar(child) {
+            // SAFETY: data holds the single owned child pointer stored when the
+            // external object was allocated and released once on finalization.
+            unsafe { crate::rc::dec_ref(child) };
+        }
+    }
+
+    // UNSAFE-LEDGER: FLN-UL-0697
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn foreach_child(data: *mut c_void, f: *mut LeanObject) {
+        let child = data.cast::<LeanObject>();
+        if !child.is_null() && !crate::tagged::is_scalar(child) {
+            // Exact Lean C ABI m_foreach protocol (`uv/signal.cpp:45-47`):
+            // retain f and child, then call lean_apply_1(f, child).
+            // SAFETY: f is a live 1-arg closure and child is the live owned
+            // object stored in data; both are retained before apply_1 consumes them.
+            unsafe {
+                crate::rc::inc_ref_n(f, 1);
+                crate::rc::inc_ref_n(child, 1);
+                crate::export::export_lean_apply_1(f, child);
+            }
+        }
+    }
+
+    shadow::enable();
+    // SAFETY: exclusive test allocations under the global suite lock; the
+    // external object owns child and releases it cleanly via finalize_child.
+    // UNSAFE-LEDGER: FLN-UL-0698
+    #[allow(unsafe_code)]
+    unsafe {
+        let class = crate::object::register_external_class(finalize_child, foreach_child);
+        let child = crate::object::mk_string_unchecked(b"external-child", 14);
+        let ext = crate::object::alloc_external(class, child.cast::<c_void>());
+        assert_eq!(crate::rc::read_header(child).rc, 1);
+        crate::rc::mark_mt(ext);
+        assert_eq!(crate::rc::read_header(ext).rc, -1);
+        assert_eq!(
+            crate::rc::read_header(child).rc,
+            -1,
+            "mark_mt_fn must consume the owned arg handed by m_foreach (no +1 leak)"
+        );
+        crate::rc::dec_ref(ext);
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0, "external object and its MT child release cleanly");
+    assert!(
+        events
+            .iter()
+            .all(|e| e.kind != EventKind::DoubleRelease && e.kind != EventKind::ForeignPointer)
+    );
     crate::membrane::drain_small_bins_for_test();
 }

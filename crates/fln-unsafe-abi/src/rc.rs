@@ -135,8 +135,38 @@ unsafe fn atomic_rc<'a>(o: *mut LeanObject) -> &'a AtomicI32 {
     unsafe { AtomicI32::from_ptr(&raw mut (*o).m_rc) }
 }
 
-/// `lean_inc_ref_n` (`lean.h:556-566`). ST: plain add. MT: atomic
-/// `fetch_sub` (the count is negative). Persistent: no-op.
+/// Lean v4.36.0 sticky RC thresholds (`lean.h:664-701`).
+pub(crate) const RC_STICKY: i32 = i32::MIN + 0x1000_0000;
+pub(crate) const RC_STICKY_DROP: i32 = i32::MIN + 0x2000_0000;
+pub(crate) const RC_INC_MAX: usize = 0x1_0000;
+pub(crate) const RC_STUCK_ST: i32 = i32::MIN + (RC_INC_MAX as i32);
+
+/// `lean_is_unstuck_mt` (`lean.h:671-673`): true iff `rc` is a live MT count
+/// above the sticky freeze threshold (rejects persistent `0`, ST `> 0`, and
+/// stuck/sticky counts `<= RC_STICKY`).
+#[inline]
+const fn is_unstuck_mt(rc: i32) -> bool {
+    (rc as u32) > (RC_STICKY as u32)
+}
+
+/// `lean_is_never_freed` (`lean.h:679-682`): for a non-ST count (`rc <= 0`),
+/// true iff persistent (`0`) or at/below `RC_STICKY_DROP` (never decremented
+/// or freed).
+#[inline]
+const fn is_never_freed(rc: i32) -> bool {
+    debug_assert!(rc <= 0);
+    (rc as u32) <= (RC_STICKY_DROP as u32)
+}
+
+/// `is_unshared` (`object.cpp:649-652`): true iff one thread owns the object
+/// (plain ST `rc > 0`, or an ST count that overflowed into `<= RC_STUCK_ST`).
+#[inline]
+const fn is_unshared(rc: i32) -> bool {
+    rc > 0 || rc <= RC_STUCK_ST
+}
+
+/// `lean_inc_ref_n` (`lean.h:707-725`). ST: plain add. Unstuck MT: atomic
+/// `fetch_sub` (the count is negative). Persistent or sticky: no-op.
 ///
 /// # Safety
 /// `o` live non-scalar object.
@@ -152,7 +182,7 @@ pub(crate) unsafe fn inc_ref_n(o: *mut LeanObject, n: usize) {
     // SAFETY: live object; ST branch has single-thread exclusivity by the
     // tri-state invariant, MT branch is atomic and checked against i32::MIN
     // underflow so it can never wrap a negative MT count into a positive ST
-    // or zero persistent encoding.
+    // or zero persistent encoding; stuck/sticky counts are frozen no-ops.
     unsafe {
         let rc = atomic_rc(o).load(Ordering::Relaxed);
         if rc > 0 {
@@ -166,10 +196,10 @@ pub(crate) unsafe fn inc_ref_n(o: *mut LeanObject, n: usize) {
             // fails in `--release` without the `checked_add`.
             let next = rc.checked_add(n).expect("single-threaded RC overflow");
             (&raw mut (*o).m_rc).write(next);
-        } else if rc != 0 {
+        } else if is_unstuck_mt(rc) {
             let n = i32::try_from(n).expect("rc increment overflows i32");
             let _ = atomic_rc(o).try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                if cur == 0 {
+                if !is_unstuck_mt(cur) {
                     return None;
                 }
                 assert!(cur < 0, "multi-threaded RC observed positive count");
@@ -179,16 +209,11 @@ pub(crate) unsafe fn inc_ref_n(o: *mut LeanObject, n: usize) {
     }
 }
 
-/// Lean v4.36.0 sticky RC thresholds (`lean.h:664-701`).
-const RC_STICKY: i32 = i32::MIN + 0x1000_0000;
-const RC_INC_MAX: usize = 0x1_0000;
-const RC_STUCK_ST: i32 = i32::MIN + (RC_INC_MAX as i32);
-
 /// `lean_inc_ref_huge_n` (`object.cpp:433-452`): cold path of `lean_inc_ref_n`
 /// for increments above `LEAN_RC_INC_MAX`. Freezes overflowing ST counts at
 /// `LEAN_RC_STUCK_ST` and chunks unstuck MT counts by `LEAN_RC_INC_MAX` until
-/// `n == 0` or the count enters the sticky range; persistent (`rc == 0`) is a
-/// no-op.
+/// `n == 0` or the count enters the sticky range; persistent (`rc == 0`) and
+/// already-sticky counts are no-ops.
 ///
 /// # Safety
 /// `o` live non-scalar object.
@@ -196,6 +221,9 @@ const RC_STUCK_ST: i32 = i32::MIN + (RC_INC_MAX as i32);
 #[allow(unsafe_code)]
 pub(crate) unsafe fn inc_ref_huge_n(o: *mut LeanObject, mut n: usize) {
     if !shadow::check_rc_target(o as usize, "inc_ref_huge_n") {
+        return;
+    }
+    if n == 0 {
         return;
     }
     // SAFETY: live object; ST branch holds single-thread exclusivity, MT branch
@@ -209,7 +237,7 @@ pub(crate) unsafe fn inc_ref_huge_n(o: *mut LeanObject, mut n: usize) {
                 (&raw mut (*o).m_rc).write(rc + (n as i32));
             }
         } else {
-            while n > 0 && (atomic_rc(o).load(Ordering::Relaxed) as u32) > (RC_STICKY as u32) {
+            while n > 0 && is_unstuck_mt(atomic_rc(o).load(Ordering::Relaxed)) {
                 let chunk = n.min(RC_INC_MAX);
                 atomic_rc(o).fetch_sub(chunk as i32, Ordering::Relaxed);
                 n -= chunk;
@@ -260,7 +288,7 @@ unsafe fn dec_child(o: *mut LeanObject, todo: &mut Vec<*mut LeanObject>) {
             (&raw mut (*o).m_rc).write(rc - 1);
         } else if rc == 1 {
             todo.push(o);
-        } else if rc == 0 {
+        } else if is_never_freed(rc) {
         } else if atomic_rc(o).fetch_add(1, Ordering::AcqRel) == -1 {
             todo.push(o);
         }
@@ -440,17 +468,23 @@ pub(crate) unsafe fn dec_ref_cold(o: *mut LeanObject) {
     if !shadow::check_rc_target(o as usize, "dec_ref_cold") {
         return;
     }
-    // SAFETY: live object; mirrors the upstream cold path exactly; the AcqRel
-    // fetch_add pairs MT decrements so exactly one thread observes -1 and
-    // frees.
+    // SAFETY: live object; mirrors the upstream cold path (`object.cpp:455-471`)
+    // including the sticky/never-freed guard; the AcqRel fetch_add pairs MT
+    // decrements so exactly one thread observes -1 and frees.
     unsafe {
         let rc = atomic_rc(o).load(Ordering::Relaxed);
-        if rc == 1 || atomic_rc(o).fetch_add(1, Ordering::AcqRel) == -1 {
-            let mut todo: Vec<*mut LeanObject> = Vec::new();
-            del_core(o, &mut todo);
-            while let Some(next) = todo.pop() {
-                del_core(next, &mut todo);
+        if rc != 1 {
+            if is_never_freed(rc) {
+                return;
             }
+            if atomic_rc(o).fetch_add(1, Ordering::AcqRel) != -1 {
+                return;
+            }
+        }
+        let mut todo: Vec<*mut LeanObject> = Vec::new();
+        del_core(o, &mut todo);
+        while let Some(next) = todo.pop() {
+            del_core(next, &mut todo);
         }
     }
 }
@@ -484,7 +518,10 @@ pub(crate) unsafe fn mark_persistent(o: *mut LeanObject) {
     }
 }
 
-/// `lean_mark_mt` (`object.cpp:633-681`): negate ST counts over the graph.
+/// `lean_mark_mt` (`object.cpp:649-695`): negate ST counts over the graph,
+/// freezing stuck-ST (`<= RC_STUCK_ST`) or drop-band (`-rc <= RC_STICKY_DROP`)
+/// counts at `RC_STICKY` so their children are still traversed and no later
+/// `mark_mt` treats them as unshared.
 ///
 /// # Safety
 /// As [`mark_persistent`].
@@ -494,10 +531,10 @@ pub(crate) unsafe fn mark_mt(o: *mut LeanObject) {
     if is_scalar(o) {
         return;
     }
-    // SAFETY: as mark_persistent; only ST objects are flipped, exactly as
-    // upstream (`if (lean_is_scalar(o) || !lean_is_st(o)) return`).
+    // SAFETY: as mark_persistent; unshared objects (plain ST or stuck-ST) are
+    // transitioned to MT/sticky and walked, matching `object.cpp:649-670`.
     unsafe {
-        if atomic_rc(o).load(Ordering::Relaxed) <= 0 {
+        if !is_unshared(atomic_rc(o).load(Ordering::Relaxed)) {
             return;
         }
         let mut todo = vec![o];
@@ -506,10 +543,15 @@ pub(crate) unsafe fn mark_mt(o: *mut LeanObject) {
                 continue;
             }
             let h = read_header(o);
-            if h.rc <= 0 {
+            if !is_unshared(h.rc) {
                 continue;
             }
-            (&raw mut (*o).m_rc).write(-h.rc);
+            let next_rc = if h.rc < 0 || -h.rc <= RC_STICKY_DROP {
+                RC_STICKY
+            } else {
+                -h.rc
+            };
+            (&raw mut (*o).m_rc).write(next_rc);
             push_children(o, h, &mut todo, "mark_mt");
         }
     }
@@ -527,13 +569,19 @@ extern "C" fn mark_persistent_fn(o: *mut LeanObject) -> *mut LeanObject {
     crate::tagged::boxi(0)
 }
 
-/// `mark_mt_fn` (`object.cpp:625-628`): the mt-walk sibling.
+/// `mark_mt_fn` (`object.cpp:641-645`): the mt-walk sibling. Consumes its
+/// owned `obj_arg` reference after marking the child MT, matching Lean's
+/// `m_foreach` calling convention (`lean_inc(child); lean_apply_1(f, child)`).
 // UNSAFE-LEDGER: FLN-UL-0313
 #[allow(unsafe_code)]
 extern "C" fn mark_mt_fn(o: *mut LeanObject) -> *mut LeanObject {
-    // SAFETY: o is a live child the foreach yields; marking never frees.
+    // SAFETY: o is a live child yielded as an owned `obj_arg` by `m_foreach`;
+    // mark_mt flips it to MT and dec_ref consumes the owned argument reference.
     unsafe {
         mark_mt(o);
+        if !is_scalar(o) {
+            dec_ref(o);
+        }
     }
     crate::tagged::boxi(0)
 }

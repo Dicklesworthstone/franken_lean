@@ -4883,7 +4883,12 @@ pub(crate) extern "C" fn export_lean_mk_array(
                 rc::dec_ref(v);
             }
         } else if sz > 1 && !is_scalar(v) {
-            rc::inc_ref_n(v, sz - 1);
+            let n = sz - 1;
+            if n > rc::RC_INC_MAX {
+                rc::inc_ref_huge_n(v, n);
+            } else {
+                rc::inc_ref_n(v, n);
+            }
         }
         r
     }

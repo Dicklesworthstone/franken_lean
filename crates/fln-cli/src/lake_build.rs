@@ -1861,6 +1861,7 @@ fn record_snapshot(
             artifact: relative(&output_dir.join(artifact)),
             artifact_digest: snapshot::digest(&family.exported),
             ir_digest: family.ir.as_ref().map(|bytes| snapshot::digest(bytes)),
+            ir_sig_digest: family.ir_sig.as_ref().map(|bytes| snapshot::digest(bytes)),
             ilean_digest: family.ilean.as_ref().map(|bytes| snapshot::digest(bytes)),
             companions: family
                 .companions
