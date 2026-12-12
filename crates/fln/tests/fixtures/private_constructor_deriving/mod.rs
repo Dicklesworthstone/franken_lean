@@ -1,5 +1,5 @@
-//! Genuine Lean 4.32.0 artifact for imported private constructor coverage.
-//! Pin: 8c9756b28d64dab099da31a4c09229a9e6a2ef35.
+//! Genuine Lean 4.36.0 artifact for imported private constructor coverage.
+//! Pin: 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9.
 //! Reproduce from Provider.lean with `lean -j1 -o Provider.olean Provider.lean`.
 //! The complete public/server/private chain is stored as hexadecimal text.
 //! Decoding is not authority: every use admits it through both native checkers.

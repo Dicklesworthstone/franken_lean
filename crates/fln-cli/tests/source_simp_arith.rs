@@ -99,7 +99,7 @@ const REJECTED: &[(&str, &str)] = &[
 /// from its default (`source_simp_config.rs` reads the slot as a whole).
 const REFUSED: &[(&str, &str, &str)] = &[(
     "other_configuration",
-    "example (x : Nat) : x + 0 = x := by simp (config := { zeta := false })\n",
+    "example (x : Nat) : x + 0 = x := by simp (config := { contextual := true })\n",
     "expected default simplification configuration",
 )];
 
@@ -359,6 +359,8 @@ example (a : Int) (h : @Dvd.dvd Int Int.instDvd 2 (a + 3)) :
   exact h
 example (a : Int) : ¬ @LT.lt Int ltAlias (Int.add a 1) a := by
   simp +arith only
+  guard_target =ₛ ¬False
+  exact False.elim
 "#,
         ),
     ];

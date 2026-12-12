@@ -262,6 +262,7 @@ pub(super) fn admitted(library: &Path) -> Engine {
     );
     drop(constants);
     let mut admitted = BTreeSet::new();
+    let check_limits = OleanCheckLimits::new(BYTES, admission().kernel);
     for mut module in modules {
         module
             .constants
@@ -269,12 +270,22 @@ pub(super) fn admitted(library: &Path) -> Engine {
         if module.constants.is_empty() {
             continue;
         }
+        let kept: HashSet<_> = module
+            .constants
+            .iter()
+            .map(|info| {
+                fln_admission::decode_checker_name(
+                    info.name(),
+                    check_limits.admission.checker.decode,
+                )
+                .unwrap()
+            })
+            .collect();
+        if let IndependentReading::Read(entries) = &mut module.independent {
+            entries.retain(|(name, _)| kept.contains(name));
+        }
         let checked = engine
-            .check_decoded_olean(
-                module,
-                &KVMap::new(),
-                OleanCheckLimits::new(BYTES, admission().kernel),
-            )
+            .check_decoded_olean(module, &KVMap::new(), check_limits)
             .expect("both checkers admit the selected actual declarations")
             .into_complete()
             .expect("selected Hashable declaration admission completes");

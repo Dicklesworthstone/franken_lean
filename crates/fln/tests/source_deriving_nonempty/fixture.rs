@@ -159,12 +159,20 @@ pub(super) fn admitted(library: &Path) -> Engine {
     decoded
         .constants
         .retain(|info| selected.contains(info.name()));
+    let check_limits = OleanCheckLimits::new(BYTES, admission().kernel);
+    let kept: HashSet<_> = decoded
+        .constants
+        .iter()
+        .map(|info| {
+            fln_admission::decode_checker_name(info.name(), check_limits.admission.checker.decode)
+                .unwrap()
+        })
+        .collect();
+    if let IndependentReading::Read(entries) = &mut decoded.independent {
+        entries.retain(|(name, _)| kept.contains(name));
+    }
     let checked = seed
-        .check_decoded_olean(
-            decoded,
-            &KVMap::new(),
-            OleanCheckLimits::new(BYTES, admission().kernel),
-        )
+        .check_decoded_olean(decoded, &KVMap::new(), check_limits)
         .expect("both checkers compare and admit each selected actual declaration")
         .into_complete()
         .expect("the small selected Prelude slice completes");

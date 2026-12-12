@@ -421,7 +421,14 @@ fn checked_helpers_follow_the_pin_only_for_registered_structure_interfaces() {
         )
         .is_err()
     );
-    check(&bare, "def explicit : Bare := { value := 4 }");
+    assert!(
+        bare.check_source_files(
+            &[b"def explicit : Bare := { value := 4 }"],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits())
+        )
+        .is_err()
+    );
 
     let wrong = check(
         &engine(),
