@@ -1594,6 +1594,10 @@ fn constant_infos_match_definitionally(sol: &ConstantInfo, ch: &ConstantInfo) ->
     }
 }
 
+fn is_definition_constant(info: &ConstantInfo) -> bool {
+    matches!(info, ConstantInfo::Defn(_) | ConstantInfo::Opaque(_))
+}
+
 fn is_unsafe_constant(info: &ConstantInfo) -> bool {
     match info {
         ConstantInfo::Axiom(v) => v.is_unsafe,
@@ -1979,6 +1983,17 @@ fn compare_challenge(config: CompareConfig) -> Result<MultiplexerOutput> {
                     format!("challenge closure does not declare theorem `{label}`"),
                 ));
             };
+            // A challenge target must itself be a theorem, not merely an axiom or
+            // definition with a matching type. Only the solution is kernel-checked
+            // in this stage, so silently accepting another declaration kind would
+            // weaken the meaning of a successful statement comparison.
+            if !matches!(ch_info, ConstantInfo::Thm(_)) {
+                return Err(Failure::new(
+                    1,
+                    "statement-mismatch",
+                    format!("challenge declaration `{label}` is not a Theorem"),
+                ));
+            }
             let sol_cv = sol_info.constant_val();
             let ch_cv = ch_info.constant_val();
             if sol_cv.level_params != ch_cv.level_params
@@ -2000,6 +2015,28 @@ fn compare_challenge(config: CompareConfig) -> Result<MultiplexerOutput> {
         }
 
         for def_name in &config.definition_names {
+            let label = def_name.to_display_string();
+            let Some(sol_info) = sol_env.find(def_name) else {
+                return Err(Failure::new(
+                    1,
+                    "definition-mismatch",
+                    format!("solution closure does not declare definition `{label}`"),
+                ));
+            };
+            let Some(ch_info) = lookup_challenge(def_name) else {
+                return Err(Failure::new(
+                    1,
+                    "definition-mismatch",
+                    format!("challenge closure does not declare definition `{label}`"),
+                ));
+            };
+            if !is_definition_constant(sol_info) || !is_definition_constant(ch_info) {
+                return Err(Failure::new(
+                    1,
+                    "definition-mismatch",
+                    format!("required definition `{label}` is not a definition in both closures"),
+                ));
+            }
             def_queue.push_back(def_name.clone());
         }
 
@@ -2082,11 +2119,18 @@ fn compare_challenge(config: CompareConfig) -> Result<MultiplexerOutput> {
         }
         for def_name in &config.definition_names {
             let label = def_name.to_display_string();
-            if sol_env.find(def_name).is_none() {
+            let Some(info) = sol_env.find(def_name) else {
                 return Err(Failure::new(
                     1,
                     "definition-mismatch",
                     format!("solution closure does not declare definition `{label}`"),
+                ));
+            };
+            if !is_definition_constant(info) {
+                return Err(Failure::new(
+                    1,
+                    "definition-mismatch",
+                    format!("required definition `{label}` is not a definition"),
                 ));
             }
         }

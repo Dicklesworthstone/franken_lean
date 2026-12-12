@@ -690,6 +690,33 @@ fn compare_challenge_verifies_valid_proof_and_kills_all_six_adversarial_mutants(
         "{m8_out}"
     );
 
+    // A theorem is not a definition: --definition must never silently verify
+    // a checked theorem simply because the requested name exists.
+    let wrong_kind = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args([
+            "compare-challenge",
+            "--json",
+            "--olean-epoch",
+            "v4.35.0",
+            "--solution-module",
+            "Solution",
+            "--definition",
+            "MainGoal",
+        ])
+        .arg(&valid_dir)
+        .output()
+        .expect("run mismatched definition kind");
+    assert_eq!(wrong_kind.status.code(), Some(1), "{wrong_kind:?}");
+    let wrong_kind_out = String::from_utf8_lossy(&wrong_kind.stdout);
+    assert!(
+        wrong_kind_out.contains("definition-mismatch"),
+        "{wrong_kind_out}"
+    );
+    assert!(
+        wrong_kind_out.contains("is not a definition"),
+        "{wrong_kind_out}"
+    );
+
     // Mutant 9: Empty dot-separated component in `--theorem` must be rejected as usage error (exit 2).
     let m9 = Command::new(env!("CARGO_BIN_EXE_fln"))
         .args([
@@ -708,4 +735,75 @@ fn compare_challenge_verifies_valid_proof_and_kills_all_six_adversarial_mutants(
         String::from_utf8_lossy(&m9.stdout).contains("empty dot-separated component"),
         "{m9:?}"
     );
+}
+
+#[test]
+fn compare_challenge_rejects_axiom_masquerading_as_challenge_theorem() {
+    let scratch = TempScratch::new("challenge-axiom");
+    let epoch = RECOGNIZED_EPOCHS
+        .iter()
+        .find(|e| e.tag == "v4.35.0")
+        .unwrap();
+    let target = name(&["MainGoal"]);
+    let ty = prop_id_type();
+    let challenge = encode_epoch_module(
+        epoch.lean_version,
+        epoch.githash,
+        &[],
+        &[ConstantInfo::Axiom(AxiomVal {
+            base: ConstantVal {
+                name: target.clone(),
+                level_params: Vec::new(),
+                type_: ty.clone(),
+            },
+            is_unsafe: false,
+        })],
+    );
+    let solution = encode_epoch_module(
+        epoch.lean_version,
+        epoch.githash,
+        &[],
+        &[ConstantInfo::Thm(TheoremVal {
+            base: ConstantVal {
+                name: target,
+                level_params: Vec::new(),
+                type_: ty,
+            },
+            value: prop_id_proof(),
+            all: Vec::new(),
+        })],
+    );
+    fs::write(scratch.path().join("Challenge.olean"), challenge).unwrap();
+    fs::write(scratch.path().join("Solution.olean"), solution).unwrap();
+    let config = scratch.path().join("comparator.json");
+    fs::write(
+        &config,
+        r#"{
+        "challenge_module": "Challenge",
+        "solution_module": "Solution",
+        "theorem_names": ["MainGoal"],
+        "permitted_axioms": []
+    }"#,
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args([
+            "compare-challenge",
+            "--json",
+            "--olean-epoch",
+            "v4.35.0",
+            "--config",
+        ])
+        .arg(&config)
+        .arg(scratch.path())
+        .output()
+        .expect("compare challenge axiom");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\"class\":\"statement-mismatch\""),
+        "{stdout}"
+    );
+    assert!(stdout.contains("not a Theorem"), "{stdout}");
 }
