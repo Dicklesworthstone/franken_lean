@@ -40,7 +40,7 @@ use std::fmt;
 pub const FRONTIER_SCHEMA: &str = "fln.check-olean-frontier/1";
 
 /// The retained receipt for the pinned Reference, relative to the workspace root.
-pub const RETAINED_RECEIPT: &str = "crates/fln-conformance/evidence/stdlib_frontier/v4.32.0.json";
+pub const RETAINED_RECEIPT: &str = "crates/fln-conformance/evidence/stdlib_frontier/v4.36.0.json";
 
 /// Nesting and size bounds for the reader: a frontier document is one object holding one
 /// array of flat objects, so anything deeper is not one.

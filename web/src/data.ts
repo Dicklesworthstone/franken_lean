@@ -60,9 +60,9 @@ const day = (iso: string) => need(iso.match(/^\d{4}-\d{2}-\d{2}/)?.[0], "a date"
 /* ---------- The evidence directory ---------- */
 const EVIDENCE = "crates/fln-conformance/evidence";
 export const paths = {
-  stdlibReceipt: `${EVIDENCE}/stdlib_frontier/v4.32.0.receipt.json`,
-  stdlibRows: `${EVIDENCE}/stdlib_frontier/v4.32.0.json`,
-  matrix: `${EVIDENCE}/corpus_thread_matrix/v4.32.0.jsonl`,
+  stdlibReceipt: `${EVIDENCE}/stdlib_frontier/v4.36.0.receipt.json`,
+  stdlibRows: `${EVIDENCE}/stdlib_frontier/v4.36.0.json`,
+  matrix: `${EVIDENCE}/corpus_thread_matrix/v4.36.0.jsonl`,
   t2: `${EVIDENCE}/t2_differential/ledger.tsv`,
   unsafe: "ci/UNSAFE_LEDGER.txt",
   registry: "ci/SUBSYSTEM_REGISTRY.txt",
@@ -71,7 +71,7 @@ export const paths = {
   status: "IMPLEMENTATION_STATUS.md",
   mcpTest: "crates/fln-cli/tests/cache_replay_mcp_e2e.rs",
   landmarks: "web/evidence/landmarks.json",
-  pg1: `${EVIDENCE}/pg1_baseline/v4.32.0.json`,
+  pg1: `${EVIDENCE}/pg1_baseline/v4.36.0.json`,
 };
 
 interface FrontierResult {
@@ -259,8 +259,10 @@ if (matrixRuns.some((r) => r.widths.join() !== lastRun.widths.join() || r.units_
 /** Where elan installs the pinned release's compiled library. */
 export const pinLib = `~/.elan/toolchains/leanprover--lean4---${pin.reference}/lib/lean`;
 const epochSource = read(paths.epochs);
-const recognized = epochSource.slice(epochSource.indexOf("pub const RECOGNIZED_EPOCHS"));
-export const epochs = [pin.reference, ...[...recognized.slice(0, recognized.indexOf("];")).matchAll(/tag: "(v[^"]+)"/g)].map((m) => m[1]!)];
+const recognizedTags = epochSource.slice(epochSource.indexOf("pub const RECOGNIZED_EPOCH_TAGS"));
+export const epochs = [...recognizedTags.slice(0, recognizedTags.indexOf("];")).matchAll(/"(v[^"]+)"/g)].map((m) => m[1]!);
+if (!epochs.includes(pin.reference))
+  throw new Error(`${paths.epochs}: recognized epochs (${epochs.join(", ")}) do not include SUITE.lock pin ${pin.reference}.`);
 // The pages call the last of these the latest, so they must climb.
 const version = (tag: string) => need(tag.match(/^v(\d+)\.(\d+)\.(\d+)/), `a version in ${tag}`).slice(1).map(Number);
 for (let i = 1; i < epochs.length; i++) {

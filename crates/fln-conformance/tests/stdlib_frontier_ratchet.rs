@@ -40,16 +40,16 @@ fn planted_row(frontier: &mut fln_conformance::stdlib_frontier::Frontier) -> &mu
 fn the_retained_receipt_reads_back_and_compares_clean_with_itself() {
     let receipt = receipt();
     // Anti-vacuity: the numbers the receipt states, recomputed from its rows by the reader.
-    assert_eq!(receipt.rows.len(), 2433);
+    assert_eq!(receipt.rows.len(), 2591);
     assert_eq!(
         receipt
             .rows
             .iter()
             .filter(|row| row.verdict == "accepted")
             .count(),
-        2433
+        2591
     );
-    assert_eq!(receipt.accepted_declarations, 215_136);
+    assert_eq!(receipt.accepted_declarations, 224_237);
     assert!(receipt.authority);
     assert_eq!(receipt.outcome, "complete");
 
@@ -171,7 +171,7 @@ fn additions_and_new_acceptances_are_improvements_not_drops() {
 fn a_document_that_disagrees_with_itself_is_refused_not_compared() {
     let text = receipt_text();
     // The summary says one module fewer was accepted than the rows show.
-    let inconsistent = text.replacen("\"accepted\":2433,", "\"accepted\":2432,", 1);
+    let inconsistent = text.replacen("\"accepted\":2591,", "\"accepted\":2590,", 1);
     assert_ne!(inconsistent, text, "the plant site must exist");
     assert!(matches!(
         parse(&inconsistent),

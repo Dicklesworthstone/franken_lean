@@ -1,0 +1,172 @@
+{
+ "bead": "fln-elp6",
+ "command": "fln check-olean --continue --jobs 32 --progress --json --max-bytes 17179869184 ~/.elan/toolchains/leanprover--lean4---v4.36.0/lib/lean",
+ "limits": "ulimit -v 104857600 (KiB: 100 GiB)",
+ "binary": {
+  "sha256": "ec4b35095a7b6c40a6895c630993d05dab448f1ea808e06ecfad8edc24841650",
+  "source_commit": "345345d3d2fe16126ec4227c85071b37e0d85a87",
+  "profile": "release",
+  "target": "fln-cli bin fln"
+ },
+ "identity": {
+  "schema": "fln.identity/1",
+  "version": "0.0.0",
+  "productRoot": "sound",
+  "modes": [
+   "faithful",
+   "sound",
+   "frontier"
+  ],
+  "reference": {
+   "tag": "v4.36.0",
+   "commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"
+  },
+  "corpus": {
+   "tag": "v4.36.0",
+   "commit": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+  },
+  "rustChannel": "nightly-2026-12-11"
+ },
+ "host": {
+  "uname": "Linux sensedemobox 7.0.0-44-generic #44-Ubuntu SMP PREEMPT_DYNAMIC Fri Nov  6 02:38:04 UTC 2026 x86_64 GNU/Linux",
+  "cpus": 64,
+  "memory": "251 84 (total/used GiB at launch)",
+  "captured_utc": "2026-12-12T03:46:37Z"
+ },
+ "exit": "exit=0 elapsed=291s",
+ "result": {
+  "schema": "fln.check-olean-frontier/1",
+  "outcome": "complete",
+  "authority": true,
+  "trust": "recheck",
+  "policy": "release",
+  "attestable": true,
+  "g1Eligible": true,
+  "checkerPolicy": {
+   "schema": "fln.checker.policy/1",
+   "policy": "release",
+   "attestable": true,
+   "g1Eligible": true,
+   "k1Checked": 224187,
+   "checkerSelected": 224187,
+   "fullPolicy": 224187,
+   "highRisk": 0,
+   "highRiskK1Steps": 0,
+   "sampled": 0,
+   "skipped": 0,
+   "selectionDigest": "eff02f13481eff7110eecab210c92db1baba6aefb9fbf2576bdd66ba68ef1f79"
+  },
+  "modules": 2591,
+  "accepted": 2591,
+  "failed": 0,
+  "inconclusive": 0,
+  "internalFault": 0,
+  "blocked": 0,
+  "acceptedDeclarations": 224237
+ },
+ "result_file": "v4.36.0.json (the run's --json, verbatim)",
+ "slowest_modules": [
+  {
+   "module": "Init.Data.BitVec.Lemmas",
+   "elapsedMs": 49067,
+   "declarations": 2110
+  },
+  {
+   "module": "Std.Tactic.BVDecide.Bitblast.BVExpr.Circuit.Lemmas.Expr",
+   "elapsedMs": 41503,
+   "declarations": 62
+  },
+  {
+   "module": "Init.Data.BitVec.Bitblast",
+   "elapsedMs": 24344,
+   "declarations": 777
+  },
+  {
+   "module": "Init.Data.Array.Extract",
+   "elapsedMs": 23286,
+   "declarations": 123
+  },
+  {
+   "module": "Std.Tactic.BVDecide.Bitblast.BVExpr.Circuit.Impl.Expr",
+   "elapsedMs": 23069,
+   "declarations": 258
+  },
+  {
+   "module": "Std.Data.DTreeMap.Internal.Balancing",
+   "elapsedMs": 20681,
+   "declarations": 356
+  },
+  {
+   "module": "Std.Data.DTreeMap.Internal.Lemmas",
+   "elapsedMs": 18078,
+   "declarations": 4877
+  },
+  {
+   "module": "Std.Http.Data.Headers.Name",
+   "elapsedMs": 15870,
+   "declarations": 123
+  },
+  {
+   "module": "Init.Data.Vector.Extract",
+   "elapsedMs": 15045,
+   "declarations": 69
+  },
+  {
+   "module": "Std.Data.HashMap.Lemmas",
+   "elapsedMs": 15020,
+   "declarations": 726
+  },
+  {
+   "module": "Std.Data.ExtDHashMap.Lemmas",
+   "elapsedMs": 14516,
+   "declarations": 869
+  },
+  {
+   "module": "Std.Data.DHashMap.Internal.RawLemmas",
+   "elapsedMs": 12777,
+   "declarations": 1066
+  },
+  {
+   "module": "Std.Data.DHashMap.Lemmas",
+   "elapsedMs": 12170,
+   "declarations": 1104
+  },
+  {
+   "module": "Lean.Meta.Tactic.Grind.Arith.Cutsat.Types",
+   "elapsedMs": 12057,
+   "declarations": 748
+  },
+  {
+   "module": "Init.Data.Int.DivMod.Lemmas",
+   "elapsedMs": 11573,
+   "declarations": 952
+  },
+  {
+   "module": "Std.Data.DTreeMap.Internal.Operations",
+   "elapsedMs": 11172,
+   "declarations": 745
+  },
+  {
+   "module": "Std.Data.DHashMap.RawLemmas",
+   "elapsedMs": 10330,
+   "declarations": 1204
+  },
+  {
+   "module": "Init.Data.String.Lemmas.Pattern.String.ForwardSearcher",
+   "elapsedMs": 10104,
+   "declarations": 230
+  },
+  {
+   "module": "Std.Data.Internal.List.Associative",
+   "elapsedMs": 9857,
+   "declarations": 1745
+  },
+  {
+   "module": "Std.Data.DTreeMap.Lemmas",
+   "elapsedMs": 9637,
+   "declarations": 1423
+  }
+ ],
+ "progress_stream": "not retained: its decided events are the result file's rows, in the same order with the same elapsedMs; its started events carry no verdict",
+ "not_established": "one run at one width (32 threads) on a shared development host; determinism across thread counts is measured separately in corpus_thread_matrix/v4.36.0.jsonl and PG-1 bare-metal ratification remains open."
+}

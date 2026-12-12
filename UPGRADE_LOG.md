@@ -1,72 +1,58 @@
 # Dependency & Toolchain Upgrade Log
 
-## Summary — 2026-12-11
+## Summary — 2026-12-11 / 2026-12-12
 
-- **Rust Toolchain**: `nightly-2026-12-10` (`4d56d8a17`) → **`nightly-2026-12-11`** (`1.102.0-nightly`, `e25a27c333ec51e8c440bb867f8f2995dcca69c3`, LLVM 23.1.7; components `rustfmt`, `clippy`, `miri`, `rust-src`)
-- **Web (`web/package.json`)**: **4/4** outdated packages updated, **0** failed, **0** skipped (`bun outdated` clean)
-- **FrankenSuite (`SUITE.lock` linked repos)**: **2/2** linked repositories updated (`asupersync`, `fastmcp_rust`) with zero `Cargo.lock` / `ci/CLOSURE_ALLOWLIST.txt` churn
-- **Crates.io transitive closure (`Cargo.lock`)**: Governed by D1 `upgrade=suite-lock` in `ci/CLOSURE_ALLOWLIST.txt` and offline-vendored in `vendor/cargo/`; held unchanged (no suite dependency changes and RULE 1 forbids deleting old vendored crate directories without written permission)
-- **Lean / Mathlib4 Reference & Corpus Pin (`SUITE.lock`)**: **BLOCKED on RULE 1 written permission** to remove 304 upstream-deleted files in `vendor/lean4-src` when switching `v4.32.0` → `v4.36.0` (and active peer `origin/main` merge in `.git/MERGE_HEAD`)
+- **Branch & Worktree Rationalization**: Merged `origin/main` cleanly onto canonical `main` (`d494a69d3`), eliminated all linked worktrees (`git worktree list` = 1 canonical checkout), recorded the strict zero-worktree policy in `AGENTS.md`, salvaged `stash@{1}` regression fixes (`05a402f33`), and synchronized `master` / `origin/master` to `main`.
+- **Rust Toolchain**: `nightly-2026-12-10` (`4d56d8a17`) → **`nightly-2026-12-11`** (`1.102.0-nightly`, `e25a27c333ec51e8c440bb867f8f2995dcca69c3`, LLVM 23.1.7; components `rustfmt`, `clippy`, `miri`, `rust-src`).
+- **Lean 4 & Mathlib4 Pin (`SUITE.lock`)**:
+  - **Reference (`leanprover/lean4`)**: `v4.32.0` (`8c9756b28d`) → **`v4.36.0`** (`611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, tree `0110413ada2cdec045b398b219cf2916dbcb8831`)
+  - **Corpus (`leanprover-community/mathlib4`)**: `v4.32.0` (`81a5d257c8`) → **`v4.36.0`** (`fc4f59e577feb1a4956671bc04ac18aaaf8cd842`, materialized at `/data/ssd/data/mathlib4-v4.36.0`)
+- **FrankenSuite (`SUITE.lock` linked repos)**:
+  - **`asupersync`**: `6a434c402d` → `11484db7e3` → **`48af8f9ca3b7da32841d5606b4847377984ebae4`** (upstream `/dp/asupersync` fixes for reduced-profile `dead_code` gating + 3 `nightly-2026-12-11` warnings + 0-CVE/0-yanked lock refresh, pushed & mirrored to `origin/main` + `origin/master`; dropped unused `"process"` / `"service-protocols"` features from `crates/fln-cli/Cargo.toml`).
+  - **`fastmcp_rust`**: `3e9b981fac` → **`52839d30887b41623c78ca7a28545c8c7a55f28a`**.
+- **Crates.io transitive closure (`Cargo.lock`, `ci/CLOSURE_ALLOWLIST.txt`, `vendor/cargo/`)**: **41** vendored crates updated additively (zero deletions under RULE 1); **0 CVEs, 0 yanked** across both root `Cargo.lock` and `tribunal/epoch-lab/Cargo.lock`.
+- **Web (`web/package.json`, `web/bun.lock`, `web/src/`)**: **4/4** outdated packages updated (`@fontsource-variable/inter` `5.3.1`, `@fontsource-variable/jetbrains-mono` `5.3.1`, `playwright-core` `1.66.0`, `typescript` `7.0.2`), `bun outdated` clean, and site artifacts/epochs ratcheted to `v4.36.0`.
 
 ---
 
 ## Detailed Log
 
-### Rust Toolchain Pin (`rust-toolchain.toml`, `SUITE.lock`, `tools/structure-guard`, `contracts/*`)
-- **Upgrade**: `nightly-2026-12-10` (`4d56d8a174171b8c8cdb218d8c633e3aa280b647`) → `nightly-2026-12-11` (`e25a27c333ec51e8c440bb867f8f2995dcca69c3`, `rustc 1.102.0-nightly`, LLVM 23.1.7)
-- **Files updated**:
-  - `rust-toolchain.toml`
-  - `SUITE.lock`
-  - `tools/structure-guard/tests/closure.rs`, `tools/structure-guard/tests/common/mod.rs`
-  - Republished governed contracts bound to `SUITE.lock`: `contracts/PIN_TARGET_INVENTORY.txt`, `contracts/CONTRACT_HANDOFF.txt`, `contracts/CLI_LAKE_INVENTORY.txt`, `contracts/LSP_WIRE_INVENTORY.txt`, `contracts/PUBLIC_SURFACE_CONTRACT.{txt,md}`, `crates/fln-conformance/src/public_surface_generated.rs`
+### 1. Rust Toolchain Pin (`rust-toolchain.toml`, `SUITE.lock`, `tools/structure-guard`, `contracts/*`)
+- **Upgrade**: `nightly-2026-12-10` (`4d56d8a174171b8c8cdb218d8c633e3aa280b647`) → `nightly-2026-12-11` (`e25a27c333ec51e8c440bb867f8f2995dcca69c3`, `rustc 1.102.0-nightly`, LLVM 23.1.7).
+- **Commits**: `7e73ae645`, `00a7614b5`.
 - **Verification**:
-  - `structure-guard --root .`: **PASS — 0 finding(s)** (`fln-kernel` 11,946/12,000 SLOC, `contract-handoff-root=fnv1a64:9faab3d17cb42907`, `data-grade=verified`).
-  - `cargo clippy --workspace --all-targets --offline --locked -- -D warnings` under `nightly-2026-12-11`: **PASS — 0 warnings** across all 34 crates.
-  - All 6 contract extractors `--check`: **0 drift**.
+  - `structure-guard --root .`: **PASS — 0 finding(s)** (`fln-kernel` 11,946/12,000 SLOC).
+  - `cargo clippy --workspace --all-targets --offline --locked -- -D warnings`: **PASS — 0 warnings** across all 34 crates.
 
-### Web (`web/package.json`, `web/bun.lock`) — Updated One-by-One
+### 2. Web (`web/package.json`, `web/bun.lock`, `web/src/{data,home}.ts`)
+- `@fontsource-variable/inter`: `5.2.8` → `5.3.1`
+- `@fontsource-variable/jetbrains-mono`: `5.2.8` → `5.3.1`
+- `playwright-core` (devDependency): `1.65.1` → `1.66.0`
+- `typescript` (devDependency): `5.9.3` → `7.0.2` (MAJOR — Go-native Project Corsa compiler; `web/tsconfig.json` already compliant)
+- Updated `web/src/data.ts` and `web/src/home.ts` to read `v4.36.0` evidence receipts (`stdlib_frontier`, `corpus_thread_matrix`, `pg1_baseline`) and parse `RECOGNIZED_EPOCH_TAGS` in ascending order (`v4.32.0` … `v4.36.0`).
 
-#### `@fontsource-variable/inter`: `5.2.8` → `5.3.1`
-- **Status**: Updated
-- **Breaking Changes**: None
-- **Tests**: `cd web && bun run test` (`tsc && bun src/build.ts && bun src/check.ts`) — PASS (4 pages checked)
+### 3. FrankenSuite Linked Pins & Upstream Fixes (`SUITE.lock`, `/dp/asupersync`, `UPSTREAM_LEDGER.md`)
+- **`asupersync`**: `6a434c402d` → `48af8f9ca3b7da32841d5606b4847377984ebae4` (commit `9293938f9`).
+  - Fixed reduced-profile `dead_code` gating and 3 `nightly-2026-12-11` compiler warnings upstream in `/dp/asupersync`, refreshed its `Cargo.lock` (0 CVEs, 0 yanked), and re-pinned `SUITE.lock` + `/data/projects/franken_lean-suite/asupersync`.
+  - Simplified `crates/fln-cli/Cargo.toml` to `features = ["slim-runtime-profile", "full-runtime"]`.
+  - Verified `asupersync_lab_determinism` (3/3 PASS) and 0 warnings across `asupersync` + workspace under `clippy --workspace --all-targets -- -D warnings`.
+- **`fastmcp_rust`**: `3e9b981fac` → `52839d30887b41623c78ca7a28545c8c7a55f28a` (0 `Cargo.lock` churn).
 
-#### `@fontsource-variable/jetbrains-mono`: `5.2.8` → `5.3.1`
-- **Status**: Updated
-- **Breaking Changes**: None
-- **Tests**: `cd web && bun run test` — PASS (4 pages checked)
+### 4. Crates.io Vendored Closure (`Cargo.lock`, `ci/CLOSURE_ALLOWLIST.txt`, `vendor/cargo/`)
+- Updated **41** crates additively in `Cargo.lock`, `ci/CLOSURE_ALLOWLIST.txt`, and `vendor/cargo/` (commit `b52af9c46`, preserving older `vendor/cargo/` directories per RULE 1).
+- `cargo audit` on root `Cargo.lock` and `tribunal/epoch-lab/Cargo.lock`: **0 vulnerabilities, 0 yanked**.
 
-#### `playwright-core` (devDependency): `1.65.1` → `1.66.0`
-- **Status**: Updated
-- **Breaking Changes**: Audited `web/src/shots.ts` and `web/src/share.ts` (neither uses changed `waitForFunction` or aria snapshot APIs)
-- **Tests**: `cd web && bun run test` — PASS (4 pages checked)
-
-#### `typescript` (devDependency): `5.9.3` → `7.0.2` (MAJOR)
-- **Status**: Updated
-- **Breaking Changes**: TypeScript 7 (Go-native Project Corsa compiler) drops `baseUrl`/`es5`/`node10` and defaults `strict: true` / `types: []`. Verified `web/tsconfig.json` already specifies `"target": "ESNext"`, `"module": "Preserve"`, `"moduleResolution": "bundler"`, `"types": ["bun"]`, `"strict": true`, `"noEmit": true`.
-- **Tests**: `cd web && bun run test` (`tsc` 7.0.2 + build + check) — PASS (0 type errors, 4 pages checked); `bun outdated` now empty.
-
-### FrankenSuite Linked Pins (`SUITE.lock` + `scripts/ci/checkout_asupersync.sh`) — Updated One-by-One
-
-#### `asupersync`: `6a434c402d` → `11484db7e3940d9c397d5da16e0094bbaa651030`
-- **Status**: Updated & provisioned in `/data/projects/franken_lean-suite/asupersync`
-- **Breaking Changes**: None (9 commits; 0 `Cargo.toml` changes, 0 `Cargo.lock` changes)
-- **Tests**: `cargo clippy -p fln-rt -p fln-ledger --all-targets --offline --locked -- -D warnings` — PASS; `cargo test -p fln-rt --offline --locked` — PASS (120/120 tests across `abi_contract`, `marrow_surface`, `native_convert`, `native_heap`, `region_engine`, `region_fuzz`); `cargo check -p asupersync` — PASS.
-
-#### `fastmcp_rust`: `3e9b981fac` → `52839d30887b41623c78ca7a28545c8c7a55f28a`
-- **Status**: Updated & provisioned in `/data/projects/franken_lean-suite/fastmcp_rust` (latest commit pushed to GitHub `origin/main`)
-- **Breaking Changes**: None (only `[profile.test.package.{argon2,blake2}]` added in upstream `Cargo.toml`; 0 dependency / `Cargo.lock` changes)
-- **Tests**: `cargo clippy -p fln-mcp -p fln-server --all-targets --offline --locked -- -D warnings` — PASS; `cargo test -p fln-mcp -p fln-server --offline --locked` — PASS (all unit & integration tests); `cargo check -p fastmcp-core -p fastmcp-protocol -p fastmcp-transport -p fastmcp-server` — PASS.
-
-### Completed Landings (2026-12-11)
-
-1. **Rust Nightly & FrankenSuite / Web Dependencies (`7e73ae645`, `00a7614b5`, `b52af9c46`, plus `asupersync` `48af8f9ca`)**:
-   - Rust toolchain pinned to `nightly-2026-12-11` (`rust-toolchain.toml`, `SUITE.lock`), 41 vendored crates updated in `vendor/cargo` (`0` yanked/CVEs), `web/` deps updated (`typescript` 7.0.2, `@playwright/test`), and FrankenSuite pins synchronized.
-2. **Lean `v4.32.0` → `v4.36.0` (`611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, tree `0110413ada2cdec045b398b219cf2916dbcb8831`) and Mathlib4 `v4.32.0` → `v4.36.0` (`fc4f59e577feb1a4956671bc04ac18aaaf8cd842`) (`2f3c4dd39`, `d8a12db5a`)**:
-   - Authorized `rsync -a --delete --exclude='.git'` of `vendor/lean4-src/` (2026-12-11T18:37:56-05:00; removed 304 upstream-deleted files / 22 empty subdirs inside `vendor/lean4-src/` only, under explicit written RULE 1 user confirmation).
-   - Regenerated and verified all 12 mechanically extracted contracts/censuses (`ABI`, `KERNEL`, `OLEAN`, `IR`, `INITIALIZER`, `SOURCE_EXTENSION`, `EXTERN_ROWS`, `CLI_LAKE`, `LSP_WIRE`, `PUBLIC_SURFACE`, `ATTRIBUTE_STATE`, `G3_FILE_LADDER`, `PIN_TARGET_INVENTORY`, `CONTRACT_HANDOFF`) plus `tribunal/epochs/v4.36.0`.
-   - Adapted Marrow ABI exports (`lean_alloc_small_object_core`, `mi_malloc`, `lean_string_push_cold`, `_Atomic(uint8_t)`), `.olean` exported-axiom safety law (`defn.safety != .safe`), parser (`Lean.Doc.Parser.*`), runtime (`Decidable.intro` + `@[csimp]` `Bool.Internal.*`), `unusedVariables` / `unusedSimpArgs` / `conv` diagnostic formats, and full byte-identical rebuild of all 7,767 `v4.36.0` stdlib `.olean*` parts.
-3. **Lean `v4.36.0` `Decidable` Dotted `@[match_pattern]` & Linear Proof-Irrelevance Closure (`crates/fln-elab`)**:
-   - Wired `proof_irrelevance::check_typed_pair` to `residual::closure::close`, eliminating `O(L^2 * |term|)` rescanning/re-abstraction across deep let telescopes (which caused `UnificationError::HeartbeatLimit` on `tests/elab/1237.lean` under `v4.36.0`'s 1-constructor `class Decidable`).
-   - Deferred compiling non-root `Term.match` nodes with unresolved dotted `@[match_pattern]` heads until elaboration time (`source.rs`) when enclosing `let`/`fun`/`match` locals are in `self.txn.lctx`, with speculative family fallback for complex expression discriminants.
-   - Verified: `fln-elab --test native_proof_irrelevance` (30/30), `fln-elab --test source_match_equations` (11/11), `clippy -p fln-elab --all-targets -- -D warnings` (0 warnings), `structure-guard --root .` (`PASS — 0 finding(s)`, `fln-kernel` 11,946/12,000 SLOC), and `fln-cli --test source_sorry_warnings` (PASS byte-for-byte against live Lean `v4.36.0`, including `elab_1237`).
+### 5. Lean 4 & Mathlib4 `v4.32.0` → `v4.36.0` Ratchet
+- **Commits**: `2f3c4dd39`, `b52af9c46`, `d8a12db5a`, `345345d3d`, and final evidence/web commit.
+- **Contracts & extractors**: Regenerated and verified all 12 contracts (`ABI`, `KERNEL`, `OLEAN`, `extern_census`, `EXTERN_ROW_CONTRACT`, `ATTRIBUTE_STATE_CENSUS`, `option_census` [690 options], `CLI_LAKE`, `LSP_WIRE`, `PUBLIC_SURFACE`, grammar/parser tables, `CONTRACT_HANDOFF`, `tribunal/epochs/v4.36.0/`).
+- **Lean `v4.36.0` structural & semantic adaptations**:
+  - `fln-parse`: Verso `Lean.Doc.Parser.*` AST support (545/545 lib + 35/35 integration tests PASS).
+  - `fln` runtime: 1-constructor `class Decidable` (`Decidable.intro` + `Bool.Reflects`) and `v4.36.0` `dite`/`ite` alongside standalone 2-ctor seed; verified `@[csimp]` replacement for `noncomputable` `Bool.{and,or,not}` → `Bool.Internal.{and,or,not}`; updated `Float` (`Init/Data/Float/*`, `Float.ofModel`, `Defn` ops) and `string_bootstrap` (50 `@[extern]` ops / 4,245 rows); regenerated all 30 pinned contract tables.
+  - `fln-elab`: 2-universe `noConfusionTypeEnum` / `noConfusionEnum`; `Nat.Internal.Linear.*` and `Int.Internal.Linear.*`.
+  - `fln-olean` & `fln-admission` (`345345d3d`): Added `OleanView::dependency_syntax_rebase` and `verify_private_superset_for_views` to compare verified dependency-rebased `DataValue::OfSyntax` handles across `.olean`/`.olean.server`/`.olean.private` chains (fixing `Lean.Server.Rpc.Basic` `Lean.Server.instRpcEncodableProd.match_3`).
+- **Real `v4.36.0` Evidence Receipts**:
+  - `crates/fln-conformance/evidence/stdlib_frontier/v4.36.0.{json,receipt.json}`: **2,591 / 2,591 modules accepted** (`224,237` declarations, `authority: true`, `policy: release`, 100% dual-checker coverage, `0` failed, `0` inconclusive, `0` blocked) in **291.4s** wall (`1,368.3s` total CPU = `0.75x` Reference `leanchecker`, `7.89 GiB` peak RSS = `0.119x` Reference `leanchecker`'s `66.32 GiB`).
+  - `crates/fln-conformance/evidence/corpus_thread_matrix/v4.36.0.jsonl`: **2,591 / 2,591 modules**, `215,480` checked units, **0 diverging**, bit-identical digests across `{1, 8, 32}` threads (`312.0s` / `91.8s` / `82.7s`).
+  - `crates/fln-conformance/evidence/pg1_baseline/v4.36.0.json`: live `v4.36.0` `leanchecker Init Std Lean` (`150.68s` wall, `1,829.67s` CPU, `66.32 GiB` peak RSS) paired with the `v4.36.0` council and K1 thread-matrix receipts.
+  - `crates/fln-conformance/evidence/mathlib_corpus/v4.36.0.json`: PASS against materialized Mathlib4 `v4.36.0`.
+  - `crates/fln-conformance/evidence/g04_syntax_hygiene/*_v4.36.0.ndjson` and `option_census/probe_v4.36.0.jsonl`.

@@ -1,0 +1,210 @@
+{
+  "schema": "fln.pg1-baseline/1",
+  "bead": "fln-kfdr",
+  "captured_utc": "2026-12-12T03:51:29Z",
+  "claim_state": "OBSERVED",
+  "claim_class": "bounded_model",
+  "qualification": {
+    "isolated_bare_metal": false,
+    "qualified_for_plan_19_1_ratification": false,
+    "open_ratification_bead": "fln-544",
+    "failures_disclosed": [
+      "shared multi-agent development host (concurrent load observed ~33-38 at leanchecker launch on 64 hardware threads)",
+      "perf_event_paranoid=4 prevents hardware PMU cycle sampling",
+      "live parallel leanchecker baseline covers Init+Std+Lean (2,591 modules); Mathlib-scale combined council baseline remains recorded separately at v4.32.0 S26 until a full v4.36.0 Mathlib olean build is materialized"
+    ]
+  },
+  "host": {
+    "uname": "Linux sensedemobox 7.0.0-44-generic #44-Ubuntu SMP PREEMPT_DYNAMIC Fri Nov  6 02:38:04 UTC 2026 x86_64 GNU/Linux",
+    "cpu_model": "AMD EPYC 7282 16-Core Processor",
+    "sockets": 2,
+    "cores_per_socket": 16,
+    "threads_per_core": 2,
+    "hardware_threads": 64,
+    "ram_gib": 251,
+    "cache_state": "warm OS page cache (~88 GiB buff/cache); cold in-process Environment/WhnfMemo/ArgumentMemo per invocation"
+  },
+  "pin": {
+    "reference_tag": "v4.36.0",
+    "reference_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+    "corpus_tag": "v4.36.0",
+    "corpus_commit": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+  },
+  "reference_baselines": {
+    "leanchecker_full_stdlib_parallel_tripartite": {
+      "command": "LEAN_SYSROOT=$TC LEAN_PATH=$TC/lib/lean leanchecker Init Std Lean",
+      "modules": 2591,
+      "declarations": 224237,
+      "wall_s": 150.68,
+      "user_s": 1053.71,
+      "sys_s": 775.96,
+      "total_cpu_s": 1829.67,
+      "peak_rss_kib": 69545556,
+      "aggregate_decls_per_s": 1488.2,
+      "loadavg_at_launch": "33.59 38.82 37.43"
+    },
+    "leanchecker_single_module_samples": {
+      "Init.Prelude": {
+        "wall_s": 0.72,
+        "user_s": 0.34,
+        "sys_s": 0.37,
+        "peak_rss_kib": 117264
+      },
+      "Init.Data.Array.Extract": {
+        "wall_s": 18.31,
+        "user_s": 17.59,
+        "sys_s": 0.72,
+        "peak_rss_kib": 247040
+      }
+    }
+  },
+  "recorded_corpus_baselines": {
+    "stdlib_council_v4_36_0": {
+      "source_artifact": "crates/fln-conformance/evidence/stdlib_frontier/v4.36.0.json",
+      "source_commit": "345345d3d2fe16126ec4227c85071b37e0d85a87",
+      "jobs": 32,
+      "modules": 2591,
+      "accepted": 2591,
+      "declarations": 224237,
+      "wall_s": 291.37,
+      "user_s": 1252.57,
+      "sys_s": 115.77,
+      "total_cpu_s": 1368.34,
+      "peak_rss_kib": 8271064,
+      "summed_module_elapsed_s": 1240.1,
+      "top20_module_elapsed_s": 360.2,
+      "top20_share_pct": 29.0,
+      "aggregate_decls_per_s": 769.6,
+      "wall_ratio_over_ref_leanchecker": 1.93,
+      "total_cpu_ratio_over_ref_leanchecker": 0.75,
+      "peak_rss_ratio_over_ref_leanchecker": 0.119,
+      "sum_elapsed_ratio_over_ref_user_cpu": 1.18
+    },
+    "stdlib_k1_only_thread_matrix": {
+      "source_artifact": "crates/fln-conformance/evidence/corpus_thread_matrix/v4.36.0.jsonl",
+      "modules": 2591,
+      "decoded_declarations": 224237,
+      "checked_units": 215480,
+      "wall_ms_1t": 312045,
+      "wall_ms_8t": 91783,
+      "wall_ms_32t": 82742,
+      "scaling_32t_over_1t": 3.77,
+      "single_thread_ratio_over_ref_user_cpu": 0.3,
+      "note": "K1 only (no fln-checker); bit-identical corpus digests across {1, 8, 32} threads"
+    }
+  },
+  "stdlib_single_module_observations": {
+    "Init.Prelude": {
+      "declarations": 2352,
+      "fln_council_elapsed_ms": 1942,
+      "ref_leanchecker_fresh_wall_ms": 720
+    },
+    "Init.Data.Array.Extract": {
+      "declarations": 123,
+      "fln_council_elapsed_ms": 23286,
+      "ref_leanchecker_fresh_wall_ms": 18310
+    }
+  },
+  "stdlib_top20_slowest_council": [
+    {
+      "module": "Init.Data.BitVec.Lemmas",
+      "elapsedMs": 49067,
+      "declarations": 2110
+    },
+    {
+      "module": "Std.Tactic.BVDecide.Bitblast.BVExpr.Circuit.Lemmas.Expr",
+      "elapsedMs": 41503,
+      "declarations": 62
+    },
+    {
+      "module": "Init.Data.BitVec.Bitblast",
+      "elapsedMs": 24344,
+      "declarations": 777
+    },
+    {
+      "module": "Init.Data.Array.Extract",
+      "elapsedMs": 23286,
+      "declarations": 123
+    },
+    {
+      "module": "Std.Tactic.BVDecide.Bitblast.BVExpr.Circuit.Impl.Expr",
+      "elapsedMs": 23069,
+      "declarations": 258
+    },
+    {
+      "module": "Std.Data.DTreeMap.Internal.Balancing",
+      "elapsedMs": 20681,
+      "declarations": 356
+    },
+    {
+      "module": "Std.Data.DTreeMap.Internal.Lemmas",
+      "elapsedMs": 18078,
+      "declarations": 4877
+    },
+    {
+      "module": "Std.Http.Data.Headers.Name",
+      "elapsedMs": 15870,
+      "declarations": 123
+    },
+    {
+      "module": "Init.Data.Vector.Extract",
+      "elapsedMs": 15045,
+      "declarations": 69
+    },
+    {
+      "module": "Std.Data.HashMap.Lemmas",
+      "elapsedMs": 15020,
+      "declarations": 726
+    },
+    {
+      "module": "Std.Data.ExtDHashMap.Lemmas",
+      "elapsedMs": 14516,
+      "declarations": 869
+    },
+    {
+      "module": "Std.Data.DHashMap.Internal.RawLemmas",
+      "elapsedMs": 12777,
+      "declarations": 1066
+    },
+    {
+      "module": "Std.Data.DHashMap.Lemmas",
+      "elapsedMs": 12170,
+      "declarations": 1104
+    },
+    {
+      "module": "Lean.Meta.Tactic.Grind.Arith.Cutsat.Types",
+      "elapsedMs": 12057,
+      "declarations": 748
+    },
+    {
+      "module": "Init.Data.Int.DivMod.Lemmas",
+      "elapsedMs": 11573,
+      "declarations": 952
+    },
+    {
+      "module": "Std.Data.DTreeMap.Internal.Operations",
+      "elapsedMs": 11172,
+      "declarations": 745
+    },
+    {
+      "module": "Std.Data.DHashMap.RawLemmas",
+      "elapsedMs": 10330,
+      "declarations": 1204
+    },
+    {
+      "module": "Init.Data.String.Lemmas.Pattern.String.ForwardSearcher",
+      "elapsedMs": 10104,
+      "declarations": 230
+    },
+    {
+      "module": "Std.Data.Internal.List.Associative",
+      "elapsedMs": 9857,
+      "declarations": 1745
+    },
+    {
+      "module": "Std.Data.DTreeMap.Lemmas",
+      "elapsedMs": 9637,
+      "declarations": 1423
+    }
+  ]
+}

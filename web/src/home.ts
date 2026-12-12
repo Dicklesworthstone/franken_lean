@@ -477,7 +477,7 @@ const field = (data: { stdlib: string }) => `
 ${tally({ id: "stdlib", modules: stdlib.modules, decls: stdlib.declarations, rows: [["Accepted", stdlib.accepted, "v-accepted"], ["Failed", stdlib.failed, "v-failed"]] })}
 <figcaption class="fig-foot" data-foot="stdlib">${copy(
   `Every module of Lean ${pin.reference}'s compiled library, both checkers on every declaration, with a receipt row per module. Source: `,
-)}${source(paths.stdlibReceipt, "v4.32.0.receipt.json")}</figcaption>${cornerLast}</figure>`;
+)}${source(paths.stdlibReceipt, `${pin.reference}.receipt.json`)}</figcaption>${cornerLast}</figure>`;
 
 const biggest = landmarks.reduce((a, b) => (b.modules > a.modules ? b : a));
 const scaleSection = (data: { stdlib: string }) =>
