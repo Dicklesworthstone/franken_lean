@@ -344,7 +344,7 @@ fn the_recovery_catalog_is_exact_over_the_generated_pinned_category_inventory() 
     let categories = pinned_parser_categories().expect("the governed inventory is well formed");
     assert_eq!(
         categories.len(),
-        35,
+        37,
         "anti-shrink floor for the pinned epoch"
     );
     assert!(categories.contains(&command_category()));
