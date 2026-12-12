@@ -261,16 +261,15 @@ fn prelude_subtype_property_uses_its_checked_polymorphic_value_projection() {
     let source = "prelude\nuniverse u\nstructure Subtype {α : Sort u} (p : α → Prop) where\n  val : α\n  property : p val\ngrind_pattern Subtype.property => self.val\n";
     let result = complete(&base, &[("Main", source)]);
     let environment = result.checked.engine.environment();
-    let Some(fln_env::constants::ConstantInfo::Defn(property)) =
+    let Some(fln_env::constants::ConstantInfo::Thm(property)) =
         environment.find(&n("Subtype.property"))
     else {
-        panic!("Subtype.property must be an admitted proof projection");
+        panic!("Subtype.property must be an admitted theorem proof projection");
     };
     let Some(fln_env::constants::ConstantInfo::Defn(value)) = environment.find(&n("Subtype.val"))
     else {
         panic!("Subtype.val must be an admitted data projection");
     };
-    assert_eq!(property.safety, fln_env::constants::DefinitionSafety::Safe);
     assert_eq!(value.safety, fln_env::constants::DefinitionSafety::Safe);
     assert_eq!(property.base.level_params.len(), 1);
     assert_eq!(value.base.level_params, property.base.level_params);

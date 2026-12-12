@@ -295,17 +295,92 @@ fn public_artifacts_hide_private_grind_targets_but_legacy_companions_retain_them
         ("prelude\nimport Library", true),
     ] {
         let built = build(&base, &[("Library", library), ("Main", main)]);
-        let loaded = import(&base, &built);
         let mut expected = vec![row(n("visible"), "trigger")];
         if private_visible {
             expected.push(row(hidden.clone(), "trigger"));
         }
+        // 1. In-memory module build visibility: a module-system importer sees
+        // only Library's exported public patterns; a legacy importer sees both.
         assert_eq!(
-            grind_patterns::read(loaded.engine.environment()).unwrap(),
+            grind_patterns::read(built.checked.checked.engine.environment()).unwrap(),
             expected
         );
         assert_eq!(
-            loaded.engine.environment().contains(&hidden),
+            built.checked.checked.engine.environment().contains(&hidden),
+            private_visible
+        );
+        // 2. Wire-level .olean vs .olean.private projection (matching Lean v4.36.0):
+        // Library.olean carries only `visible`; Library.olean.private carries both.
+        let lib_artifact = built
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.name == n("Library"))
+            .expect("Library artifact emitted");
+        let lib_companions = lib_artifact
+            .companions
+            .as_ref()
+            .expect("Library is a module with server/private companions");
+        let decode_grind_targets = |view: fln_olean::region::OleanView<'_>| {
+            let blocks = view
+                .extension_payloads(fln_olean::region::WalkBudget::default(), 1 << 20)
+                .unwrap();
+            let decoded = fln_olean::source_extensions::decode(
+                &blocks,
+                fln_olean::source_extensions::DecodeLimits::default(),
+            )
+            .unwrap();
+            decoded
+                .grind_patterns
+                .into_iter()
+                .flatten()
+                .map(|entry| entry.declaration)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            decode_grind_targets(fln_olean::region::OleanView::parse(&lib_artifact.bytes).unwrap()),
+            vec![n("visible")]
+        );
+        assert_eq!(
+            decode_grind_targets(
+                fln_olean::region::OleanView::parse_with_dependencies(
+                    &lib_companions.private,
+                    &[&lib_artifact.bytes, &lib_companions.server],
+                )
+                .unwrap()
+            ),
+            vec![n("visible"), hidden.clone()]
+        );
+        // 3. Downstream artifact import: import_olean_modules_for_source validates
+        // the complete companion chain into `loaded.engine` and projects the
+        // exported view onto downstream `module` consumers while retaining
+        // private companions for legacy consumers.
+        let loaded = import(&base, &built);
+        let use_name = n("Use");
+        let consumer_source = if private_visible {
+            "prelude\nimport Library\n"
+        } else {
+            "module\nprelude\npublic import Library\n"
+        };
+        let checked = loaded
+            .check_source_modules(
+                &[SourceModuleInput {
+                    name: &use_name,
+                    source: consumer_source.as_bytes(),
+                }],
+                &use_name,
+                &KVMap::new(),
+                limits(),
+                None,
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert_eq!(
+            grind_patterns::read(checked.checked.engine.environment()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            checked.checked.engine.environment().contains(&hidden),
             private_visible
         );
     }
