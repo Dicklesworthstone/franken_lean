@@ -196,6 +196,7 @@ fn fixture_register_result(
                     | "extern:Nat.ble"
                     | "extern:String.decEq"
                     | "extern:ST.Prim.Ref.ptrEq"
+                    | "extern:ST.Prim.Ref.put"
                     | "extern:ST.Prim.Ref.set" => CallableResultOwnership::Scalar,
                     _ => CallableResultOwnership::Owned,
                 };
@@ -6959,7 +6960,7 @@ fn st_ref_intrinsics_preserve_aliasing_replacement_and_identity() {
                 dst: r(7),
                 value: "final".to_string(),
             },
-            intrinsic(r(8), "extern:ST.Prim.Ref.set", vec![r(2), r(7)]),
+            intrinsic(r(8), "extern:ST.Prim.Ref.put", vec![r(2), r(7)]),
             intrinsic(r(9), "extern:ST.Prim.Ref.get", vec![r(1)]),
             Instruction::String {
                 dst: r(10),
@@ -7038,7 +7039,7 @@ fn st_ref_take_transfers_the_exact_value_and_accepts_a_refill() {
                 dst: r(4),
                 value: "refilled".to_string(),
             },
-            intrinsic(r(5), "extern:ST.Prim.Ref.set", vec![r(2), r(4)]),
+            intrinsic(r(5), "extern:ST.Prim.Ref.put", vec![r(2), r(4)]),
             intrinsic(r(6), "extern:ST.Prim.Ref.get", vec![r(2)]),
             Instruction::Array {
                 dst: r(7),
@@ -7427,7 +7428,7 @@ fn delayed_thunk_forces_once_and_caches_the_same_abi_value() {
                         value: 1,
                     },
                     intrinsic(r(4), "extern:Nat.add", vec![r(2), r(3)]),
-                    intrinsic(r(5), "extern:ST.Prim.Ref.set", vec![r(0), r(4)]),
+                    intrinsic(r(5), "extern:ST.Prim.Ref.put", vec![r(0), r(4)]),
                     Instruction::String {
                         dst: r(6),
                         value: "forced".to_string(),
@@ -9156,13 +9157,13 @@ fn pure_effect_intrinsics_refuse_wrong_abi_kinds_without_leaks() {
     assert!(matches!(
         execute(&wrong_arity, ExecutionLimits::default(), None),
         Outcome::Complete(VmExit::Refused {
-            refusal: VmRefusal::IntrinsicArity {
+            refusal: VmRefusal::IntrinsicOwnershipContract {
                 ref row,
-                expected: 1,
-                actual: 0,
+                ref reason,
             },
             ..
         }) if row == "extern:ST.Prim.Ref.take"
+            && reason.contains("1 executable arguments, FLBC carries 0")
     ));
     let (events, live) = shadow::disable_and_drain();
     assert_eq!(live, 0, "typed effect refusals retain no operand");

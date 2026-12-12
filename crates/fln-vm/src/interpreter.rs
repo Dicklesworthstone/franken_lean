@@ -1367,7 +1367,7 @@ impl IntrinsicImplementation {
             "extern:ST.Prim.mkRef" => Self::RefNew,
             "extern:ST.Prim.Ref.get" => Self::RefGet,
             "extern:ST.Prim.Ref.take" => Self::RefTake,
-            "extern:ST.Prim.Ref.set" => Self::RefSet,
+            "extern:ST.Prim.Ref.put" | "extern:ST.Prim.Ref.set" => Self::RefSet,
             "extern:ST.Prim.Ref.swap" => Self::RefSwap,
             "extern:ST.Prim.Ref.ptrEq" => Self::RefPtrEq,
             "extern:Thunk.pure" => Self::ThunkPure,
@@ -8572,7 +8572,17 @@ fn dispatch_intrinsic(
         }
         IntrinsicImplementation::RefSet => {
             expect_arity(row, args, 2)?;
-            expect_value_kind(&args[0], "ST.Prim.Ref.set", 0, "ST.Ref", ValueKind::Ref)?;
+            expect_value_kind(
+                &args[0],
+                if row == "extern:ST.Prim.Ref.put" {
+                    "ST.Prim.Ref.put"
+                } else {
+                    "ST.Prim.Ref.set"
+                },
+                0,
+                "ST.Ref",
+                ValueKind::Ref,
+            )?;
             args[0].ref_set(args[1].clone_ref());
             Ok(IntrinsicResult::owned(Obj::mk_nat(0)))
         }
@@ -10393,8 +10403,24 @@ mod tests {
 
     #[test]
     fn string_data_lists_scalars_with_compiled_list_constructors() {
+        // Lean v4.36.0 removed `String.data` and made `String.toList` a
+        // noncomputable definition, so neither appears in `EXTERN_ROWS`;
+        // retain coverage of the compat intrinsic implementation directly.
         for row in ["extern:String.toList", "extern:String.data"] {
-            let mut cell = invoke(row, &[s("aλ😀z")]).expect("the intrinsic answers");
+            let implementation = IntrinsicImplementation::for_row(row);
+            assert_ne!(
+                implementation,
+                IntrinsicImplementation::Unsupported,
+                "{row}"
+            );
+            let mut cell = finish_intrinsic_result(
+                row,
+                ResultOwnership::Owned,
+                invoke_intrinsic(implementation, row, vec![s("aλ😀z")], CEILING)
+                    .ok()
+                    .expect("the intrinsic answers"),
+            )
+            .expect("owned result");
             let mut scalars = Vec::new();
             while value_kind(&cell) == ValueKind::Ctor(1) {
                 scalars.push(owned_usize(Ok(cell.ctor_child(0))));
@@ -10403,7 +10429,14 @@ mod tests {
             assert_eq!(scalars, [97, 955, 128_512, 122], "{row}");
             assert_eq!(value_kind(&cell), ValueKind::Ctor(0), "{row}");
             assert_eq!(cell.header().other, 0, "{row}: List.nil is fieldless");
-            let empty = invoke(row, &[s("")]).expect("the intrinsic answers");
+            let empty = finish_intrinsic_result(
+                row,
+                ResultOwnership::Owned,
+                invoke_intrinsic(implementation, row, vec![s("")], CEILING)
+                    .ok()
+                    .expect("the intrinsic answers"),
+            )
+            .expect("owned empty result");
             assert_eq!(value_kind(&empty), ValueKind::Ctor(0), "{row}");
         }
     }

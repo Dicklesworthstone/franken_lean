@@ -690,7 +690,7 @@ fn a_tail_called_thunk_body_still_caches_its_result_exactly_once() {
                     value: 1,
                 },
                 intrinsic(4, "extern:Nat.add", vec![r(2), r(3)]),
-                intrinsic(5, "extern:ST.Prim.Ref.set", vec![r(0), r(4)]),
+                intrinsic(5, "extern:ST.Prim.Ref.put", vec![r(0), r(4)]),
                 I::String {
                     dst: r(6),
                     value: "computed".into(),

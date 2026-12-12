@@ -14,7 +14,7 @@ fn update_sequence() -> IrModule {
             call(3, TAKE, &[2]),
             num(4, 1),
             call(5, "Nat.add", &[3, 4]),
-            call(6, "ST.Prim.Ref.set", &[2, 5]),
+            call(6, "ST.Prim.Ref.put", &[2, 5]),
             call(7, "ST.Prim.Ref.get", &[2]),
             call(8, "Nat.add", &[3, 7]),
         ],
@@ -190,7 +190,7 @@ fn reusable_update_callbacks_take_once_per_invocation_and_share_the_cell() {
             stmts: vec![
                 call(2, TAKE, &[0]),
                 call(3, "Nat.add", &[2, 1]),
-                call(4, "ST.Prim.Ref.set", &[0, 3]),
+                call(4, "ST.Prim.Ref.put", &[0, 3]),
             ],
             terminal: Box::new(IrTerminal::Ret(var(2))),
         },
@@ -212,7 +212,7 @@ fn taken_array_payloads_preserve_external_and_taken_aliases_during_updates() {
             call(6, TAKE, &[5]),
             num(7, 23),
             call(8, "Array.push", &[6, 7]),
-            call(9, "ST.Prim.Ref.set", &[5, 8]),
+            call(9, "ST.Prim.Ref.put", &[5, 8]),
             call(10, "ST.Prim.Ref.get", &[5]),
             call(11, "Array.size", &[4]),
             call(12, "Array.size", &[6]),
@@ -336,7 +336,7 @@ fn reference_cell_form(mut module: IrModule) -> IrModule {
 }
 
 fn reference_cell_extern(operation: &str) -> IrDecl {
-    let runtime = if matches!(operation, "ST.Prim.Ref.set" | "ST.Prim.Ref.swap") {
+    let runtime = if matches!(operation, "ST.Prim.Ref.put" | "ST.Prim.Ref.swap") {
         2
     } else {
         1
@@ -356,7 +356,7 @@ fn reference_cell_extern(operation: &str) -> IrDecl {
                 },
             })
             .collect(),
-        result: if operation == "ST.Prim.Ref.set" {
+        result: if operation == "ST.Prim.Ref.put" {
             IrType::Tagged
         } else {
             IrType::TObject
@@ -388,7 +388,7 @@ fn erased_cell_bridge_never_drops_data_or_hides_an_undefined_reference() {
                 state_sequence()
             })
         };
-        let runtime = if matches!(operation, "ST.Prim.Ref.set" | "ST.Prim.Ref.swap") {
+        let runtime = if matches!(operation, "ST.Prim.Ref.put" | "ST.Prim.Ref.swap") {
             2
         } else {
             1

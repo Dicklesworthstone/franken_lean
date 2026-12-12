@@ -30,7 +30,7 @@ fn staged_state_sequence() -> IrModule {
                 vec![IrArg::Erased, IrArg::Erased, var(4)],
             ),
             apply(6, 5, vec![IrArg::Erased]),
-            partial(7, "ST.Prim.Ref.set", vec![IrArg::Erased, IrArg::Erased]),
+            partial(7, "ST.Prim.Ref.put", vec![IrArg::Erased, IrArg::Erased]),
             apply(8, 7, vec![var(4)]),
             num(9, 19),
             apply(10, 8, vec![var(9)]),
@@ -65,7 +65,7 @@ fn staged_state_sequence() -> IrModule {
 }
 
 fn boxed_declaration(operation: &str) -> IrDecl {
-    let runtime = if matches!(operation, "ST.Prim.Ref.set" | "ST.Prim.Ref.swap") {
+    let runtime = if matches!(operation, "ST.Prim.Ref.put" | "ST.Prim.Ref.swap") {
         2
     } else {
         1
@@ -83,7 +83,7 @@ fn boxed_declaration(operation: &str) -> IrDecl {
                 },
             })
             .collect(),
-        result: if operation == "ST.Prim.Ref.set" {
+        result: if operation == "ST.Prim.Ref.put" {
             IrType::Tagged
         } else {
             IrType::TObject

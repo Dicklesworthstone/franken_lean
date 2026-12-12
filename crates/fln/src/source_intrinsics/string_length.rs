@@ -137,10 +137,12 @@ pub(crate) fn imported_string_length_matches(
     let unsupported = || IngressError::UnsupportedNode {
         kind: "imported String.length extern does not match its complete supported contract",
     };
+    // In Lean v4.36.0 `String.toList` is a `noncomputable def` without an
+    // `@[extern]` attribute; refuse any foreign extern override attached to it.
     if !extern_attribute_matches(
         environment,
         &name("String.toList"),
-        true,
+        false,
         cache,
         visited,
         limits,

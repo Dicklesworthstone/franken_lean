@@ -338,7 +338,7 @@ fn float_word_conversion(row: &GeneratedExternRow) -> Option<Review> {
                 $target,
                 $symbol,
                 $target,
-                concat!("Init.Data.", stringify!($module))
+                concat!("Init.Data.Float.", stringify!($module))
             )
         };
         ($source:ident, $target:ident, $symbol:literal, signed $carrier:ident) => {
@@ -355,7 +355,7 @@ fn float_word_conversion(row: &GeneratedExternRow) -> Option<Review> {
                 name: concat!(stringify!($source), ".to", stringify!($target)),
                 symbol: concat!("lean_", $symbol),
                 module: $module,
-                kind: "opaque",
+                kind: "defn",
                 ownership: "abi((a: value) -> value)",
                 signature: PrimitiveSignature {
                     parameters: &[IrType::$source],
@@ -421,8 +421,8 @@ fn floating(row: &GeneratedExternRow) -> Option<Review> {
                     Some(Review {
                         name: concat!($family, ".", $operation),
                         symbol: concat!($c, "_", $symbol),
-                        module: concat!("Init.Data.", $family),
-                        kind: "opaque",
+                        module: concat!("Init.Data.Float.", $family),
+                        kind: "defn",
                         ownership: $ownership,
                         signature: PrimitiveSignature {
                             parameters: $parameters,
@@ -539,7 +539,7 @@ fn floating_math(row: &GeneratedExternRow) -> Option<Review> {
         return Some(Review {
             name,
             symbol,
-            module: "Init.Data.Float32",
+            module: "Init.Data.Float.Float32",
             kind: "opaque",
             ownership: "abi((a: value) -> value)",
             signature: PrimitiveSignature {
@@ -559,8 +559,12 @@ fn floating_math(row: &GeneratedExternRow) -> Option<Review> {
                     Some(Review {
                         name: concat!($family, ".", $operation),
                         symbol: $symbol,
-                        module: concat!("Init.Data.", $family),
-                        kind: "opaque",
+                        module: concat!("Init.Data.Float.", $family),
+                        kind: if matches!($operation, "abs" | "sqrt" | "isNaN" | "isFinite" | "isInf") {
+                            "defn"
+                        } else {
+                            "opaque"
+                        },
                         ownership: $ownership,
                         signature: PrimitiveSignature {
                             parameters: $parameters,
@@ -1066,10 +1070,10 @@ fn string(row: &GeneratedExternRow) -> Option<Review> {
         ),
         "extern:String.extract" => (
             "String.extract",
-            "lean_string_utf8_extract",
+            "lean_string_utf8_extract_fast",
             "Init.Data.String.Basic",
             "defn",
-            "abi((s: borrowed_arg, b: borrowed_arg, e: borrowed_arg) -> owned_res)",
+            "rule(borrowed-args,owned-result)",
             &[IrType::Object, IrType::TObject, IrType::TObject],
             &IrType::Object,
         ),

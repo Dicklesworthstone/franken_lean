@@ -191,7 +191,7 @@ fn pipeline(mode: u8) -> Vec<IrDecl> {
                     6,
                     IrType::Tagged,
                     IrExpr::Fap {
-                        function: name("ST.Prim.Ref.set"),
+                        function: name("ST.Prim.Ref.put"),
                         args: vec![var(1), var(5)],
                     },
                 ),
@@ -208,7 +208,7 @@ fn pipeline(mode: u8) -> Vec<IrDecl> {
                 7,
                 IrType::Tagged,
                 IrExpr::Fap {
-                    function: name("ST.Prim.Ref.set"),
+                    function: name("ST.Prim.Ref.put"),
                     args: vec![var(1), var(6)],
                 },
             ),
@@ -752,7 +752,7 @@ fn live_pinned_base_io_task_ir_preserves_effects_worlds_and_except_payloads() {
             "Task.get",
             "ST.Prim.mkRef",
             "ST.Prim.Ref.get",
-            "ST.Prim.Ref.set",
+            "ST.Prim.Ref.put",
         ])
         .map(name)
         .collect();
@@ -864,7 +864,7 @@ fn live_pinned_base_io_task_ir_preserves_effects_worlds_and_except_payloads() {
     }
     for target in TASKS
         .into_iter()
-        .chain(["ST.Prim.mkRef", "ST.Prim.Ref.get", "ST.Prim.Ref.set"])
+        .chain(["ST.Prim.mkRef", "ST.Prim.Ref.get", "ST.Prim.Ref.put"])
     {
         assert!(exercised.contains(&format!("extern:{target}")), "{target}");
     }

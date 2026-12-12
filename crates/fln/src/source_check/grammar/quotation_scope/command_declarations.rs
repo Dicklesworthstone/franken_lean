@@ -266,7 +266,7 @@ fn inductive<'a>(
     let parts = class
         .or_else(|| command_args(declaration, "inductive"))
         .ok_or_else(unsupported)?;
-    if parts.len() != if class.is_some() { 6 } else { 7 } {
+    if parts.len() != if class.is_some() { 6 } else { 8 } {
         return Err(unsupported());
     }
     if class.is_some() {
@@ -279,7 +279,10 @@ fn inductive<'a>(
         {
             return Err(unsupported());
         }
-    } else if !atom(&parts[0], &["inductive"]) || !null_args(&parts[5])?.is_empty() {
+    } else if !atom(&parts[0], &["inductive"])
+        || !null_args(&parts[5])?.is_empty()
+        || !null_args(&parts[7])?.is_empty()
+    {
         return Err(unsupported());
     }
     match null_args(&parts[3])? {
@@ -287,7 +290,8 @@ fn inductive<'a>(
         [keyword] if atom(keyword, &["where", ":="]) => {}
         _ => return Err(unsupported()),
     }
-    let Some([deriving]) = command_args(&parts[parts.len() - 1], "optDeriving") else {
+    let deriving_index = if class.is_some() { 5 } else { 6 };
+    let Some([deriving]) = command_args(&parts[deriving_index], "optDeriving") else {
         return Err(unsupported());
     };
     if !null_args(deriving)?.is_empty() {
@@ -300,7 +304,10 @@ fn inductive<'a>(
     tasks.push(Task::Restore(scope_depth));
     tasks.push(build(syntax)?);
     tasks.push(build(declaration)?);
-    tasks.push(Task::Copy(&parts[parts.len() - 1]));
+    if class.is_none() {
+        tasks.push(Task::Copy(&parts[7]));
+    }
+    tasks.push(Task::Copy(&parts[deriving_index]));
     if class.is_none() {
         tasks.push(Task::Copy(&parts[5]));
     }

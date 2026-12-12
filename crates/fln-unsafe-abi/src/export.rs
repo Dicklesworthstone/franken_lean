@@ -576,6 +576,17 @@ pub(crate) extern "C" fn export_lean_io_set_heartbeats(count: *mut LeanObject) -
 
 // ---- reference counting ------------------------------------------------------
 
+/// `lean_inc_ref_huge_n` (`object.cpp:433-452`): cold path of `lean_inc_ref_n`
+/// for increments above `LEAN_RC_INC_MAX` (Lean v4.36.0 `lean.h:704`).
+// UNSAFE-LEDGER: FLN-UL-0693
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_inc_ref_huge_n")]
+pub(crate) extern "C" fn export_lean_inc_ref_huge_n(o: *mut LeanObject, n: usize) {
+    // SAFETY: o live non-scalar object per the lean_inc_ref_n contract
+    // (lean.h:704-715).
+    unsafe { rc::inc_ref_huge_n(o, n) };
+}
+
 /// `lean_dec_ref_cold` (`object.cpp:443-457`): the death test plus the
 /// iterative deletion loop.
 // UNSAFE-LEDGER: FLN-UL-0080
@@ -2799,6 +2810,20 @@ pub(crate) extern "C" fn export_lean_st_ref_set(
         }
     }
     crate::tagged::boxi(0)
+}
+
+/// `lean_st_ref_put` (`io.cpp:1501-1518`, Lean v4.36.0 `lean.h:3286`):
+/// installs `a` into a ref cell (typically after `lean_st_ref_take`), marking
+/// `a` multi-threaded when the cell may be shared, releasing any displaced
+/// value on the ST/MT arms, and returning unit `box(0)`.
+// UNSAFE-LEDGER: FLN-UL-0694
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_st_ref_put")]
+pub(crate) extern "C" fn export_lean_st_ref_put(
+    r: *mut LeanObject,
+    a: *mut LeanObject,
+) -> *mut LeanObject {
+    export_lean_st_ref_set(r, a)
 }
 
 /// `lean_st_ref_swap` (`io.cpp:1512-1527`): consumes `a`, returns the old

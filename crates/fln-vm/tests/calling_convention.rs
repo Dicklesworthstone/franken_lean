@@ -659,17 +659,22 @@ def callTwice (f : Nat → Nat) (x : Nat) : Nat := f x + f (x + 1)
         ),
     ]);
 
+    // Step 3: Load shim (RTLD_GLOBAL) then plugin (RTLD_NOW) and run the
+    // one-time module initialization before enabling the shadow RC audit: in
+    // Lean v4.36.0, `initialize_<Mod>` invokes `lean_initialize_runtime_module()`,
+    // which lazily creates the 24 immortal `OnceLock`-cached persistent stdio
+    // stream objects once per process. Repeat initialization and every single
+    // bidirectional call below are audited under `shadow::enable()` for `live == 0`.
+    let _shim = NativePlugin::open(&work.join("shim.so"), true)
+        .expect("shim.so binds against Marrow's exported lean_* symbols");
+    let plug = NativePlugin::open(&work.join("plugcc.so"), false)
+        .expect("plugcc.so binds against Marrow's exported lean_* symbols");
+    plug.init_module("initialize_plugcc", true)
+        .expect("first module initialization succeeds");
+
     shadow::enable();
     {
-        // Step 3: Load shim (RTLD_GLOBAL) then plugin (RTLD_NOW) and initialize.
-        let _shim = NativePlugin::open(&work.join("shim.so"), true)
-            .expect("shim.so binds against Marrow's exported lean_* symbols");
-        let plug = NativePlugin::open(&work.join("plugcc.so"), false)
-            .expect("plugcc.so binds against Marrow's exported lean_* symbols");
-
-        // Initialization order: initialize_plugcc succeeds and is idempotent.
-        plug.init_module("initialize_plugcc", true)
-            .expect("first module initialization succeeds");
+        // Initialization order: repeat initialization is idempotent and leaks nothing.
         plug.init_module("initialize_plugcc", true)
             .expect("repeat module initialization is idempotent");
 

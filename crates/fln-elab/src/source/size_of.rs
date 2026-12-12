@@ -870,6 +870,41 @@ pub fn generate_size_of_defs(
     }))
 }
 
+/// Reconstruct canonical `<first>._sizeOf_<k>` and `<I>._sizeOf_inst`
+/// definitions for an already-admitted inductive block so downstream artifact
+/// producers can recognize compiler-generated logical auxiliaries without
+/// trusting names or hints alone.
+pub fn reconstruct_inductive_size_of_defs(
+    env: &Environment,
+    block: &[InductiveVal],
+    kernel: Budget,
+) -> Result<Option<Vec<DefinitionVal>>, NatDefinitionElabError> {
+    if !eligible_block(env, block, true) {
+        return Ok(None);
+    }
+    let first = &block[0];
+    let mut context = Context::new(env, kernel);
+    let mut definitions = Vec::new();
+    let mut functions = Vec::new();
+    for (recursor, fn_name) in size_of_helpers(first, block) {
+        let Some(definition) = context.build_size_of_fn(first, recursor, fn_name.clone())? else {
+            return Ok(None);
+        };
+        functions.push(fn_name);
+        definitions.push(definition);
+    }
+    for (inductive, fn_name) in block.iter().zip(&functions) {
+        let Some(instance) = context.build_size_of_inst(inductive, fn_name)? else {
+            return Ok(None);
+        };
+        definitions.push(instance);
+    }
+    if definitions.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(definitions))
+}
+
 /// Generate `<ctor>.sizeOf_spec` theorems after `_sizeOf_<k>` and
 /// `_sizeOf_inst` have been admitted and registered as instances.
 pub fn generate_inductive_size_of_specs(

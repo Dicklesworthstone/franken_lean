@@ -274,14 +274,20 @@ impl SourceModuleSession {
                     })?
                     .instance_scopes
                     .clone();
-                prefix.checked.public_environment.as_ref().ok_or_else(|| {
-                    source_error(
-                        entry,
-                        index,
-                        base,
-                        "missing checked public environment".into(),
-                    )
-                })?
+                let public_environment =
+                    prefix.checked.public_environment.as_ref().ok_or_else(|| {
+                        source_error(
+                            entry,
+                            index,
+                            base,
+                            "missing checked public environment".into(),
+                        )
+                    })?;
+                scope.computability = Some(
+                    Engine::from_environment(public_environment.clone())
+                        .public_computability_provider(&prefix.checked.checked.engine),
+                );
+                public_environment
             } else {
                 private_environment
             };
@@ -432,7 +438,18 @@ fn empty(syntax: &Syntax) -> bool {
 /// A constructor or type signature with terms needs its own observations;
 /// inferring the same checked type is insufficient to recover their positions.
 fn fieldless_constructor_count(args: &[Syntax]) -> Option<usize> {
-    let [_, id, signature, _, constructors, fields, deriving] = args else {
+    // Lean v4.36.0 `Command.inductive` carries 8 slots (slot 7 = optional `monotonicityBy`).
+    let [
+        _,
+        id,
+        signature,
+        _,
+        constructors,
+        fields,
+        deriving,
+        trailing,
+    ] = args
+    else {
         return None;
     };
     let no_signature = |syntax: &Syntax| {
@@ -444,6 +461,7 @@ fn fieldless_constructor_count(args: &[Syntax]) -> Option<usize> {
         || !no_signature(signature)
         || !empty(fields)
         || !matches!(node_args(deriving, "optDeriving"), Some([clause]) if empty(clause))
+        || !empty(trailing)
     {
         return None;
     }

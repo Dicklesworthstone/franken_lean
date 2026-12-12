@@ -12,7 +12,7 @@ const FIXTURE_MODULES: [&str; 4] = [
     "Init.Data.String.Basic",
     "Init.Data.String.Length",
 ];
-const FIXTURE_EXTERNS: [&str; 3] = ["String.length", "String.toList", "String.Internal.append"];
+const FIXTURE_EXTERNS: [&str; 2] = ["String.length", "String.Internal.append"];
 type Parts = [Vec<u8>; 3];
 
 fn reference_library() -> Option<PathBuf> {
@@ -416,10 +416,16 @@ fn admitted_public_string_length_executes_unicode_and_rejects_changed_checked_bo
             .unwrap().into_complete().unwrap();
         assert!(imported.modules.iter().any(|report| report.module == module && report.externs > 0));
         let actual_externs = externs::ExternTable::read(imported.engine.environment()).unwrap();
-        for target in ["String.length", "String.toList"] {
-            assert_eq!(actual_externs.get(&name(target)), Some([canonical(target)].as_slice()),
-                "real artifacts provide the execution contracts");
-        }
+        assert_eq!(
+            actual_externs.get(&name("String.length")),
+            Some([canonical("String.length")].as_slice()),
+            "real artifacts provide the execution contract for String.length"
+        );
+        assert_eq!(
+            actual_externs.get(&name("String.toList")),
+            None,
+            "Lean v4.36.0 String.toList is a noncomputable def without an extern"
+        );
         drop(inputs);
         drop(artifacts);
         eprintln!("String.Length closure admitted: {} modules", imported.modules.len());

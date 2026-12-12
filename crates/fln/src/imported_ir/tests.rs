@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use fln_olean::ir::{IrArg, IrBody, IrExpr, IrLit, IrParam, IrTerminal};
+use fln_olean::ir::{IrArg, IrBody, IrCtorInfo, IrExpr, IrLit, IrParam, IrTerminal};
 
 mod boxed_library;
 mod mixed_cases;
@@ -769,7 +769,7 @@ fn pinned_partition_authenticates_real_ir_and_rejects_modified_bytes() {
 
 #[test]
 fn object_constructors_cases_and_projection_execute_both_alternatives() {
-    use fln_olean::ir::{IrAlt, IrCtorInfo};
+    use fln_olean::ir::IrAlt;
 
     let none = IrCtorInfo {
         name: name("Option.none"),
@@ -973,7 +973,7 @@ fn compile_users(
 
 #[test]
 fn joins_merge_branch_arguments_with_lexical_captures_deterministically() {
-    use fln_olean::ir::{IrAlt, IrCtorInfo};
+    use fln_olean::ir::IrAlt;
 
     let mut declaration = body_function(
         "User.choose",
@@ -997,7 +997,7 @@ fn joins_merge_branch_arguments_with_lexical_captures_deterministically() {
                 alts: [(0, 7, 5), (1, 9, 2)]
                     .into_iter()
                     .map(|(tag, x, delta)| IrAlt::Ctor {
-                        info: IrCtorInfo {
+                        info: fln_olean::ir::IrCtorInfo {
                             name: name(if tag == 0 { "Bool.false" } else { "Bool.true" }),
                             cidx: tag,
                             size: 0,
@@ -1494,7 +1494,7 @@ fn pinned_compiler_packed_records_match_reference_results_and_replay() {
 }
 
 fn native_list_sum() -> IrDecl {
-    use fln_olean::ir::{IrAlt, IrCtorInfo};
+    use fln_olean::ir::IrAlt;
 
     let nil = IrCtorInfo {
         name: name("List.nil"),
@@ -1649,17 +1649,6 @@ fn assert_native_string_replay(compiled: &CompiledIr, expected: &str) {
 #[test]
 fn imported_string_from_list_preserves_shared_lists_and_native_provenance() {
     for target in ["String.ofList", "String.mk"] {
-        let entry = function(
-            "NativeStrings.roundTrip",
-            1,
-            vec![
-                call(2, "String.toList", &[1]),
-                call(3, target, &[2]),
-                call(4, target, &[2]),
-                call(5, "String.append", &[3, 4]),
-            ],
-            IrArg::Var(5),
-        );
         // A supplied body cannot override the native census row, even when
         // its declaration is otherwise executable and passes IR validation.
         let forged = function(
@@ -1669,10 +1658,65 @@ fn imported_string_from_list_preserves_shared_lists_and_native_provenance() {
             IrArg::Var(2),
         );
         for source in ["", "aλ😀", "a\0b", "e\u{301}\u{10ffff}"] {
+            // Lean v4.36.0 removed `String.toList` as an extern (it is now a
+            // noncomputable def); build the shared `List Char` value directly in
+            // IR so the test still exercises shared-list reuse and forged-body
+            // refusal for both `String.ofList` and `String.mk`.
+            let mut stmts = Vec::new();
+            let mut next = 1_u64;
+            let mut list_var = next;
+            next += 1;
+            stmts.push(IrStmt::VDecl {
+                x: list_var,
+                ty: IrType::Tagged,
+                expr: IrExpr::Ctor {
+                    info: fln_olean::ir::IrCtorInfo {
+                        name: name("List.nil"),
+                        cidx: 0,
+                        size: 0,
+                        usize: 0,
+                        ssize: 0,
+                    },
+                    args: vec![],
+                },
+            });
+            for ch in source.chars().rev() {
+                let code_var = next;
+                next += 1;
+                stmts.push(IrStmt::VDecl {
+                    x: code_var,
+                    ty: IrType::Tagged,
+                    expr: IrExpr::Lit(IrLit::Num(IrNat::Small(u64::from(u32::from(ch))))),
+                });
+                let cons_var = next;
+                next += 1;
+                stmts.push(IrStmt::VDecl {
+                    x: cons_var,
+                    ty: IrType::Object,
+                    expr: IrExpr::Ctor {
+                        info: fln_olean::ir::IrCtorInfo {
+                            name: name("List.cons"),
+                            cidx: 1,
+                            size: 2,
+                            usize: 0,
+                            ssize: 0,
+                        },
+                        args: vec![IrArg::Var(code_var), IrArg::Var(list_var)],
+                    },
+                });
+                list_var = cons_var;
+            }
+            let first = next;
+            let second = next + 1;
+            let joined = next + 2;
+            stmts.push(call(first, target, &[list_var]));
+            stmts.push(call(second, target, &[list_var]));
+            stmts.push(call(joined, "String.append", &[first, second]));
+            let entry = function("NativeStrings.roundTrip", 0, stmts, IrArg::Var(joined));
             let compiled = compile(
-                &[module(vec![entry.clone(), forged.clone()])],
+                &[module(vec![entry, forged.clone()])],
                 &name("NativeStrings.roundTrip"),
-                &[EntryArgument::String(source.to_owned())],
+                &[],
                 &bounded_partition(&[]),
                 &BTreeSet::from([name("NativeStrings.roundTrip")]),
                 IrExecutionLimits::default(),
@@ -2006,7 +2050,7 @@ fn imported_list_recursion_still_accepts_scalar_nil() {
 
 #[test]
 fn scalar_constructor_tags_do_not_consume_the_heap_tag_namespace() {
-    use fln_olean::ir::{IrAlt, IrCtorInfo};
+    use fln_olean::ir::IrAlt;
 
     let info = |tag| IrCtorInfo {
         name: name("User.WideEnum"),
@@ -2078,7 +2122,7 @@ fn scalar_constructor_tags_do_not_consume_the_heap_tag_namespace() {
 
 #[test]
 fn large_scalar_tags_still_match_after_erasing_their_representation() {
-    use fln_olean::ir::{IrAlt, IrCtorInfo};
+    use fln_olean::ir::IrAlt;
 
     let info = IrCtorInfo {
         name: name("User.WideEnum.last"),
@@ -2117,7 +2161,7 @@ fn large_scalar_tags_still_match_after_erasing_their_representation() {
 
 #[test]
 fn scalar_tag_lowering_keeps_uninitialized_and_invalid_heap_layout_refusals() {
-    use fln_olean::ir::{IrAlt, IrCtorInfo};
+    use fln_olean::ir::IrAlt;
 
     for (usize, ssize) in [(1, 0), (0, 8)] {
         let info = IrCtorInfo {
@@ -3158,8 +3202,6 @@ fn narrow_word_entries_wrap_naturals_before_boxing_and_refuse_other_carriers() {
 
 #[test]
 fn boxed_wide_values_survive_constructor_join_and_captured_closure_boundaries() {
-    use fln_olean::ir::IrCtorInfo;
-
     for (ty, family) in [(IrType::UInt64, "UInt64"), (IrType::USize, "USize")] {
         let callback = function(
             "Wide.callback",
@@ -3194,7 +3236,7 @@ fn boxed_wide_values_survive_constructor_join_and_captured_closure_boundaries() 
                     binding(
                         12,
                         IrExpr::Ctor {
-                            info: IrCtorInfo {
+                            info: fln_olean::ir::IrCtorInfo {
                                 name: name("Wide.payload"),
                                 cidx: 0,
                                 size: 1,
@@ -3252,7 +3294,7 @@ fn boxed_wide_values_survive_constructor_join_and_captured_closure_boundaries() 
 
 #[test]
 fn wide_ir_cases_compare_the_full_word_and_keep_the_default_arm() {
-    use fln_olean::ir::{IrAlt, IrCtorInfo};
+    use fln_olean::ir::IrAlt;
 
     for (ty, family) in [(IrType::UInt64, "UInt64"), (IrType::USize, "USize")] {
         let mut alts: Vec<_> = [(1u64 << 63, 2, 11), (u64::MAX, 3, 22)]

@@ -4255,7 +4255,8 @@ fn export_st_ref_family_matches_upstream_arms() {
     let _g = lock();
     use crate::export::{
         export_lean_st_mk_ref, export_lean_st_ref_get, export_lean_st_ref_ptr_eq,
-        export_lean_st_ref_set, export_lean_st_ref_swap, export_lean_st_ref_take,
+        export_lean_st_ref_put, export_lean_st_ref_set, export_lean_st_ref_swap,
+        export_lean_st_ref_take,
     };
     shadow::enable();
     // SAFETY: every object is allocated and settled here; the ref exports'
@@ -4284,7 +4285,7 @@ fn export_st_ref_family_matches_upstream_arms() {
         let (_, _, _, taken_bytes) = crate::object::string_fields(taken);
         assert_eq!(&taken_bytes[..5], b"gamma");
         let refill = crate::object::mk_string_unchecked(b"delta", 5);
-        let unit2 = export_lean_st_ref_set(cell, refill);
+        let unit2 = export_lean_st_ref_put(cell, refill);
         assert_eq!(crate::tagged::unbox(unit2), 0);
         crate::rc::dec_ref(taken);
         // identity, never value equality.

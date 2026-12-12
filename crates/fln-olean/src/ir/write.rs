@@ -924,6 +924,26 @@ pub fn encode_ir(
     )?)
 }
 
+/// Emit the empty `default : ModuleData` `.ir.sig` companion required by Lean
+/// v4.36.0's `Lean.readIRPartsOfMod` (`Environment.lean:2255-2257`, `:2458-2470`)
+/// before it will open a module-system `.ir` companion.
+pub fn encode_empty_ir_sig(
+    header: OleanWriteHeader<'_>,
+    budget: WriteBudget,
+) -> Result<EncodedModule> {
+    Ok(encode_module_with_extensions(
+        ModuleWriteInput {
+            is_module: false,
+            imports: &[],
+            constants: &[],
+            extra_const_names: &[],
+        },
+        &[],
+        header,
+        budget,
+    )?)
+}
+
 /// Fresh typed IR graphs for embedding in a logical companion. The caller
 /// reserves the returned exact accounting in the same container budget before
 /// constructing further objects. A single writer preserves sharing across all

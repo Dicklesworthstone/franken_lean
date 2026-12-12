@@ -585,6 +585,8 @@ fn all_intrinsics_inventories() -> Result<(), String> {
         &format_two_col(env, &nat_mod),
     )?;
 
+    write_nat_bitwise_inventories(env)?;
+
     let fs_bytes = dependency_closure_ex(
         env,
         None,
@@ -899,6 +901,43 @@ fn all_intrinsics_inventories() -> Result<(), String> {
     Ok(())
 }
 
+fn write_nat_bitwise_inventories(env: &Environment) -> Result<(), String> {
+    for (root, rel_path) in [
+        (
+            "Nat.land",
+            "src/source_intrinsics/nat_div_mod/land_dependencies.txt",
+        ),
+        (
+            "Nat.lor",
+            "src/source_intrinsics/nat_div_mod/lor_dependencies.txt",
+        ),
+        (
+            "Nat.xor",
+            "src/source_intrinsics/nat_div_mod/xor_dependencies.txt",
+        ),
+        (
+            "Nat.shiftLeft",
+            "src/source_intrinsics/nat_div_mod/shift_left_dependencies.txt",
+        ),
+        (
+            "Nat.shiftRight",
+            "src/source_intrinsics/nat_div_mod/shift_right_dependencies.txt",
+        ),
+    ] {
+        let closure = dependency_closure_ex(env, None, vec![n(root)], false, false)?;
+        write_inventory(rel_path, &format_two_col(env, &closure))?;
+    }
+    Ok(())
+}
+
+fn nat_bitwise_inventories() -> Result<(), String> {
+    let library = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .ok_or_else(|| "NatBitwise requires FLN_REFERENCE_LIB at the pinned lib/lean".to_owned())?;
+    let universe = load_init_universe(&library)?;
+    write_nat_bitwise_inventories(&universe.environment)
+}
+
 fn string_bootstrap_inventory() -> Result<(), String> {
     let library = std::env::var_os("FLN_REFERENCE_LIB")
         .map(PathBuf::from)
@@ -962,20 +1001,25 @@ fn string_bootstrap_inventory() -> Result<(), String> {
 }
 
 fn main() -> Result<(), String> {
-    let carrier = std::env::args()
-        .nth(1)
-        .ok_or_else(|| "expected String, Char, Nat, StringBootstrap or AllIntrinsics".to_owned())?;
+    let carrier = std::env::args().nth(1).ok_or_else(|| {
+        "expected String, Char, Nat, StringBootstrap, NatBitwise or AllIntrinsics".to_owned()
+    })?;
     if !matches!(
         carrier.as_str(),
-        "String" | "Char" | "Nat" | "StringBootstrap" | "AllIntrinsics"
+        "String" | "Char" | "Nat" | "StringBootstrap" | "NatBitwise" | "AllIntrinsics"
     ) {
-        return Err("expected String, Char, Nat, StringBootstrap or AllIntrinsics".to_owned());
+        return Err(
+            "expected String, Char, Nat, StringBootstrap, NatBitwise or AllIntrinsics".to_owned(),
+        );
     }
     std::thread::Builder::new()
         .stack_size(128 << 20)
         .spawn(move || {
             if carrier == "StringBootstrap" {
                 return string_bootstrap_inventory();
+            }
+            if carrier == "NatBitwise" {
+                return nat_bitwise_inventories();
             }
             if carrier == "AllIntrinsics" {
                 return all_intrinsics_inventories();

@@ -9,7 +9,7 @@ pub(super) const PRIMITIVES: [&str; 6] = [
     "Void.mk",
     "ST.Prim.mkRef",
     "ST.Prim.Ref.get",
-    "ST.Prim.Ref.set",
+    "ST.Prim.Ref.put",
     "ST.Prim.Ref.swap",
     "ST.Prim.Ref.take",
 ];
@@ -612,7 +612,7 @@ pub(super) fn primitive(label: &str) -> OpaqueVal {
                 ),
             ),
         ),
-        "ST.Prim.Ref.set" => (
+        "ST.Prim.Ref.put" => (
             p(
                 reference(b(1), b(0)),
                 p(b(1), state_action(b(3), c("Unit"))),
@@ -645,7 +645,7 @@ pub(super) fn primitive(label: &str) -> OpaqueVal {
         parameters(2, type_, BinderInfo::Implicit, false),
         parameters(2, value, BinderInfo::Implicit, true),
     );
-    primitive.is_unsafe = label == "ST.Prim.Ref.take";
+    primitive.is_unsafe = matches!(label, "ST.Prim.Ref.take" | "ST.Prim.Ref.put");
     primitive
 }
 

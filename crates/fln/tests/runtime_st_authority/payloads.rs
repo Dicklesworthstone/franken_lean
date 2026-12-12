@@ -166,11 +166,13 @@ fn report(execution: &DefinitionExecution) {
             _ => None,
         })
         .collect();
+    // In Lean v4.36.0 safe `ST.Prim.Ref.set` lowers to `discard <| ST.Prim.Ref.swap`,
+    // while `unsafe` `ST.Prim.Ref.put` is used only by `Ref.modifyUnsafe`/`modifyGetUnsafe`.
     assert_eq!(
         rows,
-        EXTERNS[1..]
+        ["ST.Prim.mkRef", "ST.Prim.Ref.get", "ST.Prim.Ref.swap"]
             .iter()
-            .map(|(target, _)| format!("extern:{target}"))
+            .map(|target| format!("extern:{target}"))
             .collect()
     );
 }

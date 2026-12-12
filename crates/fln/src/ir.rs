@@ -1226,6 +1226,8 @@ fn boxed_wrapper(declaration: &IrDecl, meter: &mut Budget) -> Result<IrDecl> {
                 borrow: false,
                 ty: if p.ty == IrType::Erased {
                     IrType::TObject
+                } else if p.ty == IrType::Void {
+                    IrType::Tagged
                 } else {
                     source_scalar_box(&p.ty).unwrap_or_else(|| p.ty.clone())
                 },
@@ -3147,9 +3149,9 @@ fn source_signature(
             *used &= !erased;
         }
         let count = used.iter().filter(|used| **used).count();
-        // The pin deliberately keeps a completely unused telescope: reducing
-        // it to a constant could evaluate an otherwise unreachable body.
-        if count > 0 && count < params.len() {
+        // Lean v4.36.0 ReduceArity: when all parameters are unused (`count == 0`),
+        // emit `_redArg (x_1 : void)` instead of promoting the function to a constant.
+        if count < params.len() {
             let mut args = Vec::new();
             args.try_reserve_exact(params.len())
                 .map_err(|_| CompileError::Allocation)?;
@@ -3355,6 +3357,15 @@ fn export_source(
                     ..original.clone()
                 });
             }
+        }
+        if params.is_empty() {
+            // Lean v4.36.0 ReduceArity: an entirely unused telescope receives a
+            // dummy void parameter so `_redArg` stays a function rather than a constant.
+            params.push(IrParam {
+                x: 1,
+                borrow: false,
+                ty: IrType::Void,
+            });
         }
         let mut next = params.len() as u64 + 1;
         let mut stmts = Vec::new();

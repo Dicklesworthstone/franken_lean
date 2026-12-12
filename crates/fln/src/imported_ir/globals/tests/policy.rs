@@ -234,7 +234,7 @@ fn unselected_standalone_actions_in_other_modules_cannot_be_silently_omitted() {
                 4,
                 IrType::TObject,
                 IrExpr::Fap {
-                    function: name("ST.Prim.Ref.set"),
+                    function: name("ST.Prim.Ref.put"),
                     args: vec![IrArg::Var(1), IrArg::Var(3)],
                 },
             ),

@@ -4,7 +4,9 @@ use super::*;
 use crate::EngineExecutionLimits;
 use crate::ir::{CompileError, CompileLimits, DefinitionCompileError};
 use fln_olean::ir::IrModule;
-use fln_olean::ir::write::{IrWriteError, IrWriteInput, IrWriteLimits, encode_ir};
+use fln_olean::ir::write::{
+    IrWriteError, IrWriteInput, IrWriteLimits, encode_empty_ir_sig, encode_ir,
+};
 
 #[derive(Debug)]
 pub(super) struct CompilerInput {
@@ -174,6 +176,14 @@ fn logical_inductive_auxiliary(
         LeafView::Str(kind @ ("noConfusion" | "noConfusionType" | "ctorElimType")) => {
             (definition.base.name.parent(), kind)
         }
+        LeafView::Str("_sizeOf_inst") => (definition.base.name.parent(), "_sizeOf"),
+        LeafView::Str(leaf)
+            if leaf.strip_prefix("_sizeOf_").is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+            }) =>
+        {
+            (definition.base.name.parent(), "_sizeOf")
+        }
         LeafView::Str("go")
             if definition.base.name.parent().leaf_view() == LeafView::Str("brecOn") =>
         {
@@ -316,6 +326,31 @@ fn logical_inductive_auxiliary(
         ))?
         .flatten()
         .is_some_and(|generated| &generated.ctor_elim_type == definition),
+        "_sizeOf" => {
+            let mut kernel = Budget::for_stack_bytes(2 * 1024 * 1024);
+            kernel.steps = kernel.steps.min(remaining);
+            match fln_elab::source::size_of::reconstruct_inductive_size_of_defs(
+                environment,
+                families,
+                kernel,
+            ) {
+                Ok(Some(generated)) => {
+                    charge(&mut remaining, generated.len())?;
+                    generated.iter().any(|canonical| canonical == definition)
+                }
+                Ok(None) => false,
+                Err(error) => {
+                    if crate::source_check::classify(&crate::EngineExecutionError::Frontend(
+                        fln_elab::NatDefinitionFrontendError::Elaborate(error),
+                    ))
+                    .0 == "resource"
+                    {
+                        return Err(CompileError::Limit);
+                    }
+                    false
+                }
+            }
+        }
         "brecOn.go" if inductive.is_rec => {
             let Some(ConstantInfo::Defn(below)) = environment.find(&Name::str(family, "below"))
             else {
@@ -987,6 +1022,33 @@ impl SourceModuleArtifact {
         *self = rebuilt;
         Ok(Outcome::Complete(encoded))
     }
+}
+
+/// Emit the empty `default : ModuleData` `.ir.sig` companion required by Lean
+/// v4.36.0's `Lean.readIRPartsOfMod` (`Environment.lean:2255-2257`, `:2458-2470`)
+/// before it opens a module-system `.ir` companion.
+pub fn empty_ir_sig_bytes(module: &Name, max_bytes: u64) -> Result<Vec<u8>, SourceModuleIrError> {
+    let budget = fln_olean::write::WriteBudget {
+        max_bytes,
+        ..fln_olean::write::WriteBudget::default()
+    };
+    let encoded = encode_empty_ir_sig(
+        OleanWriteHeader {
+            version: OLEAN_ACCEPTED_VERSIONS[0],
+            flags: 1,
+            lean_version: OLEAN_PIN_TAG.strip_prefix('v').unwrap_or(OLEAN_PIN_TAG),
+            githash: OLEAN_PIN_COMMIT,
+            // Disjoint from `.olean*` (1 << 40) and `.ir` (2 * OLEAN_REGION_ALIGN)
+            // and safely above any local file offset in `.ir`.
+            base_addr: 1u64 << 41,
+        },
+        budget,
+    )
+    .map_err(|error| SourceModuleIrError::Encode {
+        module: module.clone(),
+        error,
+    })?;
+    Ok(encoded.bytes)
 }
 
 #[cfg(test)]

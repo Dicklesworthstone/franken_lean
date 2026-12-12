@@ -107,10 +107,25 @@ fn check_ilean_build_repair_and_query(base: &str, source: &str, reference: Optio
     let original = std::fs::read(&metadata_path).unwrap();
     let metadata = fln::decode_ilean(&original, fln::IleanBudget::default()).unwrap();
     if let Some(reference) = reference {
+        // Lean v4.36.0's LCNF compiler requires `impureSigExt` for imported
+        // computational defs when compiling `Lib.again`, so the pinned
+        // reference producer builds its own `Lib/Base.olean` into an isolated
+        // directory before emitting `ReferenceTop.ilean`.
+        let reference_lib = package.0.join("reference-lib");
+        let reference_base = reference_lib.join("Lib/Base.olean");
+        std::fs::create_dir_all(reference_base.parent().unwrap()).unwrap();
+        let base_oracle = Command::new(reference)
+            .current_dir(&package.0)
+            .arg("-o")
+            .arg(&reference_base)
+            .arg("Lib/Base.lean")
+            .output()
+            .unwrap();
+        assert!(base_oracle.status.success(), "{base_oracle:?}");
         let oracle = Command::new(reference)
             .current_dir(&package.0)
             .args(["-i", "ReferenceTop.ilean", "Lib/Top.lean"])
-            .env("LEAN_PATH", package.0.join(".lake/build/lib/lean"))
+            .env("LEAN_PATH", &reference_lib)
             .output()
             .unwrap();
         assert!(oracle.status.success(), "{oracle:?}");
@@ -493,7 +508,18 @@ fn native_ir_facets_export_checked_recursive_primitive_definitions() {
         .unwrap();
     assert!(reference_output.status.success(), "{reference_output:?}");
     let reference_bytes = std::fs::read(package.0.join("ReferenceMasks.ir")).unwrap();
-    let reference_view = fln_olean::region::OleanView::parse(&reference_bytes).unwrap();
+    let reference_sig_path = package.0.join("ReferenceMasks.ir.sig");
+    let reference_sig_bytes = reference_sig_path
+        .is_file()
+        .then(|| std::fs::read(&reference_sig_path).unwrap());
+    let reference_view = match &reference_sig_bytes {
+        Some(sig) => fln_olean::region::OleanView::parse_with_dependencies(
+            &reference_bytes,
+            &[sig.as_slice()],
+        ),
+        None => fln_olean::region::OleanView::parse(&reference_bytes),
+    }
+    .unwrap();
     let reference_blocks = reference_view
         .extension_payloads(fln_olean::region::WalkBudget::default(), 16 << 20)
         .unwrap();
@@ -865,7 +891,7 @@ fn native_ir_facets_export_checked_recursive_primitive_definitions() {
     let previous_snapshot = std::fs::read(&snapshot).unwrap();
     for (unsupported, reason) in [
         (
-            "public unsafe def Lib.unchecked (n : Nat) : Nat := n\n",
+            "public unsafe opaque Lib.unchecked : Nat := 9\n",
             "unsafe or partial source export",
         ),
         (
@@ -874,7 +900,7 @@ fn native_ir_facets_export_checked_recursive_primitive_definitions() {
         ),
         (
             "public inductive Lib.Payload where | wrap (n : Nat)\npublic partial def Lib.payload (n : Nat) (value : Lib.Payload) : Lib.Payload := if n == 0 then value else Lib.payload (n - 1) value\n",
-            "source export carrier",
+            "recursive source exports require closed primitive or fieldless-enum signatures",
         ),
         (
             "public partial def Lib.unknownOperation (n ignored : Nat) : Nat := if n == 0 then 7 else Lib.unknownOperation (n - 1) (Nat.pred ignored)\n",
@@ -2186,7 +2212,7 @@ fn native_ir_facets_build_dependencies_and_execute_in_the_pinned_reference() {
     let previous_snapshot = std::fs::read(&snapshot).unwrap();
     for (source, unsupported_export) in [
         (
-            "module\nprelude\npublic import Lib.Base\npublic inductive Token where | mk (value : Nat)\npublic def Lib.identity (x : Token) : Token := x\n",
+            "module\nprelude\npublic import Lib.Base\npublic inductive Token (A : Type) where | mk (value : A)\npublic def Lib.identity (x : Token Nat) : Token Nat := x\n",
             true,
         ),
         (
@@ -2334,26 +2360,21 @@ fn opaque_module_ir_preserves_opacity_and_executes_in_the_pinned_reference() {
         );
     }
 
-    // Unsafe opaque and unsafe def declarations both reach the separate IR
-    // safety boundary (`ir.rs`). Neither refusal may replace the last-good
-    // safe opaque artifact family.
-    for (declaration, diagnostic) in [
-        (
-            "public unsafe opaque Lib.unsafeValue : Nat := 9",
-            "unsafe or partial source export",
-        ),
-        (
-            "public unsafe def Lib.unsafeValue : Nat := 9",
-            "unsafe or partial source export",
-        ),
-    ] {
-        package.write("Lib/Top.lean", format!("{source}{declaration}\n"));
-        let refused = failure(&build());
-        assert!(refused.contains(diagnostic), "{refused}");
-        assert_eq!(family_bytes(&package, "Lib.Top"), logical);
-        assert_eq!(std::fs::read(&ir_path).unwrap(), executable);
-        assert_eq!(std::fs::read(&snapshot).unwrap(), previous_snapshot);
-    }
+    // Unsafe opaque declarations stay refused at the IR safety boundary
+    // (`ir.rs`; unsafe defs are exported since commit 216631ae3f). Refusal
+    // must preserve the last-good safe opaque artifact family.
+    package.write(
+        "Lib/Top.lean",
+        format!("{source}public unsafe opaque Lib.unsafeValue : Nat := 9\n"),
+    );
+    let refused = failure(&build());
+    assert!(
+        refused.contains("unsafe or partial source export"),
+        "{refused}"
+    );
+    assert_eq!(family_bytes(&package, "Lib.Top"), logical);
+    assert_eq!(std::fs::read(&ir_path).unwrap(), executable);
+    assert_eq!(std::fs::read(&snapshot).unwrap(), previous_snapshot);
 }
 
 fn family_bytes(package: &Package, module: &str) -> Vec<Vec<u8>> {

@@ -225,7 +225,7 @@ impl Builder<'_> {
                 let cell = self.global_cell(ready, slot)?;
                 self.native_call(
                     ready,
-                    &Name::from_components(["ST", "Prim", "Ref", "set"]),
+                    &Name::from_components(["ST", "Prim", "Ref", "put"]),
                     vec![cell, value],
                 )?;
             }
@@ -623,7 +623,7 @@ mod tests {
                             call(2, "ST.Prim.Ref.get", &[1]),
                             num(3, 1),
                             call(4, "Nat.add", &[2, 3]),
-                            call(5, "ST.Prim.Ref.set", &[1, 4]),
+                            call(5, "ST.Prim.Ref.put", &[1, 4]),
                             call(6, "Global.callback", &[]),
                             num(7, 41),
                             bind(
@@ -647,7 +647,7 @@ mod tests {
                 "Nat.add",
                 "ST.Prim.mkRef",
                 "ST.Prim.Ref.get",
-                "ST.Prim.Ref.set",
+                "ST.Prim.Ref.put",
             ],
         );
         assert_replay_value(&compiled, "42");

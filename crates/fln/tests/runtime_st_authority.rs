@@ -21,7 +21,7 @@ const EXTERNS: [(&str, &str); 5] = [
     ("Void.mk", "lean_void_mk"),
     ("ST.Prim.mkRef", "lean_st_mk_ref"),
     ("ST.Prim.Ref.get", "lean_st_ref_get"),
-    ("ST.Prim.Ref.set", "lean_st_ref_set"),
+    ("ST.Prim.Ref.put", "lean_st_ref_put"),
     ("ST.Prim.Ref.swap", "lean_st_ref_swap"),
 ];
 
@@ -275,6 +275,11 @@ fn changed_opaque_model(engine: &Engine, target: &str) -> Engine {
         ),
         value.value,
     );
+    let expected_ground = if value.is_unsafe {
+        CheckerAdmissionGround::UnsafeQuarantine
+    } else {
+        CheckerAdmissionGround::BodyCheckedAgainstDeclaredType
+    };
     let admitted = Engine::from_environment(rebuild_environment(engine, Some(&target), None))
         .admit_declaration(
             Declaration::Opaque(value),
@@ -284,10 +289,7 @@ fn changed_opaque_model(engine: &Engine, target: &str) -> Engine {
         .expect("the alternate model body remains well typed under both checkers")
         .into_complete()
         .unwrap();
-    assert_eq!(
-        admitted.checker.ground,
-        CheckerAdmissionGround::BodyCheckedAgainstDeclaredType
-    );
+    assert_eq!(admitted.checker.ground, expected_ground);
     admitted.engine
 }
 
@@ -680,11 +682,12 @@ fn admitted_st_and_est_execute_reference_actions_in_order_and_refuse_counterfeit
                     .unwrap();
                 let checker = row.checker.expect("release agreement");
                 assert_eq!(checker.schema, "fln.checker-admission/1", "{target}");
-                assert_eq!(
-                    checker.ground,
-                    CheckerAdmissionGround::BodyCheckedAgainstDeclaredType,
-                    "{target}"
-                );
+                let expected_ground = if target == "ST.Prim.Ref.put" {
+                    CheckerAdmissionGround::UnsafeQuarantine
+                } else {
+                    CheckerAdmissionGround::BodyCheckedAgainstDeclaredType
+                };
+                assert_eq!(checker.ground, expected_ground, "{target}");
             }
             let table =
                 fln_elab::externs::ExternTable::read(imported.engine.environment()).unwrap();
@@ -734,10 +737,11 @@ fn admitted_st_and_est_execute_reference_actions_in_order_and_refuse_counterfeit
             for (execution, expected) in evaluations.iter().zip(expected) {
                 assert_scalar(execution, expected, CheckerAdmissionGround::UnsafeQuarantine);
             }
-            // The alias/swap query invokes every supported mutable primitive.
+            // The alias/swap query invokes every safe mutable primitive (in Lean
+            // v4.36.0 safe `ST.Prim.Ref.set` lowers to `discard <| ST.Prim.Ref.swap`).
             // Void.mk is checked separately and constructs a scalar world; it
             // does not claim a generated VM extern row.
-            for (target, _) in &EXTERNS[1..] {
+            for target in ["ST.Prim.mkRef", "ST.Prim.Ref.get", "ST.Prim.Ref.swap"] {
                 let row = format!("extern:{target}");
                 assert!(
                     evaluations[1]
@@ -748,18 +752,20 @@ fn admitted_st_and_est_execute_reference_actions_in_order_and_refuse_counterfeit
                 );
             }
             // `Ref.modify` and `Ref.modifyGet` are implemented by the `unsafe` defs that read the
-            // cell with `take` (vendored `Init/System/ST.lean:195-215`).
+            // cell with `take` and refill it with `put` (vendored `Init/System/ST.lean:192-215`).
             for execution in &evaluations[11..] {
-                let row = "extern:ST.Prim.Ref.take";
-                assert!(
-                    execution
-                        .flbc_artifact
-                        .windows(row.len())
-                        .any(|bytes| bytes == row.as_bytes()),
-                    "the compiled program must invoke {row}"
-                );
+                for row in ["extern:ST.Prim.Ref.take", "extern:ST.Prim.Ref.put"] {
+                    assert!(
+                        execution
+                            .flbc_artifact
+                            .windows(row.len())
+                            .any(|bytes| bytes == row.as_bytes()),
+                        "the compiled program must invoke {row}"
+                    );
+                }
             }
             let query = evaluations[1].declaration.clone();
+            let modify_query = evaluations[11].declaration.clone();
             let bytecode: Vec<_> = evaluations
                 .iter()
                 .map(|execution| execution.flbc_artifact.clone())
@@ -788,12 +794,17 @@ fn admitted_st_and_est_execute_reference_actions_in_order_and_refuse_counterfeit
             public_api::check_public_api(&engine);
 
             for (target, symbol) in EXTERNS {
+                let probe = if target == "ST.Prim.Ref.put" {
+                    &modify_query
+                } else {
+                    &query
+                };
                 let missing = Engine::from_environment(rebuild_environment(
                     &engine,
                     None,
                     Some(&name(target)),
                 ));
-                let error = rejected(&missing, &query, limits.execution);
+                let error = rejected(&missing, probe, limits.execution);
                 assert!(
                     matches!(error, EngineExecutionError::Ingress(_)),
                     "missing {target} extern: {error:?}"
@@ -801,7 +812,7 @@ fn admitted_st_and_est_execute_reference_actions_in_order_and_refuse_counterfeit
                 drop(missing);
 
                 let changed = changed_opaque_model(&engine, target);
-                let error = rejected(&changed, &query, limits.execution);
+                let error = rejected(&changed, probe, limits.execution);
                 assert!(
                     matches!(
                         error,
@@ -826,7 +837,7 @@ fn admitted_st_and_est_execute_reference_actions_in_order_and_refuse_counterfeit
                         )
                         .unwrap(),
                     );
-                    let error = rejected(&changed, &query, limits.execution);
+                    let error = rejected(&changed, probe, limits.execution);
                     assert!(
                         matches!(
                             error,

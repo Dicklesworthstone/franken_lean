@@ -937,7 +937,7 @@ fn imported_thunk_creation_stays_lazy_and_boxed_forcing_caches_once() {
                 call(3, "ST.Prim.Ref.get", &[1]),
                 num(4, 1),
                 call(5, "Nat.add", &[3, 4]),
-                call(6, "ST.Prim.Ref.set", &[1, 5]),
+                call(6, "ST.Prim.Ref.put", &[1, 5]),
             ],
             terminal: Box::new(IrTerminal::Ret(var(5))),
         },

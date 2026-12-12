@@ -7,7 +7,7 @@
 //! to `contracts/EXTERN_ROW_CONTRACT.txt` by `EXTERN_ROW_CONTRACT_ROOT`.
 
 /// The terminal `contract-root` of the canonical contract this table projects.
-pub const EXTERN_ROW_CONTRACT_ROOT: &str = "fnv1a64:48afabb1ed601b37";
+pub const EXTERN_ROW_CONTRACT_ROOT: &str = "fnv1a64:06d7c47a10a24da6";
 /// The declared anti-vacuity population of the pin's extern census.
 pub const EXTERN_ROW_COUNT: usize = 1031;
 

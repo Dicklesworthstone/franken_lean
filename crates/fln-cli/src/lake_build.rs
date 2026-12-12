@@ -646,6 +646,7 @@ struct CompanionArtifacts {
 struct ModuleArtifacts {
     exported: Vec<u8>,
     companions: Option<CompanionArtifacts>,
+    ir_sig: Option<Vec<u8>>,
     ir: Option<Vec<u8>>,
     ilean: Option<Vec<u8>>,
 }
@@ -661,6 +662,7 @@ impl ModuleArtifacts {
                     ("olean.private", parts.private.as_slice()),
                 ]
             })
+            .chain(self.ir_sig.iter().map(|bytes| ("ir.sig", bytes.as_slice())))
             .chain(self.ir.iter().map(|bytes| ("ir", bytes.as_slice())))
             .chain(self.ilean.iter().map(|bytes| ("ilean", bytes.as_slice())))
             .chain(std::iter::once(("olean", self.exported.as_slice())))
@@ -717,12 +719,31 @@ pub(super) fn publish_lean_artifacts(
                         ));
                     }
                 };
+                let ir_sig = if artifact.companions.is_some() {
+                    Some(
+                        fln::source_check::modules::empty_ir_sig_bytes(
+                            &artifact.name,
+                            MAX_ARTIFACT_BYTES as u64,
+                        )
+                        .map_err(|error| {
+                            let (class, authority, _) = error.disposition();
+                            Failure {
+                                class,
+                                authority,
+                                detail: error.to_string(),
+                            }
+                        })?,
+                    )
+                } else {
+                    None
+                };
                 Some(ModuleArtifacts {
                     exported: artifact.bytes,
                     companions: artifact.companions.map(|parts| CompanionArtifacts {
                         server: parts.server,
                         private: parts.private,
                     }),
+                    ir_sig,
                     ir: Some(ir),
                     ilean: None,
                 })
@@ -753,7 +774,7 @@ pub(super) fn publish_lean_artifacts(
                     outputs.push(output);
                 }
             }
-            for suffix in ["ir", "ilean", "olean.server", "olean.private"] {
+            for suffix in ["ir.sig", "ir", "ilean", "olean.server", "olean.private"] {
                 unreplaced.push((root.clone(), artifact_part_path(&path, suffix)));
             }
         }
@@ -1078,12 +1099,31 @@ fn compile(
             } else {
                 None
             };
+            let ir_sig = if artifact.companions.is_some() && ir.is_some() {
+                Some(
+                    fln::source_check::modules::empty_ir_sig_bytes(
+                        &artifact.name,
+                        MAX_ARTIFACT_BYTES as u64,
+                    )
+                    .map_err(|error| {
+                        let (class, authority, _) = error.disposition();
+                        Failure {
+                            class,
+                            authority,
+                            detail: error.to_string(),
+                        }
+                    })?,
+                )
+            } else {
+                None
+            };
             let family = ModuleArtifacts {
                 exported: artifact.bytes,
                 companions: artifact.companions.map(|parts| CompanionArtifacts {
                     server: parts.server,
                     private: parts.private,
                 }),
+                ir_sig,
                 ir,
                 ilean,
             };
@@ -1189,7 +1229,7 @@ fn publish_artifact_paths_with(
                 bytes,
             });
         }
-        for suffix in ["ir", "ilean", "olean.server", "olean.private"] {
+        for suffix in ["ir.sig", "ir", "ilean", "olean.server", "olean.private"] {
             unreplaced.push((root.clone(), artifact_part_path(path, suffix)));
         }
     }
@@ -2237,6 +2277,7 @@ mod publication_tests {
                 server: format!("{prefix} server").into_bytes(),
                 private: format!("{prefix} private").into_bytes(),
             }),
+            ir_sig: None,
             ir: None,
             ilean: None,
         }

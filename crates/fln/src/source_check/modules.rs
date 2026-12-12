@@ -21,7 +21,7 @@ pub mod reuse;
 pub(crate) mod visibility;
 pub use artifacts::{
     SourceModuleArtifact, SourceModuleBuild, SourceModuleBuildError, SourceModuleCompanions,
-    SourceModuleIrError, SourceModuleIrLimits,
+    SourceModuleIrError, SourceModuleIrLimits, empty_ir_sig_bytes,
 };
 pub use cache::{SourceModuleCacheLimits, SourceModuleSession, SourceModuleSessionCheck};
 pub use fln_parse::command_scope::imports::{SourceHeader, parse_source_header};

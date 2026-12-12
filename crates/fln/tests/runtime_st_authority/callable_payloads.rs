@@ -141,9 +141,12 @@ pub(super) fn check(engine: &Engine) {
     let options = KVMap::new();
     let root = engine.logical_root(&options);
     let limits = EngineExecutionLimits::new(Budget::for_stack_bytes(STACK));
-    let allowed: BTreeSet<_> = EXTERNS[1..]
+    // In Lean v4.36.0 safe `ST.Prim.Ref.set` lowers to `discard <| ST.Prim.Ref.swap`,
+    // so safe payload programs invoke mkRef/get/swap (not unsafe `ST.Prim.Ref.put`).
+    let safe_cell_externs = ["ST.Prim.mkRef", "ST.Prim.Ref.get", "ST.Prim.Ref.swap"];
+    let allowed: BTreeSet<_> = safe_cell_externs
         .iter()
-        .map(|(target, _)| format!("extern:{target}"))
+        .map(|target| format!("extern:{target}"))
         .collect();
     let mut observed = BTreeSet::new();
     let mut callback_query = None;
@@ -223,7 +226,7 @@ pub(super) fn check(engine: &Engine) {
     // The new payload families cannot authorize primitives merely because
     // their callable interfaces or opaque handles have already been proved.
     let query = callback_query.unwrap();
-    for (target, _) in &EXTERNS[1..] {
+    for target in safe_cell_externs {
         let missing =
             Engine::from_environment(rebuild_environment(engine, None, Some(&name(target))));
         assert!(matches!(

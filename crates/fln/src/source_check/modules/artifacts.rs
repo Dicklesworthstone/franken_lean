@@ -10,7 +10,7 @@ mod computed_fields;
 mod ir;
 mod original_kinds;
 mod parsers;
-pub use ir::{SourceModuleIrError, SourceModuleIrLimits};
+pub use ir::{SourceModuleIrError, SourceModuleIrLimits, empty_ir_sig_bytes};
 
 fn artifact_discrimination_key(
     key: fln_elab::instances::discr_tree::Key,

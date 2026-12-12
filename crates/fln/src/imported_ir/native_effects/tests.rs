@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 const CELL_ROWS: [&str; 4] = [
     "ST.Prim.mkRef",
     "ST.Prim.Ref.get",
-    "ST.Prim.Ref.set",
+    "ST.Prim.Ref.put",
     "ST.Prim.Ref.swap",
 ];
 
@@ -208,7 +208,7 @@ fn state_sequence() -> IrModule {
             call(2, "ST.Prim.mkRef", &[1]),
             num(3, 20),
             // This result is deliberately unused; the mutation must occur.
-            call(4, "ST.Prim.Ref.set", &[2, 3]),
+            call(4, "ST.Prim.Ref.put", &[2, 3]),
             num(5, 22),
             call(6, "ST.Prim.Ref.swap", &[2, 5]),
             call(7, "ST.Prim.Ref.get", &[2]),
@@ -225,7 +225,7 @@ fn only_reviewed_local_cell_effects_are_newly_admitted() {
         let arity = native_signature::inferred_arity(row).unwrap();
         let native = Native::new(row, arity).unwrap();
         assert_eq!(native.effect, fir::EffectClass::State);
-        let expected = if text.ends_with("set") || text.ends_with("swap") {
+        let expected = if text.ends_with("put") || text.ends_with("swap") {
             2
         } else {
             1
@@ -347,7 +347,7 @@ fn reference_cells_compose_with_native_arrays_without_extern_stubs() {
             call(3, "ST.Prim.mkRef", &[2]),
             num(4, 42),
             call(5, "Array.push", &[2, 4]),
-            call(6, "ST.Prim.Ref.set", &[3, 5]),
+            call(6, "ST.Prim.Ref.put", &[3, 5]),
             call(7, "ST.Prim.Ref.get", &[3]),
             call(8, "Array.size", &[7]),
             call(9, "Array.size", &[2]),
@@ -360,7 +360,7 @@ fn reference_cells_compose_with_native_arrays_without_extern_stubs() {
 
 #[test]
 fn native_state_rejects_scalar_handles_instead_of_fabricating_results() {
-    for operation in ["ST.Prim.Ref.get", "ST.Prim.Ref.set", "ST.Prim.Ref.swap"] {
+    for operation in ["ST.Prim.Ref.get", "ST.Prim.Ref.put", "ST.Prim.Ref.swap"] {
         let args = if operation.ends_with("get") {
             vec![1]
         } else {

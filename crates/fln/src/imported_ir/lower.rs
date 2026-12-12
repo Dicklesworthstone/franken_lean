@@ -64,7 +64,7 @@ pub(super) fn compile(
             "Array.getInternal",
             "ST.Prim.mkRef",
             "ST.Prim.Ref.get",
-            "ST.Prim.Ref.set",
+            "ST.Prim.Ref.put",
         ] {
             insert_helper(&mut helper_natives, name)?;
         }

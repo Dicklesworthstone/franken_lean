@@ -136,16 +136,26 @@ fn materialize_mirror(scratch: &ScratchRoot, real: &Path) -> PathBuf {
     link("contracts/builtin_environment.002.tsv");
     link("contracts/builtin_partition.tsv");
     link("ABI_CONTRACT.md");
+    let reference_tag = std::fs::read_to_string(real.join("SUITE.lock"))
+        .expect("read SUITE.lock")
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            trimmed.starts_with("reference ").then(|| {
+                trimmed
+                    .split_whitespace()
+                    .find_map(|token| token.strip_prefix("tag="))
+                    .expect("SUITE.lock reference row carries tag=")
+                    .to_owned()
+            })
+        })
+        .expect("SUITE.lock carries a reference row");
+    let epoch_rel = format!("tribunal/epochs/{reference_tag}");
     #[cfg(unix)]
-    let linked_epoch = std::os::unix::fs::symlink(
-        real.join("tribunal/epochs/v4.32.0"),
-        mirror.join("tribunal/epochs/v4.32.0"),
-    );
+    let linked_epoch = std::os::unix::fs::symlink(real.join(&epoch_rel), mirror.join(&epoch_rel));
     #[cfg(windows)]
-    let linked_epoch = std::os::windows::fs::symlink_dir(
-        real.join("tribunal/epochs/v4.32.0"),
-        mirror.join("tribunal/epochs/v4.32.0"),
-    );
+    let linked_epoch =
+        std::os::windows::fs::symlink_dir(real.join(&epoch_rel), mirror.join(&epoch_rel));
     linked_epoch.expect("link the epoch manifest directory");
     mirror
 }

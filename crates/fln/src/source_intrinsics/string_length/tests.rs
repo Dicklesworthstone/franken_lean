@@ -45,12 +45,12 @@ fn bare_environment(change: impl Fn(&mut ConstantInfo)) -> Environment {
 }
 
 fn environment(change: impl Fn(&mut ConstantInfo)) -> Environment {
-    ["String.length", "String.toList"].into_iter().fold(
-        bare_environment(change),
-        |environment, label| {
-            externs::register(&environment, &name(label), vec![canonical(label)]).unwrap()
-        },
+    externs::register(
+        &bare_environment(change),
+        &name("String.length"),
+        vec![canonical("String.length")],
     )
+    .unwrap()
 }
 
 fn matches(environment: &Environment) -> Result<bool, IngressError> {
@@ -218,39 +218,51 @@ fn changed_scalar_and_list_families_do_not_inherit_a_familiar_function_name() {
 fn public_string_length_requires_canonical_explicit_extern_entries() {
     let bare = bare_environment(|_| {});
     assert!(!matches(&bare).unwrap());
-    let only_length = externs::register(
+    let length_only = externs::register(
         &bare,
         &name("String.length"),
         vec![canonical("String.length")],
     )
     .unwrap();
-    assert!(matches!(
-        matches(&only_length),
-        Err(IngressError::UnsupportedNode { .. })
-    ));
-    for target in ["String.length", "String.toList"] {
-        for entries in [
-            vec![],
-            vec![ExternEntry::Opaque],
-            vec![ExternEntry::Standard {
-                backend: name("c"),
-                symbol: match canonical(target) {
-                    ExternEntry::Standard { symbol, .. } => symbol,
-                    _ => unreachable!(),
-                },
-            }],
-            vec![ExternEntry::Standard {
-                backend: name("all"),
-                symbol: "a_different_implementation".to_owned(),
-            }],
-            vec![canonical(target), ExternEntry::Opaque],
-        ] {
-            let changed = externs::register(&environment(|_| {}), &name(target), entries).unwrap();
-            assert!(matches!(
-                matches(&changed),
-                Err(IngressError::UnsupportedNode { .. })
-            ));
-        }
+    assert!(matches(&length_only).unwrap());
+    // In Lean v4.36.0 `String.toList` has no extern row; attaching any extern
+    // override to it must be refused.
+    for entries in [
+        vec![],
+        vec![ExternEntry::Opaque],
+        vec![ExternEntry::Standard {
+            backend: name("all"),
+            symbol: "lean_string_data".to_owned(),
+        }],
+    ] {
+        let changed = externs::register(&length_only, &name("String.toList"), entries).unwrap();
+        assert!(matches!(
+            matches(&changed),
+            Err(IngressError::UnsupportedNode { .. })
+        ));
+    }
+    let target = "String.length";
+    for entries in [
+        vec![],
+        vec![ExternEntry::Opaque],
+        vec![ExternEntry::Standard {
+            backend: name("c"),
+            symbol: match canonical(target) {
+                ExternEntry::Standard { symbol, .. } => symbol,
+                _ => unreachable!(),
+            },
+        }],
+        vec![ExternEntry::Standard {
+            backend: name("all"),
+            symbol: "a_different_implementation".to_owned(),
+        }],
+        vec![canonical(target), ExternEntry::Opaque],
+    ] {
+        let changed = externs::register(&environment(|_| {}), &name(target), entries).unwrap();
+        assert!(matches!(
+            matches(&changed),
+            Err(IngressError::UnsupportedNode { .. })
+        ));
     }
 }
 

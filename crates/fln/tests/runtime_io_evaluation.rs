@@ -398,7 +398,7 @@ fn retained_selected_io_runtime_diagnostic_is_not_module_admission() {
             for label in [
                 "ST.Prim.mkRef",
                 "ST.Prim.Ref.get",
-                "ST.Prim.Ref.set",
+                "ST.Prim.Ref.put",
                 "ST.Prim.Ref.swap",
             ] {
                 let row = fln_vm::extern_table_generated::EXTERN_ROWS

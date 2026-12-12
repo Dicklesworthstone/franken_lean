@@ -174,7 +174,7 @@ pub(super) fn classify(
             "state",
             "extern:ST.Prim.mkRef"
             | "extern:ST.Prim.Ref.get"
-            | "extern:ST.Prim.Ref.set"
+            | "extern:ST.Prim.Ref.put"
             | "extern:ST.Prim.Ref.swap"
             | "extern:ST.Prim.Ref.take",
         ) => Ok(fir::EffectClass::State),

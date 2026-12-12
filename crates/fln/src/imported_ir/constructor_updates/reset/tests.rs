@@ -1,6 +1,7 @@
 use super::*;
 use crate::imported_ir::{
-    CompiledCallableIr, CompiledIr, EntryArgument, VerifiedPartition, compile, compile_callable,
+    CompiledCallableIr, CompiledIr, EntryArgument, IrExecutionOptions, VerifiedPartition, compile,
+    compile_callable, compile_callable_with_options, compile_with_captured_output,
 };
 use fln_comp::flbc;
 use fln_core::name::Name;
@@ -356,8 +357,24 @@ fn arm(body: &mut IrBody, index: usize) -> &mut IrBody {
 fn expanded_reset_reuse_preserves_shared_originals_and_strict_common_work() {
     for module in [fixture(region()), unshaped_fixture(region())] {
         let original = module.clone();
-        let compiled =
-            compile_module(&module, "Reset.main", &[], IrExecutionLimits::default()).unwrap();
+        let users = module
+            .decls
+            .iter()
+            .filter_map(|declaration| match declaration {
+                IrDecl::Function { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let compiled = compile_with_captured_output(
+            std::slice::from_ref(&module),
+            &name("Reset.main"),
+            &[],
+            &VerifiedPartition::user_fixture(),
+            &users,
+            IrExecutionLimits::default(),
+            1024,
+        )
+        .unwrap();
         // Two updates (42+1 and 7+1), retained tail 23, unchanged original head 19.
         assert_replay(&compiled, "93");
         assert_eq!(module, original);
@@ -587,11 +604,40 @@ fn inferred_guard_preserves_the_original_strict_effect_checkpoint() {
     ));
     module.decls.push(IrDecl::Extern {
         name: name("dbgTrace"),
-        params: vec![param(1, IrType::TObject), param(2, IrType::TObject)],
+        params: vec![
+            IrParam {
+                x: 1,
+                borrow: false,
+                ty: IrType::Object,
+            },
+            IrParam {
+                x: 2,
+                borrow: false,
+                ty: IrType::TObject,
+            },
+        ],
         result: IrType::TObject,
         entries: vec![],
     });
-    let compiled = callable(&module);
+    let users = module
+        .decls
+        .iter()
+        .filter_map(|declaration| match declaration {
+            IrDecl::Function { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let compiled = compile_callable_with_options(
+        std::slice::from_ref(&module),
+        &name("Reset.update"),
+        &VerifiedPartition::user_fixture(),
+        &users,
+        IrExecutionOptions {
+            capture_output_bytes: Some(1024),
+            ..IrExecutionOptions::default()
+        },
+    )
+    .unwrap();
     let bytes = flbc::encode_canonical(compiled.program(), flbc::CodecLimits::default()).unwrap();
     let replay = flbc::decode_canonical(&bytes, flbc::CodecLimits::default()).unwrap();
     let entry = compiled
@@ -752,7 +798,25 @@ fn an_inferred_shape_guard_does_not_change_a_source_case_on_the_same_receiver() 
             IrAlt::Default { body: region },
         ],
     };
-    let compiled = callable(&module);
+    let users = module
+        .decls
+        .iter()
+        .filter_map(|declaration| match declaration {
+            IrDecl::Function { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let compiled = compile_callable_with_options(
+        std::slice::from_ref(&module),
+        &name("Reset.update"),
+        &VerifiedPartition::user_fixture(),
+        &users,
+        IrExecutionOptions {
+            capture_output_bytes: Some(1024),
+            ..IrExecutionOptions::default()
+        },
+    )
+    .unwrap();
     let entry = compiled
         .reference_functions()
         .iter()
@@ -977,7 +1041,25 @@ fn inferred_packed_records_preserve_shared_scalar_bits_and_check_the_full_extent
         for deferred in [false, true] {
             for retag in [false, true] {
                 let module = unshaped_fixture(packed_region(objects, deferred, retag));
-                let compiled = callable(&module);
+                let users = module
+                    .decls
+                    .iter()
+                    .filter_map(|declaration| match declaration {
+                        IrDecl::Function { name, .. } => Some(name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let compiled = compile_callable_with_options(
+                    std::slice::from_ref(&module),
+                    &name("Reset.update"),
+                    &VerifiedPartition::user_fixture(),
+                    &users,
+                    IrExecutionOptions {
+                        capture_output_bytes: Some(1024),
+                        ..IrExecutionOptions::default()
+                    },
+                )
+                .unwrap();
                 let bytes =
                     flbc::encode_canonical(compiled.program(), flbc::CodecLimits::default())
                         .unwrap();
@@ -1191,12 +1273,39 @@ fn reset_prefix_effects_run_once_per_update_including_bytecode_replay() {
         ));
         module.decls.push(IrDecl::Extern {
             name: name("dbgTrace"),
-            params: vec![param(1, IrType::TObject), param(2, IrType::TObject)],
+            params: vec![
+                IrParam {
+                    x: 1,
+                    borrow: false,
+                    ty: IrType::Object,
+                },
+                IrParam {
+                    x: 2,
+                    borrow: false,
+                    ty: IrType::TObject,
+                },
+            ],
             result: IrType::TObject,
             entries: vec![],
         });
-        let compiled =
-            compile_module(&module, "Reset.main", &[], IrExecutionLimits::default()).unwrap();
+        let users = module
+            .decls
+            .iter()
+            .filter_map(|declaration| match declaration {
+                IrDecl::Function { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let compiled = compile_with_captured_output(
+            std::slice::from_ref(&module),
+            &name("Reset.main"),
+            &[],
+            &VerifiedPartition::user_fixture(),
+            &users,
+            IrExecutionLimits::default(),
+            1024,
+        )
+        .unwrap();
         let bytes =
             flbc::encode_canonical(compiled.program.program(), flbc::CodecLimits::default())
                 .unwrap();

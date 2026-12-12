@@ -1869,7 +1869,7 @@ struct ExpectedCall {
     count: usize,
 }
 
-const EXPECTED_ANVIL_RUST_ITEMS: usize = 654;
+const EXPECTED_ANVIL_RUST_ITEMS: usize = 660;
 const EXPECTED_ANVIL_DEPENDENCY_ROWS: usize = 4;
 
 const EXPECTED_ANVIL_EXTRA_RUST_SOURCES: [&str; 18] = [

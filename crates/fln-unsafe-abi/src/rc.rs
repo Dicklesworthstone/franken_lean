@@ -179,6 +179,45 @@ pub(crate) unsafe fn inc_ref_n(o: *mut LeanObject, n: usize) {
     }
 }
 
+/// Lean v4.36.0 sticky RC thresholds (`lean.h:664-701`).
+const RC_STICKY: i32 = i32::MIN + 0x1000_0000;
+const RC_INC_MAX: usize = 0x1_0000;
+const RC_STUCK_ST: i32 = i32::MIN + (RC_INC_MAX as i32);
+
+/// `lean_inc_ref_huge_n` (`object.cpp:433-452`): cold path of `lean_inc_ref_n`
+/// for increments above `LEAN_RC_INC_MAX`. Freezes overflowing ST counts at
+/// `LEAN_RC_STUCK_ST` and chunks unstuck MT counts by `LEAN_RC_INC_MAX` until
+/// `n == 0` or the count enters the sticky range; persistent (`rc == 0`) is a
+/// no-op.
+///
+/// # Safety
+/// `o` live non-scalar object.
+// UNSAFE-LEDGER: FLN-UL-0692
+#[allow(unsafe_code)]
+pub(crate) unsafe fn inc_ref_huge_n(o: *mut LeanObject, mut n: usize) {
+    if !shadow::check_rc_target(o as usize, "inc_ref_huge_n") {
+        return;
+    }
+    // SAFETY: live object; ST branch holds single-thread exclusivity, MT branch
+    // uses relaxed atomic RMWs bounded by `RC_INC_MAX` and stops once sticky.
+    unsafe {
+        let rc = atomic_rc(o).load(Ordering::Relaxed);
+        if rc > 0 {
+            if n > (i32::MAX - rc) as usize {
+                (&raw mut (*o).m_rc).write(RC_STUCK_ST);
+            } else {
+                (&raw mut (*o).m_rc).write(rc + (n as i32));
+            }
+        } else {
+            while n > 0 && (atomic_rc(o).load(Ordering::Relaxed) as u32) > (RC_STICKY as u32) {
+                let chunk = n.min(RC_INC_MAX);
+                atomic_rc(o).fetch_sub(chunk as i32, Ordering::Relaxed);
+                n -= chunk;
+            }
+        }
+    }
+}
+
 /// `lean_dec_ref` (`lean.h:574-580`): fast decrement, cold path at 1/MT.
 ///
 /// # Safety

@@ -45,7 +45,7 @@ impl Operation {
         name(match self {
             Self::New => "ST.Prim.mkRef",
             Self::Get => "ST.Prim.Ref.get",
-            Self::Set => "ST.Prim.Ref.set",
+            Self::Set => "ST.Prim.Ref.put",
             Self::Swap => "ST.Prim.Ref.swap",
             Self::Take => "ST.Prim.Ref.take",
         })

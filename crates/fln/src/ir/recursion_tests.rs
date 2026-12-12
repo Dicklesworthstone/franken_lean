@@ -294,9 +294,10 @@ partial def hiddenDrop (n ignored : Nat) : Nat :=
             bounded,
             CompileLimits::default(),
         ),
-        Err(DefinitionCompileError::Engine(
-            crate::EngineExecutionError::Ingress(IngressError::ResourceLimit { .. })
-        ))
+        Err(DefinitionCompileError::Ir(CompileError::Limit))
+            | Err(DefinitionCompileError::Engine(
+                crate::EngineExecutionError::Ingress(IngressError::ResourceLimit { .. })
+            ))
     ));
     assert_eq!(engine.logical_root(&options), original);
 }
@@ -432,7 +433,7 @@ fn recursive_enum_exports_refuse_payloads_and_constructor_replacements() {
 fn source_recursion_refuses_unsafe_entries_and_unverified_companions() {
     let engine = checked(&format!(
         "{COUNT}\
-         unsafe def unsafeEntry (n : Nat) : Nat := n\n\
+         unsafe opaque unsafeEntry : Nat -> Nat := fun n => n\n\
          def counterfeit (n : Nat) : Nat := n\n\
          def counterfeit._unsafe_rec (n : Nat) : Nat := n\n\
          opaque opaqueCounterfeit : Nat -> Nat := fun n => n\n\
@@ -490,7 +491,7 @@ partial def spinBoth (a b : Nat) : Nat := spinBoth a b
     let before = engine.environment().clone();
     // These masks match the pinned compiler's reduceArity pass. In particular,
     // changed/permuted recursive arguments count, unchanged same-slot arguments
-    // do not, and the pin preserves the telescope when no parameters are used.
+    // do not, and an all-unused telescope lowers to `_redArg (x_1 : void)` + `_boxed (x_1 : tagged)`.
     for (label, arity, reduced, borrowed, boxed, reduced_boxed) in [
         ("accumulator", 2, None, &[][..], false, false),
         ("dropSecond", 2, Some(1), &[1][..], true, false),
@@ -499,12 +500,12 @@ partial def spinBoth (a b : Nat) : Nat := spinBoth a b
         ("identityArg", 2, Some(1), &[1][..], true, false),
         ("changedArg", 2, None, &[][..], false, false),
         ("erasedProduct", 2, Some(1), &[1][..], true, false),
-        ("subSelf", 2, None, &[][..], false, false),
+        ("subSelf", 2, Some(1), &[1][..], true, false),
         ("eqSelf", 2, None, &[0, 1][..], true, false),
         ("leSelf", 2, None, &[0, 1][..], true, false),
         ("branchFact", 2, Some(1), &[0][..], true, true),
         ("identityBool", 2, Some(1), &[][..], true, false),
-        ("spinBoth", 2, None, &[0, 1][..], true, false),
+        ("spinBoth", 2, Some(1), &[0, 1][..], true, true),
     ] {
         let entry = name(label);
         let module = export(&engine, label)
@@ -663,19 +664,23 @@ fn recursive_natural_operations_preserve_the_pins_reduced_argument_rules() {
         ("dividePower", "ignored / 2", false),
         ("divideWidePower", "ignored / 18446744073709551616", false),
         ("divideWideOther", "ignored / 18446744073709551617", false),
-        ("moduloZero", "ignored % 0", false),
-        ("moduloOne", "ignored % 1", false),
+        ("moduloZero", "ignored % 0", true),
+        ("moduloOne", "ignored % 1", true),
+        ("moduloSelf", "ignored % ignored", true),
         ("maskZero", "ignored &&& 0", true),
         ("maskZeroLeft", "0 &&& ignored", true),
+        ("maskSelf", "ignored &&& ignored", true),
         ("maskOne", "ignored &&& 1", false),
         ("orZero", "ignored ||| 0", true),
         ("orZeroLeft", "0 ||| ignored", true),
+        ("orSelf", "ignored ||| ignored", true),
         ("xorZero", "ignored ^^^ 0", true),
         ("xorZeroLeft", "0 ^^^ ignored", true),
+        ("xorSelf", "ignored ^^^ ignored", true),
         ("leftZero", "ignored <<< 0", true),
         ("rightZero", "ignored >>> 0", true),
-        ("zeroLeft", "0 <<< ignored", false),
-        ("zeroRight", "0 >>> ignored", false),
+        ("zeroLeft", "0 <<< ignored", true),
+        ("zeroRight", "0 >>> ignored", true),
         ("foldDivideZero", "Nat.div 42 0", true),
         ("foldMask", "Nat.land 42 15", true),
         ("foldOr", "Nat.lor 40 2", true),

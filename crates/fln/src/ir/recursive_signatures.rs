@@ -374,16 +374,22 @@ impl Analysis<'_, '_> {
     }
 
     fn binary(&mut self, operation: &'static str, left: Expr, right: Expr) -> Result<Expr> {
-        // Reference: Lean/Compiler/LCNF/Simp/ConstantFold.lean,
-        // arithmeticFolders and Folder.divShift. These rewrites determine the
-        // subsequent ReduceArity/borrowed-parameter ABI, not just the value.
+        // Reference: Lean/Compiler/LCNF/Simp/ConstantFold.lean (v4.36.0),
+        // arithmeticFolders, relationFolders, and Folder.divShift. These
+        // rewrites determine the subsequent ReduceArity/borrowed-parameter
+        // ABI, not just the value.
         let a = natural(&left);
         let b = natural(&right);
         let is =
             |number: Option<&NatLit>, expected| number.and_then(NatLit::to_u64) == Some(expected);
+        let same_param = matches!(
+            (left.node(), right.node()),
+            (ExprNode::BVar { idx: x }, ExprNode::BVar { idx: y }) if x == y
+        );
         match operation {
             "Nat.add" | "Nat.lor" | "Nat.xor" if is(a, 0) => return Ok(right),
-            "Nat.add" | "Nat.sub" | "Nat.lor" | "Nat.xor" | "Nat.shiftLeft" | "Nat.shiftRight"
+            "Nat.add" | "Nat.sub" | "Nat.mod" | "Nat.lor" | "Nat.xor" | "Nat.shiftLeft"
+            | "Nat.shiftRight"
                 if is(b, 0) =>
             {
                 return Ok(left);
@@ -391,7 +397,10 @@ impl Analysis<'_, '_> {
             "Nat.div" if is(b, 1) => return Ok(left),
             "Nat.mul" if is(a, 1) => return Ok(right),
             "Nat.mul" if is(b, 1) => return Ok(left),
-            "Nat.sub" | "Nat.mul" | "Nat.land" if is(a, 0) => {
+            "Nat.sub" | "Nat.mul" | "Nat.div" | "Nat.mod" | "Nat.land" | "Nat.shiftLeft"
+            | "Nat.shiftRight"
+                if is(a, 0) =>
+            {
                 self.discard(&right)?;
                 return Ok(left);
             }
@@ -399,6 +408,21 @@ impl Analysis<'_, '_> {
                 self.discard(&left)?;
                 return Ok(right);
             }
+            "Nat.mod" if is(b, 1) => {
+                self.discard(&left)?;
+                return Ok(Expr::lit(Literal::Nat(NatLit::from_u64(0))));
+            }
+            "Nat.ble" if is(a, 0) && b.is_none() => {
+                self.discard(&right)?;
+                return Ok(Expr::const_(
+                    Name::from_components(["Bool", "true"]),
+                    Vec::new(),
+                ));
+            }
+            "Nat.sub" | "Nat.mod" | "Nat.xor" if same_param => {
+                return Ok(Expr::lit(Literal::Nat(NatLit::from_u64(0))));
+            }
+            "Nat.land" | "Nat.lor" if same_param => return Ok(left),
             "String.append" => match (text(&left), text(&right)) {
                 (Some(""), _) => return Ok(right),
                 (_, Some("")) => return Ok(left),
@@ -416,16 +440,11 @@ impl Analysis<'_, '_> {
             },
             _ => {}
         }
-        // Nat.mod has no ConstantFold folder at the pin. In particular x % 0
-        // is not an unchanged self-call argument for ReduceArity, even though
-        // its mathematical value is x. Preserve the call and both operands.
-        if operation != "Nat.mod"
-            && let (Some(a), Some(b)) = (a, b)
-        {
-            // The pin folds Nat.decEq/decLe, but not direct Nat.beq/ble.
-            // Dictionary elaboration can select the former even when the
-            // native source seed selected the latter. Without that provenance
-            // neither folding nor keeping both arms proves the source ABI.
+        if let (Some(a), Some(b)) = (a, b) {
+            // The pin folds Nat.decEq/decLe, but dictionary elaboration can
+            // select the former even when the native source seed selected
+            // direct Nat.beq/ble. Without that provenance neither folding nor
+            // keeping both arms proves the source ABI.
             if matches!(operation, "Nat.beq" | "Nat.ble") {
                 return Err(unsupported("recursive source literal comparison"));
             }
@@ -437,6 +456,7 @@ impl Analysis<'_, '_> {
                 "Nat.sub" => u128::from(a.saturating_sub(b)),
                 "Nat.mul" => u128::from(a) * u128::from(b),
                 "Nat.div" => u128::from(a.checked_div(b).unwrap_or(0)),
+                "Nat.mod" => u128::from(if b == 0 { a } else { a % b }),
                 "Nat.land" => u128::from(a & b),
                 "Nat.lor" => u128::from(a | b),
                 "Nat.xor" => u128::from(a ^ b),
@@ -843,10 +863,10 @@ impl Analysis<'_, '_> {
         retained
             .try_reserve_exact(used.len())
             .map_err(|_| CompileError::Allocation)?;
-        let used_count = used.iter().filter(|used| **used).count();
-        // ReduceArity precedes InferBorrow. An entirely unused telescope is
-        // retained by the pin, as it is by the existing source export path.
-        retained.extend(used.iter().map(|used| *used || used_count == 0));
+        // ReduceArity precedes InferBorrow. In Lean v4.36.0 an entirely unused
+        // telescope lowers to `_redArg (x_1 : void)`, leaving every original
+        // source parameter unused and therefore borrowed.
+        retained.extend(used.iter().copied());
         loop {
             self.checks.meter.charge(owned.len().saturating_mul(2))?;
             let before = owned.iter().filter(|owned| **owned).count();

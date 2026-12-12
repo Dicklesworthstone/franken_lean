@@ -23,11 +23,7 @@ pub(super) fn review(row: &GeneratedExternRow) -> Option<Review> {
                         name: concat!($family, ".", $operation),
                         symbol: concat!($c, "_", $symbol),
                         module: $module,
-                        kind: if matches!(operation, "toFloat" | "toFloat32") {
-                            "opaque"
-                        } else {
-                            "defn"
-                        },
+                        kind: "defn",
                         ownership: $ownership,
                         signature: PrimitiveSignature {
                             parameters: $parameters,

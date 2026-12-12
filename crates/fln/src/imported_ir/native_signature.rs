@@ -506,12 +506,12 @@ pub(super) fn state_runtime_arity(
             "abi((borrowed_arg) -> owned_res)",
             "safe",
         ),
-        "extern:ST.Prim.Ref.set" => (
-            "ST.Prim.Ref.set",
-            "lean_st_ref_set",
+        "extern:ST.Prim.Ref.put" => (
+            "ST.Prim.Ref.put",
+            "lean_st_ref_put",
             2,
             "abi((borrowed_arg, owned_arg) -> owned_res)",
-            "safe",
+            "unsafe",
         ),
         "extern:ST.Prim.Ref.swap" => (
             "ST.Prim.Ref.swap",
@@ -524,7 +524,7 @@ pub(super) fn state_runtime_arity(
             "ST.Prim.Ref.take",
             "lean_st_ref_take",
             1,
-            "rule(borrowed-args,owned-result)",
+            "abi((borrowed_arg) -> owned_res)",
             "unsafe",
         ),
         _ => return Ok(None),
@@ -627,7 +627,7 @@ pub(super) fn validate_extern_signature(
         return Ok(());
     }
     let borrowed_ref = row.name != "ST.Prim.mkRef";
-    let expected_result = if row.name == "ST.Prim.Ref.set" {
+    let expected_result = if row.name == "ST.Prim.Ref.put" {
         IrType::Tagged
     } else {
         IrType::TObject
@@ -733,12 +733,9 @@ fn reviewed_rule_arity(
     if row.id != "extern:ST.Prim.Ref.take" {
         return Ok(row.arity as usize);
     }
-    // Unlike get/set/swap, take is absent from the pin's lean.h declarations,
-    // so its generated ownership row is rule-only. The pinned ST declaration
-    // binds erased sigma/alpha before one borrowed reference. Golem's RefTake
-    // implementation checks that one handle and returns its owned occupant.
-    // This is a row-specific runtime bridge, not a general rule that erases
-    // binders by count or accepts an arity supplied by untrusted IR.
+    // Lean v4.36.0 declares lean_st_ref_take directly in lean.h with an explicit
+    // borrowed-ref ABI. Keep the full row-contract guard on ST.Prim.Ref.take so
+    // any drifted metadata still fails closed as a NativeContract error.
     if row.name != "ST.Prim.Ref.take"
         || row.module != "Init.System.ST"
         || row.kind != "opaque"
@@ -747,7 +744,8 @@ fn reviewed_rule_arity(
         || row.arity != 3
         || row.effect != "state"
         || row.safety != "unsafe"
-        || !matches!(ownership, Ownership::DefaultRuleOwnedResult)
+        || row.ownership != "abi((borrowed_arg) -> owned_res)"
+        || !matches!(ownership, Ownership::AbiSignature(_))
     {
         return Err(extern_row::ContractError::new(
             "ST.Prim.Ref.take differs from its reviewed erased runtime contract",

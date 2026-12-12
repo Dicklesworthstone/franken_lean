@@ -17,6 +17,11 @@ use super::*;
 
 const DIV_DEPENDENCIES: &str = include_str!("nat_div_mod/div_dependencies.txt");
 const MOD_DEPENDENCIES: &str = include_str!("nat_div_mod/mod_dependencies.txt");
+const LAND_DEPENDENCIES: &str = include_str!("nat_div_mod/land_dependencies.txt");
+const LOR_DEPENDENCIES: &str = include_str!("nat_div_mod/lor_dependencies.txt");
+const XOR_DEPENDENCIES: &str = include_str!("nat_div_mod/xor_dependencies.txt");
+const SHIFT_LEFT_DEPENDENCIES: &str = include_str!("nat_div_mod/shift_left_dependencies.txt");
+const SHIFT_RIGHT_DEPENDENCIES: &str = include_str!("nat_div_mod/shift_right_dependencies.txt");
 
 fn name(label: &str) -> Name {
     Name::from_components(label.split('.'))
@@ -27,6 +32,16 @@ fn inventory(requested: &Name) -> Option<&'static str> {
         Some(DIV_DEPENDENCIES)
     } else if requested == &name("Nat.mod") {
         Some(MOD_DEPENDENCIES)
+    } else if requested == &name("Nat.land") {
+        Some(LAND_DEPENDENCIES)
+    } else if requested == &name("Nat.lor") {
+        Some(LOR_DEPENDENCIES)
+    } else if requested == &name("Nat.xor") {
+        Some(XOR_DEPENDENCIES)
+    } else if requested == &name("Nat.shiftLeft") {
+        Some(SHIFT_LEFT_DEPENDENCIES)
+    } else if requested == &name("Nat.shiftRight") {
+        Some(SHIFT_RIGHT_DEPENDENCIES)
     } else {
         None
     }

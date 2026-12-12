@@ -146,7 +146,7 @@ impl BoxedNative {
                 world_suffix: true,
                 parameters,
                 exact_borrowed: None,
-                result: if row.id == "extern:ST.Prim.Ref.set" {
+                result: if row.id == "extern:ST.Prim.Ref.put" {
                     &IrType::Tagged
                 } else {
                     &IrType::TObject

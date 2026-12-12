@@ -192,11 +192,9 @@ fn string_from_list_roundtrips_unicode_nuls_and_shared_native_lists() {
                 },
                 call(8, "extern:String.ofList", &[0]),
                 call(9, "extern:String.mk", &[2]),
-                call(10, "extern:String.toList", &[8]),
-                call(11, "extern:String.ofList", &[10]),
                 I::Array {
                     dst: r(12),
-                    items: vec![r(3), r(9), r(11)],
+                    items: vec![r(3), r(8), r(9)],
                 },
                 I::Return { src: r(12) },
             ]);

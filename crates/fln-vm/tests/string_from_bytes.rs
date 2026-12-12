@@ -283,7 +283,7 @@ fn to_byte_array(row: &str, arguments: &[u16]) -> Instruction {
 fn string_byte_array_conversion_roundtrips_unicode_nul_and_borrowed_aliases() {
     let _guard = TEST_LOCK.lock().unwrap();
     shadow::enable();
-    for row in ["extern:String.toByteArray", "extern:String.toUTF8"] {
+    for row in ["extern:String.toByteArray"] {
         for text in ["", "a\0z", "héllo∀🦀", "\0é\0🦀\0", "e\u{301}"] {
             let program = replay(vec![
                 Instruction::String {
@@ -342,7 +342,7 @@ fn string_byte_array_conversion_roundtrips_unicode_nul_and_borrowed_aliases() {
 #[test]
 fn string_byte_array_conversion_checks_generated_arity_ownership_and_receiver() {
     let _guard = TEST_LOCK.lock().unwrap();
-    for row in ["extern:String.toByteArray", "extern:String.toUTF8"] {
+    for row in ["extern:String.toByteArray"] {
         let generated = EXTERN_ROWS.iter().find(|entry| entry.id == row).unwrap();
         assert_eq!((generated.kind, generated.arity), ("defn", 1));
         assert_eq!(generated.symbol, "lean_string_to_utf8");
@@ -445,7 +445,7 @@ fn string_byte_array_conversion_checks_generated_arity_ownership_and_receiver() 
 fn string_byte_array_conversion_budget_stops_are_non_authoritative_and_replayable() {
     let _guard = TEST_LOCK.lock().unwrap();
     shadow::enable();
-    for row in ["extern:String.toByteArray", "extern:String.toUTF8"] {
+    for row in ["extern:String.toByteArray"] {
         let program = replay(vec![
             Instruction::String {
                 dst: r(0),

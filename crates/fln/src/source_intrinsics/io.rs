@@ -105,7 +105,7 @@ mod tests {
         for label in [
             "ST.Prim.mkRef",
             "ST.Prim.Ref.get",
-            "ST.Prim.Ref.set",
+            "ST.Prim.Ref.put",
             "ST.Prim.Ref.swap",
         ] {
             let row = fln_vm::extern_table_generated::EXTERN_ROWS
