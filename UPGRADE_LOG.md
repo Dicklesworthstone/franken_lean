@@ -52,7 +52,7 @@
   - `fln-olean` & `fln-admission` (`345345d3d`): Added `OleanView::dependency_syntax_rebase` and `verify_private_superset_for_views` to compare verified dependency-rebased `DataValue::OfSyntax` handles across `.olean`/`.olean.server`/`.olean.private` chains (fixing `Lean.Server.Rpc.Basic` `Lean.Server.instRpcEncodableProd.match_3`).
 - **Real `v4.36.0` Evidence Receipts**:
   - `crates/fln-conformance/evidence/stdlib_frontier/v4.36.0.{json,receipt.json}`: **2,591 / 2,591 modules accepted** (`224,237` declarations, `authority: true`, `policy: release`, 100% dual-checker coverage, `0` failed, `0` inconclusive, `0` blocked) in **291.4s** wall (`1,368.3s` total CPU = `0.75x` Reference `leanchecker`, `7.89 GiB` peak RSS = `0.119x` Reference `leanchecker`'s `66.32 GiB`).
-  - `crates/fln-conformance/evidence/corpus_thread_matrix/v4.36.0.jsonl`: **2,591 / 2,591 modules**, `215,480` checked units, **0 diverging**, bit-identical digests across `{1, 8, 32}` threads (`312.0s` / `91.8s` / `82.7s`).
+  - `crates/fln-conformance/evidence/corpus_thread_matrix/v4.36.0.jsonl`: **2,591 / 2,591 modules**, `215,480` checked units, **0 diverging**, bit-identical digests observed once in an on-demand run across `{1, 8, 32}` threads (`312.0s` / `91.8s` / `82.7s`; `observed_once_not_an_invariant`, not a per-commit gate).
   - `crates/fln-conformance/evidence/pg1_baseline/v4.36.0.json`: live `v4.36.0` `leanchecker Init Std Lean` (`150.68s` wall, `1,829.67s` CPU, `66.32 GiB` peak RSS) paired with the `v4.36.0` council and K1 thread-matrix receipts.
   - `crates/fln-conformance/evidence/mathlib_corpus/v4.36.0.json`: PASS against materialized Mathlib4 `v4.36.0`.
   - `crates/fln-conformance/evidence/g04_syntax_hygiene/*_v4.36.0.ndjson` and `option_census/probe_v4.36.0.jsonl`.
