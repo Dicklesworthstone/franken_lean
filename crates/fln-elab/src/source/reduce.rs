@@ -5,6 +5,7 @@
 //! resubmitted in an unproductive loop. Neither reduction nor transparency can
 //! publish a declaration or eliminate an original source typing obligation.
 mod imported_smart;
+mod matcher;
 mod meta;
 pub(in crate::source) use meta::ReduceConfig;
 #[cfg(test)]
@@ -270,12 +271,35 @@ impl Context {
                     }
                     ExprNode::Const { name, levels } => match self.txn.env.find(name).cloned() {
                         Some(ConstantInfo::Defn(definition)) => {
+                            if (crate::source::matcher::journal::matcher_shaped(name)
+                                || self.matcher_unfold)
+                                && !arguments.is_empty()
+                            {
+                                match self.try_reduce_matcher_const(
+                                    &definition,
+                                    levels,
+                                    &arguments,
+                                    reductions.iota,
+                                    demand_transparency,
+                                    zeta_delta,
+                                )? {
+                                    matcher::MatcherHeadStep::Reduced(reduced) => {
+                                        changed = true;
+                                        arguments.clear();
+                                        exposed_arguments = 0;
+                                        head = reduced;
+                                        continue;
+                                    }
+                                    matcher::MatcherHeadStep::Stuck => break,
+                                    matcher::MatcherHeadStep::NotHandled => {}
+                                }
+                            }
                             // `whnfCore` unfolds applied auxiliary recursors even
                             // when ordinary delta is disabled. Their admitted
                             // journal, not a casesOn/brecOn suffix, selects them.
-                            let auxiliary = reductions.iota
-                                && !arguments.is_empty()
-                                && self.is_auxiliary_recursor(name)?;
+                            let auxiliary = !arguments.is_empty()
+                                && ((reductions.iota && self.is_auxiliary_recursor(name)?)
+                                    || self.unfolds_at_matcher(name));
                             if definition.safety != DefinitionSafety::Safe || !auxiliary && !match transparency {
                                 UnificationTransparency::None => false,
                                 UnificationTransparency::Abbreviations => {

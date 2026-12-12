@@ -761,6 +761,110 @@ pub(super) fn structural_smart_unfolding(
     })
 }
 
+/// Construct `<f>._sunfold` from a structurally recursive definition's matcher application
+/// (`fun params => f.match_1 ...`), annotating the matcher application with `sunfoldMatch` and
+/// each alternative's leaf body with `sunfoldMatchAlt`, matching Lean's `SmartUnfolding.lean`.
+pub(super) fn structural_smart_unfolding_from_matcher(
+    env: &Environment,
+    definition: &DefinitionVal,
+    matcher_value: &Expr,
+    row: &crate::source::matcher::journal::Row,
+) -> Option<DefinitionVal> {
+    if definition.safety != DefinitionSafety::Safe {
+        return None;
+    }
+    let mut binders = Vec::new();
+    let mut body = matcher_value;
+    while let ExprNode::Lam {
+        binder_name,
+        binder_type,
+        body: inner,
+        binder_info,
+    } = body.node()
+    {
+        binders.push((binder_name.clone(), binder_type.clone(), *binder_info));
+        body = inner;
+    }
+    let mut head = body;
+    let mut args = Vec::new();
+    let mut budget = MAX_SUNFOLD_WORK;
+    while let ExprNode::App { f, a } = head.node() {
+        budget = budget.checked_sub(1)?;
+        args.push(a.clone());
+        head = f;
+    }
+    args.reverse();
+    let ExprNode::Const {
+        name: head_name, ..
+    } = head.node()
+    else {
+        return None;
+    };
+    if *head_name != row.matcher || args.len() != row.arity() {
+        return None;
+    }
+    let targets = std::slice::from_ref(&definition.base.name);
+    if !mentions_any_const(body, targets, &mut budget) {
+        return None;
+    }
+    let prefix = row.prefix();
+    for (offset, &field_count) in row.alt_fields.iter().enumerate() {
+        let arg_idx = prefix + offset;
+        let num_binders = field_count.max(1);
+        let mut alt_binders = Vec::with_capacity(num_binders);
+        let mut cursor = args[arg_idx].clone();
+        let mut peeled = 0usize;
+        while peeled < num_binders {
+            budget = budget.checked_sub(1)?;
+            let ExprNode::Lam {
+                binder_name,
+                binder_type,
+                body: inner,
+                binder_info,
+            } = cursor.node()
+            else {
+                break;
+            };
+            alt_binders.push((binder_name.clone(), binder_type.clone(), *binder_info));
+            cursor = inner.clone();
+            peeled += 1;
+        }
+        let mut alt_body = annotate_sunfold_expr(env, &cursor, targets, &mut budget)?;
+        if !has_sunfold_match(&alt_body, &mut budget) {
+            alt_body = sunfold_mdata("sunfoldMatchAlt", alt_body);
+        }
+        for (bn, bt, bi) in alt_binders.into_iter().rev() {
+            alt_body = Expr::lam(bn, bt, alt_body, bi);
+        }
+        args[arg_idx] = alt_body;
+    }
+    let rebuilt = args.into_iter().fold(head.clone(), Expr::app);
+    let mut value = sunfold_mdata("sunfoldMatch", rebuilt);
+    for (binder_name, binder_type, binder_info) in binders.into_iter().rev() {
+        value = Expr::lam(binder_name, binder_type, value, binder_info);
+    }
+    if value.has_loose_bvars() || value.has_fvar() {
+        return None;
+    }
+    let target_height = match definition.hints {
+        ReducibilityHints::Regular(h) => h,
+        ReducibilityHints::Opaque | ReducibilityHints::Abbrev => 0,
+    };
+    let hints = sunfold_regular_height(env, &value, targets, target_height);
+    let name = Name::str(definition.base.name.clone(), "_sunfold");
+    Some(DefinitionVal {
+        base: ConstantVal {
+            name: name.clone(),
+            level_params: definition.base.level_params.clone(),
+            type_: definition.base.type_.clone(),
+        },
+        value,
+        hints,
+        safety: DefinitionSafety::Safe,
+        all: vec![name],
+    })
+}
+
 /// Construct `<m>._sunfold` for one member of a mutual structurally recursive
 /// block (`partial/group/ordinary.rs`), admitted after all mutual wrappers so
 /// cross-member calls resolve against the admitted safe definitions.

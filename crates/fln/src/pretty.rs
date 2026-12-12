@@ -23,6 +23,7 @@ use fln_core::level::LevelView;
 
 pub mod format;
 pub mod goals;
+mod matcher;
 mod notations;
 mod options;
 mod print;
@@ -2218,6 +2219,17 @@ impl<'a> Printer<'a> {
 
     fn application(&mut self, e: &Expr, outer: u32) -> Doc {
         let (head, args) = spine(e);
+        // A matcher this engine declared, applied to its alternatives, is a `match`, under the
+        // options `delabAppMatch` runs under (`pp.notation` and `pp.match`, not `pp.explicit`).
+        if self.builtin_notation()
+            && self.pp.match_
+            && let ExprNode::Const { name, levels } = head.node()
+            && let Some(row) = self.matcher_row(name)
+            && args.len() >= row.arity()
+        {
+            let (name, levels) = (name.clone(), levels.clone());
+            return self.matcher_application(&name, &levels, &args, &row, outer);
+        }
         if let ExprNode::Const { name, levels } = head.node() {
             let text = name.to_display_string();
             let unexpanding = self.unexpanding(levels);

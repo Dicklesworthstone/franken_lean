@@ -309,7 +309,9 @@ impl Context {
                             && !arguments.is_empty()
                             && auxiliary.base.level_params.len() == levels.len()
                             && (self.is_auxiliary_recursor(name)?
-                                || self.imported_smart_matcher_wrapper(&auxiliary)?) =>
+                                || self.imported_smart_matcher_wrapper(&auxiliary)?
+                                || crate::source::matcher::journal::find(&self.txn.env, name)?
+                                    .is_some()) =>
                     {
                         head = self.instantiate_params(
                             &auxiliary.value,

@@ -430,16 +430,19 @@ impl Context {
                 }
                 _ => rebuilt,
             };
-            // Metadata is kept, as the pin's `Simp.visit` keeps it (`mkMData m r.expr`): its child is
-            // already reduced, and reducing the node again would only strip the annotation. A
-            // `borrowed` mark that `Nat.add`'s `@&` binder leaves on a numeral's type then counted
-            // as progress where the pin's `simp only` makes none.
-            let normalized =
-                if function_position || matches!(rebuilt.node(), ExprNode::MData { .. }) {
-                    rebuilt
-                } else {
-                    self.simp_beta_zeta(&rebuilt)?
-                };
+            // Metadata already on `term` is kept, as the pin's `Simp.visit` keeps it
+            // (`mkMData m r.expr`): its child is already reduced, and reducing the node again
+            // would only strip the annotation (such as `borrowed` from `Nat.add`'s `@&` binder).
+            // When unfolding a definition just produced a fresh `MData` wrapper (e.g. a compiled
+            // match's `split_info`), its body has not been reduced yet and must still normalize.
+            let normalized = if function_position
+                || (matches!(term.node(), ExprNode::MData { .. })
+                    && matches!(rebuilt.node(), ExprNode::MData { .. }))
+            {
+                rebuilt
+            } else {
+                self.simp_beta_zeta(&rebuilt)?
+            };
             // Different occurrence roles must not split an unchanged shared
             // DAG. Compare with metered pair memoization, then reuse the node.
             let normalized = if let Some(other) = done.get(&(key.0, !key.1)).cloned()

@@ -760,6 +760,9 @@ impl Engine {
                             auxiliary_declarations: instance.auxiliary_declarations,
                             auxiliary_visibility: instance.auxiliary_visibility,
                             equation_info: None,
+                            matchers: Vec::new(),
+                            compiled_value: None,
+                            compiled_sunfold: None,
                             local_functions: instance.local_functions,
                             irreducible: false,
                             noncomputable: instance.noncomputable,
@@ -1397,16 +1400,32 @@ impl Engine {
         limits: EngineAdmissionLimits,
         scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
+        let matched = if elaborated.matchers.is_empty() {
+            None
+        } else {
+            match self.admit_matchers(&elaborated.matchers, options, limits)? {
+                Outcome::Complete(matched) => matched,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        };
+        let after_matchers = matched.as_ref().map_or(self, |batch| &batch.engine);
         let auxiliaries = if elaborated.auxiliary_declarations.is_empty() {
             None
         } else {
-            match self.admit_declarations(&elaborated.auxiliary_declarations, options, limits)? {
+            match after_matchers.admit_declarations(
+                &elaborated.auxiliary_declarations,
+                options,
+                limits,
+            )? {
                 Outcome::Complete(batch) => Some(batch),
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             }
         };
-        let predecessor = auxiliaries.as_ref().map_or(self, |batch| &batch.engine);
+        let predecessor = auxiliaries
+            .as_ref()
+            .map_or(after_matchers, |batch| &batch.engine);
         let result = predecessor.admit_scoped_candidate(
             syntax,
             elaborated.declaration,
@@ -1422,6 +1441,10 @@ impl Engine {
             if let Some(auxiliaries) = auxiliaries {
                 batch.base_logical_root = auxiliaries.base_logical_root;
                 batch.admissions.splice(0..0, auxiliaries.admissions);
+            }
+            if let Some(matched) = matched {
+                batch.base_logical_root = matched.base_logical_root;
+                batch.admissions.splice(0..0, matched.admissions);
             }
             batch
         }))

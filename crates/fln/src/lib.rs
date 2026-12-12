@@ -2558,16 +2558,32 @@ impl Engine {
                     ),
                 ))
             })?;
+        let matched = if elaborated.matchers.is_empty() {
+            None
+        } else {
+            match self.admit_matchers(&elaborated.matchers, options, limits)? {
+                Outcome::Complete(matched) => matched,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        };
+        let after_matchers = matched.as_ref().map_or(self, |batch| &batch.engine);
         let auxiliaries = if elaborated.auxiliary_declarations.is_empty() {
             None
         } else {
-            match self.admit_declarations(&elaborated.auxiliary_declarations, options, limits)? {
+            match after_matchers.admit_declarations(
+                &elaborated.auxiliary_declarations,
+                options,
+                limits,
+            )? {
                 Outcome::Complete(admitted) => Some(admitted),
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             }
         };
-        let predecessor = auxiliaries.as_ref().map_or(self, |batch| &batch.engine);
+        let predecessor = auxiliaries
+            .as_ref()
+            .map_or(after_matchers, |batch| &batch.engine);
         let result = predecessor
             .admit_declaration(elaborated.declaration, options, limits)
             .map_err(EngineExecutionError::from)?;
@@ -2748,6 +2764,10 @@ impl Engine {
                     if let Some(auxiliaries) = auxiliaries {
                         admitted.base_logical_root = auxiliaries.base_logical_root;
                         admitted.admissions.splice(0..0, auxiliaries.admissions);
+                    }
+                    if let Some(matched) = matched {
+                        admitted.base_logical_root = matched.base_logical_root;
+                        admitted.admissions.splice(0..0, matched.admissions);
                     }
                     admitted
                 }));
@@ -5059,6 +5079,9 @@ impl Engine {
                                     auxiliary_declarations: Vec::new(),
                                     auxiliary_visibility: Default::default(),
                                     equation_info: None,
+                                    matchers: Vec::new(),
+                                    compiled_value: None,
+                                    compiled_sunfold: None,
                                     local_functions: Vec::new(),
                                     irreducible: false,
                                     noncomputable: false,
@@ -5230,11 +5253,19 @@ impl Engine {
                     original_offset,
                     Some(&grammar.notations()),
                 )?;
+                let elaborated = if is_evaluation {
+                    elaborated.without_matchers()
+                } else {
+                    elaborated
+                };
                 let fln_elab::source::ElaboratedDeclaration {
                     declaration,
                     auxiliary_declarations,
                     auxiliary_visibility: _,
                     equation_info,
+                    matchers,
+                    compiled_value: _,
+                    compiled_sunfold: _,
                     local_functions,
                     irreducible,
                     noncomputable,
@@ -5244,11 +5275,32 @@ impl Engine {
                         detail: "a noncomputable section declaration escaped its admission-only route",
                     });
                 }
-                // Header types may refer to checked auxiliary data. Stage the
-                // actual dual-admitted predecessor before classifying the owner
-                // or compiling it; retain its receipts only after success.
-                let source_auxiliaries = if !is_evaluation && !auxiliary_declarations.is_empty() {
+                // Matchers and header auxiliaries are dual-admitted predecessors before
+                // classifying or compiling the owner; retain receipts only after success.
+                let source_matchers = if !is_evaluation && !matchers.is_empty() {
                     match engine
+                        .admit_matchers(&matchers, options, limits.admission())
+                        .map_err(|error| EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(error),
+                            at: Some(original_offset),
+                        })? {
+                        Outcome::Complete(admission) => admission,
+                        Outcome::Inconclusive(reason) => {
+                            return Ok(Outcome::Inconclusive(reason));
+                        }
+                        Outcome::InternalFault(fault) => {
+                            return Ok(Outcome::InternalFault(fault));
+                        }
+                    }
+                } else {
+                    None
+                };
+                let after_matchers = source_matchers
+                    .as_ref()
+                    .map_or(&engine, |batch| &batch.engine);
+                let source_auxiliaries = if !is_evaluation && !auxiliary_declarations.is_empty() {
+                    match after_matchers
                         .admit_declarations(&auxiliary_declarations, options, limits.admission())
                         .map_err(|error| EngineExecutionError::BatchCommand {
                             index: command_index,
@@ -5268,7 +5320,7 @@ impl Engine {
                 };
                 let source_predecessor = source_auxiliaries
                     .as_ref()
-                    .map_or(&engine, |batch| &batch.engine);
+                    .map_or(after_matchers, |batch| &batch.engine);
                 let evaluation_base = evaluation_deriving
                     .as_ref()
                     .map_or(&engine, |deriving| &deriving.engine);
@@ -5427,7 +5479,7 @@ impl Engine {
                         if source_auxiliaries.is_some() || auxiliary_declarations.is_empty() {
                             source_auxiliaries
                         } else {
-                            match engine
+                            match after_matchers
                                 .admit_declarations(
                                     &auxiliary_declarations,
                                     options,
@@ -5447,7 +5499,9 @@ impl Engine {
                                 }
                             }
                         };
-                    let base = auxiliaries.as_ref().map_or(&engine, |batch| &batch.engine);
+                    let base = auxiliaries
+                        .as_ref()
+                        .map_or(after_matchers, |batch| &batch.engine);
                     let mut admission = match base
                         .admit_declarations(&[declaration], options, limits.admission())
                         .map_err(|error| EngineExecutionError::BatchCommand {
@@ -5540,6 +5594,10 @@ impl Engine {
                     if let Some(auxiliaries) = auxiliaries {
                         admission.base_logical_root = auxiliaries.base_logical_root;
                         admission.admissions.splice(0..0, auxiliaries.admissions);
+                    }
+                    if let Some(matched) = source_matchers {
+                        admission.base_logical_root = matched.base_logical_root;
+                        admission.admissions.splice(0..0, matched.admissions);
                     }
                     let noncomputable = check_compilation(
                         admission.engine.environment(),
@@ -5650,9 +5708,11 @@ impl Engine {
                 } else {
                     None
                 };
-                let execution_base = source_auxiliaries
-                    .as_ref()
-                    .map_or(evaluation_base, |batch| &batch.engine);
+                let execution_base = if is_evaluation {
+                    evaluation_base
+                } else {
+                    source_predecessor
+                };
                 let invoked = execution_base.execute_definition_entry_with_helpers(
                     declaration,
                     &local_functions,
@@ -5782,6 +5842,18 @@ impl Engine {
                     execution.result_logical_root = execution
                         .engine
                         .logical_root(scoped_options.as_ref().unwrap_or(options));
+                }
+                if let Some(matched) = source_matchers {
+                    scopes
+                        .admitted_batch(&matched, matched.engine.environment(), None)
+                        .map_err(|error| error.into_command(command_index, original_offset))?;
+                    source_records::push_command_admission(
+                        &mut source_admissions,
+                        SourceCommandAdmission {
+                            command_index,
+                            admission: matched,
+                        },
+                    );
                 }
                 if let Some(auxiliaries) = source_auxiliaries {
                     scopes
@@ -6898,6 +6970,8 @@ impl Engine {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
+        // This entry point executes one declaration and has no place for a matcher before it.
+        let elaborated = elaborated.without_matchers();
         if !elaborated.auxiliary_declarations.is_empty() {
             return Err(EngineExecutionError::NotImplemented {
                 feature: "auxiliary declarations in a direct executable source definition",

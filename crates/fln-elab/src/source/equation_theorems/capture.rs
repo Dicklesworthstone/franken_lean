@@ -29,10 +29,13 @@ use super::journal::{self, Record};
 use fln_env::constants::{ConstantInfo, DefinitionVal};
 
 /// One elaborated alternative, over the opened parameters.
-struct Alternative {
-    fields: Vec<LocalDecl>,
-    patterns: Vec<Expr>,
-    rhs: Expr,
+use crate::source::matcher::Arm as Alternative;
+
+/// A definition's recorded match, and the matcher built from it when the match is modelled.
+pub(in crate::source) struct Captured {
+    pub record: Record,
+    pub matcher: Option<crate::source::matcher::Built>,
+    pub recursive: bool,
 }
 
 fn replace_fvar(expr: &Expr, id: &FVarId, value: &Expr) -> Option<Expr> {
@@ -128,7 +131,7 @@ impl Context {
         definition: &DefinitionVal,
         body: &Syntax,
         sections: usize,
-    ) -> Result<Option<Record>, NatDefinitionElabError> {
+    ) -> Result<Option<Captured>, NatDefinitionElabError> {
         let body = under_lambdas(body);
         let Some((discriminants, mut alternatives)) = match_parts(body) else {
             return Ok(None);
@@ -156,6 +159,12 @@ impl Context {
         scope.variables = Default::default();
         scope.tactic_macros = None;
         let mut cx = Context::scoped(&self.txn.env, self.kernel, &scope)?;
+        cx.allow_auxiliary_declarations = self.allow_auxiliary_declarations;
+        cx.generated_name_environment = self.generated_name_environment.clone();
+        cx.diagnostic_declaration = self.diagnostic_declaration.clone();
+        cx.native = self.native.clone();
+        cx.private_decl_world = self.private_decl_world.clone();
+        cx.protected_declarations = self.protected_declarations.clone();
         cx.txn.budget = self.txn.budget.clone();
         cx.txn.lctx = LocalContext::new();
         cx.level_params = definition.base.level_params.clone();
@@ -180,7 +189,7 @@ impl Context {
         alternatives: &[(Vec<&Syntax>, &Syntax)],
         sections: usize,
         macros: Option<&super::macro_replay::Rows>,
-    ) -> Result<Option<Record>, NatDefinitionElabError> {
+    ) -> Result<Option<Captured>, NatDefinitionElabError> {
         // The definition's value lambdas, opened with their binder names.
         let mut value = definition.value.clone();
         let mut type_ = definition.base.type_.clone();
@@ -375,13 +384,31 @@ impl Context {
                 .map(|(alternative, names)| rename_lambdas(&alternative, parameters.len(), names))
                 .collect();
         }
-        Ok(Some(Record {
-            declaration: definition.base.name.clone(),
-            arity: parameters.len(),
-            discriminants: positions,
-            motive_names,
-            key,
-            alternatives: closed,
+        // Build the matcher for both non-recursive definitions (whose value applies it) and
+        // recursive definitions (whose auxiliary matcher is declared before the owner and
+        // applied by `<f>._sunfold` when structurally recursive).
+        let recursive = elaborated
+            .iter()
+            .any(|alternative| mentions_constant(&alternative.rhs, &definition.base.name));
+        let matcher = self.build_matcher(&crate::source::matcher::Site {
+            definition,
+            parameters: &parameters,
+            discriminants: &positions,
+            motive_names: &motive_names,
+            result: &result,
+            arms: &elaborated,
+        })?;
+        Ok(Some(Captured {
+            record: Record {
+                declaration: definition.base.name.clone(),
+                arity: parameters.len(),
+                discriminants: positions,
+                motive_names,
+                key,
+                alternatives: closed,
+            },
+            matcher,
+            recursive,
         }))
     }
 
@@ -551,6 +578,9 @@ impl Context {
         if let Syntax::Ident { val, .. } = syntax {
             if let Some(constructor) = self.pattern_constructor(val, expected)? {
                 return self.constructor_pattern(builder, &constructor, &[], expected);
+            }
+            if self.is_non_variable_pattern_ident(syntax, val)? {
+                return Ok(None);
             }
             let erased = val.erase_macro_scopes();
             if erased.is_anonymous() || !erased.parent().is_anonymous() {
@@ -799,6 +829,60 @@ impl Context {
             .map(|_| constructor))
     }
 
+    /// Whether a bare identifier resolves to a constructor (e.g. of an indexed or different
+    /// inductive) or a `@[match_pattern]` definition rather than a pattern variable
+    /// (`Lean/Elab/PatternVar.lean:344-357`). Capture must refuse rather than silently
+    /// misreading a pattern alias like `@[match_pattern] def yellowString` as a wildcard binder.
+    fn is_non_variable_pattern_ident(
+        &mut self,
+        syntax: &Syntax,
+        name: &Name,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let erased = name.erase_macro_scopes();
+        if scope::components(&erased).is_err() {
+            return Ok(false);
+        }
+        if !name.has_macro_scopes() && self.txn.lctx.find_by_user_name(name).is_some() {
+            return Ok(false);
+        }
+        let tags = crate::match_pattern::read(&self.txn.env)
+            .map_err(scope::executable::match_pattern_error)?;
+        let resolved = self.resolve_source_candidates(name)?;
+        match resolved {
+            Ok(Some(resolved))
+                if matches!(self.txn.env.find(&resolved), Some(ConstantInfo::Ctor(_)))
+                    || tags.contains(&resolved) =>
+            {
+                return Ok(true);
+            }
+            Err(candidates)
+                if candidates.iter().any(|candidate| {
+                    matches!(self.txn.env.find(candidate), Some(ConstantInfo::Ctor(_)))
+                        || tags.contains(candidate)
+                }) =>
+            {
+                return Ok(true);
+            }
+            _ => {}
+        }
+        if let Syntax::Ident { preresolved, .. } = syntax {
+            for entry in preresolved {
+                self.tick()?;
+                if let fln_syntax::tree::Preresolved::Decl {
+                    name: candidate,
+                    fields,
+                } = entry
+                    && fields.is_empty()
+                    && (matches!(self.txn.env.find(candidate), Some(ConstantInfo::Ctor(_)))
+                        || tags.contains(candidate))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn dotted_constructor(
         &mut self,
         syntax: &Syntax,
@@ -1031,7 +1115,30 @@ fn motive_name(name: &Name) -> Name {
     }
 }
 
-fn mentions(expr: &Expr, id: &FVarId) -> bool {
+/// Whether `expr` applies or names the constant `name`.
+fn mentions_constant(expr: &Expr, name: &Name) -> bool {
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        match expr.node() {
+            ExprNode::Const { name: found, .. } if found == name => return true,
+            ExprNode::App { f, a } => pending.extend([f, a]),
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => pending.extend([binder_type, body]),
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => pending.extend([type_, value, body]),
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(in crate::source) fn mentions(expr: &Expr, id: &FVarId) -> bool {
     let mut pending = vec![expr];
     while let Some(expr) = pending.pop() {
         if !expr.has_fvar() {
@@ -1057,7 +1164,7 @@ fn mentions(expr: &Expr, id: &FVarId) -> bool {
 }
 
 /// Binder names erased, metadata dropped, universe parameters renamed by first use.
-fn erase_names(expr: &Expr, level_params: &[Name]) -> Expr {
+pub(in crate::source) fn erase_names(expr: &Expr, level_params: &[Name]) -> Expr {
     let mut order: Vec<Name> = Vec::new();
     fn level(source: &Level, order: &mut Vec<Name>, params: &[Name]) -> Level {
         use fln_core::level::LevelView;

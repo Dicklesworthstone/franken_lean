@@ -1,0 +1,212 @@
+//! A definition by pattern matching declares its matcher `f.match_<n>` before it, through both
+//! checkers, and its value (or `<f>._sunfold` when structurally recursive) applies it, as the
+//! pin's `match` elaboration does (vendored `Lean/Meta/Match/Match.lean`, `mkMatcher` and
+//! `mkMatcherAuxDefinition`).
+#![forbid(unsafe_code)]
+use fln::{Budget, Engine, EngineAdmissionLimits, KVMap, Name, SourceCheckLimits};
+use fln_env::constants::ConstantInfo;
+
+fn limits() -> SourceCheckLimits {
+    SourceCheckLimits::new(EngineAdmissionLimits::new(Budget::for_stack_bytes(
+        2 * 1024 * 1024,
+    )))
+}
+fn engine() -> Engine {
+    Engine::with_source_seed(limits().admission)
+        .unwrap()
+        .into_complete()
+        .unwrap()
+}
+fn check(base: &Engine, source: &str) -> Engine {
+    base.check_source_files(&[source.as_bytes()], &KVMap::new(), limits())
+        .unwrap_or_else(|e| panic!("{source}\n{e:?}"))
+        .into_complete()
+        .unwrap()
+        .engine
+}
+fn name(text: &str) -> Name {
+    Name::from_components(text.split('.'))
+}
+fn mentions(expr: &fln_core::expr::Expr, constant: &Name) -> bool {
+    use fln_core::expr::ExprNode;
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        match expr.node() {
+            ExprNode::Const { name, .. } if name == constant => return true,
+            ExprNode::App { f, a } => pending.extend([f, a]),
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => pending.extend([binder_type, body]),
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => pending.extend([type_, value, body]),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The seed has no `Unit`; the Prelude's abbreviations stand for it, as alternatives without
+/// fields are `Unit` thunks.
+fn with_unit() -> Engine {
+    check(
+        &engine(),
+        "abbrev Unit : Type := PUnit\nabbrev Unit.unit : Unit := PUnit.unit",
+    )
+}
+
+const PRED: &str = "def pred1 : Nat → Nat\n  | 0 => 0\n  | n+1 => n";
+
+#[test]
+fn a_definition_by_matching_declares_its_matcher_before_it() {
+    let after = check(&with_unit(), PRED);
+    let environment = after.environment();
+    let Some(ConstantInfo::Defn(matcher)) = environment.find(&name("pred1.match_1")) else {
+        panic!("pred1.match_1 is not a declared definition");
+    };
+    assert_eq!(matcher.base.level_params, vec![name("u_1")]);
+    assert_eq!(
+        fln_elab::reducibility::table(environment)
+            .unwrap()
+            .status(&name("pred1.match_1")),
+        fln_elab::reducibility::Reducibility::InstanceReducible
+    );
+    let row = fln_elab::source::matcher::journal::find(environment, &name("pred1.match_1"))
+        .unwrap()
+        .expect("the matcher's information is recorded");
+    assert_eq!(
+        (
+            row.num_params,
+            row.num_discrs,
+            row.alt_fields,
+            row.u_elim_pos
+        ),
+        (0, 1, vec![0, 1], Some(0))
+    );
+    let Some(ConstantInfo::Defn(definition)) = environment.find(&name("pred1")) else {
+        panic!("pred1 is not a definition");
+    };
+    assert!(mentions(&definition.value, &name("pred1.match_1")));
+    // Both checkers admit what is stated through the matcher, and nothing false.
+    for source in [
+        "theorem t (n : Nat) : pred1 (n + 1) = n := rfl",
+        "theorem t (n : Nat) : pred1 n = pred1.match_1 (fun _ => Nat) n (fun _ => 0) (fun n => n) := rfl",
+        "theorem t (n : Nat) : pred1 n = pred1.match_1 (fun _ => Nat) n (fun _ => 0) (fun n => n) :=\n  pred1.eq_def n",
+        "theorem t (n : Nat) : pred1 (n + 1) = n := pred1.eq_2 n",
+        "theorem t (n : Nat) : pred1 (n + 1) = n := by rw [pred1]",
+    ] {
+        check(&after, source);
+    }
+    let base = after.logical_root(&KVMap::new());
+    let refused = after.check_source_files(
+        &["theorem bad (n : Nat) : pred1 (n + 1) = n + 1 := rfl".as_bytes()],
+        &KVMap::new(),
+        limits(),
+    );
+    assert!(refused.is_err(), "a false statement through the matcher");
+    assert_eq!(after.logical_root(&KVMap::new()), base);
+}
+
+#[test]
+fn equal_matches_share_one_matcher() {
+    let after = check(
+        &with_unit(),
+        "def pred1 : Nat → Nat\n  | 0 => 0\n  | n+1 => n
+def pred2 (n : Nat) : Nat := match n with\n  | 0 => 0\n  | k+1 => k",
+    );
+    let environment = after.environment();
+    assert!(!environment.contains(&name("pred2.match_1")));
+    let Some(ConstantInfo::Defn(definition)) = environment.find(&name("pred2")) else {
+        panic!("pred2 is not a definition");
+    };
+    assert!(mentions(&definition.value, &name("pred1.match_1")));
+    assert_eq!(
+        fln_elab::source::matcher::journal::read(environment)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn structural_recursion_declares_its_matcher_and_applies_it_in_sunfold() {
+    let after = check(
+        &with_unit(),
+        "def Tower : Nat → Type\n  | 0 => Nat\n  | n + 1 => Tower n → Tower n\n\
+         def plain (n : Nat) : Nat := match n with\n  | 0 => 1\n  | k + 1 => k\n\
+         theorem tower_sunfold_0 : Tower._sunfold 0 = Nat := rfl\n\
+         theorem tower_sunfold_1 : Tower._sunfold 1 = (Tower 0 → Tower 0) := rfl\n",
+    );
+    let environment = after.environment();
+    assert!(environment.contains(&name("Tower.match_1")));
+    // `plain` has the same `Nat` match shape and shares `Tower.match_1`.
+    assert!(!environment.contains(&name("plain.match_1")));
+    let Some(ConstantInfo::Defn(sunfold)) = environment.find(&name("Tower._sunfold")) else {
+        panic!("Tower._sunfold is not a definition");
+    };
+    assert!(mentions(&sunfold.value, &name("Tower.match_1")));
+    let Some(ConstantInfo::Defn(plain)) = environment.find(&name("plain")) else {
+        panic!("plain is not a definition");
+    };
+    assert!(mentions(&plain.value, &name("Tower.match_1")));
+    // Redeclaring `Tower.match_1` fails with the pin's conflict diagnostic; `plain.match_1` is free.
+    let conflict = after
+        .check_source_files(
+            &[b"def Tower.match_1 : Nat := 1\n"],
+            &KVMap::new(),
+            limits(),
+        )
+        .expect_err("Tower.match_1 must conflict");
+    assert!(
+        conflict
+            .to_string()
+            .contains("`Tower.match_1` has already been declared"),
+        "{conflict}"
+    );
+    for (reserved, expected) in [
+        (
+            "def Tower.match_1.splitter : Nat := 1\n",
+            "`Tower.match_1.splitter` is a reserved name",
+        ),
+        (
+            "def Tower.match_1.eq_1 : Nat := 1\n",
+            "`Tower.match_1.eq_1` is a reserved name",
+        ),
+        (
+            "def Tower.match_1.congr_eq_1 : Nat := 1\n",
+            "`Tower.match_1.congr_eq_1` is a reserved name",
+        ),
+    ] {
+        let error = after
+            .check_source_files(&[reserved.as_bytes()], &KVMap::new(), limits())
+            .expect_err(reserved);
+        assert!(error.to_string().contains(expected), "{reserved}\n{error}");
+    }
+    // Controls: `plain.match_1` was shared (never declared), and non-matcher defs do not reserve
+    // `splitter` or `congr_eq_1`.
+    for free in [
+        "def plain.match_1 : Nat := 1\n",
+        "def plain.splitter : Nat := 1\n",
+        "def plain.congr_eq_1 : Nat := 1\n",
+    ] {
+        check(&after, free);
+    }
+}
+
+#[test]
+fn a_literal_test_match_keeps_its_recursor_value() {
+    let after = check(
+        &with_unit(),
+        "def isOne : Nat → Nat\n  | 1 => 1\n  | _ => 0",
+    );
+    assert!(!after.environment().contains(&name("isOne.match_1")));
+    assert!(
+        fln_elab::source::matcher::journal::read(after.environment())
+            .unwrap()
+            .is_empty()
+    );
+}

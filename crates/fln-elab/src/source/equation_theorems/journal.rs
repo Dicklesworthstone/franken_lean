@@ -57,7 +57,7 @@ pub struct Record {
     pub alternatives: Vec<Expr>,
 }
 
-fn malformed() -> NatDefinitionElabError {
+pub(in crate::source) fn malformed() -> NatDefinitionElabError {
     failure(SourceInferenceError::Scope)
 }
 
@@ -66,7 +66,7 @@ pub(super) fn pack_name() -> Name {
     Name::from_components(["_fln_equations", "pack"])
 }
 
-fn pack(args: impl IntoIterator<Item = Expr>) -> Expr {
+pub(in crate::source) fn pack(args: impl IntoIterator<Item = Expr>) -> Expr {
     args.into_iter()
         .fold(Expr::const_(pack_name(), Vec::new()), Expr::app)
 }
@@ -82,11 +82,11 @@ pub(in crate::source) fn unpack(expr: &Expr) -> Option<Vec<Expr>> {
     matches!(head.node(), ExprNode::Const { name, .. } if *name == pack_name()).then_some(args)
 }
 
-fn nat(value: usize) -> Expr {
+pub(in crate::source) fn nat(value: usize) -> Expr {
     Expr::lit(Literal::Nat(fln_core::expr::NatLit::from_u64(value as u64)))
 }
 
-fn read_nat(expr: &Expr) -> Option<usize> {
+pub(in crate::source) fn read_nat(expr: &Expr) -> Option<usize> {
     match expr.node() {
         ExprNode::Lit {
             literal: Literal::Nat(value),
@@ -237,7 +237,7 @@ fn read_str(bytes: &mut &[u8]) -> Result<String, NatDefinitionElabError> {
     String::from_utf8(take(bytes, length)?.to_vec()).map_err(|_| malformed())
 }
 
-fn write_name(name: &Name, out: &mut Vec<u8>) {
+pub(in crate::source) fn write_name(name: &Name, out: &mut Vec<u8>) {
     let mut parts = Vec::new();
     let mut cursor = name.clone();
     while !cursor.is_anonymous() {
@@ -260,7 +260,7 @@ fn write_name(name: &Name, out: &mut Vec<u8>) {
     }
 }
 
-fn read_name(bytes: &mut &[u8]) -> Result<Name, NatDefinitionElabError> {
+pub(in crate::source) fn read_name(bytes: &mut &[u8]) -> Result<Name, NatDefinitionElabError> {
     let count = read_usize(bytes)?;
     if count > 4096 {
         return Err(malformed());
@@ -340,7 +340,10 @@ fn binder_info(tag: u8) -> Result<BinderInfo, NatDefinitionElabError> {
 
 /// A closed expression as a DAG: every distinct node once, children before parents. Metadata
 /// is dropped (no printer or checker reads it); free variables and holes are refused.
-fn write_expr(root: &Expr, out: &mut Vec<u8>) -> Result<(), NatDefinitionElabError> {
+pub(in crate::source) fn write_expr(
+    root: &Expr,
+    out: &mut Vec<u8>,
+) -> Result<(), NatDefinitionElabError> {
     let mut index: HashMap<usize, u64> = HashMap::new();
     let mut nodes: Vec<Vec<u8>> = Vec::new();
     let mut stack: Vec<(&Expr, bool)> = vec![(root, false)];
@@ -482,7 +485,7 @@ fn write_expr(root: &Expr, out: &mut Vec<u8>) -> Result<(), NatDefinitionElabErr
     Ok(())
 }
 
-fn read_expr(bytes: &mut &[u8]) -> Result<Expr, NatDefinitionElabError> {
+pub(in crate::source) fn read_expr(bytes: &mut &[u8]) -> Result<Expr, NatDefinitionElabError> {
     let count = read_usize(bytes)?;
     if count > MAX_NODES {
         return Err(malformed());

@@ -251,9 +251,23 @@ impl Context {
                     |sort| matches!(sort.node(), ExprNode::Sort { level } if level.is_always_zero()),
                 );
             if !is_prop_type
-                && let Some(sunfold) =
+                && let Some(compiled) =
                     super::super::recursion::structural_smart_unfolding(&self.txn.env, definition)
             {
+                let sunfold = if let Some(state) = self.matcher_state.as_mut()
+                    && let Some((matcher_value, row)) = state.sunfold_matcher.take()
+                    && let Some(matched) =
+                        super::super::recursion::structural_smart_unfolding_from_matcher(
+                            &self.txn.env,
+                            definition,
+                            &matcher_value,
+                            &row,
+                        ) {
+                    state.compiled_sunfold = Some(compiled);
+                    matched
+                } else {
+                    compiled
+                };
                 result.push(Declaration::Defn(sunfold));
             }
         }

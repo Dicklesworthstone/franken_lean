@@ -10,15 +10,17 @@
 //!   a structurally or well-founded recursive one (standalone or mutual), and `mutual_induct`,
 //!   `mutual_induct_unfolding` of the first member of a mutual recursive block
 //!   (Meta/Tactic/FunInd.lean:1500-1534);
+//! - `splitter` and `congr_eq_<n>` of a declared matcher (`Meta/Match/MatchEqs.lean:334-355`,
+//!   `Meta/Match/Basic.lean:310-317`);
 //! - `hinj` of a constructor or an inductive family's `ctorIdx` (Meta/Injective.lean:288-291,
 //!   Meta/CtorIdxHInj.lean:58-61);
 //! - `hcongr_<n>` and `congr_simp` of any constant (Meta/CongrTheorems.lean:395-406);
 //! - the three enum conversion suffixes (Meta/Tactic/BVDecide/Normalize/Enums.lean).
 //!
-//! Not yet ported: the predicates keyed on constants FrankenLean does not declare: matchers
-//! (Meta/Match/MatchEqs.lean:341,355 and BVDecide match-to-conditional lemmas), method specs
-//! (Meta/MethodSpecs.lean:221), sparse `casesOn` (Meta/Constructions/SparseCasesOnEq.lean:92)
-//! and partial fixpoints (Elab/PreDefinition/PartialFixpoint/Induction.lean:306).
+//! Not yet ported: the predicates keyed on constants FrankenLean does not declare: BVDecide
+//! match-to-conditional lemmas, method specs (`Meta/MethodSpecs.lean:221`), sparse `casesOn`
+//! (`Meta/Constructions/SparseCasesOnEq.lean:92`) and partial fixpoints
+//! (`Elab/PreDefinition/PartialFixpoint/Induction.lean:306`).
 use fln_core::expr::ExprNode;
 use fln_core::name::{LeafView, Name};
 use fln_env::constants::{ConstantInfo, DefinitionSafety};
@@ -162,6 +164,9 @@ pub fn is_reserved(env: &Environment, name: &Name) -> bool {
             safe_definition(env, &parent)
                 && mutual_recursive_first(env, &parent).is_some_and(|first| first == &parent)
         }
+        // Meta/Match/MatchEqs.lean:334-341 (`isMatchEqName?`: `splitter`) and 349-355
+        // (`isMatchCongrEqName?`: `congr_eq_<n>`), keyed on declared matchers.
+        "splitter" => is_declared_matcher(env, &parent),
         "hinj" => {
             matches!(env.find(&parent), Some(ConstantInfo::Ctor(_)))
                 || (matches!(parent.leaf_view(), LeafView::Str("ctorIdx"))
@@ -171,6 +176,7 @@ pub fn is_reserved(env: &Environment, name: &Name) -> bool {
         // predicate reserves these suffixes even before the parent exists.
         "enumToBitVec" | "eq_iff_enumToBitVec_eq" | "enumToBitVec_le" => true,
         "congr_simp" => env.contains(&parent),
+        _ if indexed(suffix, "congr_eq_") => is_declared_matcher(env, &parent),
         _ if indexed(suffix, "eq_") => safe_definition(env, &parent),
         _ if indexed(suffix, "hcongr_") => env.contains(&parent),
         _ => false,
@@ -178,15 +184,23 @@ pub fn is_reserved(env: &Environment, name: &Name) -> bool {
 }
 
 /// The auxiliaries the pin declares beside every structurally recursive definition (standalone or
-/// mutual): `f._f` (the `brecOn` functional), `f._sunfold` (smart unfolding) and `f._unsafe_rec`
-/// (the compiler's copy), listed from the pin's environment (v4.32.0, 2026-10-11, re-verified for
-/// mutual blocks 2026-11-22). Well-founded definitions do not declare `_f` or `_sunfold` at the
-/// pin, and their `_unsafe_rec` is already admitted directly into the environment. Non-Prop
-/// structural definitions now admit `_sunfold` directly into the environment; this predicate
-/// continues to guard `_f` (and `_unsafe_rec` where no course-of-values companion is admitted),
-/// refusing re-declaration as already declared. The `f.match_<n>` matchers are not: the pin shares
-/// a matcher between declarations of the same shape, so their names depend on the whole file.
+/// mutual) and every declared matcher: `f._f` (the `brecOn` functional), `f._sunfold` (smart
+/// unfolding), `f._unsafe_rec` (the compiler's copy), and `f.match_<n>` (declared matchers
+/// recorded in `FrankenLean.matcherInfo.v1`). Well-founded definitions do not declare `_f` or
+/// `_sunfold` at the pin, and their `_unsafe_rec` is already admitted directly into the
+/// environment. Non-Prop structural definitions admit `_sunfold` directly into the environment
+/// and matchers are admitted directly before their owner; this predicate reports re-declaration
+/// with the pin's "`<name>` has already been declared" diagnostic.
+fn is_declared_matcher(env: &Environment, name: &Name) -> bool {
+    super::super::matcher::journal::matcher_shaped(name)
+        && env.contains(name)
+        && matches!(super::super::matcher::journal::find(env, name), Ok(Some(_)))
+}
+
 pub(super) fn is_declared_auxiliary(env: &Environment, name: &Name) -> bool {
+    if is_declared_matcher(env, name) {
+        return true;
+    }
     let LeafView::Str(suffix) = name.leaf_view() else {
         return false;
     };

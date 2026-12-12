@@ -799,9 +799,41 @@ impl Context {
                 value = self.substitute(body, first)?;
                 rest = tail;
             }
-            return self.whnf(&app_n(value, rest.iter().cloned()));
+            let reduced = self.whnf(&app_n(value, rest.iter().cloned()))?;
+            return self.unfold_stuck_matchers(reduced);
         }
         self.whnf(term)
+    }
+
+    /// A `match` that reduction leaves stuck (`reduceMatcher?`), opened into its matcher's
+    /// case tree by hand, so the proof splits what the tree is stuck on.
+    fn unfold_stuck_matchers(&mut self, mut term: Expr) -> Result<Expr, NatDefinitionElabError> {
+        for _ in 0..16 {
+            let (head, args) = spine(&term);
+            let ExprNode::Const { name, levels } = head.node() else {
+                break;
+            };
+            let Some(row) = super::super::matcher::journal::find(&self.txn.env, name)? else {
+                break;
+            };
+            let Some(ConstantInfo::Defn(matcher)) = self.txn.env.find(name).cloned() else {
+                break;
+            };
+            if args.len() < row.arity() || matcher.base.level_params.len() != levels.len() {
+                break;
+            }
+            let mut value =
+                self.instantiate_params(&matcher.value, &matcher.base.level_params, levels)?;
+            let mut rest = args.as_slice();
+            while let (ExprNode::Lam { body, .. }, Some((first, tail))) =
+                (value.node(), rest.split_first())
+            {
+                value = self.substitute(body, first)?;
+                rest = tail;
+            }
+            term = self.whnf(&app_n(value, rest.iter().cloned()))?;
+        }
+        Ok(term)
     }
 
     /// A hypothesis `∀ ys, a = b → … → False` whose equations hold here by reflexivity, applied:

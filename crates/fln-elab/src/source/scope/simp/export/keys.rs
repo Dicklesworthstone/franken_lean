@@ -822,6 +822,10 @@ impl<'a> Indexer<'a> {
                 keys.push(Key::Star);
                 continue;
             }
+            if !root && let Some(value) = self.numeral(&expr)? {
+                keys.push(Key::Lit(Literal::Nat(value)));
+                continue;
+            }
             let expr = self.reduce(&expr, root, Transparency::Reducible)?;
             let (head, args) = self.spine(&expr)?;
             let arity = u32::try_from(args.len()).map_err(|_| SimpSetError::Limit)?;

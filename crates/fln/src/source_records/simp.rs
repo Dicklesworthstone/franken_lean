@@ -188,16 +188,6 @@ impl Engine {
             }
         }
         if activate {
-            if pattern_equations {
-                // These source-only entries share one attribute priority.
-                // Keep the unfolding fallback behind the pattern equations:
-                // expanding the definition first can hide their left-hand
-                // side under a stuck recursor. Its unsupported export
-                // snapshot remains unchanged.
-                batch.engine.environment =
-                    source_simp::update_in_phase(batch.engine.environment(), name, rule)
-                        .map_err(metadata_error)?;
-            }
             if let Some((priority, false, post)) = rule {
                 for equation in &equations {
                     batch.engine.environment = source_simp::update_in_phase(
@@ -216,7 +206,16 @@ impl Engine {
                     .map_err(metadata_error)?;
                 }
             }
-            if !pattern_equations {
+            if pattern_equations {
+                // These source-only entries share one attribute priority. Since simp visits
+                // equal-priority registrations in insertion order (`a.order.cmp(&b.order)`),
+                // register the unfolding fallback *after* the pattern equations so expanding
+                // the definition first cannot hide their left-hand side under a stuck recursor.
+                // Its unsupported export snapshot remains unchanged.
+                batch.engine.environment =
+                    source_simp::update_in_phase(batch.engine.environment(), name, rule)
+                        .map_err(metadata_error)?;
+            } else {
                 let mut registered_aux_proof = false;
                 if source_owned
                     && equations.is_empty()

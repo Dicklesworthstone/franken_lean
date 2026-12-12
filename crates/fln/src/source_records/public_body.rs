@@ -223,8 +223,28 @@ impl Engine {
         public_scope: &fln_elab::source::scope::SourceScope,
         private_scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<PublicSourceAdmission>, EngineExecutionError> {
-        let auxiliaries = match self.admit_public_auxiliaries(
-            public,
+        let private_matchers = if candidate.matchers.is_empty() {
+            None
+        } else {
+            match self.admit_matchers(&candidate.matchers, options, limits)? {
+                Outcome::Complete(matched) => matched,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        };
+        let public_matchers = if candidate.matchers.is_empty() {
+            None
+        } else {
+            match public.admit_matchers(&candidate.matchers, options, limits)? {
+                Outcome::Complete(matched) => matched,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        };
+        let private_after_matchers = private_matchers.as_ref().map_or(self, |b| &b.engine);
+        let public_after_matchers = public_matchers.as_ref().map_or(public, |b| &b.engine);
+        let auxiliaries = match private_after_matchers.admit_public_auxiliaries(
+            public_after_matchers,
             &candidate.auxiliary_declarations,
             &candidate.auxiliary_visibility,
             false,
@@ -286,9 +306,19 @@ impl Engine {
             };
         // PublicWorld replays the owner's metadata after both successors have
         // succeeded. Reapplying it here would duplicate instance/simp histories.
+        let public = prepend_auxiliaries(public, auxiliaries.public);
+        let public = match public_matchers {
+            Some(matched) => prepend_auxiliaries(public, matched),
+            None => public,
+        };
+        let private = prepend_auxiliaries(private, auxiliaries.private);
+        let private = match private_matchers {
+            Some(matched) => prepend_auxiliaries(private, matched),
+            None => private,
+        };
         Ok(Outcome::Complete(PublicSourceAdmission {
-            public: prepend_auxiliaries(public, auxiliaries.public),
-            private_implementation: Some(prepend_auxiliaries(private, auxiliaries.private)),
+            public,
+            private_implementation: Some(private),
             metadata_complete: false,
         }))
     }
@@ -367,6 +397,9 @@ impl Engine {
                     auxiliary_declarations: Vec::new(),
                     auxiliary_visibility: Default::default(),
                     equation_info: None,
+                    matchers: Vec::new(),
+                    compiled_value: None,
+                    compiled_sunfold: None,
                     local_functions: Vec::new(),
                     irreducible: false,
                     noncomputable,
@@ -460,6 +493,9 @@ impl Engine {
         public_scope: &fln_elab::source::scope::SourceScope,
         private_scope: &fln_elab::source::scope::SourceScope,
     ) -> Result<Outcome<PublicSourceAdmission>, EngineExecutionError> {
+        // The module system's matchers are private unless exposed (`mkMatcherAuxDefinition`);
+        // a hidden body keeps this engine's compiled `match`.
+        let candidate = candidate.without_matchers();
         let auxiliaries = match self.admit_public_auxiliaries(
             public,
             &candidate.auxiliary_declarations,

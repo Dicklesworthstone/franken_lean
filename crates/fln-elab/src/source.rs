@@ -42,6 +42,7 @@ mod instances;
 mod level_syntax;
 mod levels;
 mod local_functions;
+pub mod matcher;
 pub use level_syntax::LevelSyntaxError;
 pub mod inspect;
 mod matching;
@@ -739,6 +740,14 @@ struct GuardedInstanceRecovery {
     in_body: bool,
 }
 
+#[derive(Clone, Default)]
+struct MatcherState {
+    matchers: Vec<matcher::Matcher>,
+    compiled_value: Option<Expr>,
+    sunfold_matcher: Option<(Expr, matcher::journal::Row)>,
+    compiled_sunfold: Option<DefinitionVal>,
+}
+
 #[derive(Clone)]
 struct Context {
     inspection: Option<inspect::Probe>,
@@ -1035,6 +1044,11 @@ struct Context {
     /// The definition's root `match`, read for its equation theorems
     /// (`equation_theorems::capture`), once the definition is elaborated.
     equation_info: Option<equation_theorems::journal::Record>,
+    /// Boxed so `Context` stays compact on small host stacks.
+    matcher_state: Option<Box<MatcherState>>,
+    /// Reducing a matcher's discriminants below default transparency: `canUnfoldAtMatcher`'s
+    /// definitions unfold too (`reduce::matcher`).
+    matcher_unfold: bool,
     /// Only the definition body's root match is watched. Its borrowed syntax
     /// stays alive through equation capture, and the watch is cleared before
     /// definition elaboration returns. No owned macro allocation is registered.
@@ -1184,6 +1198,8 @@ impl Context {
             aux_names: None,
             header_aux_names: None,
             equation_info: None,
+            matcher_state: None,
+            matcher_unfold: false,
             equation_pattern_source: None,
             equation_patterns: None,
             equation_macros: None,
@@ -1195,6 +1211,23 @@ impl Context {
     pub(super) fn flush_simp_arg_lints(&self) {
         if let Some(sink) = &self.source_scope.simp_arg_lint {
             sink.record_all(&self.simp_arg_lints);
+        }
+    }
+
+    pub(in crate::source) fn take_matcher_effects(
+        &mut self,
+    ) -> (
+        Vec<matcher::Matcher>,
+        Option<Expr>,
+        Option<Box<DefinitionVal>>,
+    ) {
+        match self.matcher_state.take() {
+            Some(state) => (
+                state.matchers,
+                state.compiled_value,
+                state.compiled_sunfold.map(Box::new),
+            ),
+            None => (Vec::new(), None, None),
         }
     }
 
@@ -7649,6 +7682,9 @@ pub fn elaborate_public_theorem(
         auxiliary_declarations: std::mem::take(&mut context.auxiliary_declarations),
         auxiliary_visibility: std::mem::take(&mut context.auxiliary_visibility),
         equation_info: None,
+        matchers: Vec::new(),
+        compiled_value: None,
+        compiled_sunfold: None,
         local_functions,
         irreducible: false,
         noncomputable: context.noncomputable_definition,
@@ -7818,6 +7854,15 @@ pub struct ElaboratedDeclaration {
     /// The root `match` of a definition by pattern matching, for its equation theorems: the
     /// caller records it with the admitted definition (`equation_theorems::journal::push`).
     pub equation_info: Option<equation_theorems::journal::Record>,
+    /// The matchers `declaration` (or its `_sunfold`) applies, in order. The caller admits each,
+    /// through both checkers, before it, and records its information (`matcher::journal::push`).
+    pub matchers: Vec<matcher::Matcher>,
+    /// With matchers, the definition's value as this engine compiles a `match`, for a
+    /// caller that cannot admit them first ([`ElaboratedDeclaration::without_matchers`]).
+    pub compiled_value: Option<Expr>,
+    /// With matchers on a structurally recursive definition, the recursor-compiled `_sunfold`
+    /// fallback for [`ElaboratedDeclaration::without_matchers`].
+    pub compiled_sunfold: Option<Box<DefinitionVal>>,
     /// Closed local recursive helpers. They grant no authority: callers must
     /// admit every helper and the owner atomically through both checkers.
     pub local_functions: Vec<Declaration>,
@@ -7827,6 +7872,31 @@ pub struct ElaboratedDeclaration {
     /// An actual supported code-generation refusal suppressed by the enclosing
     /// noncomputable section, not merely the presence of that section.
     pub noncomputable: bool,
+}
+
+impl ElaboratedDeclaration {
+    /// The declaration as this engine compiles a `match`, without the matchers its value
+    /// (or `_sunfold`) would otherwise apply: for a caller with no place to admit them first.
+    pub fn without_matchers(mut self) -> Self {
+        if let (Some(value), Declaration::Defn(definition)) =
+            (self.compiled_value.take(), &mut self.declaration)
+        {
+            definition.value = value;
+        }
+        if let Some(sunfold) = self.compiled_sunfold.take() {
+            let sunfold = *sunfold;
+            for helper in &mut self.local_functions {
+                if let Declaration::Defn(existing) = helper
+                    && existing.base.name == sunfold.base.name
+                {
+                    *existing = sunfold;
+                    break;
+                }
+            }
+        }
+        self.matchers.clear();
+        self
+    }
 }
 
 fn definition_scoped(
@@ -7910,11 +7980,15 @@ fn definition_scoped_elaboration(
         None => definition_in_context_named(syntax, &mut context, None, None)?,
     };
     let local_functions = context.lift_local_functions(&declaration)?;
+    let (matchers, compiled_value, compiled_sunfold) = context.take_matcher_effects();
     Ok(ElaboratedDeclaration {
         declaration,
         auxiliary_declarations: std::mem::take(&mut context.auxiliary_declarations),
         auxiliary_visibility: std::mem::take(&mut context.auxiliary_visibility),
         equation_info: context.equation_info.take(),
+        matchers,
+        compiled_value,
+        compiled_sunfold,
         local_functions,
         irreducible: context.well_founded_definition,
         noncomputable: context.noncomputable_definition,
@@ -9390,8 +9464,27 @@ fn definition_elaboration(
             safety: DefinitionSafety::Safe,
             all: vec![name.clone()],
         };
-        context.equation_info =
-            context.capture_equation_info(&definition, body, partial_captures.len())?;
+        if let Some(captured) =
+            context.capture_equation_info(&definition, body, partial_captures.len())?
+        {
+            context.equation_info = Some(captured.record);
+            // A definition with lifted local functions keeps its value: the lifting reads it.
+            if let Some(built) = captured.matcher
+                && context.local_function_lifting.roots().next().is_none()
+            {
+                let state = context
+                    .matcher_state
+                    .get_or_insert_with(|| Box::new(MatcherState::default()));
+                if !captured.recursive {
+                    state.compiled_value =
+                        Some(std::mem::replace(&mut definition.value, built.value));
+                    state.matchers.push(built.matcher);
+                } else {
+                    state.sunfold_matcher = Some((built.value, built.matcher.info.clone()));
+                    state.matchers.push(built.matcher);
+                }
+            }
+        }
         if scope::simp::macro_inline(syntax)? {
             definition.value = context
                 .mark_source_recursors(&definition.value, &context.source_recursors.clone())?;

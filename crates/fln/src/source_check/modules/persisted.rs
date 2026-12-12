@@ -507,6 +507,7 @@ impl SourceModuleRecord {
             fln_elab::externs::journal_name(),
             fln_elab::records::imported::export::journal_name(),
             fln_elab::source::equation_theorems::journal::journal_name(),
+            fln_elab::source::matcher::journal::journal_name(),
             super::super::grammar::journal_name(),
         ]
         .map(|name| {

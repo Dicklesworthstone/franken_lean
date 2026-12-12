@@ -158,12 +158,16 @@ pub fn elaborate_definition(
     let declaration = definition_in_context(syntax, &mut context)?;
     let local_functions = context.lift_local_functions(&declaration)?;
     let traces = context.observations()?;
+    let (matchers, compiled_value, compiled_sunfold) = context.take_matcher_effects();
     Ok(ObservedDeclaration {
         candidate: ElaboratedDeclaration {
             declaration,
             auxiliary_declarations: std::mem::take(&mut context.auxiliary_declarations),
             auxiliary_visibility: std::mem::take(&mut context.auxiliary_visibility),
             equation_info: context.equation_info.take(),
+            matchers,
+            compiled_value,
+            compiled_sunfold,
             local_functions,
             irreducible: context.well_founded_definition,
             noncomputable: context.noncomputable_definition,

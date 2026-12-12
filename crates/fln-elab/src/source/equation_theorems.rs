@@ -22,7 +22,7 @@
 //! definition's matcher (`splitMatch?`) and print `match` in `eq_def`; neither exists here.
 use super::*;
 use fln_env::constants::{ConstantInfo, ConstantVal, DefinitionVal, TheoremVal};
-mod capture;
+pub(in crate::source) mod capture;
 pub mod journal;
 pub(in crate::source) mod macro_replay;
 mod matched;
@@ -187,6 +187,29 @@ pub fn generated_equations(env: &Environment, declaration: &Name) -> Vec<Name> {
         .collect()
 }
 
+/// Whether `name` is a matcher this engine declared, with its information recorded.
+fn local_matcher(env: &Environment, name: &Name) -> bool {
+    matches!(super::matcher::journal::find(env, name), Ok(Some(_)))
+}
+
+/// Whether `value` applies a matcher this engine declared.
+fn applies_local_matcher(env: &Environment, value: &Expr) -> bool {
+    let mut pending = vec![value];
+    while let Some(expr) = pending.pop() {
+        match expr.node() {
+            ExprNode::Const { name, .. } if is_matcher_name(name) && local_matcher(env, name) => {
+                return true;
+            }
+            ExprNode::App { f, a } => pending.extend([f, a]),
+            ExprNode::Lam { body, .. } | ExprNode::ForallE { body, .. } => pending.push(body),
+            ExprNode::LetE { value, body, .. } => pending.extend([value, body]),
+            ExprNode::MData { expr, .. } => pending.push(expr),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// A constant the value applies that makes it unsupported here.
 fn unsupported_reason(env: &Environment, declaration: &Name, value: &Expr) -> Option<Unsupported> {
     if super::scope::structurally_recursive(env, declaration) {
@@ -213,7 +236,8 @@ fn unsupported_reason(env: &Environment, declaration: &Name, value: &Expr) -> Op
                 if matches!(env.find(name), Some(ConstantInfo::Rec(_))) {
                     return Some(Unsupported::CompiledMatch);
                 }
-                let auxiliary = is_matcher_name(name)
+                // A matcher this engine declared is the pin's: its statements cite it.
+                let auxiliary = is_matcher_name(name) && !local_matcher(env, name)
                     || matches!(
                         name.leaf_view(),
                         LeafView::Str(
@@ -1225,6 +1249,20 @@ pub fn realize(
             },
         ))));
     }
+    // A definition applying its matcher: its equations split the recorded `match`, while
+    // `eq_def` and `eq_unfold` state the value, matcher and all, as the pin's do.
+    if suffix == Suffix::Equation && applies_local_matcher(env, &definition.value) {
+        return match journal::find(env, &declaration)? {
+            Some(record) => context.matched_equations(&definition, &record),
+            None => Err(failure(SourceInferenceError::EquationTheorem(Box::new(
+                NotGenerated {
+                    name,
+                    declaration,
+                    reason: Unsupported::UnrecordedMatch,
+                },
+            )))),
+        };
+    }
     Ok(match suffix {
         Suffix::Equation => vec![context.simple_equation(&definition)?],
         Suffix::Def => vec![context.simple_unfold(&definition)?],
@@ -1259,9 +1297,10 @@ pub fn pattern_equation_candidates(
     let Some(definition) = safe_definition(env, declaration) else {
         return Ok(None);
     };
+    let reason = unsupported_reason(env, declaration, &definition.value);
     if is_matcher_name(declaration)
-        || unsupported_reason(env, declaration, &definition.value)
-            != Some(Unsupported::CompiledMatch)
+        || !(reason == Some(Unsupported::CompiledMatch)
+            || (reason.is_none() && applies_local_matcher(env, &definition.value)))
     {
         return Ok(None);
     }
@@ -1289,6 +1328,7 @@ pub fn simple_equation_candidate(
     };
     if is_matcher_name(declaration)
         || unsupported_reason(env, declaration, &definition.value).is_some()
+        || applies_local_matcher(env, &definition.value)
     {
         return Ok(None);
     }
