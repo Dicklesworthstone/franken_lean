@@ -182,3 +182,71 @@ fn anonymous_equations_do_not_assume_facts_or_discard_bad_branches() {
         refused(source);
     }
 }
+
+#[test]
+fn dotted_match_pattern_abbreviations_expand_on_inner_let_and_expression_discriminants() {
+    let mut env = env();
+    for def_src in [
+        "def Nat.aliasZero : Nat := Nat.zero",
+        "def Nat.aliasSucc (k : Nat) : Nat := Nat.succ k",
+    ] {
+        let result = check_definition_source(def_src.as_bytes(), &env, budget()).unwrap();
+        assert!(matches!(
+            result.outcome,
+            Outcome::Complete(Verdict::Accepted { .. })
+        ));
+        let Outcome::Complete(admitted) = admit(&env, result.declaration, budget()) else {
+            panic!("admit nonanswer");
+        };
+        let CouncilOutcome::Agreed(checked) = convene(&Council::nobody_was_asked(), admitted)
+        else {
+            panic!("admit rejected");
+        };
+        env = match checked.publish(
+            DeclarationBudget::default(),
+            CollisionBudget::default(),
+            None,
+        ) {
+            Outcome::Complete(Published::Committed(DeclarationCommitted::Published(r))) => {
+                r.environment
+            }
+            other => panic!("publish {other:?}"),
+        };
+    }
+    env = fln_elab::match_pattern::register(
+        &env,
+        &fln_core::name::Name::from_components(["Nat", "aliasZero"]),
+    )
+    .unwrap();
+    env = fln_elab::match_pattern::register(
+        &env,
+        &fln_core::name::Name::from_components(["Nat", "aliasSucc"]),
+    )
+    .unwrap();
+
+    for source in [
+        "def paramDot (n : Nat) : Nat := match n with | .aliasZero => 0 | .aliasSucc k => k",
+        "def letSingleDot (n : Nat) : Nat := let x := n; match x with | .aliasZero => 0 | .aliasSucc k => k",
+        "def letMultiShadow (n m : Nat) : Nat := let x := n; let y := m; match x, y with | .aliasZero, .aliasSucc y => y | _, _ => 0",
+        "def exprDiscrDot (b : Bool) (n m : Nat) : Nat := match (match b with | Bool.true => n | Bool.false => m) with | .aliasZero => 0 | .aliasSucc k => k",
+        "def recLetDot (n m : Nat) : Nat := match n, m with | Nat.zero, Nat.succ k => let x := recLetDot Nat.zero k; (match x with | .aliasZero => 0 | .aliasSucc x => x) | _, _ => 0",
+    ] {
+        let result = check_definition_source(source.as_bytes(), &env, budget())
+            .unwrap_or_else(|error| panic!("{source}\n{error:?}"));
+        assert!(
+            matches!(result.outcome, Outcome::Complete(Verdict::Accepted { .. })),
+            "{source}\n{:?}",
+            result.outcome
+        );
+    }
+
+    // Negative control: `.aliasZero` does not belong to `Bool`.
+    let bad =
+        "def wrongFamily (b : Bool) : Nat := let x := b; match x with | .aliasZero => 0 | _ => 1";
+    if let Ok(result) = check_definition_source(bad.as_bytes(), &env, budget()) {
+        assert!(!matches!(
+            result.outcome,
+            Outcome::Complete(Verdict::Accepted { .. })
+        ));
+    }
+}

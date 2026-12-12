@@ -194,7 +194,7 @@ impl Engine<'_> {
     /// This is a typing guard, not a conversion or declaration-publication API.
     pub(super) fn check_typed_pair(
         &mut self,
-        mut type_: Expr,
+        type_: Expr,
         sort: Level,
         left: Expr,
         right: Expr,
@@ -213,61 +213,75 @@ impl Engine<'_> {
             ),
             BinderInfo::Default,
         );
-        let mut value = Expr::app(Expr::app(Expr::app(guard, type_.clone()), left), right);
-        // Close the exact context, retaining lets as lets. Replacing a local's
-        // declared type by the type of that type would change the judgment.
-        let mut seen = HashSet::new();
-        for local in locals.decls().iter().rev() {
-            self.meter.node()?;
-            if !seen.insert(local.id.clone()) {
-                return Ok(false);
-            }
-            self.scan(&type_)?;
-            self.scan(&value)?;
-            type_ = type_
-                .abstract_fvar(&local.id, 0)
-                .map_err(|_| UnificationError::ExpressionScope)?;
-            value = value
-                .abstract_fvar(&local.id, 0)
-                .map_err(|_| UnificationError::ExpressionScope)?;
-            let domain = self.instantiate(&local.type_)?;
-            if let Some(local_value) = &local.value {
-                let local_value = self.instantiate(local_value)?;
-                type_ = Expr::let_e(
-                    local.user_name.clone(),
-                    domain.clone(),
-                    local_value.clone(),
-                    type_,
-                    false,
-                );
-                value = Expr::let_e(local.user_name.clone(), domain, local_value, value, false);
-            } else {
-                type_ = Expr::forall_e(
-                    local.user_name.clone(),
-                    domain.clone(),
-                    type_,
-                    local.binder_info,
-                );
-                value = Expr::lam(local.user_name.clone(), domain, value, local.binder_info);
-            }
-        }
+        let value = Expr::app(Expr::app(Expr::app(guard, type_.clone()), left), right);
         if [&type_, &value]
             .iter()
             .any(|term| term.has_expr_mvar() || term.has_level_mvar() || term.has_loose_bvars())
         {
             return Ok(false);
         }
-        let type_facts = self.scan(&type_)?;
-        let value_facts = self.scan(&value)?;
-        if !type_facts.fvars.is_empty() || !value_facts.fvars.is_empty() {
-            return Ok(false);
-        }
-        let mut parameters = type_facts.params;
-        for parameter in value_facts.params {
+        // Close the exact context, retaining lets as lets. Replacing a local's
+        // declared type by the type of that type would change the judgment.
+        // Build the instantiated telescope once and close in linear time via
+        // `residual::closure::close` rather than rescanning and re-abstracting
+        // every inner binding per local.
+        let mut seen = HashSet::new();
+        let mut telescope = LocalContext::new();
+        let mut parameters = Vec::new();
+        let mut seen_params = HashSet::new();
+        let mut record_params =
+            |found: Vec<Name>, meter: &mut Meter<'_>| -> Result<(), UnificationError> {
+                for parameter in found {
+                    meter.node()?;
+                    if seen_params.insert(parameter.clone()) {
+                        parameters.push(parameter);
+                    }
+                }
+                Ok(())
+            };
+        for local in locals.decls() {
             self.meter.node()?;
-            if !parameters.contains(&parameter) {
-                parameters.push(parameter);
+            if !seen.insert(local.id.clone()) {
+                return Ok(false);
             }
+            let domain = self.instantiate(&local.type_)?;
+            if domain.has_expr_mvar() || domain.has_level_mvar() || domain.has_loose_bvars() {
+                return Ok(false);
+            }
+            let domain_facts = self.scan(&domain)?;
+            record_params(domain_facts.params, &mut self.meter)?;
+            if let Some(local_value) = &local.value {
+                let local_value = self.instantiate(local_value)?;
+                if local_value.has_expr_mvar()
+                    || local_value.has_level_mvar()
+                    || local_value.has_loose_bvars()
+                {
+                    return Ok(false);
+                }
+                let value_facts = self.scan(&local_value)?;
+                record_params(value_facts.params, &mut self.meter)?;
+                telescope.add_let(
+                    local.id.clone(),
+                    local.user_name.clone(),
+                    domain,
+                    local_value,
+                );
+            } else {
+                telescope.add_param(
+                    local.id.clone(),
+                    local.user_name.clone(),
+                    domain,
+                    local.binder_info,
+                );
+            }
+        }
+        let type_facts = self.scan(&type_)?;
+        record_params(type_facts.params, &mut self.meter)?;
+        let value_facts = self.scan(&value)?;
+        record_params(value_facts.params, &mut self.meter)?;
+        let (value, type_) = residual::closure::close(value, type_, &telescope, &mut self.meter)?;
+        if type_.has_fvar() || value.has_fvar() {
+            return Ok(false);
         }
         let mut ordinal = 0_u64;
         let name = loop {

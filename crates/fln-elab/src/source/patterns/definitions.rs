@@ -93,6 +93,66 @@ struct Symbol {
     used: bool,
 }
 
+fn dot_ident_matches_any_tag(head: &Syntax, tags: &BTreeSet<Name>) -> bool {
+    let Syntax::Node { kind, args, .. } = head else {
+        return false;
+    };
+    if kind != &parser_kind(&["Term", "dotIdent"]) {
+        return false;
+    }
+    let [
+        Syntax::Atom { val: dot, .. },
+        Syntax::Ident { val: leaf, .. },
+    ] = args.as_slice()
+    else {
+        return false;
+    };
+    dot == "."
+        && tags
+            .iter()
+            .any(|tag| match (tag.leaf_view(), leaf.leaf_view()) {
+                (fln_core::name::LeafView::Str(a), fln_core::name::LeafView::Str(b)) => a == b,
+                _ => false,
+            })
+}
+
+fn column_has_candidate_dot_tag(alts: &[Syntax], column: usize, tags: &BTreeSet<Name>) -> bool {
+    let mut pending = Vec::new();
+    for alt in alts {
+        if alt.kind() == Some(&parser_kind(&["Term", "matchAlt"]))
+            && let Syntax::Node { args, .. } = alt
+            && let Some(row_group) = args.get(1)
+            && let Ok([group]) = expect_null_args(row_group, "one pattern row")
+            && let Ok(cols) = sequence(group)
+            && let Some(col) = cols.get(column)
+        {
+            pending.push(*col);
+        }
+    }
+    while let Some(node) = pending.pop() {
+        if dot_ident_matches_any_tag(node, tags) {
+            return true;
+        }
+        if let Syntax::Node { kind, args, .. } = node {
+            if kind == &parser_kind(&["Term", "app"])
+                && let [head, rest] = args.as_slice()
+            {
+                pending.push(head);
+                if let Ok(items) = expect_null_args(rest, "args") {
+                    pending.extend(items);
+                }
+            } else {
+                for (i, arg) in args.iter().enumerate() {
+                    if child_is_pattern(kind, i) {
+                        pending.push(arg);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 impl Context {
     pub(in crate::source) fn pattern_definition(
         &mut self,
@@ -143,8 +203,10 @@ impl Context {
         let mut trial = self.clone();
         let reduced = trial.whnf_with_transparency(type_, UnificationTransparency::Default, false);
         self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
-        let Ok(reduced) = reduced else {
-            return Ok(None);
+        let reduced = match reduced {
+            Ok(reduced) => reduced,
+            Err(problem) if !tactics::backtrack::recoverable(&problem) => return Err(problem),
+            Err(_) => return Ok(None),
         };
         let (head, _) = operators::spine(&reduced);
         let ExprNode::Const { name, .. } = head.node() else {
@@ -161,8 +223,31 @@ impl Context {
         &mut self,
         discriminants: &[&Syntax],
     ) -> Result<Vec<Option<Name>>, NatDefinitionElabError> {
+        self.pattern_column_families_opt(discriminants, None, false)
+    }
+
+    pub(in crate::source) fn pattern_column_families_for_elab(
+        &mut self,
+        discriminants: &[&Syntax],
+        alts: &[Syntax],
+    ) -> Result<Vec<Option<Name>>, NatDefinitionElabError> {
+        self.pattern_column_families_opt(discriminants, Some(alts), true)
+    }
+
+    fn pattern_column_families_opt(
+        &mut self,
+        discriminants: &[&Syntax],
+        alts: Option<&[Syntax]>,
+        allow_speculative: bool,
+    ) -> Result<Vec<Option<Name>>, NatDefinitionElabError> {
         let mut families = Vec::with_capacity(discriminants.len());
-        for discriminant in discriminants {
+        let tags = if allow_speculative {
+            crate::match_pattern::read(&self.txn.env)
+                .map_err(scope::executable::match_pattern_error)?
+        } else {
+            BTreeSet::new()
+        };
+        for (col_idx, discriminant) in discriminants.iter().enumerate() {
             self.tick()?;
             let parts = expect_node(
                 discriminant,
@@ -181,6 +266,17 @@ impl Context {
                 } if preresolved.is_empty() => {
                     if let Some(local) = self.txn.lctx.find_by_user_name(val) {
                         Some(local.type_.clone())
+                    } else if let Some(recursion) = self
+                        .recursion
+                        .iter()
+                        .chain(self.enclosing_recursions.iter().rev())
+                        .find(|r| {
+                            &r.name == val
+                                || (val.parent().is_anonymous()
+                                    && r.name.leaf_view() == val.leaf_view())
+                        })
+                    {
+                        Some(recursion.reference.type_.clone())
                     } else if let Ok(Some(resolved)) = self.resolve_source_name(val) {
                         self.txn
                             .env
@@ -192,36 +288,132 @@ impl Context {
                 }
                 _ => None,
             };
-            let Some(mut ty) = head_type else {
-                families.push(None);
-                continue;
-            };
-            if !arguments.is_empty() {
-                let mut remaining = arguments.len();
-                while remaining > 0 {
-                    self.tick()?;
-                    let mut trial = self.clone();
-                    let reduced =
-                        trial.whnf_with_transparency(&ty, UnificationTransparency::Default, false);
-                    self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
-                    let Ok(reduced) = reduced else {
-                        break;
-                    };
-                    let ExprNode::ForallE {
-                        binder_info, body, ..
-                    } = reduced.node()
-                    else {
-                        break;
-                    };
-                    if explicit || *binder_info == BinderInfo::Default {
-                        remaining -= 1;
+            let mut family = if let Some(mut ty) = head_type {
+                if !arguments.is_empty() {
+                    let mut remaining = arguments.len();
+                    while remaining > 0 {
+                        self.tick()?;
+                        let mut trial = self.clone();
+                        let reduced = trial.whnf_with_transparency(
+                            &ty,
+                            UnificationTransparency::Default,
+                            false,
+                        );
+                        self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+                        let reduced = match reduced {
+                            Ok(reduced) => reduced,
+                            Err(problem) if !tactics::backtrack::recoverable(&problem) => {
+                                return Err(problem);
+                            }
+                            Err(_) => break,
+                        };
+                        let ExprNode::ForallE {
+                            binder_info, body, ..
+                        } = reduced.node()
+                        else {
+                            break;
+                        };
+                        if explicit || *binder_info == BinderInfo::Default {
+                            remaining -= 1;
+                        }
+                        ty = body.clone();
                     }
-                    ty = body.clone();
+                }
+                self.inductive_family_of_type(&ty)?
+            } else {
+                None
+            };
+            if family.is_none()
+                && allow_speculative
+                && !tags.is_empty()
+                && alts.is_some_and(|alts| column_has_candidate_dot_tag(alts, col_idx, &tags))
+            {
+                let mut trial = self.clone();
+                let inferred = trial.term(&parts[1], None);
+                self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+                match inferred {
+                    Ok(typed) => family = self.inductive_family_of_type(&typed.type_)?,
+                    Err(problem) if !tactics::backtrack::recoverable(&problem) => {
+                        return Err(problem);
+                    }
+                    Err(_) => {}
                 }
             }
-            families.push(self.inductive_family_of_type(&ty)?);
+            families.push(family);
         }
         Ok(families)
+    }
+
+    /// Returns `true` when `syntax` is a `Term.match` whose patterns contain a
+    /// dotted pattern (`.c`) matching the leaf of some `@[match_pattern]` tag
+    /// in a position whose expected inductive family is not yet known (e.g., a
+    /// discriminant bound by an enclosing `let`, `fun`, or outer `match`).
+    pub(in crate::source) fn has_unresolved_dot_definition_pattern(
+        &mut self,
+        syntax: &Syntax,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if syntax.kind() != Some(&parser_kind(&["Term", "match"])) {
+            return Ok(false);
+        }
+        let tags = crate::match_pattern::read(&self.txn.env)
+            .map_err(scope::executable::match_pattern_error)?;
+        if tags.is_empty() {
+            return Ok(false);
+        }
+        let parts = expect_node(
+            syntax,
+            &parser_kind(&["Term", "match"]),
+            6,
+            "pattern matrix",
+        )?;
+        let discriminants = sequence(&parts[3])?;
+        let column_families = self.pattern_column_families(&discriminants)?;
+        let alts = expect_node(
+            &parts[5],
+            &parser_kind(&["Term", "matchAlts"]),
+            1,
+            "alternatives",
+        )?;
+        let alts = expect_null_args(&alts[0], "alternatives")?;
+        let mut pending: Vec<(&Syntax, Option<Name>)> = Vec::new();
+        for alt in alts {
+            if alt.kind() == Some(&parser_kind(&["Term", "matchAlt"]))
+                && let Syntax::Node { args, .. } = alt
+                && let Some(row_group) = args.get(1)
+                && let Ok([group]) = expect_null_args(row_group, "one pattern row")
+                && let Ok(cols) = sequence(group)
+            {
+                for (i, col) in cols.into_iter().enumerate() {
+                    pending.push((col, column_families.get(i).and_then(Clone::clone)));
+                }
+            }
+        }
+        while let Some((node, family)) = pending.pop() {
+            self.tick()?;
+            let (head, arguments, _) = application_parts(node)?;
+            if family.is_none() && dot_ident_matches_any_tag(head, &tags) {
+                return Ok(true);
+            }
+            if !arguments.is_empty() {
+                let field_families = self.pattern_ctor_field_families(head, family.as_ref())?;
+                for (i, arg) in arguments.into_iter().enumerate() {
+                    pending.push((arg, field_families.get(i).and_then(Clone::clone)));
+                }
+                continue;
+            }
+            if let Syntax::Node { kind, args, .. } = node {
+                let propagate = kind == &parser_kind(&["Term", "paren"])
+                    || kind == &parser_kind(&["Term", "typeAscription"])
+                    || kind == &parser_kind(&["Term", "namedPattern"]);
+                pending.extend(
+                    args.iter()
+                        .enumerate()
+                        .filter(|&(i, _)| child_is_pattern(kind, i))
+                        .map(|(_, arg)| (arg, propagate.then(|| family.clone()).flatten())),
+                );
+            }
+        }
+        Ok(false)
     }
 
     /// Resolve a dotted pattern head (`.c`) against `family` when `family.c` is

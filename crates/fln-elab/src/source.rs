@@ -3807,6 +3807,17 @@ impl Context {
                                         continue;
                                     }
                                     if kind == &parser_kind(&["Term", "match"])
+                                        && self.complex_pattern_match_for_elab(syntax)?
+                                    {
+                                        let compiled =
+                                            self.compile_deferred_pattern_matrix(syntax)?;
+                                        let term = self.term_prepared_with_field(
+                                            &compiled, expected, None, finish,
+                                        )?;
+                                        values.push(term);
+                                        continue;
+                                    }
+                                    if kind == &parser_kind(&["Term", "match"])
                                         || kind == &parser_kind(&["Term", "matchMatrix"])
                                         || kind == &parser_kind(&["Term", "ifThenElse"])
                                         || kind == &Name::from_components(["termIfThenElse"])

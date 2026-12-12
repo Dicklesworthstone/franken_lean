@@ -619,6 +619,21 @@ fn pattern_function(syntax: &Syntax) -> bool {
 
 impl Context {
     fn complex_pattern_match(&mut self, syntax: &Syntax) -> Result<bool, NatDefinitionElabError> {
+        self.complex_pattern_match_opt(syntax, false)
+    }
+
+    pub(super) fn complex_pattern_match_for_elab(
+        &mut self,
+        syntax: &Syntax,
+    ) -> Result<bool, NatDefinitionElabError> {
+        self.complex_pattern_match_opt(syntax, true)
+    }
+
+    fn complex_pattern_match_opt(
+        &mut self,
+        syntax: &Syntax,
+        allow_speculative: bool,
+    ) -> Result<bool, NatDefinitionElabError> {
         if complex(syntax, &self.txn.env) {
             return Ok(true);
         }
@@ -641,8 +656,35 @@ impl Context {
         // Only an actual scoped tag overrides the ordinary flat constructor
         // lane. Relative constructors retain their existing indexed behavior.
         let discriminants = sequence(&parts[3])?;
-        let column_families = self.pattern_column_families(&discriminants)?;
+        let column_families = if allow_speculative {
+            self.pattern_column_families_for_elab(&discriminants, alts)?
+        } else {
+            self.pattern_column_families(&discriminants)?
+        };
         self.has_definition_patterns_with_families(alts, &column_families)
+    }
+
+    /// Compile a `Term.match` deferred past `rewrite_syntax` (once enclosing
+    /// `let`/`fun`/`match` locals are in `self.txn.lctx`) and wrap its
+    /// required-row scope identically to `rewrite_syntax`.
+    pub(super) fn compile_deferred_pattern_matrix(
+        &mut self,
+        syntax: &Syntax,
+    ) -> Result<Syntax, NatDefinitionElabError> {
+        let mut required = Vec::new();
+        let compiled =
+            self.compile_pattern_matrix_inner(syntax, &mut required, None, None, true)?;
+        Ok(if required.is_empty() {
+            compiled
+        } else {
+            Syntax::node(
+                parser_kind(&["Term", "matrixScope"]),
+                vec![
+                    null(required.into_iter().map(identifier).collect()),
+                    compiled,
+                ],
+            )
+        })
     }
 
     /// The pin's `expandLetEqnsDecl` (`Lean/Elab/Binders.lean:885-889`): the declaration
@@ -1120,6 +1162,17 @@ impl Context {
         recursive_column: Option<usize>,
         original: Option<&Syntax>,
     ) -> Result<Syntax, NatDefinitionElabError> {
+        self.compile_pattern_matrix_inner(syntax, required, recursive_column, original, false)
+    }
+
+    fn compile_pattern_matrix_inner(
+        &mut self,
+        syntax: &Syntax,
+        required: &mut Vec<Name>,
+        recursive_column: Option<usize>,
+        original: Option<&Syntax>,
+        allow_speculative: bool,
+    ) -> Result<Syntax, NatDefinitionElabError> {
         let recursive_root = recursive_column.is_some();
         let parts = expect_node(
             syntax,
@@ -1183,7 +1236,11 @@ impl Context {
             finite_patterns |= finite.is_some();
             finite_rows.push(finite);
         }
-        let column_families = self.pattern_column_families(&discriminants)?;
+        let column_families = if allow_speculative {
+            self.pattern_column_families_for_elab(&discriminants, alts)?
+        } else {
+            self.pattern_column_families(&discriminants)?
+        };
         let mut definition_rows = Vec::with_capacity(expanded_patterns.len());
         for (expanded, finite) in expanded_patterns.iter().zip(&finite_rows) {
             definition_rows.push(self.expand_definition_pattern_row(
@@ -2086,7 +2143,10 @@ impl Context {
                         self.local_recursive_matrices(node)?
                     } else if pattern_function(&node) {
                         self.compile_pattern_function(node)?
-                    } else if self.complex_pattern_match(&node)? {
+                    } else if self.complex_pattern_match(&node)?
+                        && (std::ptr::eq(original, root)
+                            || !self.has_unresolved_dot_definition_pattern(&node)?)
+                    {
                         let column = if std::ptr::eq(original, root) {
                             self.recursion.as_mut().filter(|r| r.pending).map(|r| {
                                 r.matrix = true;

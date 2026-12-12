@@ -58,8 +58,15 @@
 - **Breaking Changes**: None (only `[profile.test.package.{argon2,blake2}]` added in upstream `Cargo.toml`; 0 dependency / `Cargo.lock` changes)
 - **Tests**: `cargo clippy -p fln-mcp -p fln-server --all-targets --offline --locked -- -D warnings` — PASS; `cargo test -p fln-mcp -p fln-server --offline --locked` — PASS (all unit & integration tests); `cargo check -p fastmcp-core -p fastmcp-protocol -p fastmcp-transport -p fastmcp-server` — PASS.
 
-### Pending / Blocked
-1. **Git commit of the above 14 files**: Held until the concurrent peer agent finishes resolving `.git/MERGE_HEAD` (`Merge remote-tracking branch 'origin/main'`), after which we will re-verify `structure-guard --root .`, `cargo test -p structure-guard`, and `cargo clippy --workspace --all-targets -- -D warnings` before committing.
-2. **Lean `v4.32.0` → `v4.36.0` (`611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, tree `0110413ada2cdec045b398b219cf2916dbcb8831`) and Mathlib4 `v4.32.0` → `v4.36.0` (`fc4f59e577feb1a4956671bc04ac18aaaf8cd842`)**:
-   - Already pre-verified live: `~/.elan/toolchains/leanprover--lean4---v4.36.0` is installed and `fln check-olean --olean-epoch v4.36.0 Init/Prelude.olean` exits 0 (2,352 declarations checked).
-   - Blocked pending explicit written RULE 1 permission to remove **304 upstream-deleted files** in `vendor/lean4-src` (including `src/kernel/equiv_manager.{cpp,h}` and `src/kernel/expr_cache.{cpp,h}`), plus coordination with the concurrent peer merge on `main`.
+### Completed Landings (2026-12-11)
+
+1. **Rust Nightly & FrankenSuite / Web Dependencies (`7e73ae645`, `00a7614b5`, `b52af9c46`, plus `asupersync` `48af8f9ca`)**:
+   - Rust toolchain pinned to `nightly-2026-12-11` (`rust-toolchain.toml`, `SUITE.lock`), 41 vendored crates updated in `vendor/cargo` (`0` yanked/CVEs), `web/` deps updated (`typescript` 7.0.2, `@playwright/test`), and FrankenSuite pins synchronized.
+2. **Lean `v4.32.0` → `v4.36.0` (`611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, tree `0110413ada2cdec045b398b219cf2916dbcb8831`) and Mathlib4 `v4.32.0` → `v4.36.0` (`fc4f59e577feb1a4956671bc04ac18aaaf8cd842`) (`2f3c4dd39`, `d8a12db5a`)**:
+   - Authorized `rsync -a --delete --exclude='.git'` of `vendor/lean4-src/` (2026-12-11T18:37:56-05:00; removed 304 upstream-deleted files / 22 empty subdirs inside `vendor/lean4-src/` only, under explicit written RULE 1 user confirmation).
+   - Regenerated and verified all 12 mechanically extracted contracts/censuses (`ABI`, `KERNEL`, `OLEAN`, `IR`, `INITIALIZER`, `SOURCE_EXTENSION`, `EXTERN_ROWS`, `CLI_LAKE`, `LSP_WIRE`, `PUBLIC_SURFACE`, `ATTRIBUTE_STATE`, `G3_FILE_LADDER`, `PIN_TARGET_INVENTORY`, `CONTRACT_HANDOFF`) plus `tribunal/epochs/v4.36.0`.
+   - Adapted Marrow ABI exports (`lean_alloc_small_object_core`, `mi_malloc`, `lean_string_push_cold`, `_Atomic(uint8_t)`), `.olean` exported-axiom safety law (`defn.safety != .safe`), parser (`Lean.Doc.Parser.*`), runtime (`Decidable.intro` + `@[csimp]` `Bool.Internal.*`), `unusedVariables` / `unusedSimpArgs` / `conv` diagnostic formats, and full byte-identical rebuild of all 7,767 `v4.36.0` stdlib `.olean*` parts.
+3. **Lean `v4.36.0` `Decidable` Dotted `@[match_pattern]` & Linear Proof-Irrelevance Closure (`crates/fln-elab`)**:
+   - Wired `proof_irrelevance::check_typed_pair` to `residual::closure::close`, eliminating `O(L^2 * |term|)` rescanning/re-abstraction across deep let telescopes (which caused `UnificationError::HeartbeatLimit` on `tests/elab/1237.lean` under `v4.36.0`'s 1-constructor `class Decidable`).
+   - Deferred compiling non-root `Term.match` nodes with unresolved dotted `@[match_pattern]` heads until elaboration time (`source.rs`) when enclosing `let`/`fun`/`match` locals are in `self.txn.lctx`, with speculative family fallback for complex expression discriminants.
+   - Verified: `fln-elab --test native_proof_irrelevance` (30/30), `fln-elab --test source_match_equations` (11/11), `clippy -p fln-elab --all-targets -- -D warnings` (0 warnings), `structure-guard --root .` (`PASS — 0 finding(s)`, `fln-kernel` 11,946/12,000 SLOC), and `fln-cli --test source_sorry_warnings` (PASS byte-for-byte against live Lean `v4.36.0`, including `elab_1237`).

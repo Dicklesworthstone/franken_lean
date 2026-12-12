@@ -8,7 +8,7 @@
 //! depend on earlier locals. Scope compatibility includes the residual's entire
 //! declared context, not just the free variables visible in its type.
 
-mod closure;
+pub(super) mod closure;
 
 use super::{Engine, UnificationDeferred, UnificationError, ValidationTarget};
 use crate::lctx::LocalContext;

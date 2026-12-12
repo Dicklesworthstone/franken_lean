@@ -663,3 +663,38 @@ fn final_barrier_cancellation_rolls_back_inferred_proof_indices() {
     ));
     unchanged(&cancelled, &initial);
 }
+
+#[test]
+fn proof_irrelevance_closes_deep_let_telescope_linearly() {
+    let mut tx = txn();
+    let step = local(&mut tx, "step", pi(nat(), nat()));
+    let mut prev = local(&mut tx, "base", nat());
+    for i in 0..36_u32 {
+        let id = FVarId(Name::num(name("let_chain"), u64::from(i)));
+        let val = Expr::app(step.clone(), prev);
+        tx.lctx
+            .add_let(id.clone(), Name::num(name("l"), u64::from(i)), nat(), val);
+        prev = Expr::fvar(id);
+    }
+    let p = local(&mut tx, "P", prop());
+    let h = local(&mut tx, "h", p.clone());
+    let k = local(&mut tx, "k", p);
+    let before = tx.clone();
+    let report = tx.unify(&h, &k, budget()).unwrap();
+    assert_eq!(report.kernel_checks, 1);
+    assert!(
+        report.unifier_steps < 15_000,
+        "deep let telescope proof irrelevance should close linearly, took {} steps",
+        report.unifier_steps
+    );
+    unchanged(&tx, &before);
+
+    // Negative control: a duplicate local identity in the context must still be refused.
+    let dup = FVarId(Name::num(name("let_chain"), 0));
+    tx.lctx
+        .add_param(dup, name("dup"), nat(), BinderInfo::Default);
+    assert!(matches!(
+        tx.unify(&h, &k, budget()),
+        Err(UnificationError::Deferred(_))
+    ));
+}

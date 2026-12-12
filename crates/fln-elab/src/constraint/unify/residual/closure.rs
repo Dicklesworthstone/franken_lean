@@ -10,7 +10,7 @@ use crate::lctx::LocalContext;
 use fln_core::expr::{Expr, ExprNode, FVarId};
 use std::collections::HashMap;
 
-pub(super) fn close(
+pub(in super::super) fn close(
     value: Expr,
     type_: Expr,
     telescope: &LocalContext,
