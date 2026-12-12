@@ -454,10 +454,8 @@ impl Context {
                             BinderInfo::Default,
                         );
                         placed_fields.insert(field.id.clone());
-                        deferred_vars.push(renamed);
-                        continue;
                     }
-                    eliminate::add_local(&mut branch_lctx, &renamed);
+                    deferred_vars.push(renamed);
                     continue;
                 }
                 eliminate::add_local(&mut branch_lctx, local);

@@ -2228,7 +2228,9 @@ impl<'a> Printer<'a> {
             && args.len() >= row.arity()
         {
             let (name, levels) = (name.clone(), levels.clone());
-            return self.matcher_application(&name, &levels, &args, &row, outer);
+            if let Ok(doc) = self.matcher_application(&name, &levels, &args, &row, outer) {
+                return Ok(doc);
+            }
         }
         if let ExprNode::Const { name, levels } = head.node() {
             let text = name.to_display_string();

@@ -238,6 +238,8 @@ pub struct SourceMetadataReport {
     pub deprecations: usize,
     /// Number of definition-time equation option maps supplied by this module.
     pub equation_options: usize,
+    /// Number of matcher structure rows (`Lean.Meta.Match.Extension.extension`) supplied by this module.
+    pub matcher_infos: usize,
     /// Unsupported scope, phase or proof forms; also named in `uninterpreted`.
     pub deferred_simps: usize,
     /// Validated named method-specification entries, retaining dormant scopes.
@@ -1244,6 +1246,7 @@ fn prepare_source_metadata_view<'artifact>(
             metadata::tagged_return_extension_name(),
             metadata::meta_extension_name(),
             Name::from_components(metadata::EQUATION_OPTIONS_EXTENSION.split('.')),
+            Name::from_components(metadata::MATCHER_INFO_EXTENSION.split('.')),
         ])
         .collect();
     let mut blocks: Vec<_> = selected
@@ -1346,6 +1349,7 @@ fn prepare_source_metadata_view<'artifact>(
             coercions: 0,
             deprecations: 0,
             equation_options: 0,
+            matcher_infos: 0,
             uninterpreted: Vec::new(),
         };
         let mut seen = BTreeSet::new();
@@ -1439,6 +1443,7 @@ fn prepare_source_metadata_view<'artifact>(
                     34 => report.tagged_returns = entries.len(),
                     35 => report.meta = entries.len(),
                     36 => report.equation_options = entries.len(),
+                    37 => report.matcher_infos = entries.len(),
                     _ => {
                         return Err(SourceOleanImportError::Internal(
                             "unknown selected metadata kind",
@@ -1678,6 +1683,7 @@ impl Engine {
         let mut coercions = decoded.coercions.into_iter();
         let mut deprecations = decoded.deprecations.into_iter();
         let mut equation_options = decoded.equation_options.into_iter();
+        let mut matcher_infos = decoded.matcher_infos.into_iter();
         let mut reducibility_scopes = reducibility::Scopes::new(
             &checked,
             &decoded.reducibility_extra,
@@ -2057,6 +2063,59 @@ impl Engine {
                             reason: "invalid saved equation options",
                         },
                     })?;
+            }
+            if report.matcher_infos != 0 {
+                let rows: Vec<_> = matcher_infos.by_ref().take(report.matcher_infos).collect();
+                if rows.len() != report.matcher_infos {
+                    return Err(SourceOleanImportError::Internal(
+                        "missing matcher info rows",
+                    ));
+                }
+                let mut owners = AttributeOwners::new(
+                    &checked.modules[index].decoded.constants,
+                    rows.len(),
+                    limits.check.max_declarations,
+                    limits.metadata.max_entries,
+                )?;
+                let mut imported_rows = Vec::new();
+                for row in rows {
+                    cancelled!("source-olean/matcher-info-owner");
+                    owners.validate(activation.environment(), &report.module, &row.matcher)?;
+                    let is_safe_defn = matches!(
+                        activation.environment().find(&row.matcher),
+                        Some(fln_env::constants::ConstantInfo::Defn(defn))
+                            if defn.safety == fln_env::constants::DefinitionSafety::Safe
+                    );
+                    let plain_alts = !row.alt_infos.is_empty()
+                        && row.num_discrs > 0
+                        && row.discr_h_names.iter().all(Option::is_none)
+                        && row.alt_infos.iter().all(|alt| {
+                            alt.num_overlaps == 0 && (alt.num_fields == 0) == alt.has_unit_thunk
+                        });
+                    if is_safe_defn && plain_alts {
+                        imported_rows.push(fln_elab::source::matcher::journal::ImportedRow {
+                            matcher: row.matcher,
+                            num_params: row.num_params as usize,
+                            num_discrs: row.num_discrs as usize,
+                            alt_fields: row
+                                .alt_infos
+                                .into_iter()
+                                .map(|alt| alt.num_fields as usize)
+                                .collect(),
+                            u_elim_pos: row.u_elim_pos.map(|pos| pos as usize),
+                        });
+                    }
+                }
+                if !imported_rows.is_empty() {
+                    activation =
+                        activation
+                            .register_matcher_infos(&imported_rows)
+                            .map_err(|_| SourceOleanImportError::Metadata {
+                                module: report.module.clone(),
+                                declaration: report.module.clone(),
+                                reason: "invalid imported matcher info metadata",
+                            })?;
+                }
             }
             if report.deprecations != 0 {
                 cancelled!("source-olean/deprecations");
@@ -2770,6 +2829,7 @@ impl Engine {
             || coercions.next().is_some()
             || deprecations.next().is_some()
             || equation_options.next().is_some()
+            || matcher_infos.next().is_some()
             || reducibility.next().is_some()
             || reducibility_extra.next().is_some()
             || externs.next().is_some()
@@ -3136,6 +3196,10 @@ trait Registrar: Sized {
         self,
         rows: &[(Name, fln_core::options::EquationOptions)],
     ) -> std::result::Result<Self, fln_elab::source::scope::simp::SimpSetError>;
+    fn register_matcher_infos(
+        self,
+        rows: &[fln_elab::source::matcher::journal::ImportedRow],
+    ) -> std::result::Result<Self, fln_elab::NatDefinitionElabError>;
     fn register_deprecations(
         self,
         entries: &[fln_elab::deprecations::Deprecation],
@@ -3297,6 +3361,12 @@ impl Registrar for instances::imported::ImportActivation {
         rows: &[(Name, fln_core::options::EquationOptions)],
     ) -> std::result::Result<Self, fln_elab::source::scope::simp::SimpSetError> {
         self.register_equation_options(rows)
+    }
+    fn register_matcher_infos(
+        self,
+        rows: &[fln_elab::source::matcher::journal::ImportedRow],
+    ) -> std::result::Result<Self, fln_elab::NatDefinitionElabError> {
+        self.register_matcher_infos(rows)
     }
     fn register_deprecations(
         self,
@@ -5491,6 +5561,12 @@ pub(super) mod tests {
         ) -> std::result::Result<Self, fln_elab::source::scope::simp::SimpSetError> {
             fln_elab::source::scope::simp::equations::register_options(&self.0, rows)
                 .map(Sequential)
+        }
+        fn register_matcher_infos(
+            self,
+            rows: &[fln_elab::source::matcher::journal::ImportedRow],
+        ) -> std::result::Result<Self, fln_elab::NatDefinitionElabError> {
+            fln_elab::source::matcher::journal::push_imported_batch(&self.0, rows).map(Sequential)
         }
         fn register_deprecations(
             self,

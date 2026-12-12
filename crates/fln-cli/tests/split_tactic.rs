@@ -1747,3 +1747,122 @@ theorem native_tri_branches (n : Nat) : tri n = 0 ∨ tri n = 1 ∨ tri n + 2 = 
         assert_eq!(base.logical_root(&options), root);
     }
 }
+
+/// Imported `.olean` `Lean.Meta.Match.Extension.extension` matchers (`Option.getD`, `Option.map`,
+/// `Option.isSome`, `Option.bind`, `List.head?`, `List.isEmpty`) split through the same checked
+/// path as source-declared matchers.
+const IMPORTED_MATCHER_TRACES: &str = r#"prelude
+import Init.SimpLemmas
+set_option linter.unusedVariables false
+
+example (o : Option Nat) (d : Nat) : Option.getD o d = d := by
+  unfold Option.getD
+  split
+  trace_state
+  all_goals sorry
+"#;
+
+const IMPORTED_MATCHER_TRACES_EXPECTED: &str = r#"case h_1
+d : Nat
+opt✝ : Option Nat
+x✝ : Nat
+⊢ x✝ = d
+
+case h_2
+d : Nat
+opt✝ : Option Nat
+⊢ d = d
+ImportedMatchers.lean:5:0: warning: declaration uses `sorry`
+"#;
+
+const IMPORTED_MATCHER_PROOFS: &str = r#"prelude
+import Init.Data.Option.Basic
+import Init.Data.List.Basic
+set_option linter.unusedVariables false
+
+theorem option_getD_eq_some (o : Option Nat) (h : Option.getD o 0 = 5) : o = Option.some 5 := by
+  unfold Option.getD at h
+  split at h
+  next x => cases h; rfl
+  next => exact Nat.noConfusion h
+
+theorem option_getD_computed (f : Nat → Option Nat) (k : Nat) (h : Option.getD (f k) 0 = 7) :
+    f k = Option.some 7 := by
+  unfold Option.getD at h
+  split at h
+  next x heq => cases h; exact heq
+  next => exact Nat.noConfusion h
+
+theorem option_map_eq_some {α β : Type} (f : α → β) (o : Option α) (b : β)
+    (h : Option.map f o = Option.some b) : Exists (fun a => o = Option.some a ∧ f a = b) := by
+  unfold Option.map at h
+  split at h
+  next a =>
+    injection h with hfa
+    exact Exists.intro a (And.intro rfl hfa)
+  next => cases h
+
+theorem option_isSome_iff {α : Type} (o : Option α) (h : Option.isSome o = true) :
+    Exists (fun a => o = Option.some a) := by
+  unfold Option.isSome at h
+  split at h
+  next a => exact Exists.intro a rfl
+  next => exact Bool.noConfusion h
+
+theorem option_bind_eq_some {α β : Type} (o : Option α) (f : α → Option β) (b : β)
+    (h : Option.bind o f = Option.some b) : Exists (fun a => o = Option.some a ∧ f a = Option.some b) := by
+  unfold Option.bind at h
+  split at h
+  next => cases h
+  next a => exact Exists.intro a (And.intro rfl h)
+
+theorem list_head?_eq_some {α : Type} (xs : List α) (a : α) (h : List.head? xs = Option.some a) :
+    Exists (fun tl => xs = List.cons a tl) := by
+  unfold List.head? at h
+  split at h
+  next => cases h
+  next x tl =>
+    injection h with hxa
+    cases hxa
+    exact Exists.intro tl rfl
+
+theorem list_isEmpty_false {α : Type} (xs : List α) (h : List.isEmpty xs = false) :
+    Exists (fun a => Exists (fun tl => xs = List.cons a tl)) := by
+  unfold List.isEmpty at h
+  split at h
+  next => exact Bool.noConfusion h
+  next a tl => exact Exists.intro a (Exists.intro tl rfl)
+"#;
+
+#[test]
+fn split_imported_init_matchers_matches_the_pin() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace();
+    accepted(
+        &lib,
+        &root,
+        "ImportedMatchers.lean",
+        IMPORTED_MATCHER_TRACES,
+        IMPORTED_MATCHER_TRACES_EXPECTED,
+    );
+    accepted(
+        &lib,
+        &root,
+        "ImportedMatcherProofs.lean",
+        IMPORTED_MATCHER_PROOFS,
+        "",
+    );
+    let false_branch = "prelude\nimport Init.SimpLemmas\nexample (o : Option Nat) (d : Nat) : Option.getD o d = d := by\n  unfold Option.getD\n  split <;> rfl\n";
+    std::fs::write(root.join("ImportedFalseBranch.lean"), false_branch).unwrap();
+    if let Some((code, stdout)) = pinned(&lib, &root, "ImportedFalseBranch.lean") {
+        assert_eq!(code, 1, "ImportedFalseBranch.lean: the pin moved: {stdout}");
+    }
+    let (code, stdout, stderr) = ours(&lib, &root, "ImportedFalseBranch.lean");
+    assert_eq!(code, 1, "ImportedFalseBranch.lean: {stdout}{stderr}");
+    assert!(
+        !format!("{stdout}{stderr}").contains("split on a `match` expression is not implemented"),
+        "imported matcher must split and reject false branch: {stdout}{stderr}"
+    );
+}

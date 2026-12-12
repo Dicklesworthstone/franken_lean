@@ -17,10 +17,46 @@ use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
 };
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
 const MAGIC: &[u8] = b"FLNMTCH\x01";
-/// Rows the journal holds; each declared matcher adds one.
+const MAGIC_BATCH: &[u8] = b"FLNMTCH\x02";
+/// Rows the journal holds; each declared or imported matcher adds one.
 pub const MAX_ROWS: usize = 1 << 16;
 const MAX_ENTRY_BYTES: usize = 1 << 22;
+
+/// Sentinel key stored on imported `.olean` matcher rows so source-level per-module sharing
+/// (`source::matcher`, `Match.lean:1087`) never conflates an imported matcher with a local one.
+pub fn imported_key() -> Expr {
+    Expr::const_(Name::from_components(["_fln_imported_matcher"]), Vec::new())
+}
+
+/// One imported `.olean` matcher's structural parameters (`Lean.Meta.Match.Extension`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedRow {
+    pub matcher: Name,
+    pub num_params: usize,
+    pub num_discrs: usize,
+    pub alt_fields: Vec<usize>,
+    pub u_elim_pos: Option<usize>,
+}
+
+fn write_usize(value: usize, out: &mut Vec<u8>) -> Result<(), NatDefinitionElabError> {
+    let encoded = u32::try_from(value).map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
+    out.extend_from_slice(&encoded.to_le_bytes());
+    Ok(())
+}
+
+fn read_usize(bytes: &mut &[u8]) -> Result<usize, NatDefinitionElabError> {
+    if bytes.len() < 4 {
+        return Err(malformed());
+    }
+    let (head, rest) = bytes.split_at(4);
+    *bytes = rest;
+    Ok(u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize)
+}
 
 /// The journal's name.
 pub fn journal_name() -> Name {
@@ -130,6 +166,48 @@ pub fn push(environment: &Environment, row: &Row) -> Result<Environment, NatDefi
         .map_err(|_| malformed())
 }
 
+/// Append a batch of imported `.olean` matcher rows as one compact journal entry.
+pub fn push_imported_batch(
+    environment: &Environment,
+    rows: &[ImportedRow],
+) -> Result<Environment, NatDefinitionElabError> {
+    if rows.is_empty() {
+        return Ok(environment.clone());
+    }
+    let mut payload = MAGIC_BATCH.to_vec();
+    write_usize(rows.len(), &mut payload)?;
+    for row in rows {
+        write_name(&row.matcher, &mut payload);
+        write_usize(row.num_params, &mut payload)?;
+        write_usize(row.num_discrs, &mut payload)?;
+        write_usize(row.alt_fields.len(), &mut payload)?;
+        for &fields in &row.alt_fields {
+            write_usize(fields, &mut payload)?;
+        }
+        write_usize(
+            row.u_elim_pos.map_or(0, |pos| pos.saturating_add(1)),
+            &mut payload,
+        )?;
+        if payload.len() > MAX_ENTRY_BYTES {
+            return Err(failure(SourceInferenceError::ResourceLimit));
+        }
+    }
+    let descriptor = descriptor();
+    let environment = match environment.extension(&descriptor.name) {
+        None => environment
+            .register_extension(descriptor.clone())
+            .map_err(|_| malformed())?,
+        Some(state) if state.descriptor != descriptor => return Err(malformed()),
+        Some(state) if state.len() >= MAX_ROWS => {
+            return Err(failure(SourceInferenceError::ResourceLimit));
+        }
+        Some(_) => environment.clone(),
+    };
+    environment
+        .push_extension_entry(&descriptor.name, payload)
+        .map_err(|_| malformed())
+}
+
 /// Every row in journal order.
 pub fn read(environment: &Environment) -> Result<Vec<Row>, NatDefinitionElabError> {
     let descriptor = descriptor();
@@ -140,16 +218,59 @@ pub fn read(environment: &Environment) -> Result<Vec<Row>, NatDefinitionElabErro
         return Err(malformed());
     }
     let mut rows = Vec::new();
+    let sentinel = imported_key();
     for entry in state.entries() {
-        let mut bytes: &[u8] = entry.payload.strip_prefix(MAGIC).ok_or_else(malformed)?;
-        let matcher = read_name(&mut bytes)?;
-        let expr = read_expr(&mut bytes)?;
-        if !bytes.is_empty() {
+        if let Some(mut bytes) = entry.payload.strip_prefix(MAGIC) {
+            let matcher = read_name(&mut bytes)?;
+            let expr = read_expr(&mut bytes)?;
+            if !bytes.is_empty() {
+                return Err(malformed());
+            }
+            if rows.len() >= MAX_ROWS {
+                return Err(failure(SourceInferenceError::ResourceLimit));
+            }
+            rows.push(Row::from_expr(matcher, &expr).ok_or_else(malformed)?);
+        } else if let Some(mut bytes) = entry.payload.strip_prefix(MAGIC_BATCH) {
+            let count = read_usize(&mut bytes)?;
+            if rows.len().saturating_add(count) > MAX_ROWS {
+                return Err(failure(SourceInferenceError::ResourceLimit));
+            }
+            for _ in 0..count {
+                let matcher = read_name(&mut bytes)?;
+                let num_params = read_usize(&mut bytes)?;
+                let num_discrs = read_usize(&mut bytes)?;
+                let alt_count = read_usize(&mut bytes)?;
+                if alt_count > MAX_ROWS {
+                    return Err(malformed());
+                }
+                let mut alt_fields = Vec::with_capacity(alt_count);
+                for _ in 0..alt_count {
+                    alt_fields.push(read_usize(&mut bytes)?);
+                }
+                let u_elim_pos = read_usize(&mut bytes)?.checked_sub(1);
+                rows.push(Row {
+                    matcher,
+                    num_params,
+                    num_discrs,
+                    alt_fields,
+                    u_elim_pos,
+                    key: sentinel.clone(),
+                });
+            }
+            if !bytes.is_empty() {
+                return Err(malformed());
+            }
+        } else {
             return Err(malformed());
         }
-        rows.push(Row::from_expr(matcher, &expr).ok_or_else(malformed)?);
     }
     Ok(rows)
+}
+
+type IndexCache = Option<([u8; 32], Arc<HashMap<Name, Row>>)>;
+
+thread_local! {
+    static INDEX_CACHE: RefCell<IndexCache> = const { RefCell::new(None) };
 }
 
 /// Whether `name` has the shape of a matcher's name, `….match_<n>`: the cheap test before
@@ -161,7 +282,8 @@ pub fn matcher_shaped(name: &Name) -> bool {
     }))
 }
 
-/// `matcher`'s row, if this engine declared it.
+/// `matcher`'s row, whether declared in source or imported from `.olean` `MatcherInfo`.
+/// Uses a content-digest-keyed thread-local map so lookups stay O(1) across large imports.
 pub fn find(
     environment: &Environment,
     matcher: &Name,
@@ -169,9 +291,34 @@ pub fn find(
     if !matcher_shaped(matcher) {
         return Ok(None);
     }
-    Ok(read(environment)?
-        .into_iter()
-        .find(|row| &row.matcher == matcher))
+    let descriptor = descriptor();
+    let Some(state) = environment.extension(&descriptor.name) else {
+        return Ok(None);
+    };
+    if state.descriptor != descriptor || state.len() > MAX_ROWS {
+        return Err(malformed());
+    }
+    let digest = state.content_digest().0;
+    let cached = INDEX_CACHE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|(d, _)| *d == digest)
+            .map(|(_, map)| Arc::clone(map))
+    });
+    if let Some(map) = cached {
+        return Ok(map.get(matcher).cloned());
+    }
+    let rows = read(environment)?;
+    let mut map = HashMap::with_capacity(rows.len());
+    for row in rows {
+        map.entry(row.matcher.clone()).or_insert(row);
+    }
+    let result = map.get(matcher).cloned();
+    let map = Arc::new(map);
+    INDEX_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some((digest, map));
+    });
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -199,5 +346,49 @@ mod tests {
         assert_eq!(find(&environment, &row.matcher).unwrap(), Some(row));
         assert!(!matcher_shaped(&Name::from_components(["f", "match_"])));
         assert!(!matcher_shaped(&Name::from_components(["f", "eq_1"])));
+    }
+
+    #[test]
+    fn imported_batch_round_trips_and_refreshes_lookup_cache() {
+        let imported = vec![
+            ImportedRow {
+                matcher: Name::from_components(["Option", "getD", "match_1"]),
+                num_params: 1,
+                num_discrs: 1,
+                alt_fields: vec![1, 0],
+                u_elim_pos: Some(1),
+            },
+            ImportedRow {
+                matcher: Name::from_components(["List", "head?", "match_1"]),
+                num_params: 1,
+                num_discrs: 1,
+                alt_fields: vec![0, 2],
+                u_elim_pos: Some(1),
+            },
+        ];
+        let env = push_imported_batch(&Environment::new(), &imported).unwrap();
+        let found = find(&env, &imported[0].matcher).unwrap().unwrap();
+        assert_eq!(found.num_params, 1);
+        assert_eq!(found.alt_fields, vec![1, 0]);
+        assert_eq!(found.u_elim_pos, Some(1));
+        assert_eq!(found.key, imported_key());
+
+        let local = Row {
+            matcher: Name::from_components(["local", "match_1"]),
+            num_params: 0,
+            num_discrs: 1,
+            alt_fields: vec![0, 1],
+            u_elim_pos: Some(0),
+            key: Expr::sort(Level::zero()),
+        };
+        let env2 = push(&env, &local).unwrap();
+        assert_eq!(find(&env2, &local.matcher).unwrap(), Some(local));
+        assert_eq!(
+            find(&env2, &imported[1].matcher)
+                .unwrap()
+                .unwrap()
+                .alt_fields,
+            vec![0, 2]
+        );
     }
 }

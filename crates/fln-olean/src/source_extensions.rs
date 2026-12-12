@@ -29,8 +29,10 @@ pub use format::{
 };
 mod deprecations;
 mod equations;
+mod matchers;
 pub use deprecations::DeprecationEntry;
 pub use equations::EQUATION_OPTIONS_EXTENSION;
+pub use matchers::{MATCHER_INFO_EXTENSION, MatcherAltParamInfo, MatcherInfoEntry};
 mod externs;
 pub use externs::{ExternAttribute, ExternEntry};
 mod grind;
@@ -363,6 +365,8 @@ pub struct SourceExtensions {
     pub deprecations: Vec<DeprecationEntry>,
     /// Sparse, per-declaration options for lazy equation theorem generation.
     pub equation_options: Vec<(Name, fln_core::options::EquationOptions)>,
+    /// Matcher structure metadata (`Lean.Meta.Match.Extension.extension`), in journal order.
+    pub matcher_infos: Vec<MatcherInfoEntry>,
     /// Nonempty foreign extensions whose semantics this decoder does not serve.
     pub uninterpreted: Vec<Name>,
 }
@@ -938,6 +942,7 @@ fn decode_batch(
         tagged_return_extension_name(),
         original_const_kind_extension_name(),
         name(EQUATION_OPTIONS_EXTENSION),
+        name(MATCHER_INFO_EXTENSION),
     ];
     let mut seen = BTreeSet::new();
     let mut bytes_left = limits.max_bytes;
@@ -963,6 +968,7 @@ fn decode_batch(
     let mut previous_projection: Option<Name> = None;
     let mut inline = BTreeSet::new();
     let mut equation_declarations = BTreeSet::new();
+    let mut matcher_declarations = BTreeSet::new();
     let mut deprecated = BTreeSet::new();
     let mut meta = BTreeSet::new();
     let mut decl_meta = BTreeSet::new();
@@ -1222,7 +1228,14 @@ fn decode_batch(
                     }
                     out.equation_options.push(row);
                 }
-                _ => unreachable!("forty selected extension families"),
+                40 => {
+                    let row = reader.matcher_info(&obj)?;
+                    if !matcher_declarations.insert(row.matcher.clone()) {
+                        return Err(shape("duplicate matcher info declaration"));
+                    }
+                    out.matcher_infos.push(row);
+                }
+                _ => unreachable!("forty-one selected extension families"),
             }
         }
         if grind_deferred {

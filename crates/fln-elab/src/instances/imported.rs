@@ -670,6 +670,16 @@ impl ImportActivation {
         Ok(self)
     }
 
+    /// Record an imported module's matcher metadata (`Lean.Meta.Match.Extension.extension`)
+    /// after its declarations pass admission.
+    pub fn register_matcher_infos(
+        mut self,
+        rows: &[crate::source::matcher::journal::ImportedRow],
+    ) -> Result<Self, crate::NatDefinitionElabError> {
+        self.env = crate::source::matcher::journal::push_imported_batch(&self.env, rows)?;
+        Ok(self)
+    }
+
     /// Record one imported module's `@[deprecated]` entries. This journal, which name
     /// resolution reports from, does not affect the kept class or instance state.
     pub fn register_deprecations(

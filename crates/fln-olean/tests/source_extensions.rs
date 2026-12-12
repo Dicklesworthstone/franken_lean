@@ -1527,3 +1527,64 @@ fn eliminator_tags_refuse_bad_names_duplicates_and_private_identity_lookalikes()
     assert!(decoded.sparse_cases_on.is_empty());
     assert_eq!(decoded.uninterpreted, [string_zero]);
 }
+
+#[test]
+fn matcher_info_extension_decodes_prelude_and_refuses_malformed_or_duplicate_rows() {
+    use fln_olean::source_extensions::{MATCHER_INFO_EXTENSION, MatcherAltParamInfo};
+    let decoded = read(blocks()).unwrap();
+    assert!(!decoded.uninterpreted.contains(&n(MATCHER_INFO_EXTENSION)));
+    assert!(
+        !decoded.matcher_infos.is_empty(),
+        "prelude.olean must contain Lean.Meta.Match.Extension.extension entries"
+    );
+    let get_d = decoded
+        .matcher_infos
+        .iter()
+        .find(|row| row.matcher == n("Option.getD.match_1"))
+        .or_else(|| decoded.matcher_infos.first())
+        .unwrap();
+    assert!(get_d.num_discrs > 0);
+    assert!(!get_d.alt_infos.is_empty());
+    assert_eq!(get_d.discr_h_names.len(), get_d.num_discrs as usize);
+    if get_d.matcher == n("Option.getD.match_1") {
+        assert_eq!(get_d.num_params, 1);
+        assert_eq!(get_d.num_discrs, 1);
+        assert_eq!(get_d.u_elim_pos, Some(1));
+        assert_eq!(
+            get_d.alt_infos,
+            vec![
+                MatcherAltParamInfo {
+                    num_fields: 1,
+                    num_overlaps: 0,
+                    has_unit_thunk: false,
+                },
+                MatcherAltParamInfo {
+                    num_fields: 0,
+                    num_overlaps: 0,
+                    has_unit_thunk: true,
+                },
+            ]
+        );
+    }
+    // Duplicate entry must be refused as a shape error.
+    let first_block = blocks()
+        .iter()
+        .find(|b| b.name == n(MATCHER_INFO_EXTENSION))
+        .unwrap();
+    let dup = vec![OpaqueExtensionBlock {
+        name: n(MATCHER_INFO_EXTENSION),
+        entries: vec![
+            first_block.entries[0].clone(),
+            first_block.entries[0].clone(),
+        ],
+    }];
+    assert!(!read(&dup).unwrap_err().is_resource());
+    // Non-constructor / wrong-shape payload must be refused.
+    for bad in [Obj::mk_nat(0), inject_name(&n("Bad.match_1"))] {
+        assert!(
+            !read(&one(MATCHER_INFO_EXTENSION, &bad))
+                .unwrap_err()
+                .is_resource()
+        );
+    }
+}

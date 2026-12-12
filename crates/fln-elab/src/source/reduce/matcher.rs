@@ -171,6 +171,16 @@ impl Context {
         }
         let mut application =
             self.instantiate_params(&matcher.value, &matcher.base.level_params, levels)?;
+        // `WHNF.lean:522-523`: eagerly unfold nested `dite` constants inside matcher bodies
+        // when running below default transparency so literal-test matchers still reduce.
+        if matches!(
+            transparency,
+            UnificationTransparency::None
+                | UnificationTransparency::Abbreviations
+                | UnificationTransparency::Instances
+        ) {
+            application = self.unfold_nested_dite(&application)?;
+        }
         let mut type_ =
             self.instantiate_params(&matcher.base.type_, &matcher.base.level_params, levels)?;
         for arg in &args[..prefix] {
@@ -271,5 +281,139 @@ impl Context {
             result = Expr::app(result, extra.clone());
         }
         Ok(Some(result))
+    }
+
+    /// `unfoldNestedDIte` (vendored `Lean/Meta/WHNF.lean:483-493`): replace every `dite`
+    /// constant in a matcher body with its instantiated definition value.
+    fn unfold_nested_dite(&mut self, expr: &Expr) -> Result<Expr, NatDefinitionElabError> {
+        let dite_name = Name::from_components(["dite"]);
+        let Some(ConstantInfo::Defn(dite_defn)) = self.txn.env.find(&dite_name).cloned() else {
+            return Ok(expr.clone());
+        };
+        let mut has_dite = false;
+        let mut scan = vec![expr];
+        while let Some(node) = scan.pop() {
+            match node.node() {
+                ExprNode::Const { name, .. } if name == &dite_name => {
+                    has_dite = true;
+                    break;
+                }
+                ExprNode::App { f, a } => scan.extend([f, a]),
+                ExprNode::Lam {
+                    binder_type, body, ..
+                }
+                | ExprNode::ForallE {
+                    binder_type, body, ..
+                } => scan.extend([binder_type, body]),
+                ExprNode::LetE {
+                    type_, value, body, ..
+                } => scan.extend([type_, value, body]),
+                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => scan.push(expr),
+                _ => {}
+            }
+        }
+        if !has_dite {
+            return Ok(expr.clone());
+        }
+        self.replace_dite_consts(expr, &dite_defn)
+    }
+
+    fn replace_dite_consts(
+        &mut self,
+        expr: &Expr,
+        dite_defn: &DefinitionVal,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        self.tick()?;
+        match expr.node() {
+            ExprNode::Const { name, levels }
+                if name == &dite_defn.base.name
+                    && levels.len() == dite_defn.base.level_params.len() =>
+            {
+                self.instantiate_params(&dite_defn.value, &dite_defn.base.level_params, levels)
+            }
+            ExprNode::App { f, a } => {
+                let f2 = self.replace_dite_consts(f, dite_defn)?;
+                let a2 = self.replace_dite_consts(a, dite_defn)?;
+                if f2.allocation_identity() == f.allocation_identity()
+                    && a2.allocation_identity() == a.allocation_identity()
+                {
+                    Ok(expr.clone())
+                } else {
+                    Ok(Expr::app(f2, a2))
+                }
+            }
+            ExprNode::Lam {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } => {
+                let t2 = self.replace_dite_consts(binder_type, dite_defn)?;
+                let b2 = self.replace_dite_consts(body, dite_defn)?;
+                if t2.allocation_identity() == binder_type.allocation_identity()
+                    && b2.allocation_identity() == body.allocation_identity()
+                {
+                    Ok(expr.clone())
+                } else {
+                    Ok(Expr::lam(binder_name.clone(), t2, b2, *binder_info))
+                }
+            }
+            ExprNode::ForallE {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } => {
+                let t2 = self.replace_dite_consts(binder_type, dite_defn)?;
+                let b2 = self.replace_dite_consts(body, dite_defn)?;
+                if t2.allocation_identity() == binder_type.allocation_identity()
+                    && b2.allocation_identity() == body.allocation_identity()
+                {
+                    Ok(expr.clone())
+                } else {
+                    Ok(Expr::forall_e(binder_name.clone(), t2, b2, *binder_info))
+                }
+            }
+            ExprNode::LetE {
+                decl_name,
+                type_,
+                value,
+                body,
+                non_dep,
+            } => {
+                let t2 = self.replace_dite_consts(type_, dite_defn)?;
+                let v2 = self.replace_dite_consts(value, dite_defn)?;
+                let b2 = self.replace_dite_consts(body, dite_defn)?;
+                if t2.allocation_identity() == type_.allocation_identity()
+                    && v2.allocation_identity() == value.allocation_identity()
+                    && b2.allocation_identity() == body.allocation_identity()
+                {
+                    Ok(expr.clone())
+                } else {
+                    Ok(Expr::let_e(decl_name.clone(), t2, v2, b2, *non_dep))
+                }
+            }
+            ExprNode::MData { data, expr: inner } => {
+                let i2 = self.replace_dite_consts(inner, dite_defn)?;
+                if i2.allocation_identity() == inner.allocation_identity() {
+                    Ok(expr.clone())
+                } else {
+                    Ok(Expr::mdata(data.clone(), i2))
+                }
+            }
+            ExprNode::Proj {
+                struct_name,
+                idx,
+                expr: inner,
+            } => {
+                let i2 = self.replace_dite_consts(inner, dite_defn)?;
+                if i2.allocation_identity() == inner.allocation_identity() {
+                    Ok(expr.clone())
+                } else {
+                    Ok(Expr::proj(struct_name.clone(), *idx, i2))
+                }
+            }
+            _ => Ok(expr.clone()),
+        }
     }
 }

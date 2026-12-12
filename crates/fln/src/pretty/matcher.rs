@@ -23,9 +23,11 @@ impl Printer<'_> {
         outer: u32,
     ) -> Doc {
         const SHAPE: Unsupported = Unsupported("a `match` whose matcher does not have its shape");
-        if args.len() != row.arity() {
-            return Err(Unsupported("a `match` applied to further arguments"));
+        if args.len() < row.arity() {
+            return Err(SHAPE);
         }
+        let match_args = &args[..row.arity()];
+        let extra_args = &args[row.arity()..];
         let Some(info) = self.env.find(name) else {
             return Err(SHAPE);
         };
@@ -42,7 +44,7 @@ impl Printer<'_> {
         )
         .map_err(|_| SHAPE)?;
         let prefix = row.prefix();
-        for arg in &args[..prefix] {
+        for arg in &match_args[..prefix] {
             let ExprNode::ForallE { body, .. } = type_.node() else {
                 return Err(SHAPE);
             };
@@ -51,14 +53,14 @@ impl Printer<'_> {
                 .map_err(|_| SHAPE)?;
         }
         let mut discriminants = Format::Nil;
-        for (index, discriminant) in args[row.num_params + 1..prefix].iter().enumerate() {
+        for (index, discriminant) in match_args[row.num_params + 1..prefix].iter().enumerate() {
             if index > 0 {
                 discriminants = discriminants.then(Format::text(", "));
             }
             discriminants = discriminants.then(self.doc(discriminant, 0)?);
         }
         let mut alternatives = Format::Nil;
-        for (index, alternative) in args[prefix..].iter().enumerate() {
+        for (index, alternative) in match_args[prefix..].iter().enumerate() {
             let ExprNode::ForallE {
                 binder_type: alternative_type,
                 body,
@@ -87,6 +89,13 @@ impl Printer<'_> {
             .then(Format::text(" with"))
             .then(alternatives)
             .group();
+        if !extra_args.is_empty() {
+            let mut head_doc = node(Format::text("(").then(doc).then(Format::text(")")));
+            for extra in extra_args {
+                head_doc = head_doc.then(Format::Line).then(self.doc(extra, MAX_PREC)?);
+            }
+            return Ok(self.applied(node(head_doc), false, outer));
+        }
         // `match` is a leading term at `leadPrec`: bracketed as an argument and where a token
         // follows it, as `fun` is.
         Ok(if outer >= MAX_PREC || self.trailing {
