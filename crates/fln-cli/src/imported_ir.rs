@@ -395,7 +395,15 @@ fn load_modules(arguments: &Arguments) -> Result<LoadedModules, ModuleLoadError>
             // visible in the report; a later root cannot supply unrelated code
             // for a public import table selected from this root.
             let ir = read_module_companion(&companion(".ir"), module, remaining - olean.len())?;
-            return Ok(Some(ModuleArtifacts { olean, ir }));
+            let ir_sig = match ir.as_ref() {
+                Some(ir_bytes) => read_module_companion(
+                    &companion(".ir.sig"),
+                    module,
+                    remaining - olean.len() - ir_bytes.len(),
+                )?,
+                None => None,
+            };
+            return Ok(Some(ModuleArtifacts { olean, ir, ir_sig }));
         }
         Ok(None)
     })
@@ -525,7 +533,46 @@ fn run_uncaptured(arguments: Arguments) -> MultiplexerOutput {
                 Err(error) => return failure(error.class(), &error.to_string(), arguments.json, 3),
             };
             bytes_read = bytes_read.saturating_add(bytes.len());
-            match fln::decode_ir_artifact(&bytes, remaining) {
+            let mut sig_os = path.as_os_str().to_os_string();
+            sig_os.push(".sig");
+            let sig_path = PathBuf::from(sig_os);
+            let sig = match std::fs::symlink_metadata(&sig_path) {
+                Ok(metadata) if metadata.is_file() => {
+                    let sig_remaining = arguments.max_bytes.saturating_sub(bytes_read);
+                    let sig_bytes =
+                        match read_bounded(&sig_path, sig_remaining, "IR signature companion") {
+                            Ok(sig_bytes) => sig_bytes,
+                            Err(error) => {
+                                return failure(
+                                    error.class(),
+                                    &error.to_string(),
+                                    arguments.json,
+                                    3,
+                                );
+                            }
+                        };
+                    bytes_read = bytes_read.saturating_add(sig_bytes.len());
+                    Some(sig_bytes)
+                }
+                Ok(_) => {
+                    return failure(
+                        "input",
+                        &format!("{} is not a regular file", sig_path.display()),
+                        arguments.json,
+                        1,
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return failure(
+                        "io",
+                        &format!("cannot inspect {}: {error}", sig_path.display()),
+                        arguments.json,
+                        3,
+                    );
+                }
+            };
+            match fln::imported_ir::decode_ir_artifact_with_sig(&bytes, sig.as_deref(), remaining) {
                 Ok(module) => modules.push(module),
                 Err(error) => {
                     return failure(
@@ -886,8 +933,10 @@ mod tests {
         let mut size = bytes.len();
         if code {
             let ir = include_bytes!("../../fln-olean/fixtures/ir/Init.Data.Nat.Basic.ir");
+            let ir_sig = include_bytes!("../../fln-olean/fixtures/ir/Init.Data.Nat.Basic.ir.sig");
             std::fs::write(path.with_extension("ir"), ir).unwrap();
-            size += ir.len();
+            std::fs::write(path.with_extension("ir.sig"), ir_sig).unwrap();
+            size += ir.len() + ir_sig.len();
         }
         size
     }

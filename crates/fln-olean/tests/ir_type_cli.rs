@@ -37,8 +37,11 @@ impl Fixture {
             }
         };
         let file = dir.join("closed.ir");
-        let view =
-            OleanView::parse(include_bytes!("../fixtures/ir/Init.Data.Nat.Basic.ir")).unwrap();
+        let view = OleanView::parse_with_dependencies(
+            include_bytes!("../fixtures/ir/Init.Data.Nat.Basic.ir"),
+            &[include_bytes!("../fixtures/ir/Init.Data.Nat.Basic.ir.sig")],
+        )
+        .unwrap();
         let blocks = view
             .extension_payloads(WalkBudget::default(), 1 << 30)
             .unwrap();

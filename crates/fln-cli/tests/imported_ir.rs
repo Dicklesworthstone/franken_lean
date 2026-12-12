@@ -286,8 +286,10 @@ fn write_import_table(root: &Path, name: &str, imports: &[&str], code: bool) -> 
     let mut bytes = olean.len();
     if code {
         let ir = include_bytes!("../../fln-olean/fixtures/ir/Init.Data.Nat.Basic.ir");
+        let ir_sig = include_bytes!("../../fln-olean/fixtures/ir/Init.Data.Nat.Basic.ir.sig");
         std::fs::write(path.with_extension("ir"), ir).unwrap();
-        bytes += ir.len();
+        std::fs::write(path.with_extension("ir.sig"), ir_sig).unwrap();
+        bytes += ir.len() + ir_sig.len();
     }
     bytes
 }

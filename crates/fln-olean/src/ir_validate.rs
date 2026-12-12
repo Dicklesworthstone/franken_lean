@@ -287,7 +287,8 @@ fn validate_modules<'a>(
             signatures: &signatures,
             declaration: declaration.name(),
             budget: &mut budget,
-            seen: BTreeSet::new(),
+            seen_vars: BTreeSet::new(),
+            seen_joins: BTreeSet::new(),
             variables: BTreeSet::new(),
             joins: BTreeMap::new(),
             bindings: Vec::new(),
@@ -330,8 +331,11 @@ struct Checker<'a> {
     signatures: &'a BTreeMap<Name, Signature>,
     declaration: &'a Name,
     budget: &'a mut Budget,
-    /// Never rolled back: indices are unique across the entire declaration.
-    seen: BTreeSet<IrIndex>,
+    /// Never rolled back: variable and join-point indices are unique within
+    /// their own namespaces across the entire declaration, matching Lean
+    /// v4.36.0 `Lean.IR.Checker` (`foundVars` and `foundJPs`).
+    seen_vars: BTreeSet<IrIndex>,
+    seen_joins: BTreeSet<IrIndex>,
     variables: BTreeSet<IrIndex>,
     joins: BTreeMap<IrIndex, usize>,
     bindings: Vec<Binding>,
@@ -346,16 +350,24 @@ impl Checker<'_> {
         self.budget.charge(Some(self.declaration))
     }
 
-    fn mark(&mut self, index: IrIndex) -> Result<(), IrValidationError> {
+    fn mark_var(&mut self, index: IrIndex) -> Result<(), IrValidationError> {
         self.charge()?;
-        if !self.seen.insert(index) {
+        if !self.seen_vars.insert(index) {
+            return Err(self.fail(IrValidationErrorKind::DuplicateIndex { index }));
+        }
+        Ok(())
+    }
+
+    fn mark_join(&mut self, index: IrIndex) -> Result<(), IrValidationError> {
+        self.charge()?;
+        if !self.seen_joins.insert(index) {
             return Err(self.fail(IrValidationErrorKind::DuplicateIndex { index }));
         }
         Ok(())
     }
 
     fn bind_variable(&mut self, index: IrIndex) -> Result<(), IrValidationError> {
-        self.mark(index)?;
+        self.mark_var(index)?;
         if self.budget.limits.one_based_variables && index == 0 {
             return Err(self.fail(IrValidationErrorKind::ZeroVariableIndex));
         }
@@ -539,7 +551,7 @@ impl Checker<'_> {
                                 self.bind_variable(*x)?;
                             }
                             IrStmt::JDecl { j, params, value } => {
-                                self.mark(*j)?;
+                                self.mark_join(*j)?;
                                 let child_depth = self.child_depth(depth)?;
                                 let checkpoint = self.bindings.len();
                                 // Publish AFTER the value has left its parameter scope.

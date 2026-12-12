@@ -447,7 +447,11 @@ fn constructor_layout_checks_share_the_work_budget_and_leave_inputs_unchanged() 
 fn real_profile_closure_checks_constructor_metadata_inside_join_points() {
     use fln_olean::ir::{IrDecodeLimits, decode_ir};
     use fln_olean::region::{OleanView, WalkBudget};
-    let view = OleanView::parse(include_bytes!("../fixtures/ir/Lean.Util.Profile.ir")).unwrap();
+    let view = OleanView::parse_with_dependencies(
+        include_bytes!("../fixtures/ir/Lean.Util.Profile.ir"),
+        &[include_bytes!("../fixtures/ir/Lean.Util.Profile.ir.sig")],
+    )
+    .unwrap();
     let blocks = view
         .extension_payloads(WalkBudget::default(), 1 << 30)
         .unwrap();
@@ -813,7 +817,11 @@ fn directly_constructed_aggregate_types_have_their_own_depth_limit() {
 fn real_boxed_nat_wrapper_passes_and_a_wrong_box_annotation_is_refused() {
     use fln_olean::ir::{IrDecodeLimits, decode_ir};
     use fln_olean::region::{OleanView, WalkBudget};
-    let view = OleanView::parse(include_bytes!("../fixtures/ir/Init.Data.Nat.Basic.ir")).unwrap();
+    let view = OleanView::parse_with_dependencies(
+        include_bytes!("../fixtures/ir/Init.Data.Nat.Basic.ir"),
+        &[include_bytes!("../fixtures/ir/Init.Data.Nat.Basic.ir.sig")],
+    )
+    .unwrap();
     let blocks = view
         .extension_payloads(WalkBudget::default(), 1 << 30)
         .unwrap();

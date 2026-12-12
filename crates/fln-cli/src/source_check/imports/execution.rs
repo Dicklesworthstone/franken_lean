@@ -960,6 +960,7 @@ fn lean_output_paths(olean: Option<&Path>, ilean: Option<&Path>) -> Vec<PathBuf>
     if let Some(path) = olean {
         paths.push(path.to_path_buf());
         paths.push(path.with_extension("ir"));
+        paths.push(path.with_extension("ir.sig"));
         for suffix in [".server", ".private"] {
             let mut name = path.as_os_str().to_os_string();
             name.push(suffix);

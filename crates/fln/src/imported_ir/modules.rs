@@ -15,6 +15,7 @@ use std::fmt;
 pub struct ModuleArtifacts {
     pub olean: Vec<u8>,
     pub ir: Option<Vec<u8>>,
+    pub ir_sig: Option<Vec<u8>>,
 }
 
 /// Cumulative bounds for one complete load, independent of execution budgets.
@@ -229,6 +230,12 @@ pub fn load(
             limits.max_bytes,
             "artifact bytes",
         )?;
+        charge(
+            &mut bytes_read,
+            artifacts.ir_sig.as_ref().map_or(0, Vec::len),
+            limits.max_bytes,
+            "artifact bytes",
+        )?;
         let imports = crate::olean_module_imports(
             &artifacts.olean,
             crate::OleanDecodeLimits::new(artifacts.olean.len()),
@@ -246,13 +253,18 @@ pub fn load(
             "import edges",
         )?;
         let module = match artifacts.ir {
-            Some(bytes) => crate::decode_ir_artifact(&bytes, bytes.len()).map_err(|error| {
-                ModuleLoadError::Decode {
-                    module: name.clone(),
-                    artifact: ".ir code",
-                    detail: error.to_string(),
-                    resource: error.is_resource(),
-                }
+            Some(bytes) => super::decode_ir_artifact_with_sig(
+                &bytes,
+                artifacts.ir_sig.as_deref(),
+                bytes
+                    .len()
+                    .saturating_add(artifacts.ir_sig.as_ref().map_or(0, Vec::len)),
+            )
+            .map_err(|error| ModuleLoadError::Decode {
+                module: name.clone(),
+                artifact: ".ir code",
+                detail: error.to_string(),
+                resource: error.is_resource(),
             })?,
             None => {
                 missing_ir.insert(name.clone());

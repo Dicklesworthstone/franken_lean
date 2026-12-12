@@ -12,8 +12,11 @@ fn name(text: &str) -> Name {
 }
 
 fn fixture() -> IrModule {
-    crate::decode_ir_artifact(
+    crate::imported_ir::decode_ir_artifact_with_sig(
         include_bytes!("../../../fln-olean/fixtures/ir/Init.Data.Nat.Basic.ir"),
+        Some(include_bytes!(
+            "../../../fln-olean/fixtures/ir/Init.Data.Nat.Basic.ir.sig"
+        )),
         32 * 1024 * 1024,
     )
     .expect("the committed pinned IR fixture decodes")

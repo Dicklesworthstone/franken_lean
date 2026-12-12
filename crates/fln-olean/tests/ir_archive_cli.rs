@@ -55,7 +55,8 @@ fn limits() -> GraphArchiveLimits {
 /// wrapper. No Reference process or implementation code is executed.
 fn isolated(wanted: &str) -> Vec<u8> {
     let bytes = include_bytes!("../fixtures/ir/Init.Data.Nat.Basic.ir");
-    let view = OleanView::parse(bytes).unwrap();
+    let sig = include_bytes!("../fixtures/ir/Init.Data.Nat.Basic.ir.sig");
+    let view = OleanView::parse_with_dependencies(bytes, &[sig]).unwrap();
     let blocks = view
         .extension_payloads(WalkBudget::default(), 1 << 30)
         .unwrap();

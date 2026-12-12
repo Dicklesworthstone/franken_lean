@@ -44,6 +44,9 @@ fn artifacts(imports: &[&str], with_code: bool) -> ModuleArtifacts {
         ir: with_code.then(|| {
             include_bytes!("../../../../fln-olean/fixtures/ir/Init.Data.Nat.Basic.ir").to_vec()
         }),
+        ir_sig: with_code.then(|| {
+            include_bytes!("../../../../fln-olean/fixtures/ir/Init.Data.Nat.Basic.ir.sig").to_vec()
+        }),
     }
 }
 
@@ -143,7 +146,11 @@ fn transitive_diamond_loads_once_and_executes_real_reference_ir() {
         loaded.bytes_read(),
         graph
             .values()
-            .map(|a| a.olean.len() + a.ir.as_ref().map_or(0, Vec::len))
+            .map(|a| {
+                a.olean.len()
+                    + a.ir.as_ref().map_or(0, Vec::len)
+                    + a.ir_sig.as_ref().map_or(0, Vec::len)
+            })
             .sum::<usize>()
     );
     replay(&loaded);

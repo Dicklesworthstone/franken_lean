@@ -477,7 +477,7 @@ fn nested_and_forward_joins_do_not_escape_scope() {
 }
 
 #[test]
-fn variable_and_join_namespaces_are_distinct_but_indices_globally_unique() {
+fn variable_and_join_namespaces_are_distinct_as_in_v4_36_0() {
     assert_kind(
         vec![main_body(vec![], IrTerminal::Jmp { j: 0, args: vec![] })],
         Kind::UnknownJoinPoint { index: 0 },
@@ -491,14 +491,35 @@ fn variable_and_join_namespaces_are_distinct_but_indices_globally_unique() {
         vec![main_body(vec![join], IrTerminal::Ret(var(10)))],
         Kind::UnknownVariable { index: 10 },
     );
-    let collision = IrStmt::JDecl {
+    // Lean v4.36.0 `Lean.IR.Checker` tracks `foundVars` and `foundJPs`
+    // separately, so `j0` and `x0` coexist cleanly.
+    let same_numeric_index = IrStmt::JDecl {
         j: 0,
         params: vec![],
         value: body(vec![], IrTerminal::Ret(IrArg::Erased)),
     };
+    run(vec![main_body(
+        vec![same_numeric_index],
+        IrTerminal::Ret(var(0)),
+    )])
+    .unwrap();
+    // Duplicate join-point index in the same declaration is still refused.
+    let dup_join_1 = IrStmt::JDecl {
+        j: 7,
+        params: vec![],
+        value: body(vec![], IrTerminal::Ret(IrArg::Erased)),
+    };
+    let dup_join_2 = IrStmt::JDecl {
+        j: 7,
+        params: vec![],
+        value: body(vec![], IrTerminal::Ret(IrArg::Erased)),
+    };
     assert_kind(
-        vec![main_body(vec![collision], IrTerminal::Ret(var(0)))],
-        Kind::DuplicateIndex { index: 0 },
+        vec![main_body(
+            vec![dup_join_1, dup_join_2],
+            IrTerminal::Ret(var(0)),
+        )],
+        Kind::DuplicateIndex { index: 7 },
     );
 }
 
@@ -613,13 +634,23 @@ fn parameters_and_binders_cannot_reuse_an_index() {
         vec![external("Main", &[0, 0])],
         Kind::DuplicateIndex { index: 0 },
     );
-    let join = IrStmt::JDecl {
+    let join_reusing_param_index = IrStmt::JDecl {
         j: 10,
         params: params(&[10]),
         value: body(vec![], IrTerminal::Ret(var(10))),
     };
+    run(vec![main_body(
+        vec![join_reusing_param_index],
+        IrTerminal::Ret(var(0)),
+    )])
+    .unwrap();
+    let dup_join_params = IrStmt::JDecl {
+        j: 10,
+        params: params(&[10, 10]),
+        value: body(vec![], IrTerminal::Ret(var(10))),
+    };
     assert_kind(
-        vec![main_body(vec![join], IrTerminal::Ret(var(0)))],
+        vec![main_body(vec![dup_join_params], IrTerminal::Ret(var(0)))],
         Kind::DuplicateIndex { index: 10 },
     );
 }
@@ -991,7 +1022,8 @@ fn real_nat_blt_fixture_refuses_its_missing_import_instead_of_inventing_a_signat
     // The printout starts Nat.blt with an application of Nat.add. This tests the
     // decode -> validation boundary, not the whole stdlib or a fabricated census.
     let bytes = include_bytes!("../fixtures/ir/Init.Data.Nat.Basic.ir");
-    let view = OleanView::parse(bytes).unwrap();
+    let sig = include_bytes!("../fixtures/ir/Init.Data.Nat.Basic.ir.sig");
+    let view = OleanView::parse_with_dependencies(bytes, &[sig]).unwrap();
     let blocks = view
         .extension_payloads(WalkBudget::default(), 1 << 30)
         .unwrap();

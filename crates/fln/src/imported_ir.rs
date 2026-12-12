@@ -47,6 +47,41 @@ mod native_signature;
 mod operands;
 mod sha256;
 
+/// Decode the compiled declarations stored in one `.ir` file of the pinned
+/// Reference epoch, optionally chained against its `.ir.sig` companion region.
+///
+/// `max_bytes` is the caller's byte allowance for the artifact; the capture
+/// allowance scales by 64x to match [`crate::decode_ir_artifact`].
+pub fn decode_ir_artifact_with_sig(
+    artifact: &[u8],
+    sig: Option<&[u8]>,
+    max_bytes: usize,
+) -> Result<IrModule, crate::IrArtifactError> {
+    let capture = max_bytes.saturating_mul(64);
+    let view = match sig {
+        Some(sig) => fln_olean::region::OleanView::parse_with_dependencies(artifact, &[sig]),
+        None => fln_olean::region::OleanView::parse(artifact),
+    }
+    .map_err(|error| crate::IrArtifactError::Container {
+        phase: "container",
+        error,
+    })?;
+    let blocks = view
+        .extension_payloads(crate::OleanWalkBudget::default(), capture)
+        .map_err(|error| crate::IrArtifactError::Container {
+            phase: "entries",
+            error,
+        })?;
+    fln_olean::ir::decode_ir(
+        &blocks,
+        crate::IrDecodeLimits {
+            max_bytes: capture,
+            ..crate::IrDecodeLimits::default()
+        },
+    )
+    .map_err(crate::IrArtifactError::Decode)
+}
+
 /// A census whose complete bytes match the checked-in pinned publication.
 /// Constructing the graph reader's annotation-only `CensusPartition` cannot
 /// construct this execution policy.

@@ -438,7 +438,15 @@ fn live_pinned_name_hash_direct_and_closure_match_reference_and_replay() {
                 .exists()
                 .then(|| read("ir"))
                 .transpose()?;
-            Ok(Some(ModuleArtifacts { olean, ir }))
+            let ir_sig = ir
+                .as_ref()
+                .and_then(|_| {
+                    base.with_extension("ir.sig")
+                        .exists()
+                        .then(|| read("ir.sig"))
+                })
+                .transpose()?;
+            Ok(Some(ModuleArtifacts { olean, ir, ir_sig }))
         },
     )
     .unwrap();

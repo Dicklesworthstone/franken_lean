@@ -87,13 +87,13 @@ fn actual_prelude_structure_journal_decodes_exact_parent_interfaces() {
         let block = selected[0];
         assert_eq!(
             block.entries.len(),
-            101,
+            102,
             "the full pinned Prelude structure journal"
         );
         let decoded =
             source_extensions::decode(std::slice::from_ref(block), DecodeLimits::default())
                 .expect("all actual structure rows decode");
-        assert_eq!(decoded.structures.len(), 101);
+        assert_eq!(decoded.structures.len(), 102);
         assert!(decoded.uninterpreted.is_empty());
         assert_eq!(
             decoded
@@ -102,7 +102,7 @@ fn actual_prelude_structure_journal_decodes_exact_parent_interfaces() {
                 .map(|row| &row.name)
                 .collect::<BTreeSet<_>>()
                 .len(),
-            101,
+            102,
             "every original structure identity is retained",
         );
         for (root, fields, parents) in cases {

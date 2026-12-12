@@ -141,11 +141,11 @@ fn real_prelude_decodes_class_outputs_instance_order_and_defaults() {
         );
     }
     // `protectedExt` (vendored src/Lean/Modifiers.lean) is decoded too. The pinned
-    // `lean` reports `(protectedExt.getModuleEntries env idx).size` = 611 for
+    // `lean` (v4.36.0) reports `(protectedExt.getModuleEntries env idx).size` = 623 for
     // Init.Prelude, and `isProtected` true for the first five names below and
     // false for the last four.
     assert!(!decoded.uninterpreted.contains(&n("Lean.protectedExt")));
-    assert_eq!(decoded.protected.len(), 611);
+    assert_eq!(decoded.protected.len(), 623);
     for name in [
         "Nat.add",
         "Nat.lt_irrefl",
@@ -621,7 +621,7 @@ fn coe_decl_decode_refuses_anonymous_duplicate_non_name_and_exhausted_rows() {
 fn real_prelude_decodes_the_reducibility_status_the_pin_reports() {
     let decoded = read(blocks()).unwrap();
     assert!(!decoded.uninterpreted.contains(&n("reducibilityCore")));
-    assert_eq!(decoded.reducibility.len(), 1061);
+    assert_eq!(decoded.reducibility.len(), 1133);
     let status = |name: &str| {
         let rows: Vec<_> = decoded
             .reducibility
@@ -643,12 +643,19 @@ fn real_prelude_decodes_the_reducibility_status_the_pin_reports() {
     ] {
         assert_eq!(
             status(name),
-            ReducibilityStatus::ImplicitReducible,
+            ReducibilityStatus::InstanceReducible,
             "{name}"
         );
     }
     assert_eq!(status("inferInstance"), ReducibilityStatus::Reducible);
-    for name in ["id", "OfNat.ofNat", "Nat.lt", "Nat.le"] {
+    for name in ["id", "Nat.lt"] {
+        assert_eq!(
+            status(name),
+            ReducibilityStatus::ImplicitReducible,
+            "{name}"
+        );
+    }
+    for name in ["OfNat.ofNat", "Nat.le"] {
         assert_eq!(status(name), ReducibilityStatus::Semireducible, "{name}");
     }
 }
@@ -724,11 +731,12 @@ fn real_prelude_decodes_the_inline_attribute_kinds() {
         "dite",
         "ite",
         "instDecidableAnd",
+        "instDecidableEqBool",
         "instDecidableOr",
         "cond",
         "Bool.dcond",
-        "Bool.or",
-        "Bool.and",
+        "Bool.Internal.or",
+        "Bool.Internal.and",
         "Option.getD",
     ]
     .map(n)
@@ -1255,17 +1263,16 @@ fn real_core_decodes_its_deprecations() {
     assert_eq!(renamed.text, None);
     assert_eq!(renamed.since.as_deref(), Some("2025-10-26"));
     assert_eq!(find("PUnit.subsingleton").new_name, Some(n("PUnit.ext")));
-    for declaration in ["Lean.reduceBool", "Lean.reduceNat", "Lean.trustCompiler"] {
-        let entry = find(declaration);
-        assert_eq!(entry.new_name, None, "{declaration}");
-        assert_eq!(
-            entry.text.as_deref(),
-            Some(
-                "in-kernel native reduction is deprecated; assert native evaluations with axioms instead"
-            ),
-            "{declaration}"
-        );
-        assert_eq!(entry.since.as_deref(), Some("2026-02-01"), "{declaration}");
+    for (old, replacement) in [
+        ("if_pos", "ite_eq_left"),
+        ("if_neg", "ite_eq_right"),
+        ("dif_pos", "dite_eq_left"),
+        ("dif_neg", "dite_eq_right"),
+    ] {
+        let entry = find(old);
+        assert_eq!(entry.new_name, Some(n(replacement)), "{old}");
+        assert_eq!(entry.text, None, "{old}");
+        assert_eq!(entry.since.as_deref(), Some("2026-07-21"), "{old}");
     }
 }
 

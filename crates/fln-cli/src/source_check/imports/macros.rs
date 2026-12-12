@@ -544,16 +544,36 @@ impl Loaded {
             let bytes =
                 read_bounded(&path, remaining, "imported-macro IR").map_err(read_failure)?;
             total += bytes.len();
-            let module = fln::decode_ir_artifact(&bytes, remaining).map_err(|error| Failure {
-                class: if error.is_resource() {
-                    "resource"
-                } else {
-                    "codec"
-                },
-                detail: format!("{}: {error}", path.display()),
-                authority: false,
-                exit: if error.is_resource() { 3 } else { 1 },
-            })?;
+            let sig_path = artifact.artifact_path.with_extension("ir.sig");
+            let sig = match std::fs::symlink_metadata(&sig_path) {
+                Ok(metadata) if metadata.is_file() => {
+                    let sig_remaining = config.max_bytes.saturating_sub(total);
+                    let sig_bytes = read_bounded(&sig_path, sig_remaining, "imported-macro IR sig")
+                        .map_err(read_failure)?;
+                    total += sig_bytes.len();
+                    Some(sig_bytes)
+                }
+                Ok(_) => {
+                    return Err(Failure::input(format!(
+                        "{} is not a regular imported-macro IR signature file",
+                        sig_path.display()
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(Failure::io(&sig_path, error)),
+            };
+            let module =
+                fln::imported_ir::decode_ir_artifact_with_sig(&bytes, sig.as_deref(), remaining)
+                    .map_err(|error| Failure {
+                        class: if error.is_resource() {
+                            "resource"
+                        } else {
+                            "codec"
+                        },
+                        detail: format!("{}: {error}", path.display()),
+                        authority: false,
+                        exit: if error.is_resource() { 3 } else { 1 },
+                    })?;
             modules.push(module);
             names.push(artifact.name.clone());
         }

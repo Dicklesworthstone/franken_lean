@@ -3977,14 +3977,25 @@ fn ir_name_list<'a>(names: impl ExactSizeIterator<Item = &'a fln::Name>) -> (Str
     )
 }
 
+#[cfg(test)]
 fn inspect_ir_bytes(
     bytes: &[u8],
     max_bytes: usize,
     json: bool,
     declarations: bool,
 ) -> MultiplexerOutput {
+    inspect_ir_bytes_with_sig(bytes, None, max_bytes, json, declarations)
+}
+
+fn inspect_ir_bytes_with_sig(
+    bytes: &[u8],
+    sig: Option<&[u8]>,
+    max_bytes: usize,
+    json: bool,
+    declarations: bool,
+) -> MultiplexerOutput {
     use fln::IrDecl;
-    let module = match fln::decode_ir_artifact(bytes, max_bytes) {
+    let module = match fln::imported_ir::decode_ir_artifact_with_sig(bytes, sig, max_bytes) {
         Ok(module) => module,
         Err(error) => return ir_inspect_failure(IrInspectFailure::Artifact(error), json),
     };
@@ -4092,10 +4103,45 @@ fn inspect_ir_bytes(
 }
 
 fn inspect_ir(path: &Path, max_bytes: usize, json: bool, declarations: bool) -> MultiplexerOutput {
-    match read_bounded(path, max_bytes, ".ir artifact") {
-        Ok(bytes) => inspect_ir_bytes(&bytes, max_bytes, json, declarations),
-        Err(error) => ir_inspect_failure(IrInspectFailure::Read(error), json),
-    }
+    let bytes = match read_bounded(path, max_bytes, ".ir artifact") {
+        Ok(bytes) => bytes,
+        Err(error) => return ir_inspect_failure(IrInspectFailure::Read(error), json),
+    };
+    let mut sig_os = path.as_os_str().to_os_string();
+    sig_os.push(".sig");
+    let sig_path = PathBuf::from(sig_os);
+    let sig = match std::fs::symlink_metadata(&sig_path) {
+        Ok(metadata) if metadata.is_file() => {
+            match read_bounded(
+                &sig_path,
+                max_bytes.saturating_sub(bytes.len()),
+                ".ir.sig artifact",
+            ) {
+                Ok(sig) => Some(sig),
+                Err(error) => return ir_inspect_failure(IrInspectFailure::Read(error), json),
+            }
+        }
+        Ok(_) => {
+            return ir_inspect_failure(
+                IrInspectFailure::Read(BoundedReadFailure::Input {
+                    subject: ".ir.sig artifact",
+                    detail: format!("{} is not a regular file", sig_path.display()),
+                }),
+                json,
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return ir_inspect_failure(
+                IrInspectFailure::Read(BoundedReadFailure::Input {
+                    subject: ".ir.sig artifact",
+                    detail: format!("cannot inspect {}: {error}", sig_path.display()),
+                }),
+                json,
+            );
+        }
+    };
+    inspect_ir_bytes_with_sig(&bytes, sig.as_deref(), max_bytes, json, declarations)
 }
 
 #[derive(Debug)]
@@ -19595,11 +19641,15 @@ mod tests {
     /// `Lean/Util/Profile.ir` of the pinned toolchain. Every figure asserted
     /// below was counted from the pin's own printout of that file
     /// (`fln-olean/fixtures/ir/Lean.Util.Profile.irdump`), not from this reader.
+    use super::inspect_ir_bytes_with_sig;
     const PINNED_IR: &[u8] = include_bytes!("../../fln-olean/fixtures/ir/Lean.Util.Profile.ir");
+    const PINNED_IR_SIG: &[u8] =
+        include_bytes!("../../fln-olean/fixtures/ir/Lean.Util.Profile.ir.sig");
 
     #[test]
     fn ir_inspect_reports_a_real_pinned_ir_file_in_human_and_robot_forms() {
-        let robot = inspect_ir_bytes(PINNED_IR, PINNED_IR.len(), true, false);
+        let robot =
+            inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), PINNED_IR.len(), true, false);
         assert_eq!(robot.exit_code, 0, "{}", robot.stderr);
         assert!(robot.stderr.is_empty());
         for expected in [
@@ -19623,7 +19673,8 @@ mod tests {
         // Without --declarations the listing is absent, not empty.
         assert!(!robot.stdout.contains("declarationNames"));
 
-        let listed = inspect_ir_bytes(PINNED_IR, PINNED_IR.len(), true, true);
+        let listed =
+            inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), PINNED_IR.len(), true, true);
         assert_eq!(listed.exit_code, 0, "{}", listed.stderr);
         assert!(
             listed
@@ -19632,7 +19683,13 @@ mod tests {
         );
         assert!(listed.stdout.contains("\"declarationNamesOmitted\":0"));
 
-        let human = inspect_ir_bytes(PINNED_IR, PINNED_IR.len(), false, false);
+        let human = inspect_ir_bytes_with_sig(
+            PINNED_IR,
+            Some(PINNED_IR_SIG),
+            PINNED_IR.len(),
+            false,
+            false,
+        );
         assert_eq!(human.exit_code, 0, "{}", human.stderr);
         assert!(
             human
@@ -19647,7 +19704,8 @@ mod tests {
         assert!(human.stdout.contains("direct call edges: 56\n"));
         assert!(human.stdout.contains("extern: Lean.profileit\n"));
         assert!(!human.stdout.contains("declaration: "));
-        let human_listed = inspect_ir_bytes(PINNED_IR, PINNED_IR.len(), false, true);
+        let human_listed =
+            inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), PINNED_IR.len(), false, true);
         assert_eq!(human_listed.stdout.matches("declaration: ").count(), 45);
     }
 
@@ -19677,11 +19735,11 @@ mod tests {
 
         // The capture allowance is 64 times the byte allowance: one byte of the
         // latter cannot hold this file's entries.
-        let exhausted = inspect_ir_bytes(PINNED_IR, 1, true, false);
+        let exhausted = inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), 1, true, false);
         assert_eq!(exhausted.exit_code, 3, "{}", exhausted.stderr);
         assert!(exhausted.stdout.is_empty());
         assert!(exhausted.stderr.contains("\"class\":\"resource\""));
-        let human = inspect_ir_bytes(PINNED_IR, 1, false, false);
+        let human = inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), 1, false, false);
         assert_eq!(human.exit_code, 3);
         assert!(human.stderr.starts_with("fln ir inspect: resource: "));
 
@@ -19697,12 +19755,12 @@ mod tests {
         assert!(
             wired
                 .stdout
-                .contains("\"declarations\":42,\"functions\":42,\"externs\":0")
+                .contains("\"declarations\":34,\"functions\":34,\"externs\":0")
         );
         assert!(
             wired
                 .stdout
-                .contains("\"directCallEdges\":51,\"distinctCallTargets\":24")
+                .contains("\"directCallEdges\":39,\"distinctCallTargets\":20")
         );
         assert!(wired.stdout.contains("\"targetsDeclaredElsewhere\":5"));
         assert!(wired.stdout.contains("\"declarationNames\":[\"Nat.blt\","));

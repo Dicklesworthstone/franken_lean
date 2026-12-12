@@ -14,6 +14,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const NAT: &[u8] = include_bytes!("../fixtures/ir/Init.Data.Nat.Basic.ir");
+const NAT_SIG: &[u8] = include_bytes!("../fixtures/ir/Init.Data.Nat.Basic.ir.sig");
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 fn name(text: &str) -> Name {
@@ -58,7 +59,7 @@ impl Drop for Scratch {
 /// Re-envelope an UNCHANGED declaration payload from the real pinned fixture.
 /// The wrapper header is synthetic: this is not a Reference byte-identity test.
 fn isolated(declaration: Option<&str>) -> Vec<u8> {
-    let view = OleanView::parse(NAT).unwrap();
+    let view = OleanView::parse_with_dependencies(NAT, &[NAT_SIG]).unwrap();
     let blocks = view
         .extension_payloads(WalkBudget::default(), 1 << 30)
         .unwrap();

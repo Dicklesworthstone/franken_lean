@@ -40,18 +40,20 @@ use fln_rt::region::{audit, compact};
 const PAYLOAD_CAP: usize = 1 << 30;
 
 /// `Init/Data/Nat/Basic.ir` and `Lean/Util/Profile.ir` of the pinned toolchain,
-/// byte for byte, each beside the pin's printout of it. Between them they hold
-/// 25 of the 28 forms the toolchain's IR uses; `uproj`, `uset` and `del` occur
-/// only in the on-demand sweep.
-const FIXTURES: [(&str, &[u8], &str); 2] = [
+/// byte for byte alongside their `.ir.sig` companions and the pin's printouts.
+/// Between them they hold 25 of the 28 forms the toolchain's IR uses; `uproj`,
+/// `uset` and `del` occur only in the on-demand sweep.
+const FIXTURES: [(&str, &[u8], &[u8], &str); 2] = [
     (
         "Init/Data/Nat/Basic.ir",
         include_bytes!("../fixtures/ir/Init.Data.Nat.Basic.ir"),
+        include_bytes!("../fixtures/ir/Init.Data.Nat.Basic.ir.sig"),
         include_str!("../fixtures/ir/Init.Data.Nat.Basic.irdump"),
     ),
     (
         "Lean/Util/Profile.ir",
         include_bytes!("../fixtures/ir/Lean.Util.Profile.ir"),
+        include_bytes!("../fixtures/ir/Lean.Util.Profile.ir.sig"),
         include_str!("../fixtures/ir/Lean.Util.Profile.irdump"),
     ),
 ];
@@ -61,9 +63,17 @@ fn n(text: &str) -> Name {
 }
 
 /// The extension blocks of one `.ir` file and the name list the pin stored in
-/// the same file's `extraConstNames`.
-fn open(bytes: &[u8]) -> Result<(Vec<OpaqueExtensionBlock>, Vec<Name>), String> {
-    let view = OleanView::parse(bytes).map_err(|error| format!("parse: {error}"))?;
+/// the same file's `extraConstNames`. When a Lean v4.36.0+ `.ir.sig` companion
+/// is supplied, the `.ir` region is parsed against that dependency region.
+fn open_with_sig(
+    bytes: &[u8],
+    sig: Option<&[u8]>,
+) -> Result<(Vec<OpaqueExtensionBlock>, Vec<Name>), String> {
+    let view = match sig {
+        Some(sig) => OleanView::parse_with_dependencies(bytes, &[sig]),
+        None => OleanView::parse(bytes),
+    }
+    .map_err(|error| format!("parse: {error}"))?;
     let blocks = view
         .extension_payloads(WalkBudget::default(), PAYLOAD_CAP)
         .map_err(|error| format!("extension payloads: {error}"))?;
@@ -73,8 +83,26 @@ fn open(bytes: &[u8]) -> Result<(Vec<OpaqueExtensionBlock>, Vec<Name>), String> 
     Ok((blocks, names))
 }
 
+fn open(bytes: &[u8]) -> Result<(Vec<OpaqueExtensionBlock>, Vec<Name>), String> {
+    open_with_sig(bytes, None)
+}
+
+fn open_path(path: &Path) -> Result<(Vec<OpaqueExtensionBlock>, Vec<Name>), String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let sig_path = path.with_extension("ir.sig");
+    let sig = sig_path
+        .is_file()
+        .then(|| {
+            std::fs::read(&sig_path)
+                .map_err(|error| format!("read {}: {error}", sig_path.display()))
+        })
+        .transpose()?;
+    open_with_sig(&bytes, sig.as_deref())
+}
+
 fn fixture(index: usize) -> (Vec<OpaqueExtensionBlock>, IrModule) {
-    let (blocks, _) = open(FIXTURES[index].1).expect("committed fixture opens");
+    let (blocks, _) =
+        open_with_sig(FIXTURES[index].1, Some(FIXTURES[index].2)).expect("committed fixture opens");
     let module = decode_ir(&blocks, IrDecodeLimits::default()).expect("committed fixture decodes");
     (blocks, module)
 }
@@ -462,11 +490,19 @@ fn the_pin_reads_and_executes_fresh_native_ir_and_detects_changed_or_corrupt_out
     // header and opaque package metadata. No compiled body is decoded or reused
     // in the fresh IR below. This tests the writer/consumer, NOT source codegen.
     let original = std::fs::read(dir.join("FreshIrProbe.ir")).unwrap();
+    let original_sig_path = dir.join("FreshIrProbe.ir.sig");
+    let original_sig = original_sig_path
+        .is_file()
+        .then(|| std::fs::read(&original_sig_path).unwrap());
     std::fs::write(dir.join("original.ir"), &original).unwrap();
-    let view = OleanView::parse(&original).unwrap();
+    let view = match &original_sig {
+        Some(sig) => OleanView::parse_with_dependencies(&original, &[sig.as_slice()]),
+        None => OleanView::parse(&original),
+    }
+    .unwrap();
     let module = view.module_data(WalkBudget::default()).unwrap();
     let extra_names = view.extra_const_names(WalkBudget::default()).unwrap();
-    let (blocks, _) = open(&original).unwrap();
+    let (blocks, _) = open_with_sig(&original, original_sig.as_deref()).unwrap();
     let additional: Vec<_> = blocks
         .iter()
         .filter(|block| {
@@ -716,8 +752,8 @@ fn the_pin_reads_and_executes_fresh_native_ir_and_detects_changed_or_corrupt_out
 
 #[test]
 fn two_real_ir_files_decode_to_exactly_what_the_pin_prints() {
-    for (module_path, bytes, pin_printout) in FIXTURES {
-        let (blocks, listed) = open(bytes).expect("committed fixture opens");
+    for (module_path, bytes, sig, pin_printout) in FIXTURES {
+        let (blocks, listed) = open_with_sig(bytes, Some(sig)).expect("committed fixture opens");
         let module =
             decode_ir(&blocks, IrDecodeLimits::default()).expect("committed fixture decodes");
         let pin_lines: Vec<&str> = pin_printout.lines().collect();
@@ -794,7 +830,7 @@ fn the_fixtures_exercise_the_forms_the_differential_claims() {
         ],
         "the per-commit differential covers exactly these forms"
     );
-    assert_eq!(forms["Decl.fdecl"], 85);
+    assert_eq!(forms["Decl.fdecl"], 77);
     assert_eq!(forms["Decl.extern"], 2);
     // The last block of an `.ir` file is the package table; it is named, not read.
     let (_, module) = fixture(0);
@@ -849,7 +885,7 @@ fn every_limit_is_a_resource_stop() {
     let base = IrDecodeLimits::default();
     stopped(
         IrDecodeLimits {
-            max_decls: 41,
+            max_decls: 33,
             ..base
         },
         "IR declarations",
@@ -1024,7 +1060,7 @@ fn live_pinned_ir_retains_named_and_standalone_initializers_in_source_order() {
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let (blocks, _) = open(&std::fs::read(dir.join("InitializerModule.ir")).unwrap()).unwrap();
+    let (blocks, _) = open_path(&dir.join("InitializerModule.ir")).unwrap();
     let module = decode_ir(&blocks, IrDecodeLimits::default()).unwrap();
     assert_eq!(
         module.initializers,
@@ -1182,7 +1218,7 @@ fn initializer_and_code_records_share_all_decode_budgets() {
             ..Default::default()
         },
         IrDecodeLimits {
-            max_nodes: 3,
+            max_nodes: 4,
             ..Default::default()
         },
     ] {
@@ -1199,7 +1235,7 @@ fn initializer_and_code_records_share_all_decode_budgets() {
         max_bytes: code_bytes + init_bytes,
         max_objects: code_objects + init_objects,
         max_decls: 2,
-        max_nodes: 4,
+        max_nodes: 5,
         ..Default::default()
     };
     let module = decode_ir(&[declaration, initializer], exact).unwrap();
@@ -1624,8 +1660,7 @@ fn sweep(root: &Path, lean: Option<&Path>) -> Sweep {
                     theirs.push(line);
                 }
             }
-            let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("read {shown}: {error}"));
-            let (blocks, listed) = match open(&bytes) {
+            let (blocks, listed) = match open_path(path) {
                 Ok(opened) => opened,
                 Err(error) => {
                     out.rows.push(format!("{shown}\tcontainer\t{error}"));
@@ -1713,12 +1748,18 @@ fn the_committed_files_and_printouts_are_the_pins_own() {
         return;
     };
     let script = fln_core::checked_workspace_root!().join("scripts/tribunal/ir_dump.lean");
-    for (module_path, bytes, committed) in FIXTURES {
+    for (module_path, bytes, sig, committed) in FIXTURES {
         let path = lib.join(module_path);
         let installed = std::fs::read(&path).expect("the pin has this module");
         assert!(
             installed == bytes,
             "{module_path}: the committed file is not the pin's"
+        );
+        let sig_path = path.with_extension("ir.sig");
+        let installed_sig = std::fs::read(&sig_path).expect("the pin has this .ir.sig companion");
+        assert!(
+            installed_sig == sig,
+            "{module_path}.sig: the committed companion is not the pin's"
         );
         let output = Command::new(&lean)
             .arg("--run")
@@ -1742,32 +1783,104 @@ fn the_committed_files_and_printouts_are_the_pins_own() {
             "{module_path}: the committed printout is stale"
         );
     }
-    // The `.olean` fixture is this repository's own file, so only its printout is re-derived.
+    // The committed `g05_pilot.olean` is a historical G0-5 spike fixture pinned with
+    // `v4.32.0` evidence receipts (`rebuild.rs`, `g0_spike_decision_model.rs`). When
+    // the installed pin matches its header commit, re-derive its printout directly;
+    // when the pin has moved to a newer Lean epoch whose loader refuses older olean
+    // headers, compile `g05_pilot.lean` live with the installed pin and verify our
+    // `.olean`-embedded IR decoder matches what the pin prints for that fresh artifact.
     let olean =
         fln_core::checked_workspace_root!().join("crates/fln-olean/fixtures/g05_pilot.olean");
-    let output = Command::new(&lean)
-        .arg("--run")
-        .arg(&script)
-        .arg(&olean)
+    let githash_out = Command::new(&lean)
+        .arg("--githash")
         .output()
-        .expect("the pinned lean starts");
-    assert!(
-        output.status.success(),
-        "g05_pilot.olean: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let printed = String::from_utf8(output.stdout).expect("the pin prints UTF-8");
-    let declarations: Vec<&str> = printed
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .collect();
-    let committed: Vec<&str> = include_str!("../fixtures/ir/g05_pilot.olean.irdump")
-        .lines()
-        .collect();
-    assert!(
-        declarations == committed,
-        "g05_pilot.olean: the committed printout is stale"
-    );
+        .expect("the pinned lean reports its githash");
+    assert!(githash_out.status.success());
+    let pin_githash = String::from_utf8(githash_out.stdout).expect("githash UTF-8");
+    let pin_githash = pin_githash.trim();
+    let committed_olean_bytes = std::fs::read(&olean).expect("g05_pilot.olean is readable");
+    let committed_header = OleanView::parse(&committed_olean_bytes)
+        .expect("g05_pilot.olean header parses")
+        .header;
+    if committed_header.githash == pin_githash {
+        let output = Command::new(&lean)
+            .arg("--run")
+            .arg(&script)
+            .arg(&olean)
+            .output()
+            .expect("the pinned lean starts");
+        assert!(
+            output.status.success(),
+            "g05_pilot.olean: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let printed = String::from_utf8(output.stdout).expect("the pin prints UTF-8");
+        let declarations: Vec<&str> = printed
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect();
+        let committed: Vec<&str> = include_str!("../fixtures/ir/g05_pilot.olean.irdump")
+            .lines()
+            .collect();
+        assert!(
+            declarations == committed,
+            "g05_pilot.olean: the committed printout is stale"
+        );
+    } else {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("fln-ir-g05-pilot-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir created");
+        std::fs::write(
+            dir.join("g05_pilot.lean"),
+            include_str!("../fixtures/g05_pilot.lean"),
+        )
+        .expect("pilot source written");
+        let fresh_olean = dir.join("g05_pilot.olean");
+        let compiled = Command::new(&lean)
+            .current_dir(&dir)
+            .args(["-o", "g05_pilot.olean", "g05_pilot.lean"])
+            .output()
+            .expect("the pinned lean compiles g05_pilot.lean");
+        assert!(
+            compiled.status.success(),
+            "g05_pilot.lean compile failed: {}{}",
+            String::from_utf8_lossy(&compiled.stdout),
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let output = Command::new(&lean)
+            .arg("--run")
+            .arg(&script)
+            .arg(&fresh_olean)
+            .output()
+            .expect("the pinned lean dumps live g05_pilot.olean");
+        assert!(
+            output.status.success(),
+            "live g05_pilot.olean: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let printed = String::from_utf8(output.stdout).expect("the pin prints UTF-8");
+        let theirs: Vec<&str> = printed
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect();
+        let (blocks, _) = open_path(&fresh_olean).expect("live g05_pilot.olean opens");
+        let module =
+            decode_ir(&blocks, IrDecodeLimits::default()).expect("live g05_pilot.olean decodes");
+        let ours: Vec<String> = module.decls.iter().map(spell_decl).collect();
+        assert_eq!(ours.len(), theirs.len(), "live g05_pilot.olean decl count");
+        for (index, (o, t)) in ours.iter().zip(&theirs).enumerate() {
+            assert!(
+                o == t,
+                "live g05_pilot.olean declaration {index}: {}",
+                first_difference(o, t)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]
