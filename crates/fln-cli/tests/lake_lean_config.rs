@@ -215,7 +215,7 @@ fn checked_lean_configuration_builds_real_modules_and_refuses_atomically() {
 
     let package = Package::new(reference);
     package.write("lakefile.lean", CONFIG);
-    package.write("lean-toolchain", "leanprover/lean4:v4.32.0\n");
+    package.write("lean-toolchain", "leanprover/lean4:v4.36.0\n");
     for (source, declaration) in [("first", "original"), ("second", "changed")] {
         package.write(
             &format!("sources/{source}/proofs/Support.lean"),
@@ -270,7 +270,7 @@ fn checked_lean_configuration_builds_real_modules_and_refuses_atomically() {
     // configuration supplies its own computed roots.
     let missing_root = failure(package.lake(&["build", "+Bundle:olean"]));
     assert!(
-        missing_root.contains("does not belong to a declared lean_lib root"),
+        missing_root.contains("does not belong to a declared lean_lib or lean_exe root"),
         "{missing_root}"
     );
     assert!(!package.artifact("Bundle").exists());

@@ -134,6 +134,191 @@ impl Context {
         Ok(Some(definition.clone()))
     }
 
+    /// Reduce `type_` speculatively (without mutating caller metavariables) and
+    /// return its inductive head family name when it names an admitted inductive.
+    pub(in crate::source) fn inductive_family_of_type(
+        &mut self,
+        type_: &Expr,
+    ) -> Result<Option<Name>, NatDefinitionElabError> {
+        let mut trial = self.clone();
+        let reduced = trial.whnf_with_transparency(type_, UnificationTransparency::Default, false);
+        self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+        let Ok(reduced) = reduced else {
+            return Ok(None);
+        };
+        let (head, _) = operators::spine(&reduced);
+        let ExprNode::Const { name, .. } = head.node() else {
+            return Ok(None);
+        };
+        Ok(matches!(self.txn.env.find(name), Some(ConstantInfo::Induct(_))).then(|| name.clone()))
+    }
+
+    /// Best-effort, side-effect-free inductive family lookup for each match
+    /// discriminant (local identifiers, constants, and simple applications),
+    /// used only to resolve dotted `@[match_pattern]` heads such as `.isFalse` /
+    /// `.isTrue` under Lean v4.36.0's 1-constructor `class Decidable`.
+    pub(in crate::source) fn pattern_column_families(
+        &mut self,
+        discriminants: &[&Syntax],
+    ) -> Result<Vec<Option<Name>>, NatDefinitionElabError> {
+        let mut families = Vec::with_capacity(discriminants.len());
+        for discriminant in discriminants {
+            self.tick()?;
+            let parts = expect_node(
+                discriminant,
+                &parser_kind(&["Term", "matchDiscr"]),
+                2,
+                "discriminant",
+            )?;
+            let mut syntax = &parts[1];
+            while let Some(inner) = parenthesized_inner(syntax)? {
+                syntax = inner;
+            }
+            let (head, arguments, explicit) = application_parts(syntax)?;
+            let head_type = match head {
+                Syntax::Ident {
+                    val, preresolved, ..
+                } if preresolved.is_empty() => {
+                    if let Some(local) = self.txn.lctx.find_by_user_name(val) {
+                        Some(local.type_.clone())
+                    } else if let Ok(Some(resolved)) = self.resolve_source_name(val) {
+                        self.txn
+                            .env
+                            .find(&resolved)
+                            .map(|info| info.constant_val().type_.clone())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let Some(mut ty) = head_type else {
+                families.push(None);
+                continue;
+            };
+            if !arguments.is_empty() {
+                let mut remaining = arguments.len();
+                while remaining > 0 {
+                    self.tick()?;
+                    let mut trial = self.clone();
+                    let reduced =
+                        trial.whnf_with_transparency(&ty, UnificationTransparency::Default, false);
+                    self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+                    let Ok(reduced) = reduced else {
+                        break;
+                    };
+                    let ExprNode::ForallE {
+                        binder_info, body, ..
+                    } = reduced.node()
+                    else {
+                        break;
+                    };
+                    if explicit || *binder_info == BinderInfo::Default {
+                        remaining -= 1;
+                    }
+                    ty = body.clone();
+                }
+            }
+            families.push(self.inductive_family_of_type(&ty)?);
+        }
+        Ok(families)
+    }
+
+    /// Resolve a dotted pattern head (`.c`) against `family` when `family.c` is
+    /// NOT a constructor of `family` and IS an admitted `@[match_pattern]`
+    /// definition (e.g. `Decidable.isFalse` / `Decidable.isTrue` in Lean v4.36.0).
+    fn pattern_dot_constant(
+        &self,
+        head: &Syntax,
+        family: Option<&Name>,
+        tags: &BTreeSet<Name>,
+    ) -> Result<Option<Name>, NatDefinitionElabError> {
+        let Some(family) = family else {
+            return Ok(None);
+        };
+        let Syntax::Node { kind, args, .. } = head else {
+            return Ok(None);
+        };
+        if kind != &parser_kind(&["Term", "dotIdent"]) {
+            return Ok(None);
+        }
+        let [dot, Syntax::Ident { val, .. }] = args.as_slice() else {
+            return Ok(None);
+        };
+        if !matches!(dot, Syntax::Atom { val, .. } if val == ".") {
+            return Ok(None);
+        }
+        let Some(ConstantInfo::Induct(induct)) = self.txn.env.find(family) else {
+            return Ok(None);
+        };
+        let written = self.source_scope.user_name(family).append_core(val);
+        let direct = family.append_core(val);
+        for candidate in [written, direct] {
+            if !induct.ctors.contains(&candidate) && tags.contains(&candidate) {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(None)
+    }
+
+    /// For a constructor pattern head (`C` or `.c`), return the inductive family
+    /// name of each explicit field in order so nested dotted `@[match_pattern]`
+    /// abbreviations (e.g. `some (.isFalse h)`) resolve their expected family.
+    fn pattern_ctor_field_families(
+        &mut self,
+        head: &Syntax,
+        family: Option<&Name>,
+    ) -> Result<Vec<Option<Name>>, NatDefinitionElabError> {
+        let ctor_name = match head {
+            Syntax::Ident { val, .. } => self
+                .resolve_source_name(val)?
+                .unwrap_or_else(|| val.clone()),
+            Syntax::Node { kind, args, .. } if kind == &parser_kind(&["Term", "dotIdent"]) => {
+                let Some(family) = family else {
+                    return Ok(Vec::new());
+                };
+                let [_, Syntax::Ident { val, .. }] = args.as_slice() else {
+                    return Ok(Vec::new());
+                };
+                let written = self.source_scope.user_name(family).append_core(val);
+                let Some(ConstantInfo::Induct(induct)) = self.txn.env.find(family) else {
+                    return Ok(Vec::new());
+                };
+                induct
+                    .ctors
+                    .iter()
+                    .find(|c| self.source_scope.user_name(c) == written)
+                    .cloned()
+                    .unwrap_or(written)
+            }
+            _ => return Ok(Vec::new()),
+        };
+        let Some(ConstantInfo::Ctor(ctor)) = self.txn.env.find(&ctor_name).cloned() else {
+            return Ok(Vec::new());
+        };
+        let mut ty = ctor.base.type_.clone();
+        let mut fields = Vec::new();
+        let mut index = 0usize;
+        while let ExprNode::ForallE {
+            binder_info,
+            binder_type,
+            body,
+            ..
+        } = ty.node()
+        {
+            let binder_info = *binder_info;
+            let binder_type = binder_type.clone();
+            let next = body.clone();
+            self.tick()?;
+            if index >= ctor.num_params as usize && binder_info == BinderInfo::Default {
+                fields.push(self.inductive_family_of_type(&binder_type)?);
+            }
+            index += 1;
+            ty = next;
+        }
+        Ok(fields)
+    }
+
     /// The constant a pattern's head identifier names, for the `@[match_pattern]` check. A
     /// name that resolves to nothing is a pattern variable at the pin (`processId`, vendored
     /// `Lean/Elab/PatternVar.lean:338`), and so is an internal name this elaborator's own
@@ -156,26 +341,63 @@ impl Context {
         &mut self,
         syntax: &[Syntax],
     ) -> Result<bool, NatDefinitionElabError> {
+        self.has_definition_patterns_with_families(syntax, &[])
+    }
+
+    pub(in crate::source) fn has_definition_patterns_with_families(
+        &mut self,
+        syntax: &[Syntax],
+        column_families: &[Option<Name>],
+    ) -> Result<bool, NatDefinitionElabError> {
         let tags = crate::match_pattern::read(&self.txn.env)
             .map_err(scope::executable::match_pattern_error)?;
         if tags.is_empty() {
             return Ok(false);
         }
-        let mut pending: Vec<_> = syntax.iter().collect();
-        while let Some(syntax) = pending.pop() {
+        let mut pending: Vec<(&Syntax, Option<Name>)> = Vec::new();
+        for item in syntax {
+            if item.kind() == Some(&parser_kind(&["Term", "matchAlt"]))
+                && let Syntax::Node { args, .. } = item
+                && let Some(row_group) = args.get(1)
+                && let Ok([group]) = expect_null_args(row_group, "one pattern row")
+                && let Ok(cols) = sequence(group)
+                && !column_families.is_empty()
+            {
+                for (i, col) in cols.into_iter().enumerate() {
+                    pending.push((col, column_families.get(i).and_then(Clone::clone)));
+                }
+            } else {
+                pending.push((item, None));
+            }
+        }
+        while let Some((syntax, family)) = pending.pop() {
             self.tick()?;
-            let (head, _, _) = application_parts(syntax)?;
+            let (head, arguments, _) = application_parts(syntax)?;
             if self
                 .pattern_head_constant(head)?
                 .is_some_and(|name| tags.contains(&name))
+                || self
+                    .pattern_dot_constant(head, family.as_ref(), &tags)?
+                    .is_some()
             {
                 return Ok(true);
             }
+            if !arguments.is_empty() {
+                let field_families = self.pattern_ctor_field_families(head, family.as_ref())?;
+                for (i, arg) in arguments.into_iter().enumerate() {
+                    pending.push((arg, field_families.get(i).and_then(Clone::clone)));
+                }
+                continue;
+            }
             if let Syntax::Node { kind, args, .. } = syntax {
+                let propagate = kind == &parser_kind(&["Term", "paren"])
+                    || kind == &parser_kind(&["Term", "typeAscription"])
+                    || kind == &parser_kind(&["Term", "namedPattern"]);
                 pending.extend(
                     args.iter()
                         .enumerate()
-                        .filter_map(|(i, arg)| child_is_pattern(kind, i).then_some(arg)),
+                        .filter(|&(i, _)| child_is_pattern(kind, i))
+                        .map(|(_, arg)| (arg, propagate.then(|| family.clone()).flatten())),
                 );
             }
         }
@@ -185,6 +407,7 @@ impl Context {
     pub(super) fn expand_definition_pattern_row(
         &mut self,
         syntax: &Syntax,
+        column_families: &[Option<Name>],
     ) -> Result<Option<Syntax>, NatDefinitionElabError> {
         let tags = crate::match_pattern::read(&self.txn.env)
             .map_err(scope::executable::match_pattern_error)?;
@@ -192,19 +415,67 @@ impl Context {
             return Ok(None);
         }
         enum Task {
-            Visit(Syntax, bool),
+            Visit(Syntax, bool, Option<Name>),
             Build(SourceInfo, Name, usize),
         }
-        let mut pending = vec![Task::Visit(self.copy_pattern_syntax(syntax)?, true)];
+        let mut copied = self.copy_pattern_syntax(syntax)?;
+        let mut pending = Vec::new();
+        let mut unpacked = false;
+        if !column_families.is_empty()
+            && let Syntax::Node {
+                info: outer_info,
+                kind: outer_kind,
+                args: outer_args,
+            } = &mut copied
+            && *outer_kind == Name::from_components(["null"])
+            && outer_args.len() == 1
+            && matches!(
+                outer_args.first(),
+                Some(Syntax::Node { kind, .. }) if *kind == Name::from_components(["null"])
+            )
+        {
+            let outer_info = *outer_info;
+            let outer_kind = outer_kind.clone();
+            let mut inner = outer_args.pop().expect("len 1");
+            if let Syntax::Node {
+                info: inner_info,
+                kind: inner_kind,
+                args: inner_args,
+            } = &mut inner
+            {
+                pending.push(Task::Build(outer_info, outer_kind, 0));
+                pending.push(Task::Build(*inner_info, inner_kind.clone(), 0));
+                let mut col_idx = 0usize;
+                let mut children = Vec::with_capacity(inner_args.len());
+                for arg in std::mem::take(inner_args) {
+                    if matches!(&arg, Syntax::Atom { val, .. } if val == ",") {
+                        children.push(Task::Visit(arg, false, None));
+                    } else {
+                        let fam = column_families.get(col_idx).and_then(Clone::clone);
+                        col_idx += 1;
+                        children.push(Task::Visit(arg, true, fam));
+                    }
+                }
+                pending.extend(children.into_iter().rev());
+                unpacked = true;
+            }
+        }
+        if !unpacked {
+            pending.push(Task::Visit(copied, true, None));
+        }
         let mut values = Vec::new();
         let mut changed = false;
         while let Some(task) = pending.pop() {
             self.tick()?;
             match task {
-                Task::Visit(syntax, false) => values.push(syntax),
-                Task::Visit(mut syntax, true) => {
+                Task::Visit(syntax, false, _) => values.push(syntax),
+                Task::Visit(mut syntax, true, family) => {
                     let (head, arguments, explicit) = application_parts(&syntax)?;
-                    if let Some(name) = self.pattern_head_constant(head)?
+                    let resolved = match self.pattern_head_constant(head)? {
+                        Some(name) => Some(name),
+                        None => self.pattern_dot_constant(head, family.as_ref(), &tags)?,
+                    };
+                    if let Some(name) = resolved
                         && let Some(definition) = self.pattern_definition_in(&name, &tags)?
                     {
                         let expanded = self.expand_definition_pattern(
@@ -214,18 +485,59 @@ impl Context {
                             &tags,
                         )?;
                         changed = true;
-                        pending.push(Task::Visit(expanded, true));
+                        pending.push(Task::Visit(expanded, true, None));
                         continue;
                     }
+                    let child_families = if !arguments.is_empty()
+                        && !arguments
+                            .iter()
+                            .any(|arg| arg.kind() == Some(&parser_kind(&["Term", "namedArgument"])))
+                    {
+                        self.pattern_ctor_field_families(head, family.as_ref())?
+                    } else {
+                        Vec::new()
+                    };
                     if let Syntax::Node { info, kind, args } = &mut syntax {
                         let (info, kind, args) = (*info, kind.clone(), std::mem::take(args));
+                        if kind == parser_kind(&["Term", "app"])
+                            && args.len() == 2
+                            && !child_families.is_empty()
+                            && let [head_node, args_node] = args.as_slice()
+                            && let Syntax::Node {
+                                info: ainfo,
+                                kind: akind,
+                                args: aargs,
+                            } = args_node
+                            && akind == &Name::from_components(["null"])
+                        {
+                            let head_owned = head_node.clone();
+                            let ainfo = *ainfo;
+                            let akind = akind.clone();
+                            let aargs = aargs.clone();
+                            pending.push(Task::Build(info, kind, values.len()));
+                            pending.push(Task::Build(ainfo, akind, values.len() + 1));
+                            let mut arg_tasks = Vec::with_capacity(aargs.len());
+                            for (i, arg) in aargs.into_iter().enumerate() {
+                                let fam = child_families.get(i).and_then(Clone::clone);
+                                arg_tasks.push(Task::Visit(arg, true, fam));
+                            }
+                            pending.extend(arg_tasks.into_iter().rev());
+                            pending.push(Task::Visit(head_owned, false, None));
+                            continue;
+                        }
+                        let propagate = kind == parser_kind(&["Term", "paren"])
+                            || kind == parser_kind(&["Term", "typeAscription"])
+                            || kind == parser_kind(&["Term", "namedPattern"]);
                         pending.push(Task::Build(info, kind.clone(), values.len()));
-                        pending.extend(
-                            args.into_iter()
-                                .enumerate()
-                                .rev()
-                                .map(|(i, arg)| Task::Visit(arg, child_is_pattern(&kind, i))),
-                        );
+                        pending.extend(args.into_iter().enumerate().rev().map(|(i, arg)| {
+                            let visit = child_is_pattern(&kind, i);
+                            let fam = if visit && propagate {
+                                family.clone()
+                            } else {
+                                None
+                            };
+                            Task::Visit(arg, visit, fam)
+                        }));
                     } else {
                         values.push(syntax);
                     }

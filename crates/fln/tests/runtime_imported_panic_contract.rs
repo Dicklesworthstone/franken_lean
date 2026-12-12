@@ -308,7 +308,7 @@ fn imported_panic_returns_the_selected_default_including_partial_and_function_va
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|home| {
-                PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+                PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
             })
         })
         .filter(|path| path.is_dir());

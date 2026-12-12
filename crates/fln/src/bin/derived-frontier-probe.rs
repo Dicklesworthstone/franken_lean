@@ -710,7 +710,7 @@ fn main() -> ExitCode {
         .cloned()
         .or_else(|| std::env::var("FLN_REFERENCE_LIB").ok())
         .unwrap_or_else(|| {
-            "/home/ubuntu/.elan/toolchains/leanprover--lean4---v4.32.0/lib/lean".to_owned()
+            "/home/ubuntu/.elan/toolchains/leanprover--lean4---v4.36.0/lib/lean".to_owned()
         });
     let lib_path = PathBuf::from(&lib_dir);
     if !lib_path.is_dir() {

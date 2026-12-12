@@ -163,7 +163,7 @@ impl Context {
             Occurrences::All(goals) if !goals.is_empty() => goals,
             Occurrences::Listed { index: 0, .. } | Occurrences::All(_) => {
                 return Err(error(TacticError::ConvFailure(
-                    "'pattern' conv tactic failed, pattern was not found".to_owned(),
+                    "`pattern` conv tactic failed, pattern was not found".to_owned(),
                 )));
             }
             Occurrences::Listed {
@@ -173,7 +173,7 @@ impl Context {
             } => {
                 if let Some((wanted, _)) = remaining.back() {
                     return Err(error(TacticError::ConvFailure(format!(
-                        "'pattern' conv tactic failed, pattern was found only {index} times but {} expected",
+                        "`pattern` conv tactic failed, pattern was found only {index} times but {} expected",
                         wanted + 1
                     ))));
                 }
@@ -186,7 +186,7 @@ impl Context {
             .ok_or_else(|| failure(SourceInferenceError::Scope))?;
         if !self.conv_resolve_rhs(&rhs, &result.expr)? {
             return Err(error(TacticError::ConvFailure(
-                "'pattern' conv tactic failed to resolve the right-hand side".to_owned(),
+                "`pattern` conv tactic failed to resolve the right-hand side".to_owned(),
             )));
         }
         self.conv_goals.remove(&goal.id);

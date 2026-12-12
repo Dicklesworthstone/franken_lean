@@ -373,7 +373,11 @@ impl Context {
         discriminants: &[(Expr, Expr)],
         alternatives: &[Syntax],
     ) -> Result<(), NatDefinitionElabError> {
-        let strict = self.has_definition_patterns(alternatives)?;
+        let column_families = discriminants
+            .iter()
+            .map(|(_, ty)| self.inductive_family_of_type(ty))
+            .collect::<Result<Vec<_>, _>>()?;
+        let strict = self.has_definition_patterns_with_families(alternatives, &column_families)?;
         let mut model = Model {
             cx: self,
             assigned: HashMap::new(),

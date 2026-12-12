@@ -140,11 +140,18 @@ fn tripwire_known_symbols_have_recorded_shapes() {
         found.expect("asserted above")
     };
     let push = find("lean_string_push");
-    assert_eq!(push.linkage, abi::Linkage::Export);
+    assert_eq!(push.linkage, abi::Linkage::Inline);
     assert_eq!(push.ret_ownership, abi::Ownership::OwnedRes);
     assert_eq!(push.params.len(), 2);
     assert_eq!(push.params[0].ownership, abi::Ownership::OwnedArg);
     assert_eq!(push.params[1].ownership, abi::Ownership::Value);
+
+    let push_cold = find("lean_string_push_cold");
+    assert_eq!(push_cold.linkage, abi::Linkage::Export);
+    assert_eq!(push_cold.ret_ownership, abi::Ownership::OwnedRes);
+    assert_eq!(push_cold.params.len(), 2);
+    assert_eq!(push_cold.params[0].ownership, abi::Ownership::OwnedArg);
+    assert_eq!(push_cold.params[1].ownership, abi::Ownership::Value);
 
     let mark = find("lean_mark_persistent");
     assert_eq!(mark.linkage, abi::Linkage::Export);
@@ -166,8 +173,8 @@ fn layout_constants_are_recorded() {
     assert_eq!(abi::CLOSURE_MAX_ARGS, 16);
     assert_eq!(abi::OBJECT_SIZE_DELTA, 8);
     assert_eq!(abi::MAX_SMALL_OBJECT_SIZE, 4096);
-    assert_eq!(abi::MAX_CTOR_FIELDS, 256);
-    assert_eq!(abi::MAX_CTOR_SCALARS_SIZE, 1024);
+    assert_eq!(abi::MAX_CTOR_NUM_OBJS, 255);
+    assert_eq!(abi::MAX_CTOR_SCALARS_SIZE, 1023);
     assert!(abi::MAX_SMALL_NAT_EXPR.contains("SIZE_MAX"));
 }
 
@@ -177,5 +184,5 @@ fn pin_binding_is_present() {
     assert!(abi::PIN_COMMIT.chars().all(|c| c.is_ascii_hexdigit()));
     assert_eq!(abi::LEAN_H_SHA256.len(), 64);
     assert_eq!(abi::INVENTORY_DIGEST.len(), 64);
-    assert_eq!(abi::PIN_TAG, "v4.32.0");
+    assert_eq!(abi::PIN_TAG, "v4.36.0");
 }

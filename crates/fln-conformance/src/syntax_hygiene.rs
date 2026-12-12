@@ -42,9 +42,9 @@ pub const MANIFEST_SCHEMA: &str = "fln-g04-syntax-manifest/1";
 pub const REFERENCE_SCHEMA: &str = "fln-g04-reference/1";
 pub const SEMANTIC_SCHEMA: &str = "fln-g04-semantic/1";
 pub const TELEMETRY_SCHEMA: &str = "fln-g04-telemetry/1";
-pub const REFERENCE_TAG: &str = "v4.32.0";
-pub const REFERENCE_COMMIT: &str = "8c9756b28d64dab099da31a4c09229a9e6a2ef35";
-pub const CORPUS_COMMIT: &str = "81a5d257c8e410db227a6665ed08f64fea08e997";
+pub const REFERENCE_TAG: &str = "v4.36.0";
+pub const REFERENCE_COMMIT: &str = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
+pub const CORPUS_COMMIT: &str = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842";
 pub const TRACE_CONTRACT_SCHEMA: &str = "fln-g09-trace-replay/1";
 
 const MANIFEST_TEXT: &str = include_str!("../fixtures/g04_syntax_manifest.tsv");

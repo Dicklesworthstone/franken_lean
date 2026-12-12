@@ -197,7 +197,7 @@ impl Encoder {
         // The Signature/Param layouts below are independently visible in the
         // pin's stage0/stdlib/Lean/Compiler/LCNF/Basic.c default constructors.
         // A repin must audit them instead of silently carrying field guesses.
-        if format::PIN_COMMIT != "8c9756b28d64dab099da31a4c09229a9e6a2ef35" {
+        if format::PIN_COMMIT != "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9" {
             return Err(WriteError::Unsupported {
                 what: "LCNF compiler signatures have not been audited for this pin",
             });

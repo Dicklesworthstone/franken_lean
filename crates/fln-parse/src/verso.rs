@@ -75,6 +75,7 @@ fn many<T>(
 }
 
 /// `String.quote`.
+#[cfg(test)]
 fn quote(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
@@ -95,6 +96,7 @@ fn quote(text: &str) -> String {
 }
 
 /// `unescapeStr`: each backslash stands for the character after it.
+#[cfg(test)]
 fn unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
@@ -113,12 +115,16 @@ fn is_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r' | '\n')
 }
 
-fn kind(name: &str) -> Name {
-    Name::from_components(["Lean", "Doc", "Syntax", name])
+fn parser_kind(parts: &[&str]) -> Name {
+    let mut name = Name::from_components(["Lean", "Doc", "Parser"]);
+    for part in parts {
+        name = Name::str(name, *part);
+    }
+    name
 }
 
-fn syntax(name: &str, args: Vec<Syntax>) -> Syntax {
-    Syntax::node(kind(name), args)
+fn syntax(parts: &[&str], args: Vec<Syntax>) -> Syntax {
+    Syntax::node(parser_kind(parts), args)
 }
 
 /// An atom over `start..end` (`asStringFn`, `chFn`), or zero-width at `start` (`fakeAtomHere`).
@@ -132,11 +138,6 @@ fn atom(start: usize, end: usize, val: impl Into<String>) -> Syntax {
         },
         val,
     )
-}
-
-/// `fakeAtom` with no source information.
-fn fake(val: &str) -> Syntax {
-    Syntax::atom(SourceInfo::None, val)
 }
 
 /// A literal node (`str`, `num`) over one atom.
@@ -194,7 +195,9 @@ pub(crate) fn body(text: &str, start: usize, close: usize) -> Option<Body> {
     // `document`: spaces, blank lines, then blocks.
     let at = doc.blank_lines(doc.spaces(start));
     match doc.blocks(&Blocks::default(), at, false) {
-        Ok((blocks, end)) if end >= close => Some(Body::Blocks(blocks)),
+        Ok((blocks, end)) if end >= close => {
+            Some(Body::Blocks(syntax(&["document"], vec![blocks])))
+        }
         Ok(_) | Err(Stop::Fail(_) | Stop::Recovered) => Some(Body::Failure),
         Err(Stop::Unsupported) => None,
     }
@@ -401,11 +404,11 @@ impl Doc<'_> {
                 }
                 let end = pos + 1;
                 let string = literal("str", atom(at, end, &self.text[at..end]));
-                Ok((syntax("arg_str", vec![string]), end))
+                Ok((syntax(&["ArgVal", "str"], vec![string]), end))
             }
             Some(c) if is_id_first(c) || c == '«' => {
                 let (name, end) = self.ident(at)?;
-                Ok((syntax("arg_ident", vec![name]), end))
+                Ok((syntax(&["ArgVal", "ident"], vec![name]), end))
             }
             Some(c) if c.is_ascii_digit() => {
                 let end = at
@@ -420,7 +423,7 @@ impl Doc<'_> {
                     return Err(Stop::Unsupported);
                 }
                 let numeral = literal("num", atom(at, end, &self.text[at..end]));
-                Ok((syntax("arg_num", vec![numeral]), end))
+                Ok((syntax(&["ArgVal", "num"], vec![numeral]), end))
             }
             _ => Err(Stop::Fail(at)),
         }
@@ -435,7 +438,10 @@ impl Doc<'_> {
                 }
                 let (name, end) = self.ident(at + 1).map_err(recovered)?;
                 let flag = if sign == '+' { "flag_on" } else { "flag_off" };
-                Ok((syntax(flag, vec![atom(at, at + 1, sign), name]), end))
+                Ok((
+                    syntax(&["Arg", flag], vec![atom(at, at + 1, sign), name]),
+                    end,
+                ))
             }
             Some('(') => {
                 let (name, pos) = self.ident(self.spaces(at + 1)).map_err(recovered)?;
@@ -449,7 +455,7 @@ impl Doc<'_> {
                     return Err(Stop::Recovered);
                 }
                 let named = syntax(
-                    "named",
+                    &["Arg", "named"],
                     vec![
                         atom(at, at + 1, "("),
                         name,
@@ -464,19 +470,19 @@ impl Doc<'_> {
                 Ok((name, pos)) => {
                     let assign = self.spaces(pos);
                     if !self.starts(assign, ":=") {
-                        let ident = syntax("arg_ident", vec![name]);
-                        return Ok((syntax("anon", vec![ident]), assign));
+                        let ident = syntax(&["ArgVal", "ident"], vec![name]);
+                        return Ok((syntax(&["Arg", "anon"], vec![ident]), assign));
                     }
                     let (value, pos) = self.value(self.spaces(assign + 2))?;
                     let named = syntax(
-                        "named_no_paren",
+                        &["Arg", "named_no_paren"],
                         vec![name, atom(assign, assign + 2, ":="), value],
                     );
                     Ok((named, self.spaces(pos)))
                 }
                 Err(Stop::Fail(_)) => {
                     let (value, end) = self.value(at)?;
-                    Ok((syntax("anon", vec![value]), end))
+                    Ok((syntax(&["Arg", "anon"], vec![value]), end))
                 }
                 Err(stop) => Err(stop),
             },
@@ -521,7 +527,7 @@ impl Doc<'_> {
         }
     }
 
-    /// `text`: a run of text characters, unescaped and quoted.
+    /// `text`: a run of text characters, stored raw in `Lean.Doc.Parser.versoText`.
     fn text(&self, at: usize) -> Parsed<(Syntax, usize)> {
         let mut end = self.text_char(at)?;
         loop {
@@ -531,9 +537,14 @@ impl Doc<'_> {
                 Err(stop) => return Err(stop),
             }
         }
-        let val = quote(&unescape(&self.text[at..end]));
         Ok((
-            syntax("text", vec![literal("str", atom(at, end, val))]),
+            syntax(
+                &["Inline", "text"],
+                vec![syntax(
+                    &["versoText"],
+                    vec![atom(at, end, &self.text[at..end])],
+                )],
+            ),
             end,
         ))
     }
@@ -547,11 +558,17 @@ impl Doc<'_> {
         if self.peek(next) == Some('\n') || self.block_opener(next) {
             return Err(Stop::Fail(at));
         }
-        let newline = literal("str", atom(at, at + 1, "\"\\n\""));
-        Ok((
-            syntax("linebreak", vec![atom(at, at, "line!"), newline]),
-            at + 1,
-        ))
+        let newline = Syntax::atom(
+            SourceInfo::Original {
+                leading: ByteSpan::empty_at(BytePos(at)),
+                pos: BytePos(at),
+                trailing: ByteSpan::new(BytePos(at + 1), BytePos(next))
+                    .expect("spaces never moves backwards"),
+                end_pos: BytePos(at + 1),
+            },
+            "\n",
+        );
+        Ok((syntax(&["Inline", "linebreak"], vec![newline]), next))
     }
 
     /// `inline`: text, a line break, or a delimited inline.
@@ -597,8 +614,11 @@ impl Doc<'_> {
             None if self.peek(at) == Some(mark) => self.run(at, mark),
             None | Some(0 | 1) => return Err(Stop::Fail(at)),
             Some(depth) => {
-                // `atMostFn (depth - 1)`, which refuses a further mark after taking them all.
-                let mut pos = at;
+                // `expectFn (· == char) >> atMostFn (d - 2) ...` (`Lean/DocString/Parser.lean:1131`).
+                if self.peek(at) != Some(mark) {
+                    return Err(Stop::Fail(at));
+                }
+                let mut pos = at + 1;
                 while pos - at < depth - 1 && self.peek(pos) == Some(mark) {
                     pos += 1;
                 }
@@ -636,19 +656,26 @@ impl Doc<'_> {
         if after_space || !closes {
             return Err(Stop::Recovered);
         }
+        let delim = if mark == '*' {
+            "boldDelimiter"
+        } else {
+            "emphDelimiter"
+        };
         let node = syntax(
-            name,
+            &["Inline", name],
             vec![
-                atom(at, opened, &self.text[at..opened]),
+                syntax(&[delim], vec![atom(at, opened, &self.text[at..opened])]),
                 null_node(inlines),
-                atom(close, closed, &self.text[close..closed]),
+                syntax(
+                    &[delim],
+                    vec![atom(close, closed, &self.text[close..closed])],
+                ),
             ],
         );
         Ok((node, closed))
     }
 
-    /// `code`: a run of backticks, content holding only shorter runs, and the same run. The
-    /// content is quoted as written and, between a space at each end, trimmed of them (`normFn`).
+    /// `code`: a run of backticks, content holding only shorter runs, and the same run.
     fn code(&self, at: usize) -> Parsed<(Syntax, usize)> {
         let opened = self.run(at, '`');
         if opened == at {
@@ -670,27 +697,41 @@ impl Doc<'_> {
         if close == opened || self.run(close, '`') - close != count {
             return Err(Stop::Recovered);
         }
-        let quoted = quote(&self.text[opened..close]);
-        let trimmed = quoted
-            .get(2..quoted.len().saturating_sub(2))
-            .filter(|core| {
-                quoted.len() >= 4
-                    && quoted.starts_with("\" ")
-                    && quoted.ends_with(" \"")
-                    && core.chars().any(|c| c != ' ')
-            })
-            .map(|core| format!("\"{core}\""));
-        let content = match trimmed {
-            Some(val) => atom(opened + 1, close - 1, val),
-            None => atom(opened, close, quoted),
+        let raw = &self.text[opened..close];
+        let (content_start, content_end) = if raw.len() >= 2
+            && raw.starts_with(' ')
+            && raw.ends_with(' ')
+            && raw[1..raw.len() - 1].chars().any(|c| c != ' ')
+        {
+            (opened + 1, close - 1)
+        } else {
+            (opened, close)
         };
+        let mut lines = Vec::new();
+        let mut line_start = content_start;
+        while line_start < content_end {
+            let line_end = self.text[line_start..content_end]
+                .find('\n')
+                .map_or(content_end, |off| line_start + off + 1);
+            lines.push(syntax(
+                &["versoCodeLine"],
+                vec![atom(line_start, line_end, &self.text[line_start..line_end])],
+            ));
+            line_start = line_end;
+        }
         let closed = close + count;
         let node = syntax(
-            "code",
+            &["Inline", "code"],
             vec![
-                atom(at, opened, &self.text[at..opened]),
-                literal("str", content),
-                atom(close, closed, &self.text[close..closed]),
+                syntax(
+                    &["codeDelimiter"],
+                    vec![atom(at, opened, &self.text[at..opened])],
+                ),
+                syntax(&["versoCode"], vec![null_node(lines)]),
+                syntax(
+                    &["codeDelimiter"],
+                    vec![atom(close, closed, &self.text[close..closed])],
+                ),
             ],
         );
         Ok((node, closed))
@@ -698,14 +739,17 @@ impl Doc<'_> {
 
     /// `math`: `$$` or `$` before inline code.
     fn math(&self, at: usize) -> Parsed<(Syntax, usize)> {
-        for (opener, name) in [("$$", "display_math"), ("$", "inline_math")] {
+        for (opener, name, marker) in [
+            ("$$", "display_math", "displayMathMarker"),
+            ("$", "inline_math", "inlineMathMarker"),
+        ] {
             if !self.starts(at, opener) {
                 continue;
             }
             match self.code(at + opener.len()) {
                 Ok((code, end)) => {
-                    let opener = atom(at, at + opener.len(), opener);
-                    return Ok((syntax(name, vec![opener, code]), end));
+                    let opener = syntax(&[marker], vec![atom(at, at + opener.len(), opener)]);
+                    return Ok((syntax(&["Inline", name], vec![opener, code]), end));
                 }
                 Err(Stop::Fail(_)) => {}
                 Err(stop) => return Err(stop),
@@ -714,8 +758,7 @@ impl Doc<'_> {
         Err(Stop::Fail(at))
     }
 
-    /// `role`: `{name args}`, then bracketed inlines or one delimited inline (between fake
-    /// brackets).
+    /// `role`: `{name args}`, then bracketed inlines or one delimited inline.
     fn role(&self, ctxt: Inlines, at: usize) -> Parsed<(Syntax, usize)> {
         if self.peek(at) != Some('{') {
             return Err(Stop::Fail(at));
@@ -738,16 +781,20 @@ impl Doc<'_> {
                 return Err(Stop::Recovered);
             }
             parts.extend([
-                atom(open, open + 1, "["),
+                null_node(vec![atom(open, open + 1, "[")]),
                 null_node(inlines),
-                atom(bracket, bracket + 1, "]"),
+                null_node(vec![atom(bracket, bracket + 1, "]")]),
             ]);
-            return Ok((syntax("role", parts), bracket + 1));
+            return Ok((syntax(&["Inline", "role"], parts), bracket + 1));
         }
         match self.delimited(ctxt, open) {
             Ok((inline, end)) => {
-                parts.extend([fake("["), null_node(vec![inline]), fake("]")]);
-                Ok((syntax("role", parts), end))
+                parts.extend([
+                    null_node(Vec::new()),
+                    null_node(vec![inline]),
+                    null_node(Vec::new()),
+                ]);
+                Ok((syntax(&["Inline", "role"], parts), end))
             }
             Err(Stop::Fail(_)) => Err(Stop::Fail(open)),
             Err(stop) => Err(stop),
@@ -770,16 +817,11 @@ impl Doc<'_> {
         }
     }
 
-    /// A quoted string literal over `start..end`, as written.
-    fn written(&self, start: usize, end: usize) -> Syntax {
-        literal("str", atom(start, end, quote(&self.text[start..end])))
-    }
-
     /// `linkTarget`: `[ref]` or `(url)`, at least one character inside.
     fn link_target(&self, at: usize) -> Parsed<(Syntax, usize)> {
-        let (name, open, close) = match self.peek(at) {
-            Some('[') => ("ref", "[", ']'),
-            Some('(') => ("url", "(", ')'),
+        let (name, payload_kind, open, close) = match self.peek(at) {
+            Some('[') => ("ref", "versoRef", "[", ']'),
+            Some('(') => ("url", "versoLinkUrl", "(", ')'),
             _ => return Err(Stop::Fail(at)),
         };
         let start = at + 1;
@@ -794,10 +836,13 @@ impl Doc<'_> {
             return Err(Stop::Recovered);
         }
         let node = syntax(
-            name,
+            &["LinkTarget", name],
             vec![
                 atom(at, start, open),
-                self.written(start, end),
+                syntax(
+                    &[payload_kind],
+                    vec![atom(start, end, &self.text[start..end])],
+                ),
                 atom(end, end + 1, close),
             ],
         );
@@ -817,10 +862,13 @@ impl Doc<'_> {
         }
         let (target, after) = self.link_target(end + 1).map_err(recovered)?;
         let node = syntax(
-            "image",
+            &["Inline", "image"],
             vec![
                 atom(at, at + 2, "!["),
-                self.written(at + 2, end),
+                syntax(
+                    &["versoImageAlt"],
+                    vec![atom(at + 2, end, &self.text[at + 2..end])],
+                ),
                 atom(end, end + 1, "]"),
                 target,
             ],
@@ -843,7 +891,7 @@ impl Doc<'_> {
         }
         let (target, after) = self.link_target(end + 1).map_err(recovered)?;
         let node = syntax(
-            "link",
+            &["Inline", "link"],
             vec![
                 atom(at, at + 1, "["),
                 null_node(inlines),
@@ -865,10 +913,13 @@ impl Doc<'_> {
             return Err(Stop::Recovered);
         }
         let node = syntax(
-            "footnote",
+            &["Inline", "footnote"],
             vec![
                 atom(at, start, "[^"),
-                self.written(start, end),
+                syntax(
+                    &["versoRef"],
+                    vec![atom(start, end, &self.text[start..end])],
+                ),
                 atom(end, end + 1, "]"),
             ],
         );
@@ -975,7 +1026,7 @@ impl Doc<'_> {
             args,
             atom(close, close + 1, "}"),
         ];
-        Ok((syntax("command", parts), end))
+        Ok((syntax(&["Block", "command"], parts), end))
     }
 
     /// `unorderedList` and `orderedList`: items whose indicators share one column and kind.
@@ -1018,26 +1069,9 @@ impl Doc<'_> {
         let (items, end) = many(start, true, |pos| self.list_item(&inner, pos))?;
         let items = null_node(items);
         let node = if ordered {
-            let number = literal(
-                "num",
-                atom(start, start + digits, &self.text[start..start + digits]),
-            );
-            syntax(
-                "ol",
-                vec![
-                    atom(at, at, "ol("),
-                    number,
-                    atom(start, start, ")"),
-                    atom(start, start, "{"),
-                    items,
-                    atom(end, end, "}"),
-                ],
-            )
+            syntax(&["Block", "ol"], vec![items])
         } else {
-            syntax(
-                "ul",
-                vec![atom(start, start, "ul{"), items, atom(end, end, "}")],
-            )
+            syntax(&["Block", "ul"], vec![items])
         };
         Ok((node, end))
     }
@@ -1075,8 +1109,11 @@ impl Doc<'_> {
             pos += 1;
         }
         let (blocks, end) = self.blocks(&inner, pos, true)?;
-        let indicator = atom(start, indicator_end, &self.text[start..indicator_end]);
-        Ok((syntax("li", vec![indicator, blocks]), end))
+        let indicator = syntax(
+            &["listMarker"],
+            vec![atom(start, indicator_end, &self.text[start..indicator_end])],
+        );
+        Ok((syntax(&["ListItem", "item"], vec![indicator, blocks]), end))
     }
 
     /// `header`: `#`s at the line's start, a space, and a line of inlines.
@@ -1104,16 +1141,14 @@ impl Doc<'_> {
             ..TEXT_LINE
         };
         let (inlines, end) = self.inlines(line, text, true)?;
-        let level = (marks - start - 1).to_string();
         let parts = vec![
-            atom(start, marks, "header("),
-            literal("num", Syntax::atom(SourceInfo::None, level)),
-            fake(")"),
-            fake("{"),
+            syntax(
+                &["headerMarker"],
+                vec![atom(start, marks, &self.text[start..marks])],
+            ),
             null_node(inlines),
-            atom(end, end, "}"),
         ];
-        Ok((syntax("header", parts), end))
+        Ok((syntax(&["Block", "header"], parts), end))
     }
 
     /// `codeBlock`: a fence of three or more backticks, an optional name and arguments, the lines
@@ -1166,15 +1201,37 @@ impl Doc<'_> {
             None if fenced => after,
             _ => return Err(Stop::Recovered),
         };
-        let code = de_indent(column, &self.text[content..line]);
+        let mut code_lines = Vec::new();
+        let mut cur = content;
+        while cur < line {
+            let line_end = self.text[cur..line]
+                .find('\n')
+                .map_or(line, |off| cur + off + 1);
+            let mut skip = cur;
+            let mut cols = 0;
+            while cols < column && skip < line_end && self.text.as_bytes()[skip] == b' ' {
+                skip += 1;
+                cols += 1;
+            }
+            code_lines.push(syntax(
+                &["versoCodeLine"],
+                vec![atom(skip, line_end, &self.text[skip..line_end])],
+            ));
+            cur = line_end;
+        }
         let parts = vec![
-            atom(start, opened, &self.text[start..opened]),
+            syntax(
+                &["codeBlockFence"],
+                vec![atom(start, opened, &self.text[start..opened])],
+            ),
             info,
-            atom(pos, pos + 1, "\n"),
-            literal("str", atom(content, line, quote(&code))),
-            atom(close, closed, &self.text[close..closed]),
+            syntax(&["versoCodeBlock"], vec![null_node(code_lines)]),
+            syntax(
+                &["codeBlockFence"],
+                vec![atom(close, closed, &self.text[close..closed])],
+            ),
         ];
-        Ok((syntax("codeblock", parts), end))
+        Ok((syntax(&["Block", "codeblock"], parts), end))
     }
 
     /// `blockquote`: `>` and blocks indented past it.
@@ -1189,7 +1246,10 @@ impl Doc<'_> {
         };
         match self.blocks(&inner, mark + 1, false) {
             Ok((blocks, end)) => Ok((
-                syntax("blockquote", vec![atom(mark, mark + 1, ">"), blocks]),
+                syntax(
+                    &["Block", "blockquote"],
+                    vec![atom(mark, mark + 1, ">"), blocks],
+                ),
                 end,
             )),
             Err(Stop::Fail(_)) => Err(Stop::Fail(at)),
@@ -1204,17 +1264,13 @@ impl Doc<'_> {
             return Err(Stop::Fail(at));
         }
         let (inlines, end) = self.inlines(TEXT_LINE, start, true)?;
-        let parts = vec![
-            atom(start, start, "para{"),
-            null_node(inlines),
-            atom(end, end, "}"),
-        ];
-        Ok((syntax("para", parts), end))
+        Ok((syntax(&["Block", "para"], vec![null_node(inlines)]), end))
     }
 }
 
 /// `codeBlock`'s `deIndent`: without a final newline, every line less its first `column`
 /// characters, each ended by a newline.
+#[cfg(test)]
 fn de_indent(column: usize, code: &str) -> String {
     let code = code.strip_suffix('\n').unwrap_or(code);
     let mut out = String::with_capacity(code.len() + 1);

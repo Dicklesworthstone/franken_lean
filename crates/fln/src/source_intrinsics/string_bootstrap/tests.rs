@@ -15,7 +15,7 @@ const STACK: usize = 256 * 1024 * 1024;
 
 /// Every pinned module that defines a constant of the inventory. The closure
 /// walk below refuses any omission, so this list cannot silently narrow it.
-const MODULES: [&str; 83] = [
+const MODULES: [&str; 88] = [
     "Init/ByCases",
     "Init/Classical",
     "Init/Control/Id",
@@ -25,6 +25,8 @@ const MODULES: [&str; 83] = [
     "Init/Data/Array/Bootstrap",
     "Init/Data/Array/Extract",
     "Init/Data/Array/Lemmas",
+    "Init/Data/Array/Lex/Basic",
+    "Init/Data/Array/Lex/Lemmas",
     "Init/Data/Array/Set",
     "Init/Data/BEq",
     "Init/Data/BitVec/Basic",
@@ -35,6 +37,7 @@ const MODULES: [&str; 83] = [
     "Init/Data/ByteArray/Basic",
     "Init/Data/ByteArray/Bootstrap",
     "Init/Data/ByteArray/Lemmas",
+    "Init/Data/ByteArray/Lex",
     "Init/Data/Cast",
     "Init/Data/Char/Basic",
     "Init/Data/Int/Basic",
@@ -47,6 +50,7 @@ const MODULES: [&str; 83] = [
     "Init/Data/List/BasicAux",
     "Init/Data/List/Control",
     "Init/Data/List/Lemmas",
+    "Init/Data/List/Lex",
     "Init/Data/List/Nat/TakeDrop",
     "Init/Data/List/Sublist",
     "Init/Data/List/TakeDrop",
@@ -58,8 +62,8 @@ const MODULES: [&str; 83] = [
     "Init/Data/Nat/Div/Lemmas",
     "Init/Data/Nat/Dvd",
     "Init/Data/Nat/Gcd",
+    "Init/Data/Nat/Internal/Linear",
     "Init/Data/Nat/Lemmas",
-    "Init/Data/Nat/Linear",
     "Init/Data/Nat/MinMax",
     "Init/Data/Nat/Order",
     "Init/Data/NeZero",
@@ -73,6 +77,7 @@ const MODULES: [&str; 83] = [
     "Init/Data/Repr",
     "Init/Data/String/Basic",
     "Init/Data/String/Bootstrap",
+    "Init/Data/String/Compare",
     "Init/Data/String/Decode",
     "Init/Data/String/Defs",
     "Init/Data/String/Modify",
@@ -898,10 +903,10 @@ fn actual_string_inventories_close_the_pin_and_share_only_successful_checks() {
         // The Basic-, PosRaw- and Modify-level closures are a different order
         // of magnitude from Bootstrap's, as measured with the pin itself.
         let counts = [
-            325, 325, 325, 326, 325, 323, 323, 324, 351, 3413, 3413, 2318, 369, 3416, 3416, 4040,
-            3653, 3396, 3413, 3415, 3415, 3416, 3935, 3413, 370, 341, 3396, 349, 17, 18, 328, 328,
-            353, 328, 328, 328, 354, 328, 336, 3667, 3697, 1509, 1034, 3413, 3413, 3413, 3413, 324,
-            325, 328, 328, 324,
+            327, 327, 327, 328, 327, 325, 325, 326, 354, 3448, 3448, 2353, 371, 3451, 3451, 4075,
+            3689, 3448, 3450, 3450, 3451, 3970, 3448, 372, 342, 352, 17, 18, 330, 330, 356, 330,
+            330, 330, 357, 330, 337, 3703, 3773, 1519, 1110, 3448, 3448, 3448, 3448, 326, 327, 330,
+            330, 326,
         ];
         assert_eq!(counts.len(), Operation::ALL.len());
         let mut defining = BTreeSet::new();
@@ -1416,9 +1421,6 @@ axiom proof {p : Prop} : p
 #eval String.Pos.Raw.extract "aλ😀z" (String.Pos.Raw.mk 1) (String.Pos.Raw.mk 7)
 #eval @String.Pos.set "aλ😀z" (String.Pos.mk (String.Pos.Raw.mk 1) proof) 'X' proof
 #eval @String.extract "aλ😀z" (String.Pos.mk (String.Pos.Raw.mk 1) proof) (String.Pos.mk (String.Pos.Raw.mk 7) proof)
-#eval (String.toList "aλ😀z").length
-#eval (String.toList "").length
-#eval String.Internal.foldl String.push "" (String.ofList (String.toList "aλ😀z"))
 #eval let get := String.Pos.Raw.get "aλ😀z"; (get (String.Pos.Raw.mk 7)).toNat
 #eval let set := String.Pos.Raw.set; set "abc" (String.Pos.Raw.mk 1) 'B'
 #eval (String.get "aλ😀z" (String.Pos.Raw.mk 3)).toNat
@@ -1431,8 +1433,6 @@ axiom proof {p : Prop} : p
 #eval String.set "aλ😀z" (String.Pos.Raw.mk 4) 'L'
 #eval (String.getUtf8Byte "aλ😀z" (String.Pos.Raw.mk 3) proof).toNat
 #eval (String.Internal.getUTF8Byte "aλ😀z" 2 proof).toNat
-#eval (String.data "aλ😀z").length
-#eval String.Internal.foldl String.push "" (String.ofList (String.data "aλ😀z"))
 #eval let next := @String.Pos.next "aλ😀z"; (next (String.Pos.mk (String.Pos.Raw.mk 0) proof) proof).offset.byteIdx
 "#;
         let run = || {
@@ -1459,9 +1459,6 @@ axiom proof {p : Prop} : p
             text("λ😀"),
             text("aX😀z"),
             text("λ😀"),
-            ClosedVmValue::Scalar(4),
-            ClosedVmValue::Scalar(0),
-            text("aλ😀z"),
             ClosedVmValue::Scalar(122),
             text("aBc"),
             // The deprecated aliases, each its own declaration and row.
@@ -1475,8 +1472,6 @@ axiom proof {p : Prop} : p
             text("aλ😀z"),
             ClosedVmValue::Scalar(240),
             ClosedVmValue::Scalar(187),
-            ClosedVmValue::Scalar(4),
-            text("aλ😀z"),
             ClosedVmValue::Scalar(1),
         ];
         let first = run();
@@ -2171,10 +2166,6 @@ fn changed_body(operation: Operation, info: ConstantInfo) -> Declaration {
         Domain::Bool => c("Bool.true"),
         Domain::Char => Expr::app(c("Char.ofNat"), answer),
         Domain::Byte => Expr::app(c("UInt8.ofNat"), answer),
-        Domain::CharList => Expr::app(
-            Expr::const_(name("List.nil"), vec![Level::zero()]),
-            c("Char"),
-        ),
         Domain::OptionalChar => Expr::app(
             Expr::const_(name("Option.none"), vec![Level::zero()]),
             c("Char"),

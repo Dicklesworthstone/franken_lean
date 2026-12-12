@@ -51,8 +51,12 @@ fn collect_layout(
     Ok(())
 }
 
-fn extract(ir: &[u8], olean: &[u8]) -> Result<(), String> {
-    let view = OleanView::parse(ir).map_err(|error| error.to_string())?;
+fn extract(ir: &[u8], ir_sig: Option<&[u8]>, olean: &[u8]) -> Result<(), String> {
+    let view = match ir_sig {
+        Some(sig) => OleanView::parse_with_dependencies(ir, &[sig]),
+        None => OleanView::parse(ir),
+    }
+    .map_err(|error| error.to_string())?;
     let blocks = view
         .extension_payloads(WalkBudget::default(), 1 << 30)
         .map_err(|error| error.to_string())?;
@@ -240,6 +244,13 @@ fn main() -> Result<(), String> {
         return Err("usage: extract_macro_expansion_abi <Prelude.ir> <Prelude.olean>".into());
     }
     let ir = std::fs::read(&arguments[0]).map_err(|error| error.to_string())?;
+    let mut sig_path = arguments[0].clone();
+    sig_path.push(".sig");
+    let ir_sig = if std::path::Path::new(&sig_path).is_file() {
+        Some(std::fs::read(&sig_path).map_err(|error| error.to_string())?)
+    } else {
+        None
+    };
     let olean = std::fs::read(&arguments[1]).map_err(|error| error.to_string())?;
-    extract(&ir, &olean)
+    extract(&ir, ir_sig.as_deref(), &olean)
 }

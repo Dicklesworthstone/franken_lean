@@ -1229,7 +1229,7 @@ impl EmitCtx {
              \"determinism_invariant\":\"FL-INV-01\",\"gate_id\":\"G1\",\
              \"gate_relation\":\"partial-component-evidence\",\
              \"parity_ledger_row\":\"not_applicable_kernel_admission_replay\",\
-             \"data_grade\":\"verified\",\"epoch\":\"lean-v4.32.0\",\"mode\":\"sound\",\
+             \"data_grade\":\"verified\",\"epoch\":\"lean-v4.36.0\",\"mode\":\"sound\",\
              \"profile\":\"e2e\",\"platform\":{},\"seed\":\"module-order-kahn-v1\",\
              \"cache_state\":{},\"canonical_input_root\":{},\"scenario\":{},\
              \"cwd\":{},\"argv\":[{}],\"stdout_artifact\":{},\"stderr_artifact\":{}",
@@ -4858,7 +4858,7 @@ fn present_olean_corpus_inventory_is_closed_and_honest() {
          {PINNED_ORACLE_APPLICABLE_FLOOR}"
     );
     assert_eq!(
-        inventory.oracle_skipped, 3_612,
+        inventory.oracle_skipped, 4_380,
         "Lean.Replay applicability census moved; never count skipped rows as accepted"
     );
     let skip_row_total = inventory
@@ -11586,7 +11586,7 @@ fn a_one_module_set_reports_unresolved_imports_and_never_a_conflict() {
              \"claims\":\"NOTHING. The pinned Reference library is not on this host, so neither \
              check-olean path was exercised.\"}}",
             json_string(
-                "~/.elan/toolchains/leanprover--lean4---v4.32.0/lib/lean (or $FLN_REFERENCE_LIB)"
+                "~/.elan/toolchains/leanprover--lean4---v4.36.0/lib/lean (or $FLN_REFERENCE_LIB)"
             ),
         );
         return;
@@ -17135,7 +17135,7 @@ fn prelude_replays_through_the_kernel() {
         );
         return;
     };
-    assert_eq!(infos.len(), 2204, "Prelude constant census at the pin");
+    assert_eq!(infos.len(), 2239, "Prelude constant census at the pin");
 
     let module_by_name: HashMap<Name, ConstantInfo> = infos
         .iter()
@@ -17531,7 +17531,7 @@ fn prelude_replays_through_the_kernel() {
     // private-refs-sgt: no typed limitation may disappear into a success
     // total).
     let unchecked_total: u64 = unchecked.values().sum();
-    assert_eq!(checked + unchecked_total + artifact_incomplete, 2204);
+    assert_eq!(checked + unchecked_total + artifact_incomplete, 2239);
     assert_eq!(
         unchecked_total, 0,
         "a declaration kind bypassed the kernel: {unchecked:?}"

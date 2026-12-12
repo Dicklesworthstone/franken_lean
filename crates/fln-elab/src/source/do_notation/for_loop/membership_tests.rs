@@ -22,6 +22,8 @@ fn loop_(witness: Syntax, name: Syntax, body: Syntax) -> Syntax {
                 "doForDecl",
                 vec![witness, name, atom("in"), named("collection")],
             )]),
+            null(vec![]),
+            null(vec![]),
             atom("do"),
             term(
                 "doSeqIndent",

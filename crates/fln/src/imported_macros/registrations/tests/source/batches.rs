@@ -2634,8 +2634,10 @@ fn imported_macro_batches_dispatch_the_complete_variable_command_and_preserve_it
     assert_eq!(declined.attempts.len(), 3);
     assert_eq!(declined.state.as_ref().unwrap().macro_scope, 20);
 
-    // Selecting argument 2 of a two-argument variable command returns missing
-    // syntax. It must not be interpreted as an empty or successful telescope.
+    // Selecting argument 2 of the v4.36.0 three-argument variable command
+    // (`[optional visibility, "variable", binders]`) returns the bare binder
+    // null node (which still expands its inner `Nat + Bool` macros before
+    // scope-control refusal). It must not be accepted as a valid command.
     let (engine, registry) =
         artifact_fixture_with_extra_rows(&[(kind, "SourceLibrary.right", None)]);
     let malformed = batch(
@@ -2650,7 +2652,7 @@ fn imported_macro_batches_dispatch_the_complete_variable_command_and_preserve_it
             if matches!(error.as_ref(), SourceMacroError::ScopeControl { kind: actual } if actual == &name(kind))),
         "{malformed:?}"
     );
-    assert_eq!(malformed.attempts.len(), 1);
+    assert_eq!(malformed.attempts.len(), 3);
     assert!(malformed.state.is_none());
     assert!(!engine.environment().contains(&name("wouldPass")));
 }

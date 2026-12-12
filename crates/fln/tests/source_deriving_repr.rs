@@ -67,7 +67,7 @@ fn imported() -> Option<&'static SourceOleanImport> {
                 .or_else(|| {
                     std::env::var_os("HOME").map(|home| {
                         PathBuf::from(home)
-                            .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+                            .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
                     })
                 })
                 .filter(|lib| lib.is_dir());

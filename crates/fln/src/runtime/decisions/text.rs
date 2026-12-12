@@ -291,16 +291,6 @@ impl Preparation<'_> {
             return Err(unsupported("native decision constructor representation"));
         }
         self.text_string_primitive()?;
-        let mut branches = Vec::new();
-        for constructor in ["Decidable.isFalse", "Decidable.isTrue"] {
-            let value = self
-                .specialize_constructor(
-                    &Expr::const_(name(constructor), vec![]),
-                    &[Expr::const_(name("True"), vec![]), proofs::erased_value()],
-                )?
-                .ok_or_else(|| unsupported("native decision constructor adapter"))?;
-            branches.push(value);
-        }
         let string = Expr::const_(name("String"), vec![]);
         let mut value = Expr::const_(name(PRIMITIVE), vec![]);
         for index in [1, 0] {
@@ -309,18 +299,7 @@ impl Preparation<'_> {
                 Expr::bvar(index).expect("fixed native decision argument"),
             );
         }
-        let motive = Expr::lam(
-            Name::anonymous(),
-            Expr::const_(name("Bool"), vec![]),
-            decision.clone(),
-            BinderInfo::Default,
-        );
-        value = [motive, branches.remove(0), branches.remove(0), value]
-            .into_iter()
-            .fold(
-                Expr::const_(name("Bool.rec"), vec![Level::one()]),
-                Expr::app,
-            );
+        value = self.native_decision_from_bool(&decision, value)?;
         let mut type_ = decision;
         for _ in 0..2 {
             value = Expr::lam(

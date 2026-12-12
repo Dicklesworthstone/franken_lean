@@ -39,10 +39,10 @@ pub struct OleanHeaderIdentity {
     pub flags: u8,
 }
 
-/// The default pinned Reference epoch from `SUITE.lock` (`v4.32.0`).
+/// The default pinned Reference epoch from `SUITE.lock` (`v4.36.0`).
 pub const PINNED_EPOCH: OleanHeaderIdentity = OleanHeaderIdentity {
     tag: PIN_TAG,
-    lean_version: "4.32.0",
+    lean_version: "4.36.0",
     githash: PIN_COMMIT,
     flags: PINNED_FLAGS,
 };
@@ -51,6 +51,12 @@ pub const PINNED_EPOCH: OleanHeaderIdentity = OleanHeaderIdentity {
 /// FrankenLean's opt-in `--olean-epoch` doors.
 pub const RECOGNIZED_EPOCHS: &[OleanHeaderIdentity] = &[
     PINNED_EPOCH,
+    OleanHeaderIdentity {
+        tag: "v4.32.0",
+        lean_version: "4.32.0",
+        githash: "8c9756b28d64dab099da31a4c09229a9e6a2ef35",
+        flags: PINNED_FLAGS,
+    },
     OleanHeaderIdentity {
         tag: "v4.33.1",
         lean_version: "4.33.1",
@@ -75,12 +81,6 @@ pub const RECOGNIZED_EPOCHS: &[OleanHeaderIdentity] = &[
         githash: "eb6cafb7290e8bd5f2937522d8d804f58f02bafc",
         flags: PINNED_FLAGS,
     },
-    OleanHeaderIdentity {
-        tag: "v4.36.0",
-        lean_version: "4.36.0",
-        githash: "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
-        flags: PINNED_FLAGS,
-    },
 ];
 
 /// Recognized epoch tags accepted by `--olean-epoch`.
@@ -95,7 +95,7 @@ pub const RECOGNIZED_EPOCH_TAGS: &[&str] = &[
 
 /// Header identity policy enforced on `.olean` parts before further decoding.
 ///
-/// Defaults strictly to [`Self::Pinned`] (`v4.32.0`). Selecting a recognized
+/// Defaults strictly to [`Self::Pinned`] (`v4.36.0`). Selecting a recognized
 /// epoch via [`Self::from_tag`] enforces that exact epoch's `(flags,
 /// lean_version, githash)` byte-for-byte with zero cross-epoch mixing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -263,7 +263,7 @@ mod tests {
     fn the_pinned_identity_passes_and_every_identity_byte_is_held() {
         let file = pinned();
         assert_eq!(check_pinned_header(&file), Ok(()));
-        assert_eq!(pinned_lean_version(), "4.32.0");
+        assert_eq!(pinned_lean_version(), "4.36.0");
         for name in ["flags", "lean_version", "githash"] {
             let (offset, size) = field(name);
             for index in offset..offset + size.max(1) {
@@ -294,8 +294,8 @@ mod tests {
         file[field("lean_version").0] = b'5';
         let refused = check_pinned_header(&file).unwrap_err();
         assert_eq!(refused.field, "lean_version");
-        assert_eq!(refused.found, "\"5.32.0\"");
-        assert_eq!(refused.expected, "\"4.32.0\"");
+        assert_eq!(refused.found, "\"5.36.0\"");
+        assert_eq!(refused.expected, "\"4.36.0\"");
         let text = refused.to_string();
         assert!(
             text.contains("`lean_version`") && text.contains(PIN_COMMIT),
@@ -307,7 +307,7 @@ mod tests {
         file[offset + 20] = 7;
         assert_eq!(
             check_pinned_header(&file).unwrap_err().found,
-            "\"4.32.0\" with padding byte 20 = 0x07"
+            "\"4.36.0\" with padding byte 20 = 0x07"
         );
     }
 
@@ -316,11 +316,11 @@ mod tests {
         assert!(OleanHeaderPin::from_tag("v4.99.0").is_none());
         assert!(OleanHeaderPin::from_tag("").is_none());
         assert_eq!(
-            OleanHeaderPin::from_tag("v4.32.0"),
+            OleanHeaderPin::from_tag("v4.36.0"),
             Some(OleanHeaderPin::Pinned)
         );
         assert_eq!(
-            OleanHeaderPin::from_tag("4.32.0"),
+            OleanHeaderPin::from_tag("4.36.0"),
             Some(OleanHeaderPin::Pinned)
         );
 

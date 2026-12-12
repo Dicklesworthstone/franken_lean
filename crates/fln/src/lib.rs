@@ -10352,7 +10352,7 @@ pub struct SourceCommandAdmission {
     pub admission: DeclarationBatchAdmission,
 }
 
-const SOURCE_RUN_EPOCH_ID: EpochId = EpochId::new(4_032_000);
+const SOURCE_RUN_EPOCH_ID: EpochId = EpochId::new(4_036_000);
 const SOURCE_RUN_CGSE_POLICY_ID: CgsePolicyId = CgsePolicyId::new(1);
 const SOURCE_RUN_TARGET_X86_64_LINUX_GNU_ID: TargetId = TargetId::new(1);
 const SOURCE_RUN_DEBUG_PROFILE_ID: BuildProfileId = BuildProfileId::new(1);
@@ -12392,7 +12392,7 @@ mod tests {
             Ok(roots) => roots.split(':').map(PathBuf::from).collect(),
             Err(_) => vec![
                 PathBuf::from(std::env::var("HOME").expect("HOME"))
-                    .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean"),
+                    .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean"),
             ],
         };
         let mut modules = Vec::new();

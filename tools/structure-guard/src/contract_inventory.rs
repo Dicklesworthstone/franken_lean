@@ -3876,19 +3876,19 @@ const EXTERN_BUILTIN_MANIFEST_FIXTURE: &str =
 fn extern_builtin_census_model() {
     let parsed = parse_census_manifest(EXTERN_BUILTIN_MANIFEST_FIXTURE)
         .expect("checked-in census envelope is structurally total");
-    assert_eq!(parsed.constant_count, 204_543);
-    assert_eq!(parsed.extern_count, 954);
-    assert_eq!(parsed.toolchain_api_count, 76_938);
-    assert_eq!(parsed.library_code_count, 117_149);
-    assert_eq!(parsed.user_facing_data_count, 10_456);
+    assert_eq!(parsed.constant_count, 212_552);
+    assert_eq!(parsed.extern_count, 1_031);
+    assert_eq!(parsed.toolchain_api_count, 82_945);
+    assert_eq!(parsed.library_code_count, 118_545);
+    assert_eq!(parsed.user_facing_data_count, 11_062);
 }
 
 #[test]
 fn reference_environment_walk_completeness() {
     let parsed = parse_census_manifest(EXTERN_BUILTIN_MANIFEST_FIXTURE)
         .expect("checked-in census envelope is structurally total");
-    assert_eq!(parsed.module_count, 2_270);
-    assert_eq!(parsed.attribute_count, 175);
+    assert_eq!(parsed.module_count, 2_419);
+    assert_eq!(parsed.attribute_count, 187);
     assert_eq!(
         parsed.toolchain_api_count + parsed.library_code_count + parsed.user_facing_data_count,
         parsed.constant_count
@@ -3904,7 +3904,7 @@ fn reference_environment_walk_completeness() {
 #[test]
 fn census_policy_bijection() {
     let dropped_partition = EXTERN_BUILTIN_MANIFEST_FIXTURE
-        .replace("library-code-count\t117149", "library-code-count\t117148");
+        .replace("library-code-count\t118545", "library-code-count\t118544");
     let error = parse_census_manifest(&dropped_partition)
         .expect_err("partition counts must conserve the environment walk");
     assert_eq!(error.reason, "census_manifest_incomplete");

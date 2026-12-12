@@ -258,7 +258,7 @@ fn evidence_streams_are_disjoint_and_schema_exact() {
     );
 
     let semantic = format!(
-        "{{\"schema\":\"{SEMANTIC_SCHEMA}\",\"event\":\"reduce_productively\",\"row-count\":954,\"semantic-root\":\"{}\",\"outcome\":\"complete\"}}\n",
+        "{{\"schema\":\"{SEMANTIC_SCHEMA}\",\"event\":\"reduce_productively\",\"row-count\":1031,\"semantic-root\":\"{}\",\"outcome\":\"complete\"}}\n",
         roots[0]
     );
     let telemetry = format!(

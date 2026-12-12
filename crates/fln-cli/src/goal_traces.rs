@@ -212,7 +212,7 @@ mod tests {
             .or_else(|| {
                 std::env::var_os("HOME").map(|home| {
                     std::path::PathBuf::from(home)
-                        .join(".elan/toolchains/leanprover--lean4---v4.32.0/bin/lean")
+                        .join(".elan/toolchains/leanprover--lean4---v4.36.0/bin/lean")
                 })
             })
             .filter(|path| path.is_file());

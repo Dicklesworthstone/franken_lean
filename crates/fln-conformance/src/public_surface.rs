@@ -24,7 +24,7 @@ pub const CONTRACT_TEXT: &str = include_str!("../../../contracts/PUBLIC_SURFACE_
 pub const CONTRACT_DOCUMENT: &str = include_str!("../../../contracts/PUBLIC_SURFACE_CONTRACT.md");
 
 const OPTION_CENSUS: &str = include_str!("../../../contracts/option_census.ndjson");
-const OPTION_PROBE: &str = include_str!("../evidence/option_census/probe_v4.32.0.jsonl");
+const OPTION_PROBE: &str = include_str!("../evidence/option_census/probe_v4.36.0.jsonl");
 const ROOT_PLACEHOLDER: &str = "fnv1a64:PUBLIC_SURFACE_CONTRACT_ROOT";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -250,7 +250,7 @@ impl PublicSurfaceContract {
                 fixtures.len()
             )));
         }
-        if expected_domains != 3 || expected_surfaces != 1_010 || expected_fixtures != 43 {
+        if expected_domains != 3 || expected_surfaces != 1_069 || expected_fixtures != 43 {
             return Err(ContractError::new(
                 "PublicSurface anti-vacuity population changed without a schema revision",
             ));
@@ -850,8 +850,8 @@ fn expected_domain_products(
     let option_rows = parse_census(OPTION_CENSUS)
         .map_err(|error| ContractError::new(format!("option input: {error:?}")))?;
     let option_lines = OPTION_CENSUS.lines().collect::<Vec<_>>();
-    if option_rows.len() != 660 || option_lines.len() != option_rows.len() {
-        return Err(ContractError::new("option census population is not 660"));
+    if option_rows.len() != 689 || option_lines.len() != option_rows.len() {
+        return Err(ContractError::new("option census population is not 689"));
     }
     let option_raw_root = framed_hash("fln-option-public-raw/1", option_lines.iter().copied());
     let mut option_policy_lines = Vec::new();
@@ -930,7 +930,7 @@ fn expected_domain_products(
             kind: "real-binary-probe".to_string(),
             source: format!(
                 "crates/fln-conformance/evidence/option_census/\
-                 probe_v4.32.0.jsonl:{}",
+                 probe_v4.36.0.jsonl:{}",
                 index + 1
             ),
             expected: fnv(line.as_bytes()),

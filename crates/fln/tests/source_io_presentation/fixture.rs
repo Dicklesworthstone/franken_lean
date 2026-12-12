@@ -393,6 +393,9 @@ fn activate(
                     metadata::ReducibilityStatus::ImplicitReducible => {
                         Reducibility::ImplicitReducible
                     }
+                    metadata::ReducibilityStatus::InstanceReducible => {
+                        Reducibility::InstanceReducible
+                    }
                 },
             )
             .unwrap();

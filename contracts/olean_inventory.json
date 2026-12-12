@@ -7,31 +7,31 @@
    "symbol": "const size_t ALIGN = "
   },
   {
-   "line": 257,
+   "line": 279,
    "path": "vendor/lean4-src/src/runtime/compact.cpp",
    "role": "string layout: header + inline UTF-8, no interior pointers",
-   "symbol": "void object_compactor::insert_string"
+   "symbol": "object_offset object_compactor::insert_string"
   },
   {
-   "line": 407,
+   "line": 390,
    "path": "vendor/lean4-src/src/runtime/compact.cpp",
    "role": "bignum layout: limbs copied after the mpz object; one interior pointer rewritten",
-   "symbol": "void object_compactor::insert_mpz"
+   "symbol": "object_offset object_compactor::insert_mpz"
   },
   {
-   "line": 368,
+   "line": 357,
    "path": "vendor/lean4-src/src/runtime/compact.cpp",
    "role": "closure layout (v3 only): m_fun offsets recorded for the trailer relocation table",
-   "symbol": "bool object_compactor::insert_closure"
+   "symbol": "object_offset object_compactor::insert_closure"
   },
   {
-   "line": 566,
+   "line": 518,
    "path": "vendor/lean4-src/src/runtime/compact.cpp",
    "role": "load-side pointer fixup: address mapped back to buffer by base-address search",
    "symbol": "object * region_reader::fix_object_ptr"
   },
   {
-   "line": 663,
+   "line": 615,
    "path": "vendor/lean4-src/src/runtime/compact.cpp",
    "role": "load walk: mmap-at-base fast path, else sequential object walk with fixups",
    "symbol": "object * region_reader::read()"
@@ -43,7 +43,7 @@
    "symbol": "class LEAN_EXPORT object_compactor {"
   },
   {
-   "line": 103,
+   "line": 106,
    "path": "vendor/lean4-src/src/runtime/compact.h",
    "role": "load-side reader state",
    "symbol": "class LEAN_EXPORT region_reader {"
@@ -218,10 +218,10 @@
   "path": "vendor/lean4-src/src/Lean/Environment.lean"
  },
  "pin": {
-  "commit": "8c9756b28d64dab099da31a4c09229a9e6a2ef35",
+  "commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
   "repo": "leanprover/lean4",
-  "tag": "v4.32.0",
-  "tree": "15bccb750e9d73cd2a40f488bec389504a87896c"
+  "tag": "v4.36.0",
+  "tree": "0110413ada2cdec045b398b219cf2916dbcb8831"
  },
  "region_align": {
   "line": 273,
@@ -231,14 +231,14 @@
  "sizeof_size_t": 8,
  "sources": [
   {
-   "lines": 736,
+   "lines": 688,
    "path": "vendor/lean4-src/src/runtime/compact.cpp",
-   "sha256": "490928b63b781f43956463bc418e3ab1cd218a4f438b72320a463f8dd12cde2c"
+   "sha256": "d2243af4a8d6d774d47cdf781cb15de56e257111b9c84dcd028110c601e75bae"
   },
   {
-   "lines": 145,
+   "lines": 148,
    "path": "vendor/lean4-src/src/runtime/compact.h",
-   "sha256": "89c7868a99e9f494313a5ce6286cf41194e60fea0e0c7178947a0f8ad3673ab6"
+   "sha256": "01dd04a27a3761c3855e2a271c1267c1b1c2e87948c293800c8a33edf8097a2e"
   },
   {
    "lines": 111,
@@ -246,14 +246,14 @@
    "sha256": "56ef2a63c2394faefe590b58a5e3bd239589ddb6657a8523e5b0385800043f94"
   },
   {
-   "lines": 2835,
+   "lines": 3280,
    "path": "vendor/lean4-src/src/Lean/Environment.lean",
-   "sha256": "100b207523d1005ae87f62f4e1693806854a35c59cd9b3210dfeeaa875d0ff98"
+   "sha256": "e7b97a029388b84c3f69c58e8df9e30064415e34a863781e1843e8c6c15e0e8f"
   },
   {
-   "lines": 383,
+   "lines": 420,
    "path": "vendor/lean4-src/src/Lean/Elab/Frontend.lean",
-   "sha256": "2616fef6e97c0a898d4b0c0e2207675c23396233748e5bf94b38fd72cf76733d"
+   "sha256": "623d22758bdda950ad706bda028c482356b909af9b462a398bcc195707399a56"
   },
   {
    "lines": 426,
@@ -261,23 +261,23 @@
    "sha256": "ebcd1850babf4c78f50d03f76d7d1b15b0bd1f3506a8fb8b29db39682a53f6c2"
   },
   {
-   "lines": 632,
+   "lines": 648,
    "path": "vendor/lean4-src/src/library/module.cpp",
-   "sha256": "7343bfc1691a72d8550e4159e03f22ba528edb1942963f4cf04bb2bfda0b9469"
+   "sha256": "9b85a9a7610e73f240282fe288ad81c8b160fc975caa80bd5b13ddacdd6012a8"
   },
   {
-   "lines": 858,
+   "lines": 860,
    "path": "vendor/lean4-src/src/Lean/Server/References.lean",
-   "sha256": "b7022ed1a659d5181735d9ef0cd2f13cc2e3f96b11f5ece3e6e5defe8363ee88"
+   "sha256": "dd50dee7b2e8443e1a435eaa3f2eb41335aee41ad45b47c98f9a409cd2d0bbc1"
   },
   {
-   "lines": 204,
+   "lines": 219,
    "path": "vendor/lean4-src/src/Lean/Setup.lean",
-   "sha256": "7f085003e696df5c29af1dc1342ef3dfaaca70b6eaa5d357ce832abd49e9554c"
+   "sha256": "eff05a30636e084ecf7c52e4019a1f5497d48b5b023b73f0e979abde91d419a5"
   }
  ],
  "versions": {
-  "acceptance_line": 492,
+  "acceptance_line": 490,
   "accepted": [
    2,
    3

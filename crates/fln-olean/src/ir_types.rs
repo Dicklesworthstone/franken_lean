@@ -21,7 +21,7 @@ use crate::ir::{
 };
 use crate::ir_validate::{IrValidationError, IrValidationLimits, IrValidationSummary, validate_ir};
 use fln_core::name::Name;
-use fln_rt::abi::{MAX_CTOR_FIELDS, MAX_CTOR_SCALARS_SIZE, TAG_MAX_CTOR_TAG};
+use fln_rt::abi::{MAX_CTOR_NUM_OBJS, MAX_CTOR_SCALARS_SIZE, TAG_MAX_CTOR_TAG};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,7 +243,7 @@ impl Meter {
             info,
             "object fields",
             info.size.into(),
-            MAX_CTOR_FIELDS as u128,
+            MAX_CTOR_NUM_OBJS as u128,
         )?;
         // The region codec reads LP64 size_t words, even on another host. Do
         // not use size_of::<usize> here: this validates the artifact's layout.

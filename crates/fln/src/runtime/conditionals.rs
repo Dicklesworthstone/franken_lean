@@ -84,6 +84,139 @@ impl Preparation<'_> {
             && crate::olean_imports::expr_eqv(&actual.value, &value))
     }
 
+    fn canonical_v436_dite_body(u: &Name) -> Expr {
+        use fln_core::level::Level;
+        let b = |index| Expr::bvar(index).expect("fixed v4.36 dite telescope");
+        let c = |label| Expr::const_(name(label), vec![]);
+        let apply = |head, args: Vec<Expr>| args.into_iter().fold(head, Expr::app);
+        let motive = Expr::lam(
+            Name::anonymous(),
+            c("Bool"),
+            Expr::forall_e(
+                Name::anonymous(),
+                apply(c("Bool.Reflects"), vec![b(0), b(4)]),
+                b(6),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        );
+        apply(
+            Expr::const_(name("Bool.casesOn"), vec![Level::param(u.clone())]),
+            vec![
+                motive,
+                apply(c("Decidable.decide"), vec![b(3), b(2)]),
+                b(0),
+                b(1),
+                apply(c("Decidable.reflects_decide"), vec![b(3), b(2)]),
+            ],
+        )
+    }
+
+    fn canonical_v436_conditional_body(
+        &mut self,
+        dependent: bool,
+        level_params: &[Name],
+        actual_body: &Expr,
+    ) -> Result<bool, IngressError> {
+        use fln_core::level::Level;
+        let [u] = level_params else {
+            return Ok(false);
+        };
+        self.tick()?;
+        // Verify Decidable.decide (Defn) and Decidable.reflects_decide (Thm) are canonical projections.
+        let b0 = Expr::bvar(0).expect("proj self");
+        let make_proj = |field_idx: u64| {
+            Expr::lam(
+                Name::anonymous(),
+                Expr::sort(Level::zero()),
+                Expr::lam(
+                    Name::anonymous(),
+                    Expr::app(Expr::const_(name("Decidable"), vec![]), b0.clone()),
+                    Expr::proj(name("Decidable"), field_idx, b0.clone()),
+                    BinderInfo::InstImplicit,
+                ),
+                BinderInfo::Default,
+            )
+        };
+        let Some(ConstantInfo::Defn(decide_def)) = self.environment.find(&name("Decidable.decide"))
+        else {
+            return Ok(false);
+        };
+        if decide_def.safety != DefinitionSafety::Safe
+            || !decide_def.base.level_params.is_empty()
+            || decide_def.all != [name("Decidable.decide")]
+            || !crate::olean_imports::expr_eqv(&decide_def.value, &make_proj(0))
+        {
+            return Ok(false);
+        }
+        let Some(ConstantInfo::Thm(reflects_thm)) =
+            self.environment.find(&name("Decidable.reflects_decide"))
+        else {
+            return Ok(false);
+        };
+        if !reflects_thm.base.level_params.is_empty()
+            || reflects_thm.all != [name("Decidable.reflects_decide")]
+            || !crate::olean_imports::expr_eqv(&reflects_thm.value, &make_proj(1))
+        {
+            return Ok(false);
+        }
+        // Verify Bool.casesOn is present and safe.
+        if !matches!(
+            self.environment.find(&name("Bool.casesOn")),
+            Some(ConstantInfo::Defn(def)) if def.safety == DefinitionSafety::Safe && def.base.level_params.len() == 1
+        ) {
+            return Ok(false);
+        }
+        if dependent {
+            return Ok(crate::olean_imports::expr_eqv(
+                actual_body,
+                &Self::canonical_v436_dite_body(u),
+            ));
+        }
+        let b = |index| Expr::bvar(index).expect("fixed v4.36 ite telescope");
+        let c = |label| Expr::const_(name(label), vec![]);
+        let apply = |head, args: Vec<Expr>| args.into_iter().fold(head, Expr::app);
+        let expected_ite = apply(
+            Expr::const_(name("dite"), vec![Level::param(u.clone())]),
+            vec![
+                b(4),
+                b(3),
+                b(2),
+                Expr::lam(Name::anonymous(), b(3), b(2), BinderInfo::Default),
+                Expr::lam(
+                    Name::anonymous(),
+                    Expr::app(c("Not"), b(3)),
+                    b(1),
+                    BinderInfo::Default,
+                ),
+            ],
+        );
+        if !crate::olean_imports::expr_eqv(actual_body, &expected_ite) {
+            return Ok(false);
+        }
+        // `ite` delegates to `dite`; ensure `dite` itself is canonical and lazy.
+        let Some(ConstantInfo::Defn(dite_def)) = self.environment.find(&name("dite")) else {
+            return Ok(false);
+        };
+        let [dite_u] = dite_def.base.level_params.as_slice() else {
+            return Ok(false);
+        };
+        if dite_def.safety != DefinitionSafety::Safe || dite_def.all != [name("dite")] {
+            return Ok(false);
+        }
+        let mut dite_body = dite_def.value.clone();
+        for _ in 0..5 {
+            let ExprNode::Lam { body: next, .. } = dite_body.node() else {
+                return Ok(false);
+            };
+            dite_body = next.clone();
+        }
+        Ok(crate::olean_imports::expr_eqv(
+            &dite_body,
+            &Self::canonical_v436_dite_body(dite_u),
+        ))
+    }
+
     /// Unfold an application of a `@[macro_inline]` definition, as the pin's `macroInline`:
     /// `instantiateValueLevelParams` and then `Expr.beta` over the unevaluated argument
     /// expressions. A partial application leaves the remaining lambdas, and extra arguments
@@ -262,9 +395,16 @@ impl Preparation<'_> {
                     Expr::const_(name("Decidable.casesOn"), recursor_levels.clone()),
                     |head, index| Expr::app(head, parts[index].clone()),
                 );
-                if !crate::olean_imports::expr_eqv(&actual_body, &expected_cases_on)
-                    || !self.canonical_decision_cases_on()?
-                {
+                let matched_v432 = crate::olean_imports::expr_eqv(&actual_body, &expected_cases_on)
+                    && self.canonical_decision_cases_on()?;
+                let matched_v436 = !matched_v432
+                    && self.canonical_v436_decidable_family()
+                    && self.canonical_v436_conditional_body(
+                        dependent,
+                        &actual.base.level_params,
+                        &actual_body,
+                    )?;
+                if !matched_v432 && !matched_v436 {
                     return Ok(None);
                 }
             }

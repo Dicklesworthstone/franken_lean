@@ -343,7 +343,7 @@ impl fmt::Display for BuildOutcome {
 // ---------------------------------------------------------------------------
 
 /// Pinned default Lean toolchain string.
-pub const DEFAULT_PIN_TAG: &str = "v4.32.0";
+pub const DEFAULT_PIN_TAG: &str = "v4.36.0";
 
 /// An error encountered while parsing a `lakefile.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1416,7 +1416,7 @@ pub fn init_package(
          \x20   runs-on: ubuntu-latest\n\
          \n\
          \x20   steps:\n\
-         \x20     - uses: actions/checkout@v5\n\
+         \x20     - uses: actions/checkout@v7\n\
          \x20     - uses: leanprover/lean-action@v1\n",
     )?;
 
@@ -1427,9 +1427,11 @@ pub fn init_package(
     };
     fs::write(&config_file, config).map_err(io)?;
 
-    // Lake creates the root module and Basic even in an exe-only project.
+    // At the v4.36.0 pin (`Lake/CLI/Init.lean:422-451`), Lake creates the
+    // library root module and `Basic.lean` only for library-bearing templates
+    // (`std`/`lib`) when neither the original nor camel-cased root file exists.
     let root_file = root_file(&module_dir);
-    if use_original_root || !root_file.exists() {
+    if !use_original_root && !root_file.exists() {
         fs::create_dir_all(&module_dir).map_err(io)?;
         write_new(&module_dir.join("Basic.lean"), "def hello := \"world\"\n")?;
         write_new(

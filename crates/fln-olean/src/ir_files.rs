@@ -208,11 +208,32 @@ fn check_files(
                 .min(limits.max_total_bytes - input_bytes),
         )?;
         input_bytes += bytes.len() as u64;
+        let sig_path = {
+            let mut os = path.as_os_str().to_os_string();
+            os.push(".sig");
+            PathBuf::from(os)
+        };
+        let sig_bytes = if sig_path.is_file() {
+            let sig = read_file(
+                &sig_path,
+                limits
+                    .max_file_bytes
+                    .min(limits.max_total_bytes - input_bytes),
+            )?;
+            input_bytes += sig.len() as u64;
+            Some(sig)
+        } else {
+            None
+        };
         let container_error = |source| IrFileError::Container {
             path: path.clone(),
             source,
         };
-        let view = OleanView::parse(&bytes).map_err(container_error)?;
+        let view = match sig_bytes.as_deref() {
+            Some(sig) => OleanView::parse_with_dependencies(&bytes, &[sig]),
+            None => OleanView::parse(&bytes),
+        }
+        .map_err(container_error)?;
         let remaining = limits.max_payload_bytes - payload_bytes;
         let blocks = view
             .extension_payloads(

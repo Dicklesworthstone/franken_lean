@@ -53,7 +53,7 @@ fn statement_child(kind: &Name, index: usize) -> bool {
         || (is("nativeDoTry") && index == 0)
         || (is("doTry") && (index == 1 || index == 2))
         || (is("doCatch") && index == 4)
-        || (is("doFor") && index == 3)
+        || (is("doFor") && index == 5)
         || (is("nativeDoReturningFor") && index == 0)
 }
 

@@ -26,7 +26,7 @@ fn pinned_prelude() -> Option<SourceOleanImport> {
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|home| {
-                PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+                PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
             })
         })
         .filter(|lib| lib.is_dir());

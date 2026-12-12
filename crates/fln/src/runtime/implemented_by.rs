@@ -123,6 +123,7 @@ impl Preparation<'_> {
             .runtime_initializers
             .is_some_and(|names| names.contains(name))
             || self.implementations()?.get(name).is_some()
+            || self.bool_internal_csimp_target(name)?.is_some()
             || self.has_recursive_companion(name)?
             || self.well_founded_fix_target(name)?.is_some())
     }
@@ -179,6 +180,80 @@ impl Preparation<'_> {
         Ok(true)
     }
 
+    /// Lean v4.36+ marks `Bool.and`, `Bool.or`, and `Bool.not` `noncomputable`
+    /// with `@[csimp]` theorems equating them to computable `Bool.Internal.{and,or,not}`.
+    /// Replace only when the admitted equation theorem and safe computable target exist.
+    pub(super) fn bool_internal_csimp_target(
+        &mut self,
+        requested: &Name,
+    ) -> Result<Option<Name>, IngressError> {
+        let (target_label, thm_label, binary) = if requested == &name("Bool.and") {
+            ("Bool.Internal.and", "Bool.and_eq_internalAnd", true)
+        } else if requested == &name("Bool.or") {
+            ("Bool.Internal.or", "Bool.or_eq_internalOr", true)
+        } else if requested == &name("Bool.not") {
+            ("Bool.Internal.not", "Bool.not_eq_internalNot", false)
+        } else {
+            return Ok(None);
+        };
+        let target = name(target_label);
+        let thm = name(thm_label);
+        let Some(ConstantInfo::Defn(src_def)) = self.environment.find(requested) else {
+            return Ok(None);
+        };
+        let Some(ConstantInfo::Defn(tgt_def)) = self.environment.find(&target) else {
+            return Ok(None);
+        };
+        let Some(ConstantInfo::Thm(eq_thm)) = self.environment.find(&thm) else {
+            return Ok(None);
+        };
+        if !src_def.base.level_params.is_empty()
+            || !tgt_def.base.level_params.is_empty()
+            || !eq_thm.base.level_params.is_empty()
+            || tgt_def.safety != DefinitionSafety::Safe
+        {
+            return Ok(None);
+        }
+        let bool_ty = Expr::const_(name("Bool"), vec![]);
+        let fn_ty = if binary {
+            Expr::forall_e(
+                Name::anonymous(),
+                bool_ty.clone(),
+                Expr::forall_e(
+                    Name::anonymous(),
+                    bool_ty.clone(),
+                    bool_ty,
+                    BinderInfo::Default,
+                ),
+                BinderInfo::Default,
+            )
+        } else {
+            Expr::forall_e(
+                Name::anonymous(),
+                bool_ty.clone(),
+                bool_ty,
+                BinderInfo::Default,
+            )
+        };
+        let expected_eq = Expr::app(
+            Expr::app(
+                Expr::app(
+                    Expr::const_(name("Eq"), vec![fln_core::level::Level::one()]),
+                    fn_ty,
+                ),
+                Expr::const_(requested.clone(), vec![]),
+            ),
+            Expr::const_(target.clone(), vec![]),
+        );
+        if !crate::olean_imports::expr_eqv(&eq_thm.base.type_, &expected_eq) {
+            return Ok(None);
+        }
+        if self.is_noncomputable_name(&target)? {
+            return Ok(None);
+        }
+        Ok(Some(target))
+    }
+
     /// Keep explicit implementations first. The admitted fixpoint equation is
     /// consulted only for its exact source, and a present recursive companion
     /// retains ordinary linkage validation and selection at the call site.
@@ -188,7 +263,10 @@ impl Preparation<'_> {
     ) -> Result<Option<Name>, IngressError> {
         match self.implementation_target(requested)? {
             Some(target) => Ok(Some(target)),
-            None => self.well_founded_fix_target(requested),
+            None => match self.bool_internal_csimp_target(requested)? {
+                Some(target) => Ok(Some(target)),
+                None => self.well_founded_fix_target(requested),
+            },
         }
     }
 

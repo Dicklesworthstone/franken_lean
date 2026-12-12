@@ -13,7 +13,7 @@ mod int;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const HEADER: &str = "prelude\nimport Init.Data.Nat.Linear\nimport Init.Guard\n";
+const HEADER: &str = "prelude\nimport Init.Data.Nat.Internal.Linear\nimport Init.Guard\n";
 
 /// Accepted at the pin and here.
 const ACCEPTED: &[(&str, &str)] = &[
@@ -114,7 +114,7 @@ fn pinned_lib() -> Option<PathBuf> {
                     .join("lib/lean")
             })
         })
-        .filter(|lib| lib.join("Init/Data/Nat/Linear.olean").is_file());
+        .filter(|lib| lib.join("Init/Data/Nat/Internal/Linear.olean").is_file());
     assert!(
         lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
         "the pinned Reference library is required"
@@ -218,8 +218,7 @@ fn simp_arith_identifies_defeq_atoms_in_nat_and_int_constraints() {
         return;
     };
     let root = workspace();
-    let header =
-        "prelude\nimport Init.Data.Nat.Linear\nimport Init.Data.Int.Linear\nimport Init.Guard\n";
+    let header = "prelude\nimport Init.Data.Nat.Internal.Linear\nimport Init.Data.Int.Linear\nimport Init.Guard\n";
     // The two applications are distinct syntax with the same head and proof-irrelevant
     // arguments. KExprMap must identify them before arithmetic can cancel their monomials.
     let accepted = "example (P : Prop) (f : P → Nat) (h1 h2 : P) (a b : Nat) (h : a ≤ b) :\n\
@@ -258,8 +257,7 @@ fn simp_arith_recognizes_definitionally_equal_instances_without_assuming_custom_
         return;
     };
     let root = workspace();
-    let header =
-        "prelude\nimport Init.Data.Nat.Linear\nimport Init.Data.Int.Linear\nimport Init.Guard\n";
+    let header = "prelude\nimport Init.Data.Nat.Internal.Linear\nimport Init.Data.Int.Linear\nimport Init.Guard\n";
     // Instance definitions are implicit-reducible, not abbreviations. Exercise the
     // pin's isDefEqI fallback while keeping expected normal forms explicitly canonical.
     let accepted = [

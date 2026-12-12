@@ -282,12 +282,14 @@ example (h₁ : 1 = 1) (h₂ : 1 = 1) : True := by
 ⊢ True
 RenameLast.lean:3:9: warning: Variable name `h₁` is not explicitly referenced.
 
-The binding can be removed (if unused) or named `_` (if used implicitly).
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _h₁
 
 Note: This linter can be disabled with `set_option linter.unusedVariables false`
 RenameLast.lean:3:22: warning: Variable name `h₂` is not explicitly referenced.
 
-The binding can be removed (if unused) or named `_` (if used implicitly).
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _h₂
 
 Note: This linter can be disabled with `set_option linter.unusedVariables false`
 "#,

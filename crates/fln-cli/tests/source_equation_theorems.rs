@@ -263,32 +263,38 @@ iota.eq_1 : iota 0 = List.nil
 iota.eq_2 (n : Nat) : iota n.succ = n.succ :: iota n
 lists_and_named_patterns.lean:19:7: warning: Variable name `x` is not explicitly referenced.
 
-The binding can be removed (if unused) or named `_` (if used implicitly).
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _x
 
 Note: This linter can be disabled with `set_option linter.unusedVariables false`
 lists_and_named_patterns.lean:19:16: warning: Variable name `y` is not explicitly referenced.
 
-The binding can be removed (if unused) or named `_` (if used implicitly).
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _y
 
 Note: This linter can be disabled with `set_option linter.unusedVariables false`
 lists_and_named_patterns.lean:20:3: warning: Variable name `xs` is not explicitly referenced.
 
-The binding can be removed (if unused) or named `_` (if used implicitly).
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _xs
 
 Note: This linter can be disabled with `set_option linter.unusedVariables false`
 lists_and_named_patterns.lean:20:7: warning: Variable name `x` is not explicitly referenced.
 
-The binding can be removed (if unused) or named `_` (if used implicitly).
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _x
 
 Note: This linter can be disabled with `set_option linter.unusedVariables false`
 lists_and_named_patterns.lean:20:12: warning: Variable name `ys` is not explicitly referenced.
 
-The binding can be removed (if unused) or named `_` (if used implicitly).
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _ys
 
 Note: This linter can be disabled with `set_option linter.unusedVariables false`
 lists_and_named_patterns.lean:20:16: warning: Variable name `y` is not explicitly referenced.
 
-The binding can be removed (if unused) or named `_` (if used implicitly).
+Hint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:
+  [apply] _y
 
 Note: This linter can be disabled with `set_option linter.unusedVariables false`
 f.eq_1 (x_1 y : Nat) : f (x_1 :: y :: List.nil) = { fst := x_1 :: y :: List.nil, snd := y :: List.nil }

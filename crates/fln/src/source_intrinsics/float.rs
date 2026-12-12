@@ -105,11 +105,12 @@ pub(crate) fn matches(
         });
     }
     // The separate seed remains a bounded test dialect. It does not establish
-    // the real FloatSpec representation or the imported word contracts.
+    // the real Float.Model representation or the imported word contracts.
     if !matches!(
         environment.find(&name("Float.ofScientific")),
-        Some(ConstantInfo::Opaque(_))
-    ) {
+        Some(ConstantInfo::Defn(_) | ConstantInfo::Opaque(_))
+    ) || !environment.contains(&name("Float.Model"))
+    {
         return Ok(false);
     }
     if implementations.is_none() {
@@ -155,10 +156,26 @@ pub(crate) fn matches(
         }
         // Constant digests omit compiler attributes. A changed executable
         // dependency cannot silently inherit this scientific algorithm.
-        if implementations.get(&dependency).is_some() {
-            return Err(IngressError::UnsupportedNode {
-                kind: "Float model dependency selects an executable replacement",
-            });
+        // Lean v4.36+ compiler-generated `<T>.ctorIdx -> <T>.ctorIdx._impl`,
+        // `Nat.repr -> Nat.reprFast`, and `Lean.Name.* -> ._override` are
+        // permitted only when targeting their exact pinned companions.
+        if let Some(target) = implementations.get(&dependency) {
+            let is_ctor_idx_impl = matches!(
+                dependency.leaf_view(),
+                fln_core::name::LeafView::Str("ctorIdx")
+            ) && target == &Name::str(dependency.clone(), "_impl");
+            let is_pinned_std_impl = (dependency == name("Nat.repr")
+                && target == &name("Nat.reprFast"))
+                || (matches!(
+                    dependency.leaf_view(),
+                    fln_core::name::LeafView::Str("anonymous" | "str" | "num")
+                ) && dependency.parent() == name("Lean.Name")
+                    && target == &Name::str(dependency.clone(), "_override"));
+            if !is_ctor_idx_impl && !is_pinned_std_impl {
+                return Err(IngressError::UnsupportedNode {
+                    kind: "Float model dependency selects an executable replacement",
+                });
+            }
         }
         check_selected_extern_attribute(environment, &dependency, externs, visited, limits)?;
         // The private scaleB adapter converts the checked two-constructor Int

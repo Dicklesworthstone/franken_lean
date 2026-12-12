@@ -227,7 +227,7 @@ mod tests {
             .or_else(|| {
                 std::env::var_os("HOME").map(|home| {
                     std::path::PathBuf::from(home)
-                        .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+                        .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
                 })
             })
             .filter(|lib| lib.is_dir());
@@ -303,12 +303,10 @@ mod tests {
         assert_eq!(
             names,
             [
-                "List.take.eq_def",
-                "List.takeWhile.eq_def",
                 "String.Slice.Pos.revSkipWhile._unary.induct_unfolding",
                 "String.Slice.Pos.skipWhile._unary.induct_unfolding",
             ],
-            "the measured non-identical repeats between these pinned modules"
+            "the measured non-identical repeats between these pinned v4.36.0 modules"
         );
 
         // Control: the same pair with one statement perturbed is refused, so

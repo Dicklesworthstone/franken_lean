@@ -2423,7 +2423,7 @@ fn reduce_bounded_infix(
     } else if operator.operator == BoundedInfix::Subst {
         Syntax::node(
             parser_kind(&["Term", "subst"]),
-            vec![left, operator.syntax, null_node(vec![right])],
+            vec![left, operator.syntax, right],
         )
     } else if let Some((binders, kind)) =
         matches!(operator.operator, BoundedInfix::Prod | BoundedInfix::PProd)
@@ -5610,22 +5610,41 @@ fn comment_atoms(
         .then(|| verso::body(text, body_start, close))
         .flatten();
     let Some(verso) = verso else {
-        let body = Syntax::Atom {
+        let mut text_end = close;
+        while text_end > body_start && matches!(text.as_bytes()[text_end - 1], b' ' | b'\n') {
+            text_end -= 1;
+        }
+        let text_atom = Syntax::Atom {
             info: SourceInfo::Original {
                 leading: ByteSpan::empty_at(BytePos(body_start)),
                 pos: BytePos(body_start),
+                trailing: ByteSpan::new(BytePos(text_end), BytePos(close)).ok_or_else(refuse)?,
+                end_pos: BytePos(text_end),
+            },
+            val: text[body_start..text_end].into(),
+        };
+        let closer = Syntax::Atom {
+            info: SourceInfo::Original {
+                leading: ByteSpan::empty_at(BytePos(close)),
+                pos: BytePos(close),
                 trailing,
                 end_pos,
             },
-            val: body.into(),
+            val: "-/".into(),
         };
-        return Ok((opener, body));
+        return Ok((
+            opener,
+            Syntax::node(
+                parser_kind(&["Command", "commentBody"]),
+                vec![text_atom, closer],
+            ),
+        ));
     };
     let document = match verso {
         verso::Body::Blocks(blocks) => blocks,
         // `versoCommentBodyFn`: the pin keeps a body it cannot parse as one atom.
         verso::Body::Failure => Syntax::node(
-            Name::from_components(["Lean", "Doc", "Syntax", "parseFailure"]),
+            Name::from_components(["Lean", "Doc", "Parser", "parseFailure"]),
             vec![Syntax::Atom {
                 info: SourceInfo::Original {
                     leading: ByteSpan::empty_at(BytePos(body_start)),

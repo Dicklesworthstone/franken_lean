@@ -1,7 +1,7 @@
 import Lean
 open Lean in
 #eval show IO Unit from do
-  let decls ← getOptionDeclsArray
+  let decls := (← getOptionDecls).toArray
   let mut rows : Array (String × String × String) := #[]
   for (name, decl) in decls do
     let v := match decl.defValue with

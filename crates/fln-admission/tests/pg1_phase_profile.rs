@@ -30,7 +30,7 @@ const MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 fn lib_lean_root() -> Option<PathBuf> {
     let sysroot = std::env::var("LEAN_SYSROOT")
-        .unwrap_or_else(|_| "/home/ubuntu/.elan/toolchains/leanprover--lean4---v4.32.0".to_owned());
+        .unwrap_or_else(|_| "/home/ubuntu/.elan/toolchains/leanprover--lean4---v4.36.0".to_owned());
     let path = PathBuf::from(sysroot).join("lib/lean");
     path.is_dir().then_some(path)
 }

@@ -4,11 +4,13 @@
 use super::*;
 
 pub(super) fn expand(syntax: Syntax) -> Result<Syntax, NatDefinitionElabError> {
-    let mut parts = node(syntax, "doRepeatUntil", 4)?;
+    let mut parts = node(syntax, "doRepeatUntil", 6)?;
     let condition = parts.pop().expect("post-condition");
-    expect_atom(&parts[2], "until", "post-condition keyword")?;
+    expect_atom(&parts[4], "until", "post-condition keyword")?;
+    expect_empty_null(&parts[1], "unsupported loop invariant")?;
+    expect_empty_null(&parts[2], "unsupported loop decreasing")?;
     expect_atom(&parts[0], "repeat", "loop keyword")?;
-    let body = parts.remove(1);
+    let body = parts.remove(3);
     let nested = Syntax::node(parser_kind(&["Term", "doNested"]), vec![atom("do"), body]);
     let stop = Syntax::node(
         parser_kind(&["Term", "doIf"]),
@@ -56,7 +58,14 @@ mod tests {
     fn input(body: Syntax, condition: Syntax) -> Syntax {
         term(
             "doRepeatUntil",
-            vec![atom("repeat"), body, atom("until"), condition],
+            vec![
+                atom("repeat"),
+                null(vec![]),
+                null(vec![]),
+                body,
+                atom("until"),
+                condition,
+            ],
         )
     }
     fn context() -> Context {
@@ -81,9 +90,9 @@ mod tests {
         let body = sequence(term("doExpr", vec![named("action")]));
         let predicate = term("nestedAction", vec![atom("←"), named("condition")]);
         let lowered = expand(input(body.clone(), predicate.clone())).unwrap();
-        let loop_args = expect_node(&lowered, &parser_kind(&["Term", "doFor"]), 4, "loop").unwrap();
+        let loop_args = expect_node(&lowered, &parser_kind(&["Term", "doFor"]), 6, "loop").unwrap();
         let seq = expect_node(
-            &loop_args[3],
+            &loop_args[5],
             &parser_kind(&["Term", "doSeqIndent"]),
             1,
             "sequence",
@@ -144,7 +153,7 @@ mod tests {
             sequence(term("doExpr", vec![named("action")])),
             named("condition"),
         );
-        for slot in [0, 2] {
+        for slot in [0, 4] {
             let mut bad = good.clone();
             let Syntax::Node { args, .. } = &mut bad else {
                 unreachable!()

@@ -311,12 +311,12 @@ fn constructor_refused(info: IrCtorInfo, field: &'static str, observed: u128, al
 
 #[test]
 fn constructor_limits_match_the_generated_pin_contract_and_lp64_artifacts() {
-    use fln_rt::abi::{MAX_CTOR_FIELDS, MAX_CTOR_SCALARS_SIZE, TAG_MAX_CTOR_TAG};
-    // Independent expectations from lean.h:92,106-107 and the generated
+    use fln_rt::abi::{MAX_CTOR_NUM_OBJS, MAX_CTOR_SCALARS_SIZE, TAG_MAX_CTOR_TAG};
+    // Independent expectations from lean.h:113,128-129 and the generated
     // size_t field of the codec header. Host pointer width is not the input.
     assert_eq!(
-        (TAG_MAX_CTOR_TAG, MAX_CTOR_FIELDS, MAX_CTOR_SCALARS_SIZE),
-        (243, 256, 1024)
+        (TAG_MAX_CTOR_TAG, MAX_CTOR_NUM_OBJS, MAX_CTOR_SCALARS_SIZE),
+        (243, 255, 1023)
     );
     let word = fln_olean::format::OLEAN_HEADER_FIELDS
         .iter()
@@ -324,13 +324,12 @@ fn constructor_limits_match_the_generated_pin_contract_and_lp64_artifacts() {
         .unwrap();
     assert_eq!(word.size, std::mem::size_of::<u64>());
 
-    // Checker.lean uses `>` at both bounds, not the allocator's strict `<`.
-    // This intentionally does not claim that 256 pointers can be allocated.
+    // Checker.lean uses `>` at both inclusive bounds (v4.36.0 aligned with lean.h `<=`).
     constructor(IrCtorInfo {
         cidx: 243,
-        size: 256,
+        size: 255,
         usize: 1,
-        ssize: 1016,
+        ssize: 1015,
         ..info(0)
     })
     .unwrap();
@@ -373,14 +372,14 @@ fn constructor_tag_cap_covers_each_reference_shape_but_not_fieldless_tags() {
 
 #[test]
 fn constructor_object_fields_have_a_distinct_metadata_bound() {
-    for fields in [257, u64::MAX] {
-        constructor_refused(info(fields), "object fields", fields.into(), 256);
+    for fields in [256, 257, u64::MAX] {
+        constructor_refused(info(fields), "object fields", fields.into(), 255);
     }
 }
 
 #[test]
 fn constructor_scalar_bytes_include_usize_words_and_do_not_wrap() {
-    for (words, bytes) in [(0, 1024), (128, 0), (127, 8), (1, 1016)] {
+    for (words, bytes) in [(0, 1023), (127, 7), (1, 1015)] {
         constructor(IrCtorInfo {
             usize: words,
             ssize: bytes,
@@ -389,10 +388,10 @@ fn constructor_scalar_bytes_include_usize_words_and_do_not_wrap() {
         .unwrap();
     }
     for (words, bytes, total) in [
-        (0, 1025, 1025),
-        (129, 0, 1032),
-        (127, 9, 1025),
-        (1, 1017, 1025),
+        (0, 1024, 1024),
+        (128, 0, 1024),
+        (127, 8, 1024),
+        (1, 1016, 1024),
         // A u64 multiplication would wrap to zero; the sum case would too.
         (1u64 << 61, 0, 1u128 << 64),
         (u64::MAX, 8, 1u128 << 67),
@@ -406,7 +405,7 @@ fn constructor_scalar_bytes_include_usize_words_and_do_not_wrap() {
             },
             "scalar bytes",
             total,
-            1024,
+            1023,
         );
     }
 }
@@ -501,7 +500,7 @@ fn real_profile_closure_checks_constructor_metadata_inside_join_points() {
     );
     assert!(
         matches!(validate_ir_types(&modules, &BTreeMap::new(), IrValidationLimits::default()),
-        Err(Error::ConstructorLayout { declaration, field: "object fields", observed: 257, allowed: 256, .. })
+        Err(Error::ConstructorLayout { declaration, field: "object fields", observed: 257, allowed: 255, .. })
         if declaration == target)
     );
 }

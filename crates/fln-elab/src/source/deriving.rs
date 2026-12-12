@@ -526,7 +526,15 @@ pub fn prepare(syntax: &Syntax) -> Result<Option<DerivingRequest>, NatDefinition
     let Syntax::Ident { val: type_name, .. } = &id[0] else {
         return Err(NatDefinitionElabError::AnonymousDeclarationName);
     };
-    let suffix_index = parts.len() - 1;
+    let suffix_index = if is_record || is_class_inductive {
+        5
+    } else if is_definition {
+        4
+    } else {
+        // Lean v4.36.0 `Command.inductive` has slot 6 = `optDeriving` and
+        // slot 7 = `optional monotonicityBy`.
+        6
+    };
     let suffix = if is_definition {
         &parts[suffix_index..]
     } else {
@@ -538,7 +546,7 @@ pub fn prepare(syntax: &Syntax) -> Result<Option<DerivingRequest>, NatDefinition
         )?
     };
     let mut handlers = Vec::new();
-    // Lean v4.32.0 parses this suffix on class inductives but ignores it:
+    // Lean v4.36.0 parses this suffix on class inductives but ignores it:
     // Inductive.inductiveSyntaxToView reads slot 6, absent from that grammar.
     // Preserve the measured behavior instead of introducing extra instances.
     let deriving = if is_class_inductive {

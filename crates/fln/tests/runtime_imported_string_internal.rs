@@ -198,7 +198,7 @@ fn admitted_bootstrap_strings_execute_unicode_and_refuse_changed_opaque_contract
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|home| {
-                PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+                PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
             })
         })
         .filter(|lib| lib.is_dir());

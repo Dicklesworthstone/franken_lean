@@ -210,6 +210,7 @@ fn activate_source_metadata(
             metadata::ReducibilityStatus::Semireducible => Reducibility::Semireducible,
             metadata::ReducibilityStatus::Irreducible => Reducibility::Irreducible,
             metadata::ReducibilityStatus::ImplicitReducible => Reducibility::ImplicitReducible,
+            metadata::ReducibilityStatus::InstanceReducible => Reducibility::InstanceReducible,
         };
         assert_eq!(status, Reducibility::Reducible);
         activation = activation

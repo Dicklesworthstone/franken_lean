@@ -468,7 +468,7 @@ mod tests {
             let library = std::env::var_os("FLN_REFERENCE_LIB")
                 .map(std::path::PathBuf::from)
                 .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home)
-                    .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")))
+                    .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")))
                 .filter(|path| path.join("Init/Prelude.olean").is_file());
             let Some(library) = library else {
                 assert!(std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(), "computed visibility test requires the pinned Prelude fixture");

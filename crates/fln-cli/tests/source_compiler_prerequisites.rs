@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const PIN: &str = "8c9756b28d64dab099da31a4c09229a9e6a2ef35";
+const PIN: &str = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
 const POLY: &str = "universe u\ndef ident (A : Type u) (x : A) : A := x\n";
 const ENUM: &str = "inductive E where\n | a\n | b\n";
 const MARKERS: &str = "axiom lcAny : Type\naxiom lcErased : Type\n";

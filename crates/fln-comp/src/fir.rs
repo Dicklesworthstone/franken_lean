@@ -2454,13 +2454,13 @@ fn validate_constructors(constructors: &[ConstructorDecl]) -> Result<(), Validat
                 tag: constructor.tag,
             });
         }
-        if constructor.fields.len() >= abi::MAX_CTOR_FIELDS {
+        if constructor.fields.len() > abi::MAX_CTOR_NUM_OBJS {
             return Err(ValidationError::TooManyConstructorFields {
                 constructor: constructor.id,
                 count: constructor.fields.len(),
             });
         }
-        if constructor.static_scalar_bytes.len() >= abi::MAX_CTOR_SCALARS_SIZE {
+        if constructor.static_scalar_bytes.len() > abi::MAX_CTOR_SCALARS_SIZE {
             return Err(ValidationError::TooManyConstructorScalarBytes {
                 constructor: constructor.id,
                 count: constructor.static_scalar_bytes.len(),
@@ -3072,8 +3072,8 @@ fn infer_operation_type(
                     actual,
                 });
             }
-            if usize::from(*expected_fields) >= abi::MAX_CTOR_FIELDS
-                || usize::from(*expected_scalar_bytes) >= abi::MAX_CTOR_SCALARS_SIZE
+            if usize::from(*expected_fields) > abi::MAX_CTOR_NUM_OBJS
+                || usize::from(*expected_scalar_bytes) > abi::MAX_CTOR_SCALARS_SIZE
             {
                 return Err(ValidationError::ConstructorShapeTestLayoutOutOfRange {
                     function: function.id,
@@ -3143,7 +3143,7 @@ fn infer_operation_type(
                     actual,
                 });
             }
-            if usize::from(*field) >= abi::MAX_CTOR_FIELDS - 1 {
+            if usize::from(*field) >= abi::MAX_CTOR_NUM_OBJS {
                 return Err(ValidationError::ObjectProjectionFieldOutOfRange {
                     function: function.id,
                     block: block.id,
@@ -6007,22 +6007,23 @@ mod tests {
         ));
 
         let mut too_many_fields = all_operations_program();
-        too_many_fields.constructors[0].fields = vec![ValueType::Abi; abi::MAX_CTOR_FIELDS];
+        too_many_fields.constructors[0].fields = vec![ValueType::Abi; abi::MAX_CTOR_NUM_OBJS + 1];
         assert_eq!(
             validate(too_many_fields, ValidationLimits::default()),
             Err(ValidationError::TooManyConstructorFields {
                 constructor: c(0),
-                count: abi::MAX_CTOR_FIELDS,
+                count: abi::MAX_CTOR_NUM_OBJS + 1,
             })
         );
 
         let mut too_many_scalars = all_operations_program();
-        too_many_scalars.constructors[0].static_scalar_bytes = vec![0; abi::MAX_CTOR_SCALARS_SIZE];
+        too_many_scalars.constructors[0].static_scalar_bytes =
+            vec![0; abi::MAX_CTOR_SCALARS_SIZE + 1];
         assert_eq!(
             validate(too_many_scalars, ValidationLimits::default()),
             Err(ValidationError::TooManyConstructorScalarBytes {
                 constructor: c(0),
-                count: abi::MAX_CTOR_SCALARS_SIZE,
+                count: abi::MAX_CTOR_SCALARS_SIZE + 1,
             })
         );
 
@@ -6247,7 +6248,7 @@ mod tests {
                 ..
             })
         ));
-        let max_field = u16::try_from(abi::MAX_CTOR_FIELDS - 2).expect("ABI index fits u16");
+        let max_field = u16::try_from(abi::MAX_CTOR_NUM_OBJS - 1).expect("ABI index fits u16");
         validate(
             object_projection_program(max_field),
             ValidationLimits::default(),

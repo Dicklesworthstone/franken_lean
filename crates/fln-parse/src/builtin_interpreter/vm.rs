@@ -630,6 +630,7 @@ fn run_vm<'i, 's>(
                 ParserOp::PushNone => interp.exec_push_none(st),
                 ParserOp::Eoi => interp.exec_eoi(st),
                 ParserOp::Symbol(sym) => interp.exec_symbol(sym, st),
+                ParserOp::DocCommentOpen(sym) => interp.exec_doc_comment_open(sym, st),
                 ParserOp::NonReservedSymbol { sym, .. } => interp.exec_non_reserved_symbol(sym, st),
                 ParserOp::UnicodeSymbol { sym, ascii_sym } => {
                     interp.exec_unicode_symbol(sym, ascii_sym, st);
@@ -678,6 +679,37 @@ fn run_vm<'i, 's>(
                     st.ctx.verso_docs = false;
                     st.ctx.verso_module_docs = false;
                     frames.push(Frame::RestoreVerso { docs, module_docs });
+                    next_op = Some(Arc::clone(inner));
+                }
+                ParserOp::WithSetOption(inner) => {
+                    let pair = match st.back().map(Deref::deref) {
+                        Some(VmSyntax::Node { kind, args, .. })
+                            if kind.to_display_string() == "Lean.Parser.Command.set_option"
+                                && args.len() >= 4 =>
+                        {
+                            Some((args[1].clone(), args[3].clone()))
+                        }
+                        _ => None,
+                    };
+                    if let Some((name_node, val_node)) = pair
+                        && let Some((docs, module_docs)) =
+                            apply_set_option_pair(&name_node, &val_node, st)
+                    {
+                        frames.push(Frame::RestoreVerso { docs, module_docs });
+                    }
+                    next_op = Some(Arc::clone(inner));
+                }
+                ParserOp::WithSetOptionValue(inner) => {
+                    if st.stack_size() >= 3 {
+                        let len = st.raw_stack_len();
+                        let name_node = st.stack[len - 3].clone();
+                        let val_node = st.stack[len - 1].clone();
+                        if let Some((docs, module_docs)) =
+                            apply_set_option_pair(&name_node, &val_node, st)
+                        {
+                            frames.push(Frame::RestoreVerso { docs, module_docs });
+                        }
+                    }
                     next_op = Some(Arc::clone(inner));
                 }
                 ParserOp::InterpolatedStr(inner) => {
@@ -962,9 +994,18 @@ fn run_vm<'i, 's>(
                     match transform {
                         ContextTransform::WithoutPosition => st.ctx.saved_pos = None,
                         ContextTransform::WithForbidden(tk) => {
-                            st.ctx.forbidden_tk = Some(tk.clone());
+                            if !st.ctx.forbidden_tks.iter().any(|existing| existing == tk) {
+                                st.ctx.forbidden_tks.push(tk.clone());
+                            }
                         }
-                        ContextTransform::WithoutForbidden => st.ctx.forbidden_tk = None,
+                        ContextTransform::WithForbiddens(tks) => {
+                            for tk in tks {
+                                if !st.ctx.forbidden_tks.iter().any(|existing| existing == tk) {
+                                    st.ctx.forbidden_tks.push(tk.clone());
+                                }
+                            }
+                        }
+                        ContextTransform::WithoutForbidden => st.ctx.forbidden_tks.clear(),
                         ContextTransform::SuppressInsideQuot => {
                             if st.ctx.quot_depth == 0 {
                                 st.ctx.suppress_inside_quot = true;
@@ -1883,5 +1924,33 @@ fn run_vm<'i, 's>(
                 }
             }
         }
+    }
+}
+
+fn apply_set_option_pair(
+    name_node: &VmNode,
+    val_node: &VmNode,
+    st: &mut RuntimeState<'_>,
+) -> Option<(bool, bool)> {
+    let opt_name = match &**name_node {
+        VmSyntax::Ident { val, .. } => val.to_display_string(),
+        _ => return None,
+    };
+    let bool_val = match &**val_node {
+        VmSyntax::Atom { val, .. } if val == "true" => true,
+        VmSyntax::Atom { val, .. } if val == "false" => false,
+        _ => return None,
+    };
+    let saved = (st.ctx.verso_docs, st.ctx.verso_module_docs);
+    match opt_name.as_str() {
+        "doc.verso" => {
+            st.ctx.verso_docs = bool_val;
+            Some(saved)
+        }
+        "doc.verso.module" => {
+            st.ctx.verso_module_docs = bool_val;
+            Some(saved)
+        }
+        _ => None,
     }
 }

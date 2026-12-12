@@ -541,6 +541,7 @@ impl ArtifactData {
                 Reducibility::Semireducible => ReducibilityStatus::Semireducible,
                 Reducibility::Irreducible => ReducibilityStatus::Irreducible,
                 Reducibility::ImplicitReducible => ReducibilityStatus::ImplicitReducible,
+                Reducibility::InstanceReducible => ReducibilityStatus::InstanceReducible,
             }
         };
         let mut explicit_statuses = std::collections::BTreeSet::new();
@@ -1786,6 +1787,9 @@ pub fn extract_native_module_attributes(
             fln_elab::reducibility::Reducibility::Irreducible => "reducibility:irreducible",
             fln_elab::reducibility::Reducibility::ImplicitReducible => {
                 "reducibility:implicit_reducible"
+            }
+            fln_elab::reducibility::Reducibility::InstanceReducible => {
+                "reducibility:instance_reducible"
             }
         };
         let mut explicit = BTreeSet::new();

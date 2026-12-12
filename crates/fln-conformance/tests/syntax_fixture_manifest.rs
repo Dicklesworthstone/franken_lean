@@ -11,12 +11,12 @@ use fln_conformance::syntax_hygiene::{
 const MANIFEST: &str = include_str!("../fixtures/g04_syntax_manifest.tsv");
 const REFERENCE_FIXTURE: &str = include_str!("../fixtures/g04_reference_fixture.lean");
 const SEMANTIC_EVIDENCE: &str =
-    include_str!("../evidence/g04_syntax_hygiene/semantic_v4.32.0.ndjson");
+    include_str!("../evidence/g04_syntax_hygiene/semantic_v4.36.0.ndjson");
 const TELEMETRY_EVIDENCE: &str =
-    include_str!("../evidence/g04_syntax_hygiene/telemetry_v4.32.0.ndjson");
+    include_str!("../evidence/g04_syntax_hygiene/telemetry_v4.36.0.ndjson");
 const MUTATION_EVIDENCE: &str =
-    include_str!("../evidence/g04_syntax_hygiene/mutation_campaign_v4.32.0.ndjson");
-const REGEN_EVIDENCE: &str = include_str!("../evidence/g04_syntax_hygiene/regen_v4.32.0.ndjson");
+    include_str!("../evidence/g04_syntax_hygiene/mutation_campaign_v4.36.0.ndjson");
+const REGEN_EVIDENCE: &str = include_str!("../evidence/g04_syntax_hygiene/regen_v4.36.0.ndjson");
 
 #[test]
 fn syntax_fixture_manifest() {
@@ -198,7 +198,7 @@ fn committed_evidence_is_closed_world_and_semantic_telemetry_are_disjoint() {
     );
     assert_eq!(
         fixture_digest(SEMANTIC_EVIDENCE.as_bytes()),
-        "3bec418dbc6d37fd2ad11b92cf730ad54676812fc2d4044273b510513e27400c"
+        "ba868ae27e5d214613f5faefa06edb6ce93946e199884fc308a52e568aff57f0"
     );
 
     let telemetry_lines = TELEMETRY_EVIDENCE.lines().collect::<Vec<_>>();

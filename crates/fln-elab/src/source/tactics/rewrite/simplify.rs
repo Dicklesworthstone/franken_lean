@@ -1133,10 +1133,11 @@ impl Context {
             rules.insert(0, SimpRule::Conditional { depth: 0 });
         }
         // `arith` is honoured as the pin's `updateArith` does: off while the environment lacks
-        // `Nat.Linear.ExprCnstr.eq_of_toNormPoly_eq`.
+        // `Nat.Internal.Linear.ExprCnstr.eq_of_toNormPoly_eq`.
         if config.arith
             && self.txn.env.contains(&Name::from_components([
                 "Nat",
+                "Internal",
                 "Linear",
                 "ExprCnstr",
                 "eq_of_toNormPoly_eq",

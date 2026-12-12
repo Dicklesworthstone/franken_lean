@@ -712,12 +712,12 @@ mod tests {
         assert_eq!(
             base.census_epoch(),
             Some(&ModuleEpoch::new(
-                "v4.32.0",
-                "8c9756b28d64dab099da31a4c09229a9e6a2ef35"
+                "v4.36.0",
+                "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"
             ))
         );
         let (foreign, _) =
-            AttributeState::from_census(&census.replace("tag=v4.32.0", "tag=v9.0.0")).unwrap();
+            AttributeState::from_census(&census.replace("tag=v4.36.0", "tag=v9.0.0")).unwrap();
         assert_ne!(base.state_digest(), foreign.state_digest());
         assert!(matches!(
             AttributeStatePlan::cut(&base, vec![]).publish(&foreign),
@@ -725,14 +725,14 @@ mod tests {
         ));
         for malformed in [
             census.replacen(
-                "\nepoch leanprover/lean4 tag=v4.32.0",
+                "\nepoch leanprover/lean4 tag=v4.36.0",
                 "\nepoch leanprover/lean4 tag=v9.0.0",
                 1,
             ),
             format!("{census}epoch unbound\n"),
-            format!("{census}epoch leanprover/lean4 tag=v4.32.0\n"),
+            format!("{census}epoch leanprover/lean4 tag=v4.36.0\n"),
             format!(
-                "{census}epoch leanprover/lean4 tag=v4.32.0 tag=v4.32.0 commit=8c9756b28d64dab099da31a4c09229a9e6a2ef35\n"
+                "{census}epoch leanprover/lean4 tag=v4.36.0 tag=v4.36.0 commit=611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9\n"
             ),
         ] {
             let result = AttributeState::from_census(&malformed);

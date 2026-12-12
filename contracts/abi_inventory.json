@@ -1,7 +1,7 @@
 {
  "functions": [
   {
-   "line": 390,
+   "line": 493,
    "linkage": "inline",
    "name": "lean_align",
    "params": [
@@ -20,7 +20,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 848,
+   "line": 1022,
    "linkage": "inline",
    "name": "lean_alloc_array",
    "params": [
@@ -39,7 +39,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 800,
+   "line": 974,
    "linkage": "inline",
    "name": "lean_alloc_closure",
    "params": [
@@ -63,7 +63,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 679,
+   "line": 853,
    "linkage": "inline",
    "name": "lean_alloc_ctor",
    "params": [
@@ -87,7 +87,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 434,
+   "line": 545,
    "linkage": "inline",
    "name": "lean_alloc_ctor_memory",
    "params": [
@@ -101,7 +101,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1351,
+   "line": 1641,
    "linkage": "inline",
    "name": "lean_alloc_external",
    "params": [
@@ -120,7 +120,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 503,
+   "line": 600,
    "linkage": "export",
    "name": "lean_alloc_object",
    "params": [
@@ -134,7 +134,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1036,
+   "line": 1230,
    "linkage": "inline",
    "name": "lean_alloc_sarray",
    "params": [
@@ -158,7 +158,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1026,
+   "line": 1220,
    "linkage": "inline",
    "name": "lean_alloc_sarray_would_overflow",
    "params": [
@@ -177,26 +177,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 400,
-   "linkage": "export",
-   "name": "lean_alloc_small",
-   "params": [
-    {
-     "c_type": "unsigned",
-     "name": "sz",
-     "ownership": "value"
-    },
-    {
-     "c_type": "unsigned",
-     "name": "slot_idx",
-     "ownership": "value"
-    }
-   ],
-   "ret_c_type": "void *",
-   "ret_ownership": "value"
-  },
-  {
-   "line": 409,
+   "line": 522,
    "linkage": "inline",
    "name": "lean_alloc_small_object",
    "params": [
@@ -210,7 +191,21 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1198,
+   "line": 515,
+   "linkage": "export",
+   "name": "lean_alloc_small_object_core",
+   "params": [
+    {
+     "c_type": "unsigned",
+     "name": "sz",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "LEAN_ATTR_MALLOC lean_object *",
+   "ret_ownership": "raw_object"
+  },
+  {
+   "line": 1421,
    "linkage": "inline",
    "name": "lean_alloc_string",
    "params": [
@@ -234,7 +229,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 827,
+   "line": 1001,
    "linkage": "export",
    "name": "lean_apply_1",
    "params": [
@@ -253,7 +248,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 836,
+   "line": 1010,
    "linkage": "export",
    "name": "lean_apply_10",
    "params": [
@@ -317,7 +312,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 837,
+   "line": 1011,
    "linkage": "export",
    "name": "lean_apply_11",
    "params": [
@@ -386,7 +381,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 838,
+   "line": 1012,
    "linkage": "export",
    "name": "lean_apply_12",
    "params": [
@@ -460,7 +455,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 839,
+   "line": 1013,
    "linkage": "export",
    "name": "lean_apply_13",
    "params": [
@@ -539,7 +534,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 840,
+   "line": 1014,
    "linkage": "export",
    "name": "lean_apply_14",
    "params": [
@@ -623,7 +618,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 841,
+   "line": 1015,
    "linkage": "export",
    "name": "lean_apply_15",
    "params": [
@@ -712,7 +707,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 842,
+   "line": 1016,
    "linkage": "export",
    "name": "lean_apply_16",
    "params": [
@@ -806,7 +801,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 828,
+   "line": 1002,
    "linkage": "export",
    "name": "lean_apply_2",
    "params": [
@@ -830,7 +825,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 829,
+   "line": 1003,
    "linkage": "export",
    "name": "lean_apply_3",
    "params": [
@@ -859,7 +854,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 830,
+   "line": 1004,
    "linkage": "export",
    "name": "lean_apply_4",
    "params": [
@@ -893,7 +888,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 831,
+   "line": 1005,
    "linkage": "export",
    "name": "lean_apply_5",
    "params": [
@@ -932,7 +927,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 832,
+   "line": 1006,
    "linkage": "export",
    "name": "lean_apply_6",
    "params": [
@@ -976,7 +971,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 833,
+   "line": 1007,
    "linkage": "export",
    "name": "lean_apply_7",
    "params": [
@@ -1025,7 +1020,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 834,
+   "line": 1008,
    "linkage": "export",
    "name": "lean_apply_8",
    "params": [
@@ -1079,7 +1074,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 835,
+   "line": 1009,
    "linkage": "export",
    "name": "lean_apply_9",
    "params": [
@@ -1138,7 +1133,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 845,
+   "line": 1019,
    "linkage": "export",
    "name": "lean_apply_m",
    "params": [
@@ -1162,7 +1157,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 843,
+   "line": 1017,
    "linkage": "export",
    "name": "lean_apply_n",
    "params": [
@@ -1186,7 +1181,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 857,
+   "line": 1031,
    "linkage": "inline",
    "name": "lean_array_byte_size",
    "params": [
@@ -1200,7 +1195,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 856,
+   "line": 1030,
    "linkage": "inline",
    "name": "lean_array_capacity",
    "params": [
@@ -1214,7 +1209,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 863,
+   "line": 1037,
    "linkage": "inline",
    "name": "lean_array_cptr",
    "params": [
@@ -1228,7 +1223,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 860,
+   "line": 1034,
    "linkage": "inline",
    "name": "lean_array_data_byte_size",
    "params": [
@@ -1242,7 +1237,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 914,
+   "line": 1097,
    "linkage": "inline",
    "name": "lean_array_fget",
    "params": [
@@ -1261,7 +1256,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 918,
+   "line": 1101,
    "linkage": "inline",
    "name": "lean_array_fget_borrowed",
    "params": [
@@ -1280,7 +1275,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 972,
+   "line": 1166,
    "linkage": "inline",
    "name": "lean_array_fset",
    "params": [
@@ -1304,7 +1299,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1008,
+   "line": 1202,
    "linkage": "inline",
    "name": "lean_array_fswap",
    "params": [
@@ -1328,7 +1323,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 924,
+   "line": 1107,
    "linkage": "inline",
    "name": "lean_array_get",
    "params": [
@@ -1352,7 +1347,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 939,
+   "line": 1122,
    "linkage": "inline",
    "name": "lean_array_get_borrowed",
    "params": [
@@ -1376,7 +1371,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 870,
+   "line": 1044,
    "linkage": "inline",
    "name": "lean_array_get_core",
    "params": [
@@ -1395,7 +1390,7 @@
    "ret_ownership": "borrowed_res"
   },
   {
-   "line": 922,
+   "line": 1105,
    "linkage": "export",
    "name": "lean_array_get_panic",
    "params": [
@@ -1409,7 +1404,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 892,
+   "line": 1075,
    "linkage": "inline",
    "name": "lean_array_get_size",
    "params": [
@@ -1423,7 +1418,49 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 881,
+   "line": 1055,
+   "linkage": "inline",
+   "name": "lean_array_is_marked_linear",
+   "params": [
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "o",
+     "ownership": "borrowed_arg"
+    }
+   ],
+   "ret_c_type": "bool",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 1147,
+   "linkage": "inline",
+   "name": "lean_array_mark_linear",
+   "params": [
+    {
+     "c_type": "lean_obj_arg",
+     "name": "a",
+     "ownership": "owned_arg"
+    }
+   ],
+   "ret_c_type": "lean_obj_res",
+   "ret_ownership": "owned_res"
+  },
+  {
+   "line": 1059,
+   "linkage": "inline",
+   "name": "lean_array_mark_linear_core",
+   "params": [
+    {
+     "c_type": "u_lean_obj_arg",
+     "name": "o",
+     "ownership": "unique_arg"
+    }
+   ],
+   "ret_c_type": "void",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 1064,
    "linkage": "export",
    "name": "lean_array_mk",
    "params": [
@@ -1437,7 +1474,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 987,
+   "line": 1181,
    "linkage": "inline",
    "name": "lean_array_pop",
    "params": [
@@ -1451,7 +1488,26 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1021,
+   "line": 1153,
+   "linkage": "inline",
+   "name": "lean_array_propagate_mark",
+   "params": [
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "src",
+     "ownership": "borrowed_arg"
+    },
+    {
+     "c_type": "lean_obj_arg",
+     "name": "dst",
+     "ownership": "owned_arg"
+    }
+   ],
+   "ret_c_type": "lean_obj_res",
+   "ret_ownership": "owned_res"
+  },
+  {
+   "line": 1215,
    "linkage": "export",
    "name": "lean_array_push",
    "params": [
@@ -1470,7 +1526,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 978,
+   "line": 1172,
    "linkage": "inline",
    "name": "lean_array_set",
    "params": [
@@ -1494,7 +1550,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 874,
+   "line": 1048,
    "linkage": "inline",
    "name": "lean_array_set_core",
    "params": [
@@ -1518,7 +1574,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 976,
+   "line": 1170,
    "linkage": "export",
    "name": "lean_array_set_panic",
    "params": [
@@ -1537,7 +1593,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 864,
+   "line": 1038,
    "linkage": "inline",
    "name": "lean_array_set_size",
    "params": [
@@ -1556,7 +1612,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 855,
+   "line": 1029,
    "linkage": "inline",
    "name": "lean_array_size",
    "params": [
@@ -1570,7 +1626,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1012,
+   "line": 1206,
    "linkage": "inline",
    "name": "lean_array_swap",
    "params": [
@@ -1594,7 +1650,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 886,
+   "line": 1069,
    "linkage": "inline",
    "name": "lean_array_sz",
    "params": [
@@ -1608,7 +1664,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 882,
+   "line": 1065,
    "linkage": "export",
    "name": "lean_array_to_list",
    "params": [
@@ -1622,7 +1678,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 905,
+   "line": 1088,
    "linkage": "inline",
    "name": "lean_array_uget",
    "params": [
@@ -1641,7 +1697,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 910,
+   "line": 1093,
    "linkage": "inline",
    "name": "lean_array_uget_borrowed",
    "params": [
@@ -1660,7 +1716,7 @@
    "ret_ownership": "borrowed_res"
   },
   {
-   "line": 964,
+   "line": 1158,
    "linkage": "inline",
    "name": "lean_array_uset",
    "params": [
@@ -1684,7 +1740,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 999,
+   "line": 1193,
    "linkage": "inline",
    "name": "lean_array_uswap",
    "params": [
@@ -1708,7 +1764,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1607,
+   "line": 1900,
    "linkage": "export",
    "name": "lean_big_int64_to_int",
    "params": [
@@ -1722,7 +1778,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1605,
+   "line": 1898,
    "linkage": "export",
    "name": "lean_big_int_to_int",
    "params": [
@@ -1736,7 +1792,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1867,
+   "line": 2160,
    "linkage": "export",
    "name": "lean_big_int_to_nat",
    "params": [
@@ -1750,7 +1806,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1606,
+   "line": 1899,
    "linkage": "export",
    "name": "lean_big_size_t_to_int",
    "params": [
@@ -1764,7 +1820,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1399,
+   "line": 1689,
    "linkage": "export",
    "name": "lean_big_uint64_to_nat",
    "params": [
@@ -1778,7 +1834,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1398,
+   "line": 1688,
    "linkage": "export",
    "name": "lean_big_usize_to_nat",
    "params": [
@@ -1792,7 +1848,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1907,
+   "line": 2200,
    "linkage": "inline",
    "name": "lean_bool_to_int16",
    "params": [
@@ -1806,7 +1862,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1908,
+   "line": 2201,
    "linkage": "inline",
    "name": "lean_bool_to_int32",
    "params": [
@@ -1820,7 +1876,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1909,
+   "line": 2202,
    "linkage": "inline",
    "name": "lean_bool_to_int64",
    "params": [
@@ -1834,7 +1890,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1906,
+   "line": 2199,
    "linkage": "inline",
    "name": "lean_bool_to_int8",
    "params": [
@@ -1848,7 +1904,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1910,
+   "line": 2203,
    "linkage": "inline",
    "name": "lean_bool_to_isize",
    "params": [
@@ -1862,7 +1918,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1902,
+   "line": 2195,
    "linkage": "inline",
    "name": "lean_bool_to_uint16",
    "params": [
@@ -1876,7 +1932,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1903,
+   "line": 2196,
    "linkage": "inline",
    "name": "lean_bool_to_uint32",
    "params": [
@@ -1890,7 +1946,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1904,
+   "line": 2197,
    "linkage": "inline",
    "name": "lean_bool_to_uint64",
    "params": [
@@ -1904,7 +1960,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1901,
+   "line": 2194,
    "linkage": "inline",
    "name": "lean_bool_to_uint8",
    "params": [
@@ -1918,7 +1974,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1905,
+   "line": 2198,
    "linkage": "inline",
    "name": "lean_bool_to_usize",
    "params": [
@@ -1932,7 +1988,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 325,
+   "line": 362,
    "linkage": "inline",
    "name": "lean_box",
    "params": [
@@ -1946,7 +2002,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 2899,
+   "line": 3192,
    "linkage": "inline",
    "name": "lean_box_float",
    "params": [
@@ -1960,7 +2016,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2909,
+   "line": 3202,
    "linkage": "inline",
    "name": "lean_box_float32",
    "params": [
@@ -1974,7 +2030,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2857,
+   "line": 3150,
    "linkage": "inline",
    "name": "lean_box_uint32",
    "params": [
@@ -1988,7 +2044,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2879,
+   "line": 3172,
    "linkage": "inline",
    "name": "lean_box_uint64",
    "params": [
@@ -2002,7 +2058,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2889,
+   "line": 3182,
    "linkage": "inline",
    "name": "lean_box_usize",
    "params": [
@@ -2016,7 +2072,26 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1074,
+   "line": 1354,
+   "linkage": "export",
+   "name": "lean_byte_array_compare",
+   "params": [
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "s1",
+     "ownership": "borrowed_arg"
+    },
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "s2",
+     "ownership": "borrowed_arg"
+    }
+   ],
+   "ret_c_type": "uint8_t",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 1299,
    "linkage": "export",
    "name": "lean_byte_array_data",
    "params": [
@@ -2030,7 +2105,26 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1099,
+   "line": 1355,
+   "linkage": "inline",
+   "name": "lean_byte_array_dec_lt",
+   "params": [
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "s1",
+     "ownership": "borrowed_arg"
+    },
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "s2",
+     "ownership": "borrowed_arg"
+    }
+   ],
+   "ret_c_type": "uint8_t",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 1323,
    "linkage": "inline",
    "name": "lean_byte_array_fget",
    "params": [
@@ -2049,7 +2143,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1127,
+   "line": 1349,
    "linkage": "inline",
    "name": "lean_byte_array_fset",
    "params": [
@@ -2073,7 +2167,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1090,
+   "line": 1314,
    "linkage": "inline",
    "name": "lean_byte_array_get",
    "params": [
@@ -2092,7 +2186,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1076,
+   "line": 1300,
    "linkage": "export",
    "name": "lean_byte_array_hash",
    "params": [
@@ -2106,7 +2200,26 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1073,
+   "line": 1353,
+   "linkage": "export",
+   "name": "lean_byte_array_lt",
+   "params": [
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "s1",
+     "ownership": "borrowed_arg"
+    },
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "s2",
+     "ownership": "borrowed_arg"
+    }
+   ],
+   "ret_c_type": "bool",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 1298,
    "linkage": "export",
    "name": "lean_byte_array_mk",
    "params": [
@@ -2120,7 +2233,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1103,
+   "line": 1327,
    "linkage": "export",
    "name": "lean_byte_array_push",
    "params": [
@@ -2139,7 +2252,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1114,
+   "line": 1336,
    "linkage": "inline",
    "name": "lean_byte_array_set",
    "params": [
@@ -2163,7 +2276,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1083,
+   "line": 1307,
    "linkage": "inline",
    "name": "lean_byte_array_size",
    "params": [
@@ -2177,7 +2290,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1086,
+   "line": 1310,
    "linkage": "inline",
    "name": "lean_byte_array_uget",
    "params": [
@@ -2196,7 +2309,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1105,
+   "line": 1329,
    "linkage": "inline",
    "name": "lean_byte_array_uset",
    "params": [
@@ -2220,7 +2333,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1211,
+   "line": 1434,
    "linkage": "inline",
    "name": "lean_char_default_value",
    "params": [],
@@ -2228,7 +2341,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 799,
+   "line": 973,
    "linkage": "inline",
    "name": "lean_closure_arg_cptr",
    "params": [
@@ -2242,7 +2355,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 797,
+   "line": 971,
    "linkage": "inline",
    "name": "lean_closure_arity",
    "params": [
@@ -2256,7 +2369,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 818,
+   "line": 992,
    "linkage": "inline",
    "name": "lean_closure_byte_size",
    "params": [
@@ -2270,7 +2383,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 822,
+   "line": 996,
    "linkage": "inline",
    "name": "lean_closure_data_byte_size",
    "params": [
@@ -2284,7 +2397,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 796,
+   "line": 970,
    "linkage": "inline",
    "name": "lean_closure_fun",
    "params": [
@@ -2298,7 +2411,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 810,
+   "line": 984,
    "linkage": "inline",
    "name": "lean_closure_get",
    "params": [
@@ -2317,7 +2430,7 @@
    "ret_ownership": "borrowed_res"
   },
   {
-   "line": 798,
+   "line": 972,
    "linkage": "inline",
    "name": "lean_closure_num_fixed",
    "params": [
@@ -2331,7 +2444,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 814,
+   "line": 988,
    "linkage": "inline",
    "name": "lean_closure_set",
    "params": [
@@ -2355,21 +2468,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1075,
-   "linkage": "export",
-   "name": "lean_copy_byte_array",
-   "params": [
-    {
-     "c_type": "lean_obj_arg",
-     "name": "a",
-     "ownership": "owned_arg"
-    }
-   ],
-   "ret_c_type": "lean_obj_res",
-   "ret_ownership": "owned_res"
-  },
-  {
-   "line": 954,
+   "line": 1137,
    "linkage": "export",
    "name": "lean_copy_expand_array",
    "params": [
@@ -2388,7 +2487,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 957,
+   "line": 1140,
    "linkage": "export",
    "name": "lean_copy_expand_array_nonlinear",
    "params": [
@@ -2407,21 +2506,83 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1135,
+   "line": 1266,
    "linkage": "export",
-   "name": "lean_copy_float_array",
+   "name": "lean_copy_sarray",
    "params": [
     {
      "c_type": "lean_obj_arg",
      "name": "a",
      "ownership": "owned_arg"
+    },
+    {
+     "c_type": "size_t",
+     "name": "cap",
+     "ownership": "value"
     }
    ],
    "ret_c_type": "lean_obj_res",
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1604,
+   "line": 1269,
+   "linkage": "export",
+   "name": "lean_copy_sarray_nonlinear",
+   "params": [
+    {
+     "c_type": "lean_obj_arg",
+     "name": "a",
+     "ownership": "owned_arg"
+    },
+    {
+     "c_type": "size_t",
+     "name": "cap",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "lean_obj_res",
+   "ret_ownership": "owned_res"
+  },
+  {
+   "line": 1456,
+   "linkage": "export",
+   "name": "lean_copy_string",
+   "params": [
+    {
+     "c_type": "lean_obj_arg",
+     "name": "s",
+     "ownership": "owned_arg"
+    },
+    {
+     "c_type": "size_t",
+     "name": "cap",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "lean_obj_res",
+   "ret_ownership": "owned_res"
+  },
+  {
+   "line": 1459,
+   "linkage": "export",
+   "name": "lean_copy_string_nonlinear",
+   "params": [
+    {
+     "c_type": "lean_obj_arg",
+     "name": "s",
+     "ownership": "owned_arg"
+    },
+    {
+     "c_type": "size_t",
+     "name": "cap",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "lean_obj_res",
+   "ret_ownership": "owned_res"
+  },
+  {
+   "line": 1897,
    "linkage": "export",
    "name": "lean_cstr_to_int",
    "params": [
@@ -2435,7 +2596,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1397,
+   "line": 1687,
    "linkage": "export",
    "name": "lean_cstr_to_nat",
    "params": [
@@ -2449,7 +2610,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 686,
+   "line": 860,
    "linkage": "inline",
    "name": "lean_ctor_get",
    "params": [
@@ -2468,7 +2629,7 @@
    "ret_ownership": "borrowed_res"
   },
   {
-   "line": 749,
+   "line": 923,
    "linkage": "inline",
    "name": "lean_ctor_get_float",
    "params": [
@@ -2487,7 +2648,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 754,
+   "line": 928,
    "linkage": "inline",
    "name": "lean_ctor_get_float32",
    "params": [
@@ -2506,7 +2667,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 734,
+   "line": 908,
    "linkage": "inline",
    "name": "lean_ctor_get_uint16",
    "params": [
@@ -2525,7 +2686,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 739,
+   "line": 913,
    "linkage": "inline",
    "name": "lean_ctor_get_uint32",
    "params": [
@@ -2544,7 +2705,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 744,
+   "line": 918,
    "linkage": "inline",
    "name": "lean_ctor_get_uint64",
    "params": [
@@ -2563,7 +2724,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 729,
+   "line": 903,
    "linkage": "inline",
    "name": "lean_ctor_get_uint8",
    "params": [
@@ -2582,7 +2743,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 724,
+   "line": 898,
    "linkage": "inline",
    "name": "lean_ctor_get_usize",
    "params": [
@@ -2601,7 +2762,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 664,
+   "line": 838,
    "linkage": "inline",
    "name": "lean_ctor_num_objs",
    "params": [
@@ -2615,7 +2776,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 669,
+   "line": 843,
    "linkage": "inline",
    "name": "lean_ctor_obj_cptr",
    "params": [
@@ -2629,7 +2790,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 713,
+   "line": 887,
    "linkage": "inline",
    "name": "lean_ctor_release",
    "params": [
@@ -2648,7 +2809,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 674,
+   "line": 848,
    "linkage": "inline",
    "name": "lean_ctor_scalar_cptr",
    "params": [
@@ -2662,7 +2823,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 703,
+   "line": 877,
    "linkage": "inline",
    "name": "lean_ctor_set",
    "params": [
@@ -2686,7 +2847,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 784,
+   "line": 958,
    "linkage": "inline",
    "name": "lean_ctor_set_float",
    "params": [
@@ -2710,7 +2871,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 789,
+   "line": 963,
    "linkage": "inline",
    "name": "lean_ctor_set_float32",
    "params": [
@@ -2734,7 +2895,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 708,
+   "line": 882,
    "linkage": "inline",
    "name": "lean_ctor_set_tag",
    "params": [
@@ -2753,7 +2914,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 769,
+   "line": 943,
    "linkage": "inline",
    "name": "lean_ctor_set_uint16",
    "params": [
@@ -2777,7 +2938,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 774,
+   "line": 948,
    "linkage": "inline",
    "name": "lean_ctor_set_uint32",
    "params": [
@@ -2801,7 +2962,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 779,
+   "line": 953,
    "linkage": "inline",
    "name": "lean_ctor_set_uint64",
    "params": [
@@ -2825,7 +2986,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 764,
+   "line": 938,
    "linkage": "inline",
    "name": "lean_ctor_set_uint8",
    "params": [
@@ -2849,7 +3010,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 759,
+   "line": 933,
    "linkage": "inline",
    "name": "lean_ctor_set_usize",
    "params": [
@@ -2873,7 +3034,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2922,
+   "line": 3215,
    "linkage": "export",
    "name": "lean_dbg_sleep",
    "params": [
@@ -2892,7 +3053,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 2921,
+   "line": 3214,
    "linkage": "export",
    "name": "lean_dbg_trace",
    "params": [
@@ -2911,14 +3072,14 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 2923,
+   "line": 3216,
    "linkage": "export",
    "name": "lean_dbg_trace_if_shared",
    "params": [
     {
-     "c_type": "lean_obj_arg",
+     "c_type": "b_lean_obj_arg",
      "name": "s",
-     "ownership": "owned_arg"
+     "ownership": "borrowed_arg"
     },
     {
      "c_type": "lean_obj_arg",
@@ -2930,7 +3091,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 583,
+   "line": 743,
    "linkage": "inline",
    "name": "lean_dec",
    "params": [
@@ -2944,7 +3105,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 574,
+   "line": 734,
    "linkage": "inline",
    "name": "lean_dec_ref",
    "params": [
@@ -2958,7 +3119,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 572,
+   "line": 731,
    "linkage": "export",
    "name": "lean_dec_ref_cold",
    "params": [
@@ -2972,7 +3133,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 691,
+   "line": 865,
    "linkage": "inline",
    "name": "lean_dec_ref_known",
    "params": [
@@ -2991,7 +3152,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2927,
+   "line": 3220,
    "linkage": "export",
    "name": "lean_decode_io_error",
    "params": [
@@ -3010,7 +3171,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2928,
+   "line": 3221,
    "linkage": "export",
    "name": "lean_decode_uv_error",
    "params": [
@@ -3029,7 +3190,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 507,
+   "line": 604,
    "linkage": "inline",
    "name": "lean_del_object",
    "params": [
@@ -3043,7 +3204,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 959,
+   "line": 1142,
    "linkage": "inline",
    "name": "lean_ensure_exclusive_array",
    "params": [
@@ -3057,7 +3218,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 3188,
+   "line": 3649,
    "linkage": "inline",
    "name": "lean_expr_data",
    "params": [
@@ -3071,7 +3232,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1314,
+   "line": 1604,
    "linkage": "export",
    "name": "lean_finalize_task_manager",
    "params": [],
@@ -3079,7 +3240,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3157,
+   "line": 3534,
    "linkage": "inline",
    "name": "lean_float32_add",
    "params": [
@@ -3098,7 +3259,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3162,
+   "line": 3539,
    "linkage": "inline",
    "name": "lean_float32_beq",
    "params": [
@@ -3117,7 +3278,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3163,
+   "line": 3540,
    "linkage": "inline",
    "name": "lean_float32_decLe",
    "params": [
@@ -3136,7 +3297,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3164,
+   "line": 3541,
    "linkage": "inline",
    "name": "lean_float32_decLt",
    "params": [
@@ -3155,7 +3316,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3160,
+   "line": 3537,
    "linkage": "inline",
    "name": "lean_float32_div",
    "params": [
@@ -3174,7 +3335,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2853,
+   "line": 3146,
    "linkage": "export",
    "name": "lean_float32_frexp",
    "params": [
@@ -3188,7 +3349,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2851,
+   "line": 3144,
    "linkage": "export",
    "name": "lean_float32_isfinite",
    "params": [
@@ -3202,7 +3363,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2852,
+   "line": 3145,
    "linkage": "export",
    "name": "lean_float32_isinf",
    "params": [
@@ -3216,7 +3377,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2850,
+   "line": 3143,
    "linkage": "export",
    "name": "lean_float32_isnan",
    "params": [
@@ -3230,7 +3391,83 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3159,
+   "line": 3598,
+   "linkage": "inline",
+   "name": "lean_float32_maximum",
+   "params": [
+    {
+     "c_type": "float",
+     "name": "a",
+     "ownership": "value"
+    },
+    {
+     "c_type": "float",
+     "name": "b",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "float",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 3617,
+   "linkage": "inline",
+   "name": "lean_float32_maximum_number",
+   "params": [
+    {
+     "c_type": "float",
+     "name": "a",
+     "ownership": "value"
+    },
+    {
+     "c_type": "float",
+     "name": "b",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "float",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 3556,
+   "linkage": "inline",
+   "name": "lean_float32_minimum",
+   "params": [
+    {
+     "c_type": "float",
+     "name": "a",
+     "ownership": "value"
+    },
+    {
+     "c_type": "float",
+     "name": "b",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "float",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 3575,
+   "linkage": "inline",
+   "name": "lean_float32_minimum_number",
+   "params": [
+    {
+     "c_type": "float",
+     "name": "a",
+     "ownership": "value"
+    },
+    {
+     "c_type": "float",
+     "name": "b",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "float",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 3536,
    "linkage": "inline",
    "name": "lean_float32_mul",
    "params": [
@@ -3249,7 +3486,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3161,
+   "line": 3538,
    "linkage": "inline",
    "name": "lean_float32_negate",
    "params": [
@@ -3263,7 +3500,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3155,
+   "line": 3532,
    "linkage": "export",
    "name": "lean_float32_of_bits",
    "params": [
@@ -3277,7 +3514,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3332,
+   "line": 3793,
    "linkage": "inline",
    "name": "lean_float32_once",
    "params": [
@@ -3301,7 +3538,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3330,
+   "line": 3791,
    "linkage": "export",
    "name": "lean_float32_once_cold",
    "params": [
@@ -3325,7 +3562,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2849,
+   "line": 3142,
    "linkage": "export",
    "name": "lean_float32_scaleb",
    "params": [
@@ -3344,7 +3581,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3158,
+   "line": 3535,
    "linkage": "inline",
    "name": "lean_float32_sub",
    "params": [
@@ -3363,7 +3600,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3156,
+   "line": 3533,
    "linkage": "export",
    "name": "lean_float32_to_bits",
    "params": [
@@ -3377,7 +3614,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3177,
+   "line": 3554,
    "linkage": "inline",
    "name": "lean_float32_to_float",
    "params": [
@@ -3391,7 +3628,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3124,
+   "line": 3501,
    "linkage": "inline",
    "name": "lean_float32_to_int16",
    "params": [
@@ -3405,7 +3642,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3130,
+   "line": 3507,
    "linkage": "inline",
    "name": "lean_float32_to_int32",
    "params": [
@@ -3419,7 +3656,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3136,
+   "line": 3513,
    "linkage": "inline",
    "name": "lean_float32_to_int64",
    "params": [
@@ -3433,7 +3670,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3118,
+   "line": 3495,
    "linkage": "inline",
    "name": "lean_float32_to_int8",
    "params": [
@@ -3447,7 +3684,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3142,
+   "line": 3519,
    "linkage": "inline",
    "name": "lean_float32_to_isize",
    "params": [
@@ -3461,7 +3698,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2848,
+   "line": 3141,
    "linkage": "export",
    "name": "lean_float32_to_string",
    "params": [
@@ -3475,7 +3712,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 3103,
+   "line": 3480,
    "linkage": "inline",
    "name": "lean_float32_to_uint16",
    "params": [
@@ -3489,7 +3726,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3106,
+   "line": 3483,
    "linkage": "inline",
    "name": "lean_float32_to_uint32",
    "params": [
@@ -3503,7 +3740,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3109,
+   "line": 3486,
    "linkage": "inline",
    "name": "lean_float32_to_uint64",
    "params": [
@@ -3517,7 +3754,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3100,
+   "line": 3477,
    "linkage": "inline",
    "name": "lean_float32_to_uint8",
    "params": [
@@ -3531,7 +3768,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3112,
+   "line": 3489,
    "linkage": "inline",
    "name": "lean_float32_to_usize",
    "params": [
@@ -3545,7 +3782,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3080,
+   "line": 3373,
    "linkage": "inline",
    "name": "lean_float_add",
    "params": [
@@ -3564,7 +3801,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1146,
+   "line": 1371,
    "linkage": "inline",
    "name": "lean_float_array_cptr",
    "params": [
@@ -3578,7 +3815,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1134,
+   "line": 1360,
    "linkage": "export",
    "name": "lean_float_array_data",
    "params": [
@@ -3592,7 +3829,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1154,
+   "line": 1379,
    "linkage": "inline",
    "name": "lean_float_array_fget",
    "params": [
@@ -3611,7 +3848,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1179,
+   "line": 1402,
    "linkage": "inline",
    "name": "lean_float_array_fset",
    "params": [
@@ -3635,7 +3872,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1158,
+   "line": 1383,
    "linkage": "inline",
    "name": "lean_float_array_get",
    "params": [
@@ -3654,7 +3891,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1133,
+   "line": 1359,
    "linkage": "export",
    "name": "lean_float_array_mk",
    "params": [
@@ -3668,7 +3905,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1168,
+   "line": 1393,
    "linkage": "export",
    "name": "lean_float_array_push",
    "params": [
@@ -3687,7 +3924,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1183,
+   "line": 1406,
    "linkage": "inline",
    "name": "lean_float_array_set",
    "params": [
@@ -3711,7 +3948,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1142,
+   "line": 1367,
    "linkage": "inline",
    "name": "lean_float_array_size",
    "params": [
@@ -3725,7 +3962,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1150,
+   "line": 1375,
    "linkage": "inline",
    "name": "lean_float_array_uget",
    "params": [
@@ -3744,7 +3981,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1170,
+   "line": 1395,
    "linkage": "inline",
    "name": "lean_float_array_uset",
    "params": [
@@ -3768,7 +4005,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 3085,
+   "line": 3378,
    "linkage": "inline",
    "name": "lean_float_beq",
    "params": [
@@ -3787,7 +4024,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3086,
+   "line": 3379,
    "linkage": "inline",
    "name": "lean_float_decLe",
    "params": [
@@ -3806,7 +4043,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3087,
+   "line": 3380,
    "linkage": "inline",
    "name": "lean_float_decLt",
    "params": [
@@ -3825,7 +4062,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3083,
+   "line": 3376,
    "linkage": "inline",
    "name": "lean_float_div",
    "params": [
@@ -3844,7 +4081,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2844,
+   "line": 3137,
    "linkage": "export",
    "name": "lean_float_frexp",
    "params": [
@@ -3858,7 +4095,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2842,
+   "line": 3135,
    "linkage": "export",
    "name": "lean_float_isfinite",
    "params": [
@@ -3872,7 +4109,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2843,
+   "line": 3136,
    "linkage": "export",
    "name": "lean_float_isinf",
    "params": [
@@ -3886,7 +4123,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2841,
+   "line": 3134,
    "linkage": "export",
    "name": "lean_float_isnan",
    "params": [
@@ -3900,7 +4137,83 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3082,
+   "line": 3434,
+   "linkage": "inline",
+   "name": "lean_float_maximum",
+   "params": [
+    {
+     "c_type": "double",
+     "name": "a",
+     "ownership": "value"
+    },
+    {
+     "c_type": "double",
+     "name": "b",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "double",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 3453,
+   "linkage": "inline",
+   "name": "lean_float_maximum_number",
+   "params": [
+    {
+     "c_type": "double",
+     "name": "a",
+     "ownership": "value"
+    },
+    {
+     "c_type": "double",
+     "name": "b",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "double",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 3392,
+   "linkage": "inline",
+   "name": "lean_float_minimum",
+   "params": [
+    {
+     "c_type": "double",
+     "name": "a",
+     "ownership": "value"
+    },
+    {
+     "c_type": "double",
+     "name": "b",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "double",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 3411,
+   "linkage": "inline",
+   "name": "lean_float_minimum_number",
+   "params": [
+    {
+     "c_type": "double",
+     "name": "a",
+     "ownership": "value"
+    },
+    {
+     "c_type": "double",
+     "name": "b",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "double",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 3375,
    "linkage": "inline",
    "name": "lean_float_mul",
    "params": [
@@ -3919,7 +4232,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3084,
+   "line": 3377,
    "linkage": "inline",
    "name": "lean_float_negate",
    "params": [
@@ -3933,7 +4246,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3078,
+   "line": 3371,
    "linkage": "export",
    "name": "lean_float_of_bits",
    "params": [
@@ -3947,7 +4260,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3341,
+   "line": 3802,
    "linkage": "inline",
    "name": "lean_float_once",
    "params": [
@@ -3971,7 +4284,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3339,
+   "line": 3800,
    "linkage": "export",
    "name": "lean_float_once_cold",
    "params": [
@@ -3995,7 +4308,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2840,
+   "line": 3133,
    "linkage": "export",
    "name": "lean_float_scaleb",
    "params": [
@@ -4014,7 +4327,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3081,
+   "line": 3374,
    "linkage": "inline",
    "name": "lean_float_sub",
    "params": [
@@ -4033,7 +4346,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3079,
+   "line": 3372,
    "linkage": "export",
    "name": "lean_float_to_bits",
    "params": [
@@ -4047,7 +4360,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3176,
+   "line": 3553,
    "linkage": "inline",
    "name": "lean_float_to_float32",
    "params": [
@@ -4061,7 +4374,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3047,
+   "line": 3340,
    "linkage": "inline",
    "name": "lean_float_to_int16",
    "params": [
@@ -4075,7 +4388,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3053,
+   "line": 3346,
    "linkage": "inline",
    "name": "lean_float_to_int32",
    "params": [
@@ -4089,7 +4402,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3059,
+   "line": 3352,
    "linkage": "inline",
    "name": "lean_float_to_int64",
    "params": [
@@ -4103,7 +4416,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3041,
+   "line": 3334,
    "linkage": "inline",
    "name": "lean_float_to_int8",
    "params": [
@@ -4117,7 +4430,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3065,
+   "line": 3358,
    "linkage": "inline",
    "name": "lean_float_to_isize",
    "params": [
@@ -4131,7 +4444,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2839,
+   "line": 3132,
    "linkage": "export",
    "name": "lean_float_to_string",
    "params": [
@@ -4145,7 +4458,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 3026,
+   "line": 3319,
    "linkage": "inline",
    "name": "lean_float_to_uint16",
    "params": [
@@ -4159,7 +4472,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3029,
+   "line": 3322,
    "linkage": "inline",
    "name": "lean_float_to_uint32",
    "params": [
@@ -4173,7 +4486,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3032,
+   "line": 3325,
    "linkage": "inline",
    "name": "lean_float_to_uint64",
    "params": [
@@ -4187,7 +4500,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3023,
+   "line": 3316,
    "linkage": "inline",
    "name": "lean_float_to_uint8",
    "params": [
@@ -4201,7 +4514,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3035,
+   "line": 3328,
    "linkage": "inline",
    "name": "lean_float_to_usize",
    "params": [
@@ -4215,7 +4528,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 504,
+   "line": 601,
    "linkage": "export",
    "name": "lean_free_object",
    "params": [
@@ -4229,21 +4542,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 401,
-   "linkage": "export",
-   "name": "lean_free_small",
-   "params": [
-    {
-     "c_type": "void *",
-     "name": "p",
-     "ownership": "value"
-    }
-   ],
-   "ret_c_type": "void",
-   "ret_ownership": "value"
-  },
-  {
-   "line": 490,
+   "line": 589,
    "linkage": "inline",
    "name": "lean_free_small_object",
    "params": [
@@ -4257,7 +4556,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1359,
+   "line": 1649,
    "linkage": "inline",
    "name": "lean_get_external_class",
    "params": [
@@ -4271,7 +4570,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1363,
+   "line": 1653,
    "linkage": "inline",
    "name": "lean_get_external_data",
    "params": [
@@ -4285,9 +4584,9 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3199,
+   "line": 3660,
    "linkage": "inline",
-   "name": "lean_get_max_ctor_fields",
+   "name": "lean_get_max_ctor_num_objs",
    "params": [
     {
      "c_type": "lean_obj_arg",
@@ -4299,7 +4598,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 3203,
+   "line": 3664,
    "linkage": "inline",
    "name": "lean_get_max_ctor_scalars_size",
    "params": [
@@ -4313,7 +4612,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 3211,
+   "line": 3672,
    "linkage": "inline",
    "name": "lean_get_max_ctor_tag",
    "params": [
@@ -4327,7 +4626,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 552,
+   "line": 648,
    "linkage": "inline",
    "name": "lean_get_rc_mt_addr",
    "params": [
@@ -4341,7 +4640,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 394,
+   "line": 497,
    "linkage": "inline",
    "name": "lean_get_slot_idx",
    "params": [
@@ -4355,7 +4654,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3207,
+   "line": 3668,
    "linkage": "inline",
    "name": "lean_get_usize_size",
    "params": [
@@ -4369,7 +4668,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 548,
+   "line": 644,
    "linkage": "inline",
    "name": "lean_has_rc",
    "params": [
@@ -4383,7 +4682,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3180,
+   "line": 3641,
    "linkage": "inline",
    "name": "lean_hashmap_mk_idx",
    "params": [
@@ -4402,7 +4701,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3184,
+   "line": 3645,
    "linkage": "inline",
    "name": "lean_hashset_mk_idx",
    "params": [
@@ -4421,7 +4720,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 581,
+   "line": 741,
    "linkage": "inline",
    "name": "lean_inc",
    "params": [
@@ -4435,7 +4734,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 403,
+   "line": 503,
    "linkage": "export",
    "name": "lean_inc_heartbeat",
    "params": [],
@@ -4443,7 +4742,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 582,
+   "line": 742,
    "linkage": "inline",
    "name": "lean_inc_n",
    "params": [
@@ -4462,7 +4761,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 568,
+   "line": 727,
    "linkage": "inline",
    "name": "lean_inc_ref",
    "params": [
@@ -4476,7 +4775,26 @@
    "ret_ownership": "value"
   },
   {
-   "line": 556,
+   "line": 704,
+   "linkage": "export",
+   "name": "lean_inc_ref_huge_n",
+   "params": [
+    {
+     "c_type": "lean_object *",
+     "name": "o",
+     "ownership": "raw_object"
+    },
+    {
+     "c_type": "size_t",
+     "name": "n",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "void",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 707,
    "linkage": "inline",
    "name": "lean_inc_ref_n",
    "params": [
@@ -4495,7 +4813,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1312,
+   "line": 1602,
    "linkage": "export",
    "name": "lean_init_task_manager",
    "params": [],
@@ -4503,7 +4821,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1313,
+   "line": 1603,
    "linkage": "export",
    "name": "lean_init_task_manager_using",
    "params": [
@@ -4517,7 +4835,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2379,
+   "line": 2672,
    "linkage": "inline",
    "name": "lean_int16_abs",
    "params": [
@@ -4531,7 +4849,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2307,
+   "line": 2600,
    "linkage": "inline",
    "name": "lean_int16_add",
    "params": [
@@ -4550,7 +4868,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2373,
+   "line": 2666,
    "linkage": "inline",
    "name": "lean_int16_complement",
    "params": [
@@ -4564,7 +4882,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2384,
+   "line": 2677,
    "linkage": "inline",
    "name": "lean_int16_dec_eq",
    "params": [
@@ -4583,7 +4901,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2398,
+   "line": 2691,
    "linkage": "inline",
    "name": "lean_int16_dec_le",
    "params": [
@@ -4602,7 +4920,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2391,
+   "line": 2684,
    "linkage": "inline",
    "name": "lean_int16_dec_lt",
    "params": [
@@ -4621,7 +4939,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2322,
+   "line": 2615,
    "linkage": "inline",
    "name": "lean_int16_div",
    "params": [
@@ -4640,7 +4958,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2338,
+   "line": 2631,
    "linkage": "inline",
    "name": "lean_int16_land",
    "params": [
@@ -4659,7 +4977,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2345,
+   "line": 2638,
    "linkage": "inline",
    "name": "lean_int16_lor",
    "params": [
@@ -4678,7 +4996,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2330,
+   "line": 2623,
    "linkage": "inline",
    "name": "lean_int16_mod",
    "params": [
@@ -4697,7 +5015,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2317,
+   "line": 2610,
    "linkage": "inline",
    "name": "lean_int16_mul",
    "params": [
@@ -4716,7 +5034,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2302,
+   "line": 2595,
    "linkage": "inline",
    "name": "lean_int16_neg",
    "params": [
@@ -4730,7 +5048,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2272,
+   "line": 2565,
    "linkage": "export",
    "name": "lean_int16_of_big_int",
    "params": [
@@ -4744,7 +5062,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2273,
+   "line": 2566,
    "linkage": "inline",
    "name": "lean_int16_of_int",
    "params": [
@@ -4758,7 +5076,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2285,
+   "line": 2578,
    "linkage": "inline",
    "name": "lean_int16_of_nat",
    "params": [
@@ -4772,7 +5090,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2366,
+   "line": 2659,
    "linkage": "inline",
    "name": "lean_int16_shift_left",
    "params": [
@@ -4791,7 +5109,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2359,
+   "line": 2652,
    "linkage": "inline",
    "name": "lean_int16_shift_right",
    "params": [
@@ -4810,7 +5128,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2312,
+   "line": 2605,
    "linkage": "inline",
    "name": "lean_int16_sub",
    "params": [
@@ -4829,7 +5147,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3094,
+   "line": 3387,
    "linkage": "inline",
    "name": "lean_int16_to_float",
    "params": [
@@ -4843,7 +5161,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3171,
+   "line": 3548,
    "linkage": "inline",
    "name": "lean_int16_to_float32",
    "params": [
@@ -4857,7 +5175,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2297,
+   "line": 2590,
    "linkage": "inline",
    "name": "lean_int16_to_int",
    "params": [
@@ -4871,7 +5189,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2407,
+   "line": 2700,
    "linkage": "inline",
    "name": "lean_int16_to_int32",
    "params": [
@@ -4885,7 +5203,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2408,
+   "line": 2701,
    "linkage": "inline",
    "name": "lean_int16_to_int64",
    "params": [
@@ -4899,7 +5217,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2406,
+   "line": 2699,
    "linkage": "inline",
    "name": "lean_int16_to_int8",
    "params": [
@@ -4913,7 +5231,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2409,
+   "line": 2702,
    "linkage": "inline",
    "name": "lean_int16_to_isize",
    "params": [
@@ -4927,7 +5245,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2352,
+   "line": 2645,
    "linkage": "inline",
    "name": "lean_int16_xor",
    "params": [
@@ -4946,7 +5264,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2519,
+   "line": 2812,
    "linkage": "inline",
    "name": "lean_int32_abs",
    "params": [
@@ -4960,7 +5278,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2447,
+   "line": 2740,
    "linkage": "inline",
    "name": "lean_int32_add",
    "params": [
@@ -4979,7 +5297,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2513,
+   "line": 2806,
    "linkage": "inline",
    "name": "lean_int32_complement",
    "params": [
@@ -4993,7 +5311,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2524,
+   "line": 2817,
    "linkage": "inline",
    "name": "lean_int32_dec_eq",
    "params": [
@@ -5012,7 +5330,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2538,
+   "line": 2831,
    "linkage": "inline",
    "name": "lean_int32_dec_le",
    "params": [
@@ -5031,7 +5349,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2531,
+   "line": 2824,
    "linkage": "inline",
    "name": "lean_int32_dec_lt",
    "params": [
@@ -5050,7 +5368,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2462,
+   "line": 2755,
    "linkage": "inline",
    "name": "lean_int32_div",
    "params": [
@@ -5069,7 +5387,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2478,
+   "line": 2771,
    "linkage": "inline",
    "name": "lean_int32_land",
    "params": [
@@ -5088,7 +5406,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2485,
+   "line": 2778,
    "linkage": "inline",
    "name": "lean_int32_lor",
    "params": [
@@ -5107,7 +5425,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2470,
+   "line": 2763,
    "linkage": "inline",
    "name": "lean_int32_mod",
    "params": [
@@ -5126,7 +5444,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2457,
+   "line": 2750,
    "linkage": "inline",
    "name": "lean_int32_mul",
    "params": [
@@ -5145,7 +5463,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2442,
+   "line": 2735,
    "linkage": "inline",
    "name": "lean_int32_neg",
    "params": [
@@ -5159,7 +5477,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2412,
+   "line": 2705,
    "linkage": "export",
    "name": "lean_int32_of_big_int",
    "params": [
@@ -5173,7 +5491,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2413,
+   "line": 2706,
    "linkage": "inline",
    "name": "lean_int32_of_int",
    "params": [
@@ -5187,7 +5505,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2425,
+   "line": 2718,
    "linkage": "inline",
    "name": "lean_int32_of_nat",
    "params": [
@@ -5201,7 +5519,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2506,
+   "line": 2799,
    "linkage": "inline",
    "name": "lean_int32_shift_left",
    "params": [
@@ -5220,7 +5538,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2499,
+   "line": 2792,
    "linkage": "inline",
    "name": "lean_int32_shift_right",
    "params": [
@@ -5239,7 +5557,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2452,
+   "line": 2745,
    "linkage": "inline",
    "name": "lean_int32_sub",
    "params": [
@@ -5258,7 +5576,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3095,
+   "line": 3388,
    "linkage": "inline",
    "name": "lean_int32_to_float",
    "params": [
@@ -5272,7 +5590,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3172,
+   "line": 3549,
    "linkage": "inline",
    "name": "lean_int32_to_float32",
    "params": [
@@ -5286,7 +5604,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2437,
+   "line": 2730,
    "linkage": "inline",
    "name": "lean_int32_to_int",
    "params": [
@@ -5300,7 +5618,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2547,
+   "line": 2840,
    "linkage": "inline",
    "name": "lean_int32_to_int16",
    "params": [
@@ -5314,7 +5632,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2548,
+   "line": 2841,
    "linkage": "inline",
    "name": "lean_int32_to_int64",
    "params": [
@@ -5328,7 +5646,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2546,
+   "line": 2839,
    "linkage": "inline",
    "name": "lean_int32_to_int8",
    "params": [
@@ -5342,7 +5660,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2549,
+   "line": 2842,
    "linkage": "inline",
    "name": "lean_int32_to_isize",
    "params": [
@@ -5356,7 +5674,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2492,
+   "line": 2785,
    "linkage": "inline",
    "name": "lean_int32_xor",
    "params": [
@@ -5375,7 +5693,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2661,
+   "line": 2954,
    "linkage": "inline",
    "name": "lean_int64_abs",
    "params": [
@@ -5389,7 +5707,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2587,
+   "line": 2880,
    "linkage": "inline",
    "name": "lean_int64_add",
    "params": [
@@ -5408,7 +5726,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2655,
+   "line": 2948,
    "linkage": "inline",
    "name": "lean_int64_complement",
    "params": [
@@ -5422,7 +5740,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2666,
+   "line": 2959,
    "linkage": "inline",
    "name": "lean_int64_dec_eq",
    "params": [
@@ -5441,7 +5759,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2680,
+   "line": 2973,
    "linkage": "inline",
    "name": "lean_int64_dec_le",
    "params": [
@@ -5460,7 +5778,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2673,
+   "line": 2966,
    "linkage": "inline",
    "name": "lean_int64_dec_lt",
    "params": [
@@ -5479,7 +5797,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2602,
+   "line": 2895,
    "linkage": "inline",
    "name": "lean_int64_div",
    "params": [
@@ -5498,7 +5816,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2620,
+   "line": 2913,
    "linkage": "inline",
    "name": "lean_int64_land",
    "params": [
@@ -5517,7 +5835,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2627,
+   "line": 2920,
    "linkage": "inline",
    "name": "lean_int64_lor",
    "params": [
@@ -5536,7 +5854,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2611,
+   "line": 2904,
    "linkage": "inline",
    "name": "lean_int64_mod",
    "params": [
@@ -5555,7 +5873,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2597,
+   "line": 2890,
    "linkage": "inline",
    "name": "lean_int64_mul",
    "params": [
@@ -5574,7 +5892,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2582,
+   "line": 2875,
    "linkage": "inline",
    "name": "lean_int64_neg",
    "params": [
@@ -5588,7 +5906,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2552,
+   "line": 2845,
    "linkage": "export",
    "name": "lean_int64_of_big_int",
    "params": [
@@ -5602,7 +5920,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2553,
+   "line": 2846,
    "linkage": "inline",
    "name": "lean_int64_of_int",
    "params": [
@@ -5616,7 +5934,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2565,
+   "line": 2858,
    "linkage": "inline",
    "name": "lean_int64_of_nat",
    "params": [
@@ -5630,7 +5948,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2648,
+   "line": 2941,
    "linkage": "inline",
    "name": "lean_int64_shift_left",
    "params": [
@@ -5649,7 +5967,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2641,
+   "line": 2934,
    "linkage": "inline",
    "name": "lean_int64_shift_right",
    "params": [
@@ -5668,7 +5986,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2592,
+   "line": 2885,
    "linkage": "inline",
    "name": "lean_int64_sub",
    "params": [
@@ -5687,7 +6005,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3096,
+   "line": 3389,
    "linkage": "inline",
    "name": "lean_int64_to_float",
    "params": [
@@ -5701,7 +6019,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3173,
+   "line": 3550,
    "linkage": "inline",
    "name": "lean_int64_to_float32",
    "params": [
@@ -5715,7 +6033,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1618,
+   "line": 1911,
    "linkage": "inline",
    "name": "lean_int64_to_int",
    "params": [
@@ -5729,7 +6047,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2689,
+   "line": 2982,
    "linkage": "inline",
    "name": "lean_int64_to_int16",
    "params": [
@@ -5743,7 +6061,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2690,
+   "line": 2983,
    "linkage": "inline",
    "name": "lean_int64_to_int32",
    "params": [
@@ -5757,7 +6075,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2688,
+   "line": 2981,
    "linkage": "inline",
    "name": "lean_int64_to_int8",
    "params": [
@@ -5771,7 +6089,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2577,
+   "line": 2870,
    "linkage": "inline",
    "name": "lean_int64_to_int_sint",
    "params": [
@@ -5785,7 +6103,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2691,
+   "line": 2984,
    "linkage": "inline",
    "name": "lean_int64_to_isize",
    "params": [
@@ -5799,7 +6117,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2634,
+   "line": 2927,
    "linkage": "inline",
    "name": "lean_int64_xor",
    "params": [
@@ -5818,7 +6136,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2238,
+   "line": 2531,
    "linkage": "inline",
    "name": "lean_int8_abs",
    "params": [
@@ -5832,7 +6150,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2166,
+   "line": 2459,
    "linkage": "inline",
    "name": "lean_int8_add",
    "params": [
@@ -5851,7 +6169,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2232,
+   "line": 2525,
    "linkage": "inline",
    "name": "lean_int8_complement",
    "params": [
@@ -5865,7 +6183,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2243,
+   "line": 2536,
    "linkage": "inline",
    "name": "lean_int8_dec_eq",
    "params": [
@@ -5884,7 +6202,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2257,
+   "line": 2550,
    "linkage": "inline",
    "name": "lean_int8_dec_le",
    "params": [
@@ -5903,7 +6221,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2250,
+   "line": 2543,
    "linkage": "inline",
    "name": "lean_int8_dec_lt",
    "params": [
@@ -5922,7 +6240,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2181,
+   "line": 2474,
    "linkage": "inline",
    "name": "lean_int8_div",
    "params": [
@@ -5941,7 +6259,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2197,
+   "line": 2490,
    "linkage": "inline",
    "name": "lean_int8_land",
    "params": [
@@ -5960,7 +6278,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2204,
+   "line": 2497,
    "linkage": "inline",
    "name": "lean_int8_lor",
    "params": [
@@ -5979,7 +6297,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2189,
+   "line": 2482,
    "linkage": "inline",
    "name": "lean_int8_mod",
    "params": [
@@ -5998,7 +6316,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2176,
+   "line": 2469,
    "linkage": "inline",
    "name": "lean_int8_mul",
    "params": [
@@ -6017,7 +6335,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2161,
+   "line": 2454,
    "linkage": "inline",
    "name": "lean_int8_neg",
    "params": [
@@ -6031,7 +6349,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2131,
+   "line": 2424,
    "linkage": "export",
    "name": "lean_int8_of_big_int",
    "params": [
@@ -6045,7 +6363,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2132,
+   "line": 2425,
    "linkage": "inline",
    "name": "lean_int8_of_int",
    "params": [
@@ -6059,7 +6377,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2144,
+   "line": 2437,
    "linkage": "inline",
    "name": "lean_int8_of_nat",
    "params": [
@@ -6073,7 +6391,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2225,
+   "line": 2518,
    "linkage": "inline",
    "name": "lean_int8_shift_left",
    "params": [
@@ -6092,7 +6410,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2218,
+   "line": 2511,
    "linkage": "inline",
    "name": "lean_int8_shift_right",
    "params": [
@@ -6111,7 +6429,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2171,
+   "line": 2464,
    "linkage": "inline",
    "name": "lean_int8_sub",
    "params": [
@@ -6130,7 +6448,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3093,
+   "line": 3386,
    "linkage": "inline",
    "name": "lean_int8_to_float",
    "params": [
@@ -6144,7 +6462,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3170,
+   "line": 3547,
    "linkage": "inline",
    "name": "lean_int8_to_float32",
    "params": [
@@ -6158,7 +6476,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2156,
+   "line": 2449,
    "linkage": "inline",
    "name": "lean_int8_to_int",
    "params": [
@@ -6172,7 +6490,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2265,
+   "line": 2558,
    "linkage": "inline",
    "name": "lean_int8_to_int16",
    "params": [
@@ -6186,7 +6504,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2266,
+   "line": 2559,
    "linkage": "inline",
    "name": "lean_int8_to_int32",
    "params": [
@@ -6200,7 +6518,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2267,
+   "line": 2560,
    "linkage": "inline",
    "name": "lean_int8_to_int64",
    "params": [
@@ -6214,7 +6532,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2268,
+   "line": 2561,
    "linkage": "inline",
    "name": "lean_int8_to_isize",
    "params": [
@@ -6228,7 +6546,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2211,
+   "line": 2504,
    "linkage": "inline",
    "name": "lean_int8_xor",
    "params": [
@@ -6247,7 +6565,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1668,
+   "line": 1961,
    "linkage": "inline",
    "name": "lean_int_add",
    "params": [
@@ -6266,7 +6584,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1591,
+   "line": 1884,
    "linkage": "export",
    "name": "lean_int_big_add",
    "params": [
@@ -6285,7 +6603,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1594,
+   "line": 1887,
    "linkage": "export",
    "name": "lean_int_big_div",
    "params": [
@@ -6304,7 +6622,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1595,
+   "line": 1888,
    "linkage": "export",
    "name": "lean_int_big_div_exact",
    "params": [
@@ -6323,7 +6641,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1597,
+   "line": 1890,
    "linkage": "export",
    "name": "lean_int_big_ediv",
    "params": [
@@ -6342,7 +6660,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1598,
+   "line": 1891,
    "linkage": "export",
    "name": "lean_int_big_emod",
    "params": [
@@ -6361,7 +6679,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1599,
+   "line": 1892,
    "linkage": "export",
    "name": "lean_int_big_eq",
    "params": [
@@ -6380,7 +6698,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1600,
+   "line": 1893,
    "linkage": "export",
    "name": "lean_int_big_le",
    "params": [
@@ -6399,7 +6717,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1601,
+   "line": 1894,
    "linkage": "export",
    "name": "lean_int_big_lt",
    "params": [
@@ -6418,7 +6736,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1596,
+   "line": 1889,
    "linkage": "export",
    "name": "lean_int_big_mod",
    "params": [
@@ -6437,7 +6755,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1593,
+   "line": 1886,
    "linkage": "export",
    "name": "lean_int_big_mul",
    "params": [
@@ -6456,7 +6774,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1590,
+   "line": 1883,
    "linkage": "export",
    "name": "lean_int_big_neg",
    "params": [
@@ -6470,7 +6788,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1602,
+   "line": 1895,
    "linkage": "export",
    "name": "lean_int_big_nonneg",
    "params": [
@@ -6484,7 +6802,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1592,
+   "line": 1885,
    "linkage": "export",
    "name": "lean_int_big_sub",
    "params": [
@@ -6503,7 +6821,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1886,
+   "line": 2179,
    "linkage": "inline",
    "name": "lean_int_dec_eq",
    "params": [
@@ -6522,7 +6840,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1888,
+   "line": 2181,
    "linkage": "inline",
    "name": "lean_int_dec_le",
    "params": [
@@ -6541,7 +6859,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1890,
+   "line": 2183,
    "linkage": "inline",
    "name": "lean_int_dec_lt",
    "params": [
@@ -6560,7 +6878,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1892,
+   "line": 2185,
    "linkage": "inline",
    "name": "lean_int_dec_nonneg",
    "params": [
@@ -6574,7 +6892,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1692,
+   "line": 1985,
    "linkage": "inline",
    "name": "lean_int_div",
    "params": [
@@ -6593,7 +6911,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1716,
+   "line": 2009,
    "linkage": "inline",
    "name": "lean_int_div_exact",
    "params": [
@@ -6612,7 +6930,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1773,
+   "line": 2066,
    "linkage": "inline",
    "name": "lean_int_ediv",
    "params": [
@@ -6631,7 +6949,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1807,
+   "line": 2100,
    "linkage": "inline",
    "name": "lean_int_emod",
    "params": [
@@ -6650,7 +6968,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1839,
+   "line": 2132,
    "linkage": "inline",
    "name": "lean_int_eq",
    "params": [
@@ -6669,7 +6987,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1851,
+   "line": 2144,
    "linkage": "inline",
    "name": "lean_int_le",
    "params": [
@@ -6688,7 +7006,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1859,
+   "line": 2152,
    "linkage": "inline",
    "name": "lean_int_lt",
    "params": [
@@ -6707,7 +7025,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1740,
+   "line": 2033,
    "linkage": "inline",
    "name": "lean_int_mod",
    "params": [
@@ -6726,7 +7044,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1684,
+   "line": 1977,
    "linkage": "inline",
    "name": "lean_int_mul",
    "params": [
@@ -6745,7 +7063,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1847,
+   "line": 2140,
    "linkage": "inline",
    "name": "lean_int_ne",
    "params": [
@@ -6764,7 +7082,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1653,
+   "line": 1946,
    "linkage": "inline",
    "name": "lean_int_neg",
    "params": [
@@ -6778,7 +7096,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1661,
+   "line": 1954,
    "linkage": "inline",
    "name": "lean_int_neg_succ_of_nat",
    "params": [
@@ -6792,7 +7110,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1676,
+   "line": 1969,
    "linkage": "inline",
    "name": "lean_int_sub",
    "params": [
@@ -6811,7 +7129,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1609,
+   "line": 1902,
    "linkage": "inline",
    "name": "lean_int_to_int",
    "params": [
@@ -6825,7 +7143,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1868,
+   "line": 2161,
    "linkage": "inline",
    "name": "lean_int_to_nat",
    "params": [
@@ -6839,7 +7157,40 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 3247,
+   "line": 403,
+   "linkage": "inline",
+   "name": "lean_internal_add_rc",
+   "params": [
+    {
+     "c_type": "lean_object*",
+     "name": "o",
+     "ownership": "raw_object"
+    },
+    {
+     "c_type": "int",
+     "name": "add",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "void",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 379,
+   "linkage": "inline",
+   "name": "lean_internal_get_rc",
+   "params": [
+    {
+     "c_type": "lean_object*",
+     "name": "o",
+     "ownership": "raw_object"
+    }
+   ],
+   "ret_c_type": "int",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 3708,
    "linkage": "inline",
    "name": "lean_internal_is_stage0",
    "params": [
@@ -6853,7 +7204,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 336,
+   "line": 439,
    "linkage": "export",
    "name": "lean_internal_panic",
    "params": [
@@ -6867,7 +7218,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 337,
+   "line": 440,
    "linkage": "export",
    "name": "lean_internal_panic_out_of_memory",
    "params": [],
@@ -6875,7 +7226,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 340,
+   "line": 443,
    "linkage": "export",
    "name": "lean_internal_panic_overflow",
    "params": [],
@@ -6883,7 +7234,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 339,
+   "line": 442,
    "linkage": "export",
    "name": "lean_internal_panic_rc_overflow",
    "params": [],
@@ -6891,7 +7242,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 338,
+   "line": 441,
    "linkage": "export",
    "name": "lean_internal_panic_unreachable",
    "params": [],
@@ -6899,7 +7250,45 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1339,
+   "line": 391,
+   "linkage": "inline",
+   "name": "lean_internal_set_rc",
+   "params": [
+    {
+     "c_type": "lean_object*",
+     "name": "o",
+     "ownership": "raw_object"
+    },
+    {
+     "c_type": "int",
+     "name": "rc",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "void",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 419,
+   "linkage": "inline",
+   "name": "lean_internal_sub_rc",
+   "params": [
+    {
+     "c_type": "lean_object*",
+     "name": "o",
+     "ownership": "raw_object"
+    },
+    {
+     "c_type": "int",
+     "name": "sub",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "void",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 1629,
    "linkage": "export",
    "name": "lean_io_cancel_core",
    "params": [
@@ -6913,7 +7302,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1337,
+   "line": 1627,
    "linkage": "export",
    "name": "lean_io_check_canceled_core",
    "params": [],
@@ -6921,7 +7310,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1345,
+   "line": 1635,
    "linkage": "export",
    "name": "lean_io_get_task_state_core",
    "params": [
@@ -6935,7 +7324,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2951,
+   "line": 3244,
    "linkage": "export",
    "name": "lean_io_mark_end_initialization",
    "params": [],
@@ -6943,7 +7332,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2930,
+   "line": 3223,
    "linkage": "inline",
    "name": "lean_io_mk_world",
    "params": [],
@@ -6951,7 +7340,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2940,
+   "line": 3233,
    "linkage": "inline",
    "name": "lean_io_result_get_error",
    "params": [
@@ -6965,7 +7354,7 @@
    "ret_ownership": "borrowed_res"
   },
   {
-   "line": 2939,
+   "line": 3232,
    "linkage": "inline",
    "name": "lean_io_result_get_value",
    "params": [
@@ -6979,7 +7368,7 @@
    "ret_ownership": "borrowed_res"
   },
   {
-   "line": 2938,
+   "line": 3231,
    "linkage": "inline",
    "name": "lean_io_result_is_error",
    "params": [
@@ -6993,7 +7382,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2937,
+   "line": 3230,
    "linkage": "inline",
    "name": "lean_io_result_is_ok",
    "params": [
@@ -7007,7 +7396,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2957,
+   "line": 3250,
    "linkage": "inline",
    "name": "lean_io_result_mk_error",
    "params": [
@@ -7021,7 +7410,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2952,
+   "line": 3245,
    "linkage": "inline",
    "name": "lean_io_result_mk_ok",
    "params": [
@@ -7035,7 +7424,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2950,
+   "line": 3243,
    "linkage": "export",
    "name": "lean_io_result_show_error",
    "params": [
@@ -7049,7 +7438,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2942,
+   "line": 3235,
    "linkage": "inline",
    "name": "lean_io_result_take_value",
    "params": [
@@ -7063,7 +7452,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1347,
+   "line": 1637,
    "linkage": "export",
    "name": "lean_io_wait_any_core",
    "params": [
@@ -7077,7 +7466,7 @@
    "ret_ownership": "borrowed_res"
   },
   {
-   "line": 587,
+   "line": 747,
    "linkage": "inline",
    "name": "lean_is_array",
    "params": [
@@ -7091,7 +7480,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 109,
+   "line": 131,
    "linkage": "inline",
    "name": "lean_is_big_object_tag",
    "params": [
@@ -7105,7 +7494,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 586,
+   "line": 746,
    "linkage": "inline",
    "name": "lean_is_closure",
    "params": [
@@ -7119,7 +7508,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 585,
+   "line": 745,
    "linkage": "inline",
    "name": "lean_is_ctor",
    "params": [
@@ -7133,7 +7522,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 612,
+   "line": 776,
    "linkage": "inline",
    "name": "lean_is_exclusive",
    "params": [
@@ -7147,7 +7536,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 620,
+   "line": 784,
    "linkage": "inline",
    "name": "lean_is_exclusive_obj",
    "params": [
@@ -7161,7 +7550,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 594,
+   "line": 754,
    "linkage": "inline",
    "name": "lean_is_external",
    "params": [
@@ -7175,7 +7564,21 @@
    "ret_ownership": "value"
   },
   {
-   "line": 590,
+   "line": 796,
+   "linkage": "inline",
+   "name": "lean_is_marked_linear_core",
+   "params": [
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "o",
+     "ownership": "borrowed_arg"
+    }
+   ],
+   "ret_c_type": "bool",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 750,
    "linkage": "inline",
    "name": "lean_is_mpz",
    "params": [
@@ -7189,7 +7592,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 535,
+   "line": 631,
    "linkage": "inline",
    "name": "lean_is_mt",
    "params": [
@@ -7203,7 +7606,21 @@
    "ret_ownership": "value"
   },
   {
-   "line": 544,
+   "line": 679,
+   "linkage": "inline",
+   "name": "lean_is_never_freed",
+   "params": [
+    {
+     "c_type": "lean_object *",
+     "name": "o",
+     "ownership": "raw_object"
+    }
+   ],
+   "ret_c_type": "bool",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 640,
    "linkage": "inline",
    "name": "lean_is_persistent",
    "params": [
@@ -7217,7 +7634,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 593,
+   "line": 753,
    "linkage": "inline",
    "name": "lean_is_promise",
    "params": [
@@ -7231,7 +7648,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 595,
+   "line": 755,
    "linkage": "inline",
    "name": "lean_is_ref",
    "params": [
@@ -7245,7 +7662,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 588,
+   "line": 748,
    "linkage": "inline",
    "name": "lean_is_sarray",
    "params": [
@@ -7259,7 +7676,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 324,
+   "line": 361,
    "linkage": "inline",
    "name": "lean_is_scalar",
    "params": [
@@ -7273,7 +7690,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 624,
+   "line": 788,
    "linkage": "inline",
    "name": "lean_is_shared",
    "params": [
@@ -7287,7 +7704,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 539,
+   "line": 635,
    "linkage": "inline",
    "name": "lean_is_st",
    "params": [
@@ -7301,7 +7718,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 589,
+   "line": 749,
    "linkage": "inline",
    "name": "lean_is_string",
    "params": [
@@ -7315,7 +7732,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 592,
+   "line": 752,
    "linkage": "inline",
    "name": "lean_is_task",
    "params": [
@@ -7329,7 +7746,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 591,
+   "line": 751,
    "linkage": "inline",
    "name": "lean_is_thunk",
    "params": [
@@ -7343,7 +7760,21 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2805,
+   "line": 671,
+   "linkage": "inline",
+   "name": "lean_is_unstuck_mt",
+   "params": [
+    {
+     "c_type": "lean_object *",
+     "name": "o",
+     "ownership": "raw_object"
+    }
+   ],
+   "ret_c_type": "bool",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 3098,
    "linkage": "inline",
    "name": "lean_isize_abs",
    "params": [
@@ -7357,7 +7788,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2729,
+   "line": 3022,
    "linkage": "inline",
    "name": "lean_isize_add",
    "params": [
@@ -7376,7 +7807,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2799,
+   "line": 3092,
    "linkage": "inline",
    "name": "lean_isize_complement",
    "params": [
@@ -7390,7 +7821,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2810,
+   "line": 3103,
    "linkage": "inline",
    "name": "lean_isize_dec_eq",
    "params": [
@@ -7409,7 +7840,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2824,
+   "line": 3117,
    "linkage": "inline",
    "name": "lean_isize_dec_le",
    "params": [
@@ -7428,7 +7859,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2817,
+   "line": 3110,
    "linkage": "inline",
    "name": "lean_isize_dec_lt",
    "params": [
@@ -7447,7 +7878,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2744,
+   "line": 3037,
    "linkage": "inline",
    "name": "lean_isize_div",
    "params": [
@@ -7466,7 +7897,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2762,
+   "line": 3055,
    "linkage": "inline",
    "name": "lean_isize_land",
    "params": [
@@ -7485,7 +7916,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2769,
+   "line": 3062,
    "linkage": "inline",
    "name": "lean_isize_lor",
    "params": [
@@ -7504,7 +7935,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2753,
+   "line": 3046,
    "linkage": "inline",
    "name": "lean_isize_mod",
    "params": [
@@ -7523,7 +7954,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2739,
+   "line": 3032,
    "linkage": "inline",
    "name": "lean_isize_mul",
    "params": [
@@ -7542,7 +7973,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2724,
+   "line": 3017,
    "linkage": "inline",
    "name": "lean_isize_neg",
    "params": [
@@ -7556,7 +7987,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2694,
+   "line": 2987,
    "linkage": "export",
    "name": "lean_isize_of_big_int",
    "params": [
@@ -7570,7 +8001,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2695,
+   "line": 2988,
    "linkage": "inline",
    "name": "lean_isize_of_int",
    "params": [
@@ -7584,7 +8015,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2707,
+   "line": 3000,
    "linkage": "inline",
    "name": "lean_isize_of_nat",
    "params": [
@@ -7598,7 +8029,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2791,
+   "line": 3084,
    "linkage": "inline",
    "name": "lean_isize_shift_left",
    "params": [
@@ -7617,7 +8048,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2783,
+   "line": 3076,
    "linkage": "inline",
    "name": "lean_isize_shift_right",
    "params": [
@@ -7636,7 +8067,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2734,
+   "line": 3027,
    "linkage": "inline",
    "name": "lean_isize_sub",
    "params": [
@@ -7655,7 +8086,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3097,
+   "line": 3390,
    "linkage": "inline",
    "name": "lean_isize_to_float",
    "params": [
@@ -7669,7 +8100,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3174,
+   "line": 3551,
    "linkage": "inline",
    "name": "lean_isize_to_float32",
    "params": [
@@ -7683,7 +8114,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2719,
+   "line": 3012,
    "linkage": "inline",
    "name": "lean_isize_to_int",
    "params": [
@@ -7697,7 +8128,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2833,
+   "line": 3126,
    "linkage": "inline",
    "name": "lean_isize_to_int16",
    "params": [
@@ -7711,7 +8142,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2834,
+   "line": 3127,
    "linkage": "inline",
    "name": "lean_isize_to_int32",
    "params": [
@@ -7725,7 +8156,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2835,
+   "line": 3128,
    "linkage": "inline",
    "name": "lean_isize_to_int64",
    "params": [
@@ -7739,7 +8170,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2832,
+   "line": 3125,
    "linkage": "inline",
    "name": "lean_isize_to_int8",
    "params": [
@@ -7753,7 +8184,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2776,
+   "line": 3069,
    "linkage": "inline",
    "name": "lean_isize_xor",
    "params": [
@@ -7772,7 +8203,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3255,
+   "line": 3716,
    "linkage": "inline",
    "name": "lean_manual_get_root",
    "params": [
@@ -7786,7 +8217,21 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 632,
+   "line": 801,
+   "linkage": "inline",
+   "name": "lean_mark_linear_core",
+   "params": [
+    {
+     "c_type": "u_lean_obj_arg",
+     "name": "o",
+     "ownership": "unique_arg"
+    }
+   ],
+   "ret_c_type": "void",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 806,
    "linkage": "export",
    "name": "lean_mark_mt",
    "params": [
@@ -7800,7 +8245,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 633,
+   "line": 807,
    "linkage": "export",
    "name": "lean_mark_persistent",
    "params": [
@@ -7814,7 +8259,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1022,
+   "line": 1216,
    "linkage": "export",
    "name": "lean_mk_array",
    "params": [
@@ -7833,7 +8278,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1215,
+   "line": 1438,
    "linkage": "export",
    "name": "lean_mk_ascii_string_unchecked",
    "params": [
@@ -7847,7 +8292,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 896,
+   "line": 1079,
    "linkage": "inline",
    "name": "lean_mk_empty_array",
    "params": [],
@@ -7855,7 +8300,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 900,
+   "line": 1083,
    "linkage": "inline",
    "name": "lean_mk_empty_array_with_capacity",
    "params": [
@@ -7869,7 +8314,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1078,
+   "line": 1302,
    "linkage": "inline",
    "name": "lean_mk_empty_byte_array",
    "params": [
@@ -7883,7 +8328,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1137,
+   "line": 1362,
    "linkage": "inline",
    "name": "lean_mk_empty_float_array",
    "params": [
@@ -7897,7 +8342,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2963,
+   "line": 3256,
    "linkage": "export",
    "name": "lean_mk_io_error_already_exists",
    "params": [
@@ -7916,7 +8361,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2964,
+   "line": 3257,
    "linkage": "export",
    "name": "lean_mk_io_error_already_exists_file",
    "params": [
@@ -7940,7 +8385,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2965,
+   "line": 3258,
    "linkage": "export",
    "name": "lean_mk_io_error_eof",
    "params": [
@@ -7954,7 +8399,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2966,
+   "line": 3259,
    "linkage": "export",
    "name": "lean_mk_io_error_hardware_fault",
    "params": [
@@ -7973,7 +8418,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2967,
+   "line": 3260,
    "linkage": "export",
    "name": "lean_mk_io_error_illegal_operation",
    "params": [
@@ -7992,7 +8437,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2968,
+   "line": 3261,
    "linkage": "export",
    "name": "lean_mk_io_error_inappropriate_type",
    "params": [
@@ -8011,7 +8456,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2969,
+   "line": 3262,
    "linkage": "export",
    "name": "lean_mk_io_error_inappropriate_type_file",
    "params": [
@@ -8035,7 +8480,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2970,
+   "line": 3263,
    "linkage": "export",
    "name": "lean_mk_io_error_interrupted",
    "params": [
@@ -8059,7 +8504,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2971,
+   "line": 3264,
    "linkage": "export",
    "name": "lean_mk_io_error_invalid_argument",
    "params": [
@@ -8078,7 +8523,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2972,
+   "line": 3265,
    "linkage": "export",
    "name": "lean_mk_io_error_invalid_argument_file",
    "params": [
@@ -8102,7 +8547,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2973,
+   "line": 3266,
    "linkage": "export",
    "name": "lean_mk_io_error_no_file_or_directory",
    "params": [
@@ -8126,7 +8571,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2974,
+   "line": 3267,
    "linkage": "export",
    "name": "lean_mk_io_error_no_such_thing",
    "params": [
@@ -8145,7 +8590,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2975,
+   "line": 3268,
    "linkage": "export",
    "name": "lean_mk_io_error_no_such_thing_file",
    "params": [
@@ -8169,7 +8614,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2976,
+   "line": 3269,
    "linkage": "export",
    "name": "lean_mk_io_error_other_error",
    "params": [
@@ -8188,7 +8633,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2977,
+   "line": 3270,
    "linkage": "export",
    "name": "lean_mk_io_error_permission_denied",
    "params": [
@@ -8207,7 +8652,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2978,
+   "line": 3271,
    "linkage": "export",
    "name": "lean_mk_io_error_permission_denied_file",
    "params": [
@@ -8231,7 +8676,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2979,
+   "line": 3272,
    "linkage": "export",
    "name": "lean_mk_io_error_protocol_error",
    "params": [
@@ -8250,7 +8695,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2980,
+   "line": 3273,
    "linkage": "export",
    "name": "lean_mk_io_error_resource_busy",
    "params": [
@@ -8269,7 +8714,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2981,
+   "line": 3274,
    "linkage": "export",
    "name": "lean_mk_io_error_resource_exhausted",
    "params": [
@@ -8288,7 +8733,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2982,
+   "line": 3275,
    "linkage": "export",
    "name": "lean_mk_io_error_resource_exhausted_file",
    "params": [
@@ -8312,7 +8757,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2983,
+   "line": 3276,
    "linkage": "export",
    "name": "lean_mk_io_error_resource_vanished",
    "params": [
@@ -8331,7 +8776,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2984,
+   "line": 3277,
    "linkage": "export",
    "name": "lean_mk_io_error_time_expired",
    "params": [
@@ -8350,7 +8795,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2985,
+   "line": 3278,
    "linkage": "export",
    "name": "lean_mk_io_error_unsatisfied_constraints",
    "params": [
@@ -8369,7 +8814,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2986,
+   "line": 3279,
    "linkage": "export",
    "name": "lean_mk_io_error_unsupported_operation",
    "params": [
@@ -8388,7 +8833,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2987,
+   "line": 3280,
    "linkage": "export",
    "name": "lean_mk_io_user_error",
    "params": [
@@ -8402,7 +8847,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1216,
+   "line": 1439,
    "linkage": "export",
    "name": "lean_mk_string",
    "params": [
@@ -8416,7 +8861,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1213,
+   "line": 1436,
    "linkage": "export",
    "name": "lean_mk_string_from_bytes",
    "params": [
@@ -8435,7 +8880,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1214,
+   "line": 1437,
    "linkage": "export",
    "name": "lean_mk_string_from_bytes_unchecked",
    "params": [
@@ -8454,7 +8899,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1212,
+   "line": 1435,
    "linkage": "export",
    "name": "lean_mk_string_unchecked",
    "params": [
@@ -8478,7 +8923,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1278,
+   "line": 1568,
    "linkage": "inline",
    "name": "lean_mk_thunk",
    "params": [
@@ -8492,7 +8937,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 3001,
+   "line": 3294,
    "linkage": "export",
    "name": "lean_name_eq",
    "params": [
@@ -8511,7 +8956,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3008,
+   "line": 3301,
    "linkage": "inline",
    "name": "lean_name_hash",
    "params": [
@@ -8525,7 +8970,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3003,
+   "line": 3296,
    "linkage": "inline",
    "name": "lean_name_hash_ptr",
    "params": [
@@ -8539,7 +8984,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1877,
+   "line": 2170,
    "linkage": "inline",
    "name": "lean_nat_abs",
    "params": [
@@ -8553,7 +8998,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1423,
+   "line": 1713,
    "linkage": "inline",
    "name": "lean_nat_add",
    "params": [
@@ -8572,7 +9017,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1383,
+   "line": 1673,
    "linkage": "export",
    "name": "lean_nat_big_add",
    "params": [
@@ -8591,7 +9036,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1387,
+   "line": 1677,
    "linkage": "export",
    "name": "lean_nat_big_div",
    "params": [
@@ -8610,7 +9055,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1388,
+   "line": 1678,
    "linkage": "export",
    "name": "lean_nat_big_div_exact",
    "params": [
@@ -8629,7 +9074,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1390,
+   "line": 1680,
    "linkage": "export",
    "name": "lean_nat_big_eq",
    "params": [
@@ -8648,7 +9093,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1393,
+   "line": 1683,
    "linkage": "export",
    "name": "lean_nat_big_land",
    "params": [
@@ -8667,7 +9112,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1391,
+   "line": 1681,
    "linkage": "export",
    "name": "lean_nat_big_le",
    "params": [
@@ -8686,7 +9131,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1394,
+   "line": 1684,
    "linkage": "export",
    "name": "lean_nat_big_lor",
    "params": [
@@ -8705,7 +9150,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1392,
+   "line": 1682,
    "linkage": "export",
    "name": "lean_nat_big_lt",
    "params": [
@@ -8724,7 +9169,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1389,
+   "line": 1679,
    "linkage": "export",
    "name": "lean_nat_big_mod",
    "params": [
@@ -8743,7 +9188,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1385,
+   "line": 1675,
    "linkage": "export",
    "name": "lean_nat_big_mul",
    "params": [
@@ -8762,7 +9207,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1570,
+   "line": 1860,
    "linkage": "export",
    "name": "lean_nat_big_shiftr",
    "params": [
@@ -8781,7 +9226,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1384,
+   "line": 1674,
    "linkage": "export",
    "name": "lean_nat_big_sub",
    "params": [
@@ -8800,7 +9245,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1382,
+   "line": 1672,
    "linkage": "export",
    "name": "lean_nat_big_succ",
    "params": [
@@ -8814,7 +9259,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1395,
+   "line": 1685,
    "linkage": "export",
    "name": "lean_nat_big_xor",
    "params": [
@@ -8833,7 +9278,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1509,
+   "line": 1799,
    "linkage": "inline",
    "name": "lean_nat_dec_eq",
    "params": [
@@ -8852,7 +9297,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1527,
+   "line": 1817,
    "linkage": "inline",
    "name": "lean_nat_dec_le",
    "params": [
@@ -8871,7 +9316,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1541,
+   "line": 1831,
    "linkage": "inline",
    "name": "lean_nat_dec_lt",
    "params": [
@@ -8890,7 +9335,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1459,
+   "line": 1749,
    "linkage": "inline",
    "name": "lean_nat_div",
    "params": [
@@ -8909,7 +9354,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1473,
+   "line": 1763,
    "linkage": "inline",
    "name": "lean_nat_div_exact",
    "params": [
@@ -8928,7 +9373,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1499,
+   "line": 1789,
    "linkage": "inline",
    "name": "lean_nat_eq",
    "params": [
@@ -8947,7 +9392,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1572,
+   "line": 1863,
    "linkage": "export",
    "name": "lean_nat_gcd",
    "params": [
@@ -8966,7 +9411,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1545,
+   "line": 1835,
    "linkage": "inline",
    "name": "lean_nat_land",
    "params": [
@@ -8985,7 +9430,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1517,
+   "line": 1807,
    "linkage": "inline",
    "name": "lean_nat_le",
    "params": [
@@ -9004,7 +9449,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1573,
+   "line": 1864,
    "linkage": "export",
    "name": "lean_nat_log2",
    "params": [
@@ -9018,7 +9463,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1553,
+   "line": 1843,
    "linkage": "inline",
    "name": "lean_nat_lor",
    "params": [
@@ -9037,7 +9482,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1531,
+   "line": 1821,
    "linkage": "inline",
    "name": "lean_nat_lt",
    "params": [
@@ -9056,7 +9501,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1561,
+   "line": 1851,
    "linkage": "inline",
    "name": "lean_nat_lxor",
    "params": [
@@ -9075,7 +9520,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1486,
+   "line": 1776,
    "linkage": "inline",
    "name": "lean_nat_mod",
    "params": [
@@ -9094,7 +9539,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1443,
+   "line": 1733,
    "linkage": "inline",
    "name": "lean_nat_mul",
    "params": [
@@ -9113,7 +9558,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1513,
+   "line": 1803,
    "linkage": "inline",
    "name": "lean_nat_ne",
    "params": [
@@ -9132,7 +9577,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1386,
+   "line": 1676,
    "linkage": "export",
    "name": "lean_nat_overflow_mul",
    "params": [
@@ -9151,7 +9596,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1571,
+   "line": 1861,
    "linkage": "export",
    "name": "lean_nat_pow",
    "params": [
@@ -9170,7 +9615,31 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 3251,
+   "line": 1862,
+   "linkage": "export",
+   "name": "lean_nat_powmod",
+   "params": [
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "b",
+     "ownership": "borrowed_arg"
+    },
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "e",
+     "ownership": "borrowed_arg"
+    },
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "m",
+     "ownership": "borrowed_arg"
+    }
+   ],
+   "ret_c_type": "lean_obj_res",
+   "ret_ownership": "owned_res"
+  },
+  {
+   "line": 3712,
    "linkage": "inline",
    "name": "lean_nat_pred",
    "params": [
@@ -9184,7 +9653,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1569,
+   "line": 1859,
    "linkage": "export",
    "name": "lean_nat_shiftl",
    "params": [
@@ -9203,7 +9672,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1575,
+   "line": 1868,
    "linkage": "inline",
    "name": "lean_nat_shiftr",
    "params": [
@@ -9222,7 +9691,21 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1430,
+   "line": 1866,
+   "linkage": "export",
+   "name": "lean_nat_size_in_bytes",
+   "params": [
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "a",
+     "ownership": "borrowed_arg"
+    }
+   ],
+   "ret_c_type": "size_t",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 1720,
    "linkage": "inline",
    "name": "lean_nat_sub",
    "params": [
@@ -9241,7 +9724,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1416,
+   "line": 1706,
    "linkage": "inline",
    "name": "lean_nat_succ",
    "params": [
@@ -9255,7 +9738,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1641,
+   "line": 1934,
    "linkage": "inline",
    "name": "lean_nat_to_int",
    "params": [
@@ -9269,7 +9752,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 66,
+   "line": 87,
    "linkage": "export",
    "name": "lean_notify_assert",
    "params": [
@@ -9293,7 +9776,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3278,
+   "line": 3739,
    "linkage": "inline",
    "name": "lean_obj_once",
    "params": [
@@ -9317,7 +9800,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 3276,
+   "line": 3737,
    "linkage": "export",
    "name": "lean_obj_once_cold",
    "params": [
@@ -9341,7 +9824,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 597,
+   "line": 757,
    "linkage": "inline",
    "name": "lean_obj_tag",
    "params": [
@@ -9355,7 +9838,21 @@
    "ret_ownership": "value"
   },
   {
-   "line": 526,
+   "line": 761,
+   "linkage": "inline",
+   "name": "lean_obj_tag_nat",
+   "params": [
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "o",
+     "ownership": "borrowed_arg"
+    }
+   ],
+   "ret_c_type": "lean_object*",
+   "ret_ownership": "raw_object"
+  },
+  {
+   "line": 622,
    "linkage": "export",
    "name": "lean_object_byte_size",
    "params": [
@@ -9369,7 +9866,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 533,
+   "line": 629,
    "linkage": "export",
    "name": "lean_object_data_byte_size",
    "params": [
@@ -9383,7 +9880,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 332,
+   "line": 435,
    "linkage": "export",
    "name": "lean_panic",
    "params": [
@@ -9402,7 +9899,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 333,
+   "line": 436,
    "linkage": "export",
    "name": "lean_panic_fn",
    "params": [
@@ -9421,7 +9918,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 334,
+   "line": 437,
    "linkage": "export",
    "name": "lean_panic_fn_borrowed",
    "params": [
@@ -9440,7 +9937,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 2998,
+   "line": 3291,
    "linkage": "inline",
    "name": "lean_ptr_addr",
    "params": [
@@ -9454,7 +9951,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 517,
+   "line": 614,
    "linkage": "inline",
    "name": "lean_ptr_other",
    "params": [
@@ -9468,7 +9965,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 513,
+   "line": 610,
    "linkage": "inline",
    "name": "lean_ptr_tag",
    "params": [
@@ -9482,7 +9979,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 315,
+   "line": 352,
    "linkage": "export",
    "name": "lean_register_external_class",
    "params": [
@@ -9501,7 +9998,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3348,
+   "line": 3809,
    "linkage": "export",
    "name": "lean_run_main",
    "params": [
@@ -9525,7 +10022,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 3259,
+   "line": 3720,
    "linkage": "inline",
    "name": "lean_runtime_hold",
    "params": [
@@ -9539,7 +10036,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1048,
+   "line": 1244,
    "linkage": "inline",
    "name": "lean_sarray_byte_size",
    "params": [
@@ -9553,7 +10050,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1047,
+   "line": 1243,
    "linkage": "inline",
    "name": "lean_sarray_capacity",
    "params": [
@@ -9567,7 +10064,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1060,
+   "line": 1256,
    "linkage": "inline",
    "name": "lean_sarray_cptr",
    "params": [
@@ -9581,7 +10078,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1052,
+   "line": 1248,
    "linkage": "inline",
    "name": "lean_sarray_data_byte_size",
    "params": [
@@ -9595,7 +10092,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1067,
+   "line": 1292,
    "linkage": "inline",
    "name": "lean_sarray_dec_eq",
    "params": [
@@ -9614,7 +10111,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1043,
+   "line": 1239,
    "linkage": "inline",
    "name": "lean_sarray_elem_size",
    "params": [
@@ -9628,7 +10125,21 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1063,
+   "line": 1271,
+   "linkage": "inline",
+   "name": "lean_sarray_ensure_exclusive",
+   "params": [
+    {
+     "c_type": "lean_obj_arg",
+     "name": "a",
+     "ownership": "owned_arg"
+    }
+   ],
+   "ret_c_type": "lean_obj_res",
+   "ret_ownership": "owned_res"
+  },
+  {
+   "line": 1288,
    "linkage": "inline",
    "name": "lean_sarray_eq",
    "params": [
@@ -9647,7 +10158,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1062,
+   "line": 1287,
    "linkage": "export",
    "name": "lean_sarray_eq_cold",
    "params": [
@@ -9666,7 +10177,68 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1055,
+   "line": 1257,
+   "linkage": "inline",
+   "name": "lean_sarray_is_marked_linear",
+   "params": [
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "o",
+     "ownership": "borrowed_arg"
+    }
+   ],
+   "ret_c_type": "bool",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 1276,
+   "linkage": "inline",
+   "name": "lean_sarray_mark_linear",
+   "params": [
+    {
+     "c_type": "lean_obj_arg",
+     "name": "a",
+     "ownership": "owned_arg"
+    }
+   ],
+   "ret_c_type": "lean_obj_res",
+   "ret_ownership": "owned_res"
+  },
+  {
+   "line": 1261,
+   "linkage": "inline",
+   "name": "lean_sarray_mark_linear_core",
+   "params": [
+    {
+     "c_type": "u_lean_obj_arg",
+     "name": "o",
+     "ownership": "unique_arg"
+    }
+   ],
+   "ret_c_type": "void",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 1282,
+   "linkage": "inline",
+   "name": "lean_sarray_propagate_mark",
+   "params": [
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "src",
+     "ownership": "borrowed_arg"
+    },
+    {
+     "c_type": "lean_obj_arg",
+     "name": "dst",
+     "ownership": "owned_arg"
+    }
+   ],
+   "ret_c_type": "lean_obj_res",
+   "ret_ownership": "owned_res"
+  },
+  {
+   "line": 1251,
    "linkage": "inline",
    "name": "lean_sarray_set_size",
    "params": [
@@ -9685,7 +10257,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1051,
+   "line": 1247,
    "linkage": "inline",
    "name": "lean_sarray_size",
    "params": [
@@ -9699,7 +10271,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1633,
+   "line": 1926,
    "linkage": "inline",
    "name": "lean_scalar_to_int",
    "params": [
@@ -9713,7 +10285,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1625,
+   "line": 1918,
    "linkage": "inline",
    "name": "lean_scalar_to_int64",
    "params": [
@@ -9727,7 +10299,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 328,
+   "line": 431,
    "linkage": "export",
    "name": "lean_set_exit_on_panic",
    "params": [
@@ -9741,7 +10313,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1367,
+   "line": 1657,
    "linkage": "inline",
    "name": "lean_set_external_data",
    "params": [
@@ -9760,7 +10332,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 647,
+   "line": 821,
    "linkage": "inline",
    "name": "lean_set_non_heap_header",
    "params": [
@@ -9789,7 +10361,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 658,
+   "line": 832,
    "linkage": "inline",
    "name": "lean_set_non_heap_header_for_big",
    "params": [
@@ -9813,7 +10385,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 330,
+   "line": 433,
    "linkage": "export",
    "name": "lean_set_panic_messages",
    "params": [
@@ -9827,7 +10399,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 635,
+   "line": 809,
    "linkage": "inline",
    "name": "lean_set_st_header",
    "params": [
@@ -9851,7 +10423,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1274,
+   "line": 1564,
    "linkage": "export",
    "name": "lean_slice_dec_lt",
    "params": [
@@ -9870,7 +10442,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1273,
+   "line": 1563,
    "linkage": "export",
    "name": "lean_slice_hash",
    "params": [
@@ -9884,21 +10456,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 402,
-   "linkage": "export",
-   "name": "lean_small_mem_size",
-   "params": [
-    {
-     "c_type": "void *",
-     "name": "p",
-     "ownership": "value"
-    }
-   ],
-   "ret_c_type": "unsigned",
-   "ret_ownership": "value"
-  },
-  {
-   "line": 467,
+   "line": 568,
    "linkage": "inline",
    "name": "lean_small_object_size",
    "params": [
@@ -9912,7 +10470,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2991,
+   "line": 3284,
    "linkage": "export",
    "name": "lean_st_mk_ref",
    "params": [
@@ -9926,7 +10484,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2992,
+   "line": 3285,
    "linkage": "export",
    "name": "lean_st_ref_get",
    "params": [
@@ -9940,23 +10498,9 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2994,
+   "line": 3286,
    "linkage": "export",
-   "name": "lean_st_ref_reset",
-   "params": [
-    {
-     "c_type": "b_lean_obj_arg",
-     "name": "",
-     "ownership": "borrowed_arg"
-    }
-   ],
-   "ret_c_type": "lean_obj_res",
-   "ret_ownership": "owned_res"
-  },
-  {
-   "line": 2993,
-   "linkage": "export",
-   "name": "lean_st_ref_set",
+   "name": "lean_st_ref_put",
    "params": [
     {
      "c_type": "b_lean_obj_arg",
@@ -9973,7 +10517,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2995,
+   "line": 3288,
    "linkage": "export",
    "name": "lean_st_ref_swap",
    "params": [
@@ -9992,7 +10536,21 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 3219,
+   "line": 3287,
+   "linkage": "export",
+   "name": "lean_st_ref_take",
+   "params": [
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "",
+     "ownership": "borrowed_arg"
+    }
+   ],
+   "ret_c_type": "lean_obj_res",
+   "ret_ownership": "owned_res"
+  },
+  {
+   "line": 3680,
    "linkage": "inline",
    "name": "lean_strict_and",
    "params": [
@@ -10011,7 +10569,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3215,
+   "line": 3676,
    "linkage": "inline",
    "name": "lean_strict_or",
    "params": [
@@ -10030,7 +10588,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1225,
+   "line": 1512,
    "linkage": "export",
    "name": "lean_string_append",
    "params": [
@@ -10049,7 +10607,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1209,
+   "line": 1432,
    "linkage": "inline",
    "name": "lean_string_byte_size",
    "params": [
@@ -10063,7 +10621,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1208,
+   "line": 1431,
    "linkage": "inline",
    "name": "lean_string_capacity",
    "params": [
@@ -10077,7 +10635,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1267,
+   "line": 1557,
    "linkage": "export",
    "name": "lean_string_compare",
    "params": [
@@ -10096,7 +10654,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1217,
+   "line": 1440,
    "linkage": "inline",
    "name": "lean_string_cstr",
    "params": [
@@ -10110,7 +10668,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1228,
+   "line": 1515,
    "linkage": "export",
    "name": "lean_string_data",
    "params": [
@@ -10124,7 +10682,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1223,
+   "line": 1446,
    "linkage": "inline",
    "name": "lean_string_data_byte_size",
    "params": [
@@ -10138,7 +10696,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1268,
+   "line": 1558,
    "linkage": "inline",
    "name": "lean_string_dec_eq",
    "params": [
@@ -10157,7 +10715,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1269,
+   "line": 1559,
    "linkage": "inline",
    "name": "lean_string_dec_lt",
    "params": [
@@ -10176,7 +10734,21 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1262,
+   "line": 1461,
+   "linkage": "inline",
+   "name": "lean_string_ensure_exclusive",
+   "params": [
+    {
+     "c_type": "lean_obj_arg",
+     "name": "s",
+     "ownership": "owned_arg"
+    }
+   ],
+   "ret_c_type": "lean_obj_res",
+   "ret_ownership": "owned_res"
+  },
+  {
+   "line": 1552,
    "linkage": "inline",
    "name": "lean_string_eq",
    "params": [
@@ -10195,7 +10767,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1261,
+   "line": 1551,
    "linkage": "export",
    "name": "lean_string_eq_cold",
    "params": [
@@ -10214,7 +10786,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1238,
+   "line": 1525,
    "linkage": "inline",
    "name": "lean_string_get_byte_fast",
    "params": [
@@ -10233,7 +10805,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1270,
+   "line": 1560,
    "linkage": "export",
    "name": "lean_string_hash",
    "params": [
@@ -10247,7 +10819,21 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1222,
+   "line": 1447,
+   "linkage": "inline",
+   "name": "lean_string_is_marked_linear",
+   "params": [
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "o",
+     "ownership": "borrowed_arg"
+    }
+   ],
+   "ret_c_type": "bool",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 1445,
    "linkage": "inline",
    "name": "lean_string_len",
    "params": [
@@ -10261,7 +10847,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1226,
+   "line": 1513,
    "linkage": "inline",
    "name": "lean_string_length",
    "params": [
@@ -10275,7 +10861,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1266,
+   "line": 1556,
    "linkage": "export",
    "name": "lean_string_lt",
    "params": [
@@ -10294,7 +10880,35 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1272,
+   "line": 1466,
+   "linkage": "inline",
+   "name": "lean_string_mark_linear",
+   "params": [
+    {
+     "c_type": "lean_obj_arg",
+     "name": "s",
+     "ownership": "owned_arg"
+    }
+   ],
+   "ret_c_type": "lean_obj_res",
+   "ret_ownership": "owned_res"
+  },
+  {
+   "line": 1451,
+   "linkage": "inline",
+   "name": "lean_string_mark_linear_core",
+   "params": [
+    {
+     "c_type": "u_lean_obj_arg",
+     "name": "o",
+     "ownership": "unique_arg"
+    }
+   ],
+   "ret_c_type": "void",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 1562,
    "linkage": "export",
    "name": "lean_string_memcmp",
    "params": [
@@ -10328,7 +10942,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1227,
+   "line": 1514,
    "linkage": "export",
    "name": "lean_string_mk",
    "params": [
@@ -10342,7 +10956,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1265,
+   "line": 1555,
    "linkage": "inline",
    "name": "lean_string_ne",
    "params": [
@@ -10361,7 +10975,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1271,
+   "line": 1561,
    "linkage": "export",
    "name": "lean_string_of_usize",
    "params": [
@@ -10375,8 +10989,27 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1224,
-   "linkage": "export",
+   "line": 1472,
+   "linkage": "inline",
+   "name": "lean_string_propagate_mark",
+   "params": [
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "src",
+     "ownership": "borrowed_arg"
+    },
+    {
+     "c_type": "lean_obj_arg",
+     "name": "dst",
+     "ownership": "owned_arg"
+    }
+   ],
+   "ret_c_type": "lean_obj_res",
+   "ret_ownership": "owned_res"
+  },
+  {
+   "line": 1478,
+   "linkage": "inline",
    "name": "lean_string_push",
    "params": [
     {
@@ -10394,7 +11027,26 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1221,
+   "line": 1477,
+   "linkage": "export",
+   "name": "lean_string_push_cold",
+   "params": [
+    {
+     "c_type": "lean_obj_arg",
+     "name": "s",
+     "ownership": "owned_arg"
+    },
+    {
+     "c_type": "uint32_t",
+     "name": "c",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "lean_obj_res",
+   "ret_ownership": "owned_res"
+  },
+  {
+   "line": 1444,
    "linkage": "inline",
    "name": "lean_string_size",
    "params": [
@@ -10408,7 +11060,26 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1256,
+   "line": 1530,
+   "linkage": "inline",
+   "name": "lean_string_uget_byte_fast",
+   "params": [
+    {
+     "c_type": "b_lean_obj_arg",
+     "name": "s",
+     "ownership": "borrowed_arg"
+    },
+    {
+     "c_type": "size_t",
+     "name": "i",
+     "ownership": "value"
+    }
+   ],
+   "ret_c_type": "uint8_t",
+   "ret_ownership": "value"
+  },
+  {
+   "line": 1546,
    "linkage": "inline",
    "name": "lean_string_utf8_at_end",
    "params": [
@@ -10427,7 +11098,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1260,
+   "line": 1550,
    "linkage": "inline",
    "name": "lean_string_utf8_byte_size",
    "params": [
@@ -10441,7 +11112,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1259,
+   "line": 1549,
    "linkage": "export",
    "name": "lean_string_utf8_extract",
    "params": [
@@ -10465,7 +11136,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1229,
+   "line": 1516,
    "linkage": "export",
    "name": "lean_string_utf8_get",
    "params": [
@@ -10484,7 +11155,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1231,
+   "line": 1518,
    "linkage": "inline",
    "name": "lean_string_utf8_get_fast",
    "params": [
@@ -10503,7 +11174,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1230,
+   "line": 1517,
    "linkage": "export",
    "name": "lean_string_utf8_get_fast_cold",
    "params": [
@@ -10532,7 +11203,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1244,
+   "line": 1534,
    "linkage": "export",
    "name": "lean_string_utf8_next",
    "params": [
@@ -10551,7 +11222,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1246,
+   "line": 1536,
    "linkage": "inline",
    "name": "lean_string_utf8_next_fast",
    "params": [
@@ -10570,7 +11241,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1245,
+   "line": 1535,
    "linkage": "export",
    "name": "lean_string_utf8_next_fast_cold",
    "params": [
@@ -10589,7 +11260,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1254,
+   "line": 1544,
    "linkage": "export",
    "name": "lean_string_utf8_prev",
    "params": [
@@ -10608,7 +11279,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1255,
+   "line": 1545,
    "linkage": "export",
    "name": "lean_string_utf8_set",
    "params": [
@@ -10632,7 +11303,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 3243,
+   "line": 3704,
    "linkage": "inline",
    "name": "lean_system_platform_target",
    "params": [
@@ -10646,7 +11317,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1323,
+   "line": 1613,
    "linkage": "inline",
    "name": "lean_task_bind",
    "params": [
@@ -10675,7 +11346,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1321,
+   "line": 1611,
    "linkage": "export",
    "name": "lean_task_bind_core",
    "params": [
@@ -10709,7 +11380,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1327,
+   "line": 1617,
    "linkage": "export",
    "name": "lean_task_get",
    "params": [
@@ -10723,7 +11394,7 @@
    "ret_ownership": "borrowed_res"
   },
   {
-   "line": 1329,
+   "line": 1619,
    "linkage": "inline",
    "name": "lean_task_get_own",
    "params": [
@@ -10737,7 +11408,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1326,
+   "line": 1616,
    "linkage": "inline",
    "name": "lean_task_map",
    "params": [
@@ -10766,7 +11437,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1324,
+   "line": 1614,
    "linkage": "export",
    "name": "lean_task_map_core",
    "params": [
@@ -10800,7 +11471,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1320,
+   "line": 1610,
    "linkage": "export",
    "name": "lean_task_pure",
    "params": [
@@ -10814,7 +11485,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1318,
+   "line": 1608,
    "linkage": "inline",
    "name": "lean_task_spawn",
    "params": [
@@ -10833,7 +11504,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1316,
+   "line": 1606,
    "linkage": "export",
    "name": "lean_task_spawn_core",
    "params": [
@@ -10857,7 +11528,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1297,
+   "line": 1587,
    "linkage": "inline",
    "name": "lean_thunk_get",
    "params": [
@@ -10871,7 +11542,7 @@
    "ret_ownership": "borrowed_res"
   },
   {
-   "line": 1295,
+   "line": 1585,
    "linkage": "export",
    "name": "lean_thunk_get_core",
    "params": [
@@ -10885,7 +11556,7 @@
    "ret_ownership": "raw_object"
   },
   {
-   "line": 1304,
+   "line": 1594,
    "linkage": "inline",
    "name": "lean_thunk_get_own",
    "params": [
@@ -10899,7 +11570,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1287,
+   "line": 1577,
    "linkage": "inline",
    "name": "lean_thunk_pure",
    "params": [
@@ -10913,7 +11584,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 603,
+   "line": 767,
    "linkage": "inline",
    "name": "lean_to_array",
    "params": [
@@ -10927,7 +11598,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 602,
+   "line": 766,
    "linkage": "inline",
    "name": "lean_to_closure",
    "params": [
@@ -10941,7 +11612,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 601,
+   "line": 765,
    "linkage": "inline",
    "name": "lean_to_ctor",
    "params": [
@@ -10955,7 +11626,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 610,
+   "line": 774,
    "linkage": "inline",
    "name": "lean_to_external",
    "params": [
@@ -10969,7 +11640,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 608,
+   "line": 772,
    "linkage": "inline",
    "name": "lean_to_promise",
    "params": [
@@ -10983,7 +11654,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 609,
+   "line": 773,
    "linkage": "inline",
    "name": "lean_to_ref",
    "params": [
@@ -10997,7 +11668,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 604,
+   "line": 768,
    "linkage": "inline",
    "name": "lean_to_sarray",
    "params": [
@@ -11011,7 +11682,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 605,
+   "line": 769,
    "linkage": "inline",
    "name": "lean_to_string",
    "params": [
@@ -11025,7 +11696,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 607,
+   "line": 771,
    "linkage": "inline",
    "name": "lean_to_task",
    "params": [
@@ -11039,7 +11710,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 606,
+   "line": 770,
    "linkage": "inline",
    "name": "lean_to_thunk",
    "params": [
@@ -11053,7 +11724,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1958,
+   "line": 2251,
    "linkage": "inline",
    "name": "lean_uint16_add",
    "params": [
@@ -11072,7 +11743,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1968,
+   "line": 2261,
    "linkage": "inline",
    "name": "lean_uint16_complement",
    "params": [
@@ -11086,7 +11757,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1978,
+   "line": 2271,
    "linkage": "inline",
    "name": "lean_uint16_dec_eq",
    "params": [
@@ -11105,7 +11776,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1980,
+   "line": 2273,
    "linkage": "inline",
    "name": "lean_uint16_dec_le",
    "params": [
@@ -11124,7 +11795,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1979,
+   "line": 2272,
    "linkage": "inline",
    "name": "lean_uint16_dec_lt",
    "params": [
@@ -11143,7 +11814,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1961,
+   "line": 2254,
    "linkage": "inline",
    "name": "lean_uint16_div",
    "params": [
@@ -11162,7 +11833,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1963,
+   "line": 2256,
    "linkage": "inline",
    "name": "lean_uint16_land",
    "params": [
@@ -11181,7 +11852,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1970,
+   "line": 2263,
    "linkage": "inline",
    "name": "lean_uint16_log2",
    "params": [
@@ -11195,7 +11866,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1964,
+   "line": 2257,
    "linkage": "inline",
    "name": "lean_uint16_lor",
    "params": [
@@ -11214,7 +11885,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1962,
+   "line": 2255,
    "linkage": "inline",
    "name": "lean_uint16_mod",
    "params": [
@@ -11233,7 +11904,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1960,
+   "line": 2253,
    "linkage": "inline",
    "name": "lean_uint16_mul",
    "params": [
@@ -11252,7 +11923,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1969,
+   "line": 2262,
    "linkage": "inline",
    "name": "lean_uint16_neg",
    "params": [
@@ -11266,7 +11937,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1953,
+   "line": 2246,
    "linkage": "export",
    "name": "lean_uint16_of_big_nat",
    "params": [
@@ -11280,7 +11951,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1954,
+   "line": 2247,
    "linkage": "inline",
    "name": "lean_uint16_of_nat",
    "params": [
@@ -11294,7 +11965,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1956,
+   "line": 2249,
    "linkage": "inline",
    "name": "lean_uint16_of_nat_mk",
    "params": [
@@ -11308,7 +11979,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3296,
+   "line": 3757,
    "linkage": "inline",
    "name": "lean_uint16_once",
    "params": [
@@ -11332,7 +12003,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3294,
+   "line": 3755,
    "linkage": "export",
    "name": "lean_uint16_once_cold",
    "params": [
@@ -11356,7 +12027,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1966,
+   "line": 2259,
    "linkage": "inline",
    "name": "lean_uint16_shift_left",
    "params": [
@@ -11375,7 +12046,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1967,
+   "line": 2260,
    "linkage": "inline",
    "name": "lean_uint16_shift_right",
    "params": [
@@ -11394,7 +12065,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1959,
+   "line": 2252,
    "linkage": "inline",
    "name": "lean_uint16_sub",
    "params": [
@@ -11413,7 +12084,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3089,
+   "line": 3382,
    "linkage": "inline",
    "name": "lean_uint16_to_float",
    "params": [
@@ -11427,7 +12098,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3166,
+   "line": 3543,
    "linkage": "inline",
    "name": "lean_uint16_to_float32",
    "params": [
@@ -11441,7 +12112,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1957,
+   "line": 2250,
    "linkage": "inline",
    "name": "lean_uint16_to_nat",
    "params": [
@@ -11455,7 +12126,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1984,
+   "line": 2277,
    "linkage": "inline",
    "name": "lean_uint16_to_uint32",
    "params": [
@@ -11469,7 +12140,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1985,
+   "line": 2278,
    "linkage": "inline",
    "name": "lean_uint16_to_uint64",
    "params": [
@@ -11483,7 +12154,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1983,
+   "line": 2276,
    "linkage": "inline",
    "name": "lean_uint16_to_uint8",
    "params": [
@@ -11497,7 +12168,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1986,
+   "line": 2279,
    "linkage": "inline",
    "name": "lean_uint16_to_usize",
    "params": [
@@ -11511,7 +12182,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1965,
+   "line": 2258,
    "linkage": "inline",
    "name": "lean_uint16_xor",
    "params": [
@@ -11530,7 +12201,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1995,
+   "line": 2288,
    "linkage": "inline",
    "name": "lean_uint32_add",
    "params": [
@@ -11549,7 +12220,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2005,
+   "line": 2298,
    "linkage": "inline",
    "name": "lean_uint32_complement",
    "params": [
@@ -11563,7 +12234,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2015,
+   "line": 2308,
    "linkage": "inline",
    "name": "lean_uint32_dec_eq",
    "params": [
@@ -11582,7 +12253,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2017,
+   "line": 2310,
    "linkage": "inline",
    "name": "lean_uint32_dec_le",
    "params": [
@@ -11601,7 +12272,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2016,
+   "line": 2309,
    "linkage": "inline",
    "name": "lean_uint32_dec_lt",
    "params": [
@@ -11620,7 +12291,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1998,
+   "line": 2291,
    "linkage": "inline",
    "name": "lean_uint32_div",
    "params": [
@@ -11639,7 +12310,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2000,
+   "line": 2293,
    "linkage": "inline",
    "name": "lean_uint32_land",
    "params": [
@@ -11658,7 +12329,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2007,
+   "line": 2300,
    "linkage": "inline",
    "name": "lean_uint32_log2",
    "params": [
@@ -11672,7 +12343,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2001,
+   "line": 2294,
    "linkage": "inline",
    "name": "lean_uint32_lor",
    "params": [
@@ -11691,7 +12362,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1999,
+   "line": 2292,
    "linkage": "inline",
    "name": "lean_uint32_mod",
    "params": [
@@ -11710,7 +12381,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1997,
+   "line": 2290,
    "linkage": "inline",
    "name": "lean_uint32_mul",
    "params": [
@@ -11729,7 +12400,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2006,
+   "line": 2299,
    "linkage": "inline",
    "name": "lean_uint32_neg",
    "params": [
@@ -11743,7 +12414,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1990,
+   "line": 2283,
    "linkage": "export",
    "name": "lean_uint32_of_big_nat",
    "params": [
@@ -11757,7 +12428,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1991,
+   "line": 2284,
    "linkage": "inline",
    "name": "lean_uint32_of_nat",
    "params": [
@@ -11771,7 +12442,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1993,
+   "line": 2286,
    "linkage": "inline",
    "name": "lean_uint32_of_nat_mk",
    "params": [
@@ -11785,7 +12456,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3305,
+   "line": 3766,
    "linkage": "inline",
    "name": "lean_uint32_once",
    "params": [
@@ -11809,7 +12480,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3303,
+   "line": 3764,
    "linkage": "export",
    "name": "lean_uint32_once_cold",
    "params": [
@@ -11833,7 +12504,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2003,
+   "line": 2296,
    "linkage": "inline",
    "name": "lean_uint32_shift_left",
    "params": [
@@ -11852,7 +12523,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2004,
+   "line": 2297,
    "linkage": "inline",
    "name": "lean_uint32_shift_right",
    "params": [
@@ -11871,7 +12542,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1996,
+   "line": 2289,
    "linkage": "inline",
    "name": "lean_uint32_sub",
    "params": [
@@ -11890,7 +12561,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3090,
+   "line": 3383,
    "linkage": "inline",
    "name": "lean_uint32_to_float",
    "params": [
@@ -11904,7 +12575,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3167,
+   "line": 3544,
    "linkage": "inline",
    "name": "lean_uint32_to_float32",
    "params": [
@@ -11918,7 +12589,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1994,
+   "line": 2287,
    "linkage": "inline",
    "name": "lean_uint32_to_nat",
    "params": [
@@ -11932,7 +12603,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2021,
+   "line": 2314,
    "linkage": "inline",
    "name": "lean_uint32_to_uint16",
    "params": [
@@ -11946,7 +12617,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2022,
+   "line": 2315,
    "linkage": "inline",
    "name": "lean_uint32_to_uint64",
    "params": [
@@ -11960,7 +12631,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2020,
+   "line": 2313,
    "linkage": "inline",
    "name": "lean_uint32_to_uint8",
    "params": [
@@ -11974,7 +12645,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2023,
+   "line": 2316,
    "linkage": "inline",
    "name": "lean_uint32_to_usize",
    "params": [
@@ -11988,7 +12659,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2002,
+   "line": 2295,
    "linkage": "inline",
    "name": "lean_uint32_xor",
    "params": [
@@ -12007,7 +12678,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2032,
+   "line": 2325,
    "linkage": "inline",
    "name": "lean_uint64_add",
    "params": [
@@ -12026,7 +12697,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2042,
+   "line": 2335,
    "linkage": "inline",
    "name": "lean_uint64_complement",
    "params": [
@@ -12040,7 +12711,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2052,
+   "line": 2345,
    "linkage": "inline",
    "name": "lean_uint64_dec_eq",
    "params": [
@@ -12059,7 +12730,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2054,
+   "line": 2347,
    "linkage": "inline",
    "name": "lean_uint64_dec_le",
    "params": [
@@ -12078,7 +12749,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2053,
+   "line": 2346,
    "linkage": "inline",
    "name": "lean_uint64_dec_lt",
    "params": [
@@ -12097,7 +12768,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2035,
+   "line": 2328,
    "linkage": "inline",
    "name": "lean_uint64_div",
    "params": [
@@ -12116,7 +12787,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2037,
+   "line": 2330,
    "linkage": "inline",
    "name": "lean_uint64_land",
    "params": [
@@ -12135,7 +12806,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2044,
+   "line": 2337,
    "linkage": "inline",
    "name": "lean_uint64_log2",
    "params": [
@@ -12149,7 +12820,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2038,
+   "line": 2331,
    "linkage": "inline",
    "name": "lean_uint64_lor",
    "params": [
@@ -12168,7 +12839,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2055,
+   "line": 2348,
    "linkage": "inline",
    "name": "lean_uint64_mix_hash",
    "params": [
@@ -12187,7 +12858,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2036,
+   "line": 2329,
    "linkage": "inline",
    "name": "lean_uint64_mod",
    "params": [
@@ -12206,7 +12877,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2034,
+   "line": 2327,
    "linkage": "inline",
    "name": "lean_uint64_mul",
    "params": [
@@ -12225,7 +12896,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2043,
+   "line": 2336,
    "linkage": "inline",
    "name": "lean_uint64_neg",
    "params": [
@@ -12239,7 +12910,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2028,
+   "line": 2321,
    "linkage": "export",
    "name": "lean_uint64_of_big_nat",
    "params": [
@@ -12253,7 +12924,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2029,
+   "line": 2322,
    "linkage": "inline",
    "name": "lean_uint64_of_nat",
    "params": [
@@ -12267,7 +12938,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2031,
+   "line": 2324,
    "linkage": "inline",
    "name": "lean_uint64_of_nat_mk",
    "params": [
@@ -12281,7 +12952,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3314,
+   "line": 3775,
    "linkage": "inline",
    "name": "lean_uint64_once",
    "params": [
@@ -12305,7 +12976,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3312,
+   "line": 3773,
    "linkage": "export",
    "name": "lean_uint64_once_cold",
    "params": [
@@ -12329,7 +13000,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2040,
+   "line": 2333,
    "linkage": "inline",
    "name": "lean_uint64_shift_left",
    "params": [
@@ -12348,7 +13019,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2041,
+   "line": 2334,
    "linkage": "inline",
    "name": "lean_uint64_shift_right",
    "params": [
@@ -12367,7 +13038,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2033,
+   "line": 2326,
    "linkage": "inline",
    "name": "lean_uint64_sub",
    "params": [
@@ -12386,7 +13057,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3091,
+   "line": 3384,
    "linkage": "inline",
    "name": "lean_uint64_to_float",
    "params": [
@@ -12400,7 +13071,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3168,
+   "line": 3545,
    "linkage": "inline",
    "name": "lean_uint64_to_float32",
    "params": [
@@ -12414,7 +13085,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1409,
+   "line": 1699,
    "linkage": "inline",
    "name": "lean_uint64_to_nat",
    "params": [
@@ -12428,7 +13099,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2068,
+   "line": 2361,
    "linkage": "inline",
    "name": "lean_uint64_to_uint16",
    "params": [
@@ -12442,7 +13113,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2069,
+   "line": 2362,
    "linkage": "inline",
    "name": "lean_uint64_to_uint32",
    "params": [
@@ -12456,7 +13127,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2067,
+   "line": 2360,
    "linkage": "inline",
    "name": "lean_uint64_to_uint8",
    "params": [
@@ -12470,7 +13141,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2070,
+   "line": 2363,
    "linkage": "inline",
    "name": "lean_uint64_to_usize",
    "params": [
@@ -12484,7 +13155,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2039,
+   "line": 2332,
    "linkage": "inline",
    "name": "lean_uint64_xor",
    "params": [
@@ -12503,7 +13174,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1920,
+   "line": 2213,
    "linkage": "inline",
    "name": "lean_uint8_add",
    "params": [
@@ -12522,7 +13193,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1930,
+   "line": 2223,
    "linkage": "inline",
    "name": "lean_uint8_complement",
    "params": [
@@ -12536,7 +13207,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1940,
+   "line": 2233,
    "linkage": "inline",
    "name": "lean_uint8_dec_eq",
    "params": [
@@ -12555,7 +13226,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1942,
+   "line": 2235,
    "linkage": "inline",
    "name": "lean_uint8_dec_le",
    "params": [
@@ -12574,7 +13245,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1941,
+   "line": 2234,
    "linkage": "inline",
    "name": "lean_uint8_dec_lt",
    "params": [
@@ -12593,7 +13264,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1923,
+   "line": 2216,
    "linkage": "inline",
    "name": "lean_uint8_div",
    "params": [
@@ -12612,7 +13283,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1925,
+   "line": 2218,
    "linkage": "inline",
    "name": "lean_uint8_land",
    "params": [
@@ -12631,7 +13302,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1932,
+   "line": 2225,
    "linkage": "inline",
    "name": "lean_uint8_log2",
    "params": [
@@ -12645,7 +13316,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1926,
+   "line": 2219,
    "linkage": "inline",
    "name": "lean_uint8_lor",
    "params": [
@@ -12664,7 +13335,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1924,
+   "line": 2217,
    "linkage": "inline",
    "name": "lean_uint8_mod",
    "params": [
@@ -12683,7 +13354,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1922,
+   "line": 2215,
    "linkage": "inline",
    "name": "lean_uint8_mul",
    "params": [
@@ -12702,7 +13373,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1931,
+   "line": 2224,
    "linkage": "inline",
    "name": "lean_uint8_neg",
    "params": [
@@ -12716,7 +13387,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1915,
+   "line": 2208,
    "linkage": "export",
    "name": "lean_uint8_of_big_nat",
    "params": [
@@ -12730,7 +13401,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1916,
+   "line": 2209,
    "linkage": "inline",
    "name": "lean_uint8_of_nat",
    "params": [
@@ -12744,7 +13415,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1918,
+   "line": 2211,
    "linkage": "inline",
    "name": "lean_uint8_of_nat_mk",
    "params": [
@@ -12758,7 +13429,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3287,
+   "line": 3748,
    "linkage": "inline",
    "name": "lean_uint8_once",
    "params": [
@@ -12782,7 +13453,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3285,
+   "line": 3746,
    "linkage": "export",
    "name": "lean_uint8_once_cold",
    "params": [
@@ -12806,7 +13477,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1928,
+   "line": 2221,
    "linkage": "inline",
    "name": "lean_uint8_shift_left",
    "params": [
@@ -12825,7 +13496,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1929,
+   "line": 2222,
    "linkage": "inline",
    "name": "lean_uint8_shift_right",
    "params": [
@@ -12844,7 +13515,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1921,
+   "line": 2214,
    "linkage": "inline",
    "name": "lean_uint8_sub",
    "params": [
@@ -12863,7 +13534,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3088,
+   "line": 3381,
    "linkage": "inline",
    "name": "lean_uint8_to_float",
    "params": [
@@ -12877,7 +13548,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3165,
+   "line": 3542,
    "linkage": "inline",
    "name": "lean_uint8_to_float32",
    "params": [
@@ -12891,7 +13562,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1919,
+   "line": 2212,
    "linkage": "inline",
    "name": "lean_uint8_to_nat",
    "params": [
@@ -12905,7 +13576,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 1946,
+   "line": 2239,
    "linkage": "inline",
    "name": "lean_uint8_to_uint16",
    "params": [
@@ -12919,7 +13590,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1947,
+   "line": 2240,
    "linkage": "inline",
    "name": "lean_uint8_to_uint32",
    "params": [
@@ -12933,7 +13604,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1948,
+   "line": 2241,
    "linkage": "inline",
    "name": "lean_uint8_to_uint64",
    "params": [
@@ -12947,7 +13618,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1949,
+   "line": 2242,
    "linkage": "inline",
    "name": "lean_uint8_to_usize",
    "params": [
@@ -12961,7 +13632,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1927,
+   "line": 2220,
    "linkage": "inline",
    "name": "lean_uint8_xor",
    "params": [
@@ -12980,7 +13651,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 326,
+   "line": 363,
    "linkage": "inline",
    "name": "lean_unbox",
    "params": [
@@ -12994,7 +13665,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2905,
+   "line": 3198,
    "linkage": "inline",
    "name": "lean_unbox_float",
    "params": [
@@ -13008,7 +13679,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2915,
+   "line": 3208,
    "linkage": "inline",
    "name": "lean_unbox_float32",
    "params": [
@@ -13022,7 +13693,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2869,
+   "line": 3162,
    "linkage": "inline",
    "name": "lean_unbox_uint32",
    "params": [
@@ -13036,7 +13707,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2885,
+   "line": 3178,
    "linkage": "inline",
    "name": "lean_unbox_uint64",
    "params": [
@@ -13050,7 +13721,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2895,
+   "line": 3188,
    "linkage": "inline",
    "name": "lean_unbox_usize",
    "params": [
@@ -13064,7 +13735,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1406,
+   "line": 1696,
    "linkage": "inline",
    "name": "lean_unsigned_to_nat",
    "params": [
@@ -13078,7 +13749,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2078,
+   "line": 2371,
    "linkage": "inline",
    "name": "lean_usize_add",
    "params": [
@@ -13097,7 +13768,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 375,
+   "line": 478,
    "linkage": "inline",
    "name": "lean_usize_add_checked",
    "params": [
@@ -13116,7 +13787,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 351,
+   "line": 454,
    "linkage": "inline",
    "name": "lean_usize_add_would_overflow",
    "params": [
@@ -13135,7 +13806,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2088,
+   "line": 2381,
    "linkage": "inline",
    "name": "lean_usize_complement",
    "params": [
@@ -13149,7 +13820,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2098,
+   "line": 2391,
    "linkage": "inline",
    "name": "lean_usize_dec_eq",
    "params": [
@@ -13168,7 +13839,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2100,
+   "line": 2393,
    "linkage": "inline",
    "name": "lean_usize_dec_le",
    "params": [
@@ -13187,7 +13858,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2099,
+   "line": 2392,
    "linkage": "inline",
    "name": "lean_usize_dec_lt",
    "params": [
@@ -13206,7 +13877,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2081,
+   "line": 2374,
    "linkage": "inline",
    "name": "lean_usize_div",
    "params": [
@@ -13225,7 +13896,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2083,
+   "line": 2376,
    "linkage": "inline",
    "name": "lean_usize_land",
    "params": [
@@ -13244,7 +13915,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2090,
+   "line": 2383,
    "linkage": "inline",
    "name": "lean_usize_log2",
    "params": [
@@ -13258,7 +13929,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2084,
+   "line": 2377,
    "linkage": "inline",
    "name": "lean_usize_lor",
    "params": [
@@ -13277,7 +13948,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2082,
+   "line": 2375,
    "linkage": "inline",
    "name": "lean_usize_mod",
    "params": [
@@ -13296,7 +13967,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2080,
+   "line": 2373,
    "linkage": "inline",
    "name": "lean_usize_mul",
    "params": [
@@ -13315,7 +13986,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 360,
+   "line": 463,
    "linkage": "inline",
    "name": "lean_usize_mul_checked",
    "params": [
@@ -13334,7 +14005,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 342,
+   "line": 445,
    "linkage": "inline",
    "name": "lean_usize_mul_would_overflow",
    "params": [
@@ -13353,7 +14024,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2089,
+   "line": 2382,
    "linkage": "inline",
    "name": "lean_usize_neg",
    "params": [
@@ -13367,7 +14038,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2074,
+   "line": 2367,
    "linkage": "export",
    "name": "lean_usize_of_big_nat",
    "params": [
@@ -13381,7 +14052,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2075,
+   "line": 2368,
    "linkage": "inline",
    "name": "lean_usize_of_nat",
    "params": [
@@ -13395,7 +14066,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2077,
+   "line": 2370,
    "linkage": "inline",
    "name": "lean_usize_of_nat_mk",
    "params": [
@@ -13409,7 +14080,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3323,
+   "line": 3784,
    "linkage": "inline",
    "name": "lean_usize_once",
    "params": [
@@ -13433,7 +14104,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3321,
+   "line": 3782,
    "linkage": "export",
    "name": "lean_usize_once_cold",
    "params": [
@@ -13457,7 +14128,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2086,
+   "line": 2379,
    "linkage": "inline",
    "name": "lean_usize_shift_left",
    "params": [
@@ -13476,7 +14147,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2087,
+   "line": 2380,
    "linkage": "inline",
    "name": "lean_usize_shift_right",
    "params": [
@@ -13495,7 +14166,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2079,
+   "line": 2372,
    "linkage": "inline",
    "name": "lean_usize_sub",
    "params": [
@@ -13514,7 +14185,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3092,
+   "line": 3385,
    "linkage": "inline",
    "name": "lean_usize_to_float",
    "params": [
@@ -13528,7 +14199,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3169,
+   "line": 3546,
    "linkage": "inline",
    "name": "lean_usize_to_float32",
    "params": [
@@ -13542,7 +14213,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1400,
+   "line": 1690,
    "linkage": "inline",
    "name": "lean_usize_to_nat",
    "params": [
@@ -13556,7 +14227,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2106,
+   "line": 2399,
    "linkage": "inline",
    "name": "lean_usize_to_uint16",
    "params": [
@@ -13570,7 +14241,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2107,
+   "line": 2400,
    "linkage": "inline",
    "name": "lean_usize_to_uint32",
    "params": [
@@ -13584,7 +14255,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2108,
+   "line": 2401,
    "linkage": "inline",
    "name": "lean_usize_to_uint64",
    "params": [
@@ -13598,7 +14269,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2105,
+   "line": 2398,
    "linkage": "inline",
    "name": "lean_usize_to_uint8",
    "params": [
@@ -13612,7 +14283,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 2085,
+   "line": 2378,
    "linkage": "inline",
    "name": "lean_usize_xor",
    "params": [
@@ -13631,7 +14302,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1207,
+   "line": 1430,
    "linkage": "export",
    "name": "lean_utf8_n_strlen",
    "params": [
@@ -13650,7 +14321,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 1206,
+   "line": 1429,
    "linkage": "export",
    "name": "lean_utf8_strlen",
    "params": [
@@ -13664,7 +14335,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3235,
+   "line": 3696,
    "linkage": "inline",
    "name": "lean_version_get_is_release",
    "params": [
@@ -13678,7 +14349,7 @@
    "ret_ownership": "value"
   },
   {
-   "line": 3223,
+   "line": 3684,
    "linkage": "inline",
    "name": "lean_version_get_major",
    "params": [
@@ -13692,7 +14363,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 3227,
+   "line": 3688,
    "linkage": "inline",
    "name": "lean_version_get_minor",
    "params": [
@@ -13706,7 +14377,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 3231,
+   "line": 3692,
    "linkage": "inline",
    "name": "lean_version_get_patch",
    "params": [
@@ -13720,7 +14391,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 3239,
+   "line": 3700,
    "linkage": "inline",
    "name": "lean_version_get_special_desc",
    "params": [
@@ -13734,7 +14405,7 @@
    "ret_ownership": "owned_res"
   },
   {
-   "line": 2932,
+   "line": 3225,
    "linkage": "inline",
    "name": "lean_void_mk",
    "params": [
@@ -13750,99 +14421,99 @@
  ],
  "layout": [
   {
-   "line": 31,
+   "line": 43,
    "name": "LEAN_CLOSURE_MAX_ARGS",
    "value": 16
   },
   {
-   "line": 32,
+   "line": 44,
    "name": "LEAN_OBJECT_SIZE_DELTA",
    "value": 8
   },
   {
-   "line": 33,
+   "line": 45,
    "name": "LEAN_MAX_SMALL_OBJECT_SIZE",
    "value": 4096
   },
   {
-   "line": 106,
-   "name": "LEAN_MAX_CTOR_FIELDS",
-   "value": 256
+   "line": 128,
+   "name": "LEAN_MAX_CTOR_NUM_OBJS",
+   "value": 255
   },
   {
-   "line": 107,
+   "line": 129,
    "name": "LEAN_MAX_CTOR_SCALARS_SIZE",
-   "value": 1024
+   "value": 1023
   },
   {
-   "line": 1341,
+   "line": 1631,
    "name": "LEAN_TASK_STATE_WAITING",
    "value": 0
   },
   {
-   "line": 1342,
+   "line": 1632,
    "name": "LEAN_TASK_STATE_RUNNING",
    "value": 1
   },
   {
-   "line": 1343,
+   "line": 1633,
    "name": "LEAN_TASK_STATE_FINISHED",
    "value": 2
   },
   {
    "expr": "(SIZE_MAX >> 1)",
-   "line": 1380,
+   "line": 1670,
    "name": "LEAN_MAX_SMALL_NAT"
   },
   {
    "expr": "(sizeof(void*) == 8 ? INT_MAX : (INT_MAX >> 1))",
-   "line": 1588,
+   "line": 1881,
    "name": "LEAN_MAX_SMALL_INT"
   },
   {
    "expr": "(sizeof(void*) == 8 ? INT_MIN : (INT_MIN >> 1))",
-   "line": 1589,
+   "line": 1882,
    "name": "LEAN_MIN_SMALL_INT"
   }
  ],
  "ownership": [
   {
    "doc": "Standard object argument.",
-   "line": 176,
+   "line": 207,
    "name": "lean_obj_arg"
   },
   {
    "doc": "Borrowed object argument.",
-   "line": 177,
+   "line": 208,
    "name": "b_lean_obj_arg"
   },
   {
    "doc": "Unique (aka non shared) object argument.",
-   "line": 178,
+   "line": 209,
    "name": "u_lean_obj_arg"
   },
   {
    "doc": "Standard object result.",
-   "line": 179,
+   "line": 210,
    "name": "lean_obj_res"
   },
   {
    "doc": "Borrowed object result.",
-   "line": 180,
+   "line": 211,
    "name": "b_lean_obj_res"
   }
  ],
  "pin": {
-  "commit": "8c9756b28d64dab099da31a4c09229a9e6a2ef35",
+  "commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
   "repo": "leanprover/lean4",
-  "tag": "v4.32.0",
-  "tree": "15bccb750e9d73cd2a40f488bec389504a87896c"
+  "tag": "v4.36.0",
+  "tree": "0110413ada2cdec045b398b219cf2916dbcb8831"
  },
  "schema": "fln-abi-contract/1",
  "source": {
-  "lines": 3352,
+  "lines": 3813,
   "path": "vendor/lean4-src/src/include/lean/lean.h",
-  "sha256": "22eed50aa703c4403010fabc12a7231ffa34dc979bd59ca1bfbac13c29a1dad2"
+  "sha256": "dbccdab3a0036f41494f22762adce633875e34cf8f6f7cfa2186175b0e964aa4"
  },
  "structs": [
   {
@@ -13852,7 +14523,7 @@
      "bits": null,
      "c_type": "int",
      "flexible_array": false,
-     "line": 144,
+     "line": 175,
      "name": "m_rc"
     },
     {
@@ -13860,7 +14531,7 @@
      "bits": 16,
      "c_type": "unsigned",
      "flexible_array": false,
-     "line": 145,
+     "line": 176,
      "name": "m_cs_sz"
     },
     {
@@ -13868,7 +14539,7 @@
      "bits": 8,
      "c_type": "unsigned",
      "flexible_array": false,
-     "line": 146,
+     "line": 177,
      "name": "m_other"
     },
     {
@@ -13876,12 +14547,12 @@
      "bits": 8,
      "c_type": "unsigned",
      "flexible_array": false,
-     "line": 147,
+     "line": 178,
      "name": "m_tag"
     }
    ],
-   "line_end": 148,
-   "line_start": 143,
+   "line_end": 179,
+   "line_start": 174,
    "name": "lean_object"
   },
   {
@@ -13891,193 +14562,21 @@
      "bits": null,
      "c_type": "lean_object",
      "flexible_array": false,
-     "line": 183,
-     "name": "m_header"
-    },
-    {
-     "array": "[]",
-     "bits": null,
-     "c_type": "lean_object *",
-     "flexible_array": true,
-     "line": 184,
-     "name": "m_objs"
-    }
-   ],
-   "line_end": 185,
-   "line_start": 182,
-   "name": "lean_ctor_object"
-  },
-  {
-   "fields": [
-    {
-     "array": null,
-     "bits": null,
-     "c_type": "lean_object",
-     "flexible_array": false,
-     "line": 189,
-     "name": "m_header"
-    },
-    {
-     "array": null,
-     "bits": null,
-     "c_type": "size_t",
-     "flexible_array": false,
-     "line": 190,
-     "name": "m_size"
-    },
-    {
-     "array": null,
-     "bits": null,
-     "c_type": "size_t",
-     "flexible_array": false,
-     "line": 191,
-     "name": "m_capacity"
-    },
-    {
-     "array": "[]",
-     "bits": null,
-     "c_type": "lean_object *",
-     "flexible_array": true,
-     "line": 192,
-     "name": "m_data"
-    }
-   ],
-   "line_end": 193,
-   "line_start": 188,
-   "name": "lean_array_object"
-  },
-  {
-   "fields": [
-    {
-     "array": null,
-     "bits": null,
-     "c_type": "lean_object",
-     "flexible_array": false,
-     "line": 197,
-     "name": "m_header"
-    },
-    {
-     "array": null,
-     "bits": null,
-     "c_type": "size_t",
-     "flexible_array": false,
-     "line": 198,
-     "name": "m_size"
-    },
-    {
-     "array": null,
-     "bits": null,
-     "c_type": "size_t",
-     "flexible_array": false,
-     "line": 199,
-     "name": "m_capacity"
-    },
-    {
-     "array": "[]",
-     "bits": null,
-     "c_type": "uint8_t",
-     "flexible_array": true,
-     "line": 200,
-     "name": "m_data"
-    }
-   ],
-   "line_end": 201,
-   "line_start": 196,
-   "name": "lean_sarray_object"
-  },
-  {
-   "fields": [
-    {
-     "array": null,
-     "bits": null,
-     "c_type": "lean_object",
-     "flexible_array": false,
-     "line": 204,
-     "name": "m_header"
-    },
-    {
-     "array": null,
-     "bits": null,
-     "c_type": "size_t",
-     "flexible_array": false,
-     "line": 205,
-     "name": "m_size"
-    },
-    {
-     "array": null,
-     "bits": null,
-     "c_type": "size_t",
-     "flexible_array": false,
-     "line": 206,
-     "name": "m_capacity"
-    },
-    {
-     "array": null,
-     "bits": null,
-     "c_type": "size_t",
-     "flexible_array": false,
-     "line": 207,
-     "name": "m_length"
-    },
-    {
-     "array": "[]",
-     "bits": null,
-     "c_type": "char",
-     "flexible_array": true,
-     "line": 208,
-     "name": "m_data"
-    }
-   ],
-   "line_end": 209,
-   "line_start": 203,
-   "name": "lean_string_object"
-  },
-  {
-   "fields": [
-    {
-     "array": null,
-     "bits": null,
-     "c_type": "lean_object",
-     "flexible_array": false,
-     "line": 212,
-     "name": "m_header"
-    },
-    {
-     "array": null,
-     "bits": null,
-     "c_type": "void *",
-     "flexible_array": false,
-     "line": 213,
-     "name": "m_fun"
-    },
-    {
-     "array": null,
-     "bits": null,
-     "c_type": "uint16_t",
-     "flexible_array": false,
      "line": 214,
-     "name": "m_arity"
-    },
-    {
-     "array": null,
-     "bits": null,
-     "c_type": "uint16_t",
-     "flexible_array": false,
-     "line": 215,
-     "name": "m_num_fixed"
+     "name": "m_header"
     },
     {
      "array": "[]",
      "bits": null,
      "c_type": "lean_object *",
      "flexible_array": true,
-     "line": 216,
+     "line": 215,
      "name": "m_objs"
     }
    ],
-   "line_end": 217,
-   "line_start": 211,
-   "name": "lean_closure_object"
+   "line_end": 216,
+   "line_start": 213,
+   "name": "lean_ctor_object"
   },
   {
    "fields": [
@@ -14092,14 +14591,186 @@
     {
      "array": null,
      "bits": null,
-     "c_type": "lean_object *",
+     "c_type": "size_t",
      "flexible_array": false,
      "line": 221,
+     "name": "m_size"
+    },
+    {
+     "array": null,
+     "bits": null,
+     "c_type": "size_t",
+     "flexible_array": false,
+     "line": 222,
+     "name": "m_capacity"
+    },
+    {
+     "array": "[]",
+     "bits": null,
+     "c_type": "lean_object *",
+     "flexible_array": true,
+     "line": 223,
+     "name": "m_data"
+    }
+   ],
+   "line_end": 224,
+   "line_start": 219,
+   "name": "lean_array_object"
+  },
+  {
+   "fields": [
+    {
+     "array": null,
+     "bits": null,
+     "c_type": "lean_object",
+     "flexible_array": false,
+     "line": 228,
+     "name": "m_header"
+    },
+    {
+     "array": null,
+     "bits": null,
+     "c_type": "size_t",
+     "flexible_array": false,
+     "line": 229,
+     "name": "m_size"
+    },
+    {
+     "array": null,
+     "bits": null,
+     "c_type": "size_t",
+     "flexible_array": false,
+     "line": 230,
+     "name": "m_capacity"
+    },
+    {
+     "array": "[]",
+     "bits": null,
+     "c_type": "uint8_t",
+     "flexible_array": true,
+     "line": 231,
+     "name": "m_data"
+    }
+   ],
+   "line_end": 232,
+   "line_start": 227,
+   "name": "lean_sarray_object"
+  },
+  {
+   "fields": [
+    {
+     "array": null,
+     "bits": null,
+     "c_type": "lean_object",
+     "flexible_array": false,
+     "line": 235,
+     "name": "m_header"
+    },
+    {
+     "array": null,
+     "bits": null,
+     "c_type": "size_t",
+     "flexible_array": false,
+     "line": 236,
+     "name": "m_size"
+    },
+    {
+     "array": null,
+     "bits": null,
+     "c_type": "size_t",
+     "flexible_array": false,
+     "line": 237,
+     "name": "m_capacity"
+    },
+    {
+     "array": null,
+     "bits": null,
+     "c_type": "size_t",
+     "flexible_array": false,
+     "line": 238,
+     "name": "m_length"
+    },
+    {
+     "array": "[]",
+     "bits": null,
+     "c_type": "char",
+     "flexible_array": true,
+     "line": 239,
+     "name": "m_data"
+    }
+   ],
+   "line_end": 240,
+   "line_start": 234,
+   "name": "lean_string_object"
+  },
+  {
+   "fields": [
+    {
+     "array": null,
+     "bits": null,
+     "c_type": "lean_object",
+     "flexible_array": false,
+     "line": 247,
+     "name": "m_header"
+    },
+    {
+     "array": null,
+     "bits": null,
+     "c_type": "void *",
+     "flexible_array": false,
+     "line": 248,
+     "name": "m_fun"
+    },
+    {
+     "array": null,
+     "bits": null,
+     "c_type": "uint16_t",
+     "flexible_array": false,
+     "line": 249,
+     "name": "m_arity"
+    },
+    {
+     "array": null,
+     "bits": null,
+     "c_type": "uint16_t",
+     "flexible_array": false,
+     "line": 250,
+     "name": "m_num_fixed"
+    },
+    {
+     "array": "[]",
+     "bits": null,
+     "c_type": "lean_object *",
+     "flexible_array": true,
+     "line": 251,
+     "name": "m_objs"
+    }
+   ],
+   "line_end": 252,
+   "line_start": 246,
+   "name": "lean_closure_object"
+  },
+  {
+   "fields": [
+    {
+     "array": null,
+     "bits": null,
+     "c_type": "lean_object",
+     "flexible_array": false,
+     "line": 255,
+     "name": "m_header"
+    },
+    {
+     "array": null,
+     "bits": null,
+     "c_type": "lean_object *",
+     "flexible_array": false,
+     "line": 256,
      "name": "m_value"
     }
    ],
-   "line_end": 222,
-   "line_start": 219,
+   "line_end": 257,
+   "line_start": 254,
    "name": "lean_ref_object"
   },
   {
@@ -14109,7 +14780,7 @@
      "bits": null,
      "c_type": "lean_object",
      "flexible_array": false,
-     "line": 225,
+     "line": 260,
      "name": "m_header"
     },
     {
@@ -14117,7 +14788,7 @@
      "bits": null,
      "c_type": "_Atomic(lean_object *)",
      "flexible_array": false,
-     "line": 226,
+     "line": 261,
      "name": "m_value"
     },
     {
@@ -14125,12 +14796,12 @@
      "bits": null,
      "c_type": "_Atomic(lean_object *)",
      "flexible_array": false,
-     "line": 227,
+     "line": 262,
      "name": "m_closure"
     }
    ],
-   "line_end": 228,
-   "line_start": 224,
+   "line_end": 263,
+   "line_start": 259,
    "name": "lean_thunk_object"
   },
   {
@@ -14140,7 +14811,7 @@
      "bits": null,
      "c_type": "lean_object *",
      "flexible_array": false,
-     "line": 235,
+     "line": 270,
      "name": "m_closure"
     },
     {
@@ -14148,7 +14819,7 @@
      "bits": null,
      "c_type": "struct lean_task *",
      "flexible_array": false,
-     "line": 236,
+     "line": 271,
      "name": "m_head_dep"
     },
     {
@@ -14156,7 +14827,7 @@
      "bits": null,
      "c_type": "struct lean_task *",
      "flexible_array": false,
-     "line": 237,
+     "line": 272,
      "name": "m_next_dep"
     },
     {
@@ -14164,15 +14835,15 @@
      "bits": null,
      "c_type": "unsigned",
      "flexible_array": false,
-     "line": 238,
+     "line": 273,
      "name": "m_prio"
     },
     {
      "array": null,
      "bits": null,
-     "c_type": "uint8_t",
+     "c_type": "_Atomic(uint8_t)",
      "flexible_array": false,
-     "line": 239,
+     "line": 275,
      "name": "m_canceled"
     },
     {
@@ -14180,7 +14851,7 @@
      "bits": null,
      "c_type": "uint8_t",
      "flexible_array": false,
-     "line": 241,
+     "line": 277,
      "name": "m_keep_alive"
     },
     {
@@ -14188,12 +14859,12 @@
      "bits": null,
      "c_type": "uint8_t",
      "flexible_array": false,
-     "line": 242,
+     "line": 278,
      "name": "m_deleted"
     }
    ],
-   "line_end": 243,
-   "line_start": 234,
+   "line_end": 279,
+   "line_start": 269,
    "name": "lean_task_imp"
   },
   {
@@ -14203,7 +14874,7 @@
      "bits": null,
      "c_type": "lean_object",
      "flexible_array": false,
-     "line": 297,
+     "line": 333,
      "name": "m_header"
     },
     {
@@ -14211,20 +14882,20 @@
      "bits": null,
      "c_type": "_Atomic(lean_object *)",
      "flexible_array": false,
-     "line": 298,
+     "line": 334,
      "name": "m_value"
     },
     {
      "array": null,
      "bits": null,
-     "c_type": "lean_task_imp *",
+     "c_type": "_Atomic(lean_task_imp *)",
      "flexible_array": false,
-     "line": 299,
+     "line": 336,
      "name": "m_imp"
     }
    ],
-   "line_end": 300,
-   "line_start": 296,
+   "line_end": 337,
+   "line_start": 332,
    "name": "lean_task_object"
   },
   {
@@ -14234,7 +14905,7 @@
      "bits": null,
      "c_type": "lean_object",
      "flexible_array": false,
-     "line": 303,
+     "line": 340,
      "name": "m_header"
     },
     {
@@ -14242,12 +14913,12 @@
      "bits": null,
      "c_type": "lean_task_object *",
      "flexible_array": false,
-     "line": 304,
+     "line": 341,
      "name": "m_result"
     }
    ],
-   "line_end": 305,
-   "line_start": 302,
+   "line_end": 342,
+   "line_start": 339,
    "name": "lean_promise_object"
   },
   {
@@ -14257,7 +14928,7 @@
      "bits": null,
      "c_type": "lean_external_finalize_proc",
      "flexible_array": false,
-     "line": 311,
+     "line": 348,
      "name": "m_finalize"
     },
     {
@@ -14265,12 +14936,12 @@
      "bits": null,
      "c_type": "lean_external_foreach_proc",
      "flexible_array": false,
-     "line": 312,
+     "line": 349,
      "name": "m_foreach"
     }
    ],
-   "line_end": 313,
-   "line_start": 310,
+   "line_end": 350,
+   "line_start": 347,
    "name": "lean_external_class"
   },
   {
@@ -14280,7 +14951,7 @@
      "bits": null,
      "c_type": "lean_object",
      "flexible_array": false,
-     "line": 319,
+     "line": 356,
      "name": "m_header"
     },
     {
@@ -14288,7 +14959,7 @@
      "bits": null,
      "c_type": "lean_external_class *",
      "flexible_array": false,
-     "line": 320,
+     "line": 357,
      "name": "m_class"
     },
     {
@@ -14296,78 +14967,78 @@
      "bits": null,
      "c_type": "void *",
      "flexible_array": false,
-     "line": 321,
+     "line": 358,
      "name": "m_data"
     }
    ],
-   "line_end": 322,
-   "line_start": 318,
+   "line_end": 359,
+   "line_start": 355,
    "name": "lean_external_object"
   }
  ],
  "tags": [
   {
-   "line": 92,
+   "line": 113,
    "name": "LeanMaxCtorTag",
    "value": 243
   },
   {
-   "line": 93,
+   "line": 114,
    "name": "LeanPromise",
    "value": 244
   },
   {
-   "line": 94,
+   "line": 115,
    "name": "LeanClosure",
    "value": 245
   },
   {
-   "line": 95,
+   "line": 116,
    "name": "LeanArray",
    "value": 246
   },
   {
-   "line": 96,
+   "line": 117,
    "name": "LeanStructArray",
    "value": 247
   },
   {
-   "line": 97,
+   "line": 118,
    "name": "LeanScalarArray",
    "value": 248
   },
   {
-   "line": 98,
+   "line": 119,
    "name": "LeanString",
    "value": 249
   },
   {
-   "line": 99,
+   "line": 120,
    "name": "LeanMPZ",
    "value": 250
   },
   {
-   "line": 100,
+   "line": 121,
    "name": "LeanThunk",
    "value": 251
   },
   {
-   "line": 101,
+   "line": 122,
    "name": "LeanTask",
    "value": 252
   },
   {
-   "line": 102,
+   "line": 123,
    "name": "LeanRef",
    "value": 253
   },
   {
-   "line": 103,
+   "line": 124,
    "name": "LeanExternal",
    "value": 254
   },
   {
-   "line": 104,
+   "line": 125,
    "name": "LeanReserved",
    "value": 255
   }

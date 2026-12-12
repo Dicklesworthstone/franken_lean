@@ -3,8 +3,7 @@
 #![forbid(unsafe_code)]
 use super::{check_with_header, pinned_lib, workspace};
 
-const HEADER: &str =
-    "prelude\nimport Init.Data.Nat.Linear\nimport Init.Data.Int.Linear\nimport Init.Guard\n";
+const HEADER: &str = "prelude\nimport Init.Data.Nat.Internal.Linear\nimport Init.Data.Int.Linear\nimport Init.Guard\n";
 
 const ACCEPTED: &[(&str, &str)] = &[
     (

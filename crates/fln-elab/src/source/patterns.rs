@@ -640,7 +640,9 @@ impl Context {
         let alts = expect_null_args(&alts[0], "alternatives")?;
         // Only an actual scoped tag overrides the ordinary flat constructor
         // lane. Relative constructors retain their existing indexed behavior.
-        self.has_definition_patterns(alts)
+        let discriminants = sequence(&parts[3])?;
+        let column_families = self.pattern_column_families(&discriminants)?;
+        self.has_definition_patterns_with_families(alts, &column_families)
     }
 
     /// The pin's `expandLetEqnsDecl` (`Lean/Elab/Binders.lean:885-889`): the declaration
@@ -1181,10 +1183,13 @@ impl Context {
             finite_patterns |= finite.is_some();
             finite_rows.push(finite);
         }
+        let column_families = self.pattern_column_families(&discriminants)?;
         let mut definition_rows = Vec::with_capacity(expanded_patterns.len());
         for (expanded, finite) in expanded_patterns.iter().zip(&finite_rows) {
-            definition_rows
-                .push(self.expand_definition_pattern_row(finite.as_ref().unwrap_or(expanded))?);
+            definition_rows.push(self.expand_definition_pattern_row(
+                finite.as_ref().unwrap_or(expanded),
+                &column_families,
+            )?);
         }
         let definition_patterns = definition_rows.iter().any(Option::is_some);
         for (((alt, expanded), finite), definition) in alts

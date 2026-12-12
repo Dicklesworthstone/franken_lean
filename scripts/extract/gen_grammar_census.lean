@@ -579,7 +579,9 @@ unsafe def replayOne (path : String) (mod : Name) : IO (Array String) := do
   let input ← IO.FS.readFile path
   let inputCtx := Parser.mkInputContext input path
   let (header, parserState, messages) ← Parser.parseHeader inputCtx
-  let opts : Options := {}
+  -- Match `Lean.Elab.runFrontend` (`Lean/Elab/Frontend.lean:292`), which enables
+  -- `Elab.async` by default; `Init.Data.String.Lemmas.Decode` relies on it under v4.36.0.
+  let opts : Options := Elab.async.set {} true
   let (env, messages) ← processHeader header opts messages inputCtx
     (trustLevel := 1024) (mainModule := mod)
   let s ← IO.processCommands inputCtx parserState (Command.mkState env messages opts)

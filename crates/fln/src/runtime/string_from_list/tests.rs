@@ -36,6 +36,7 @@ fn fixture() -> Option<&'static Fixture> {
             };
             let mut constants = BTreeMap::new();
             let mut actual_externs = BTreeMap::new();
+            let mut actual_implementations = BTreeMap::new();
             let mut prelude = None;
             for module in ["Init/Prelude", "Init/Core", "Init/Data/String/Bootstrap"] {
                 let path = library.join(module).with_extension("olean");
@@ -64,12 +65,17 @@ fn fixture() -> Option<&'static Fixture> {
                     .extension_payloads(OleanWalkBudget::default(), STACK)
                     .unwrap()
                     .into_iter()
-                    .filter(|block| block.name == name(metadata::EXTERN_EXTENSION))
+                    .filter(|block| {
+                        block.name == name(metadata::EXTERN_EXTENSION)
+                            || block.name == name(metadata::IMPLEMENTED_BY_EXTENSION)
+                    })
                     .collect();
-                for row in metadata::decode(&blocks, metadata::DecodeLimits::default())
-                    .unwrap()
-                    .externs
-                {
+                let decoded_ext =
+                    metadata::decode(&blocks, metadata::DecodeLimits::default()).unwrap();
+                for row in decoded_ext.implemented_by {
+                    actual_implementations.insert(row.declaration, row.implementation);
+                }
+                for row in decoded_ext.externs {
                     let entries = row
                         .entries
                         .into_iter()
@@ -100,11 +106,15 @@ fn fixture() -> Option<&'static Fixture> {
                     }
                 }
                 if module == "Init/Prelude" {
-                    prelude = Some(environment(&constants, &actual_externs));
+                    prelude = Some(environment(
+                        &constants,
+                        &actual_externs,
+                        &actual_implementations,
+                    ));
                 }
             }
             Some(Fixture {
-                environment: environment(&constants, &actual_externs),
+                environment: environment(&constants, &actual_externs, &actual_implementations),
                 prelude: prelude.unwrap(),
                 externs: actual_externs,
             })
@@ -115,6 +125,7 @@ fn fixture() -> Option<&'static Fixture> {
 fn environment(
     constants: &BTreeMap<Name, ConstantInfo>,
     declarations: &BTreeMap<Name, Vec<ExternEntry>>,
+    implementations: &BTreeMap<Name, Name>,
 ) -> Environment {
     let mut result = Environment::new();
     for info in constants.values() {
@@ -122,6 +133,11 @@ fn environment(
     }
     for (label, entries) in declarations {
         result = externs::register(&result, label, entries.clone()).unwrap();
+    }
+    for (label, target) in implementations {
+        if result.contains(label) && result.contains(target) {
+            result = fln_elab::implemented_by::register(&result, label, target).unwrap();
+        }
     }
     result
 }
@@ -261,7 +277,7 @@ fn inventory(environment: &Environment, root: Root) -> BTreeSet<Name> {
 fn string_from_list_inventory_binds_the_complete_actual_prelude_closure() {
     with_fixture(|fixture| {
         let expected = inventory(&fixture.prelude, Root::OfList);
-        assert_eq!(expected.len(), 320);
+        assert_eq!(expected.len(), 322);
         assert_eq!(
             expected,
             actual_dependencies(&fixture.prelude, Root::OfList)
@@ -274,7 +290,7 @@ fn string_from_list_inventory_binds_the_complete_actual_prelude_closure() {
         // Measured with the pin: the same 320 rows, except that the root and
         // its proof are `String.mk` and `String.mk._proof_1`.
         let alias = inventory(&fixture.environment, Root::Mk);
-        assert_eq!(alias.len(), 320);
+        assert_eq!(alias.len(), 322);
         assert_eq!(
             alias
                 .symmetric_difference(&expected)

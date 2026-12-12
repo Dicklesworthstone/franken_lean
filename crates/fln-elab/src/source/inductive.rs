@@ -37,9 +37,9 @@ fn is_class_inductive(syntax: &Syntax) -> bool {
             if kind == &parser_kind(&["Command","classInductive"])))
 }
 
-/// The pinned class-inductive grammar has no computed-fields slot: its
-/// deriving suffix follows the constructors directly. Keep its actual parser
-/// shape when sharing the ordinary inductive elaborator and attribute readers.
+/// The pinned class-inductive grammar has no computed-fields or `monotonicity_by`
+/// slot: its deriving suffix follows the constructors directly. Keep its actual
+/// parser shape when sharing the ordinary inductive elaborator and attribute readers.
 pub(super) fn command_parts(syntax: &Syntax) -> Result<(bool, &[Syntax]), NatDefinitionElabError> {
     let is_class = syntax.kind() == Some(&parser_kind(&["Command", "classInductive"]));
     let parts = expect_node(
@@ -52,9 +52,12 @@ pub(super) fn command_parts(syntax: &Syntax) -> Result<(bool, &[Syntax]), NatDef
                 "inductive"
             },
         ]),
-        if is_class { 6 } else { 7 },
+        if is_class { 6 } else { 8 },
         "inductive command",
     )?;
+    if !is_class {
+        expect_empty_null(&parts[7], "inductive without monotonicity_by")?;
+    }
     Ok((is_class, parts))
 }
 
@@ -668,8 +671,9 @@ fn header<'a>(
     if !is_class {
         expect_empty_null(&parts[5], "unsupported computed inductive fields")?;
     }
+    let deriving_index = if is_class { 5 } else { 6 };
     let deriving = expect_node(
-        &parts[parts.len() - 1],
+        &parts[deriving_index],
         &parser_kind(&["Command", "optDeriving"]),
         1,
         "inductive deriving",

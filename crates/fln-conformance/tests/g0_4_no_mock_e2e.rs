@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const COMMITTED_SEMANTIC_EVIDENCE: &str =
-    include_str!("../evidence/g04_syntax_hygiene/semantic_v4.32.0.ndjson");
+    include_str!("../evidence/g04_syntax_hygiene/semantic_v4.36.0.ndjson");
 
 fn proc_peak_rss_bytes(pid: u32) -> Option<u64> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;

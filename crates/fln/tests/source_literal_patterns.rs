@@ -209,7 +209,7 @@ fn finite_literals_use_the_actual_imported_bounds_and_instances() {
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|home| {
-                PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+                PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
             })
         })
         .filter(|path| path.join("Init/Data/Fin/Basic.olean").is_file());

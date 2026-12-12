@@ -30,8 +30,8 @@ use crate::{
     Outcome, ReproducibilityProfile,
 };
 
-/// The numeric epoch used by the pinned v4.32.0 toolchain's public artifacts.
-pub const PINNED_EPOCH: EpochId = EpochId::new(4_032_000);
+/// The numeric epoch used by the pinned v4.36.0 toolchain's public artifacts.
+pub const PINNED_EPOCH: EpochId = EpochId::new(4_036_000);
 
 /// Full-recomputation capsule receipt; changing its encoding requires a new version.
 pub const SCHEMA_OLEAN_CAPSULE: SchemaId = SchemaId {

@@ -35,9 +35,9 @@ fn replay(artifact: &Path) {
     assert!(String::from_utf8_lossy(&output.stdout).contains("\"returnValue\":42"));
     assert_eq!(before, std::fs::read(artifact).unwrap());
 }
-/// The pinned `lean` v4.32.0's stdout on `examples/native_proof_erasure.lean` (2026-10-22), with
+/// The pinned `lean` v4.36.0's stdout on `examples/native_proof_erasure.lean`, with
 /// `{path}` for the file as the command line names it.
-const PROOF_ERASURE_LEAN: &str = "{path}:5:0: warning: Definition `evidence` is a proposition; use `theorem` instead of `def`\n\nNote: This linter can be disabled with `set_option linter.defProp false`\n{path}:9:10: warning: Variable name `h` is not explicitly referenced.\n\nThe binding can be removed (if unused) or named `_` (if used implicitly).\n\nNote: This linter can be disabled with `set_option linter.unusedVariables false`\n42\n";
+const PROOF_ERASURE_LEAN: &str = "{path}:5:0: warning: Definition `evidence` is a proposition; use `theorem` instead of `def`\n\nNote: This linter can be disabled with `set_option linter.defProp false`\n{path}:9:10: warning: Variable name `h` is not explicitly referenced.\n\nHint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:\n  [apply] _h\n\nNote: This linter can be disabled with `set_option linter.unusedVariables false`\n42\n";
 
 /// Run both personalities on `source`, replay the artifact, and compare the `lean` door's stdout
 /// with the pin's, `expected` (`{path}` stands for the file).

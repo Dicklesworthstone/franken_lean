@@ -230,9 +230,12 @@ fn for_loop<'a>(
     let Syntax::Node { args, .. } = syntax else {
         return Err(unsupported_binder());
     };
-    let [keyword, declarations, do_, body] = args.as_slice() else {
+    let [keyword, declarations, invariant, decreasing, do_, body] = args.as_slice() else {
         return Err(unsupported_binder());
     };
+    if !null_args(invariant)?.is_empty() || !null_args(decreasing)?.is_empty() {
+        return Err(unsupported_binder());
+    }
     let [declaration] = null_args(declarations)? else {
         // Multiple collections use streams, not independent nested loops.
         return Err(unsupported_binder());
@@ -275,6 +278,8 @@ fn for_loop<'a>(
     tasks.push(build(syntax)?);
     tasks.push(Task::DoSequence(body, true));
     tasks.push(Task::Copy(do_));
+    tasks.push(Task::Copy(decreasing));
+    tasks.push(Task::Copy(invariant));
     tasks.push(Task::Bind(names));
     tasks.push(build(declarations)?);
     tasks.push(build(declaration)?);

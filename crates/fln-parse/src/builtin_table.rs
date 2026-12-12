@@ -41,6 +41,7 @@ const KNOWN_NON_PARSER_LP_CONSTS: &[&str] = &[
     "Lean.Parser.CacheableParserContext.suppressInsideQuot",
     "Lean.Parser.CacheableParserContext.savedPos?",
     "Lean.Parser.CacheableParserContext.forbiddenTk?",
+    "Lean.Parser.CacheableParserContext.forbiddenTks",
     "Lean.Parser.Token",
     "Lean.Parser.TrailingParser",
     "Lean.Parser.Term.isIdent",
@@ -1180,28 +1181,28 @@ mod tests {
     #[test]
     fn reference_builtin_parser_table_validates_and_matches_pinned_floor() {
         let table = reference_builtin_parser_table();
-        assert_eq!(table.header.lean_version, "4.32.0");
+        assert_eq!(table.header.lean_version, "4.36.0");
         assert_eq!(
             table.header.githash,
-            "8c9756b28d64dab099da31a4c09229a9e6a2ef35"
+            "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"
         );
-        assert_eq!(table.header.total_parsers, 497);
-        assert_eq!(table.header.generatable_parsers, 480);
+        assert_eq!(table.header.total_parsers, 513);
+        assert_eq!(table.header.generatable_parsers, 496);
         assert_eq!(table.header.primitive_parsers, 17);
-        assert_eq!(table.header.generatable_helpers, 61);
-        assert_eq!(table.header.primitive_total, 64);
-        assert_eq!(table.runtime_primitive_count(), 60);
-        assert_eq!(table.primitives.len(), 64);
-        assert_eq!(table.generatables.len(), 541);
+        assert_eq!(table.header.generatable_helpers, 62);
+        assert_eq!(table.header.primitive_total, 68);
+        assert_eq!(table.runtime_primitive_count(), 64);
+        assert_eq!(table.primitives.len(), 68);
+        assert_eq!(table.generatables.len(), 558);
 
-        // Verify all 10 builtin categories and 239 registrations are indexed.
+        // Verify all 10 builtin categories and 246 registrations are indexed.
         assert_eq!(table.categories.len(), 10);
         let total_regs: usize = table
             .categories
             .values()
             .map(|c| c.leading.len() + c.trailing.len())
             .sum();
-        assert_eq!(total_regs, 239);
+        assert_eq!(total_regs, 246);
 
         // Spot-check Lean.Parser.Term.app AST structure.
         let app_entry = table

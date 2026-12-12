@@ -125,7 +125,7 @@ warning: This simp argument is unused:
   False
 
 Hint: Omit it from the simp argument list.
-  simp \u{0335}[\u{0335}F\u{0335}a\u{0335}l\u{0335}s\u{0335}e\u{0335}]\u{0335}
+  [apply] simp
 
 Note: This linter can be disabled with `set_option linter.unusedSimpArgs false`
 -/

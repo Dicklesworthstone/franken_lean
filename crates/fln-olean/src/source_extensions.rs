@@ -232,6 +232,7 @@ pub enum ReducibilityStatus {
     Semireducible,
     Irreducible,
     ImplicitReducible,
+    InstanceReducible,
 }
 
 /// One `reducibilityCore` entry: a module's own declaration and its status.
@@ -718,6 +719,7 @@ impl Reader {
             format::REDUCIBILITY_SEMIREDUCIBLE => ReducibilityStatus::Semireducible,
             format::REDUCIBILITY_IRREDUCIBLE => ReducibilityStatus::Irreducible,
             format::REDUCIBILITY_IMPLICIT_REDUCIBLE => ReducibilityStatus::ImplicitReducible,
+            format::REDUCIBILITY_INSTANCE_REDUCIBLE => ReducibilityStatus::InstanceReducible,
             _ => return Err(shape("unknown reducibility status")),
         };
         Ok(ReducibilityEntry {

@@ -13,18 +13,11 @@ use std::sync::OnceLock;
 
 const STACK: usize = 128 * 1024 * 1024;
 const BYTES: usize = 256 * 1024 * 1024;
-const MODULES: [&str; 11] = [
-    "Init/Prelude",
-    "Init/Data/Cast",
-    "Init/Core",
-    "Init/Data/Int/Basic",
-    "Init/Data/Nat/Bitwise/Basic",
-    "Init/Data/UInt/BasicAux",
-    "Init/Data/String/Bootstrap",
-    "Init/Data/Float",
-    "Init/Data/Float32",
-    "Init/Data/Nat/Log2",
-    "Init/Data/OfScientific",
+const ROOT_MODULES: [&str; 4] = [
+    "Init.Data.Float",
+    "Init.Data.OfScientific",
+    "Init.Data.Nat.Log2",
+    "Init.Data.String.Bootstrap",
 ];
 
 struct Fixture {
@@ -179,7 +172,7 @@ fn fixture() -> Option<&'static Fixture> {
                 .or_else(|| {
                     std::env::var_os("HOME").map(|home| {
                         PathBuf::from(home)
-                            .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+                            .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
                     })
                 })
                 .filter(|library| library.is_dir());
@@ -197,13 +190,37 @@ fn fixture() -> Option<&'static Fixture> {
             let mut classes = Vec::new();
             let mut instances = Vec::new();
             let mut defaults = Vec::new();
-            for module in MODULES {
-                let path = library.join(module).with_extension("olean");
+            let mut pending: Vec<(Name, bool)> = ROOT_MODULES
+                .iter()
+                .rev()
+                .map(|module| (name(module), false))
+                .collect();
+            let mut seen = BTreeSet::new();
+            let mut ordered = Vec::new();
+            let mut artifacts = BTreeMap::new();
+            while let Some((module, finished)) = pending.pop() {
+                if finished {
+                    ordered.push(module);
+                    continue;
+                }
+                if !seen.insert(module.clone()) {
+                    continue;
+                }
+                let rel = module.to_display_string().replace('.', "/");
+                let path = library.join(&rel).with_extension("olean");
                 let parts = [
                     std::fs::read(&path).unwrap(),
                     std::fs::read(path.with_extension("olean.server")).unwrap(),
                     std::fs::read(path.with_extension("olean.private")).unwrap(),
                 ];
+                let imports =
+                    crate::olean_module_imports(&parts[0], OleanDecodeLimits::new(BYTES)).unwrap();
+                artifacts.insert(module.clone(), parts);
+                pending.push((module, true));
+                pending.extend(imports.into_iter().rev().map(|imp| (imp, false)));
+            }
+            for module in ordered {
+                let parts = &artifacts[&module];
                 let decoded = decode_olean_module_artifacts(
                     &parts[0],
                     &parts[1],
@@ -289,7 +306,16 @@ fn fixture() -> Option<&'static Fixture> {
                     .into_iter()
                     .map(name),
             );
-            let needed = dependencies(&constants, roots);
+            let mut needed = dependencies(&constants, roots);
+            let mut impl_targets = Vec::new();
+            for (label, target) in &implementation_rows {
+                if needed.contains(label) && constants.contains_key(target) {
+                    impl_targets.push(target.clone());
+                }
+            }
+            if !impl_targets.is_empty() {
+                needed.extend(dependencies(&constants, impl_targets));
+            }
             let mut environment = Environment::new();
             for (label, info) in constants {
                 if needed.contains(&label) {
@@ -304,7 +330,7 @@ fn fixture() -> Option<&'static Fixture> {
                 }
             }
             for (label, target) in implementation_rows {
-                if environment.contains(&label) {
+                if environment.contains(&label) && environment.contains(&target) {
                     environment =
                         fln_elab::implemented_by::register(&environment, &label, &target).unwrap();
                 }
@@ -686,7 +712,7 @@ fn actual_float_model_refuses_missing_dependencies_foreign_externs_and_exhaustio
         for label in [
             "Float.ofScientific",
             "Float32.ofScientific",
-            "Float.mk",
+            "Float.ofModel",
             "UInt64.ofBitVec",
             "Fin.mk",
             "Int.rec",
@@ -781,14 +807,22 @@ fn lambda_body(type_: &Expr, result: Expr) -> Expr {
 fn well_typed_changed_float_bodies_and_executable_replacements_are_not_the_pin() {
     with_fixture(|fixture| {
         let target = name("Float.add");
-        let Some(ConstantInfo::Opaque(original)) = fixture.environment.find(&target) else {
-            panic!("actual Float.add opaque");
+        let (original_base, changed_decl) = match fixture.environment.find(&target) {
+            Some(ConstantInfo::Opaque(original)) => {
+                let mut changed = original.clone();
+                changed.value = lambda_body(&original.base.type_, Expr::bvar(1).unwrap());
+                (original.base.clone(), Declaration::Opaque(changed))
+            }
+            Some(ConstantInfo::Defn(original)) => {
+                let mut changed = original.clone();
+                changed.value = lambda_body(&original.base.type_, Expr::bvar(1).unwrap());
+                (original.base.clone(), Declaration::Defn(changed))
+            }
+            _ => panic!("actual Float.add definition"),
         };
-        let mut changed = original.clone();
-        changed.value = lambda_body(&original.base.type_, Expr::bvar(1).unwrap());
         let admitted = Engine::from_environment(rebuild(fixture, Some(&target), None))
             .admit_declaration(
-                Declaration::Opaque(changed),
+                changed_decl,
                 &KVMap::new(),
                 EngineAdmissionLimits::for_stack_bytes(STACK),
             )
@@ -811,11 +845,6 @@ fn well_typed_changed_float_bodies_and_executable_replacements_are_not_the_pin()
         ));
 
         let scientific = name("Float.ofScientific");
-        let Some(ConstantInfo::Opaque(original_scientific)) = fixture.environment.find(&scientific)
-        else {
-            panic!("actual scientific opaque body");
-        };
-        let mut changed_scientific = original_scientific.clone();
         let zero = Expr::app(
             Expr::const_(name("Float.ofBits"), Vec::new()),
             Expr::app(
@@ -825,11 +854,23 @@ fn well_typed_changed_float_bodies_and_executable_replacements_are_not_the_pin()
                 )),
             ),
         );
-        changed_scientific.value = lambda_body(&original_scientific.base.type_, zero);
+        let changed_scientific_decl = match fixture.environment.find(&scientific) {
+            Some(ConstantInfo::Opaque(original_scientific)) => {
+                let mut changed_scientific = original_scientific.clone();
+                changed_scientific.value = lambda_body(&original_scientific.base.type_, zero);
+                Declaration::Opaque(changed_scientific)
+            }
+            Some(ConstantInfo::Defn(original_scientific)) => {
+                let mut changed_scientific = original_scientific.clone();
+                changed_scientific.value = lambda_body(&original_scientific.base.type_, zero);
+                Declaration::Defn(changed_scientific)
+            }
+            _ => panic!("actual scientific body"),
+        };
         let admitted_scientific =
             Engine::from_environment(rebuild(fixture, Some(&scientific), None))
                 .admit_declaration(
-                    Declaration::Opaque(changed_scientific),
+                    changed_scientific_decl,
                     &KVMap::new(),
                     EngineAdmissionLimits::for_stack_bytes(STACK),
                 )
@@ -846,11 +887,11 @@ fn well_typed_changed_float_bodies_and_executable_replacements_are_not_the_pin()
         ));
 
         let alternate = name("alternateFloatAdd");
-        let mut base = original.base.clone();
+        let mut base = original_base.clone();
         base.name = alternate.clone();
         let definition = fln_env::constants::DefinitionVal {
             base,
-            value: lambda_body(&original.base.type_, Expr::bvar(1).unwrap()),
+            value: lambda_body(&original_base.type_, Expr::bvar(1).unwrap()),
             hints: fln_env::constants::ReducibilityHints::Regular(0),
             safety: fln_env::constants::DefinitionSafety::Safe,
             all: vec![alternate.clone()],

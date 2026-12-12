@@ -1,8 +1,8 @@
 //! Marrow's region-envelope contract partition — **@generated** by
 //! `scripts/extract/gen_olean_contract.py`. DO NOT EDIT.
 //!
-//! Extracted from the pinned Reference (leanprover/lean4 v4.32.0,
-//! commit 8c9756b28d64dab099da31a4c09229a9e6a2ef35). Envelope subset only (magic, header
+//! Extracted from the pinned Reference (leanprover/lean4 v4.36.0,
+//! commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9). Envelope subset only (magic, header
 //! fields, accepted versions, region alignment); the full format
 //! contract is single-sourced in `fln-olean::format`. Rendered
 //! `pub(crate)` for the region engine; same inventory, same digest,
@@ -12,15 +12,15 @@
 #![allow(dead_code)]
 
 /// SHA-256 of `contracts/olean_inventory.json` this partition was rendered from.
-pub(crate) const INVENTORY_DIGEST: &str = "14c1203506c4838059ddda6ba90d62742a4c1e91d0bfe44ed8df193d42c7c2f6";
-pub(crate) const PIN_TAG: &str = "v4.32.0";
-pub(crate) const PIN_COMMIT: &str = "8c9756b28d64dab099da31a4c09229a9e6a2ef35";
+pub(crate) const INVENTORY_DIGEST: &str = "22c3be8bb34f9620f42431869b290a4f492c8e0c4ace0eef7e1bc69d24a2ad00";
+pub(crate) const PIN_TAG: &str = "v4.36.0";
+pub(crate) const PIN_COMMIT: &str = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
 
 /// `.olean` magic bytes — vendor/lean4-src/src/library/module.cpp:107
 pub(crate) const OLEAN_MAGIC: [u8; 5] = *b"olean";
 /// Fixed header size in bytes on LP64 (verified against the pin's static_assert).
 pub(crate) const OLEAN_HEADER_SIZE: usize = 88;
-/// Format versions the pinned loader accepts — vendor/lean4-src/src/library/module.cpp:492
+/// Format versions the pinned loader accepts — vendor/lean4-src/src/library/module.cpp:490
 pub(crate) const OLEAN_ACCEPTED_VERSIONS: &[u8] = &[2, 3];
 /// Region payload/base alignment — vendor/lean4-src/src/library/module.cpp:273
 pub(crate) const REGION_ALIGN: usize = 65536;

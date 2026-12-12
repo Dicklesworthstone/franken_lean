@@ -785,7 +785,7 @@ fn the_corpus_demand_on_the_toolchain_under_both_readings() {
         .ok()
         .or_else(|| {
             let home = std::env::var("HOME").ok()?;
-            Some(PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean"))
+            Some(PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean"))
         });
     let Some(toolchain) = toolchain.filter(|path| path.is_dir()) else {
         println!("SKIP: no pinned toolchain (set FLN_REFERENCE_LIB)");

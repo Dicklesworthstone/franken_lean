@@ -61,7 +61,7 @@ fn semantic_record(disposition: SemanticDisposition) -> SemanticRecord {
         sequence: 0,
         domain: "option".to_string(),
         row: "Lean.Parser.maxRecDepth".to_string(),
-        epoch: "v4.32.0@8c9756b28d64dab099da31a4c09229a9e6a2ef35".to_string(),
+        epoch: "v4.36.0@611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9".to_string(),
         platform: "linux-x86_64".to_string(),
         client: "lean".to_string(),
         profile: "faithful,sound".to_string(),
@@ -109,7 +109,7 @@ fn public_surface_schema_join() {
     let contract =
         PublicSurfaceContract::load_embedded().expect("the canonical joined contract is valid");
     assert_eq!(contract.domains.len(), 3);
-    assert_eq!(contract.surfaces.len(), 1_010);
+    assert_eq!(contract.surfaces.len(), 1_069);
     assert_eq!(contract.fixtures.len(), 43);
     assert_eq!(
         contract
@@ -117,7 +117,7 @@ fn public_surface_schema_join() {
             .iter()
             .map(|domain| (domain.name.as_str(), domain.row_count))
             .collect::<Vec<_>>(),
-        [("cli-lake", 291), ("lsp", 59), ("option", 660)]
+        [("cli-lake", 321), ("lsp", 59), ("option", 689)]
     );
     assert_eq!(
         contract
@@ -158,7 +158,7 @@ fn public_surface_schema_join() {
         contract
             .surfaces
             .iter()
-            .all(|row| row.epoch == "v4.32.0@8c9756b28d64dab099da31a4c09229a9e6a2ef35")
+            .all(|row| row.epoch == "v4.36.0@611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9")
     );
 
     let one = reduce_productively(&contract, 1).expect("one-worker reduction");
@@ -207,8 +207,8 @@ fn generated_consumer_compile() {
 
     let changed_source = reseal(&replace_once(
         CONTRACT_TEXT,
-        "source=vendor/lean4-src/src/lake/Lake/CLI/Main.lean:1260",
-        "source=vendor/lean4-src/src/lake/Lake/CLI/Main.lean:1261",
+        "source=vendor/lean4-src/src/lake/Lake/CLI/Main.lean:1407",
+        "source=vendor/lean4-src/src/lake/Lake/CLI/Main.lean:1408",
     ));
     PublicSurfaceContract::parse(&changed_source)
         .expect("the independently resealed text remains structurally valid")
@@ -359,8 +359,8 @@ fn atomic_contract_publication() {
 #[test]
 fn cross_domain_epoch_platform_model() {
     let mixed_epoch = reseal(&CONTRACT_TEXT.replacen(
-        "epoch=v4.32.0%408c9756b28d64dab099da31a4c09229a9e6a2ef35",
-        "epoch=v4.31.0%408c9756b28d64dab099da31a4c09229a9e6a2ef35",
+        "epoch=v4.36.0%40611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+        "epoch=v4.31.0%40611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
         1,
     ));
     PublicSurfaceContract::parse(&mixed_epoch)
@@ -375,8 +375,8 @@ fn cross_domain_epoch_platform_model() {
         .expect_err("an unreviewed domain platform cannot enter the join");
 
     let moved_reference = CONTRACT_TEXT
-        .replace("tag=v4.32.0 commit=", "tag=v4.32.1 commit=")
-        .replace("epoch=v4.32.0%40", "epoch=v4.32.1%40");
+        .replace("tag=v4.36.0 commit=", "tag=v4.36.1 commit=")
+        .replace("epoch=v4.36.0%40", "epoch=v4.36.1%40");
     PublicSurfaceContract::parse(&reseal(&moved_reference))
         .expect("a coherently shaped but different epoch remains parseable")
         .validate_domain_inputs()

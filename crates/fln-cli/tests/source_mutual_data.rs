@@ -132,9 +132,9 @@ fn imported_function_children_preserve_closures_and_failed_runs_preserve_artifac
     assert_eq!(original, std::fs::read(&recovered).unwrap());
 }
 
-/// The pinned `lean` v4.32.0's stdout on `examples/native_mutual_data.lean` (2026-10-22), with
+/// The pinned `lean` v4.36.0's stdout on `examples/native_mutual_data.lean`, with
 /// `{path}` for the file as the command line names it: both patterns leave a field unused.
-const MUTUAL_DATA_LEAN: &str = "{path}:11:12: warning: Variable name `children` is not explicitly referenced.\n\nThe binding can be removed (if unused) or named `_` (if used implicitly).\n\nNote: This linter can be disabled with `set_option linter.unusedVariables false`\n{path}:16:12: warning: Variable name `rest` is not explicitly referenced.\n\nThe binding can be removed (if unused) or named `_` (if used implicitly).\n\nNote: This linter can be disabled with `set_option linter.unusedVariables false`\n42\n";
+const MUTUAL_DATA_LEAN: &str = "{path}:11:12: warning: Variable name `children` is not explicitly referenced.\n\nHint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:\n  [apply] _children\n\nNote: This linter can be disabled with `set_option linter.unusedVariables false`\n{path}:16:12: warning: Variable name `rest` is not explicitly referenced.\n\nHint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:\n  [apply] _rest\n\nNote: This linter can be disabled with `set_option linter.unusedVariables false`\n42\n";
 
 /// Run both personalities on `source`, replay the artifact, and compare the `lean` door's stdout
 /// with the pin's, `expected` (`{path}` stands for the file).

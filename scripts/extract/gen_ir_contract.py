@@ -46,7 +46,6 @@ FILES = [BASIC, EXTERN, COMPILER_M, LCNF_BASIC, LCNF_PHASE_EXT, LCNF_TO_IMPURE_T
 TRANSPARENT = {
     "VarId": (BASIC, "idx", "Index"),
     "JoinPointId": (BASIC, "idx", "Index"),
-    "DeclInfo": (BASIC, "sorryDep?", "Option Name"),
     "ExternAttrData": (EXTERN, "entries", "List ExternEntry"),
     "FVarId": (LEAN_EXPR, "name", "Name"),
 }
@@ -74,11 +73,12 @@ INDUCTIVES = [
     (BASIC, "Decl", "DECL", ["fdecl", "extern"]),
     (EXTERN, "ExternEntry", "EXTERN_ENTRY", ["adhoc", "inline", "standard", "opaque"]),
     (LCNF_TO_IMPURE_TYPE, "CtorFieldInfo", "LCNF_CTOR_FIELD",
-     ["erased", "object", "usize", "scalar", "void"]),
+     ["erased", "object", "usize", "scalar", "void", "spilled"]),
 ]
 STRUCTURES = [
     (BASIC, "CtorInfo", "CTOR_INFO"),
     (BASIC, "Param", "PARAM"),
+    (BASIC, "DeclInfo", "DECL_INFO"),
     # Purity is a type parameter, not a stored field. Requiring this exact
     # header also refuses a drift to a relevant field or a different index.
     (LCNF_BASIC, "Param (pu : Purity)", "LCNF_PARAM"),

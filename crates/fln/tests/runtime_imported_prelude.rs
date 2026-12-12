@@ -17,7 +17,7 @@ fn admitted_prelude_arithmetic_and_recursive_consumers_run_without_a_seed() {
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|home| {
-                PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+                PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
             })
         })
         .filter(|path| path.is_dir());

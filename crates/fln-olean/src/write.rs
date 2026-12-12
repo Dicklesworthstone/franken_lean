@@ -391,8 +391,8 @@ impl Encoder {
 
     fn ctor(&mut self, tag: u8, children: Vec<Obj>, scalars: &[u8]) -> WResult<Obj> {
         if tag > fln_rt::abi::TAG_MAX_CTOR_TAG
-            || children.len() >= fln_rt::abi::MAX_CTOR_FIELDS
-            || scalars.len() >= fln_rt::abi::MAX_CTOR_SCALARS_SIZE
+            || children.len() > fln_rt::abi::MAX_CTOR_NUM_OBJS
+            || scalars.len() > fln_rt::abi::MAX_CTOR_SCALARS_SIZE
         {
             return Err(WriteError::Contract {
                 what: "constructor exceeds the generated ABI shape",

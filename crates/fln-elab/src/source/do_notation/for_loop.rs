@@ -112,10 +112,12 @@ impl Context {
         &mut self,
         syntax: Syntax,
     ) -> Result<(LoopHeader, Syntax), NatDefinitionElabError> {
-        let mut parts = node(syntax, "doFor", 4)?;
+        let mut parts = node(syntax, "doFor", 6)?;
         let sequence = parts.pop().expect("validated loop sequence");
         expect_atom(&parts[0], "for", "loop keyword")?;
-        expect_atom(&parts[2], "do", "loop body keyword")?;
+        expect_empty_null(&parts[2], "unsupported loop invariant")?;
+        expect_empty_null(&parts[3], "unsupported loop decreasing")?;
+        expect_atom(&parts[4], "do", "loop body keyword")?;
         let mut declarations = children(parts.remove(1))?;
         if declarations.len() != 1 {
             return Err(invalid());
@@ -300,6 +302,8 @@ mod tests {
                     "doForDecl",
                     vec![null(vec![]), named("x"), atom("in"), named("collection")],
                 )]),
+                null(vec![]),
+                null(vec![]),
                 atom("do"),
                 body,
             ],

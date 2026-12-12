@@ -136,7 +136,7 @@ fn cli_surface_inventory() {
         inventory
             .surface("executable:lean")
             .and_then(|surface| surface.attribute("sha256")),
-        Some("e8baaa71855a616dc351028f3ad2200051b0671f423a1696a100e809302d5550")
+        Some("db7f559d05795e7af52e42bc966c90240a39dcb9712161c54c97afa546e20c00")
     );
 
     // M1: an omitted source fact cannot be hidden by resealing the raw artifact.

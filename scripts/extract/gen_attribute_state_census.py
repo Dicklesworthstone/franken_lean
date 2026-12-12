@@ -578,9 +578,6 @@ def extract_epoch() -> str:
             return line.split(None, 1)[1].strip()
         if line.startswith("lean4 "):
             return line.split(None, 1)[1].strip()
-    for line in (ROOT / "SUITE.lock").read_text(encoding="utf-8").splitlines():
-        if "v4.32.0" in line:
-            return "leanprover/lean4:v4.32.0"
     raise SystemExit("SUITE.lock carries no reference epoch row")
 
 
@@ -935,8 +932,11 @@ def parse_helper_call(pattern, family, module, line, tail, epoch, rows):
             claim_class="invariant",
             evidence_grade="L2-generated-from-pinned-source",
         )
-    # positional families: `helper `name "descr" ...`
-    name_match = re.match(r"\s*`([A-Za-z_][A-Za-z0-9_.'«»-]*)", tail)
+    # positional families: `helper (opt := val)* `name "descr" ...`
+    name_match = re.match(
+        r"\s*(?:\([A-Za-z_][A-Za-z0-9_?]*\s*:=\s*[^()]*\)\s*)*`([A-Za-z_][A-Za-z0-9_.'«»-]*)",
+        tail,
+    )
     if not name_match:
         return None
     name = name_match.group(1)

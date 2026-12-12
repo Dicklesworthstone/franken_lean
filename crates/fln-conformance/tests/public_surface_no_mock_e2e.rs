@@ -298,7 +298,7 @@ fn run_option_dump(
         .lines()
         .last()
         .ok_or_else(|| "pinned option registry dump is empty".to_string())?;
-    if actual != "TOTAL\t661" {
+    if actual != "TOTAL\t690" {
         return Err(format!("pinned option registry total drifted: {actual:?}"));
     }
     let domain = contract
@@ -310,8 +310,8 @@ fn run_option_dump(
             key: "dump".to_string(),
             input_root: domain.input_root.clone(),
             output_root: fnv(&output.stdout),
-            expected: "TOTAL=661".to_string(),
-            actual: "TOTAL=661".to_string(),
+            expected: "TOTAL=690".to_string(),
+            actual: "TOTAL=690".to_string(),
             client: "lean".to_string(),
             authority: "pinned-reference-binary".to_string(),
         },

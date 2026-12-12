@@ -965,6 +965,23 @@ impl Reader {
         }
     }
 
+    fn decl_info(&mut self, obj: &Obj) -> R<Option<Name>> {
+        self.node()?;
+        // Lean v4.36.0+: `DeclInfo` is a 3-pointer structure `{ sorryDep?, maxJp, maxVar }`.
+        if !obj.is_scalar()
+            && tag_of(obj)? == 0
+            && obj.header().other as usize == format::DECL_INFO_POINTERS
+        {
+            fields(obj, format::DECL_INFO_POINTERS)?;
+            let sorry_dep = self.option_name(&field(obj, format::DECL_INFO_SORRY_DEP_OPTION)?)?;
+            let _max_jp = nat(&field(obj, format::DECL_INFO_MAX_JP)?)?;
+            let _max_var = nat(&field(obj, format::DECL_INFO_MAX_VAR)?)?;
+            return Ok(sorry_dep);
+        }
+        // Legacy v4.32.0: `DeclInfo` was a 1-field transparent structure (`Option Name`).
+        self.option_name(obj)
+    }
+
     fn decl(&mut self, obj: &Obj) -> R<IrDecl> {
         self.node()?;
         if obj.is_scalar() {
@@ -978,8 +995,7 @@ impl Reader {
                     params: self.params(&field(obj, format::DECL_FDECL_XS)?)?,
                     result: self.ty(&field(obj, format::DECL_FDECL_TYPE)?, 0)?,
                     body: self.body(field(obj, format::DECL_FDECL_BODY)?, 0)?,
-                    // `DeclInfo` has one field, so the pin stores that field itself.
-                    sorry_dep: self.option_name(&field(obj, format::DECL_FDECL_INFO)?)?,
+                    sorry_dep: self.decl_info(&field(obj, format::DECL_FDECL_INFO)?)?,
                 })
             }
             format::DECL_EXTERN => {

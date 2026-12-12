@@ -128,7 +128,7 @@ fn fresh_native_and_pinned_consumers_do_not_evaluate_discarded_arguments() {
         .or_else(|| {
             std::env::var_os("HOME").map(|home| {
                 std::path::PathBuf::from(home)
-                    .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+                    .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
             })
         })
         .filter(|path| path.is_dir());

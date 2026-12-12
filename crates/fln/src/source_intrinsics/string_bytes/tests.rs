@@ -129,7 +129,7 @@ fn fixture() -> Option<&'static Fixture> {
                 .or_else(|| {
                     std::env::var_os("HOME").map(|home| {
                         PathBuf::from(home)
-                            .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+                            .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
                     })
                 })
                 .filter(|library| library.is_dir());
@@ -143,6 +143,7 @@ fn fixture() -> Option<&'static Fixture> {
             };
             let mut constants = BTreeMap::new();
             let mut actual_externs = BTreeMap::new();
+            let mut actual_implementations = BTreeMap::new();
             for module in MODULES {
                 let path = library.join(module).with_extension("olean");
                 let parts = [
@@ -171,6 +172,9 @@ fn fixture() -> Option<&'static Fixture> {
                     .unwrap();
                 let extensions =
                     metadata::decode(&blocks, metadata::DecodeLimits::default()).unwrap();
+                for row in extensions.implemented_by {
+                    actual_implementations.insert(row.declaration, row.implementation);
+                }
                 for row in extensions.externs {
                     let entries: Vec<_> = row
                         .entries
@@ -234,6 +238,7 @@ fn fixture() -> Option<&'static Fixture> {
                     "Nat.ble._unsafe_rec",
                     "Nat.mul._unsafe_rec",
                     "Nat.pow._unsafe_rec",
+                    "Bool.ctorIdx._impl",
                 ])
                 .collect();
             let needed = dependencies(|label| constants.get(label).cloned(), &roots, true);
@@ -250,6 +255,12 @@ fn fixture() -> Option<&'static Fixture> {
             assert!(actual_externs.len() > HELPERS.len());
             for (label, entries) in &actual_externs {
                 environment = externs::register(&environment, label, entries.clone()).unwrap();
+            }
+            for (label, target) in &actual_implementations {
+                if environment.contains(label) && environment.contains(target) {
+                    environment =
+                        fln_elab::implemented_by::register(&environment, label, target).unwrap();
+                }
             }
             Some(Fixture {
                 environment,
@@ -396,7 +407,7 @@ fn two_argument_body(type_: &Expr, result: Expr) -> Expr {
 fn actual_string_bytes_inventory_binds_the_full_layout_proof_and_packing_closure() {
     with_fixture(|fixture| {
         let rows = inventory();
-        assert_eq!(rows.len(), 318);
+        assert_eq!(rows.len(), 320);
         assert_eq!(
             dependencies(
                 |label| fixture.environment.find(label).cloned(),

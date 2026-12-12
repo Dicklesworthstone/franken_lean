@@ -11299,8 +11299,8 @@ fn validator_binds_constructor_boundaries_to_the_generated_abi_contract() {
                 Instruction::Ctor {
                     dst: r(1),
                     tag: abi::TAG_MAX_CTOR_TAG,
-                    fields: vec![r(0); abi::MAX_CTOR_FIELDS - 1],
-                    scalar_bytes: vec![0; abi::MAX_CTOR_SCALARS_SIZE - 1],
+                    fields: vec![r(0); abi::MAX_CTOR_NUM_OBJS],
+                    scalar_bytes: vec![0; abi::MAX_CTOR_SCALARS_SIZE],
                 },
                 Instruction::Return { src: r(1) },
             ],
@@ -11308,7 +11308,7 @@ fn validator_binds_constructor_boundaries_to_the_generated_abi_contract() {
     );
     assert!(
         validate(largest_valid).is_ok(),
-        "the strict contract maxima admit their predecessor"
+        "the inclusive contract maxima are admitted"
     );
 
     let too_many_fields = Program::new(
@@ -11325,7 +11325,7 @@ fn validator_binds_constructor_boundaries_to_the_generated_abi_contract() {
                 Instruction::Ctor {
                     dst: r(1),
                     tag: 0,
-                    fields: vec![r(0); abi::MAX_CTOR_FIELDS],
+                    fields: vec![r(0); abi::MAX_CTOR_NUM_OBJS + 1],
                     scalar_bytes: Vec::new(),
                 },
                 Instruction::Return { src: r(1) },
@@ -11335,7 +11335,7 @@ fn validator_binds_constructor_boundaries_to_the_generated_abi_contract() {
     assert!(matches!(
         validate(too_many_fields),
         Err(ValidationError::TooManyCtorFields { count, .. })
-            if count == abi::MAX_CTOR_FIELDS
+            if count == abi::MAX_CTOR_NUM_OBJS + 1
     ));
 
     let too_many_scalars = Program::new(
@@ -11349,7 +11349,7 @@ fn validator_binds_constructor_boundaries_to_the_generated_abi_contract() {
                     dst: r(0),
                     tag: 0,
                     fields: Vec::new(),
-                    scalar_bytes: vec![0; abi::MAX_CTOR_SCALARS_SIZE],
+                    scalar_bytes: vec![0; abi::MAX_CTOR_SCALARS_SIZE + 1],
                 },
                 Instruction::Return { src: r(0) },
             ],
@@ -11358,7 +11358,7 @@ fn validator_binds_constructor_boundaries_to_the_generated_abi_contract() {
     assert!(matches!(
         validate(too_many_scalars),
         Err(ValidationError::TooManyCtorScalarBytes { count, .. })
-            if count == abi::MAX_CTOR_SCALARS_SIZE
+            if count == abi::MAX_CTOR_SCALARS_SIZE + 1
     ));
 }
 

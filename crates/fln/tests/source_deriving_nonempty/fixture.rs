@@ -264,6 +264,9 @@ pub(super) fn admitted(library: &Path) -> Engine {
                     metadata::ReducibilityStatus::ImplicitReducible => {
                         Reducibility::ImplicitReducible
                     }
+                    metadata::ReducibilityStatus::InstanceReducible => {
+                        Reducibility::InstanceReducible
+                    }
                 },
             )
             .unwrap();

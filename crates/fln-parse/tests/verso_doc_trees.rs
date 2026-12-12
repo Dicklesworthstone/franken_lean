@@ -2,10 +2,10 @@
 //! `fln_parse`'s `verso`): where `doc.verso` is set, a doc comment's body is a Verso document.
 //!
 //! `fixtures/verso_docs.pin-syntax` is the pin's lossless capture of `fixtures/verso_docs.lean`,
-//! taken from `leanprover/lean4:v4.32.0` on 2026-10-09:
+//! taken from `leanprover/lean4:v4.36.0` on 2026-12-11:
 //!
 //! ```text
-//! T=~/.elan/toolchains/leanprover--lean4---v4.32.0
+//! T=~/.elan/toolchains/leanprover--lean4---v4.36.0
 //! $T/bin/lean --run scripts/extract/dump_command_syntax.lean verso_docs.lean "$T" --lossless
 //! ```
 //!
@@ -137,8 +137,9 @@ fn verso_doc_comments_produce_the_pins_trees_and_positions() {
         }
         verso += format!("{ours:?}").matches("versoCommentBody").count();
     }
-    // Of the file's 11 docs, the 2 the scope leaves plain (`a6`, `a7`) are the only plain ones.
-    assert_eq!(verso, 9);
+    // Of the file's 11 docs, `a6` is the only plain one: in Lean v4.36.0,
+    // `withSetOption` activates `doc.verso true` while parsing `a7`'s doc comment.
+    assert_eq!(verso, 10);
 }
 
 /// A body holding a block this port does not read (a directive) keeps the plain body: one atom

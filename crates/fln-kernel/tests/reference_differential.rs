@@ -100,7 +100,7 @@ use std::process::Command;
 /// The pin this harness is a differential against. Hard-coded rather than
 /// discovered so that a machine with a *different* toolchain on PATH cannot
 /// quietly produce oracle verdicts from the wrong Reference.
-const PIN_TAG: &str = "leanprover--lean4---v4.32.0";
+const PIN_TAG: &str = "leanprover--lean4---v4.36.0";
 
 fn pinned_lean() -> Option<PathBuf> {
     let found = std::env::var("HOME").ok().and_then(|home| {

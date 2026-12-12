@@ -75,10 +75,6 @@ fn b(index: u32) -> Result<Expr, IngressError> {
     Expr::bvar(index).map_err(|_| unsupported("String bootstrap adapter binder scope"))
 }
 
-fn nat_list() -> Expr {
-    Expr::app(Expr::const_(name("List"), vec![Level::zero()]), c("Nat"))
-}
-
 fn nat_option() -> Expr {
     Expr::app(Expr::const_(name("Option"), vec![Level::zero()]), c("Nat"))
 }
@@ -88,8 +84,6 @@ fn native_type(domain: Domain) -> Expr {
         Domain::String => c("String"),
         Domain::Substring => c(NATIVE_SUBSTRING),
         Domain::Slice => c(NATIVE_SLICE),
-        // The native traversal returns its scalars; the adapter rebuilds Chars.
-        Domain::CharList => nat_list(),
         Domain::OptionalChar => nat_option(),
         Domain::Word64 => c(NATIVE_WORD64),
         Domain::Bool | Domain::Decision => c("Bool"),
@@ -558,7 +552,6 @@ impl Preparation<'_> {
                 }
                 Domain::Proof
                 | Domain::Byte
-                | Domain::CharList
                 | Domain::OptionalChar
                 | Domain::Word64
                 | Domain::Decision => {
@@ -580,20 +573,6 @@ impl Preparation<'_> {
                     return Err(unsupported("String bootstrap checked Boolean result"));
                 }
                 ValueType::Bool
-            }
-            Domain::CharList => {
-                // The VM builds `List.cons` (tag 1, head and tail) and the
-                // fieldless tag-0 `List.nil`, as Golem's own code does.
-                let list = self.io_checked_shape(nat_list())?;
-                if list.constructors.len() != 2
-                    || list.constructors[0].tag != 0
-                    || !list.constructors[0].fields.is_empty()
-                    || list.constructors[1].tag != 1
-                    || list.constructors[1].fields != [c("Nat"), list.source.clone()]
-                {
-                    return Err(unsupported("String bootstrap checked scalar list layout"));
-                }
-                ValueType::Constructor
             }
             Domain::OptionalChar => {
                 let option = self.io_checked_shape(nat_option())?;
@@ -661,78 +640,44 @@ impl Preparation<'_> {
 
     fn string_bootstrap_decision(&mut self, value: Expr) -> Result<Expr, IngressError> {
         let shape = self.io_checked_shape(Domain::Decision.source_type())?;
-        let [no, yes] = shape.constructors.as_slice() else {
-            return Err(unsupported("String slice checked decision constructors"));
-        };
-        if no.original != name("Decidable.isFalse")
-            || no.tag != 0
-            || no.fields != [proofs::erased_type()]
-            || yes.original != name("Decidable.isTrue")
-            || yes.tag != 1
-            || yes.fields != [proofs::erased_type()]
-        {
-            return Err(unsupported("String slice checked decision fields"));
+        match shape.constructors.as_slice() {
+            [no, yes] => {
+                if no.original != name("Decidable.isFalse")
+                    || no.tag != 0
+                    || no.fields != [proofs::erased_type()]
+                    || yes.original != name("Decidable.isTrue")
+                    || yes.tag != 1
+                    || yes.fields != [proofs::erased_type()]
+                {
+                    return Err(unsupported("String slice checked decision fields"));
+                }
+                let constructor = |name: &Name| {
+                    Expr::app(
+                        Expr::const_(name.clone(), Vec::new()),
+                        proofs::erased_value(),
+                    )
+                };
+                Ok(io_result::choose(
+                    shape.source,
+                    value,
+                    constructor(&no.name),
+                    constructor(&yes.name),
+                ))
+            }
+            [intro] => {
+                if intro.original != name("Decidable.intro")
+                    || intro.tag != 0
+                    || intro.fields != [c("Bool"), proofs::erased_type()]
+                {
+                    return Err(unsupported("String slice checked decision fields"));
+                }
+                Ok(Expr::app(
+                    Expr::app(Expr::const_(intro.name.clone(), Vec::new()), value),
+                    proofs::erased_value(),
+                ))
+            }
+            _ => Err(unsupported("String slice checked decision constructors")),
         }
-        let constructor = |name: &Name| {
-            Expr::app(
-                Expr::const_(name.clone(), Vec::new()),
-                proofs::erased_value(),
-            )
-        };
-        Ok(io_result::choose(
-            shape.source,
-            value,
-            constructor(&no.name),
-            constructor(&yes.name),
-        ))
-    }
-
-    /// Rebuild the checked `List Char` from the native scalar list in order:
-    /// `List.rec` maps each head through the ordinary Char constructors.
-    fn string_bootstrap_characters(&mut self, scalars: Expr) -> Result<Expr, IngressError> {
-        let characters = Expr::app(Expr::const_(name("List"), vec![Level::zero()]), c("Char"));
-        // Under the cons minor: #0 = rebuilt tail, #1 = scalar tail, #2 = head.
-        let head = self.native_character_from_scalar(b(2)?)?;
-        let cons = Expr::app(
-            Expr::app(
-                Expr::app(
-                    Expr::const_(name("List.cons"), vec![Level::zero()]),
-                    c("Char"),
-                ),
-                head,
-            ),
-            b(0)?,
-        );
-        let cons = Expr::lam(
-            Name::anonymous(),
-            c("Nat"),
-            Expr::lam(
-                Name::anonymous(),
-                nat_list(),
-                Expr::lam(
-                    Name::anonymous(),
-                    characters.clone(),
-                    cons,
-                    BinderInfo::Default,
-                ),
-                BinderInfo::Default,
-            ),
-            BinderInfo::Default,
-        );
-        let nil = Expr::app(
-            Expr::const_(name("List.nil"), vec![Level::zero()]),
-            c("Char"),
-        );
-        let motive = Expr::lam(
-            Name::anonymous(),
-            nat_list(),
-            characters,
-            BinderInfo::Default,
-        );
-        Ok([c("Nat"), motive, nil, cons, scalars].into_iter().fold(
-            Expr::const_(name("List.rec"), vec![Level::one(), Level::zero()]),
-            Expr::app,
-        ))
     }
 
     /// A native String has no logical constructor fields. Materialize its
@@ -1030,11 +975,7 @@ impl Preparation<'_> {
                 // A proof is a logical argument the native row never receives.
                 Domain::Proof => continue,
                 Domain::String | Domain::Nat | Domain::Bool | Domain::StringList => {}
-                Domain::Byte
-                | Domain::CharList
-                | Domain::OptionalChar
-                | Domain::Word64
-                | Domain::Decision => {
+                Domain::Byte | Domain::OptionalChar | Domain::Word64 | Domain::Decision => {
                     unreachable!("fixed String bootstrap result-only domain")
                 }
             }
@@ -1062,7 +1003,6 @@ impl Preparation<'_> {
             }
             Domain::Char => self.native_character_from_scalar(body)?,
             Domain::Byte => self.string_bootstrap_byte_from_scalar(body)?,
-            Domain::CharList => self.string_bootstrap_characters(body)?,
             Domain::OptionalChar => self.string_bootstrap_optional_character(body)?,
             Domain::Word64 => self.string_bootstrap_word64_from_native(body)?,
             Domain::Decision => self.string_bootstrap_decision(body)?,

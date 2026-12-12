@@ -1538,9 +1538,10 @@ fn both_companions_bind_the_declarations_the_judge_actually_checks() {
 }
 
 #[test]
-fn private_partial_definition_has_a_safe_exported_axiom_header() {
+fn private_partial_definition_has_an_unsafe_exported_axiom_header() {
     let theorem = identity_theorem("Local.p", "A", BinderInfo::Default);
-    let header = erased_theorem(&theorem, false);
+    let unsafe_header = erased_theorem(&theorem, true);
+    let safe_header = erased_theorem(&theorem, false);
     let ConstantInfo::Thm(info) = theorem else {
         unreachable!()
     };
@@ -1552,8 +1553,10 @@ fn private_partial_definition_has_a_safe_exported_axiom_header() {
         hints: ReducibilityHints::Opaque,
     });
     let single = encode_module(std::slice::from_ref(&definition), &[], 2);
-    let public = encode_module_kind(std::slice::from_ref(&header), &[], 2, true);
-    let server = encode_module_kind(&[header], &[], 4, true);
+    let public = encode_module_kind(std::slice::from_ref(&unsafe_header), &[], 2, true);
+    let server = encode_module_kind(&[unsafe_header], &[], 4, true);
+    let stale_public = encode_module_kind(std::slice::from_ref(&safe_header), &[], 2, true);
+    let stale_server = encode_module_kind(&[safe_header], &[], 4, true);
     let private = encode_module_kind(&[definition], &[], 6, true);
     let budget = VerificationBudget::default();
     let ordinary = verify_olean_parts(&[&single], budget);
@@ -1562,6 +1565,10 @@ fn private_partial_definition_has_a_safe_exported_axiom_header() {
         verify_olean_parts(&[&public, &server, &private], budget),
         ordinary
     );
+    assert!(matches!(
+        verify_olean_parts(&[&stale_public, &stale_server, &private], budget),
+        Verdict::Malformed(_)
+    ));
 }
 
 #[test]

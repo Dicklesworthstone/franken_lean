@@ -59,8 +59,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Weak};
 
-const REFERENCE_TAG: &str = "v4.32.0";
-const REFERENCE_COMMIT: &str = "8c9756b28d64dab099da31a4c09229a9e6a2ef35";
+const REFERENCE_TAG: &str = "v4.36.0";
+const REFERENCE_COMMIT: &str = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
 const SUITE_LOCK: &str = include_str!("../../../SUITE.lock");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,7 +281,7 @@ const CASES: &[ReferenceCase] = &[
 ];
 
 const DOC_COMMAND_SOURCE: &str = "/-- frozen doc -/ def x := 1";
-const DOC_COMMAND_REFERENCE_TREE: &str = r#"(Command.declaration (Command.declModifiers [(Command.docComment "/--" "frozen doc -/")] [] [] [] [] [] []) (Command.definition "def" (Command.declId `x._@._stdin.3158774818._hygCtx._hyg.8 []) (Command.optDeclSig [] []) (Command.declValSimple ":=" (num "1") (Termination.suffix [] []) []) []))"#;
+const DOC_COMMAND_REFERENCE_TREE: &str = r#"(Command.declaration (Command.declModifiers [(Command.docComment "/--" (Command.commentBody "frozen doc" "-/"))] [] [] [] [] [] []) (Command.definition "def" (Command.declId `x._@._stdin.3158774818._hygCtx._hyg.8 []) (Command.optDeclSig [] []) (Command.declValSimple ":=" (num "1") (Termination.suffix [] []) []) []))"#;
 
 struct IndexedProduction {
     token_index: usize,
@@ -996,9 +996,22 @@ fn parse_doc_definition(source: &str) -> Result<Syntax, String> {
         .get(body_start.0..tokens[0].extent.end().0)
         .ok_or_else(|| "doc comment body span was not a UTF-8 boundary".to_string())?;
 
+    let body_text = body
+        .strip_suffix("-/")
+        .ok_or_else(|| "doc comment body did not end with -/".to_string())?
+        .trim_end_matches([' ', '\n']);
     let doc_comment = Syntax::node(
         parser_kind(&["Command", "docComment"]),
-        vec![leaf(0)?, Syntax::atom(SourceInfo::None, body)],
+        vec![
+            leaf(0)?,
+            Syntax::node(
+                parser_kind(&["Command", "commentBody"]),
+                vec![
+                    Syntax::atom(SourceInfo::None, body_text),
+                    Syntax::atom(SourceInfo::None, "-/"),
+                ],
+            ),
+        ],
     );
     let modifiers = Syntax::node(
         parser_kind(&["Command", "declModifiers"]),
@@ -1168,6 +1181,7 @@ fn render_reference_shape(syntax: &Syntax) -> Result<String, String> {
                 "Lean.Parser.Command.declaration",
                 "Lean.Parser.Command.declModifiers",
                 "Lean.Parser.Command.docComment",
+                "Lean.Parser.Command.commentBody",
                 "Lean.Parser.Command.definition",
                 "Lean.Parser.Command.declId",
                 "Lean.Parser.Command.optDeclSig",
@@ -1304,7 +1318,7 @@ fn doc_comment_command_matches_the_frozen_reference_tree() {
 #[test]
 fn frozen_rows_are_unique_and_bound_to_the_suite_pin() {
     let expected_pin =
-        "reference leanprover/lean4 tag=v4.32.0 commit=8c9756b28d64dab099da31a4c09229a9e6a2ef35";
+        "reference leanprover/lean4 tag=v4.36.0 commit=611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
     assert!(
         SUITE_LOCK.contains(expected_pin),
         "the frozen parse trees belong to {REFERENCE_TAG} at {REFERENCE_COMMIT}; a pin move \

@@ -97,8 +97,8 @@ impl Context {
                 return Ok(true);
             }
             if kind == &parser_kind(&["Term", "doFor"]) {
-                let parts = expect_node(syntax, kind, 4, "return-carrying loop")?;
-                work.push(&parts[3]);
+                let parts = expect_node(syntax, kind, 6, "return-carrying loop")?;
+                work.push(&parts[5]);
             } else if kind == &parser_kind(&["Term", "nativeDoTry"]) {
                 let parts = expect_node(syntax, kind, 2, "retained exception region")?;
                 expect_atom(&parts[1], "returning", "retained exception control")?;
@@ -227,7 +227,7 @@ impl Context {
         self.tick()?;
         let (syntax, state) =
             if syntax.kind() == Some(&parser_kind(&["Term", "nativeDoReturningMutFor"])) {
-                let mut parts = node(syntax, "nativeDoReturningMutFor", 5)?;
+                let mut parts = node(syntax, "nativeDoReturningMutFor", 7)?;
                 let state = children(parts.pop().expect("mutable returning loop state"))?;
                 if state.is_empty()
                     || state.iter().any(|name| {
@@ -564,6 +564,8 @@ mod tests {
                     "doForDecl",
                     vec![null(vec![]), named("x"), atom("in"), named("collection")],
                 )]),
+                null(vec![]),
+                null(vec![]),
                 atom("do"),
                 body,
             ],

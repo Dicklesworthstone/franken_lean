@@ -66,6 +66,12 @@ fn doc_status(slot: Option<&Syntax>) -> Option<bool> {
     let body = args(comment).get(1)?;
     let text = match body {
         Syntax::Atom { val, .. } => val.strip_suffix("-/").unwrap_or(val),
+        _ if is_kind(body, &["Command", "commentBody"]) => {
+            let Syntax::Atom { val, .. } = args(body).first()? else {
+                return None;
+            };
+            val.as_str()
+        }
         _ if is_kind(body, &["Command", "versoCommentBody"]) => {
             let Syntax::Atom { val, .. } = args(body).first()? else {
                 return None;

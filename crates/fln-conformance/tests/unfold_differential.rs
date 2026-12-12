@@ -21,7 +21,7 @@ use fln_env::environment::{Environment, ProvisionalEnvironment};
 use fln_kernel::verdict::Budget;
 use fln_kernel::{Declaration, observe_unfolds};
 
-const PIN_TAG: &str = "leanprover--lean4---v4.32.0";
+const PIN_TAG: &str = "leanprover--lean4---v4.36.0";
 const STACK_BYTES: usize = 32 * 1024 * 1024;
 
 fn pinned_toolchain() -> Option<(PathBuf, PathBuf)> {

@@ -141,6 +141,7 @@ pub(super) fn raw_node(kind: &Name) -> bool {
         "declModifiers",
         "docComment",
         "moduleDoc",
+        "commentBody",
         "versoCommentBody",
         "print",
         "printAxioms",

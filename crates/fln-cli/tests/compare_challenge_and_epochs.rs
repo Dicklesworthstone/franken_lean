@@ -167,7 +167,7 @@ fn multi_epoch_olean_flag_accepts_all_recognized_epochs_and_fails_closed_by_defa
         assert!(stdout.contains("\"authority\":true"), "{stdout}");
 
         // Non-default epochs MUST still fail closed when --olean-epoch is omitted!
-        if epoch.tag != "v4.32.0" {
+        if epoch.tag != fln_olean::pin::PINNED_EPOCH.tag {
             let refused = Command::new(env!("CARGO_BIN_EXE_fln"))
                 .args(["check-module", "--json", "EpochMod"])
                 .arg(&dir)

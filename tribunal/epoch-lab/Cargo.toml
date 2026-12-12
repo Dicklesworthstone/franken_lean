@@ -38,3 +38,9 @@ fln-olean = { path = "../../crates/fln-olean" }
 # this adds no governance rows either.
 [workspace]
 resolver = "3"
+
+# Mirror the root workspace patch so fastmcp_rust (pulled transitively via
+# fln-conformance -> fln-cli in dev-dependencies) uses the SUITE.lock-pinned
+# asupersync checkout instead of pulling a second registry asupersync copy.
+[patch.crates-io]
+asupersync = { path = "../../../franken_lean-suite/asupersync" }

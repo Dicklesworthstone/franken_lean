@@ -371,6 +371,33 @@ unsafe fn string_size_and_data(o: *mut LeanObject) -> (usize, *const u8) {
 
 // ---- membrane: the small heap ------------------------------------------------
 
+/// `lean_alloc_small_object_core` (`lean.h:515`, `mimalloc.cpp:39-52`):
+/// increments the heartbeat counter, allocates an aligned small-heap block of
+/// `sz` bytes (OOM panics like the pin), and initializes `m_cs_sz = sz`.
+// UNSAFE-LEDGER: FLN-UL-0688
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_alloc_small_object_core")]
+pub(crate) extern "C" fn export_lean_alloc_small_object_core(sz: c_uint) -> *mut LeanObject {
+    debug_assert!(
+        sz > 0
+            && (sz as usize).is_multiple_of(crate::contract::OBJECT_SIZE_DELTA)
+            && (sz as usize) <= crate::contract::MAX_SMALL_OBJECT_SIZE
+    );
+    membrane::charge_small_allocation();
+    // SAFETY: sz > 0 and aligned per lean.h:512-515; the freshly allocated
+    // block is exclusively owned and at least 8 bytes so writing `m_cs_sz` is
+    // in-bounds.
+    let p = unsafe { membrane::small_alloc_raw(sz as usize) };
+    if p.is_null() {
+        internal_panic_impl("out of memory");
+    }
+    let o = p.cast::<LeanObject>();
+    // SAFETY: `o` is a freshly allocated, 8-aligned small-heap object header.
+    unsafe { (&raw mut (*o).m_cs_sz).write(sz as u16) };
+    membrane::note_alloc(o, sz as usize, 0);
+    o
+}
+
 /// `lean_alloc_small` (`lean.h:400`, SMALL_ALLOCATOR surface): raw
 /// small-heap block of `sz` bytes; OOM panics like the pin's allocator.
 // UNSAFE-LEDGER: FLN-UL-0072
@@ -412,6 +439,23 @@ pub(crate) extern "C" fn export_lean_small_mem_size(p: *mut c_void) -> c_uint {
     // SAFETY: p live small-heap block per the ABI contract.
     let sz = unsafe { membrane::small_mem_size_raw(p.cast::<u8>()) };
     sz as c_uint
+}
+
+/// `mi_malloc` (mimalloc.h; membrane support): the pin's v4.36.0
+/// `lean_alloc_small_object` inline calls this directly when
+/// `sz > MI_SMALL_SIZE_MAX` (`lean.h:530`). Null on exhaustion — the C inline
+/// performs the OOM panic and writes `m_cs_sz` itself; released via `mi_free`.
+// UNSAFE-LEDGER: FLN-UL-0689
+#[allow(unsafe_code)]
+#[unsafe(export_name = "mi_malloc")]
+pub(crate) extern "C" fn export_mi_malloc(size: usize) -> *mut c_void {
+    let alloc_sz = if size == 0 { 8 } else { size };
+    // SAFETY: alloc_sz > 0; prefix-backed allocation matches `export_mi_free`.
+    let p = unsafe { membrane::small_alloc_raw(alloc_sz) };
+    if !p.is_null() {
+        membrane::note_alloc(p.cast::<LeanObject>(), alloc_sz, 0);
+    }
+    p.cast::<c_void>()
 }
 
 /// `mi_malloc_small` (mimalloc.h:126; membrane support): the pin's
@@ -5583,6 +5627,18 @@ pub(crate) extern "C" fn export_lean_string_memcmp(
         );
         u8::from(b1[l..l + n] == b2[r..r + n])
     }
+}
+
+/// `lean_string_push_cold` (`lean.h:1477`, `object.cpp:2156-2165`): slow path
+/// of the v4.36.0 inlined `lean_string_push` (non-exclusive or growth arm).
+// UNSAFE-LEDGER: FLN-UL-0690
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_string_push_cold")]
+pub(crate) extern "C" fn export_lean_string_push_cold(
+    s: *mut LeanObject,
+    c: u32,
+) -> *mut LeanObject {
+    export_lean_string_push(s, c)
 }
 
 /// `lean_string_push` (`object.cpp:2066-2082`): the shared arm allocates at

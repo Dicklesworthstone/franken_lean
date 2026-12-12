@@ -90,7 +90,7 @@ pub(in crate::source) fn deprecated_attribute(
         "attribute scope",
     )?;
     expect_empty_null(&scope[0], "global deprecated attribute")?;
-    let parts = expect_node(&instance[1], &kind, 4, "deprecated attribute")?;
+    let parts = expect_node(&instance[1], &kind, 5, "deprecated attribute")?;
     expect_atom(&parts[0], "deprecated", "deprecated attribute keyword")?;
     let at = parts[0]
         .info()
@@ -107,7 +107,8 @@ pub(in crate::source) fn deprecated_attribute(
         [literal] => Some(string_literal(literal)?),
         _ => return Err(refused("deprecated message")),
     };
-    let since = match expect_null_args(&parts[3], "deprecated since")? {
+    expect_empty_null(&parts[3], "unsupported deprecated typeChanged")?;
+    let since = match expect_null_args(&parts[4], "deprecated since")? {
         [] => None,
         [open, keyword, assign, literal, close] => {
             expect_atom(open, "(", "deprecated since")?;

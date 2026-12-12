@@ -39,7 +39,7 @@ fn fixture() -> Option<&'static Fixture> {
                 .or_else(|| {
                     std::env::var_os("HOME").map(|home| {
                         PathBuf::from(home)
-                            .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+                            .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
                     })
                 })
                 .filter(|library| library.is_dir());
@@ -355,7 +355,7 @@ fn admit_constant(
 #[test]
 fn actual_division_models_execute_large_zero_and_partial_calls_with_canonical_replay() {
     with_fixture(|fixture| {
-        for (operation, count) in [("Nat.div", 167), ("Nat.mod", 171)] {
+        for (operation, count) in [("Nat.div", 165), ("Nat.mod", 169)] {
             let rows = rows(operation);
             assert_eq!(rows.len(), count);
             assert_eq!(

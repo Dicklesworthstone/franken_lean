@@ -18,7 +18,7 @@ fn installed_indexed_smart_unfolding_checks_real_proofs_and_recovers() {
         assert!(version.status.success());
         assert_eq!(
             String::from_utf8(version.stdout).unwrap().trim(),
-            "8c9756b28d64dab099da31a4c09229a9e6a2ef35",
+            fln::OLEAN_PIN_COMMIT,
             "wrong oracle epoch"
         );
         let oracle = Command::new(reference).arg(&good).output().unwrap();

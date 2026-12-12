@@ -108,10 +108,14 @@ pub(super) fn apply(
             .status(&name);
         let allowed = match status {
             Reducibility::Reducible => !local && old == Reducibility::Semireducible,
-            Reducibility::ImplicitReducible => old == Reducibility::Semireducible,
+            Reducibility::ImplicitReducible | Reducibility::InstanceReducible => {
+                old == Reducibility::Semireducible
+            }
             Reducibility::Irreducible => matches!(
                 old,
-                Reducibility::Semireducible | Reducibility::ImplicitReducible
+                Reducibility::Semireducible
+                    | Reducibility::ImplicitReducible
+                    | Reducibility::InstanceReducible
             ),
             Reducibility::Semireducible => local && old == Reducibility::Irreducible,
         };

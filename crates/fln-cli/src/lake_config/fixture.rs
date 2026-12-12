@@ -94,6 +94,7 @@ fn activate(
             metadata::ReducibilityStatus::Semireducible => Reducibility::Semireducible,
             metadata::ReducibilityStatus::Irreducible => Reducibility::Irreducible,
             metadata::ReducibilityStatus::ImplicitReducible => Reducibility::ImplicitReducible,
+            metadata::ReducibilityStatus::InstanceReducible => Reducibility::InstanceReducible,
         };
         activation = activation
             .register_reducibility(&row.declaration, status)

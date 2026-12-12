@@ -143,20 +143,26 @@ impl IntegerExpr {
 
     fn to_term(&self) -> Expr {
         match self {
-            Self::Num(n) => Expr::app(constant("Int.Linear.Expr.num"), integer_literal(n)),
+            Self::Num(n) => Expr::app(constant("Int.Internal.Linear.Expr.num"), integer_literal(n)),
             Self::Var(i) => Expr::app(
-                constant("Int.Linear.Expr.var"),
+                constant("Int.Internal.Linear.Expr.var"),
                 raw_literal(&BigNat::from_u64(*i as u64)),
             ),
-            Self::Add(a, b) => apply(constant("Int.Linear.Expr.add"), [a.to_term(), b.to_term()]),
-            Self::Sub(a, b) => apply(constant("Int.Linear.Expr.sub"), [a.to_term(), b.to_term()]),
-            Self::Neg(a) => Expr::app(constant("Int.Linear.Expr.neg"), a.to_term()),
+            Self::Add(a, b) => apply(
+                constant("Int.Internal.Linear.Expr.add"),
+                [a.to_term(), b.to_term()],
+            ),
+            Self::Sub(a, b) => apply(
+                constant("Int.Internal.Linear.Expr.sub"),
+                [a.to_term(), b.to_term()],
+            ),
+            Self::Neg(a) => Expr::app(constant("Int.Internal.Linear.Expr.neg"), a.to_term()),
             Self::MulL(k, a) => apply(
-                constant("Int.Linear.Expr.mulL"),
+                constant("Int.Internal.Linear.Expr.mulL"),
                 [integer_literal(k), a.to_term()],
             ),
             Self::MulR(a, k) => apply(
-                constant("Int.Linear.Expr.mulR"),
+                constant("Int.Internal.Linear.Expr.mulR"),
                 [a.to_term(), integer_literal(k)],
             ),
         }
@@ -230,12 +236,12 @@ impl IntegerPoly {
 
     fn to_term(&self) -> Expr {
         let mut result = Expr::app(
-            constant("Int.Linear.Poly.num"),
+            constant("Int.Internal.Linear.Poly.num"),
             integer_literal(&self.constant),
         );
         for (i, k) in self.terms.iter().rev() {
             result = apply(
-                constant("Int.Linear.Poly.add"),
+                constant("Int.Internal.Linear.Poly.add"),
                 [
                     integer_literal(k),
                     raw_literal(&BigNat::from_u64(*i as u64)),
@@ -493,7 +499,7 @@ impl Context {
             return Ok(None);
         }
         self.simp_arith_integer_certificate(
-            "Int.Linear.Expr.eq_of_norm_eq",
+            "Int.Internal.Linear.Expr.eq_of_norm_eq",
             vec![integer_context(&atoms), e.to_term(), p.to_term()],
             e.denote(&atoms),
             normalized.denote(&atoms),
@@ -585,10 +591,10 @@ impl Context {
                 p.constant.is_zero() || p.constant.is_negative()
             };
             let lemma = match (equality, valid) {
-                (true, true) => "Int.Linear.eq_eq_true",
-                (true, false) => "Int.Linear.eq_eq_false",
-                (false, true) => "Int.Linear.le_eq_true",
-                (false, false) => "Int.Linear.le_eq_false",
+                (true, true) => "Int.Internal.Linear.eq_eq_true",
+                (true, false) => "Int.Internal.Linear.eq_eq_false",
+                (false, true) => "Int.Internal.Linear.le_eq_true",
+                (false, false) => "Int.Internal.Linear.le_eq_false",
             };
             return self
                 .simp_arith_integer_certificate(
@@ -618,7 +624,7 @@ impl Context {
                     ]);
                     return self
                         .simp_arith_integer_certificate(
-                            "Int.Linear.norm_eq_var",
+                            "Int.Internal.Linear.norm_eq_var",
                             args,
                             original,
                             replacement,
@@ -635,7 +641,7 @@ impl Context {
                     args.extend([raw_literal(&BigNat::from_u64(*x as u64)), value]);
                     return self
                         .simp_arith_integer_certificate(
-                            "Int.Linear.norm_eq_var_const",
+                            "Int.Internal.Linear.norm_eq_var_const",
                             args,
                             original,
                             replacement,
@@ -652,7 +658,7 @@ impl Context {
             args.push(integer_literal(&divisor));
             return self
                 .simp_arith_integer_certificate(
-                    "Int.Linear.eq_eq_false_of_divCoeff",
+                    "Int.Internal.Linear.eq_eq_false_of_divCoeff",
                     args,
                     original,
                     constant("False"),
@@ -678,11 +684,11 @@ impl Context {
             args.push(integer_literal(&divisor));
         }
         let lemma = match (equality, divides, tight) {
-            (true, false, _) => "Int.Linear.norm_eq",
-            (true, true, _) => "Int.Linear.norm_eq_coeff",
-            (false, false, _) => "Int.Linear.norm_le",
-            (false, true, false) => "Int.Linear.norm_le_coeff",
-            (false, true, true) => "Int.Linear.norm_le_coeff_tight",
+            (true, false, _) => "Int.Internal.Linear.norm_eq",
+            (true, true, _) => "Int.Internal.Linear.norm_eq_coeff",
+            (false, false, _) => "Int.Internal.Linear.norm_le",
+            (false, true, false) => "Int.Internal.Linear.norm_le_coeff",
+            (false, true, true) => "Int.Internal.Linear.norm_le_coeff_tight",
         };
         self.simp_arith_integer_certificate(lemma, args, original, replacement, true)
             .map(Some)
@@ -786,7 +792,7 @@ impl Context {
         if !p.constant.emod(&gcd).is_zero() {
             return self
                 .simp_arith_integer_certificate(
-                    "Int.Linear.dvd_eq_false",
+                    "Int.Internal.Linear.dvd_eq_false",
                     args,
                     original,
                     constant("False"),
@@ -803,14 +809,14 @@ impl Context {
         let replacement = integer_dvd(integer_literal(&divisor), normalized.denote(&atoms));
         let lemma = if gcd == BigInt::from_i64(1) {
             args.push(p.to_term());
-            "Int.Linear.norm_dvd"
+            "Int.Internal.Linear.norm_dvd"
         } else {
             args.extend([
                 integer_literal(&divisor),
                 p.to_term(),
                 integer_literal(&gcd),
             ]);
-            "Int.Linear.norm_dvd_gcd"
+            "Int.Internal.Linear.norm_dvd_gcd"
         };
         self.simp_arith_integer_certificate(lemma, args, original, replacement, true)
             .map(Some)

@@ -104,6 +104,7 @@ fn complete_olean_chain_restores_all_private_equation_compiler_auxiliary_familie
         "Init/Data/List/ToArrayImpl",
         "Init/Data/Array/Basic",
         "Init/Control/MonadAttach",
+        "Init/Data/Range/Polymorphic/Lemmas",
     ];
     let mut public_names = BTreeSet::new();
     let mut private_only_names = BTreeSet::new();

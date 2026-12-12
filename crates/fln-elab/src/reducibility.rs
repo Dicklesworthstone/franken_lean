@@ -34,6 +34,7 @@ pub enum Reducibility {
     Semireducible,
     Irreducible,
     ImplicitReducible,
+    InstanceReducible,
 }
 
 impl Reducibility {
@@ -43,6 +44,7 @@ impl Reducibility {
             Self::Semireducible => 1,
             Self::Irreducible => 2,
             Self::ImplicitReducible => 3,
+            Self::InstanceReducible => 4,
         }
     }
     fn from_tag(tag: u8) -> Option<Self> {
@@ -51,13 +53,17 @@ impl Reducibility {
             1 => Self::Semireducible,
             2 => Self::Irreducible,
             3 => Self::ImplicitReducible,
+            4 => Self::InstanceReducible,
             _ => return None,
         })
     }
     /// Whether the pin's `instances` transparency may unfold a definition with
     /// this status.
     pub fn unfolds_at_instances(self) -> bool {
-        matches!(self, Self::Reducible | Self::ImplicitReducible)
+        matches!(
+            self,
+            Self::Reducible | Self::ImplicitReducible | Self::InstanceReducible
+        )
     }
 }
 
@@ -524,7 +530,7 @@ mod tests {
         for payload in [
             Vec::new(),
             MAGIC.to_vec(),
-            [good.as_slice(), &[4]].concat(),
+            [good.as_slice(), &[5]].concat(),
             [good.as_slice(), &[0, 0]].concat(),
             DEFAULT_MAGIC.to_vec(),
             [default.as_slice(), &[1]].concat(),

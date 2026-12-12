@@ -2052,15 +2052,30 @@ impl Context {
             || kind == &parser_kind(&["Tactic", "left"])
             || kind == &parser_kind(&["Tactic", "right"])
         {
-            let (keyword, selected) = if kind == &parser_kind(&["Tactic", "left"]) {
-                ("left", Some(0))
+            let (keyword, selected, actual) = if kind == &parser_kind(&["Tactic", "left"]) {
+                let [actual] = args.as_slice() else {
+                    return Err(error(TacticError::MalformedScript));
+                };
+                ("left", Some(0), actual)
             } else if kind == &parser_kind(&["Tactic", "right"]) {
-                ("right", Some(1))
+                let [actual] = args.as_slice() else {
+                    return Err(error(TacticError::MalformedScript));
+                };
+                ("right", Some(1), actual)
             } else {
-                ("constructor", None)
-            };
-            let [actual] = args.as_slice() else {
-                return Err(error(TacticError::MalformedScript));
+                // `syntax (name := constructor) "constructor" optConfig : tactic`
+                // (`Init/Tactics.lean:296` at v4.36.0).
+                let [actual, config] = args.as_slice() else {
+                    return Err(error(TacticError::MalformedScript));
+                };
+                let config = expect_node(
+                    config,
+                    &parser_kind(&["Tactic", "optConfig"]),
+                    1,
+                    "constructor config",
+                )?;
+                expect_empty_null(&config[0], "unsupported constructor config")?;
+                ("constructor", None, actual)
             };
             expect_atom(actual, keyword, "constructor tactic")?;
             self.construct_proof_goal(proof, goal, selected)?;

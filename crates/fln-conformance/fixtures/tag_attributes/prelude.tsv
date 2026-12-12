@@ -1,5 +1,5 @@
 schema fln-imported-tag-queries/1
-oracle	4.32.0	8c9756b28d64dab099da31a4c09229a9e6a2ef35
+oracle	4.36.0	611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9
 module	Init.Prelude	private
 binding	unbox	Lean.IR.UnboxResult.unboxAttr	a/s4c65616e/s4952/s556e626f78526573756c74/s756e626f7841747472
 query	unbox	a/s457863657074	true
@@ -8,6 +8,7 @@ query	unbox	a/s4f7074696f6e	true
 query	unbox	a/s5f6672616e6b656e4c65616e416273656e7454616750726f6265	false
 binding	tagged_return	Lean.Compiler.LCNF.taggedReturnAttr	a/s5f70726976617465/s4c65616e/s436f6d70696c6572/s4c434e46/s546f496d70757265/n0/s4c65616e/s436f6d70696c6572/s4c434e46/s74616767656452657475726e41747472
 query	tagged_return	a/s537472696e67/s757466384279746553697a65	true
+query	tagged_return	a/s6765744f626a5461674e6174	true
 query	tagged_return	a/s4172726179/s73697a65	true
 query	tagged_return	a/s427974654172726179/s73697a65	true
 query	tagged_return	a/s5f6672616e6b656e4c65616e416273656e7454616750726f6265	false
@@ -17,7 +18,6 @@ query	never_extract	a/s70616e6963436f7265	true
 query	never_extract	a/s70616e6963	true
 query	never_extract	a/s5f6672616e6b656e4c65616e416273656e7454616750726f6265	false
 binding	nospecialize	Lean.Compiler.nospecializeAttr	a/s4c65616e/s436f6d70696c6572/s6e6f7370656369616c697a6541747472
-query	nospecialize	a/s446563696461626c65/s646563696465	true
 query	nospecialize	a/s5f6672616e6b656e4c65616e416273656e7454616750726f6265	false
 binding	weak_specialize	Lean.Compiler.weakSpecializeAttr	a/s4c65616e/s436f6d70696c6572/s7765616b5370656369616c697a6541747472
 query	weak_specialize	a/s496e68616269746564	true
@@ -73,6 +73,7 @@ query	elab_as_elim	a/s4c65616e/s536f75726365496e666f/s6e6f6e65/s656c696d	true
 query	elab_as_elim	a/s4c65616e/s5061727365724465736372/s6e6f646557697468416e746971756f74/s656c696d	true
 query	elab_as_elim	a/s457863657074/s6572726f72/s656c696d	true
 query	elab_as_elim	a/s4f7074696f6e/s6e6f6e65/s656c696d	true
+query	elab_as_elim	a/s446563696461626c65/s66616c7365547275654361736573	true
 query	elab_as_elim	a/s4e6174/s73756363/s656c696d	true
 query	elab_as_elim	a/s4c65616e/s5061727365724465736372/s706172736572/s656c696d	true
 query	elab_as_elim	a/s4c65616e/s5061727365724465736372/s747261696c696e674e6f6465/s656c696d	true
@@ -101,6 +102,7 @@ query	library_suggestions	a/s5f6672616e6b656e4c65616e416273656e7454616750726f626
 binding	coe_decl	Lean.Meta.coeDeclAttr	a/s4c65616e/s4d657461/s636f654465636c41747472
 query	coe_decl	a/s5f6672616e6b656e4c65616e416273656e7454616750726f6265	false
 binding	match_pattern	Lean.matchPatternAttr	a/s4c65616e/s6d617463685061747465726e41747472
+query	match_pattern	a/s446563696461626c65/s697354727565	true
 query	match_pattern	a/s556e6974/s756e6974	true
 query	match_pattern	a/s484d756c/s684d756c	true
 query	match_pattern	a/s426974566563/s6f664e61744c54	true
@@ -111,6 +113,7 @@ query	match_pattern	a/s4c697374/s746f4172726179	true
 query	match_pattern	a/s496e76/s696e76	true
 query	match_pattern	a/s48416464/s68416464	true
 query	match_pattern	a/s4d756c/s6d756c	true
+query	match_pattern	a/s446563696461626c65/s697346616c7365	true
 query	match_pattern	a/s4e6174/s616464	true
 query	match_pattern	a/s4e6567/s6e6567	true
 query	match_pattern	a/s72666c	true

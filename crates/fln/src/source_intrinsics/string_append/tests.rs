@@ -53,7 +53,7 @@ fn fixture() -> Option<&'static Fixture> {
                 .or_else(|| {
                     std::env::var_os("HOME").map(|home| {
                         PathBuf::from(home)
-                            .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+                            .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
                     })
                 })
                 .filter(|library| library.is_dir());
@@ -271,7 +271,7 @@ fn actual_dependencies(environment: &Environment) -> BTreeSet<Name> {
 fn actual_append_inventory_closes_every_dependency_and_selects_the_native_row() {
     with_fixture(|fixture| {
         let rows = inventory();
-        assert_eq!(rows.len(), 376);
+        assert_eq!(rows.len(), 379);
         assert_eq!(
             actual_dependencies(&fixture.environment),
             rows.keys().cloned().collect()

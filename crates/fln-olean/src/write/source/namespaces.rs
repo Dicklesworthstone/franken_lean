@@ -166,7 +166,7 @@ pub(super) fn encode(
     }
     // The private extension identity is pin-specific. A repin needs a fresh
     // audit of Namespace.lean and its compiled descriptor, not a guessed key.
-    if format::PIN_COMMIT != "8c9756b28d64dab099da31a4c09229a9e6a2ef35" {
+    if format::PIN_COMMIT != "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9" {
         return Err(WriteError::Unsupported {
             what: "namespace extension identity has not been audited for this pin",
         });

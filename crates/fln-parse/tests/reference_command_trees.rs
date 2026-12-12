@@ -2,11 +2,15 @@
 //! stage 2: builtin parsers producing the pin's node kinds).
 //!
 //! Each row is a complete command and the tree the pinned frontend produced for it, captured
-//! with `scripts/extract/dump_command_syntax.lean` from `leanprover/lean4:v4.32.0` (commit
-//! `8c9756b28d64dab099da31a4c09229a9e6a2ef35`) on 2026-10-05:
+//! with `scripts/extract/dump_command_syntax.lean` from `leanprover/lean4:v4.36.0` (commit
+//! `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`) on 2026-12-11 (updated from the `v4.32.0`
+//! baseline where the v4.36.0 grammar changed: `Command.inductive` trailing `monotonicityBy`,
+//! `Command.variable` leading `visibility`, `Command.commentBody`, `Tactic.constructor`
+//! `optConfig`, `Tactic.rwa`/`rwaAt`, `Term.subst` direct operand, `Term.doFor`/`doWhile`/
+//! `doRepeat` invariant/decreasing slots, `Lean.deprecated` `typeChanged`, and `...<` prec):
 //!
 //! ```text
-//! T=~/.elan/toolchains/leanprover--lean4---v4.32.0
+//! T=~/.elan/toolchains/leanprover--lean4---v4.36.0
 //! $T/bin/lean --run scripts/extract/dump_command_syntax.lean FILE.lean "$T"
 //! ```
 //!
@@ -75,11 +79,11 @@ const ATTRIBUTES: &[Accepted] = &[
     },
     Accepted {
         source: r#"@[deprecated wrap (since := "2026-01-01")] def f3 (n : Nat) : Nat := n"#,
-        tree: r#"(Command.declaration (Command.declModifiers [] [(Term.attributes "@[" [(Term.attrInstance (Term.attrKind []) (Lean.deprecated "deprecated" [`wrap] [] ["(" "since" ":=" (str "\"2026-01-01\"") ")"]))] "]")] [] [] [] [] []) (Command.definition "def" (Command.declId `f3 []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" `n (Termination.suffix [] []) []) []))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [(Term.attributes "@[" [(Term.attrInstance (Term.attrKind []) (Lean.deprecated "deprecated" [`wrap] [] [] ["(" "since" ":=" (str "\"2026-01-01\"") ")"]))] "]")] [] [] [] [] []) (Command.definition "def" (Command.declId `f3 []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" `n (Termination.suffix [] []) []) []))"#,
     },
     Accepted {
         source: r#"@[deprecated "use wrap"] def f3b (n : Nat) : Nat := n"#,
-        tree: r#"(Command.declaration (Command.declModifiers [] [(Term.attributes "@[" [(Term.attrInstance (Term.attrKind []) (Lean.deprecated "deprecated" [] [(str "\"use wrap\"")] []))] "]")] [] [] [] [] []) (Command.definition "def" (Command.declId `f3b []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" `n (Termination.suffix [] []) []) []))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [(Term.attributes "@[" [(Term.attrInstance (Term.attrKind []) (Lean.deprecated "deprecated" [] [(str "\"use wrap\"")] [] []))] "]")] [] [] [] [] []) (Command.definition "def" (Command.declId `f3b []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" `n (Termination.suffix [] []) []) []))"#,
     },
     Accepted {
         source: "@[inherit_doc wrap] def f4 (n : Nat) : Nat := n",
@@ -306,11 +310,11 @@ const NUMERIC_PROJECTIONS: &[Accepted] = &[
 const SUBSTITUTIONS: &[Accepted] = &[
     Accepted {
         source: "theorem a (x y z : Nat) (h1 : x = y) (h2 : y = z) : x = z := h1 ▸ h2",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `a []) (Command.declSig [(Term.explicitBinder "(" [`x `y `z] [":" `Nat] [] ")") (Term.explicitBinder "(" [`h1] [":" («term_=_» `x "=" `y)] [] ")") (Term.explicitBinder "(" [`h2] [":" («term_=_» `y "=" `z)] [] ")")] (Term.typeSpec ":" («term_=_» `x "=" `z))) (Command.declValSimple ":=" (Term.subst `h1 "▸" [`h2]) (Termination.suffix [] []) [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `a []) (Command.declSig [(Term.explicitBinder "(" [`x `y `z] [":" `Nat] [] ")") (Term.explicitBinder "(" [`h1] [":" («term_=_» `x "=" `y)] [] ")") (Term.explicitBinder "(" [`h2] [":" («term_=_» `y "=" `z)] [] ")")] (Term.typeSpec ":" («term_=_» `x "=" `z))) (Command.declValSimple ":=" (Term.subst `h1 "▸" `h2) (Termination.suffix [] []) [])))"#,
     },
     Accepted {
         source: "theorem b (x y z : Nat) (h1 : x = y) (h2 : y = z) (h : x = 0) : z = 0 := h2 ▸ h1 ▸ h",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `b []) (Command.declSig [(Term.explicitBinder "(" [`x `y `z] [":" `Nat] [] ")") (Term.explicitBinder "(" [`h1] [":" («term_=_» `x "=" `y)] [] ")") (Term.explicitBinder "(" [`h2] [":" («term_=_» `y "=" `z)] [] ")") (Term.explicitBinder "(" [`h] [":" («term_=_» `x "=" (num "0"))] [] ")")] (Term.typeSpec ":" («term_=_» `z "=" (num "0")))) (Command.declValSimple ":=" (Term.subst `h2 "▸" [(Term.subst `h1 "▸" [`h])]) (Termination.suffix [] []) [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `b []) (Command.declSig [(Term.explicitBinder "(" [`x `y `z] [":" `Nat] [] ")") (Term.explicitBinder "(" [`h1] [":" («term_=_» `x "=" `y)] [] ")") (Term.explicitBinder "(" [`h2] [":" («term_=_» `y "=" `z)] [] ")") (Term.explicitBinder "(" [`h] [":" («term_=_» `x "=" (num "0"))] [] ")")] (Term.typeSpec ":" («term_=_» `z "=" (num "0")))) (Command.declValSimple ":=" (Term.subst `h2 "▸" (Term.subst `h1 "▸" `h)) (Termination.suffix [] []) [])))"#,
     },
 ];
 
@@ -680,11 +684,11 @@ const SUFFICES_CASES_AND_GOALS: &[Accepted] = &[
     },
     Accepted {
         source: "theorem f6 (p q : Prop) (hp : p) (hq : q) : p ∧ q := by\n  constructor\n  case left => exact hp\n  case right => exact hq",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `f6 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.constructor "constructor") [] (Tactic.case "case" [(Tactic.caseArg (Lean.binderIdent `left) [])] "=>" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hp)]))) [] (Tactic.case "case" [(Tactic.caseArg (Lean.binderIdent `right) [])] "=>" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hq)])))]))) (Termination.suffix [] []) [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `f6 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.constructor "constructor" (Tactic.optConfig [])) [] (Tactic.case "case" [(Tactic.caseArg (Lean.binderIdent `left) [])] "=>" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hp)]))) [] (Tactic.case "case" [(Tactic.caseArg (Lean.binderIdent `right) [])] "=>" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hq)])))]))) (Termination.suffix [] []) [])))"#,
     },
     Accepted {
         source: "theorem g3 (p q : Prop) (h : p ∧ q) : q ∧ p := by\n  constructor\n  case' left => exact h.2\n  all_goals exact h.1",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `g3 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`h] [":" («term_∧_» `p "∧" `q)] [] ")")] (Term.typeSpec ":" («term_∧_» `q "∧" `p))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.constructor "constructor") [] (Tactic.case' "case'" [(Tactic.caseArg (Lean.binderIdent `left) [])] "=>" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" (Term.proj `h "." (fieldIdx "2")))]))) [] (Tactic.allGoals "all_goals" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" (Term.proj `h "." (fieldIdx "1")))])))]))) (Termination.suffix [] []) [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `g3 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`h] [":" («term_∧_» `p "∧" `q)] [] ")")] (Term.typeSpec ":" («term_∧_» `q "∧" `p))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.constructor "constructor" (Tactic.optConfig [])) [] (Tactic.case' "case'" [(Tactic.caseArg (Lean.binderIdent `left) [])] "=>" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" (Term.proj `h "." (fieldIdx "2")))]))) [] (Tactic.allGoals "all_goals" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" (Term.proj `h "." (fieldIdx "1")))])))]))) (Termination.suffix [] []) [])))"#,
     },
     Accepted {
         source: "theorem g4 (n : Nat) : n + 0 = n := by\n  induction n\n  case zero => rfl\n  case succ m ih => rfl",
@@ -1076,7 +1080,7 @@ const BOUNDED_RANGES: &[Accepted] = &[
 const ASCII_FOCUS_AND_INVERSE: &[Accepted] = &[
     Accepted {
         source: "theorem h1 (p q : Prop) (hp : p) (hq : q) : p ∧ q := by\n  constructor\n  . exact hp\n  . exact hq",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `h1 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.constructor "constructor") [] (Lean.cdot (Lean.cdotTk ".") (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hp)]))) [] (Lean.cdot (Lean.cdotTk ".") (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hq)])))]))) (Termination.suffix [] []) [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `h1 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.constructor "constructor" (Tactic.optConfig [])) [] (Lean.cdot (Lean.cdotTk ".") (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hp)]))) [] (Lean.cdot (Lean.cdotTk ".") (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hq)])))]))) (Termination.suffix [] []) [])))"#,
     },
     Accepted {
         source: "def h2 (x : Nat) : Nat := x⁻¹ + 1",
@@ -1213,7 +1217,7 @@ const TUPLE_PATTERNS: &[Accepted] = &[
     },
     Accepted {
         source: "def ei1 (xs ys : Array Nat) (hsz : xs.size = ys.size) : ∀ (i : Nat) (_ : i ≤ xs.size), Bool\n  | 0, _ => true\n  | i+1, h => xs[i] == ys[i]'(hsz ▸ h) && ei1 xs ys hsz i (Nat.le_trans (Nat.le_add_right i 1) h)",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `ei1 []) (Command.optDeclSig [(Term.explicitBinder "(" [`xs `ys] [":" (Term.app `Array [`Nat])] [] ")") (Term.explicitBinder "(" [`hsz] [":" («term_=_» `xs.size "=" `ys.size)] [] ")")] [(Term.typeSpec ":" (Term.forall "∀" [(Term.explicitBinder "(" [`i] [":" `Nat] [] ")") (Term.explicitBinder "(" [(Term.hole "_")] [":" («term_≤_» `i "≤" `xs.size)] [] ")")] [] "," `Bool))]) (Command.declValEqns (Term.matchAltsWhereDecls (Term.matchAlts [(Term.matchAlt "|" [[(num "0") "," (Term.hole "_")]] "=>" `true) (Term.matchAlt "|" [[(«term_+_» `i "+" (num "1")) "," `h]] "=>" («term_&&_» («term_==_» («term__[_]» `xs "[" `i "]") "==" («term__[_]'_» `ys "[" `i "]'" (Term.paren (Term.hygienicLParen "(" (hygieneInfo `[anonymous])) (Term.subst `hsz "▸" [`h]) ")"))) "&&" (Term.app `ei1 [`xs `ys `hsz `i (Term.paren (Term.hygienicLParen "(" (hygieneInfo `[anonymous])) (Term.app `Nat.le_trans [(Term.paren (Term.hygienicLParen "(" (hygieneInfo `[anonymous])) (Term.app `Nat.le_add_right [`i (num "1")]) ")") `h]) ")")])))]) (Termination.suffix [] []) [])) []))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `ei1 []) (Command.optDeclSig [(Term.explicitBinder "(" [`xs `ys] [":" (Term.app `Array [`Nat])] [] ")") (Term.explicitBinder "(" [`hsz] [":" («term_=_» `xs.size "=" `ys.size)] [] ")")] [(Term.typeSpec ":" (Term.forall "∀" [(Term.explicitBinder "(" [`i] [":" `Nat] [] ")") (Term.explicitBinder "(" [(Term.hole "_")] [":" («term_≤_» `i "≤" `xs.size)] [] ")")] [] "," `Bool))]) (Command.declValEqns (Term.matchAltsWhereDecls (Term.matchAlts [(Term.matchAlt "|" [[(num "0") "," (Term.hole "_")]] "=>" `true) (Term.matchAlt "|" [[(«term_+_» `i "+" (num "1")) "," `h]] "=>" («term_&&_» («term_==_» («term__[_]» `xs "[" `i "]") "==" («term__[_]'_» `ys "[" `i "]'" (Term.paren (Term.hygienicLParen "(" (hygieneInfo `[anonymous])) (Term.subst `hsz "▸" `h) ")"))) "&&" (Term.app `ei1 [`xs `ys `hsz `i (Term.paren (Term.hygienicLParen "(" (hygieneInfo `[anonymous])) (Term.app `Nat.le_trans [(Term.paren (Term.hygienicLParen "(" (hygieneInfo `[anonymous])) (Term.app `Nat.le_add_right [`i (num "1")]) ")") `h]) ")")])))]) (Termination.suffix [] []) [])) []))"#,
     },
     Accepted {
         source: "def ei2 (xs : Array Nat) : Nat := match xs.size with\n  | 0 => #[1, 2].size\n  | n + 1 => n",
@@ -1332,7 +1336,7 @@ const SCOPE_COMMANDS: &[Accepted] = &[
     },
     Accepted {
         source: "variable (n : Nat) {m : Nat}",
-        tree: r#"(Command.variable "variable" [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")") (Term.implicitBinder "{" [`m] [":" `Nat] "}")])"#,
+        tree: r#"(Command.variable [] "variable" [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")") (Term.implicitBinder "{" [`m] [":" `Nat] "}")])"#,
     },
     Accepted {
         source: "include n",
@@ -1364,7 +1368,7 @@ const SCOPE_COMMANDS: &[Accepted] = &[
     },
     Accepted {
         source: "/-! Module doc. -/",
-        tree: r#"(Command.moduleDoc "/-!" "Module doc. -/")"#,
+        tree: r#"(Command.moduleDoc "/-!" (Command.commentBody "Module doc." "-/"))"#,
     },
 ];
 
@@ -1549,7 +1553,7 @@ const SYNTAX_DECLARATIONS: &[Accepted] = &[
     },
     Accepted {
         source: "/-- A doc. -/ syntax fooAbbrev := \"x\" <|> \"y\"",
-        tree: r#"(Command.syntaxAbbrev [(Command.docComment "/--" "A doc. -/")] [] "syntax" `fooAbbrev ":=" [(«stx_<|>_» (Syntax.atom (str "\"x\"")) "<|>" (Syntax.atom (str "\"y\"")))])"#,
+        tree: r#"(Command.syntaxAbbrev [(Command.docComment "/--" (Command.commentBody "A doc." "-/"))] [] "syntax" `fooAbbrev ":=" [(«stx_<|>_» (Syntax.atom (str "\"x\"")) "<|>" (Syntax.atom (str "\"y\"")))])"#,
     },
     Accepted {
         source: "@[inherit_doc] syntax \"foo10\" : term",
@@ -1649,7 +1653,7 @@ const FIRST_AND_TRY: &[Accepted] = &[
 const CONSTRUCTOR_DOCS_AND_REPEAT: &[Accepted] = &[
     Accepted {
         source: "inductive T1 where\n  /-- A doc. -/\n  | a : T1\n  | b : T1",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `T1 []) (Command.optDeclSig [] []) ["where"] [(Command.ctor [(Command.docComment "/--" "A doc. -/")] "|" (Command.declModifiers [] [] [] [] [] [] []) `a (Command.optDeclSig [] [(Term.typeSpec ":" `T1)])) (Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `b (Command.optDeclSig [] [(Term.typeSpec ":" `T1)]))] [] (Command.optDeriving [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `T1 []) (Command.optDeclSig [] []) ["where"] [(Command.ctor [(Command.docComment "/--" (Command.commentBody "A doc." "-/"))] "|" (Command.declModifiers [] [] [] [] [] [] []) `a (Command.optDeclSig [] [(Term.typeSpec ":" `T1)])) (Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `b (Command.optDeclSig [] [(Term.typeSpec ":" `T1)]))] [] (Command.optDeriving []) []))"#,
     },
     Accepted {
         source: "theorem r1 (n : Nat) : n = n := by\n  repeat rfl",
@@ -1991,7 +1995,7 @@ const WITH_TACTICS_AND_WILDCARD_ALTERNATIVES: &[Accepted] = &[
 const WHERE_DOCS_AND_ATTRIBUTES: &[Accepted] = &[
     Accepted {
         source: "def wd (n : Nat) : Nat := go n where\n  /-- The step. -/\n  go (k : Nat) : Nat := k + 1",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `wd []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (Term.app `go [`n]) (Termination.suffix [] []) [(Term.whereDecls "where" [(Term.letRecDecl [(Command.docComment "/--" "The step. -/")] [] (Term.letDecl (Term.letIdDecl (Term.letId `go) [(Term.explicitBinder "(" [`k] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)] ":=" («term_+_» `k "+" (num "1")))) (Termination.suffix [] []))] [])]) []))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `wd []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (Term.app `go [`n]) (Termination.suffix [] []) [(Term.whereDecls "where" [(Term.letRecDecl [(Command.docComment "/--" (Command.commentBody "The step." "-/"))] [] (Term.letDecl (Term.letIdDecl (Term.letId `go) [(Term.explicitBinder "(" [`k] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)] ":=" («term_+_» `k "+" (num "1")))) (Termination.suffix [] []))] [])]) []))"#,
     },
     Accepted {
         source: "theorem wd_ok : wd 2 = 3 := rfl",
@@ -2068,7 +2072,7 @@ const CHAINED_SEQUENCES: &[Accepted] = &[
     },
     Accepted {
         source: "theorem td4 (p q : Prop) (hp : p) (hq : q) : p ∧ q := by\n  constructor <;> first | exact hp | exact hq; done",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `td4 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.«tactic_<;>_» (Tactic.constructor "constructor") "<;>" (Tactic.first "first" [(group "|" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hp)]))) (group "|" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hq) ";" (Tactic.done "done")])))]))]))) (Termination.suffix [] []) [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `td4 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.«tactic_<;>_» (Tactic.constructor "constructor" (Tactic.optConfig [])) "<;>" (Tactic.first "first" [(group "|" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hp)]))) (group "|" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hq) ";" (Tactic.done "done")])))]))]))) (Termination.suffix [] []) [])))"#,
     },
     Accepted {
         source: "theorem td5 (a b : Nat) : True := by\n  cases h₂ : a == b <;> simp <;> try rfl; done",
@@ -2076,7 +2080,7 @@ const CHAINED_SEQUENCES: &[Accepted] = &[
     },
     Accepted {
         source: "theorem td6 (p q : Prop) (hp : p) (hq : q) : p ∧ q := by\n  constructor <;> all_goals first | exact hp | exact hq",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `td6 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.«tactic_<;>_» (Tactic.constructor "constructor") "<;>" (Tactic.allGoals "all_goals" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.first "first" [(group "|" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hp)]))) (group "|" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hq)])))])]))))]))) (Termination.suffix [] []) [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `td6 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.«tactic_<;>_» (Tactic.constructor "constructor" (Tactic.optConfig [])) "<;>" (Tactic.allGoals "all_goals" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.first "first" [(group "|" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hp)]))) (group "|" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hq)])))])]))))]))) (Termination.suffix [] []) [])))"#,
     },
 ];
 
@@ -2223,11 +2227,11 @@ const LEAF_TACTICS_THREE: &[Accepted] = &[
     },
     Accepted {
         source: "theorem l4 (p q : Prop) (hp : p) (hq : q) : p ∧ q := by\n  constructor\n  rotate_left\n  exact hq\n  exact hp",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `l4 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.constructor "constructor") [] (Tactic.rotateLeft "rotate_left" []) [] (Tactic.exact "exact" `hq) [] (Tactic.exact "exact" `hp)]))) (Termination.suffix [] []) [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `l4 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.constructor "constructor" (Tactic.optConfig [])) [] (Tactic.rotateLeft "rotate_left" []) [] (Tactic.exact "exact" `hq) [] (Tactic.exact "exact" `hp)]))) (Termination.suffix [] []) [])))"#,
     },
     Accepted {
         source: "theorem l5 (p q : Prop) (hp : p) (hq : q) : p ∧ q := by\n  constructor\n  rotate_left 1\n  exact hq\n  exact hp",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `l5 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.constructor "constructor") [] (Tactic.rotateLeft "rotate_left" [(num "1")]) [] (Tactic.exact "exact" `hq) [] (Tactic.exact "exact" `hp)]))) (Termination.suffix [] []) [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `l5 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.constructor "constructor" (Tactic.optConfig [])) [] (Tactic.rotateLeft "rotate_left" [(num "1")]) [] (Tactic.exact "exact" `hq) [] (Tactic.exact "exact" `hp)]))) (Termination.suffix [] []) [])))"#,
     },
     Accepted {
         source: "theorem l6 (a b : Nat) (h : a = b) : b = a := by\n  subst_eqs\n  rfl",
@@ -2369,7 +2373,7 @@ const BY_OWNED_CHAINS: &[Accepted] = &[
     },
     Accepted {
         source: "theorem sx (p q : Prop) (hp : p) (hq : q) : p ∧ q := by\n  suffices h : q by\n    constructor <;> first | exact hp | exact h\n  exact hq",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `sx []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.tacticSuffices_ "suffices" (Term.sufficesDecl (group `h ":") `q (Term.byTactic' "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.«tactic_<;>_» (Tactic.constructor "constructor") "<;>" (Tactic.first "first" [(group "|" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hp)]))) (group "|" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `h)])))]))]))))) [] (Tactic.exact "exact" `hq)]))) (Termination.suffix [] []) [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `sx []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.tacticSuffices_ "suffices" (Term.sufficesDecl (group `h ":") `q (Term.byTactic' "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.«tactic_<;>_» (Tactic.constructor "constructor" (Tactic.optConfig [])) "<;>" (Tactic.first "first" [(group "|" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hp)]))) (group "|" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `h)])))]))]))))) [] (Tactic.exact "exact" `hq)]))) (Termination.suffix [] []) [])))"#,
     },
 ];
 
@@ -2496,7 +2500,7 @@ const SCOPE_IN_COMMANDS: &[Accepted] = &[
     },
     Accepted {
         source: "variable (β : Type) in theorem si2 (b : β) : b = b := rfl",
-        tree: r#"(Command.in (Command.variable "variable" [(Term.explicitBinder "(" [`β] [":" (Term.type "Type" [])] [] ")")]) "in" (Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `si2 []) (Command.declSig [(Term.explicitBinder "(" [`b] [":" `β] [] ")")] (Term.typeSpec ":" («term_=_» `b "=" `b))) (Command.declValSimple ":=" `rfl (Termination.suffix [] []) []))))"#,
+        tree: r#"(Command.in (Command.variable [] "variable" [(Term.explicitBinder "(" [`β] [":" (Term.type "Type" [])] [] ")")]) "in" (Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `si2 []) (Command.declSig [(Term.explicitBinder "(" [`b] [":" `β] [] ")")] (Term.typeSpec ":" («term_=_» `b "=" `b))) (Command.declValSimple ":=" `rfl (Termination.suffix [] []) []))))"#,
     },
     Accepted {
         source: "include α in theorem si3 : True := trivial",
@@ -2588,7 +2592,7 @@ const MUTABLE_DO_VARIABLES: &[Accepted] = &[
     },
     Accepted {
         source: "def lm3 (n : Nat) : Nat := Id.run do\n  let mut x : Nat := n\n  for i in [1, 2] do\n    x := x + i\n  return x",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `lm3 []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (Term.app `Id.run [(Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doLet "let" ["mut"] (Term.letConfig []) (Term.letDecl (Term.letIdDecl (Term.letId `x) [] [(Term.typeSpec ":" `Nat)] ":=" `n))) []) (Term.doSeqItem (Term.doFor "for" [(Term.doForDecl [] `i "in" («term[_]» "[" [(num "1") "," (num "2")] "]"))] "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doReassign (Term.letIdDeclNoBinders (Term.letId `x) [] [] ":=" («term_+_» `x "+" `i))) [])])) []) (Term.doSeqItem (Term.doReturn "return" [`x]) [])]))]) (Termination.suffix [] []) []) []))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `lm3 []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (Term.app `Id.run [(Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doLet "let" ["mut"] (Term.letConfig []) (Term.letDecl (Term.letIdDecl (Term.letId `x) [] [(Term.typeSpec ":" `Nat)] ":=" `n))) []) (Term.doSeqItem (Term.doFor "for" [(Term.doForDecl [] `i "in" («term[_]» "[" [(num "1") "," (num "2")] "]"))] [] [] "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doReassign (Term.letIdDeclNoBinders (Term.letId `x) [] [] ":=" («term_+_» `x "+" `i))) [])])) []) (Term.doSeqItem (Term.doReturn "return" [`x]) [])]))]) (Termination.suffix [] []) []) []))"#,
     },
     Accepted {
         source: "def lm4 (n : Nat) (act : Id Nat) : Id Nat := do\n  let mut x ← act\n  x ← act\n  x := x + n\n  return x",
@@ -2600,7 +2604,7 @@ const MUTABLE_DO_VARIABLES: &[Accepted] = &[
     },
     Accepted {
         source: "def lm6 (n : Nat) : Nat := Id.run do\n  let mut x := n\n  for i in [1, 2] do\n    x := x + i\n  return x",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `lm6 []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (Term.app `Id.run [(Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doLet "let" ["mut"] (Term.letConfig []) (Term.letDecl (Term.letIdDecl (Term.letId `x) [] [] ":=" `n))) []) (Term.doSeqItem (Term.doFor "for" [(Term.doForDecl [] `i "in" («term[_]» "[" [(num "1") "," (num "2")] "]"))] "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doReassign (Term.letIdDeclNoBinders (Term.letId `x) [] [] ":=" («term_+_» `x "+" `i))) [])])) []) (Term.doSeqItem (Term.doReturn "return" [`x]) [])]))]) (Termination.suffix [] []) []) []))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `lm6 []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (Term.app `Id.run [(Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doLet "let" ["mut"] (Term.letConfig []) (Term.letDecl (Term.letIdDecl (Term.letId `x) [] [] ":=" `n))) []) (Term.doSeqItem (Term.doFor "for" [(Term.doForDecl [] `i "in" («term[_]» "[" [(num "1") "," (num "2")] "]"))] [] [] "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doReassign (Term.letIdDeclNoBinders (Term.letId `x) [] [] ":=" («term_+_» `x "+" `i))) [])])) []) (Term.doSeqItem (Term.doReturn "return" [`x]) [])]))]) (Termination.suffix [] []) []) []))"#,
     },
 ];
 
@@ -2609,11 +2613,11 @@ const MUTABLE_DO_VARIABLES: &[Accepted] = &[
 const RANGE_ARGUMENTS: &[Accepted] = &[
     Accepted {
         source: "def ra1 (xs : Array Nat) (f : Nat → Std.Rco Nat → Nat) (range : Nat) : Nat := f range 0...<xs.size",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `ra1 []) (Command.optDeclSig [(Term.explicitBinder "(" [`xs] [":" (Term.app `Array [`Nat])] [] ")") (Term.explicitBinder "(" [`f] [":" (Term.arrow `Nat "→" (Term.arrow (Term.app `Std.Rco [`Nat]) "→" `Nat))] [] ")") (Term.explicitBinder "(" [`range] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (Term.app `f [`range (Std.«term_...<_» (num "0") "...<" `xs.size)]) (Termination.suffix [] []) []) []))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `ra1 []) (Command.optDeclSig [(Term.explicitBinder "(" [`xs] [":" (Term.app `Array [`Nat])] [] ")") (Term.explicitBinder "(" [`f] [":" (Term.arrow `Nat "→" (Term.arrow (Term.app `Std.Rco [`Nat]) "→" `Nat))] [] ")") (Term.explicitBinder "(" [`range] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (Std.«term_...<_» (Term.app `f [`range (num "0")]) "...<" `xs.size) (Termination.suffix [] []) []) []))"#,
     },
     Accepted {
         source: "def ra2 (f : Std.Rco Nat → Nat) (n : Nat) : Nat := f 0...<n + 1",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `ra2 []) (Command.optDeclSig [(Term.explicitBinder "(" [`f] [":" (Term.arrow (Term.app `Std.Rco [`Nat]) "→" `Nat)] [] ")") (Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (Term.app `f [(Std.«term_...<_» (num "0") "...<" («term_+_» `n "+" (num "1")))]) (Termination.suffix [] []) []) []))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `ra2 []) (Command.optDeclSig [(Term.explicitBinder "(" [`f] [":" (Term.arrow (Term.app `Std.Rco [`Nat]) "→" `Nat)] [] ")") (Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (Std.«term_...<_» (Term.app `f [(num "0")]) "...<" («term_+_» `n "+" (num "1"))) (Termination.suffix [] []) []) []))"#,
     },
     Accepted {
         source: "def ra3 (n : Nat) : List Nat := (0...<n).toList",
@@ -2626,7 +2630,7 @@ const RANGE_ARGUMENTS: &[Accepted] = &[
 const CONSTRUCTOR_DOC_LAYOUTS: &[Accepted] = &[
     Accepted {
         source: "structure CD1 where\n  /-- The constructor. -/\n  mk ::\n  x : Nat",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.structure (Command.structureTk "structure") (Command.declId `CD1 []) (Command.optDeclSig [] []) [] ["where" [(Command.structCtor (Command.declModifiers [(Command.docComment "/--" "The constructor. -/")] [] [] [] [] [] []) `mk [] "::")] (Command.structFields [(Command.structSimpleBinder (Command.declModifiers [] [] [] [] [] [] []) `x (Command.optDeclSig [] [(Term.typeSpec ":" `Nat)]) [])])] (Command.optDeriving [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.structure (Command.structureTk "structure") (Command.declId `CD1 []) (Command.optDeclSig [] []) [] ["where" [(Command.structCtor (Command.declModifiers [(Command.docComment "/--" (Command.commentBody "The constructor." "-/"))] [] [] [] [] [] []) `mk [] "::")] (Command.structFields [(Command.structSimpleBinder (Command.declModifiers [] [] [] [] [] [] []) `x (Command.optDeclSig [] [(Term.typeSpec ":" `Nat)]) [])])] (Command.optDeriving [])))"#,
     },
     Accepted {
         source: "structure CD2 where\n  private mk ::\n  x : Nat",
@@ -2634,11 +2638,11 @@ const CONSTRUCTOR_DOC_LAYOUTS: &[Accepted] = &[
     },
     Accepted {
         source: "inductive CD3\n  /-- One. -/\n  | one\n  /-- Two. -/\n  | two",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `CD3 []) (Command.optDeclSig [] []) [] [(Command.ctor [(Command.docComment "/--" "One. -/")] "|" (Command.declModifiers [] [] [] [] [] [] []) `one (Command.optDeclSig [] [])) (Command.ctor [(Command.docComment "/--" "Two. -/")] "|" (Command.declModifiers [] [] [] [] [] [] []) `two (Command.optDeclSig [] []))] [] (Command.optDeriving [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `CD3 []) (Command.optDeclSig [] []) [] [(Command.ctor [(Command.docComment "/--" (Command.commentBody "One." "-/"))] "|" (Command.declModifiers [] [] [] [] [] [] []) `one (Command.optDeclSig [] [])) (Command.ctor [(Command.docComment "/--" (Command.commentBody "Two." "-/"))] "|" (Command.declModifiers [] [] [] [] [] [] []) `two (Command.optDeclSig [] []))] [] (Command.optDeriving []) []))"#,
     },
     Accepted {
         source: "inductive CD4\n  | one\n  | two",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `CD4 []) (Command.optDeclSig [] []) [] [(Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `one (Command.optDeclSig [] [])) (Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `two (Command.optDeclSig [] []))] [] (Command.optDeriving [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `CD4 []) (Command.optDeclSig [] []) [] [(Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `one (Command.optDeclSig [] [])) (Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `two (Command.optDeclSig [] []))] [] (Command.optDeriving []) []))"#,
     },
 ];
 
@@ -2885,7 +2889,7 @@ const LET_REC_TACTICS_AND_BRACKETED_SEQUENCES: &[Accepted] = &[
     },
     Accepted {
         source: "theorem b2 (P Q : Prop) (h : P) (q : Q) : P ∧ Q := by\n  constructor\n  { exact h }\n  { exact q }",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `b2 []) (Command.declSig [(Term.explicitBinder "(" [`P `Q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`h] [":" `P] [] ")") (Term.explicitBinder "(" [`q] [":" `Q] [] ")")] (Term.typeSpec ":" («term_∧_» `P "∧" `Q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.constructor "constructor") [] (Tactic.tacticSeqBracketed "{" [(Tactic.exact "exact" `h)] "}") [] (Tactic.tacticSeqBracketed "{" [(Tactic.exact "exact" `q)] "}")]))) (Termination.suffix [] []) [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `b2 []) (Command.declSig [(Term.explicitBinder "(" [`P `Q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`h] [":" `P] [] ")") (Term.explicitBinder "(" [`q] [":" `Q] [] ")")] (Term.typeSpec ":" («term_∧_» `P "∧" `Q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.constructor "constructor" (Tactic.optConfig [])) [] (Tactic.tacticSeqBracketed "{" [(Tactic.exact "exact" `h)] "}") [] (Tactic.tacticSeqBracketed "{" [(Tactic.exact "exact" `q)] "}")]))) (Termination.suffix [] []) [])))"#,
     },
     Accepted {
         source: "theorem b3 (P : Prop) (h : P) : P := by { intros; exact h }",
@@ -2900,15 +2904,15 @@ const LET_REC_TACTICS_AND_BRACKETED_SEQUENCES: &[Accepted] = &[
 const FOR_PATTERNS_AND_DO_LET_REC: &[Accepted] = &[
     Accepted {
         source: "def fp1 (l : List (Nat × Nat)) : Nat := Id.run do\n  let mut s := 0\n  for ⟨a, b⟩ in l do\n    s := s + a + b\n  return s",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `fp1 []) (Command.optDeclSig [(Term.explicitBinder "(" [`l] [":" (Term.app `List [(Term.paren (Term.hygienicLParen "(" (hygieneInfo `[anonymous])) («term_×_» `Nat "×" `Nat) ")")])] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (Term.app `Id.run [(Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doLet "let" ["mut"] (Term.letConfig []) (Term.letDecl (Term.letIdDecl (Term.letId `s) [] [] ":=" (num "0")))) []) (Term.doSeqItem (Term.doFor "for" [(Term.doForDecl [] (Term.anonymousCtor "⟨" [`a "," `b] "⟩") "in" `l)] "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doReassign (Term.letIdDeclNoBinders (Term.letId `s) [] [] ":=" («term_+_» («term_+_» `s "+" `a) "+" `b))) [])])) []) (Term.doSeqItem (Term.doReturn "return" [`s]) [])]))]) (Termination.suffix [] []) []) []))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `fp1 []) (Command.optDeclSig [(Term.explicitBinder "(" [`l] [":" (Term.app `List [(Term.paren (Term.hygienicLParen "(" (hygieneInfo `[anonymous])) («term_×_» `Nat "×" `Nat) ")")])] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (Term.app `Id.run [(Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doLet "let" ["mut"] (Term.letConfig []) (Term.letDecl (Term.letIdDecl (Term.letId `s) [] [] ":=" (num "0")))) []) (Term.doSeqItem (Term.doFor "for" [(Term.doForDecl [] (Term.anonymousCtor "⟨" [`a "," `b] "⟩") "in" `l)] [] [] "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doReassign (Term.letIdDeclNoBinders (Term.letId `s) [] [] ":=" («term_+_» («term_+_» `s "+" `a) "+" `b))) [])])) []) (Term.doSeqItem (Term.doReturn "return" [`s]) [])]))]) (Termination.suffix [] []) []) []))"#,
     },
     Accepted {
         source: "def fp2 (l : List (Nat × Nat)) : Nat := Id.run do\n  let mut s := 0\n  for (a, _) in l do\n    s := s + a\n  return s",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `fp2 []) (Command.optDeclSig [(Term.explicitBinder "(" [`l] [":" (Term.app `List [(Term.paren (Term.hygienicLParen "(" (hygieneInfo `[anonymous])) («term_×_» `Nat "×" `Nat) ")")])] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (Term.app `Id.run [(Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doLet "let" ["mut"] (Term.letConfig []) (Term.letDecl (Term.letIdDecl (Term.letId `s) [] [] ":=" (num "0")))) []) (Term.doSeqItem (Term.doFor "for" [(Term.doForDecl [] (Term.tuple (Term.hygienicLParen "(" (hygieneInfo `[anonymous])) [`a "," [(Term.hole "_")]] ")") "in" `l)] "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doReassign (Term.letIdDeclNoBinders (Term.letId `s) [] [] ":=" («term_+_» `s "+" `a))) [])])) []) (Term.doSeqItem (Term.doReturn "return" [`s]) [])]))]) (Termination.suffix [] []) []) []))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `fp2 []) (Command.optDeclSig [(Term.explicitBinder "(" [`l] [":" (Term.app `List [(Term.paren (Term.hygienicLParen "(" (hygieneInfo `[anonymous])) («term_×_» `Nat "×" `Nat) ")")])] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (Term.app `Id.run [(Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doLet "let" ["mut"] (Term.letConfig []) (Term.letDecl (Term.letIdDecl (Term.letId `s) [] [] ":=" (num "0")))) []) (Term.doSeqItem (Term.doFor "for" [(Term.doForDecl [] (Term.tuple (Term.hygienicLParen "(" (hygieneInfo `[anonymous])) [`a "," [(Term.hole "_")]] ")") "in" `l)] [] [] "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doReassign (Term.letIdDeclNoBinders (Term.letId `s) [] [] ":=" («term_+_» `s "+" `a))) [])])) []) (Term.doSeqItem (Term.doReturn "return" [`s]) [])]))]) (Termination.suffix [] []) []) []))"#,
     },
     Accepted {
         source: "def fp3 (l : List Nat) : Nat := Id.run do\n  let mut s := 0\n  for x in l do\n    s := s + x\n  return s",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `fp3 []) (Command.optDeclSig [(Term.explicitBinder "(" [`l] [":" (Term.app `List [`Nat])] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (Term.app `Id.run [(Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doLet "let" ["mut"] (Term.letConfig []) (Term.letDecl (Term.letIdDecl (Term.letId `s) [] [] ":=" (num "0")))) []) (Term.doSeqItem (Term.doFor "for" [(Term.doForDecl [] `x "in" `l)] "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doReassign (Term.letIdDeclNoBinders (Term.letId `s) [] [] ":=" («term_+_» `s "+" `x))) [])])) []) (Term.doSeqItem (Term.doReturn "return" [`s]) [])]))]) (Termination.suffix [] []) []) []))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `fp3 []) (Command.optDeclSig [(Term.explicitBinder "(" [`l] [":" (Term.app `List [`Nat])] [] ")")] [(Term.typeSpec ":" `Nat)]) (Command.declValSimple ":=" (Term.app `Id.run [(Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doLet "let" ["mut"] (Term.letConfig []) (Term.letDecl (Term.letIdDecl (Term.letId `s) [] [] ":=" (num "0")))) []) (Term.doSeqItem (Term.doFor "for" [(Term.doForDecl [] `x "in" `l)] [] [] "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doReassign (Term.letIdDeclNoBinders (Term.letId `s) [] [] ":=" («term_+_» `s "+" `x))) [])])) []) (Term.doSeqItem (Term.doReturn "return" [`s]) [])]))]) (Termination.suffix [] []) []) []))"#,
     },
     Accepted {
         source: "def dr1 (n : Nat) : Nat := Id.run do\n  let rec go (k : Nat) : Nat := k\n  return go n",
@@ -3310,15 +3314,15 @@ const SIMP_RULE_COMMAS_AND_SHOW_BINDERS: &[Accepted] = &[
 const CONSTRUCTOR_NAMES_AND_MODIFIERS: &[Accepted] = &[
     Accepted {
         source: "inductive KeywordCtorRows (σ : Type) where\n  /-- pure -/\n  | pure : σ → KeywordCtorRows σ\n  /-- return -/\n  | return : σ → KeywordCtorRows σ\n  | break    : σ → KeywordCtorRows σ",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `KeywordCtorRows []) (Command.optDeclSig [(Term.explicitBinder "(" [`σ] [":" (Term.type "Type" [])] [] ")")] []) ["where"] [(Command.ctor [(Command.docComment "/--" "pure -/")] "|" (Command.declModifiers [] [] [] [] [] [] []) `pure (Command.optDeclSig [] [(Term.typeSpec ":" (Term.arrow `σ "→" (Term.app `KeywordCtorRows [`σ])))])) (Command.ctor [(Command.docComment "/--" "return -/")] "|" (Command.declModifiers [] [] [] [] [] [] []) `return (Command.optDeclSig [] [(Term.typeSpec ":" (Term.arrow `σ "→" (Term.app `KeywordCtorRows [`σ])))])) (Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `break (Command.optDeclSig [] [(Term.typeSpec ":" (Term.arrow `σ "→" (Term.app `KeywordCtorRows [`σ])))]))] [] (Command.optDeriving [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `KeywordCtorRows []) (Command.optDeclSig [(Term.explicitBinder "(" [`σ] [":" (Term.type "Type" [])] [] ")")] []) ["where"] [(Command.ctor [(Command.docComment "/--" (Command.commentBody "pure" "-/"))] "|" (Command.declModifiers [] [] [] [] [] [] []) `pure (Command.optDeclSig [] [(Term.typeSpec ":" (Term.arrow `σ "→" (Term.app `KeywordCtorRows [`σ])))])) (Command.ctor [(Command.docComment "/--" (Command.commentBody "return" "-/"))] "|" (Command.declModifiers [] [] [] [] [] [] []) `return (Command.optDeclSig [] [(Term.typeSpec ":" (Term.arrow `σ "→" (Term.app `KeywordCtorRows [`σ])))])) (Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `break (Command.optDeclSig [] [(Term.typeSpec ":" (Term.arrow `σ "→" (Term.app `KeywordCtorRows [`σ])))]))] [] (Command.optDeriving []) []))"#,
     },
     Accepted {
         source: "inductive ProtectedCtorRows (r : Nat → Nat → Prop) : Nat → Nat → Prop where\n  | protected inl {a c} : r a c → ProtectedCtorRows r a c",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `ProtectedCtorRows []) (Command.optDeclSig [(Term.explicitBinder "(" [`r] [":" (Term.arrow `Nat "→" (Term.arrow `Nat "→" (Term.prop "Prop")))] [] ")")] [(Term.typeSpec ":" (Term.arrow `Nat "→" (Term.arrow `Nat "→" (Term.prop "Prop"))))]) ["where"] [(Command.ctor [] "|" (Command.declModifiers [] [] [] [(Command.protected "protected")] [] [] []) `inl (Command.optDeclSig [(Term.implicitBinder "{" [`a `c] [] "}")] [(Term.typeSpec ":" (Term.arrow (Term.app `r [`a `c]) "→" (Term.app `ProtectedCtorRows [`r `a `c])))]))] [] (Command.optDeriving [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `ProtectedCtorRows []) (Command.optDeclSig [(Term.explicitBinder "(" [`r] [":" (Term.arrow `Nat "→" (Term.arrow `Nat "→" (Term.prop "Prop")))] [] ")")] [(Term.typeSpec ":" (Term.arrow `Nat "→" (Term.arrow `Nat "→" (Term.prop "Prop"))))]) ["where"] [(Command.ctor [] "|" (Command.declModifiers [] [] [] [(Command.protected "protected")] [] [] []) `inl (Command.optDeclSig [(Term.implicitBinder "{" [`a `c] [] "}")] [(Term.typeSpec ":" (Term.arrow (Term.app `r [`a `c]) "→" (Term.app `ProtectedCtorRows [`r `a `c])))]))] [] (Command.optDeriving []) []))"#,
     },
     Accepted {
         source: "inductive InnerDocCtorRows : Type where\n  | /-- The first. -/\n    first\n  | /-- The second. -/\n    second (n : Nat)",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `InnerDocCtorRows []) (Command.optDeclSig [] [(Term.typeSpec ":" (Term.type "Type" []))]) ["where"] [(Command.ctor [] "|" (Command.declModifiers [(Command.docComment "/--" "The first. -/")] [] [] [] [] [] []) `first (Command.optDeclSig [] [])) (Command.ctor [] "|" (Command.declModifiers [(Command.docComment "/--" "The second. -/")] [] [] [] [] [] []) `second (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] []))] [] (Command.optDeriving [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `InnerDocCtorRows []) (Command.optDeclSig [] [(Term.typeSpec ":" (Term.type "Type" []))]) ["where"] [(Command.ctor [] "|" (Command.declModifiers [(Command.docComment "/--" (Command.commentBody "The first." "-/"))] [] [] [] [] [] []) `first (Command.optDeclSig [] [])) (Command.ctor [] "|" (Command.declModifiers [(Command.docComment "/--" (Command.commentBody "The second." "-/"))] [] [] [] [] [] []) `second (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] []))] [] (Command.optDeriving []) []))"#,
     },
 ];
 
@@ -3513,7 +3517,7 @@ const EQUIVALENCES: &[Accepted] = &[Accepted {
 const NAMED_PATTERN_ARGUMENTS: &[Accepted] = &[
     Accepted {
         source: "inductive T where\n  | leaf\n  | inner (l : T) (r : T)",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `T []) (Command.optDeclSig [] []) ["where"] [(Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `leaf (Command.optDeclSig [] [])) (Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `inner (Command.optDeclSig [(Term.explicitBinder "(" [`l] [":" `T] [] ")") (Term.explicitBinder "(" [`r] [":" `T] [] ")")] []))] [] (Command.optDeriving [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `T []) (Command.optDeclSig [] []) ["where"] [(Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `leaf (Command.optDeclSig [] [])) (Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `inner (Command.optDeclSig [(Term.explicitBinder "(" [`l] [":" `T] [] ")") (Term.explicitBinder "(" [`r] [":" `T] [] ")")] []))] [] (Command.optDeriving []) []))"#,
     },
     Accepted {
         source: "def np1 : T → Nat\n  | .inner l@(.inner ..) _ => 1\n  | _ => 0",
@@ -3796,7 +3800,7 @@ const ATTRIBUTED_INSTANCES: &[Accepted] = &[
 const COERCION_ARROW: &[Accepted] = &[
     Accepted {
         source: "theorem co1 {n : Nat} {z : Int} : (↑n : Int) = z ↔ z = n := by\n  constructor <;> intro h <;> exact h.symm",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `co1 []) (Command.declSig [(Term.implicitBinder "{" [`n] [":" `Nat] "}") (Term.implicitBinder "{" [`z] [":" `Int] "}")] (Term.typeSpec ":" («term_↔_» («term_=_» (Term.typeAscription (Term.hygienicLParen "(" (hygieneInfo `[anonymous])) (coeNotation "↑" `n) ":" [`Int] ")") "=" `z) "↔" («term_=_» `z "=" `n)))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.«tactic_<;>_» (Tactic.«tactic_<;>_» (Tactic.constructor "constructor") "<;>" (Tactic.intro "intro" [`h])) "<;>" (Tactic.exact "exact" `h.symm))]))) (Termination.suffix [] []) [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `co1 []) (Command.declSig [(Term.implicitBinder "{" [`n] [":" `Nat] "}") (Term.implicitBinder "{" [`z] [":" `Int] "}")] (Term.typeSpec ":" («term_↔_» («term_=_» (Term.typeAscription (Term.hygienicLParen "(" (hygieneInfo `[anonymous])) (coeNotation "↑" `n) ":" [`Int] ")") "=" `z) "↔" («term_=_» `z "=" `n)))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.«tactic_<;>_» (Tactic.«tactic_<;>_» (Tactic.constructor "constructor" (Tactic.optConfig [])) "<;>" (Tactic.intro "intro" [`h])) "<;>" (Tactic.exact "exact" `h.symm))]))) (Termination.suffix [] []) [])))"#,
     },
     Accepted {
         source: "theorem co2 (m n : Nat) : (↑(m + n) : Int) = ↑m + ↑n := by\n  simp",
@@ -3875,11 +3879,11 @@ const DEFINITION_DERIVING: &[Accepted] = &[
 const DO_WHILE: &[Accepted] = &[
     Accepted {
         source: "def wl1 (n : Nat) : Id Nat := do\n  let mut i := 0\n  while i < n do\n    i := i + 1\n  return i",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `wl1 []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" (Term.app `Id [`Nat]))]) (Command.declValSimple ":=" (Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doLet "let" ["mut"] (Term.letConfig []) (Term.letDecl (Term.letIdDecl (Term.letId `i) [] [] ":=" (num "0")))) []) (Term.doSeqItem (Term.doWhile "while" (Term.doIfProp [] («term_<_» `i "<" `n)) "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doReassign (Term.letIdDeclNoBinders (Term.letId `i) [] [] ":=" («term_+_» `i "+" (num "1")))) [])])) []) (Term.doSeqItem (Term.doReturn "return" [`i]) [])])) (Termination.suffix [] []) []) []))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `wl1 []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" (Term.app `Id [`Nat]))]) (Command.declValSimple ":=" (Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doLet "let" ["mut"] (Term.letConfig []) (Term.letDecl (Term.letIdDecl (Term.letId `i) [] [] ":=" (num "0")))) []) (Term.doSeqItem (Term.doWhile "while" (Term.doIfProp [] («term_<_» `i "<" `n)) [] [] "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doReassign (Term.letIdDeclNoBinders (Term.letId `i) [] [] ":=" («term_+_» `i "+" (num "1")))) [])])) []) (Term.doSeqItem (Term.doReturn "return" [`i]) [])])) (Termination.suffix [] []) []) []))"#,
     },
     Accepted {
         source: "def wl2 (n : Nat) : Id Nat := do\n  let mut i := 0\n  while h : i < n do\n    i := i + 1\n  return i",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `wl2 []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" (Term.app `Id [`Nat]))]) (Command.declValSimple ":=" (Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doLet "let" ["mut"] (Term.letConfig []) (Term.letDecl (Term.letIdDecl (Term.letId `i) [] [] ":=" (num "0")))) []) (Term.doSeqItem (Term.doWhile "while" (Term.doIfProp [`h ":"] («term_<_» `i "<" `n)) "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doReassign (Term.letIdDeclNoBinders (Term.letId `i) [] [] ":=" («term_+_» `i "+" (num "1")))) [])])) []) (Term.doSeqItem (Term.doReturn "return" [`i]) [])])) (Termination.suffix [] []) []) []))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `wl2 []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" (Term.app `Id [`Nat]))]) (Command.declValSimple ":=" (Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doLet "let" ["mut"] (Term.letConfig []) (Term.letDecl (Term.letIdDecl (Term.letId `i) [] [] ":=" (num "0")))) []) (Term.doSeqItem (Term.doWhile "while" (Term.doIfProp [`h ":"] («term_<_» `i "<" `n)) [] [] "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doReassign (Term.letIdDeclNoBinders (Term.letId `i) [] [] ":=" («term_+_» `i "+" (num "1")))) [])])) []) (Term.doSeqItem (Term.doReturn "return" [`i]) [])])) (Termination.suffix [] []) []) []))"#,
     },
 ];
 
@@ -3888,23 +3892,23 @@ const DO_WHILE: &[Accepted] = &[
 const INDUCTIVE_MODIFIERS: &[Accepted] = &[
     Accepted {
         source: "private inductive Ia where\n  | a | b",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [(Command.private "private")] [] [] [] []) (Command.inductive "inductive" (Command.declId `Ia []) (Command.optDeclSig [] []) ["where"] [(Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `a (Command.optDeclSig [] [])) (Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `b (Command.optDeclSig [] []))] [] (Command.optDeriving [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [(Command.private "private")] [] [] [] []) (Command.inductive "inductive" (Command.declId `Ia []) (Command.optDeclSig [] []) ["where"] [(Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `a (Command.optDeclSig [] [])) (Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `b (Command.optDeclSig [] []))] [] (Command.optDeriving []) []))"#,
     },
     Accepted {
         source: "public inductive Ib (α : Type) where\n  | mk (x : α)",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [(Command.public "public")] [] [] [] []) (Command.inductive "inductive" (Command.declId `Ib []) (Command.optDeclSig [(Term.explicitBinder "(" [`α] [":" (Term.type "Type" [])] [] ")")] []) ["where"] [(Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `mk (Command.optDeclSig [(Term.explicitBinder "(" [`x] [":" `α] [] ")")] []))] [] (Command.optDeriving [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [(Command.public "public")] [] [] [] []) (Command.inductive "inductive" (Command.declId `Ib []) (Command.optDeclSig [(Term.explicitBinder "(" [`α] [":" (Term.type "Type" [])] [] ")")] []) ["where"] [(Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `mk (Command.optDeclSig [(Term.explicitBinder "(" [`x] [":" `α] [] ")")] []))] [] (Command.optDeriving []) []))"#,
     },
     Accepted {
         source: "@[simp] inductive Ic where\n  | c",
-        tree: r#"(Command.declaration (Command.declModifiers [] [(Term.attributes "@[" [(Term.attrInstance (Term.attrKind []) (Attr.simp "simp" [] [] []))] "]")] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `Ic []) (Command.optDeclSig [] []) ["where"] [(Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `c (Command.optDeclSig [] []))] [] (Command.optDeriving [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [(Term.attributes "@[" [(Term.attrInstance (Term.attrKind []) (Attr.simp "simp" [] [] []))] "]")] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `Ic []) (Command.optDeclSig [] []) ["where"] [(Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `c (Command.optDeclSig [] []))] [] (Command.optDeriving []) []))"#,
     },
     Accepted {
         source: "/-- doc -/\ninductive Id2 where\n  | d",
-        tree: r#"(Command.declaration (Command.declModifiers [(Command.docComment "/--" "doc -/")] [] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `Id2 []) (Command.optDeclSig [] []) ["where"] [(Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `d (Command.optDeclSig [] []))] [] (Command.optDeriving [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [(Command.docComment "/--" (Command.commentBody "doc" "-/"))] [] [] [] [] [] []) (Command.inductive "inductive" (Command.declId `Id2 []) (Command.optDeclSig [] []) ["where"] [(Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `d (Command.optDeclSig [] []))] [] (Command.optDeriving []) []))"#,
     },
     Accepted {
         source: "protected inductive Ie where\n  | e",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [(Command.protected "protected")] [] [] []) (Command.inductive "inductive" (Command.declId `Ie []) (Command.optDeclSig [] []) ["where"] [(Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `e (Command.optDeclSig [] []))] [] (Command.optDeriving [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [(Command.protected "protected")] [] [] []) (Command.inductive "inductive" (Command.declId `Ie []) (Command.optDeclSig [] []) ["where"] [(Command.ctor [] "|" (Command.declModifiers [] [] [] [] [] [] []) `e (Command.optDeclSig [] []))] [] (Command.optDeriving []) []))"#,
     },
 ];
 
@@ -4089,11 +4093,11 @@ const TACTIC_FORMS: &[Accepted] = &[
     },
     Accepted {
         source: "theorem w1 (a b : Nat) (h : a = b) (g : b = 0) : a = 0 := by rwa [h]",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `w1 []) (Command.declSig [(Term.explicitBinder "(" [`a `b] [":" `Nat] [] ")") (Term.explicitBinder "(" [`h] [":" («term_=_» `a "=" `b)] [] ")") (Term.explicitBinder "(" [`g] [":" («term_=_» `b "=" (num "0"))] [] ")")] (Term.typeSpec ":" («term_=_» `a "=" (num "0")))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.tacticRwa__ "rwa" (Tactic.rwRuleSeq "[" [(Tactic.rwRule [] `h)] "]") [])]))) (Termination.suffix [] []) [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `w1 []) (Command.declSig [(Term.explicitBinder "(" [`a `b] [":" `Nat] [] ")") (Term.explicitBinder "(" [`h] [":" («term_=_» `a "=" `b)] [] ")") (Term.explicitBinder "(" [`g] [":" («term_=_» `b "=" (num "0"))] [] ")")] (Term.typeSpec ":" («term_=_» `a "=" (num "0")))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.rwa "rwa" (Tactic.rwRuleSeq "[" [(Tactic.rwRule [] `h)] "]"))]))) (Termination.suffix [] []) [])))"#,
     },
     Accepted {
         source: "theorem w2 (a b : Nat) (h : a = b) (g : a = 0) : b = 0 := by rwa [h] at g",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `w2 []) (Command.declSig [(Term.explicitBinder "(" [`a `b] [":" `Nat] [] ")") (Term.explicitBinder "(" [`h] [":" («term_=_» `a "=" `b)] [] ")") (Term.explicitBinder "(" [`g] [":" («term_=_» `a "=" (num "0"))] [] ")")] (Term.typeSpec ":" («term_=_» `b "=" (num "0")))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.tacticRwa__ "rwa" (Tactic.rwRuleSeq "[" [(Tactic.rwRule [] `h)] "]") [(Tactic.location "at" (Tactic.locationHyp [`g]))])]))) (Termination.suffix [] []) [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `w2 []) (Command.declSig [(Term.explicitBinder "(" [`a `b] [":" `Nat] [] ")") (Term.explicitBinder "(" [`h] [":" («term_=_» `a "=" `b)] [] ")") (Term.explicitBinder "(" [`g] [":" («term_=_» `a "=" (num "0"))] [] ")")] (Term.typeSpec ":" («term_=_» `b "=" (num "0")))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.rwaAt "rwa" (Tactic.rwRuleSeq "[" [(Tactic.rwRule [] `h)] "]") "at" `g)]))) (Termination.suffix [] []) [])))"#,
     },
 ];
 
@@ -4101,11 +4105,11 @@ const TACTIC_FORMS: &[Accepted] = &[
 const TACTIC_BLOCKS: &[Accepted] = &[
     Accepted {
         source: "theorem c1 (p q : Prop) (hp : p) (hq : q) : p ∧ q := by\n  constructor\n  · exact hp\n  · exact hq",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `c1 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.constructor "constructor") [] (Lean.cdot (Lean.cdotTk "·") (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hp)]))) [] (Lean.cdot (Lean.cdotTk "·") (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hq)])))]))) (Termination.suffix [] []) [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `c1 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.constructor "constructor" (Tactic.optConfig [])) [] (Lean.cdot (Lean.cdotTk "·") (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hp)]))) [] (Lean.cdot (Lean.cdotTk "·") (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.exact "exact" `hq)])))]))) (Termination.suffix [] []) [])))"#,
     },
     Accepted {
         source: "theorem c2 (p q : Prop) (hp : p) (hq : q) : p ∧ q := by\n  constructor\n  · skip\n    exact hp\n  · skip; exact hq",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `c2 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.constructor "constructor") [] (Lean.cdot (Lean.cdotTk "·") (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.skip "skip") [] (Tactic.exact "exact" `hp)]))) [] (Lean.cdot (Lean.cdotTk "·") (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.skip "skip") ";" (Tactic.exact "exact" `hq)])))]))) (Termination.suffix [] []) [])))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.theorem "theorem" (Command.declId `c2 []) (Command.declSig [(Term.explicitBinder "(" [`p `q] [":" (Term.prop "Prop")] [] ")") (Term.explicitBinder "(" [`hp] [":" `p] [] ")") (Term.explicitBinder "(" [`hq] [":" `q] [] ")")] (Term.typeSpec ":" («term_∧_» `p "∧" `q))) (Command.declValSimple ":=" (Term.byTactic "by" (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.constructor "constructor" (Tactic.optConfig [])) [] (Lean.cdot (Lean.cdotTk "·") (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.skip "skip") [] (Tactic.exact "exact" `hp)]))) [] (Lean.cdot (Lean.cdotTk "·") (Tactic.tacticSeq (Tactic.tacticSeq1Indented [(Tactic.skip "skip") ";" (Tactic.exact "exact" `hq)])))]))) (Termination.suffix [] []) [])))"#,
     },
 ];
 
@@ -4215,11 +4219,11 @@ const TERM_DO_ELEMENTS: &[Accepted] = &[
     },
     Accepted {
         source: "def tf1 (xs : List Nat) : IO Unit :=\n  for x in xs do\n    IO.println \"x\"",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `tf1 []) (Command.optDeclSig [(Term.explicitBinder "(" [`xs] [":" (Term.app `List [`Nat])] [] ")")] [(Term.typeSpec ":" (Term.app `IO [`Unit]))]) (Command.declValSimple ":=" (Term.termFor "for" [(Term.doForDecl [] `x "in" `xs)] "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doExpr (Term.app `IO.println [(str "\"x\"")])) [])])) (Termination.suffix [] []) []) []))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `tf1 []) (Command.optDeclSig [(Term.explicitBinder "(" [`xs] [":" (Term.app `List [`Nat])] [] ")")] [(Term.typeSpec ":" (Term.app `IO [`Unit]))]) (Command.declValSimple ":=" (Term.termFor "for" [(Term.doForDecl [] `x "in" `xs)] [] [] "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doExpr (Term.app `IO.println [(str "\"x\"")])) [])])) (Termination.suffix [] []) []) []))"#,
     },
     Accepted {
         source: "def tf2 (xs : List Nat) : IO Unit := id <| for x in xs do IO.println \"x\"",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `tf2 []) (Command.optDeclSig [(Term.explicitBinder "(" [`xs] [":" (Term.app `List [`Nat])] [] ")")] [(Term.typeSpec ":" (Term.app `IO [`Unit]))]) (Command.declValSimple ":=" («term_<|_» `id "<|" (Term.termFor "for" [(Term.doForDecl [] `x "in" `xs)] "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doExpr (Term.app `IO.println [(str "\"x\"")])) [])]))) (Termination.suffix [] []) []) []))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `tf2 []) (Command.optDeclSig [(Term.explicitBinder "(" [`xs] [":" (Term.app `List [`Nat])] [] ")")] [(Term.typeSpec ":" (Term.app `IO [`Unit]))]) (Command.declValSimple ":=" («term_<|_» `id "<|" (Term.termFor "for" [(Term.doForDecl [] `x "in" `xs)] [] [] "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doExpr (Term.app `IO.println [(str "\"x\"")])) [])]))) (Termination.suffix [] []) []) []))"#,
     },
     Accepted {
         source: "def tu3 (b : Bool) : IO Unit := (fun (x : IO Unit) => x) (unless b do pure ())",
@@ -4259,11 +4263,11 @@ const BARE_RETURNS: &[Accepted] = &[
 const REPEAT_LOOPS: &[Accepted] = &[
     Accepted {
         source: "def rp1 (n : Nat) : IO Nat := do\n  let mut i := 0\n  repeat\n    if i >= n then break\n    i := i + 1\n  return i",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `rp1 []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" (Term.app `IO [`Nat]))]) (Command.declValSimple ":=" (Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doLet "let" ["mut"] (Term.letConfig []) (Term.letDecl (Term.letIdDecl (Term.letId `i) [] [] ":=" (num "0")))) []) (Term.doSeqItem (Term.doRepeat "repeat" (Term.doSeqIndent [(Term.doSeqItem (Term.doIf "if" (Term.doIfProp [] («term_≥_» `i ">=" `n)) "then" (Term.doSeqIndent [(Term.doSeqItem (Term.doBreak "break") [])]) [] []) []) (Term.doSeqItem (Term.doReassign (Term.letIdDeclNoBinders (Term.letId `i) [] [] ":=" («term_+_» `i "+" (num "1")))) [])])) []) (Term.doSeqItem (Term.doReturn "return" [`i]) [])])) (Termination.suffix [] []) []) []))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `rp1 []) (Command.optDeclSig [(Term.explicitBinder "(" [`n] [":" `Nat] [] ")")] [(Term.typeSpec ":" (Term.app `IO [`Nat]))]) (Command.declValSimple ":=" (Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doLet "let" ["mut"] (Term.letConfig []) (Term.letDecl (Term.letIdDecl (Term.letId `i) [] [] ":=" (num "0")))) []) (Term.doSeqItem (Term.doRepeat "repeat" [] [] (Term.doSeqIndent [(Term.doSeqItem (Term.doIf "if" (Term.doIfProp [] («term_≥_» `i ">=" `n)) "then" (Term.doSeqIndent [(Term.doSeqItem (Term.doBreak "break") [])]) [] []) []) (Term.doSeqItem (Term.doReassign (Term.letIdDeclNoBinders (Term.letId `i) [] [] ":=" («term_+_» `i "+" (num "1")))) [])])) []) (Term.doSeqItem (Term.doReturn "return" [`i]) [])])) (Termination.suffix [] []) []) []))"#,
     },
     Accepted {
         source: "def rp2 : IO Unit := do\n  repeat\n    IO.println \"x\"\n    break",
-        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `rp2 []) (Command.optDeclSig [] [(Term.typeSpec ":" (Term.app `IO [`Unit]))]) (Command.declValSimple ":=" (Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doRepeat "repeat" (Term.doSeqIndent [(Term.doSeqItem (Term.doExpr (Term.app `IO.println [(str "\"x\"")])) []) (Term.doSeqItem (Term.doBreak "break") [])])) [])])) (Termination.suffix [] []) []) []))"#,
+        tree: r#"(Command.declaration (Command.declModifiers [] [] [] [] [] [] []) (Command.definition "def" (Command.declId `rp2 []) (Command.optDeclSig [] [(Term.typeSpec ":" (Term.app `IO [`Unit]))]) (Command.declValSimple ":=" (Term.do "do" (Term.doSeqIndent [(Term.doSeqItem (Term.doRepeat "repeat" [] [] (Term.doSeqIndent [(Term.doSeqItem (Term.doExpr (Term.app `IO.println [(str "\"x\"")])) []) (Term.doSeqItem (Term.doBreak "break") [])])) [])])) (Termination.suffix [] []) []) []))"#,
     },
 ];
 

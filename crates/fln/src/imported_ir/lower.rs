@@ -940,8 +940,8 @@ impl<'a> Builder<'a> {
             .and_then(|bytes| bytes.checked_add(info.ssize))
             .and_then(|bytes| usize::try_from(bytes).ok())
             .ok_or_else(|| unsupported(self.name, "packed constructor size"))?;
-        if fields >= fln_rt::abi::MAX_CTOR_FIELDS
-            || scalar_bytes >= fln_rt::abi::MAX_CTOR_SCALARS_SIZE
+        if fields > fln_rt::abi::MAX_CTOR_NUM_OBJS
+            || scalar_bytes > fln_rt::abi::MAX_CTOR_SCALARS_SIZE
             || tag > fln_rt::abi::TAG_MAX_CTOR_TAG
         {
             return Err(unsupported(self.name, "constructor layout"));
@@ -1823,8 +1823,8 @@ impl<'a> Builder<'a> {
             let fields = u16::try_from(info.size)
                 .map_err(|_| IrExecutionError::Limit("constructor fields"))?;
             let scalar_bytes = self.packed_offset(info.usize, info.ssize)?;
-            if usize::from(fields) >= fln_rt::abi::MAX_CTOR_FIELDS
-                || usize::from(scalar_bytes) >= fln_rt::abi::MAX_CTOR_SCALARS_SIZE
+            if usize::from(fields) > fln_rt::abi::MAX_CTOR_NUM_OBJS
+                || usize::from(scalar_bytes) > fln_rt::abi::MAX_CTOR_SCALARS_SIZE
             {
                 return Err(unsupported(self.name, "constructor layout"));
             }

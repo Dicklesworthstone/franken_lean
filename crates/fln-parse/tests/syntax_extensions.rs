@@ -190,7 +190,7 @@ fn the_census_descriptions_parse_and_count() {
     let census = extension_census();
     assert_eq!(
         census.decls().len(),
-        957,
+        985,
         "every Init/Std syntax declaration has its description"
     );
     let wf = census
@@ -1053,12 +1053,9 @@ fn a_census_attribute_is_read_by_its_declaration_only_where_imported() {
         })
         .unwrap_or_else(|error| panic!("{source}: {error:?}"))
     };
-    let bv = grammar_after(&["Std.Tactic.BVDecide.Syntax"], &[]);
-    let found = kinds(parse(&bv, "@[bv_normalize] theorem t : True := trivial").syntax());
-    assert!(
-        found.contains(&name("Lean.Parser.bv_normalize")),
-        "{found:?}"
-    );
+    let wp = grammar_after(&["Std.WP.Tactic"], &[]);
+    let found = kinds(parse(&wp, "@[spec] theorem t : True := trivial").syntax());
+    assert!(found.contains(&name("Lean.Parser.Attr.spec")), "{found:?}");
     let simp = "@[simp] theorem t : True := trivial";
     let prelude = FileGrammar::new(true, &[], Some(name("Test.Extensions"))).expect("prelude");
     let found = kinds(parse(&prelude, simp).syntax());

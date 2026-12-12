@@ -1,16 +1,16 @@
 # EXTERN_BUILTIN_ENVIRONMENT.txt — GENERATED publication envelope.
 schema fln-extern-builtin-environment/1
 extractor	lean-reference-environment-walk-v2
-extern-census-sha256	4226ffe647fbb03f1224b3bc1562cb37c9d4fc7470d643722f7ba84734099899
-builtin-environment-sha256	5ed6b67ef5ba0886aee62e5d0baaa2d66f48c800ac2ec3f3eee225753f693fe2
-builtin-partition-sha256	fda0fca83a69a46222475f2bdb326c2a313fb21a2dfebef8fe6cf0ba507dd496
+extern-census-sha256	452eb1b82ea3df43894e817d45663304a2e12e3f8699ee603f1bfb8a88a7291b
+builtin-environment-sha256	889a0402bb435e6d6f67eb51fd649020497974b7e60f3e812e003af6d2fda43b
+builtin-partition-sha256	21bd1dc7903cacc696c25e9a8ab6bf86e1452213fe5f4052bb008f19b5cdeb95
 partition-policy-sha256	db2d3d1688cd767534521912fb8b399b2efcceb7322b2d5adceaf210480df288
-constant-count	204543
-extern-count	954
-module-count	2270
-attribute-count	175
-toolchain-api-count	76938
-library-code-count	117149
-user-facing-data-count	10456
+constant-count	212552
+extern-count	1031
+module-count	2419
+attribute-count	187
+toolchain-api-count	82945
+library-code-count	118545
+user-facing-data-count	11062
 unresolved-count	0
-manifest-root	sha256:b13c9690169838d5d5e6360a2d5a3bdaf3dc1b91b469c674494b674b612ab67f
+manifest-root	sha256:258d8d1d11e8ddfc7ad10243a26bf3964a068bfb11b90733ea219ed3eb4b2966

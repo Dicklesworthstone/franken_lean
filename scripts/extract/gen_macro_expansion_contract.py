@@ -24,11 +24,11 @@ import subprocess
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "crates/fln-rt/src/macro_expansion_abi_generated.rs"
 FIXTURE = ROOT / "crates/fln-olean/fixtures/ir/MacroLayoutModule.lean"
-PIN = "8c9756b28d64dab099da31a4c09229a9e6a2ef35"
-RELEASE = "https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst"
-ARCHIVE_SHA256 = "fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516"
-IR_SHA256 = "b92dd3951473cb32443ec94bc34223e05f392aa640085c0de442b735a0c01b5a"
-OLEAN_SHA256 = "f6e75f21565d23e5e80c65489d2bbafbbbe9270d0ecb9a6656bf76c21d88d2c0"
+PIN = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"
+RELEASE = "https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.tar.zst"
+ARCHIVE_SHA256 = "2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb"
+IR_SHA256 = "f10423fc4767173afb2b272e3386a340df7867981d71985ce54c325342bd3c17"
+OLEAN_SHA256 = "55b2c984cd2ec4e3b4a9f45afb0f05e110abc9c036444db4a780878d507f1ddf"
 
 
 def checked_digest(path, expected):
@@ -85,11 +85,15 @@ def generate(args):
         raise ValueError("published artifact epoch differs from SUITE.lock")
     checked_digest(args.prelude_ir, IR_SHA256)
     checked_digest(args.prelude_olean, OLEAN_SHA256)
-    decoded = subprocess.run(
-        ["cargo", "run", "--offline", "--quiet", "-p", "fln-olean", "--example",
-         "extract_macro_expansion_abi", "--", str(args.prelude_ir.resolve()),
-         str(args.prelude_olean.resolve())],
-        cwd=ROOT, capture_output=True, text=True, timeout=300)
+    cmd = (
+        [str(args.extractor_bin.resolve()), str(args.prelude_ir.resolve()),
+         str(args.prelude_olean.resolve())]
+        if args.extractor_bin
+        else ["cargo", "run", "--offline", "--quiet", "-p", "fln-olean", "--example",
+              "extract_macro_expansion_abi", "--", str(args.prelude_ir.resolve()),
+              str(args.prelude_olean.resolve())]
+    )
+    decoded = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=300)
     if decoded.returncode:
         raise ValueError(f"native artifact extraction failed: {decoded.stderr}")
     values = json.loads(decoded.stdout)
@@ -129,6 +133,8 @@ def main():
     parser.add_argument("--prelude-ir", required=True, type=pathlib.Path)
     parser.add_argument("--prelude-olean", required=True, type=pathlib.Path)
     parser.add_argument("--lean", help="Optionally cross-check with exact pinned Reference")
+    parser.add_argument("--extractor-bin", type=pathlib.Path,
+                        help="Optional prebuilt extract_macro_expansion_abi binary")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--output", type=pathlib.Path, default=OUTPUT)
     args = parser.parse_args()

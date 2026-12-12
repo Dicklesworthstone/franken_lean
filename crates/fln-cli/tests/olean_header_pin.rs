@@ -260,7 +260,7 @@ fn a_companion_part_the_pin_did_not_write_is_refused_by_name() {
     let Some(home) = std::env::var_os("HOME") else {
         return;
     };
-    let lib = PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean");
+    let lib = PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean");
     if !lib.join("Init/Prelude.olean").is_file() {
         assert!(
             std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),

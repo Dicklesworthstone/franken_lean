@@ -1204,7 +1204,7 @@ impl Context {
         last: bool,
         out: &mut Vec<Syntax>,
     ) -> Result<(), NatDefinitionElabError> {
-        let mut parts = node(element, "doFor", 4)?;
+        let mut parts = node(element, "doFor", 6)?;
         let fallback = if last {
             repeat::state_fallback(&parts[1])?
         } else {
@@ -1271,7 +1271,7 @@ impl Context {
         &mut self,
         syntax: Syntax,
     ) -> Result<Syntax, NatDefinitionElabError> {
-        let mut parts = node(syntax, "nativeDoMutFor", 6)?;
+        let mut parts = node(syntax, "nativeDoMutFor", 8)?;
         let result = parts.pop().expect("loop result");
         let state = children(parts.pop().expect("loop state"))?;
         if state.is_empty() {

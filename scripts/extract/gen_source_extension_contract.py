@@ -465,7 +465,7 @@ def original_const_kind_contract(text, sources):
     if not re.search(r"^namespace Lean\s*$", original, re.M):
         raise ValueError("original constant-kind namespace drift")
     registration = re.search(
-        r"private builtin_initialize (\w+) : MapDeclarationExtension ConstantKind\s*←\s*"
+        r"(?:private )?builtin_initialize (\w+) : MapDeclarationExtension ConstantKind\s*←\s*"
         r"mkMapDeclarationExtension \(asyncMode := \.sync\)", original)
     if registration is None:
         raise ValueError("original constant-kind registration drift")
@@ -477,14 +477,19 @@ def original_const_kind_contract(text, sources):
     map_extension = declaration(extension, "def", "mkMapDeclarationExtension")
     for fragment in [
         "let all := s.toArray.filter (fun (n, _) => env.contains (skipRealize := false) n)",
-        ".uniform all",
+        "{ exported, server := exported, «private» := all }",
     ]:
         if fragment not in map_extension:
             raise ValueError("original constant-kind companion export drift: " + fragment)
     if "def NameMap (α : Type) := Std.TreeMap Name α Name.quickCmp" not in text["src/Lean/Data/NameMap/Basic.lean"]:
         raise ValueError("original constant-kind map order drift")
     add_decl = re.sub(r"\s+", " ", text["src/Lean/AddDecl.lean"])
-    if f"if exportedInfo?.isSome then modifyEnv ({variable}.insert · name kind)" not in add_decl:
+    expected_insert = (
+        f"if exportedInfo?.isSome then "
+        f"if ({variable}.find? (asyncMode := .local) (← getEnv) name).isNone then "
+        f"modifyEnv ({variable}.insert · name kind)"
+    )
+    if expected_insert not in add_decl:
         raise ValueError("original constant-kind logical-export binding drift")
     if f"{variable}.find? (asyncMode := .local) env declName" not in original:
         raise ValueError("original constant-kind lookup drift")
@@ -624,7 +629,11 @@ def render():
     if projection_fields != [("ctorName", "Name"), ("numParams", "Nat"), ("i", "Nat"), ("fromClass", "Bool")]:
         raise ValueError(f"projection function schema drift: {projection_fields}")
     projection_namespace = re.search(r"^namespace (Lean)\s*$", projection, re.M)
-    projection_registration = re.search(r"^builtin_initialize (\w+) : MapDeclarationExtension ProjectionFunctionInfo ← mkMapDeclarationExtension\s*$", projection, re.M)
+    projection_registration = re.search(
+        r"^builtin_initialize (\w+) : MapDeclarationExtension ProjectionFunctionInfo ←\s*mkMapDeclarationExtension(?:\s*\(logWrites\s*:=\s*true\))?\s*$",
+        projection,
+        re.M,
+    )
     if projection_namespace is None or projection_registration is None:
         raise ValueError("projection function extension registration drift")
     if not re.search(r"^structure MapDeclarationExtension \(α : Type\) extends PersistentEnvExtension \(Name × α\) \(Name × α\) \(NameMap α\)", text["src/Lean/EnvExtension.lean"], re.M):
@@ -721,7 +730,7 @@ def render():
     auxiliary = text[files[15]]
     if not re.search(r"^namespace Lean\b", auxiliary, re.M):
         raise ValueError("namespace moved: Lean (AuxRecursor)")
-    if not re.search(r"builtin_initialize\s+auxRecExt\s*:\s*TagDeclarationExtension\s*←\s*mkTagDeclarationExtension\s*\(asyncMode := \.async \.mainEnv\)\s*$", auxiliary, re.M):
+    if not re.search(r"builtin_initialize\s+auxRecExt\s*:\s*TagDeclarationExtension\s*←\s*mkTagDeclarationExtension\s*\(asyncMode := \.async \.mainEnv\)(?:\s*\(logWrites := true\))?\s*$", auxiliary, re.M):
         raise ValueError("extension schema moved: auxRecExt")
     if not re.search(r"def markAuxRecursor \(env : Environment\) \(declName : Name\) : Environment :=\s*\n\s*auxRecExt\.tag env declName\s*$", auxiliary, re.M):
         raise ValueError("auxiliary recursor tagging drift")
@@ -837,7 +846,10 @@ def render():
 
     match_pattern = text["src/Lean/Meta/Match/MatchPatternAttr.lean"]
     namespace = re.search(r"^namespace (Lean)\s*$", match_pattern, re.M)
-    registration = re.search(r"builtin_initialize\s+(\w+)\s*:\s*TagAttribute\s*←\s*registerTagAttribute\s+`match_pattern\b", match_pattern)
+    registration = re.search(
+        r"builtin_initialize\s+(\w+)\s*:\s*TagAttribute\s*←\s*registerTagAttribute\s+(?:\(logWrites\s*:=\s*true\)\s+)?`match_pattern\b",
+        match_pattern,
+    )
     if namespace is None or registration is None:
         raise ValueError("match_pattern attribute registration drift")
     for fragment in ["withExporting (isExporting := !isPrivateName declName)", "if !(← getConstInfo declName).isDefinition then"]:
@@ -977,7 +989,7 @@ def render():
     if not re.search(r"^namespace Lean\s*$", namespaces, re.M):
         raise ValueError("namespace extension namespace drift")
     namespace_decl = re.search(
-        r"private builtin_initialize (\w+) : PersistentEnvExtension Name Name State", namespaces)
+        r"(?:private )?builtin_initialize (\w+) : PersistentEnvExtension Name Name State", namespaces)
     if namespace_decl is None:
         raise ValueError("namespace extension declaration or entry type drift")
     if not re.search(r"let entries := s\.map₂\.toArray\.map \(·\.1\)\s+entries\.qsort \(·\.quickLt\)", namespaces):
@@ -1088,7 +1100,13 @@ def render():
     if order is None:
         raise ValueError("ReducibilityStatus moved")
     statuses = re.findall(r"\|\s*(\w+)", order.group(1))
-    if statuses != ["reducible", "semireducible", "irreducible", "implicitReducible"]:
+    if statuses != [
+        "reducible",
+        "semireducible",
+        "irreducible",
+        "implicitReducible",
+        "instanceReducible",
+    ]:
         raise ValueError(f"ReducibilityStatus constructor drift: {statuses}")
     if not re.search(r"builtin_initialize\s+reducibilityCoreExt\s*:\s*PersistentEnvExtension\s+\(Name × ReducibilityStatus\)\s+\(Name × ReducibilityStatus\)", reducibility):
         raise ValueError("extension schema moved: reducibilityCoreExt")
@@ -1110,8 +1128,11 @@ def render():
     parametric = declaration(attributes, "structure", "ParametricAttribute")
     if not re.search(r"ext\s*:\s*PersistentEnvExtension \(Name × α\) \(Name × α\)", parametric):
         raise ValueError("parametric attribute entry layout drift")
-    register = declaration(attributes, "def", "registerParametricAttribute")
-    if not re.search(r"name\s*:=\s*impl\.ref", register):
+    register_ext = declaration(attributes, "def", "registerParametricAttributeExt")
+    if not re.search(r"name\s*:=\s*ref", register_ext):
+        raise ValueError("parametric attribute extension name drift")
+    register = declaration(attributes, "def", "registerParametricAttribute (impl")
+    if not re.search(r"registerParametricAttributeExt\s*\(α\s*:=\s*α\)\s*impl\.ref", register):
         raise ValueError("parametric attribute extension name drift")
     extern = text[files[13]]
     if not re.search(r"^namespace Lean\b", extern, re.M):
@@ -1164,7 +1185,14 @@ def render():
     deprecated = text["src/Lean/Linter/Deprecated.lean"]
     if not re.search(r"^namespace Lean\.Linter\b", deprecated, re.M):
         raise ValueError("namespace moved: Lean.Linter (Deprecated)")
-    if not re.search(r"builtin_initialize deprecatedAttr : ParametricAttribute DeprecationEntry ←\s*registerParametricAttribute \{\s*\n\s*name := `deprecated\s*$", deprecated, re.M):
+    if not re.search(
+        r"builtin_initialize deprecatedAttr : ParametricAttribute DeprecationEntry ←\s*"
+        r"let ext ← registerParametricAttributeExt \(α := DeprecationEntry\) `Lean\.Linter\.deprecatedAttr\s*"
+        r"\(preserveOrder := false\)\s*"
+        r"registerParametricAttributeForExt \(ext := ext\) \{\s*\n\s*name := `deprecated\s*$",
+        deprecated,
+        re.M,
+    ):
         raise ValueError("deprecated attribute registration drift")
     if re.search(r"\bref\s*:=", declaration(deprecated, "builtin_initialize", "deprecatedAttr")):
         raise ValueError("deprecated attribute persistence identity drift")

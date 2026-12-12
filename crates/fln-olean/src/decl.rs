@@ -1763,7 +1763,11 @@ pub fn decode_chain_constants_from_parts(
     let chain = decode_chain_constants_with_origin(&exported_view, &private_view, budget)?;
     if !server_view.reuses_module_constant_arrays(&exported_view)? {
         let server = DeclDecoder::new(&server_view, budget).decode_module_constants()?;
-        verify_private_superset(&server, &chain.constants)?;
+        verify_private_superset_for_version(
+            &server,
+            &chain.constants,
+            &exported_view.header.lean_version,
+        )?;
     }
     Ok(chain)
 }
@@ -1813,7 +1817,11 @@ pub fn decode_chain_constants_with_origin(
 
     let exported_constants = DeclDecoder::new(exported, budget).decode_module_constants()?;
     let private_constants = DeclDecoder::new(private, budget).decode_module_constants()?;
-    verify_private_superset(&exported_constants, &private_constants)?;
+    verify_private_superset_for_version(
+        &exported_constants,
+        &private_constants,
+        &exported.header.lean_version,
+    )?;
 
     let exported_names: HashSet<&Name> =
         exported_constants.iter().map(ConstantInfo::name).collect();
@@ -1867,7 +1875,35 @@ pub fn decode_chain_constants_with_origin(
 }
 
 /// Check the visible declarations against the private declarations used for admission.
+/// Verify that every exported declaration is present in the private array and
+/// agrees with it under the pinned (`v4.36.0`) `Lean/AddDecl.lean:131` erasure
+/// rules (`isUnsafe := defn.safety != .safe`).
 pub fn verify_private_superset(exported: &[ConstantInfo], private: &[ConstantInfo]) -> DResult<()> {
+    verify_private_superset_with_policy(exported, private, true)
+}
+
+/// Verify companion declaration agreement using the exact `Lean/AddDecl.lean`
+/// partial-definition erasure rule for `lean_version`.
+///
+/// Lean `v4.32.0` (`AddDecl.lean:119`) erased `partial` definitions to safe
+/// axioms (`defn.safety == .unsafe`); from `v4.33.1` through the `v4.36.0` pin
+/// (`AddDecl.lean:131`), both `partial` and `unsafe` definitions erase to
+/// unsafe axioms (`defn.safety != .safe`).
+pub fn verify_private_superset_for_version(
+    exported: &[ConstantInfo],
+    private: &[ConstantInfo],
+    lean_version: &str,
+) -> DResult<()> {
+    let normalized = lean_version.strip_prefix('v').unwrap_or(lean_version);
+    let partial_erases_as_unsafe = normalized != "4.32.0";
+    verify_private_superset_with_policy(exported, private, partial_erases_as_unsafe)
+}
+
+fn verify_private_superset_with_policy(
+    exported: &[ConstantInfo],
+    private: &[ConstantInfo],
+    partial_erases_as_unsafe: bool,
+) -> DResult<()> {
     let mut present = HashMap::with_capacity(private.len());
     for info in private {
         if present.insert(info.name(), info).is_some() {
@@ -1889,14 +1925,20 @@ pub fn verify_private_superset(exported: &[ConstantInfo], private: &[ConstantInf
             });
         };
         // AddDecl.addDeclCore can erase a body from the exported view. Its
-        // replacement axiom copies the full ConstantVal and the safety flag.
-        // A partial definition is erased to a safe axiom at the pin.
+        // replacement axiom copies the full ConstantVal and the safety flag
+        // (`defn.safety != .safe` from v4.33.1 / v4.36.0; `defn.safety == .unsafe`
+        // at legacy v4.32.0).
         let agrees = match (info, counterpart) {
             (ConstantInfo::Axiom(ax), ConstantInfo::Thm(thm)) => {
                 !ax.is_unsafe && ax.base == thm.base
             }
             (ConstantInfo::Axiom(ax), ConstantInfo::Defn(def)) => {
-                ax.is_unsafe == (def.safety == DefinitionSafety::Unsafe) && ax.base == def.base
+                let expected_unsafe = if partial_erases_as_unsafe {
+                    def.safety != DefinitionSafety::Safe
+                } else {
+                    def.safety == DefinitionSafety::Unsafe
+                };
+                ax.is_unsafe == expected_unsafe && ax.base == def.base
             }
             (ConstantInfo::Axiom(ax), ConstantInfo::Opaque(op)) => {
                 ax.is_unsafe == op.is_unsafe && ax.base == op.base
@@ -2120,19 +2162,19 @@ mod tests {
         // array is SMALLER, so neither part alone is the population.
         assert_eq!(
             exported_extra.len(),
-            94,
+            93,
             "exported extraConstNames at the pin"
         );
         assert_eq!(
             private_extra.len(),
-            93,
+            92,
             "private extraConstNames at the pin"
         );
         assert!(
             private_extra.len() < exported_extra.len(),
             "this module is the witness because its private array is the smaller one"
         );
-        assert_eq!(union.len(), 101, "the union at the pin");
+        assert_eq!(union.len(), 100, "the union at the pin");
         assert!(
             union.len() > exported_extra.len() && union.len() > private_extra.len(),
             "the union must exceed BOTH parts, or it is not recovering anything"
@@ -2237,7 +2279,7 @@ mod tests {
         let chained =
             decode_chain_constants_from_parts(&exported, &server, &private, ChainLimits::default())
                 .expect("Init.Prelude's chain decodes");
-        assert_eq!(chained.constants.len(), 2_314, "Init.Prelude at the pin");
+        assert_eq!(chained.constants.len(), 2_352, "Init.Prelude at the pin");
 
         for (expected_position, info) in chained.constants.iter().enumerate() {
             // The scan this replaced: first occurrence wins.
@@ -2352,13 +2394,33 @@ mod tests {
             verify_private_superset(std::slice::from_ref(public), std::slice::from_ref(private))
                 .is_ok()
         };
-        assert!(agrees(&exported, &ConstantInfo::Defn(def.clone())));
-        def.safety = DefinitionSafety::Unsafe;
-        assert!(!agrees(&exported, &ConstantInfo::Defn(def.clone())));
         let unsafe_export = ConstantInfo::Axiom(AxiomVal {
             is_unsafe: true,
             ..ax.clone()
         });
+        // At the v4.36.0 pin (`AddDecl.lean:131`), partial definitions erase to
+        // unsafe axioms (`defn.safety != .safe`); legacy v4.32.0 erased them to
+        // safe axioms.
+        assert!(!agrees(&exported, &ConstantInfo::Defn(def.clone())));
+        assert!(agrees(&unsafe_export, &ConstantInfo::Defn(def.clone())));
+        assert!(
+            verify_private_superset_for_version(
+                std::slice::from_ref(&exported),
+                std::slice::from_ref(&ConstantInfo::Defn(def.clone())),
+                "4.32.0",
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_private_superset_for_version(
+                std::slice::from_ref(&unsafe_export),
+                std::slice::from_ref(&ConstantInfo::Defn(def.clone())),
+                "4.32.0",
+            )
+            .is_err()
+        );
+        def.safety = DefinitionSafety::Unsafe;
+        assert!(!agrees(&exported, &ConstantInfo::Defn(def.clone())));
         assert!(agrees(&unsafe_export, &ConstantInfo::Defn(def.clone())));
         def.safety = DefinitionSafety::Safe;
         let original = ConstantInfo::Defn(def.clone());
@@ -2511,7 +2573,7 @@ mod tests {
         let exported = read("");
         let server = read(".server");
         let private = read(".private");
-        const WITNESS: &str = "Array.zipWithMAux._unary";
+        const WITNESS: &str = "Array.takeWhile";
 
         // The exported part, read on its own, really does hold an axiom.
         let exported_view = OleanView::parse(&exported).expect("exported parses");

@@ -186,7 +186,7 @@ fn pinned_syntax_and_both_auxiliary_recursors_are_reconstructed() {
         .or_else(|| {
             std::env::var_os("HOME").map(|home| {
                 std::path::PathBuf::from(home)
-                    .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+                    .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
             })
         });
     let path = lib.map(|lib| lib.join("Init/Prelude.olean"));

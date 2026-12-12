@@ -3,11 +3,11 @@
 > **@generated** by `scripts/extract/gen_olean_contract.py` (Rule D5/D9, plan Appendix B). DO NOT EDIT.
 > Format constants are derived, never remembered; regenerate with the script.
 >
-> pin: `leanprover/lean4` `v4.32.0` commit `8c9756b28d64dab099da31a4c09229a9e6a2ef35`
+> pin: `leanprover/lean4` `v4.36.0` commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`
 > — tag and commit are **established here**: cross-checked against the pinned
 >   Reference binary's `lean --version` and against every pinned `.olean`
 >   artifact's `lean_version` and `githash` fields.
-> — tree `15bccb750e9d73cd2a40f488bec389504a87896c` is transcribed from `SUITE.lock` and is now
+> — tree `0110413ada2cdec045b398b219cf2916dbcb8831` is transcribed from `SUITE.lock` and is now
 >   **established at the producer**: every run, before anything is
 >   rendered, invokes the one predicate in this repository that establishes
 >   it — `scripts/evidence.py vendor-binding`, the same one
@@ -34,19 +34,19 @@
 >   extractor's own path constants rather than listed, so it cannot fall
 >   behind the reads. A change to any of them is caught; a staged tree
 >   differing from the pin in a file this extractor does not read is not.
-> inventory: `contracts/olean_inventory.json` sha256 `14c1203506c4838059ddda6ba90d62742a4c1e91d0bfe44ed8df193d42c7c2f6`
+> inventory: `contracts/olean_inventory.json` sha256 `22c3be8bb34f9620f42431869b290a4f492c8e0c4ace0eef7e1bc69d24a2ad00`
 > rust: `crates/fln-olean/src/format.rs` (rendered from the same inventory)
 >
 > sources:
-> - `vendor/lean4-src/src/runtime/compact.cpp` (736 lines, sha256 `490928b63b781f43956463bc418e3ab1cd218a4f438b72320a463f8dd12cde2c`)
-> - `vendor/lean4-src/src/runtime/compact.h` (145 lines, sha256 `89c7868a99e9f494313a5ce6286cf41194e60fea0e0c7178947a0f8ad3673ab6`)
+> - `vendor/lean4-src/src/runtime/compact.cpp` (688 lines, sha256 `d2243af4a8d6d774d47cdf781cb15de56e257111b9c84dcd028110c601e75bae`)
+> - `vendor/lean4-src/src/runtime/compact.h` (148 lines, sha256 `01dd04a27a3761c3855e2a271c1267c1b1c2e87948c293800c8a33edf8097a2e`)
 > - `vendor/lean4-src/src/Lean/CompactedRegion.lean` (111 lines, sha256 `56ef2a63c2394faefe590b58a5e3bd239589ddb6657a8523e5b0385800043f94`)
-> - `vendor/lean4-src/src/Lean/Environment.lean` (2835 lines, sha256 `100b207523d1005ae87f62f4e1693806854a35c59cd9b3210dfeeaa875d0ff98`)
-> - `vendor/lean4-src/src/Lean/Elab/Frontend.lean` (383 lines, sha256 `2616fef6e97c0a898d4b0c0e2207675c23396233748e5bf94b38fd72cf76733d`)
+> - `vendor/lean4-src/src/Lean/Environment.lean` (3280 lines, sha256 `e7b97a029388b84c3f69c58e8df9e30064415e34a863781e1843e8c6c15e0e8f`)
+> - `vendor/lean4-src/src/Lean/Elab/Frontend.lean` (420 lines, sha256 `623d22758bdda950ad706bda028c482356b909af9b462a398bcc195707399a56`)
 > - `vendor/lean4-src/src/Lean/Data/Lsp/Internal.lean` (426 lines, sha256 `ebcd1850babf4c78f50d03f76d7d1b15b0bd1f3506a8fb8b29db39682a53f6c2`)
-> - `vendor/lean4-src/src/library/module.cpp` (632 lines, sha256 `7343bfc1691a72d8550e4159e03f22ba528edb1942963f4cf04bb2bfda0b9469`)
-> - `vendor/lean4-src/src/Lean/Server/References.lean` (858 lines, sha256 `b7022ed1a659d5181735d9ef0cd2f13cc2e3f96b11f5ece3e6e5defe8363ee88`)
-> - `vendor/lean4-src/src/Lean/Setup.lean` (204 lines, sha256 `7f085003e696df5c29af1dc1342ef3dfaaca70b6eaa5d357ce832abd49e9554c`)
+> - `vendor/lean4-src/src/library/module.cpp` (648 lines, sha256 `9b85a9a7610e73f240282fe288ad81c8b160fc975caa80bd5b13ddacdd6012a8`)
+> - `vendor/lean4-src/src/Lean/Server/References.lean` (860 lines, sha256 `dd50dee7b2e8443e1a435eaa3f2eb41335aee41ad45b47c98f9a409cd2d0bbc1`)
+> - `vendor/lean4-src/src/Lean/Setup.lean` (219 lines, sha256 `eff05a30636e084ecf7c52e4019a1f5497d48b5b023b73f0e979abde91d419a5`)
 
 ## 1. The fixed header
 
@@ -65,7 +65,7 @@ against the pin's packing `static_assert`). Struct at `vendor/lean4-src/src/libr
 | 88 | flexible | `data` | `size_t[]` | `vendor/lean4-src/src/library/module.cpp:141` |
 
 Accepted versions: **2, 3**
-(`vendor/lean4-src/src/library/module.cpp:492`). v2 is the default format:
+(`vendor/lean4-src/src/library/module.cpp:490`). v2 is the default format:
 compacted data begins immediately at the end of the fixed header. v3
 (`CompactedRegion.save (allowClosures := true)`) appends length-prefixed
 sections after the header: `size_t data_size`, the compacted data, a
@@ -92,13 +92,13 @@ Mechanically-found anchors into the pinned implementation:
 | anchor | role |
 |---|---|
 | `vendor/lean4-src/src/library/module.cpp:273` (`const size_t ALIGN = `) | region payload/base alignment |
-| `vendor/lean4-src/src/runtime/compact.cpp:257` (`void object_compactor::insert_string`) | string layout: header + inline UTF-8, no interior pointers |
-| `vendor/lean4-src/src/runtime/compact.cpp:407` (`void object_compactor::insert_mpz`) | bignum layout: limbs copied after the mpz object; one interior pointer rewritten |
-| `vendor/lean4-src/src/runtime/compact.cpp:368` (`bool object_compactor::insert_closure`) | closure layout (v3 only): m_fun offsets recorded for the trailer relocation table |
-| `vendor/lean4-src/src/runtime/compact.cpp:566` (`object * region_reader::fix_object_ptr`) | load-side pointer fixup: address mapped back to buffer by base-address search |
-| `vendor/lean4-src/src/runtime/compact.cpp:663` (`object * region_reader::read()`) | load walk: mmap-at-base fast path, else sequential object walk with fixups |
+| `vendor/lean4-src/src/runtime/compact.cpp:279` (`object_offset object_compactor::insert_string`) | string layout: header + inline UTF-8, no interior pointers |
+| `vendor/lean4-src/src/runtime/compact.cpp:390` (`object_offset object_compactor::insert_mpz`) | bignum layout: limbs copied after the mpz object; one interior pointer rewritten |
+| `vendor/lean4-src/src/runtime/compact.cpp:357` (`object_offset object_compactor::insert_closure`) | closure layout (v3 only): m_fun offsets recorded for the trailer relocation table |
+| `vendor/lean4-src/src/runtime/compact.cpp:518` (`object * region_reader::fix_object_ptr`) | load-side pointer fixup: address mapped back to buffer by base-address search |
+| `vendor/lean4-src/src/runtime/compact.cpp:615` (`object * region_reader::read()`) | load walk: mmap-at-base fast path, else sequential object walk with fixups |
 | `vendor/lean4-src/src/runtime/compact.h:40` (`class LEAN_EXPORT object_compactor {`) | save-side compactor state |
-| `vendor/lean4-src/src/runtime/compact.h:103` (`class LEAN_EXPORT region_reader {`) | load-side reader state |
+| `vendor/lean4-src/src/runtime/compact.h:106` (`class LEAN_EXPORT region_reader {`) | load-side reader state |
 
 ## 3. Lean-side module structures
 

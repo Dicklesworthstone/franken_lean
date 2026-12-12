@@ -735,9 +735,9 @@ fn local_tactic(
                 vec![leaves.leaf(start + 1)?],
             ));
         }
-        // `decide`, `native_decide` and `omega` are `"…" optConfig` (`Init/Tactics.lean`); the
-        // empty configuration is a node of its own in the pin's tree.
-        "decide" | "native_decide" | "omega" => {
+        // `decide`, `native_decide`, `omega` and `constructor` are `"…" optConfig`
+        // (`Init/Tactics.lean`); the empty configuration is a node of its own in the pin's tree.
+        "decide" | "native_decide" | "omega" | "constructor" => {
             let (config, end) = config(leaves, view, tokens, start + 1, range.end)?;
             if end != range.end {
                 return Err(refusal(view, tokens, end));
@@ -752,7 +752,6 @@ fn local_tactic(
         | "eq_refl"
         | "apply_rfl"
         | "contradiction"
-        | "constructor"
         | "left"
         | "right"
         | "skip"

@@ -57,7 +57,7 @@ fn fixture() -> Option<&'static Fixture> {
                 .or_else(|| {
                     std::env::var_os("HOME").map(|home| {
                         PathBuf::from(home)
-                            .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+                            .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
                     })
                 })
                 .filter(|library| library.is_dir());
@@ -83,6 +83,7 @@ fn fixture() -> Option<&'static Fixture> {
             }
             let mut constants = BTreeMap::new();
             let mut actual_externs = BTreeMap::new();
+            let mut actual_implementations = BTreeMap::new();
             let mut classes = Vec::new();
             let mut instances = Vec::new();
             for module in MODULES {
@@ -125,6 +126,11 @@ fn fixture() -> Option<&'static Fixture> {
                         .into_iter()
                         .filter(|row| row.declaration == name("instLTNat")),
                 );
+                for row in extensions.implemented_by {
+                    if needed.contains_key(&row.declaration) {
+                        actual_implementations.insert(row.declaration, row.implementation);
+                    }
+                }
                 for row in extensions.externs {
                     if !needed.contains_key(&row.declaration) {
                         continue;
@@ -163,7 +169,7 @@ fn fixture() -> Option<&'static Fixture> {
             }
             let mut retained = super::super::actual_dependencies(
                 &decoded,
-                &["Fin.isLt", "BitVec.toFin", "USize.size_pos"],
+                &["Fin.isLt", "BitVec.toFin", "USize.size_pos", "Array.rec"],
             );
             for (label, digest) in &needed {
                 assert_eq!(
@@ -172,6 +178,11 @@ fn fixture() -> Option<&'static Fixture> {
                     "every original model entry retains its actual identity"
                 );
                 retained.insert(label.clone());
+            }
+            for target in actual_implementations.values() {
+                if decoded.contains(target) {
+                    retained.insert(target.clone());
+                }
             }
             let mut environment = Environment::new();
             for label in &retained {
@@ -189,6 +200,12 @@ fn fixture() -> Option<&'static Fixture> {
             );
             for (label, entries) in &actual_externs {
                 environment = externs::register(&environment, label, entries.clone()).unwrap();
+            }
+            for (label, target) in &actual_implementations {
+                if environment.contains(label) && environment.contains(target) {
+                    environment =
+                        fln_elab::implemented_by::register(&environment, label, target).unwrap();
+                }
             }
             // Raw constant decoding does not activate class metadata. Without
             // this actual journal, `<` takes the bounded Nat decision bridge,
@@ -442,8 +459,8 @@ fn actual_pure_words_close_their_model_and_execute_without_io_contracts() {
     with_fixture(|fixture| {
         let base = inventory(DEPENDENCIES);
         let printing = inventory(REPR_DEPENDENCIES);
-        assert_eq!(base.len(), 261);
-        assert_eq!(printing.len(), 111);
+        assert_eq!(base.len(), 263);
+        assert_eq!(printing.len(), 113);
         let base_names: BTreeSet<_> = base.keys().cloned().collect();
         assert_eq!(
             super::super::actual_dependencies(&fixture.environment, &WORD_HELPERS),
@@ -451,7 +468,7 @@ fn actual_pure_words_close_their_model_and_execute_without_io_contracts() {
         );
         let actual_printing =
             super::super::actual_dependencies(&fixture.environment, &["USize.repr"]);
-        assert_eq!(actual_printing.len(), 371);
+        assert_eq!(actual_printing.len(), 375);
         assert_eq!(
             actual_printing
                 .difference(&base_names)

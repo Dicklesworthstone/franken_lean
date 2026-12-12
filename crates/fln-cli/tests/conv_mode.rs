@@ -1406,7 +1406,7 @@ example (a b : Nat) : a + b = b + b := by
   conv =>
     pattern (b + a)
 "#,
-        r#"'pattern' conv tactic failed, pattern was not found"#,
+        r#"`pattern` conv tactic failed, pattern was not found"#,
     ),
     (
         "Unsolved.lean",
@@ -1436,7 +1436,7 @@ example (a : Nat) : a = a := by
     lhs
     congr
 "#,
-        r#"invalid 'congr' conv tactic, application or implication expected"#,
+        r#"invalid `congr` conv tactic, application or implication expected"#,
     ),
 ];
 
@@ -1925,7 +1925,7 @@ fn conv_guards_check_the_focus_and_live_locals_as_the_pin_does() {
 /// alternative and a `fail_if_success` mention (measured against the pinned `lean`, 2026-12-10).
 const CONV_GUARD_ACCEPTED_LINTS: &[(&str, &str)] = &[(
     "GuardScopesAndRecovery.lean",
-    "GuardScopesAndRecovery.lean:3:11: warning: Variable name `h` is not explicitly referenced.\n\nThe binding can be removed (if unused) or named `_` (if used implicitly).\n\nNote: This linter can be disabled with `set_option linter.unusedVariables false`\nGuardScopesAndRecovery.lean:9:11: warning: Variable name `y` is not explicitly referenced.\n\nThe binding can be removed (if unused) or named `_` (if used implicitly).\n\nNote: This linter can be disabled with `set_option linter.unusedVariables false`\n",
+    "GuardScopesAndRecovery.lean:3:11: warning: Variable name `h` is not explicitly referenced.\n\nHint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:\n  [apply] _h\n\nNote: This linter can be disabled with `set_option linter.unusedVariables false`\nGuardScopesAndRecovery.lean:9:11: warning: Variable name `y` is not explicitly referenced.\n\nHint: The binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, prefix the name with `_` to silence this warning:\n  [apply] _y\n\nNote: This linter can be disabled with `set_option linter.unusedVariables false`\n",
 )];
 
 #[test]

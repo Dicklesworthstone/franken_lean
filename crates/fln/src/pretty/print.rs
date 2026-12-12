@@ -538,6 +538,7 @@ impl<'a> Printer<'a> {
             Some(Reducibility::Reducible) => attributes.push("reducible"),
             Some(Reducibility::Irreducible) => attributes.push("irreducible"),
             Some(Reducibility::ImplicitReducible) => attributes.push("implicit_reducible"),
+            Some(Reducibility::InstanceReducible) => attributes.push("instance_reducible"),
             Some(Reducibility::Semireducible) | None => {}
         }
         if self.env.find(name).is_some_and(rfl_bodied) {

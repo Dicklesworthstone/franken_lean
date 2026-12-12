@@ -39,7 +39,7 @@ pub const ROW_ROOT_DOMAIN: &str = "fln.extern-row/1";
 pub const CONTRACT_ROOT_DOMAIN: &str = "fln.extern-row-contract/1";
 /// The declared anti-vacuity population: the pin's extern census, and nothing else.
 /// Moving it is a schema revision, not an edit.
-pub const DECLARED_ROW_COUNT: usize = 954;
+pub const DECLARED_ROW_COUNT: usize = 1031;
 
 /// A load or validation failure. Every failure path is a typed `Result`; nothing
 /// in this module panics on malformed input (FL-INV-07 posture: malformed

@@ -106,7 +106,7 @@ use fln_kernel::council::{
 };
 use fln_kernel::verdict::{Budget, RejectClass};
 use fln_olean::decl::DeclError as OleanDeclarationError;
-use fln_olean::decl::{DeclDecoder, verify_private_superset};
+use fln_olean::decl::{DeclDecoder, verify_private_superset_for_version};
 use fln_olean::region::OleanView;
 use fln_olean::region::{
     ModuleDataView as OleanModuleData, OleanHeader, RegionError as OleanRegionError,
@@ -167,7 +167,7 @@ pub struct OleanDecodeLimits {
 impl OleanDecodeLimits {
     /// Construct limits with an explicit whole-artifact ceiling and the
     /// codec's conservative default object budgets, holding the default
-    /// `SUITE.lock` `.olean` header pin (`v4.32.0`).
+    /// `SUITE.lock` `.olean` header pin (`v4.36.0`).
     pub fn new(max_bytes: usize) -> Self {
         let objects = OleanWalkBudget::default();
         Self {
@@ -1110,11 +1110,14 @@ fn decode_olean_module_artifacts_with(
     // franken_lean-timy's failure mode reached by a different cause. The
     // exported array was decoded above to validate it and was previously
     // discarded; this makes that work load-bearing instead of adding a pass.
-    verify_private_superset(&exported_constants, &constants).map_err(|error| {
-        OleanDecodeError::CompanionDeclaration {
-            part: private_part,
-            error,
-        }
+    verify_private_superset_for_version(
+        &exported_constants,
+        &constants,
+        &public_view.header.lean_version,
+    )
+    .map_err(|error| OleanDecodeError::CompanionDeclaration {
+        part: private_part,
+        error,
     })?;
 
     drop(exported_constants);
@@ -1135,11 +1138,14 @@ fn decode_olean_module_artifacts_with(
                 part: server_part,
                 error,
             })?;
-        verify_private_superset(&server_constants, &constants).map_err(|error| {
-            OleanDecodeError::CompanionDeclaration {
-                part: server_part,
-                error,
-            }
+        verify_private_superset_for_version(
+            &server_constants,
+            &constants,
+            &public_view.header.lean_version,
+        )
+        .map_err(|error| OleanDecodeError::CompanionDeclaration {
+            part: server_part,
+            error,
         })?;
     }
 
@@ -1211,7 +1217,7 @@ impl OleanCheckLimits {
     }
 
     /// Configure an explicit mechanically-verified Lean 4 `.olean` header epoch
-    /// tag (default remains `v4.32.0`). Returns `None` for unrecognized tags.
+    /// tag (default remains `v4.36.0`). Returns `None` for unrecognized tags.
     pub fn with_olean_epoch_tag(mut self, tag: &str) -> Option<Self> {
         self.decode = self.decode.with_olean_epoch_tag(tag)?;
         Some(self)
@@ -11577,7 +11583,7 @@ mod tests {
         let header = OleanWriteHeader {
             version: 2,
             flags: 1,
-            lean_version: "4.32.0",
+            lean_version: fln_olean::pin::PINNED_EPOCH.lean_version,
             githash: fln_olean::format::PIN_COMMIT,
             base_addr: 0x20_000,
         };

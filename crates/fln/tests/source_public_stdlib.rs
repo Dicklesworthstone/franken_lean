@@ -21,7 +21,7 @@ fn name(text: &str) -> Name {
 
 fn reference() -> Option<(PathBuf, PathBuf)> {
     let default = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0"));
+        .map(|home| PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.36.0"));
     let lean = std::env::var_os("FLN_REFERENCE_LEAN")
         .or_else(|| std::env::var_os("FLN_REFERENCE_BIN"))
         .map(PathBuf::from)

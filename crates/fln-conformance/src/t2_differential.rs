@@ -474,6 +474,7 @@ fn merge_olean_attributes(attrs: &mut BTreeMap<Name, BTreeSet<String>>, ext: &So
         ReducibilityStatus::Semireducible => "reducibility:semireducible",
         ReducibilityStatus::Irreducible => "reducibility:irreducible",
         ReducibilityStatus::ImplicitReducible => "reducibility:implicit_reducible",
+        ReducibilityStatus::InstanceReducible => "reducibility:instance_reducible",
     };
     for row in &ext.reducibility {
         tag(

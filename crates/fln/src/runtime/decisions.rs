@@ -136,16 +136,6 @@ impl Preparation<'_> {
         )
         .ok_or_else(|| unsupported("native decision generated ABI row"))?;
         binding.name = primitive.clone();
-        let mut branches = Vec::new();
-        for constructor in ["Decidable.isFalse", "Decidable.isTrue"] {
-            let value = self
-                .specialize_constructor(
-                    &Expr::const_(name(constructor), vec![]),
-                    &[Expr::const_(name("True"), vec![]), proofs::erased_value()],
-                )?
-                .ok_or_else(|| unsupported("native decision constructor adapter"))?;
-            branches.push(value);
-        }
         let natural = Expr::const_(name("Nat"), vec![]);
         let mut value = Expr::const_(primitive, vec![]);
         for index in [1, 0] {
@@ -154,18 +144,7 @@ impl Preparation<'_> {
                 Expr::bvar(index).expect("fixed native decision argument"),
             );
         }
-        let motive = Expr::lam(
-            Name::anonymous(),
-            Expr::const_(name("Bool"), vec![]),
-            decision.clone(),
-            BinderInfo::Default,
-        );
-        value = [motive, branches.remove(0), branches.remove(0), value]
-            .into_iter()
-            .fold(
-                Expr::const_(name("Bool.rec"), vec![Level::one()]),
-                Expr::app,
-            );
+        value = self.native_decision_from_bool(&decision, value)?;
         let mut type_ = decision;
         for _ in 0..2 {
             value = Expr::lam(
@@ -266,6 +245,269 @@ impl Preparation<'_> {
         )))
     }
 
+    /// Construct a closed `Decidable True` from a Boolean expression under either
+    /// the standalone 2-constructor seed (`Decidable.isFalse`/`Decidable.isTrue`)
+    /// or the Lean v4.36+ 1-constructor `class Decidable` (`Decidable.intro`).
+    pub(super) fn native_decision_from_bool(
+        &mut self,
+        decision: &Expr,
+        bool_value: Expr,
+    ) -> Result<Expr, IngressError> {
+        if self.canonical_v436_decidable_family() {
+            return self
+                .specialize_constructor(
+                    &Expr::const_(name("Decidable.intro"), vec![]),
+                    &[
+                        Expr::const_(name("True"), vec![]),
+                        bool_value,
+                        proofs::erased_value(),
+                    ],
+                )?
+                .ok_or_else(|| unsupported("native decision constructor adapter"));
+        }
+        let mut branches = Vec::new();
+        for constructor in ["Decidable.isFalse", "Decidable.isTrue"] {
+            let value = self
+                .specialize_constructor(
+                    &Expr::const_(name(constructor), vec![]),
+                    &[Expr::const_(name("True"), vec![]), proofs::erased_value()],
+                )?
+                .ok_or_else(|| unsupported("native decision constructor adapter"))?;
+            branches.push(value);
+        }
+        let motive = Expr::lam(
+            Name::anonymous(),
+            Expr::const_(name("Bool"), vec![]),
+            decision.clone(),
+            BinderInfo::Default,
+        );
+        Ok([motive, branches.remove(0), branches.remove(0), bool_value]
+            .into_iter()
+            .fold(
+                Expr::const_(name("Bool.rec"), vec![Level::one()]),
+                Expr::app,
+            ))
+    }
+
+    /// Verify the Lean v4.36+ 1-constructor `class Decidable (p : Prop)` family:
+    /// `Decidable.intro : {p : Prop} -> (decide : Bool) -> Bool.Reflects decide p -> Decidable p`,
+    /// its canonical `Decidable.rec`, `Bool.Reflects`, and the canonical `Bool` family.
+    pub(super) fn canonical_v436_decidable_family(&self) -> bool {
+        let prop = Expr::sort(Level::zero());
+        let type0 = Expr::sort(Level::one());
+        let bool_ty = Expr::const_(name("Bool"), vec![]);
+        let dec_ty = Expr::const_(name("Decidable"), vec![]);
+        let reflects = Expr::const_(name("Bool.Reflects"), vec![]);
+        let b = |idx| Expr::bvar(idx).expect("fixed Decidable telescope");
+
+        let expected_induct_ty =
+            Expr::forall_e(Name::anonymous(), prop.clone(), type0, BinderInfo::Default);
+        let Some(ConstantInfo::Induct(induct)) = self.environment.find(&name("Decidable")) else {
+            return false;
+        };
+        if !induct.base.level_params.is_empty()
+            || induct.num_params != 1
+            || induct.num_indices != 0
+            || induct.all != [name("Decidable")]
+            || induct.ctors != [name("Decidable.intro")]
+            || induct.num_nested != 0
+            || induct.is_rec
+            || induct.is_unsafe
+            || induct.is_reflexive
+            || !crate::olean_imports::expr_eqv(&induct.base.type_, &expected_induct_ty)
+        {
+            return false;
+        }
+
+        // @Decidable.intro : {p : Prop} -> (decide : Bool) -> Bool.Reflects decide p -> Decidable p
+        let expected_ctor_ty = Expr::forall_e(
+            Name::anonymous(),
+            prop.clone(),
+            Expr::forall_e(
+                Name::anonymous(),
+                bool_ty.clone(),
+                Expr::forall_e(
+                    Name::anonymous(),
+                    Expr::app(Expr::app(reflects.clone(), b(0)), b(1)),
+                    Expr::app(dec_ty.clone(), b(2)),
+                    BinderInfo::Default,
+                ),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Implicit,
+        );
+        let Some(ConstantInfo::Ctor(ctor)) = self.environment.find(&name("Decidable.intro")) else {
+            return false;
+        };
+        if !ctor.base.level_params.is_empty()
+            || ctor.induct != name("Decidable")
+            || ctor.cidx != 0
+            || ctor.num_params != 1
+            || ctor.num_fields != 2
+            || ctor.is_unsafe
+            || !crate::olean_imports::expr_eqv(&ctor.base.type_, &expected_ctor_ty)
+        {
+            return false;
+        }
+
+        let Some(ConstantInfo::Rec(rec)) = self.environment.find(&name("Decidable.rec")) else {
+            return false;
+        };
+        if rec.base.level_params.len() != 1
+            || rec.all != [name("Decidable")]
+            || rec.num_params != 1
+            || rec.num_indices != 0
+            || rec.num_motives != 1
+            || rec.num_minors != 1
+            || rec.k
+            || rec.is_unsafe
+            || rec.rules.len() != 1
+            || rec.rules[0].ctor != name("Decidable.intro")
+            || rec.rules[0].nfields != 2
+        {
+            return false;
+        }
+        let u = rec.base.level_params[0].clone();
+        let dec_intro = Expr::const_(name("Decidable.intro"), vec![]);
+        let expected_rec_ty = Expr::forall_e(
+            Name::anonymous(),
+            prop.clone(),
+            Expr::forall_e(
+                Name::anonymous(),
+                Expr::forall_e(
+                    Name::anonymous(),
+                    Expr::app(dec_ty.clone(), b(0)),
+                    Expr::sort(Level::param(u)),
+                    BinderInfo::Default,
+                ),
+                Expr::forall_e(
+                    Name::anonymous(),
+                    Expr::forall_e(
+                        Name::anonymous(),
+                        bool_ty.clone(),
+                        Expr::forall_e(
+                            Name::anonymous(),
+                            Expr::app(Expr::app(reflects.clone(), b(0)), b(2)),
+                            Expr::app(
+                                b(2),
+                                Expr::app(Expr::app(Expr::app(dec_intro, b(3)), b(1)), b(0)),
+                            ),
+                            BinderInfo::Default,
+                        ),
+                        BinderInfo::Default,
+                    ),
+                    Expr::forall_e(
+                        Name::anonymous(),
+                        Expr::app(dec_ty, b(2)),
+                        Expr::app(b(2), b(0)),
+                        BinderInfo::Default,
+                    ),
+                    BinderInfo::Default,
+                ),
+                BinderInfo::Implicit,
+            ),
+            BinderInfo::Implicit,
+        );
+        if !crate::olean_imports::expr_eqv(&rec.base.type_, &expected_rec_ty) {
+            return false;
+        }
+        // Recursor rhs: fun {p} {motive} intro decide reflects_decide => intro decide reflects_decide
+        let expected_rhs = Expr::lam(
+            Name::anonymous(),
+            prop.clone(),
+            Expr::lam(
+                Name::anonymous(),
+                Expr::forall_e(
+                    Name::anonymous(),
+                    Expr::app(Expr::const_(name("Decidable"), vec![]), b(0)),
+                    Expr::sort(Level::param(rec.base.level_params[0].clone())),
+                    BinderInfo::Default,
+                ),
+                Expr::lam(
+                    Name::anonymous(),
+                    Expr::forall_e(
+                        Name::anonymous(),
+                        bool_ty.clone(),
+                        Expr::forall_e(
+                            Name::anonymous(),
+                            Expr::app(Expr::app(reflects.clone(), b(0)), b(2)),
+                            Expr::app(
+                                b(2),
+                                Expr::app(
+                                    Expr::app(
+                                        Expr::app(
+                                            Expr::const_(name("Decidable.intro"), vec![]),
+                                            b(3),
+                                        ),
+                                        b(1),
+                                    ),
+                                    b(0),
+                                ),
+                            ),
+                            BinderInfo::Default,
+                        ),
+                        BinderInfo::Default,
+                    ),
+                    Expr::lam(
+                        Name::anonymous(),
+                        bool_ty.clone(),
+                        Expr::lam(
+                            Name::anonymous(),
+                            Expr::app(Expr::app(reflects.clone(), b(0)), b(3)),
+                            Expr::app(Expr::app(b(2), b(1)), b(0)),
+                            BinderInfo::Default,
+                        ),
+                        BinderInfo::Default,
+                    ),
+                    BinderInfo::Default,
+                ),
+                BinderInfo::Implicit,
+            ),
+            BinderInfo::Implicit,
+        );
+        if !crate::olean_imports::expr_eqv(&rec.rules[0].rhs, &expected_rhs) {
+            return false;
+        }
+
+        // Bool.Reflects : Bool -> Prop -> Prop (safe, non-mutual, 0 levels)
+        let expected_reflects_ty = Expr::forall_e(
+            Name::anonymous(),
+            bool_ty,
+            Expr::forall_e(Name::anonymous(), prop.clone(), prop, BinderInfo::Default),
+            BinderInfo::Default,
+        );
+        let Some(ConstantInfo::Defn(reflects_def)) = self.environment.find(&name("Bool.Reflects"))
+        else {
+            return false;
+        };
+        if !reflects_def.base.level_params.is_empty()
+            || reflects_def.safety != fln_env::constants::DefinitionSafety::Safe
+            || reflects_def.all != [name("Bool.Reflects")]
+            || !crate::olean_imports::expr_eqv(&reflects_def.base.type_, &expected_reflects_ty)
+        {
+            return false;
+        }
+
+        // Bool itself must match the canonical seed family.
+        for expected in fln_elab::seed::source_seed_declarations_iter() {
+            if let Declaration::Inductive(block) = expected
+                && block
+                    .types
+                    .iter()
+                    .any(|family| family.base.name == name("Bool"))
+            {
+                return block.types.iter().all(|e| {
+                    matches!(self.environment.find(&e.base.name), Some(ConstantInfo::Induct(a)) if a == e)
+                }) && block.ctors.iter().all(|e| {
+                    matches!(self.environment.find(&e.base.name), Some(ConstantInfo::Ctor(a)) if a == e)
+                }) && block.recursors.iter().all(|e| {
+                    matches!(self.environment.find(&e.base.name), Some(ConstantInfo::Rec(a)) if a == e)
+                });
+            }
+        }
+        false
+    }
+
     // Keep the full contract walk off the hot type-probe frame: most callers
     // are not inspecting Decidable, and allocating cloned ConstantInfo values
     // inline in `decision_representation` consumed bounded host test stacks.
@@ -275,6 +517,7 @@ impl Preparation<'_> {
             // Recognition includes the proof-field aliases and the closed
             // representative. A same-named foreign family cannot acquire this
             // erasure, and a failed check never fills the cached guard.
+            let v436_decidable = self.canonical_v436_decidable_family();
             for expected in fln_elab::seed::source_seed_declarations_iter() {
                 self.tick()?;
                 match expected {
@@ -285,6 +528,14 @@ impl Preparation<'_> {
                                 .any(|label| family.base.name == name(label))
                         }) =>
                     {
+                        if v436_decidable
+                            && block
+                                .types
+                                .iter()
+                                .any(|family| family.base.name == name("Decidable"))
+                        {
+                            continue;
+                        }
                         for expected in &block.types {
                             self.tick()?;
                             if !matches!(

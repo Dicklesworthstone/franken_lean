@@ -305,7 +305,7 @@ fn test_init_and_discover_package() {
     assert!(dir.join("README.md").exists());
 
     let toolchain = std::fs::read_to_string(dir.join("lean-toolchain")).unwrap();
-    assert!(toolchain.contains("v4.32.0"));
+    assert!(toolchain.contains("v4.36.0"));
 
     let gitignore = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
     assert_eq!(gitignore, "/.lake\n");
@@ -319,7 +319,7 @@ fn test_init_and_discover_package() {
     assert_eq!(discovered.default_targets, vec!["algebra_lib"]);
     assert_eq!(
         discovered.lean_toolchain.as_deref(),
-        Some("leanprover/lean4:v4.32.0")
+        Some("leanprover/lean4:v4.36.0")
     );
     assert_eq!(discovered.format, LakeConfigFormat::Toml);
 }
@@ -586,7 +586,7 @@ fn the_std_scaffold_is_the_pins_template_byte_for_byte() {
     let expected: std::collections::BTreeMap<String, String> = [
         (
             ".github/workflows/lean_action_ci.yml",
-            "name: Lean Action CI\n\non:\n  push:\n  pull_request:\n  workflow_dispatch:\n\njobs:\n  build:\n    runs-on: ubuntu-latest\n\n    steps:\n      - uses: actions/checkout@v5\n      - uses: leanprover/lean-action@v1\n",
+            "name: Lean Action CI\n\non:\n  push:\n  pull_request:\n  workflow_dispatch:\n\njobs:\n  build:\n    runs-on: ubuntu-latest\n\n    steps:\n      - uses: actions/checkout@v7\n      - uses: leanprover/lean-action@v1\n",
         ),
         (".gitignore", "/.lake\n"),
         (
@@ -603,7 +603,7 @@ fn the_std_scaffold_is_the_pins_template_byte_for_byte() {
             "lakefile.toml",
             "name = \"demo\"\nversion = \"0.1.0\"\ndefaultTargets = [\"demo\"]\n\n[[lean_lib]]\nname = \"Demo\"\n\n[[lean_exe]]\nname = \"demo\"\nroot = \"Main\"\n",
         ),
-        ("lean-toolchain", "leanprover/lean4:v4.32.0\n"),
+        ("lean-toolchain", "leanprover/lean4:v4.36.0\n"),
     ]
     .into_iter()
     .map(|(path, bytes)| (path.to_owned(), bytes.to_owned()))
@@ -652,14 +652,6 @@ fn lib_and_exe_scaffolds_have_the_pinned_files_contents_and_targets() {
                 "Main.lean".to_owned(),
                 "def main : IO Unit :=\n  IO.println s!\"Hello, world!\"\n".to_owned(),
             );
-            expected.insert(
-                "demo.lean".to_owned(),
-                "-- This module serves as the root of the `demo` library.\n-- Import modules here that should be built as part of the library.\nimport demo.Basic\n".to_owned(),
-            );
-            expected.insert(
-                "demo/Basic.lean".to_owned(),
-                "def hello := \"world\"\n".to_owned(),
-            );
         } else {
             expected.remove("Main.lean");
         }
@@ -681,7 +673,7 @@ fn init_uses_existing_root_and_new_resolves_hierarchical_names() {
         std::fs::read_to_string(dir.join("demo.lean")).unwrap(),
         "def keep := 1\n"
     );
-    assert!(dir.join("demo/Basic.lean").is_file());
+    assert!(!dir.join("demo/Basic.lean").exists());
     assert!(!dir.join("Demo.lean").exists());
     assert_eq!(
         LakeConfig::discover(&dir).unwrap().default_targets,
@@ -703,7 +695,10 @@ fn init_uses_existing_root_and_new_resolves_hierarchical_names() {
     );
 
     let dir = new_package(&parent, "my-tool", Some("exe"), LakeConfigFormat::Toml).unwrap();
-    assert!(tree(&dir)["my-tool.lean"].contains("import «my-tool».Basic\n"));
+    let exe_tree = tree(&dir);
+    assert!(!exe_tree.contains_key("my-tool.lean"));
+    assert!(!exe_tree.contains_key("my-tool/Basic.lean"));
+    assert!(exe_tree.contains_key("Main.lean"));
 
     for name in ["«..».outside", "-..-"] {
         let err = new_package(&parent, name, Some("lib"), LakeConfigFormat::Toml).unwrap_err();

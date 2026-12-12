@@ -46,13 +46,15 @@ pub(crate) struct UnusedBinder {
 }
 
 /// The pin's `logLint` text for `linter.unusedVariables`
-/// (`Lean/Linter/UnusedVariables.lean`, `Lean/Linter/Util.lean`).
+/// (`Lean/Linter/UnusedVariables.lean:573-579`, `Lean/Linter/Util.lean`).
 pub(crate) fn message(name: &Name) -> String {
+    let display = name.to_display_string();
     format!(
-        "Variable name `{}` is not explicitly referenced.\n\nThe binding can be removed \
-         (if unused) or named `_` (if used implicitly).\n\nNote: This linter can be disabled \
-         with `set_option linter.unusedVariables false`",
-        name.to_display_string()
+        "Variable name `{display}` is not explicitly referenced.\n\n\
+         Hint: The binding can be removed (if unused) or named `_` (if used implicitly). \
+         Alternatively, prefix the name with `_` to silence this warning:\n  \
+         [apply] _{display}\n\n\
+         Note: This linter can be disabled with `set_option linter.unusedVariables false`"
     )
 }
 
@@ -1561,7 +1563,7 @@ pub(crate) fn unused_type_binders(command: &Syntax, options: &KVMap) -> Vec<Unus
                 return None;
             }
             let name = args(declaration).get(1).and_then(ident)?;
-            Some(vec![(vec![name], args(node).get(3).into_iter().collect())])
+            Some(vec![(vec![name], args(node).get(5).into_iter().collect())])
         } else {
             None
         }

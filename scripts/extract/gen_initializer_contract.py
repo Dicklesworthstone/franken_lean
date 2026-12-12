@@ -49,11 +49,18 @@ def extract(init, attributes):
     parametric = helper.declaration(attributes, "structure", "ParametricAttribute (α : Type)")
     if not re.search(r"ext\s*:\s*PersistentEnvExtension \(Name × α\) \(Name × α\)", parametric):
         raise ValueError("initializer entry layout drift")
-    export = helper.declaration(attributes, "def", "registerParametricAttribute")
+    export_ext = helper.declaration(attributes, "def", "registerParametricAttributeExt")
     for pattern in [
-        r"name\s*:=\s*impl\.ref",
-        r"if impl\.preserveOrder then\s*decls\.toArray\.reverse\.filterMap",
+        r"name\s*:=\s*ref",
+        r"if preserveOrder then\s*decls\.toArray\.reverse\.filterMap",
         r"\{ exported, server := exported, «private» := all \}",
+    ]:
+        if not re.search(pattern, export_ext):
+            raise ValueError("initializer identity, ordering, or complete private export drift")
+    export = helper.declaration(attributes, "def", "registerParametricAttribute (impl")
+    for pattern in [
+        r"registerParametricAttributeExt\s*\(α\s*:=\s*α\)\s*impl\.ref\s+impl\.preserveOrder\s+impl\.filterExport",
+        r"registerParametricAttributeForExt\s+impl\s+ext",
     ]:
         if not re.search(pattern, export):
             raise ValueError("initializer identity, ordering, or complete private export drift")

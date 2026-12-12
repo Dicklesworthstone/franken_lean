@@ -49,13 +49,13 @@ DYNAMIC_WRAPPERS = ("registerSet",)
 # Raw keyword hits that are legitimately NOT registration sites, each pinned to its
 # anchor so a new unrecognized shape anywhere else refuses the extraction loudly.
 RECONCILE_EXCLUSIONS = {
-    ("register_builtin_option", "vendor/lean4-src/src/Lean/Data/Options.lean:228"):
+    ("register_builtin_option", "vendor/lean4-src/src/Lean/Data/Options.lean:231"):
         "the registerBuiltinOption macro definition",
     ("register_builtin_option", "vendor/lean4-src/src/Lean/Linter/EnvLinter/Basic.lean:90"):
         "an error-message string quoting the keyword",
-    ("register_option", "vendor/lean4-src/src/Lean/Data/Options.lean:231"):
+    ("register_option", "vendor/lean4-src/src/Lean/Data/Options.lean:242"):
         "the registerOption macro definition",
-    ("registerTraceClass", "vendor/lean4-src/src/Lean/Util/Trace.lean:379"):
+    ("registerTraceClass", "vendor/lean4-src/src/Lean/Util/Trace.lean:383"):
         "the registerTraceClass definition itself",
     ("registerSet", "vendor/lean4-src/src/Lean/Linter/Sets.lean:23"):
         "the registerSet definition itself",

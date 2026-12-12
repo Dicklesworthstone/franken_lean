@@ -536,8 +536,6 @@ fn every_kind_init_and_std_use_is_registered_and_every_replay_was_faithful() {
     // register nowhere, so no census row can name them. Exact in both directions — a new
     // unregistered kind fails, and so does a member that stops occurring.
     let remainder: BTreeSet<&str> = [
-        // `Lean/Parser/Term.lean:54`: `nodeFn `Lean.Parser.Command.versoCommentBody …`
-        "Lean.Parser.Command.versoCommentBody",
         // `Lean/Parser/Basic.lean:1871`: `s.mkNode (kind ++ `antiquot_suffix_splice) …`
         "many.antiquot_suffix_splice",
         "optional.antiquot_suffix_splice",
@@ -666,13 +664,20 @@ fn the_g3_ladder_matches_the_checked_in_contract_and_is_topologically_valid() {
         derived.kind_reach().len(),
         count(KIND_USE, "distinct-kinds")
     );
+    let zero_import_roots: BTreeSet<&str> = derived
+        .entries()
+        .iter()
+        .filter(|entry| entry.depth == 0)
+        .map(|entry| {
+            assert!(entry.imports.is_empty());
+            entry.module.as_str()
+        })
+        .collect();
     assert_eq!(
-        derived.entries()[0].module,
-        "Init.Prelude",
-        "Init.Prelude is the unique zero-import root of the Init/Std DAG"
+        zero_import_roots,
+        BTreeSet::from(["Init.Grind.ToInt", "Init.Prelude"]),
+        "zero-import roots of the pinned v4.36.0 Init/Std DAG"
     );
-    assert_eq!(derived.entries()[0].depth, 0);
-    assert!(derived.entries()[0].imports.is_empty());
 
     let rank_by_mod: BTreeMap<&str, usize> = derived
         .entries()
@@ -794,14 +799,21 @@ fn malformed_g3_ladder_inputs_are_refused() {
         Err(LadderError::Schema { .. })
     ));
 
-    let bad_count = REFERENCE_G3_LADDER.replacen("count\tmodules\t1077", "count\tmodules\t1076", 1);
+    let actual_modules = count(KIND_USE, "files");
+    let expected_line = format!("count\tmodules\t{actual_modules}");
+    let wrong_modules = actual_modules - 1;
+    let bad_count = REFERENCE_G3_LADDER.replacen(
+        &expected_line,
+        &format!("count\tmodules\t{wrong_modules}"),
+        1,
+    );
     assert!(matches!(
         G3Ladder::parse(&bad_count),
         Err(LadderError::CountMismatch {
             what: "modules",
-            declared: 1076,
-            found: 1077
-        })
+            declared,
+            found,
+        }) if declared == wrong_modules && found == actual_modules
     ));
 
     // Planted import cycle in synthetic censuses.

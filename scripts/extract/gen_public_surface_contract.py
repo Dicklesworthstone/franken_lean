@@ -31,7 +31,7 @@ RUST = ROOT / "crates/fln-conformance/src/public_surface_generated.rs"
 OPTION_CENSUS = ROOT / "contracts/option_census.ndjson"
 OPTION_PROBE = (
     ROOT
-    / "crates/fln-conformance/evidence/option_census/probe_v4.32.0.jsonl"
+    / "crates/fln-conformance/evidence/option_census/probe_v4.36.0.jsonl"
 )
 CLI_INVENTORY = ROOT / "contracts/CLI_LAKE_INVENTORY.txt"
 CLI_POLICY = ROOT / "ci/CLI_LAKE_POLICY.txt"
@@ -515,8 +515,8 @@ def option_domain(reference: dict[str, str]) -> tuple[dict, list[dict], list[dic
             die(f"{relative(OPTION_CENSUS)}:{number}: rows are not sorted")
         previous = ordering
         rows.append(value)
-    if len(rows) != 660:
-        die(f"option census row count is {len(rows)}, expected 660")
+    if len(rows) != 689:
+        die(f"option census row count is {len(rows)}, expected 689")
     keys = [option_key(row) for row in rows]
     if len(set(keys)) != len(keys):
         die("option census does not produce unique PublicSurface row ids")
@@ -807,7 +807,7 @@ def render_all() -> tuple[dict[Path, str], str, dict[str, int]]:
         (row for product in domain_products for row in product[2]),
         key=lambda row: (row["domain"], row["key"]),
     )
-    if len(domains) != 3 or len(surfaces) != 1010 or len(fixtures) != 43:
+    if len(domains) != 3 or len(surfaces) != 1069 or len(fixtures) != 43:
         die(
             "joined population changed: "
             f"domains={len(domains)} surfaces={len(surfaces)} fixtures={len(fixtures)}"

@@ -91,7 +91,7 @@ fn c_type_info(c_type: &str) -> (usize, usize) {
         "int" | "unsigned" | "uint32_t" => (4, 4),
         "size_t" => (8, 8),
         "uint16_t" => (2, 2),
-        "uint8_t" | "char" => (1, 1),
+        "uint8_t" | "_Atomic(uint8_t)" | "char" => (1, 1),
         "lean_object" => (8, 4),
         other => panic!("layout computer: unmapped C type {other:?}"),
     }
@@ -1716,6 +1716,41 @@ fn export_small_heap_prefix_roundtrip() {
         before + 2,
         "the small-allocator entry point owns exactly one bump"
     );
+    // v4.36.0 lean.h small-object core: heartbeat++ + small_alloc_raw + m_cs_sz init.
+    let core_obj = crate::export::export_lean_alloc_small_object_core(24);
+    assert!(!core_obj.is_null());
+    assert_eq!(core_obj.addr() % 8, 0, "objects are 8-aligned");
+    assert_eq!(export_lean_small_mem_size(core_obj.cast()), 24);
+    export_mi_free(core_obj.cast());
+    assert_eq!(
+        crate::membrane::get_num_heartbeats(),
+        before + 3,
+        "lean_alloc_small_object_core owns exactly one heartbeat bump"
+    );
+    // v4.36.0 lean.h >MI_SMALL_SIZE_MAX inline path calls mi_malloc directly.
+    let med = crate::export::export_mi_malloc(1032);
+    assert!(!med.is_null());
+    assert_eq!(med.addr() % 8, 0, "objects are 8-aligned");
+    assert_eq!(export_lean_small_mem_size(med), 1032);
+    export_mi_free(med);
+    assert_eq!(
+        crate::membrane::get_num_heartbeats(),
+        before + 3,
+        "mi_malloc is downstream of lean.h's explicit heartbeat bump"
+    );
+    // v4.36.0 lean_string_push_cold slow path delegates cleanly on shared strings.
+    // SAFETY: `base` and `pushed` are fresh live strings owned exclusively here
+    // and `pushed` is released below (`export_lean_string_push_cold` consumes `base`).
+    // UNSAFE-LEDGER: FLN-UL-0691
+    #[allow(unsafe_code)]
+    unsafe {
+        let base = crate::object::mk_string_unchecked(b"hi", 2);
+        let pushed = crate::export::export_lean_string_push_cold(base, u32::from(b'!'));
+        let (_, _, slen, sbytes) = crate::object::string_fields(pushed);
+        assert_eq!(slen, 3);
+        assert_eq!(&sbytes[..3], b"hi!");
+        crate::rc::dec_ref(pushed);
+    }
 }
 
 #[test]
@@ -4151,6 +4186,11 @@ fn door_loads_a_reference_built_plugin_end_to_end() {
         "shim.so",
     ]));
 
+    // Pre-seed the process-immortal stdio streams before enabling the allocation
+    // shadow: v4.36.0 generated `initialize_plug` calls `lean_initialize_runtime_module()`,
+    // which otherwise allocates those OnceLock-immortal streams inside the shadow window
+    // when this test runs first in isolation.
+    crate::stdio::initialize_streams();
     shadow::enable();
     {
         // RTLD_NOW on both loads: every undefined symbol — the census demand

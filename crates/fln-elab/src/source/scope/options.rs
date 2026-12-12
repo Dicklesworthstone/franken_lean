@@ -133,7 +133,7 @@ pub const ROWS: &[Row] = &[
     row(
         "genCtorIdx",
         Bool(true),
-        "Lean/Meta/Constructions/CtorIdx.lean:17",
+        "Lean/Meta/Constructions/CtorIdx.lean:21",
         Honored,
     ),
     row(
@@ -172,7 +172,7 @@ pub const ROWS: &[Row] = &[
     row(
         "bootstrap.genMatcherCode",
         Bool(true),
-        "Lean/Meta/Match/Match.lean:1069",
+        "Lean/Meta/Match/Match.lean:1076",
         Inert(
             "disables code generation and `@[inline]` on auxiliary matcher definitions during \
              bootstrap; this engine compiles source matches directly to recursors without \
@@ -190,14 +190,14 @@ pub const ROWS: &[Row] = &[
     row(
         "allowUnsafeReducibility",
         Bool(false),
-        "Lean/ReducibilityAttrs.lean:121",
+        "Lean/ReducibilityAttrs.lean:128",
         Honored,
     ),
     // Read by the default conditional pre-simprocs in tactics/rewrite/simplify.rs.
     row(
         "simprocs",
         Bool(true),
-        "Lean/Meta/Tactic/Simp/Simproc.lean:337",
+        "Lean/Meta/Tactic/Simp/Simproc.lean:320",
         Honored,
     ),
     // Simp may re-synthesize occurrence-assigned theorem dictionaries.
@@ -220,7 +220,7 @@ pub const ROWS: &[Row] = &[
     row(
         "stderrAsMessages",
         Bool(true),
-        "Lean/CoreM.lean:581",
+        "Lean/CoreM.lean:748",
         Honored,
     ),
     // Read by Golem at command entry for `#eval`. Elaboration does not count the pin's
@@ -237,7 +237,7 @@ pub const ROWS: &[Row] = &[
     row(
         "synthInstance.maxHeartbeats",
         Nat(20_000),
-        "Lean/Meta/SynthInstance.lean:19",
+        "Lean/Meta/SynthInstance.lean:20",
         AtLeastDefault,
     ),
     // Both instance search strategies count every consumed dictionary,
@@ -245,7 +245,7 @@ pub const ROWS: &[Row] = &[
     row(
         "synthInstance.maxSize",
         Nat(128),
-        "Lean/Meta/SynthInstance.lean:24",
+        "Lean/Meta/SynthInstance.lean:30",
         Honored,
     ),
     // Read by `Context::unify_pending` (`source.rs`) and `synthesize_instance_input`
@@ -253,7 +253,7 @@ pub const ROWS: &[Row] = &[
     row(
         "maxSynthPendingDepth",
         Nat(1),
-        "Lean/Meta/Basic.lean:456",
+        "Lean/Meta/Basic.lean:630",
         Honored,
     ),
     row(
@@ -289,7 +289,7 @@ pub const ROWS: &[Row] = &[
     row(
         "guard_msgs.diff",
         Bool(true),
-        "Lean/Elab/GuardMsgs.lean:25",
+        "Lean/Elab/GuardMsgs.lean:27",
         Inert("it formats `#guard_msgs` failures, and `#guard_msgs` is not implemented"),
     ),
     // `linter.all` is the default of every linter option left unset (`getLinterAll`), so the
@@ -298,7 +298,7 @@ pub const ROWS: &[Row] = &[
     row(
         "linter.all",
         Bool(false),
-        "Lean/Linter/Init.lean:99",
+        "Lean/Linter/Init.lean:101",
         HonoredOff,
     ),
     row(
@@ -310,7 +310,7 @@ pub const ROWS: &[Row] = &[
     row(
         "linter.unusedSimpArgs",
         Bool(true),
-        "Lean/Elab/Tactic/Simp.lean:675",
+        "Lean/Elab/Tactic/Simp.lean:679",
         Honored,
     ),
     row(
@@ -322,7 +322,7 @@ pub const ROWS: &[Row] = &[
     row(
         "linter.deprecated",
         Bool(true),
-        "Lean/Linter/Deprecated.lean:19",
+        "Lean/Linter/Deprecated.lean:25",
         Honored,
     ),
     row(
@@ -384,7 +384,7 @@ pub const ROWS: &[Row] = &[
     row(
         "linter.deprecated.arg",
         Bool(true),
-        "Lean/Elab/DeprecatedArg.lean:18",
+        "Lean/Elab/DeprecatedArg.lean:19",
         Silent,
     ),
     row(
@@ -449,7 +449,7 @@ pub const ROWS: &[Row] = &[
         Honored,
     ),
     // Read by the source executor: a declaration that uses `sorry` warns while it is true.
-    row("warn.sorry", Bool(true), "Lean/AddDecl.lean:69", Honored),
+    row("warn.sorry", Bool(true), "Lean/AddDecl.lean:71", Honored),
     // Read by the source executor: a class-typed `def` without a reducibility attribute warns
     // while it is true.
     row(
@@ -467,7 +467,7 @@ pub const ROWS: &[Row] = &[
     row(
         "grind.warning",
         Bool(false),
-        "Lean/Meta/Tactic/Grind/Types.lean:77",
+        "Lean/Meta/Tactic/Grind/Types.lean:84",
         Silent,
     ),
     row(
@@ -486,7 +486,7 @@ pub const ROWS: &[Row] = &[
     row(
         "doc.verso",
         Bool(false),
-        "Lean/DocString/Extension.lean:71",
+        "Lean/DocString/Extension.lean:116",
         DefaultOnly,
     ),
     row(

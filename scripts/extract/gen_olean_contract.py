@@ -69,9 +69,9 @@ MAX_ILEAN_CORPUS_BYTES = 512 * 1024 * 1024
 # at extraction time by searching for the definition; drift moves them mechanically.
 COMPACTOR_ANCHORS = [
     ("src/library/module.cpp", r"const size_t ALIGN = ", "region payload/base alignment"),
-    ("src/runtime/compact.cpp", r"void object_compactor::insert_string", "string layout: header + inline UTF-8, no interior pointers"),
-    ("src/runtime/compact.cpp", r"void object_compactor::insert_mpz", "bignum layout: limbs copied after the mpz object; one interior pointer rewritten"),
-    ("src/runtime/compact.cpp", r"bool object_compactor::insert_closure", "closure layout (v3 only): m_fun offsets recorded for the trailer relocation table"),
+    ("src/runtime/compact.cpp", r"object_offset object_compactor::insert_string", "string layout: header + inline UTF-8, no interior pointers"),
+    ("src/runtime/compact.cpp", r"object_offset object_compactor::insert_mpz", "bignum layout: limbs copied after the mpz object; one interior pointer rewritten"),
+    ("src/runtime/compact.cpp", r"object_offset object_compactor::insert_closure", "closure layout (v3 only): m_fun offsets recorded for the trailer relocation table"),
     ("src/runtime/compact.cpp", r"object \* region_reader::fix_object_ptr", "load-side pointer fixup: address mapped back to buffer by base-address search"),
     ("src/runtime/compact.cpp", r"object \* region_reader::read\(\)", "load walk: mmap-at-base fast path, else sequential object walk with fixups"),
     ("src/runtime/compact.h", r"class LEAN_EXPORT object_compactor \{", "save-side compactor state"),
@@ -1417,12 +1417,19 @@ def build_olean_rows(
         )
     )
 
+    compact_fn_line = unique_line(
+        COMPACT_CPP, r"^object_offset object_compactor::compact\(object \* o\) \{"
+    )
+    compact_lines = compact_text.splitlines()
     dispatch = []
-    for line_number, line in enumerate(compact_text.splitlines(), 1):
+    for line_number in range(compact_fn_line, len(compact_lines) + 1):
+        line = compact_lines[line_number - 1]
+        if line_number > compact_fn_line and line.startswith("}"):
+            break
         match = re.search(
-            r"case (Lean[A-Za-z]+):\s+(.+?);(?:\s+break;)?\s*$", line
+            r"case (Lean[A-Za-z]+):\s+(?:return\s+)?(.+?);(?:\s+break;)?\s*$", line
         )
-        if match and 480 <= line_number <= 520:
+        if match:
             dispatch.append((match.group(1), match.group(2).strip(), line_number))
     if len(dispatch) != 11:
         die(f"expected 11 compactor dispatch cases, found {len(dispatch)}")
@@ -1436,13 +1443,13 @@ def build_olean_rows(
             )
         )
     default_line = unique_line(
-        COMPACT_CPP, r"default:\s+r = insert_constructor\(curr\); break;"
+        COMPACT_CPP, r"default:\s+return insert_constructor\(o\);"
     )
     rows.append(
         format_row(
             f"compactor-dispatch:{len(dispatch):04}",
             "compactor",
-            f"ordinal={len(dispatch)};tag=constructor;action=insert_constructor(curr)",
+            f"ordinal={len(dispatch)};tag=constructor;action=insert_constructor(o)",
             source_locator(COMPACT_CPP, default_line),
         )
     )
@@ -1465,7 +1472,7 @@ def build_olean_rows(
         (
             "sharing:root",
             f"position=first-word;width-bits={target['pointer_bits']};encoding=logical-address",
-            r"\*root = to_offset\(o\);",
+            r"\*root = off;",
         ),
         (
             "sharing:null-sentinel",

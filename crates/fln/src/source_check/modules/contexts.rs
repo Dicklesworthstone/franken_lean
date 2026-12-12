@@ -563,9 +563,12 @@ fn exported_header_agrees_with_base(
             ) {
                 return false;
             }
+            // Lean v4.36.0 `Lean.AddDecl.addDeclCore` (`AddDecl.lean:131`)
+            // exports hidden definitions as axioms with `isUnsafe := defn.safety != .safe`,
+            // marking both `unsafe` and `partial` definitions unsafe in the exported header.
             let unsafe_body = match private {
                 ConstantInfo::Axiom(value) => value.is_unsafe,
-                ConstantInfo::Defn(value) => value.safety == DefinitionSafety::Unsafe,
+                ConstantInfo::Defn(value) => value.safety != DefinitionSafety::Safe,
                 ConstantInfo::Thm(_) => false,
                 ConstantInfo::Opaque(value) => value.is_unsafe,
                 _ => return false,
@@ -1940,6 +1943,40 @@ mod tests {
         assert!(exported_header_agrees_with_base(
             &exported_ax,
             &private_unsafe,
+            base_addr,
+            artifact_len
+        ));
+
+        // Lean v4.36.0 (`AddDecl.lean:131`) exports hidden `partial` definitions
+        // as `is_unsafe: true` axioms; an `is_unsafe: false` header must be rejected.
+        let private_partial = ConstantInfo::Defn(DefinitionVal {
+            base: ConstantVal {
+                name: name("Demo.f"),
+                level_params: Vec::new(),
+                type_: mdata_expr(base_addr + offset, 7),
+            },
+            value: natural(2),
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Partial,
+            all: vec![name("Demo.f")],
+        });
+        assert!(exported_header_agrees_with_base(
+            &exported_ax,
+            &private_partial,
+            base_addr,
+            artifact_len
+        ));
+        let exported_safe_ax = ConstantInfo::Axiom(AxiomVal {
+            base: ConstantVal {
+                name: name("Demo.f"),
+                level_params: Vec::new(),
+                type_: mdata_expr(offset, 7),
+            },
+            is_unsafe: false,
+        });
+        assert!(!exported_header_agrees_with_base(
+            &exported_safe_ax,
+            &private_partial,
             base_addr,
             artifact_len
         ));

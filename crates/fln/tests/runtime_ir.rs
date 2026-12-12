@@ -3330,7 +3330,7 @@ fn reference() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|p| {
-                PathBuf::from(p).join(".elan/toolchains/leanprover--lean4---v4.32.0/bin/lean")
+                PathBuf::from(p).join(".elan/toolchains/leanprover--lean4---v4.36.0/bin/lean")
             })
         })?;
     lean.is_file().then_some(lean)

@@ -153,8 +153,8 @@ impl Builder {
                 let size = u64::from(header.cs_sz);
                 if size < minimum
                     || !size.is_multiple_of(8)
-                    || children >= abi::MAX_CTOR_FIELDS
-                    || size - minimum >= abi::MAX_CTOR_SCALARS_SIZE as u64
+                    || children > abi::MAX_CTOR_NUM_OBJS
+                    || size - minimum > abi::MAX_CTOR_SCALARS_SIZE as u64
                 {
                     return Err(contract("invalid extension constructor shape"));
                 }

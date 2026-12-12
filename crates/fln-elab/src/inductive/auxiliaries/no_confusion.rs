@@ -904,12 +904,29 @@ where
         )?;
         let nct_binders = [p_nct.clone(), x_nct.clone(), y_nct.clone()];
         let nct_type = build.close(&nct_binders, sort_v.clone(), false)?;
+        let enum_helper_two_levels = lookup_const(&Name::from_components(["noConfusionTypeEnum"]))
+            .is_some_and(|info| info.constant_val().level_params.len() == 2);
         let nct_body = if constructors.len() == 1 {
             Expr::forall_e(
                 Name::anonymous(),
                 fv(&p_nct),
                 fv(&p_nct),
                 BinderInfo::Default,
+            )
+        } else if enum_helper_two_levels {
+            let ctor_idx = Expr::const_(Name::str(family.clone(), "ctorIdx"), us.clone());
+            app(
+                Expr::const_(
+                    Name::from_components(["noConfusionTypeEnum"]),
+                    vec![enum_level.clone(), v.clone()],
+                ),
+                [
+                    enum_ty.clone(),
+                    ctor_idx,
+                    fv(&p_nct),
+                    fv(&x_nct),
+                    fv(&y_nct),
+                ],
             )
         } else {
             let ctor_idx = Expr::const_(Name::str(family.clone(), "ctorIdx"), us.clone());
@@ -971,6 +988,22 @@ where
             let p_val =
                 build.local(Name::from_components(["p"]), fv(&p_nc), BinderInfo::Default)?;
             build.close(std::slice::from_ref(&p_val), fv(&p_val), true)?
+        } else if enum_helper_two_levels {
+            let ctor_idx = Expr::const_(Name::str(family.clone(), "ctorIdx"), us);
+            app(
+                Expr::const_(
+                    Name::from_components(["noConfusionEnum"]),
+                    vec![enum_level, v],
+                ),
+                [
+                    enum_ty,
+                    ctor_idx,
+                    fv(&p_nc),
+                    fv(&x_nc),
+                    fv(&y_nc),
+                    fv(&h_nc),
+                ],
+            )
         } else {
             let ctor_idx = Expr::const_(Name::str(family.clone(), "ctorIdx"), us);
             app(

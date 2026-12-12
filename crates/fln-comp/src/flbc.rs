@@ -541,9 +541,9 @@ pub(crate) fn invalid_packed_scalar<T>(
 }
 
 pub(crate) fn scalar_projection_in_range(offset: u16, kind: ScalarKind) -> bool {
-    let limit = (abi::MAX_CTOR_FIELDS - 1)
+    let limit = abi::MAX_CTOR_NUM_OBJS
         .saturating_mul(std::mem::size_of::<usize>())
-        .saturating_add(abi::MAX_CTOR_SCALARS_SIZE - 1);
+        .saturating_add(abi::MAX_CTOR_SCALARS_SIZE);
     usize::from(offset).saturating_add(kind.width()) <= limit
 }
 
@@ -3477,14 +3477,14 @@ fn validate_function(program: &Program, function: &Function) -> Result<(), Valid
                         tag: *tag,
                     });
                 }
-                if fields.len() >= abi::MAX_CTOR_FIELDS {
+                if fields.len() > abi::MAX_CTOR_NUM_OBJS {
                     return Err(ValidationError::TooManyCtorFields {
                         function: function.id,
                         pc,
                         count: fields.len(),
                     });
                 }
-                if scalar_bytes.len() >= abi::MAX_CTOR_SCALARS_SIZE {
+                if scalar_bytes.len() > abi::MAX_CTOR_SCALARS_SIZE {
                     return Err(ValidationError::TooManyCtorScalarBytes {
                         function: function.id,
                         pc,
@@ -3516,7 +3516,7 @@ fn validate_function(program: &Program, function: &Function) -> Result<(), Valid
                         tag: *expected_tag,
                     });
                 }
-                if usize::from(*expected_fields) >= abi::MAX_CTOR_FIELDS {
+                if usize::from(*expected_fields) > abi::MAX_CTOR_NUM_OBJS {
                     return Err(ValidationError::CtorFieldShapeOutOfRange {
                         function: function.id,
                         pc,
@@ -3533,7 +3533,7 @@ fn validate_function(program: &Program, function: &Function) -> Result<(), Valid
                 }
             }
             Instruction::CtorFieldDynamic { field, .. } => {
-                if usize::from(*field) >= abi::MAX_CTOR_FIELDS - 1 {
+                if usize::from(*field) >= abi::MAX_CTOR_NUM_OBJS {
                     return Err(ValidationError::CtorFieldIndexOutOfRange {
                         function: function.id,
                         pc,
@@ -3568,7 +3568,7 @@ fn validate_function(program: &Program, function: &Function) -> Result<(), Valid
                         tag: *expected_tag,
                     });
                 }
-                if usize::from(*expected_fields) >= abi::MAX_CTOR_FIELDS {
+                if usize::from(*expected_fields) > abi::MAX_CTOR_NUM_OBJS {
                     return Err(ValidationError::CtorFieldShapeOutOfRange {
                         function: function.id,
                         pc,
@@ -3579,7 +3579,7 @@ fn validate_function(program: &Program, function: &Function) -> Result<(), Valid
                     expected_scalar_bytes,
                     ..
                 } = instruction
-                    && usize::from(*expected_scalar_bytes) >= abi::MAX_CTOR_SCALARS_SIZE
+                    && usize::from(*expected_scalar_bytes) > abi::MAX_CTOR_SCALARS_SIZE
                 {
                     return Err(ValidationError::TooManyCtorScalarBytes {
                         function: function.id,
@@ -3593,14 +3593,14 @@ fn validate_function(program: &Program, function: &Function) -> Result<(), Valid
                 expected_scalar_bytes,
                 ..
             } => {
-                if usize::from(*expected_fields) >= abi::MAX_CTOR_FIELDS {
+                if usize::from(*expected_fields) > abi::MAX_CTOR_NUM_OBJS {
                     return Err(ValidationError::CtorFieldShapeOutOfRange {
                         function: function.id,
                         pc,
                         expected_fields: *expected_fields,
                     });
                 }
-                if usize::from(*expected_scalar_bytes) >= abi::MAX_CTOR_SCALARS_SIZE {
+                if usize::from(*expected_scalar_bytes) > abi::MAX_CTOR_SCALARS_SIZE {
                     return Err(ValidationError::TooManyCtorScalarBytes {
                         function: function.id,
                         pc,
@@ -12299,8 +12299,8 @@ mod codec_tests {
             Err(ValidationError::CtorTagOutOfRange { tag, .. }) if tag == invalid_tag
         ));
 
-        let invalid_shape =
-            u16::try_from(abi::MAX_CTOR_FIELDS).expect("ABI field ceiling fits the wire type");
+        let invalid_shape = u16::try_from(abi::MAX_CTOR_NUM_OBJS + 1)
+            .expect("ABI field ceiling fits the wire type");
         assert!(matches!(
             validate(projection_program(1, invalid_shape, 0)),
             Err(ValidationError::CtorFieldShapeOutOfRange {
@@ -12338,7 +12338,7 @@ mod codec_tests {
             entry.result_ownership = CallableResultOwnership::Erased;
             Program::new(f(0), vec![entry])
         };
-        let max_field = u16::try_from(abi::MAX_CTOR_FIELDS - 2).expect("ABI index fits u16");
+        let max_field = u16::try_from(abi::MAX_CTOR_NUM_OBJS - 1).expect("ABI index fits u16");
         for field in [0, max_field] {
             let checked = validate(program(r(1), r(0), field)).expect("representable field");
             let bytes = encode_canonical(&checked, CodecLimits::default()).expect("encode");
@@ -12527,7 +12527,7 @@ mod codec_tests {
         else {
             panic!("packed constructor");
         };
-        *scalar_bytes = vec![0; abi::MAX_CTOR_SCALARS_SIZE];
+        *scalar_bytes = vec![0; abi::MAX_CTOR_SCALARS_SIZE + 1];
         assert!(matches!(
             validate(invalid_size),
             Err(ValidationError::TooManyCtorScalarBytes { .. })

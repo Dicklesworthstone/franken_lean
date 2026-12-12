@@ -1195,7 +1195,12 @@ impl<'a> FileSession<'a> {
                 if variable {
                     if let Syntax::Node { kind, args, .. } = &mut syntax
                         && *kind == variable_kind
-                        && args.len() == 2
+                        && args.len() == 3
+                        && matches!(
+                            &args[0],
+                            Syntax::Node { kind, args, .. }
+                                if kind == &Name::from_components(["null"]) && args.is_empty()
+                        )
                         && let Some(binders) = args.pop()
                     {
                         return Ok(ScopeCommand::Variable(binders));

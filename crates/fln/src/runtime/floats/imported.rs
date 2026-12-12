@@ -320,24 +320,35 @@ impl Preparation<'_> {
     /// this checked post-admission layout; never fabricate a logical proof.
     fn float_unpack_decision(&mut self, value: Expr) -> Result<(Expr, Expr), IngressError> {
         let shape = self.io_checked_shape(Expr::app(c("Decidable"), c("True")))?;
-        let [no, yes] = shape.constructors.as_slice() else {
-            return Err(unsupported("Float logical decision constructors"));
+        let body = match shape.constructors.as_slice() {
+            [no, yes] => {
+                if no.original != name("Decidable.isFalse")
+                    || no.tag != 0
+                    || no.fields != [proofs::erased_type()]
+                    || yes.original != name("Decidable.isTrue")
+                    || yes.tag != 1
+                    || yes.fields != [proofs::erased_type()]
+                {
+                    return Err(unsupported("Float logical decision layout"));
+                }
+                io_result::choose(
+                    shape.source.clone(),
+                    value,
+                    constructor(no, [proofs::erased_value()]),
+                    constructor(yes, [proofs::erased_value()]),
+                )
+            }
+            [intro] => {
+                if intro.original != name("Decidable.intro")
+                    || intro.tag != 0
+                    || intro.fields != [c("Bool"), proofs::erased_type()]
+                {
+                    return Err(unsupported("Float logical decision layout"));
+                }
+                constructor(intro, [value, proofs::erased_value()])
+            }
+            _ => return Err(unsupported("Float logical decision constructors")),
         };
-        if no.original != name("Decidable.isFalse")
-            || no.tag != 0
-            || no.fields != [proofs::erased_type()]
-            || yes.original != name("Decidable.isTrue")
-            || yes.tag != 1
-            || yes.fields != [proofs::erased_type()]
-        {
-            return Err(unsupported("Float logical decision layout"));
-        }
-        let body = io_result::choose(
-            shape.source.clone(),
-            value,
-            constructor(no, [proofs::erased_value()]),
-            constructor(yes, [proofs::erased_value()]),
-        );
         Ok((shape.source, body))
     }
 

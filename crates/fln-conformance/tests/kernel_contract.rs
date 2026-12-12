@@ -1008,7 +1008,7 @@ fn the_checker_detects_planted_drift_and_gaps() {
     // Planted drift: a real pin file, but the expect token is not on the cited line.
     let (rules, problems) = parse_rules(
         "### KR-999 · drift\n\
-         anchor: vendor/lean4-src/src/kernel/type_checker.cpp:628 (x) expect=\"no-such-token-ZZZ\"\n\
+         anchor: vendor/lean4-src/src/kernel/type_checker.cpp:668 (x) expect=\"no-such-token-ZZZ\"\n\
          fixtures: stub owner=franken_lean-z6c\n",
     );
     assert!(problems.is_empty());
@@ -1042,7 +1042,7 @@ fn the_checker_detects_planted_drift_and_gaps() {
     // Planted phantom owner: a stub whose owner is not a tracked bead.
     let (rules, _) = parse_rules(
         "### KR-995 · phantom\n\
-         anchor: vendor/lean4-src/src/kernel/type_checker.cpp:628 (x) expect=\"reduce_nat\"\n\
+         anchor: vendor/lean4-src/src/kernel/type_checker.cpp:668 (x) expect=\"reduce_nat\"\n\
          fixtures: stub owner=franken_lean-nonexistent-ZZZ\n",
     );
     assert!(
@@ -1052,7 +1052,7 @@ fn the_checker_detects_planted_drift_and_gaps() {
 
     // Planted gap: a rule with neither fixtures nor stub.
     let (rules, _) = parse_rules(
-        "### KR-998 · gap\nanchor: vendor/lean4-src/src/kernel/type_checker.cpp:628 (x) expect=\"reduce_nat\"\n",
+        "### KR-998 · gap\nanchor: vendor/lean4-src/src/kernel/type_checker.cpp:668 (x) expect=\"reduce_nat\"\n",
     );
     assert!(
         has(&validate(&rules, root), "neither fixtures nor a stub owner"),
@@ -1063,7 +1063,7 @@ fn the_checker_detects_planted_drift_and_gaps() {
     // discriminating, not blanket-failing.
     let (rules, _) = parse_rules(
         "### KR-994 · clean\n\
-         anchor: vendor/lean4-src/src/kernel/type_checker.cpp:628 (x) expect=\"reduce_nat\"\n\
+         anchor: vendor/lean4-src/src/kernel/type_checker.cpp:668 (x) expect=\"reduce_nat\"\n\
          fixtures: stub owner=franken_lean-z6c\n",
     );
     assert!(
@@ -1081,7 +1081,7 @@ fn bead_ownership_evidence_failures_are_typed_and_fail_closed() {
     let root = workspace_root();
     let (rules, problems) = parse_rules(
         "### KR-993 · ownership evidence\n\
-         anchor: vendor/lean4-src/src/kernel/type_checker.cpp:628 (x) expect=\"reduce_nat\"\n\
+         anchor: vendor/lean4-src/src/kernel/type_checker.cpp:668 (x) expect=\"reduce_nat\"\n\
          fixtures: stub owner=franken_lean-z6c\n",
     );
     assert!(problems.is_empty());

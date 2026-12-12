@@ -437,12 +437,18 @@ pub fn reducibility(
     };
     for next in requested {
         let allowed = match next {
-            Reducibility::Reducible | Reducibility::ImplicitReducible => {
+            Reducibility::Reducible | Reducibility::InstanceReducible => {
                 status == Reducibility::Semireducible
             }
+            Reducibility::ImplicitReducible => matches!(
+                status,
+                Reducibility::Semireducible | Reducibility::InstanceReducible
+            ),
             Reducibility::Irreducible => matches!(
                 status,
-                Reducibility::Semireducible | Reducibility::ImplicitReducible
+                Reducibility::Semireducible
+                    | Reducibility::ImplicitReducible
+                    | Reducibility::InstanceReducible
             ),
             Reducibility::Semireducible => false,
         };

@@ -6237,7 +6237,7 @@ mod tests {
         let too_many_fields = constructor_binding(
             &["User", "TooWide"],
             0,
-            vec![fir::ValueType::Abi; abi::MAX_CTOR_FIELDS],
+            vec![fir::ValueType::Abi; abi::MAX_CTOR_NUM_OBJS + 1],
             Vec::new(),
         );
         assert!(matches!(
@@ -6253,7 +6253,7 @@ mod tests {
                     constructor,
                     count,
                 }
-            )) if constructor == fir::ConstructorId::new(0) && count == abi::MAX_CTOR_FIELDS
+            )) if constructor == fir::ConstructorId::new(0) && count == abi::MAX_CTOR_NUM_OBJS + 1
         ));
     }
 

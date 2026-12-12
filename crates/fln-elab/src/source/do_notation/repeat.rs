@@ -28,9 +28,11 @@ fn sequence(element: Syntax) -> Syntax {
 /// Retain the pin's result-dependent `unreachable!` until the enclosing monad's result is known.
 /// The collection marker survives mutation and return lowering without duplicating the loop.
 fn repeat_loop(context: &mut Context, syntax: Syntax) -> Result<Syntax, NatDefinitionElabError> {
-    let mut parts = node(syntax, "doRepeat", 2)?;
+    let mut parts = node(syntax, "doRepeat", 4)?;
     let body = parts.pop().expect("loop body");
     expect_atom(&parts[0], "repeat", "loop keyword")?;
+    expect_empty_null(&parts[1], "unsupported loop invariant")?;
+    expect_empty_null(&parts[2], "unsupported loop decreasing")?;
     let fallback = if context.repeat_has_break(&body)? {
         None
     } else {
@@ -70,7 +72,14 @@ fn loop_over_collection(body: Syntax, fallback: Option<Syntax>) -> Syntax {
     );
     Syntax::node(
         parser_kind(&["Term", "doFor"]),
-        vec![atom("for"), null(vec![declaration]), atom("do"), body],
+        vec![
+            atom("for"),
+            null(vec![declaration]),
+            null(vec![]),
+            null(vec![]),
+            atom("do"),
+            body,
+        ],
     )
 }
 
@@ -125,9 +134,11 @@ pub(super) fn default_result(normal: Syntax, fallback: Option<Syntax>) -> Syntax
 
 /// `while cond do body` as `for _ in Loop.mk do (if cond then body else break)`.
 fn while_loop(syntax: Syntax) -> Result<Syntax, NatDefinitionElabError> {
-    let mut parts = node(syntax, "doWhile", 4)?;
+    let mut parts = node(syntax, "doWhile", 6)?;
     let body = parts.pop().expect("loop body");
-    expect_atom(&parts[2], "do", "loop body keyword")?;
+    expect_atom(&parts[4], "do", "loop body keyword")?;
+    expect_empty_null(&parts[2], "unsupported loop invariant")?;
+    expect_empty_null(&parts[3], "unsupported loop decreasing")?;
     let condition = parts.remove(1);
     expect_atom(&parts[0], "while", "loop keyword")?;
     let conditional = Syntax::node(

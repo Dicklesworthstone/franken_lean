@@ -17832,7 +17832,7 @@ fn leanc_ldflags(prefix: &Path) -> String {
 }
 
 const LAKE_USAGE: &str = concat!(
-    "Lake version 5.0.0-src (Lean version 4.32.0, FrankenLean personality)\n",
+    "Lake version 5.0.0-src (Lean version 4.36.0, FrankenLean personality)\n",
     "\n",
     "USAGE:\n",
     "  lake [OPTIONS] <COMMAND>\n",

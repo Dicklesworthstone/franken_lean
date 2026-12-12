@@ -9,8 +9,8 @@
 //! (`lean_obj_arg`) exactly as upstream.
 
 use crate::contract::{
-    MAX_CTOR_FIELDS, MAX_CTOR_SCALARS_SIZE, TAG_ARRAY, TAG_CLOSURE, TAG_EXTERNAL, TAG_MAX_CTOR_TAG,
-    TAG_MPZ, TAG_REF, TAG_SCALAR_ARRAY, TAG_STRING, TAG_TASK, TAG_THUNK,
+    MAX_CTOR_NUM_OBJS, MAX_CTOR_SCALARS_SIZE, TAG_ARRAY, TAG_CLOSURE, TAG_EXTERNAL,
+    TAG_MAX_CTOR_TAG, TAG_MPZ, TAG_REF, TAG_SCALAR_ARRAY, TAG_STRING, TAG_TASK, TAG_THUNK,
 };
 use crate::layout::{
     LeanArrayObject, LeanClosureObject, LeanCtorObject, LeanExternalClass, LeanExternalObject,
@@ -34,7 +34,9 @@ use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 #[allow(unsafe_code)]
 pub(crate) unsafe fn alloc_ctor(tag: u8, num_objs: usize, scalar_sz: usize) -> *mut LeanObject {
     assert!(
-        tag <= TAG_MAX_CTOR_TAG && num_objs < MAX_CTOR_FIELDS && scalar_sz < MAX_CTOR_SCALARS_SIZE
+        tag <= TAG_MAX_CTOR_TAG
+            && num_objs <= MAX_CTOR_NUM_OBJS
+            && scalar_sz <= MAX_CTOR_SCALARS_SIZE
     );
     let sz = size_of::<LeanCtorObject>() + size_of::<*mut LeanObject>() * num_objs + scalar_sz;
     // SAFETY: sz is bounded by the contract maxima (< 8 + 256*8 + 1024), well

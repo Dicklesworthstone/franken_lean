@@ -1172,7 +1172,7 @@ fn real_notation_extra_decodes_its_app_unexpanders() {
         Ok(dir) => std::path::PathBuf::from(dir),
         Err(_) => match std::env::var("HOME") {
             Ok(home) => std::path::PathBuf::from(home)
-                .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean"),
+                .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean"),
             Err(_) => return,
         },
     };
@@ -1223,7 +1223,7 @@ fn real_core_decodes_its_deprecations() {
         Ok(dir) => std::path::PathBuf::from(dir),
         Err(_) => match std::env::var("HOME") {
             Ok(home) => std::path::PathBuf::from(home)
-                .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean"),
+                .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean"),
             Err(_) => return,
         },
     };

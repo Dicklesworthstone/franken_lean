@@ -6,8 +6,8 @@ method-count 59
 request-count 37
 notification-count 12
 rpc-request-count 10
-schema-count 208
-schema-field-count 491
+schema-count 207
+schema-field-count 488
 capability-count 19
 legend-type-count 24
 legend-modifier-count 10
@@ -17,9 +17,9 @@ position-units utf16-code-units
 unknown-object-fields ignored-by-derived-decoders
 malformed-known-fields typed-invalid-params
 raw-begin
-reference repo=leanprover/lean4 tag=v4.32.0 commit=8c9756b28d64dab099da31a4c09229a9e6a2ef35 tree=15bccb750e9d73cd2a40f488bec389504a87896c
-source path=SUITE.lock hash=fnv1a64:87bbb18fb45d292e
-source path=crates/fln-conformance/tests/lsp_census_no_mock_e2e.rs hash=fnv1a64:e800c6dee6a7f20d
+reference repo=leanprover/lean4 tag=v4.36.0 commit=611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9 tree=0110413ada2cdec045b398b219cf2916dbcb8831
+source path=SUITE.lock hash=fnv1a64:7eb4d785c405dfaa
+source path=crates/fln-conformance/tests/lsp_census_no_mock_e2e.rs hash=fnv1a64:1db913632b240649
 source path=scripts/evidence.py hash=fnv1a64:12eb3f28ee97987f
 source path=scripts/extract/gen_lsp_wire_census.py hash=fnv1a64:bc522ad0d6983a01
 source path=vendor/lean4-src/src/Lean/Data/Lsp/Basic.lean hash=fnv1a64:435d05f4e1e40461
@@ -33,27 +33,26 @@ source path=vendor/lean4-src/src/Lean/Data/Lsp/Extra.lean hash=fnv1a64:2ca346c11
 source path=vendor/lean4-src/src/Lean/Data/Lsp/InitShutdown.lean hash=fnv1a64:ab9121e7811efa5c
 source path=vendor/lean4-src/src/Lean/Data/Lsp/LanguageFeatures.lean hash=fnv1a64:7716936e714509fd
 source path=vendor/lean4-src/src/Lean/Data/Lsp/TextSync.lean hash=fnv1a64:c7051fb939dfa889
-source path=vendor/lean4-src/src/Lean/Data/Lsp/Utf16.lean hash=fnv1a64:89b90928335a5ecb
+source path=vendor/lean4-src/src/Lean/Data/Lsp/Utf16.lean hash=fnv1a64:bd3361614cd11f4c
 source path=vendor/lean4-src/src/Lean/Data/Lsp/Workspace.lean hash=fnv1a64:4f8d0a208c75be8b
 source path=vendor/lean4-src/src/Lean/Server/FileWorker/InlayHints.lean hash=fnv1a64:448d95a2389dd372
-source path=vendor/lean4-src/src/Lean/Server/FileWorker/SemanticHighlighting.lean hash=fnv1a64:349ad64214149cd7
-source path=vendor/lean4-src/src/Lean/Server/FileWorker/Utils.lean hash=fnv1a64:3594370e32ddb761
+source path=vendor/lean4-src/src/Lean/Server/FileWorker/SemanticHighlighting.lean hash=fnv1a64:bac656a8fea73364
+source path=vendor/lean4-src/src/Lean/Server/FileWorker/Utils.lean hash=fnv1a64:c8147b15b0d69301
 source path=vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean hash=fnv1a64:81561a1eebd730cd
 source path=vendor/lean4-src/src/Lean/Server/GoTo.lean hash=fnv1a64:2d01b5d973f258dd
-source path=vendor/lean4-src/src/Lean/Server/InfoUtils.lean hash=fnv1a64:398bed65db9855ac
 source path=vendor/lean4-src/src/Lean/Server/ProtocolOverview.lean hash=fnv1a64:b09bc97f435d82df
-source path=vendor/lean4-src/src/Lean/Server/Requests.lean hash=fnv1a64:20878c5de1a81c3a
+source path=vendor/lean4-src/src/Lean/Server/Requests.lean hash=fnv1a64:48a0b268fdd4e6ae
 source path=vendor/lean4-src/src/Lean/Server/Rpc/Basic.lean hash=fnv1a64:2785f9d0dd61608a
 source path=vendor/lean4-src/src/Lean/Server/Rpc/Deriving.lean hash=fnv1a64:369ead99150f52e6
 source path=vendor/lean4-src/src/Lean/Server/Rpc/RequestHandling.lean hash=fnv1a64:6e1eaa0fdacc5b72
 source path=vendor/lean4-src/src/Lean/Server/Test/Runner.lean hash=fnv1a64:c9d8e9eeec4d8878
-source path=vendor/lean4-src/src/Lean/Server/Watchdog.lean hash=fnv1a64:8cedcb97885a5809
+source path=vendor/lean4-src/src/Lean/Server/Watchdog.lean hash=fnv1a64:ae97a0159b19bb45
 source path=vendor/lean4-src/src/Lean/Widget/InteractiveCode.lean hash=fnv1a64:facbc40eba69d7a1
-source path=vendor/lean4-src/src/Lean/Widget/InteractiveDiagnostic.lean hash=fnv1a64:cabb485586501400
+source path=vendor/lean4-src/src/Lean/Widget/InteractiveDiagnostic.lean hash=fnv1a64:6236aa59b761c73a
 source path=vendor/lean4-src/src/Lean/Widget/InteractiveGoal.lean hash=fnv1a64:49d6daa7f42b95e4
 source path=vendor/lean4-src/src/Lean/Widget/TaggedText.lean hash=fnv1a64:6777588e88aa0d8c
 source path=vendor/lean4-src/src/Lean/Widget/Types.lean hash=fnv1a64:d4446272611ae148
-source path=vendor/lean4-src/src/Lean/Widget/UserWidget.lean hash=fnv1a64:edc94827144c51d9
+source path=vendor/lean4-src/src/Lean/Widget/UserWidget.lean hash=fnv1a64:44108276aac2cede
 source path=vendor/lean4-src/tests/server_interactive/cancellation.lean hash=fnv1a64:eee7444cf84dcca5
 source path=vendor/lean4-src/tests/server_interactive/cancellation.lean.out.expected hash=fnv1a64:1e9adb9616f6b3da
 source path=vendor/lean4-src/tests/server_interactive/inlayHints.lean hash=fnv1a64:38f76e072179883e
@@ -62,16 +61,16 @@ source path=vendor/lean4-src/tests/server_interactive/interactiveDiagnostics.lea
 source path=vendor/lean4-src/tests/server_interactive/interactiveDiagnostics.lean.out.expected hash=fnv1a64:1af1495745a0db55
 source path=vendor/lean4-src/tests/server_interactive/moduleHierarchyImports.lean hash=fnv1a64:625bf9da691f659c
 source path=vendor/lean4-src/tests/server_interactive/moduleHierarchyImports.lean.out.expected hash=fnv1a64:177602f066cc43d4
-source path=vendor/lean4-src/tests/server_interactive/plainGoal.lean hash=fnv1a64:6677bce0fad82ad4
-source path=vendor/lean4-src/tests/server_interactive/plainGoal.lean.out.expected hash=fnv1a64:b44079ca99a8d613
+source path=vendor/lean4-src/tests/server_interactive/plainGoal.lean hash=fnv1a64:646ea4bc0178437f
+source path=vendor/lean4-src/tests/server_interactive/plainGoal.lean.out.expected hash=fnv1a64:096c14a6508dbfee
 source path=vendor/lean4-src/tests/server_interactive/plainTermGoal.lean hash=fnv1a64:12ff44eeeabb9a89
 source path=vendor/lean4-src/tests/server_interactive/plainTermGoal.lean.out.expected hash=fnv1a64:67e91684b3bb8f22
 source path=vendor/lean4-src/tests/server_interactive/run_test.lean hash=fnv1a64:af6ab4229180bb90
 source path=vendor/lean4-src/tests/server_interactive/semanticTokens.lean hash=fnv1a64:05d34991de81810e
-source path=vendor/lean4-src/tests/server_interactive/semanticTokens.lean.out.expected hash=fnv1a64:fe7856c941d52e36
+source path=vendor/lean4-src/tests/server_interactive/semanticTokens.lean.out.expected hash=fnv1a64:9e6c393f4c1e8f60
 source path=vendor/lean4-src/tests/server_interactive/userWidget.lean hash=fnv1a64:0661094e6ab5c39f
 source path=vendor/lean4-src/tests/server_interactive/userWidget.lean.out.expected hash=fnv1a64:140d4d89d6bfdcee
-source path=vendor/lean4-src/tests/util.sh hash=fnv1a64:d1d4397c0eb1e6ff
+source path=vendor/lean4-src/tests/util.sh hash=fnv1a64:85cac5a16a7d6e3e
 method key=notification:$/cancelRequest ordinal=0 family=notification direction=client_to_server wire=$/cancelRequest method=$/cancelRequest parameter=CancelParams response=notification kinds=%23%5B.standard%5D description=Emitted%20in%20VS%20Code%20when%20a%20running%20request%20is%20cancelled%2C%20e.g.%20when%20the%20document%20state%20has%20changed. probe=real-notification-dispatch fixture=lsp-census-no-mock-e2e source=vendor/lean4-src/src/Lean/Server/ProtocolOverview.lean:68 evidence=fnv1a64:b6ac0a5b962737fc
 method key=notification:$/lean/fileProgress ordinal=12 family=notification direction=server_to_client wire=$/lean/fileProgress method=$/lean/fileProgress parameter=LeanFileProgressParams response=notification kinds=%23%5B.leanSpecificMethod%5D description=Emitted%20by%20the%20language%20server%20whenever%20the%20elaboration%20progress%20of%20a%20file%20changes. probe=real-server-emission fixture=lsp-census-no-mock-e2e source=vendor/lean4-src/src/Lean/Server/ProtocolOverview.lean:159 evidence=fnv1a64:95f15f935fd96968
 method key=notification:$/lean/rpc/keepAlive ordinal=47 family=notification direction=client_to_server wire=$/lean/rpc/keepAlive method=$/lean/rpc/keepAlive parameter=RpcKeepAliveParams response=notification kinds=%23%5B.leanSpecificMethod%5D description=Emitted%20periodically%20in%20VS%20Code%20to%20signal%20that%20the%20RPC%20client%20has%20not%20disconnected%20yet%20to%20keep%20the%20RPC%20session%20alive. probe=real-notification-dispatch fixture=lsp-census-no-mock-e2e source=vendor/lean4-src/src/Lean/Server/ProtocolOverview.lean:437 evidence=fnv1a64:6d9f2fcbebee838b
@@ -137,10 +136,6 @@ schema-field schema=CreateFile.Options%40vendor/lean4-src/src/Lean/Data/Lsp/Basi
 schema-decl id=DeleteFile.Options%40vendor/lean4-src/src/Lean/Data/Lsp/Basic.lean:178 name=DeleteFile.Options kind=structure source=vendor/lean4-src/src/Lean/Data/Lsp/Basic.lean:178-182 declaration=fnv1a64:c34b7dc57ea46e43 field-count=2
 schema-field schema=DeleteFile.Options%40vendor/lean4-src/src/Lean/Data/Lsp/Basic.lean:178 name=recursive wire-name=recursive type=Bool optional=yes defaulted=yes source=vendor/lean4-src/src/Lean/Data/Lsp/Basic.lean:179
 schema-field schema=DeleteFile.Options%40vendor/lean4-src/src/Lean/Data/Lsp/Basic.lean:178 name=ignoreIfNotExists wire-name=ignoreIfNotExists type=%3D%20false optional=yes defaulted=yes source=vendor/lean4-src/src/Lean/Data/Lsp/Basic.lean:180
-schema-decl id=Lean.Elab.InfoWithCtx%40vendor/lean4-src/src/Lean/Server/InfoUtils.lean:41 name=Lean.Elab.InfoWithCtx kind=structure source=vendor/lean4-src/src/Lean/Server/InfoUtils.lean:41-50 declaration=fnv1a64:f25869362b25bc4b field-count=3
-schema-field schema=Lean.Elab.InfoWithCtx%40vendor/lean4-src/src/Lean/Server/InfoUtils.lean:41 name=ctx wire-name=ctx type=Elab.ContextInfo optional=no defaulted=no source=vendor/lean4-src/src/Lean/Server/InfoUtils.lean:42
-schema-field schema=Lean.Elab.InfoWithCtx%40vendor/lean4-src/src/Lean/Server/InfoUtils.lean:41 name=info wire-name=info type=Elab.Info optional=no defaulted=no source=vendor/lean4-src/src/Lean/Server/InfoUtils.lean:43
-schema-field schema=Lean.Elab.InfoWithCtx%40vendor/lean4-src/src/Lean/Server/InfoUtils.lean:41 name=children wire-name=children type=PersistentArray%20InfoTree optional=no defaulted=no source=vendor/lean4-src/src/Lean/Server/InfoUtils.lean:44
 schema-decl id=Lean.HighlightMatchesParams%40vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:453 name=Lean.HighlightMatchesParams kind=structure source=vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:453-457 declaration=fnv1a64:5ddc2cc45c95afb1 field-count=2
 schema-field schema=Lean.HighlightMatchesParams%40vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:453 name=query wire-name=query type=String optional=no defaulted=no source=vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:454
 schema-field schema=Lean.HighlightMatchesParams%40vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:453 name=msg wire-name=msg type=InteractiveMessage optional=no defaulted=no source=vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:455
@@ -754,11 +749,11 @@ schema-field schema=Lean.Widget.GetGoToLocationParams%40vendor/lean4-src/src/Lea
 schema-field schema=Lean.Widget.GetGoToLocationParams%40vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:122 name=info wire-name=info type=WithRpcRef%20InfoWithCtx optional=no defaulted=no source=vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:124
 schema-decl id=Lean.Widget.GetInteractiveDiagnosticsParams%40vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:116 name=Lean.Widget.GetInteractiveDiagnosticsParams kind=structure source=vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:116-121 declaration=fnv1a64:1a1a14c9be9a49b4 field-count=1
 schema-field schema=Lean.Widget.GetInteractiveDiagnosticsParams%40vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:116 name=lineRange%3F wire-name=lineRange type=Option%20Lsp.LineRange optional=yes defaulted=no source=vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:117
-schema-decl id=Lean.Widget.GetWidgetSourceParams%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:95 name=Lean.Widget.GetWidgetSourceParams kind=structure source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:95-100 declaration=fnv1a64:6318f2eaca972fa6 field-count=2
-schema-field schema=Lean.Widget.GetWidgetSourceParams%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:95 name=hash wire-name=hash type=UInt64 optional=no defaulted=no source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:96
-schema-field schema=Lean.Widget.GetWidgetSourceParams%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:95 name=pos wire-name=pos type=Lean.Lsp.Position optional=no defaulted=no source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:98
-schema-decl id=Lean.Widget.GetWidgetsResponse%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:277 name=Lean.Widget.GetWidgetsResponse kind=structure source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:277-280 declaration=fnv1a64:261df7fbc40858f9 field-count=1
-schema-field schema=Lean.Widget.GetWidgetsResponse%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:277 name=widgets wire-name=widgets type=Array%20PanelWidgetInstance optional=no defaulted=no source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:278
+schema-decl id=Lean.Widget.GetWidgetSourceParams%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:96 name=Lean.Widget.GetWidgetSourceParams kind=structure source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:96-101 declaration=fnv1a64:6318f2eaca972fa6 field-count=2
+schema-field schema=Lean.Widget.GetWidgetSourceParams%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:96 name=hash wire-name=hash type=UInt64 optional=no defaulted=no source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:97
+schema-field schema=Lean.Widget.GetWidgetSourceParams%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:96 name=pos wire-name=pos type=Lean.Lsp.Position optional=no defaulted=no source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:99
+schema-decl id=Lean.Widget.GetWidgetsResponse%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:278 name=Lean.Widget.GetWidgetsResponse kind=structure source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:278-281 declaration=fnv1a64:261df7fbc40858f9 field-count=1
+schema-field schema=Lean.Widget.GetWidgetsResponse%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:278 name=widgets wire-name=widgets type=Array%20PanelWidgetInstance optional=no defaulted=no source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:279
 schema-decl id=Lean.Widget.HighlightedCodeWithInfos%40vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:307 name=Lean.Widget.HighlightedCodeWithInfos kind=abbrev source=vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:307-308 declaration=fnv1a64:272dda4c0085658e field-count=0
 schema-decl id=Lean.Widget.HighlightedMsgEmbed%40vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:317 name=Lean.Widget.HighlightedMsgEmbed kind=inductive source=vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:317-329 declaration=fnv1a64:2bed6761841f637a field-count=5
 schema-field schema=Lean.Widget.HighlightedMsgEmbed%40vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:317 name=expr wire-name=expr type=:%20HighlightedCodeWithInfos%20%E2%86%92%20HighlightedMsgEmbed optional=no defaulted=no source=vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:318
@@ -810,9 +805,9 @@ schema-field schema=Lean.Widget.MsgEmbed%40vendor/lean4-src/src/Lean/Widget/Inte
 schema-decl id=Lean.Widget.MsgToInteractive%40vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:23 name=Lean.Widget.MsgToInteractive kind=structure source=vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:23-27 declaration=fnv1a64:f190b7209e2a22a4 field-count=2
 schema-field schema=Lean.Widget.MsgToInteractive%40vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:23 name=msg wire-name=msg type=WithRpcRef%20MessageData optional=no defaulted=no source=vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:24
 schema-field schema=Lean.Widget.MsgToInteractive%40vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:23 name=indent wire-name=indent type=Nat optional=no defaulted=no source=vendor/lean4-src/src/Lean/Server/FileWorker/WidgetRequests.lean:25
-schema-decl id=Lean.Widget.PanelWidgetInstance%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:265 name=Lean.Widget.PanelWidgetInstance kind=structure source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:265-276 declaration=fnv1a64:68f4faea4179154a field-count=2
-schema-field schema=Lean.Widget.PanelWidgetInstance%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:265 name=range%3F wire-name=range type=Option%20Lsp.Range optional=yes defaulted=yes source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:266
-schema-field schema=Lean.Widget.PanelWidgetInstance%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:265 name=name%3F wire-name=name type=Option%20String optional=yes defaulted=yes source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:268
+schema-decl id=Lean.Widget.PanelWidgetInstance%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:266 name=Lean.Widget.PanelWidgetInstance kind=structure source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:266-277 declaration=fnv1a64:68f4faea4179154a field-count=2
+schema-field schema=Lean.Widget.PanelWidgetInstance%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:266 name=range%3F wire-name=range type=Option%20Lsp.Range optional=yes defaulted=yes source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:267
+schema-field schema=Lean.Widget.PanelWidgetInstance%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:266 name=name%3F wire-name=name type=Option%20String optional=yes defaulted=yes source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:269
 schema-decl id=Lean.Widget.StrictOrLazy%40vendor/lean4-src/src/Lean/Widget/InteractiveDiagnostic.lean:20 name=Lean.Widget.StrictOrLazy kind=inductive source=vendor/lean4-src/src/Lean/Widget/InteractiveDiagnostic.lean:20-24 declaration=fnv1a64:68b676a7fe84c2cc field-count=2
 schema-field schema=Lean.Widget.StrictOrLazy%40vendor/lean4-src/src/Lean/Widget/InteractiveDiagnostic.lean:20 name=strict wire-name=strict type=:%20%CE%B1%20%E2%86%92%20StrictOrLazy%20%CE%B1%20%CE%B2 optional=no defaulted=no source=vendor/lean4-src/src/Lean/Widget/InteractiveDiagnostic.lean:21
 schema-field schema=Lean.Widget.StrictOrLazy%40vendor/lean4-src/src/Lean/Widget/InteractiveDiagnostic.lean:20 name=lazy wire-name=lazy type=:%20%CE%B2%20%E2%86%92%20StrictOrLazy%20%CE%B1%20%CE%B2 optional=no defaulted=no source=vendor/lean4-src/src/Lean/Widget/InteractiveDiagnostic.lean:22
@@ -828,27 +823,27 @@ schema-decl id=Lean.Widget.WidgetInstance%40vendor/lean4-src/src/Lean/Widget/Typ
 schema-field schema=Lean.Widget.WidgetInstance%40vendor/lean4-src/src/Lean/Widget/Types.lean:22 name=id wire-name=id type=Name optional=no defaulted=no source=vendor/lean4-src/src/Lean/Widget/Types.lean:23
 schema-field schema=Lean.Widget.WidgetInstance%40vendor/lean4-src/src/Lean/Widget/Types.lean:22 name=javascriptHash wire-name=javascriptHash type=UInt64 optional=no defaulted=no source=vendor/lean4-src/src/Lean/Widget/Types.lean:25
 schema-field schema=Lean.Widget.WidgetInstance%40vendor/lean4-src/src/Lean/Widget/Types.lean:22 name=props wire-name=props type=StateM%20Server.RpcObjectStore%20Json optional=no defaulted=no source=vendor/lean4-src/src/Lean/Widget/Types.lean:27
-schema-decl id=Lean.Widget.WidgetSource%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:101 name=Lean.Widget.WidgetSource kind=structure source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:101-105 declaration=fnv1a64:8020a67944771150 field-count=1
-schema-field schema=Lean.Widget.WidgetSource%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:101 name=sourcetext wire-name=sourcetext type=String optional=no defaulted=no source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:102
-capability name=callHierarchyProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1574 evidence=fnv1a64:5b5c98ef514dbfa5
-capability name=codeActionProvider%3F value=some%20%7B%20resolveProvider%3F%20:%3D%20true%2C%20codeActionKinds%3F%20:%3D%20some%20%23%5B%22quickfix%22%2C%20%22refactor%22%2C%20%22source.organizeImports%22%5D%20%7D source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1590 evidence=fnv1a64:54c1c342923c0a59
-capability name=colorProvider%3F value=some%20%7B%7D source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1600 evidence=fnv1a64:0e95025415869faf
-capability name=completionProvider%3F value=some%20%7B%20triggerCharacters%3F%20:%3D%20some%20%23%5B%22.%22%5D%20resolveProvider%20:%3D%20true%20%7D source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1565 evidence=fnv1a64:d90a391d7eae6f10
-capability name=declarationProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1570 evidence=fnv1a64:5b5c98ef514dbfa5
-capability name=definitionProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1571 evidence=fnv1a64:5b5c98ef514dbfa5
-capability name=documentHighlightProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1579 evidence=fnv1a64:5b5c98ef514dbfa5
-capability name=documentSymbolProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1580 evidence=fnv1a64:5b5c98ef514dbfa5
-capability name=experimental%3F value=some%20%7B%20moduleHierarchyProvider%3F%20:%3D%20some%20%7B%7D%20rpcProvider%3F%20:%3D%20some%20%7B%20highlightMatchesProvider%3F%20:%3D%20some%20%7B%7D%20rpcWireFormat%3F%20:%3D%20some%20.v1%20%7D%20%7D source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1601 evidence=fnv1a64:1a1af41652669105
-capability name=foldingRangeProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1581 evidence=fnv1a64:5b5c98ef514dbfa5
-capability name=hoverProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1569 evidence=fnv1a64:5b5c98ef514dbfa5
-capability name=inlayHintProvider%3F value=some%20%7B%20resolveProvider%3F%20:%3D%20false%20%7D source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1594 evidence=fnv1a64:0c62d01bc3b2a0fb
-capability name=referencesProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1573 evidence=fnv1a64:5b5c98ef514dbfa5
-capability name=renameProvider%3F value=some%20%7B%20prepareProvider%20:%3D%20true%20%7D source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1575 evidence=fnv1a64:853ba5cdc0c43d8a
-capability name=semanticTokensProvider%3F value=some%20%7B%20legend%20:%3D%20%7B%20tokenTypes%20:%3D%20SemanticTokenType.names%20tokenModifiers%20:%3D%20SemanticTokenModifier.names%20%7D%20full%20:%3D%20true%20range%20:%3D%20true%20%7D source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1582 evidence=fnv1a64:3ab44ead923c5317
-capability name=signatureHelpProvider%3F value=some%20%7B%20triggerCharacters%3F%20:%3D%20some%20%23%5B%22%20%22%5D%20%7D source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1597 evidence=fnv1a64:352d5ed1cb6bd81c
-capability name=textDocumentSync%3F value=some%20%7B%20openClose%20:%3D%20true%20change%20:%3D%20TextDocumentSyncKind.incremental%20willSave%20:%3D%20false%20willSaveWaitUntil%20:%3D%20false%20save%3F%20:%3D%20some%20%7B%20includeText%20:%3D%20true%20%7D%20%7D%20--%20refine source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1557 evidence=fnv1a64:162a103b0ebb6d17
-capability name=typeDefinitionProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1572 evidence=fnv1a64:5b5c98ef514dbfa5
-capability name=workspaceSymbolProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1578 evidence=fnv1a64:5b5c98ef514dbfa5
+schema-decl id=Lean.Widget.WidgetSource%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:102 name=Lean.Widget.WidgetSource kind=structure source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:102-106 declaration=fnv1a64:8020a67944771150 field-count=1
+schema-field schema=Lean.Widget.WidgetSource%40vendor/lean4-src/src/Lean/Widget/UserWidget.lean:102 name=sourcetext wire-name=sourcetext type=String optional=no defaulted=no source=vendor/lean4-src/src/Lean/Widget/UserWidget.lean:103
+capability name=callHierarchyProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1576 evidence=fnv1a64:5b5c98ef514dbfa5
+capability name=codeActionProvider%3F value=some%20%7B%20resolveProvider%3F%20:%3D%20true%2C%20codeActionKinds%3F%20:%3D%20some%20%23%5B%22quickfix%22%2C%20%22refactor%22%2C%20%22source.organizeImports%22%5D%20%7D source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1592 evidence=fnv1a64:54c1c342923c0a59
+capability name=colorProvider%3F value=some%20%7B%7D source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1602 evidence=fnv1a64:0e95025415869faf
+capability name=completionProvider%3F value=some%20%7B%20triggerCharacters%3F%20:%3D%20some%20%23%5B%22.%22%5D%20resolveProvider%20:%3D%20true%20%7D source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1567 evidence=fnv1a64:d90a391d7eae6f10
+capability name=declarationProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1572 evidence=fnv1a64:5b5c98ef514dbfa5
+capability name=definitionProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1573 evidence=fnv1a64:5b5c98ef514dbfa5
+capability name=documentHighlightProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1581 evidence=fnv1a64:5b5c98ef514dbfa5
+capability name=documentSymbolProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1582 evidence=fnv1a64:5b5c98ef514dbfa5
+capability name=experimental%3F value=some%20%7B%20moduleHierarchyProvider%3F%20:%3D%20some%20%7B%7D%20rpcProvider%3F%20:%3D%20some%20%7B%20highlightMatchesProvider%3F%20:%3D%20some%20%7B%7D%20rpcWireFormat%3F%20:%3D%20some%20.v1%20%7D%20%7D source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1603 evidence=fnv1a64:1a1af41652669105
+capability name=foldingRangeProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1583 evidence=fnv1a64:5b5c98ef514dbfa5
+capability name=hoverProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1571 evidence=fnv1a64:5b5c98ef514dbfa5
+capability name=inlayHintProvider%3F value=some%20%7B%20resolveProvider%3F%20:%3D%20false%20%7D source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1596 evidence=fnv1a64:0c62d01bc3b2a0fb
+capability name=referencesProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1575 evidence=fnv1a64:5b5c98ef514dbfa5
+capability name=renameProvider%3F value=some%20%7B%20prepareProvider%20:%3D%20true%20%7D source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1577 evidence=fnv1a64:853ba5cdc0c43d8a
+capability name=semanticTokensProvider%3F value=some%20%7B%20legend%20:%3D%20%7B%20tokenTypes%20:%3D%20SemanticTokenType.names%20tokenModifiers%20:%3D%20SemanticTokenModifier.names%20%7D%20full%20:%3D%20true%20range%20:%3D%20true%20%7D source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1584 evidence=fnv1a64:3ab44ead923c5317
+capability name=signatureHelpProvider%3F value=some%20%7B%20triggerCharacters%3F%20:%3D%20some%20%23%5B%22%20%22%5D%20%7D source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1599 evidence=fnv1a64:352d5ed1cb6bd81c
+capability name=textDocumentSync%3F value=some%20%7B%20openClose%20:%3D%20true%20change%20:%3D%20TextDocumentSyncKind.incremental%20willSave%20:%3D%20false%20willSaveWaitUntil%20:%3D%20false%20save%3F%20:%3D%20some%20%7B%20includeText%20:%3D%20true%20%7D%20%7D%20--%20refine source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1559 evidence=fnv1a64:162a103b0ebb6d17
+capability name=typeDefinitionProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1574 evidence=fnv1a64:5b5c98ef514dbfa5
+capability name=workspaceSymbolProvider value=true source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1580 evidence=fnv1a64:5b5c98ef514dbfa5
 legend-type index=0 name=keyword
 legend-type index=1 name=variable
 legend-type index=2 name=property
@@ -883,17 +878,17 @@ legend-modifier index=6 name=async
 legend-modifier index=7 name=modification
 legend-modifier index=8 name=documentation
 legend-modifier index=9 name=defaultLibrary
-lifecycle key=cancel-routing value=request_id_to_document_then_forward source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1308 evidence=fnv1a64:4fc7cca0730a1808
-lifecycle key=closed-document-request value=content_modified_error source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1339 evidence=fnv1a64:5d72df1fa379d008
-lifecycle key=document-sync value=incremental source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1559 evidence=fnv1a64:9a48f495744d9a2d
+lifecycle key=cancel-routing value=request_id_to_document_then_forward source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1310 evidence=fnv1a64:4fc7cca0730a1808
+lifecycle key=closed-document-request value=content_modified_error source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1341 evidence=fnv1a64:5d72df1fa379d008
+lifecycle key=document-sync value=incremental source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1561 evidence=fnv1a64:9a48f495744d9a2d
 lifecycle key=initialize-nullability value=optional_missing_wrong_type_or_null_is_none source=vendor/lean4-src/src/Lean/Data/Lsp/InitShutdown.lean:89 evidence=fnv1a64:feea23126cb9938b
 lifecycle key=partial-inlay-refresh-ms value=500 source=vendor/lean4-src/src/Lean/Server/FileWorker/InlayHints.lean:247 evidence=fnv1a64:f263c31a6375b84a
-lifecycle key=partial-semantic-refresh-ms value=2000 source=vendor/lean4-src/src/Lean/Server/FileWorker/SemanticHighlighting.lean:586 evidence=fnv1a64:d18ca83e58a47d9b
-lifecycle key=position-encoding value=utf16_code_units source=vendor/lean4-src/src/Lean/Data/Lsp/Utf16.lean:119 evidence=fnv1a64:be29a01312f9c50f
-lifecycle key=post-shutdown-request value=invalid_request_error source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1653 evidence=fnv1a64:b2b69621c8a06bce
-lifecycle key=request-cancelled value=request_cancelled_error source=vendor/lean4-src/src/Lean/Server/Requests.lean:178 evidence=fnv1a64:6c81c5e242cb2123
-lifecycle key=request-invalid-params value=invalid_params_error source=vendor/lean4-src/src/Lean/Server/Requests.lean:172 evidence=fnv1a64:e86b5983be19ee0d
-lifecycle key=request-method-not-found value=method_not_found_error source=vendor/lean4-src/src/Lean/Server/Requests.lean:168 evidence=fnv1a64:42b894e746222bd9
+lifecycle key=partial-semantic-refresh-ms value=2000 source=vendor/lean4-src/src/Lean/Server/FileWorker/SemanticHighlighting.lean:581 evidence=fnv1a64:d18ca83e58a47d9b
+lifecycle key=position-encoding value=utf16_code_units source=vendor/lean4-src/src/Lean/Data/Lsp/Utf16.lean:121 evidence=fnv1a64:be29a01312f9c50f
+lifecycle key=post-shutdown-request value=invalid_request_error source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1655 evidence=fnv1a64:b2b69621c8a06bce
+lifecycle key=request-cancelled value=request_cancelled_error source=vendor/lean4-src/src/Lean/Server/Requests.lean:48 evidence=fnv1a64:6c81c5e242cb2123
+lifecycle key=request-invalid-params value=invalid_params_error source=vendor/lean4-src/src/Lean/Server/Requests.lean:42 evidence=fnv1a64:e86b5983be19ee0d
+lifecycle key=request-method-not-found value=method_not_found_error source=vendor/lean4-src/src/Lean/Server/Requests.lean:38 evidence=fnv1a64:42b894e746222bd9
 lifecycle key=rpc-client-default-wire value=v0 source=vendor/lean4-src/src/Lean/Data/Lsp/Capabilities.lean:108 evidence=fnv1a64:cf6961f1c9555fbf
 lifecycle key=rpc-invalid-params value=invalid_params_error source=vendor/lean4-src/src/Lean/Server/Rpc/RequestHandling.lean:90 evidence=fnv1a64:4fe0456a44015b3d
 lifecycle key=rpc-invalid-session value=rpc_needs_reconnect source=vendor/lean4-src/src/Lean/Data/Lsp/Extra.lean:217 evidence=fnv1a64:21cfbfa31457f620
@@ -901,18 +896,18 @@ lifecycle key=rpc-method-not-found value=method_not_found_error source=vendor/le
 lifecycle key=rpc-optional-field-encoding value=question_mark_field_is_optional_json source=vendor/lean4-src/src/Lean/Server/Rpc/Deriving.lean:38 evidence=fnv1a64:d3d7149323f8160f
 lifecycle key=rpc-reference-release value=explicit_reference_counted_release source=vendor/lean4-src/src/Lean/Data/Lsp/Extra.lean:238 evidence=fnv1a64:1115bdc916aa8bcb
 lifecycle key=rpc-reserved-field value=__rpcref source=vendor/lean4-src/src/Lean/Server/Rpc/Basic.lean:184 evidence=fnv1a64:8424ea6435d06ac6
-lifecycle key=rpc-server-advertised-wire value=v1 source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1605 evidence=fnv1a64:6f6a304d5e42c9db
-lifecycle key=rpc-session-expiry-ms value=30000 source=vendor/lean4-src/src/Lean/Server/FileWorker/Utils.lean:187 evidence=fnv1a64:ac6d5bf38a5e881c
-lifecycle key=unknown-notification value=ignored source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1453 evidence=fnv1a64:ed6e7448672a4ef4
+lifecycle key=rpc-server-advertised-wire value=v1 source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1607 evidence=fnv1a64:6f6a304d5e42c9db
+lifecycle key=rpc-session-expiry-ms value=30000 source=vendor/lean4-src/src/Lean/Server/FileWorker/Utils.lean:189 evidence=fnv1a64:ac6d5bf38a5e881c
+lifecycle key=unknown-notification value=ignored source=vendor/lean4-src/src/Lean/Server/Watchdog.lean:1455 evidence=fnv1a64:ed6e7448672a4ef4
 fixture name=cancellation.lean source=vendor/lean4-src/tests/server_interactive/cancellation.lean source-hash=fnv1a64:eee7444cf84dcca5 expected=vendor/lean4-src/tests/server_interactive/cancellation.lean.out.expected expected-hash=fnv1a64:1e9adb9616f6b3da normalizer=lean-test-suite-normalized-v1 directives=change%2CcollectDiagnostics%2Cinsert%2CwaitFor
 fixture name=inlayHints.lean source=vendor/lean4-src/tests/server_interactive/inlayHints.lean source-hash=fnv1a64:38f76e072179883e expected=vendor/lean4-src/tests/server_interactive/inlayHints.lean.out.expected expected-hash=fnv1a64:d0dd8a019777f8e4 normalizer=lean-test-suite-normalized-v1 directives=collectDiagnostics%2CinlayHints
 fixture name=interactiveDiagnostics.lean source=vendor/lean4-src/tests/server_interactive/interactiveDiagnostics.lean source-hash=fnv1a64:981c663870f4a4dd expected=vendor/lean4-src/tests/server_interactive/interactiveDiagnostics.lean.out.expected expected-hash=fnv1a64:1af1495745a0db55 normalizer=lean-test-suite-normalized-v1 directives=collectDiagnostics%2CinteractiveDiagnostics
 fixture name=moduleHierarchyImports.lean source=vendor/lean4-src/tests/server_interactive/moduleHierarchyImports.lean source-hash=fnv1a64:625bf9da691f659c expected=vendor/lean4-src/tests/server_interactive/moduleHierarchyImports.lean.out.expected expected-hash=fnv1a64:177602f066cc43d4 normalizer=lean-test-suite-normalized-v1 directives=moduleHierarchyImports%2CwaitForILeans
-fixture name=plainGoal.lean source=vendor/lean4-src/tests/server_interactive/plainGoal.lean source-hash=fnv1a64:6677bce0fad82ad4 expected=vendor/lean4-src/tests/server_interactive/plainGoal.lean.out.expected expected-hash=fnv1a64:b44079ca99a8d613 normalizer=lean-test-suite-normalized-v1 directives=$/lean/plainGoal
+fixture name=plainGoal.lean source=vendor/lean4-src/tests/server_interactive/plainGoal.lean source-hash=fnv1a64:646ea4bc0178437f expected=vendor/lean4-src/tests/server_interactive/plainGoal.lean.out.expected expected-hash=fnv1a64:096c14a6508dbfee normalizer=lean-test-suite-normalized-v1 directives=$/lean/plainGoal
 fixture name=plainTermGoal.lean source=vendor/lean4-src/tests/server_interactive/plainTermGoal.lean source-hash=fnv1a64:12ff44eeeabb9a89 expected=vendor/lean4-src/tests/server_interactive/plainTermGoal.lean.out.expected expected-hash=fnv1a64:67e91684b3bb8f22 normalizer=lean-test-suite-normalized-v1 directives=$/lean/plainTermGoal
-fixture name=semanticTokens.lean source=vendor/lean4-src/tests/server_interactive/semanticTokens.lean source-hash=fnv1a64:05d34991de81810e expected=vendor/lean4-src/tests/server_interactive/semanticTokens.lean.out.expected expected-hash=fnv1a64:fe7856c941d52e36 normalizer=lean-test-suite-normalized-v1 directives=collectDiagnostics%2CtextDocument/semanticTokens/full
+fixture name=semanticTokens.lean source=vendor/lean4-src/tests/server_interactive/semanticTokens.lean source-hash=fnv1a64:05d34991de81810e expected=vendor/lean4-src/tests/server_interactive/semanticTokens.lean.out.expected expected-hash=fnv1a64:9e6c393f4c1e8f60 normalizer=lean-test-suite-normalized-v1 directives=collectDiagnostics%2CtextDocument/semanticTokens/full
 fixture name=userWidget.lean source=vendor/lean4-src/tests/server_interactive/userWidget.lean source-hash=fnv1a64:0661094e6ab5c39f expected=vendor/lean4-src/tests/server_interactive/userWidget.lean.out.expected expected-hash=fnv1a64:140d4d89d6bfdcee normalizer=lean-test-suite-normalized-v1 directives=widgets
 raw-end
-raw-root fnv1a64:bc91970e3bc3afb4
+raw-root fnv1a64:a358b160b9c644a4
 policy-root fnv1a64:85170c7de27b0f02
-inventory-root fnv1a64:c4676065ca4bf781
+inventory-root fnv1a64:dc66e724d3cbabb5

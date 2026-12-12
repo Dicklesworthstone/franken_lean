@@ -154,15 +154,21 @@ def decl : Decl → String
 end IrDump
 
 unsafe def dumpFile (path : String) : IO Unit := do
-  let (data, _region) ← readModuleData path
+  let sigPath : System.FilePath := path ++ ".sig"
+  let parts ←
+    if (← sigPath.pathExists) then
+      readModuleDataParts #[sigPath, path]
+    else
+      readModuleDataParts #[path]
   IO.println ("#file " ++ path)
   let mut count := 0
-  for (extension, entries) in data.entries do
-    if extension == declMapExt.name then
-      for entry in entries do
-        let d : Decl := unsafeCast entry
-        IO.println (IrDump.decl d)
-        count := count + 1
+  for (data, _region) in parts do
+    for (extension, entries) in data.entries do
+      if extension == declMapExt.name then
+        for entry in entries do
+          let d : Decl := unsafeCast entry
+          IO.println (IrDump.decl d)
+          count := count + 1
   IO.println ("#end " ++ toString count)
 
 unsafe def main (paths : List String) : IO UInt32 := do

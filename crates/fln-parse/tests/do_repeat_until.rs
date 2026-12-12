@@ -41,10 +41,12 @@ fn postcondition_owns_original_delimiters_body_and_condition() {
         let p = parsed(source);
         let loops = nodes(p.syntax(), "doRepeatUntil");
         assert_eq!(loops.len(), 1);
-        let [repeat, body, until, condition] = loops[0] else {
-            panic!("four source children")
+        let [repeat, invariant, decreasing, body, until, condition] = loops[0] else {
+            panic!("six source children")
         };
         assert!(matches!(repeat, Syntax::Atom { val, .. } if val == "repeat"));
+        assert!(matches!(invariant, Syntax::Node { args, .. } if args.is_empty()));
+        assert!(matches!(decreasing, Syntax::Node { args, .. } if args.is_empty()));
         assert!(matches!(until, Syntax::Atom { val, .. } if val == "until"));
         assert!(matches!(body, Syntax::Node { kind, .. }
             if kind == &Name::from_components(["Lean", "Parser", "Term", "doSeqIndent"])
@@ -67,9 +69,9 @@ fn nearest_repeat_owns_until_and_preserves_outer_continuations() {
         let p = parsed(source);
         let loops = nodes(p.syntax(), "doRepeatUntil");
         assert_eq!(loops.len(), 2);
-        assert!(matches!(&loops[0][3], Syntax::Ident { val, .. }
+        assert!(matches!(&loops[0][5], Syntax::Ident { val, .. }
             if val == &Name::from_components(["outerReady"])));
-        assert!(matches!(&loops[1][3], Syntax::Ident { val, .. }
+        assert!(matches!(&loops[1][5], Syntax::Ident { val, .. }
             if val == &Name::from_components(["innerReady"])));
         assert_eq!(nodes(p.syntax(), "doReturn").len(), 1);
     }
@@ -82,9 +84,9 @@ fn a_braced_inner_repeat_does_not_close_its_ancestors_branch() {
     );
     let loops = nodes(p.syntax(), "doRepeatUntil");
     assert_eq!(loops.len(), 2);
-    assert!(matches!(&loops[0][3], Syntax::Ident { val, .. }
+    assert!(matches!(&loops[0][5], Syntax::Ident { val, .. }
         if val == &Name::from_components(["outerReady"])));
-    assert!(matches!(&loops[1][3], Syntax::Ident { val, .. }
+    assert!(matches!(&loops[1][5], Syntax::Ident { val, .. }
         if val == &Name::from_components(["innerReady"])));
     let conditionals = nodes(p.syntax(), "doIf");
     assert_eq!(conditionals.len(), 1);

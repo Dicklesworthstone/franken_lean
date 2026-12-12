@@ -58,7 +58,8 @@ use fln_checker::admit::{
     admit, admit_block, admit_inductive, admit_quotient,
 };
 use fln_checker::environment::{
-    ConstantEntry, ConstantEnvironment, ConstantKind, EnvironmentBudget, EnvironmentOutcome,
+    ConstantEntry, ConstantEnvironment, ConstantKind, ConstantSafety, DefinitionSafety,
+    EnvironmentBudget, EnvironmentOutcome,
 };
 use fln_checker::olean::{OleanReadError, OleanReader, OleanReading};
 use fln_checker::wire::{NamePart, WireName};
@@ -80,12 +81,12 @@ use fln_hash::domain::Digest;
 /// Magic bytes at the start of a `.flnproof` capsule.
 pub const CAPSULE_MAGIC: &[u8; 8] = b"FLNPRF\x00\x01";
 
-/// Numeric epoch of the pinned v4.32.0 toolchain artifacts.
-pub const PINNED_EPOCH: EpochId = EpochId::new(4_032_000);
+/// Numeric epoch of the pinned v4.36.0 toolchain artifacts.
+pub const PINNED_EPOCH: EpochId = EpochId::new(4_036_000);
 
 /// Pinned Reference tag and commit bound into `fln.capsule.olean-replay/1`.
-pub const PIN_TAG: &str = "v4.32.0";
-pub const PIN_COMMIT: &str = "8c9756b28d64dab099da31a4c09229a9e6a2ef35";
+pub const PIN_TAG: &str = "v4.36.0";
+pub const PIN_COMMIT: &str = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
 
 /// Canonical schema of the semantic `.olean` replay profile inside `.flnpack`.
 pub const SCHEMA_OLEAN_CAPSULE: SchemaId = SchemaId {
@@ -686,8 +687,10 @@ fn companion_disagreement(part: &str, entry: &ConstantEntry, reason: &str) -> Ve
     )))
 }
 
-// Lean/AddDecl.lean strips theorem, definition and opaque bodies by exporting
-// an axiom with the same ConstantVal and safety. Every body that a part does
+// Lean/AddDecl.lean:131 strips theorem, definition and opaque bodies by
+// exporting an axiom with the same ConstantVal and safety (for definitions at
+// the v4.36.0 pin, `isUnsafe := defn.safety != .safe`, so both `partial` and
+// `unsafe` definitions erase to unsafe axioms). Every body that a part does
 // expose must be the one we actually check. Reading digests ignore arena
 // layout and sharing, while binding the statement, body and kind metadata.
 fn agrees_with_private(exported: &ConstantEntry, private: &ConstantEntry) -> bool {
@@ -696,12 +699,16 @@ fn agrees_with_private(exported: &ConstantEntry, private: &ConstantEntry) -> boo
     if a.kind() == b.kind() {
         return exported.reading_digest() == private.reading_digest();
     }
+    let expected_safety = match b.definition_body() {
+        Some(body) if body.safety() != DefinitionSafety::Safe => ConstantSafety::Unsafe,
+        _ => b.safety(),
+    };
     a.kind() == ConstantKind::Axiom
         && matches!(
             b.kind(),
             ConstantKind::Theorem | ConstantKind::Definition | ConstantKind::Opaque
         )
-        && a.safety() == b.safety()
+        && a.safety() == expected_safety
         && a.level_parameters() == b.level_parameters()
         && fln_checker::reading::expr_digest(a.type_())
             == fln_checker::reading::expr_digest(b.type_())
@@ -1400,7 +1407,7 @@ mod tests {
         assert_eq!(accepted.exit_code(), 0);
         let accepted_json = accepted.to_json();
         assert!(accepted_json.contains("\"schema\":\"fln.wasm-judge-verdict/1\""));
-        assert!(accepted_json.contains("\"pin_tag\":\"v4.32.0\""));
+        assert!(accepted_json.contains("\"pin_tag\":\"v4.36.0\""));
         assert!(accepted_json.contains("\"status\":\"accepted\""));
         assert!(accepted_json.contains("\"accepted\":true"));
         assert!(accepted_json.contains("\"authority\":true"));

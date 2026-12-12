@@ -20,7 +20,7 @@
 use super::*;
 
 const DEPENDENCIES: &str = include_str!("string_bootstrap/dependencies.txt");
-const DEPENDENCY_COUNT: usize = 4171;
+const DEPENDENCY_COUNT: usize = 4245;
 
 /// Successful dependency checks shared only within one immutable Preparation.
 /// Membership and each selected root's extern still belong to its operation.
@@ -54,7 +54,6 @@ pub(crate) enum Operation {
     RawExtract,
     PosSet,
     PosExtract,
-    ToList,
     Get,
     GetFast,
     RawGetFast,
@@ -63,7 +62,6 @@ pub(crate) enum Operation {
     Set,
     GetUtf8ByteAlias,
     InternalGetUtf8Byte,
-    Data,
     Front,
     PosMin,
     PosSub,
@@ -115,8 +113,6 @@ pub(crate) enum Domain {
     Proof,
     /// `UInt8`, as a result only.
     Byte,
-    /// `List Char`, as a result only.
-    CharList,
     /// `Option Char`, as a result only.
     OptionalChar,
     /// The full UInt64 hash, retaining the logical word's checked Fin record.
@@ -139,7 +135,6 @@ impl Domain {
             Self::Nat => c("Nat"),
             Self::Bool => c("Bool"),
             Self::Byte => c("UInt8"),
-            Self::CharList => Expr::app(Expr::const_(name("List"), vec![Level::zero()]), c("Char")),
             Self::StringList => {
                 Expr::app(Expr::const_(name("List"), vec![Level::zero()]), c("String"))
             }
@@ -170,7 +165,7 @@ impl Domain {
 }
 
 impl Operation {
-    pub(crate) const ALL: [Self; 52] = [
+    pub(crate) const ALL: [Self; 50] = [
         Self::ByteSize,
         Self::PosOf,
         Self::OffsetOfPos,
@@ -188,7 +183,6 @@ impl Operation {
         Self::RawExtract,
         Self::PosSet,
         Self::PosExtract,
-        Self::ToList,
         Self::Get,
         Self::GetFast,
         Self::RawGetFast,
@@ -197,7 +191,6 @@ impl Operation {
         Self::Set,
         Self::GetUtf8ByteAlias,
         Self::InternalGetUtf8Byte,
-        Self::Data,
         Self::Front,
         Self::PosMin,
         Self::PosSub,
@@ -252,7 +245,6 @@ impl Operation {
             Self::RawExtract => "String.Pos.Raw.extract",
             Self::PosSet => "String.Pos.set",
             Self::PosExtract => "String.extract",
-            Self::ToList => "String.toList",
             Self::Get => "String.get",
             Self::GetFast => "String.get'",
             Self::RawGetFast => "String.Pos.Raw.get'",
@@ -261,7 +253,6 @@ impl Operation {
             Self::Set => "String.set",
             Self::GetUtf8ByteAlias => "String.getUtf8Byte",
             Self::InternalGetUtf8Byte => "String.Internal.getUTF8Byte",
-            Self::Data => "String.data",
             Self::Front => "String.Internal.front",
             Self::PosMin => "String.Pos.Raw.Internal.min",
             Self::PosSub => "String.Pos.Raw.Internal.sub",
@@ -337,13 +328,11 @@ impl Operation {
             | Self::RawNextFast
             | Self::RawExtract
             | Self::PosExtract
-            | Self::ToList
             | Self::Get
             | Self::GetFast
             | Self::RawGetFast
             | Self::NextFast
             | Self::PosNext
-            | Self::Data
             | Self::IsValid
             | Self::RawGetOption
             | Self::GetOption
@@ -362,12 +351,7 @@ impl Operation {
             StringList, StringPosition, Substring,
         };
         match self {
-            Self::ByteSize
-            | Self::IsEmpty
-            | Self::ToList
-            | Self::Data
-            | Self::Front
-            | Self::Hash => &[String],
+            Self::ByteSize | Self::IsEmpty | Self::Front | Self::Hash => &[String],
             Self::PosOf => &[String, Char],
             Self::OffsetOfPos | Self::Next | Self::InternalGet | Self::RawGet | Self::Get => {
                 &[String, Position]
@@ -464,7 +448,6 @@ impl Operation {
             | Self::SubstringGet => Domain::Char,
             Self::RawGetBang | Self::GetBang => Domain::Char,
             Self::GetUtf8Byte | Self::GetUtf8ByteAlias | Self::InternalGetUtf8Byte => Domain::Byte,
-            Self::ToList | Self::Data => Domain::CharList,
             Self::SubstringDrop | Self::SubstringExtract | Self::SubstringTakeWhile => {
                 Domain::Substring
             }

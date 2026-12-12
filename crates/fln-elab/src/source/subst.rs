@@ -95,19 +95,16 @@ impl Context {
         self.kabstract_defeq(expression, pattern)
     }
 
-    /// `Term.subst`'s arguments: `h`, `"▸"`, and the one-element operand list.
+    /// `Term.subst`'s arguments (`Lean/Parser/Term.lean:1110` at v4.36.0): `h`, `"▸"`, and `e`.
     pub(super) fn substitution(
         &mut self,
         args: &[Syntax],
         expected: Option<&Expr>,
     ) -> Result<Typed, NatDefinitionElabError> {
-        let [heq_syntax, arrow, operands] = args else {
+        let [heq_syntax, arrow, operand] = args else {
             return Err(failure(SourceInferenceError::Scope));
         };
         expect_atom(arrow, "▸", "substitution arrow")?;
-        let [operand] = expect_null_args(operands, "substitution operand")? else {
-            return Err(failure(SourceInferenceError::Scope));
-        };
         // `tryPostponeIfHasMVars?`: an expected type still holding metavariables is not
         // used.
         let expected = match expected {

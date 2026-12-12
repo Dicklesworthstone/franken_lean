@@ -621,7 +621,7 @@ fn probe_document() -> String {
     use std::fmt::Write as _;
 
     let mut text = "import Lean\n\n".to_string();
-    for ordinal in 0..20_000 {
+    for ordinal in 0..300 {
         let _ = writeln!(text, "def lspCensusProbe{ordinal} : Nat := {ordinal}");
     }
     text

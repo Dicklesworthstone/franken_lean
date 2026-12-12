@@ -289,10 +289,10 @@ impl CompilerData {
                 || ctor.is_unsafe
                 || !ctor.base.level_params.is_empty()
                 // The internal all-boxed representation and lean_alloc_ctor
-                // require num_objs < LEAN_MAX_CTOR_FIELDS. Keep this total
+                // require num_objs <= LEAN_MAX_CTOR_NUM_OBJS. Keep this total
                 // source-field bound even for packed public layouts, including
                 // callbacks without a constructor instruction for FIR to check.
-                || ctor.num_fields as usize >= fln_rt::abi::MAX_CTOR_FIELDS
+                || ctor.num_fields as usize > fln_rt::abi::MAX_CTOR_NUM_OBJS
             {
                 return Ok(None);
             }
@@ -505,7 +505,7 @@ impl Encoder {
         &mut self,
         data: &[CompilerData],
     ) -> WResult<Vec<Obj>> {
-        if format::PIN_COMMIT != "8c9756b28d64dab099da31a4c09229a9e6a2ef35" {
+        if format::PIN_COMMIT != "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9" {
             return Err(WriteError::Unsupported {
                 what: "LCNF data layouts have not been audited for this pin",
             });

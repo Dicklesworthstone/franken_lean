@@ -83,7 +83,7 @@ const CLAIMED_DEFAULTS: [(&str, u64); 8] = [
 const PROBE: &str = r#"import Lean
 open Lean
 run_cmd do
-  let decls ← Lean.getOptionDeclsArray
+  let decls := (← Lean.getOptionDecls).toArray
   let mut n : Nat := 0
   for (name, decl) in decls do
     n := n + 1

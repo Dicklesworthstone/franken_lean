@@ -70,6 +70,7 @@ impl Encoder {
             ReducibilityStatus::Semireducible => layout::REDUCIBILITY_SEMIREDUCIBLE,
             ReducibilityStatus::Irreducible => layout::REDUCIBILITY_IRREDUCIBLE,
             ReducibilityStatus::ImplicitReducible => layout::REDUCIBILITY_IMPLICIT_REDUCIBLE,
+            ReducibilityStatus::InstanceReducible => layout::REDUCIBILITY_INSTANCE_REDUCIBLE,
         };
         let mut fields = (0..layout::PROD_POINTERS)
             .map(|_| Obj::mk_nat(0))

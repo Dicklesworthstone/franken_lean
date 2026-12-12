@@ -75,6 +75,29 @@ fn contract(what: &'static str) -> IrWriteError {
     WriteError::Contract { what }.into()
 }
 
+fn max_jp_and_var(params: &[IrParam], body: &IrBody) -> (u64, u64) {
+    let mut max_jp = 0u64;
+    let mut max_var = 0u64;
+    for param in params {
+        max_var = max_var.max(param.x);
+    }
+    for nested in body.bodies() {
+        for stmt in &nested.stmts {
+            match stmt {
+                IrStmt::VDecl { x, .. } => max_var = max_var.max(*x),
+                IrStmt::JDecl { j, params, .. } => {
+                    max_jp = max_jp.max(*j);
+                    for param in params {
+                        max_var = max_var.max(param.x);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (max_jp, max_var)
+}
+
 #[derive(Clone, Copy)]
 enum Node<'a> {
     Nat(u64),
@@ -91,6 +114,11 @@ enum Node<'a> {
     Expr(&'a IrExpr),
     Lit(&'a IrLit),
     Decl(&'a IrDecl),
+    DeclInfo {
+        sorry_dep: Option<&'a Name>,
+        max_jp: u64,
+        max_var: u64,
+    },
     Externs(&'a [IrExternEntry]),
     Extern(&'a IrExternEntry),
     Body(&'a IrBody, usize),
@@ -537,16 +565,41 @@ impl Writer {
                 result,
                 body,
                 sorry_dep,
-            }) => self.ctor(
+            }) => {
+                let (max_jp, max_var) = max_jp_and_var(params, body);
+                self.ctor(
+                    stack,
+                    f::DECL_FDECL,
+                    f::DECL_FDECL_POINTERS,
+                    &[
+                        (f::DECL_FDECL_F, N::Name(name)),
+                        (f::DECL_FDECL_XS, N::Params(params)),
+                        (f::DECL_FDECL_TYPE, N::Type(result)),
+                        (f::DECL_FDECL_BODY, N::Body(body, 0)),
+                        (
+                            f::DECL_FDECL_INFO,
+                            N::DeclInfo {
+                                sorry_dep: sorry_dep.as_ref(),
+                                max_jp,
+                                max_var,
+                            },
+                        ),
+                    ],
+                    &[],
+                )?
+            }
+            N::DeclInfo {
+                sorry_dep,
+                max_jp,
+                max_var,
+            } => self.ctor(
                 stack,
-                f::DECL_FDECL,
-                f::DECL_FDECL_POINTERS,
+                0,
+                f::DECL_INFO_POINTERS,
                 &[
-                    (f::DECL_FDECL_F, N::Name(name)),
-                    (f::DECL_FDECL_XS, N::Params(params)),
-                    (f::DECL_FDECL_TYPE, N::Type(result)),
-                    (f::DECL_FDECL_BODY, N::Body(body, 0)),
-                    (f::DECL_FDECL_INFO, N::OptionName(sorry_dep.as_ref())),
+                    (f::DECL_INFO_SORRY_DEP_OPTION, N::OptionName(sorry_dep)),
+                    (f::DECL_INFO_MAX_JP, N::Nat(max_jp)),
+                    (f::DECL_INFO_MAX_VAR, N::Nat(max_var)),
                 ],
                 &[],
             )?,

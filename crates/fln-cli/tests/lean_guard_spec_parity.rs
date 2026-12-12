@@ -1,5 +1,5 @@
 //! Installed native `lean` guard specifications, with optional pinned differential checks.
-//! CI sets FLN_GUARD_REFERENCE_LEAN to the checksum-verified v4.32.0 oracle.
+//! CI sets FLN_GUARD_REFERENCE_LEAN to the checksum-verified pinned Reference oracle.
 #![forbid(unsafe_code)]
 use std::{
     path::PathBuf,
@@ -35,7 +35,7 @@ fn check(source: &str, expected_stdout: &str) {
         assert!(version.status.success(), "{version:?}");
         assert_eq!(
             String::from_utf8(version.stdout).unwrap().trim(),
-            "8c9756b28d64dab099da31a4c09229a9e6a2ef35",
+            fln::OLEAN_PIN_COMMIT,
             "wrong guard oracle"
         );
         let oracle = Command::new(reference).arg(&path).output().unwrap();

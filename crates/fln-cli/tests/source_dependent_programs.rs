@@ -51,13 +51,14 @@ fn default_budget_runs_nested_dependent_apis_in_both_personalities_and_replay() 
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
-    // The pinned `lean` v4.32.0 warns about the unread `x` of `rest`'s match (2026-10-22).
+    // The pinned `lean` v4.36.0 warns about the unread `x` of `rest`'s match.
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         format!(
-            "{}:9:26: warning: Variable name `x` is not explicitly referenced.\n\nThe binding \
-             can be removed (if unused) or named `_` (if used implicitly).\n\nNote: This linter \
-             can be disabled with `set_option linter.unusedVariables false`\n42\n",
+            "{}:9:26: warning: Variable name `x` is not explicitly referenced.\n\nHint: The \
+             binding can be removed (if unused) or named `_` (if used implicitly). Alternatively, \
+             prefix the name with `_` to silence this warning:\n  [apply] _x\n\nNote: This \
+             linter can be disabled with `set_option linter.unusedVariables false`\n42\n",
             path.display()
         )
     );

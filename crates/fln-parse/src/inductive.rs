@@ -199,6 +199,7 @@ pub(super) fn parse(
             null_node(ctors),
             null_node(vec![]),
             records::deriving_suffix(&leaves, &view, &tokens, end_body)?,
+            null_node(vec![]),
         ],
     );
     let modifiers =

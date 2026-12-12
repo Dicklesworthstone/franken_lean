@@ -108,7 +108,7 @@ fn actual_prelude_conditional_models_include_cases_on_proof_minor_lambdas() {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
-                .join(".elan/toolchains/leanprover--lean4---v4.32.0/lib/lean")
+                .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
         });
     let path = lib.join("Init/Prelude.olean");
     if !path.exists() {
@@ -133,9 +133,24 @@ fn actual_prelude_conditional_models_include_cases_on_proof_minor_lambdas() {
         .constants
         .into_iter()
         .filter(|info| {
-            ["ite", "dite", "Decidable.casesOn"]
-                .iter()
-                .any(|label| info.name() == &name(label))
+            [
+                "ite",
+                "dite",
+                "Decidable",
+                "Decidable.intro",
+                "Decidable.rec",
+                "Decidable.casesOn",
+                "Decidable.decide",
+                "Decidable.reflects_decide",
+                "Bool",
+                "Bool.false",
+                "Bool.true",
+                "Bool.rec",
+                "Bool.casesOn",
+                "Bool.Reflects",
+            ]
+            .iter()
+            .any(|label| info.name() == &name(label))
         })
         .collect();
     let mut environment = Environment::new();
@@ -152,7 +167,7 @@ fn actual_prelude_conditional_models_include_cases_on_proof_minor_lambdas() {
             "{label}"
         );
     }
-    for replaced in ["ite", "Decidable.casesOn"] {
+    for replaced in ["ite", "dite"] {
         let mut environment = Environment::new();
         for info in &declarations {
             let mut info = info.clone();

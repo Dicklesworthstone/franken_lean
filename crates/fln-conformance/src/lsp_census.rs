@@ -616,8 +616,8 @@ impl LspInventory {
                 .filter(|method| method.family == MessageFamily::RpcRequest)
                 .count()
                 != 10
-            || self.schemas.len() != 208
-            || self.fields.len() != 491
+            || self.schemas.len() != 207
+            || self.fields.len() != 488
             || self.capabilities.len() != 19
             || self.lifecycle.len() != 21
         {
@@ -2984,19 +2984,19 @@ mod tests {
     fn lsp_method_schema_inventory() {
         let inventory = inventory();
         assert_eq!(inventory.methods.len(), 59);
-        assert_eq!(inventory.schemas.len(), 208);
-        assert_eq!(inventory.fields.len(), 491);
+        assert_eq!(inventory.schemas.len(), 207);
+        assert_eq!(inventory.fields.len(), 488);
         assert_eq!(inventory.capabilities.len(), 19);
         assert_eq!(inventory.lifecycle.len(), 21);
         assert_eq!(inventory.fixtures.len(), 8);
-        assert_eq!(inventory.reference.tag, "v4.32.0");
+        assert_eq!(inventory.reference.tag, "v4.36.0");
         assert_eq!(
             inventory.reference.commit,
-            "8c9756b28d64dab099da31a4c09229a9e6a2ef35"
+            "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"
         );
         assert_eq!(
             inventory.reference.tree,
-            "15bccb750e9d73cd2a40f488bec389504a87896c"
+            "0110413ada2cdec045b398b219cf2916dbcb8831"
         );
         assert!(inventory.method("initialize").is_some());
         assert!(inventory.method("$/lean/plainGoal").is_some());
@@ -3089,7 +3089,7 @@ mod tests {
             .expect("InitializeParams.capabilities field row");
         let missing_field = INVENTORY_TEXT
             .replace(&format!("{field_row}\n"), "")
-            .replacen("schema-field-count 491", "schema-field-count 490", 1)
+            .replacen("schema-field-count 488", "schema-field-count 487", 1)
             .replacen(
                 "name=Lean.Lsp.InitializeParams kind=structure source=vendor/lean4-src/src/Lean/Data/Lsp/InitShutdown.lean:73-84 declaration=fnv1a64:dcbab86b2565b39b field-count=7",
                 "name=Lean.Lsp.InitializeParams kind=structure source=vendor/lean4-src/src/Lean/Data/Lsp/InitShutdown.lean:73-84 declaration=fnv1a64:dcbab86b2565b39b field-count=6",

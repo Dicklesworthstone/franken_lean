@@ -691,7 +691,7 @@ impl Context {
         let kinds = self.conv_congr_simp_kinds(f, &info)?;
         let theorem = self.conv_congr_simp_core(f, &info, kinds)?.ok_or_else(|| {
             error(TacticError::ConvFailure(
-                "'congr' conv tactic failed to create congruence theorem".to_owned(),
+                "`congr` conv tactic failed to create congruence theorem".to_owned(),
             ))
         })?;
         let arity = theorem.kinds.len();
@@ -759,7 +759,7 @@ impl Context {
         if arity < args.len() {
             if arity == 0 {
                 return Err(error(TacticError::ConvFailure(
-                    "'congr' conv tactic failed to create congruence theorem".to_owned(),
+                    "`congr` conv tactic failed to create congruence theorem".to_owned(),
                 )));
             }
             let rest = &args[info.params.len()..];
@@ -916,7 +916,7 @@ impl Context {
         }
         if !matches!(lhs.node(), ExprNode::App { .. }) {
             return Err(error(TacticError::ConvFailure(
-                "invalid 'congr' conv tactic, application or implication expected".to_owned(),
+                "invalid `congr` conv tactic, application or implication expected".to_owned(),
             )));
         }
         let (f, args) = spine(&lhs);
@@ -1473,7 +1473,7 @@ impl Context {
         let lhs = cleanup(&self.instantiate(&lhs)?);
         if !matches!(lhs.node(), ExprNode::App { .. }) {
             return Err(error(TacticError::ConvFailure(
-                "invalid 'arg 0' conv tactic, application expected".to_owned(),
+                "invalid `arg 0` conv tactic, application expected".to_owned(),
             )));
         }
         let (f, xs) = spine(&lhs);
@@ -1504,7 +1504,7 @@ impl Context {
         let lhs = cleanup(&self.instantiate(&lhs)?);
         let ExprNode::App { f, a } = lhs.node() else {
             return Err(error(TacticError::ConvFailure(
-                "invalid 'fun' conv tactic, application expected".to_owned(),
+                "invalid `fun` conv tactic, application expected".to_owned(),
             )));
         };
         let (f, a) = (f.clone(), a.clone());
@@ -1686,7 +1686,7 @@ impl Context {
         } = lhs_type.node()
         else {
             return Err(error(TacticError::ConvFailure(
-                "invalid 'ext' conv tactic, function or arrow expected".to_owned(),
+                "invalid `ext` conv tactic, function or arrow expected".to_owned(),
             )));
         };
         let (alpha, codomain) = (binder_type.clone(), body.clone());
@@ -1727,7 +1727,7 @@ impl Context {
         self.txn.lctx = parent_lctx;
         if !self.conv_resolve_rhs(&rhs, &g)? {
             return Err(error(TacticError::ConvFailure(
-                "'apply funext' unexpected result".to_owned(),
+                "`apply funext` unexpected result".to_owned(),
             )));
         }
         let beta = Expr::lam(

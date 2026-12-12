@@ -245,16 +245,16 @@ mod tests {
     use std::collections::BTreeMap;
 
     const CENSUS: &str = include_str!("../../../contracts/option_census.ndjson");
-    const PROBE_RECEIPT: &str = include_str!("../evidence/option_census/probe_v4.32.0.jsonl");
+    const PROBE_RECEIPT: &str = include_str!("../evidence/option_census/probe_v4.36.0.jsonl");
 
     #[test]
     fn option_inventory_totality() {
         let rows = parse_census(CENSUS).expect("the committed census parses totally");
         let count = |k: &str| rows.iter().filter(|r| r.kind == k).count();
-        assert_eq!(rows.len(), 660, "row census");
-        assert_eq!(count("builtin_option"), 257, "builtin census");
-        assert_eq!(count("option"), 3, "plain-option census");
-        assert_eq!(count("trace_class"), 397, "trace census");
+        assert_eq!(rows.len(), 689, "row census");
+        assert_eq!(count("builtin_option"), 281, "builtin census");
+        assert_eq!(count("option"), 1, "plain-option census");
+        assert_eq!(count("trace_class"), 404, "trace census");
         assert_eq!(count("dynamic"), 3, "dynamic census");
         assert_eq!(
             count("blocking"),
@@ -271,14 +271,22 @@ mod tests {
                 panic!("duplicate option {} at {} and {}", r.name, first, r.source);
             }
         }
-        // Deprecation facts are captured, not lost: exactly the two measured rows.
+        // Deprecation facts are captured, not lost: exactly the four measured rows at v4.36.0.
         let deprecated: Vec<&OptionRow> = rows
             .iter()
             .filter(|r| r.deprecated_since.is_some())
             .collect();
-        assert_eq!(deprecated.len(), 2, "deprecated census");
-        for d in &deprecated {
-            assert!(d.name.starts_with("backward.eqns."), "{}", d.name);
+        assert_eq!(deprecated.len(), 4, "deprecated census");
+        let backward_deprecated: Vec<&&OptionRow> = deprecated
+            .iter()
+            .filter(|d| d.name.starts_with("backward.eqns."))
+            .collect();
+        assert_eq!(
+            backward_deprecated.len(),
+            2,
+            "backward.eqns deprecated census"
+        );
+        for d in backward_deprecated {
             assert_eq!(d.deprecated_since.as_deref(), Some("2026-03-30"));
         }
         // Hostile bytes refuse typed, never panic.
@@ -414,8 +422,8 @@ mod tests {
         // REVIEW lives in the ordered rules above it). The census by role is
         // pinned so a rule edit shows its blast radius here.
         let total: usize = by_role.values().sum();
-        assert_eq!(total, 657, "every registration row classified");
-        assert_eq!(by_role[&OptionRole::Diagnostic], 452, "diagnostic census");
+        assert_eq!(total, 686, "every registration row classified");
+        assert_eq!(by_role[&OptionRole::Diagnostic], 469, "diagnostic census");
         assert_eq!(
             by_role[&OptionRole::Presentation],
             80,
@@ -427,7 +435,7 @@ mod tests {
             6,
             "infrastructure census"
         );
-        assert_eq!(by_role[&OptionRole::Semantic], 114, "semantic census");
+        assert_eq!(by_role[&OptionRole::Semantic], 126, "semantic census");
         // Direction cells: the classification is not order-blind.
         assert_eq!(classify_role("trace.Meta.isDefEq"), OptionRole::Diagnostic);
         assert_eq!(classify_role("pp.all"), OptionRole::Presentation);
@@ -453,16 +461,16 @@ mod tests {
             .find(|l| l.contains("\"step\":\"dump\""))
             .expect("dump cell");
         assert!(dump.contains("\"runs_identical\":true"));
-        assert!(dump.contains("\"binary_total\":\"661\""));
+        assert!(dump.contains("\"binary_total\":\"690\""));
         assert!(dump.contains("binary_only_allowlisted=4"));
-        assert!(dump.contains("source_rows=657"));
+        assert!(dump.contains("source_rows=686"));
         assert!(
             PROBE_RECEIPT
                 .contains("\"step\":\"negative_control\",\"corrupted_census_refused\":true"),
             "the receipt must carry its negative control"
         );
         assert!(
-            PROBE_RECEIPT.contains("\"pin\":\"v4.32.0\"")
+            PROBE_RECEIPT.contains("\"pin\":\"v4.36.0\"")
                 && PROBE_RECEIPT.contains("\"verdict\":\"all-cells-hold\""),
             "the summary must bind the pin"
         );

@@ -214,15 +214,18 @@ impl Linear {
     fn to_term(&self) -> Expr {
         let index = |i: usize| nat_literal(&BigNat::from_u64(i as u64));
         match self {
-            Linear::Num(v) => Expr::app(constant("Nat.Linear.Expr.num"), nat_literal(v)),
-            Linear::Var(i) => Expr::app(constant("Nat.Linear.Expr.var"), index(*i)),
-            Linear::Add(a, b) => apply(constant("Nat.Linear.Expr.add"), [a.to_term(), b.to_term()]),
+            Linear::Num(v) => Expr::app(constant("Nat.Internal.Linear.Expr.num"), nat_literal(v)),
+            Linear::Var(i) => Expr::app(constant("Nat.Internal.Linear.Expr.var"), index(*i)),
+            Linear::Add(a, b) => apply(
+                constant("Nat.Internal.Linear.Expr.add"),
+                [a.to_term(), b.to_term()],
+            ),
             Linear::MulL(k, a) => apply(
-                constant("Nat.Linear.Expr.mulL"),
+                constant("Nat.Internal.Linear.Expr.mulL"),
                 [nat_literal(k), a.to_term()],
             ),
             Linear::MulR(a, k) => apply(
-                constant("Nat.Linear.Expr.mulR"),
+                constant("Nat.Internal.Linear.Expr.mulR"),
                 [a.to_term(), nat_literal(k)],
             ),
         }
@@ -347,7 +350,7 @@ impl Constraint<Linear> {
     /// `LinearCnstr.toExpr`.
     fn to_term(&self) -> Expr {
         apply(
-            constant("Nat.Linear.ExprCnstr.mk"),
+            constant("Nat.Internal.Linear.ExprCnstr.mk"),
             [
                 constant(if self.eq { "Bool.true" } else { "Bool.false" }),
                 self.lhs.to_term(),
@@ -1149,9 +1152,9 @@ impl Context {
         if normalized == e {
             return Ok(None);
         }
-        self.simp_arith_require(&["Nat.Linear.Expr.eq_of_toNormPoly_eq"])?;
+        self.simp_arith_require(&["Nat.Internal.Linear.Expr.eq_of_toNormPoly_eq"])?;
         let proof = apply(
-            constant("Nat.Linear.Expr.eq_of_toNormPoly_eq"),
+            constant("Nat.Internal.Linear.Expr.eq_of_toNormPoly_eq"),
             [
                 context_term(&atoms),
                 e.to_term(),
@@ -1256,9 +1259,9 @@ impl Context {
         let lhs = c.to_arith(&atoms);
         let normalized = c.normalized();
         let constant_result = if normalized.is_unsat() {
-            Some(("False", "Nat.Linear.ExprCnstr.eq_false_of_isUnsat"))
+            Some(("False", "Nat.Internal.Linear.ExprCnstr.eq_false_of_isUnsat"))
         } else if normalized.is_valid() {
-            Some(("True", "Nat.Linear.ExprCnstr.eq_true_of_isValid"))
+            Some(("True", "Nat.Internal.Linear.ExprCnstr.eq_true_of_isValid"))
         } else {
             None
         };
@@ -1284,9 +1287,9 @@ impl Context {
         if replacement == lhs {
             return Ok(None);
         }
-        self.simp_arith_require(&["Nat.Linear.ExprCnstr.eq_of_toNormPoly_eq"])?;
+        self.simp_arith_require(&["Nat.Internal.Linear.ExprCnstr.eq_of_toNormPoly_eq"])?;
         let proof = apply(
-            constant("Nat.Linear.ExprCnstr.eq_of_toNormPoly_eq"),
+            constant("Nat.Internal.Linear.ExprCnstr.eq_of_toNormPoly_eq"),
             [
                 context_term(&atoms),
                 c.to_term(),

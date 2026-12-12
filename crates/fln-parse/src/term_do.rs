@@ -705,7 +705,15 @@ impl Prefix {
                         expected: NatDefinitionExpectation::ScalarValue,
                     });
                 }
-                Syntax::node(parser_kind(&["Term", "doRepeat"]), args.clone())
+                Syntax::node(
+                    parser_kind(&["Term", "doRepeat"]),
+                    vec![
+                        args[0].clone(),
+                        null_node(vec![]),
+                        null_node(vec![]),
+                        args[1].clone(),
+                    ],
+                )
             }
             Statement::RepeatUntil {
                 keyword,
@@ -731,6 +739,8 @@ impl Prefix {
                     parser_kind(&["Term", "doRepeatUntil"]),
                     vec![
                         atom(leaves, keyword, "repeat")?,
+                        null_node(vec![]),
+                        null_node(vec![]),
                         body,
                         atom(leaves, until, "until")?,
                         value,
@@ -774,6 +784,8 @@ impl Prefix {
                     vec![
                         atom(leaves, keyword, "while")?,
                         Syntax::node(parser_kind(&["Term", "doIfProp"]), vec![binding, condition]),
+                        null_node(vec![]),
+                        null_node(vec![]),
                         do_keyword,
                         sequence,
                     ],
@@ -832,6 +844,8 @@ impl Prefix {
                     vec![
                         atom(leaves, keyword, "for")?,
                         null_node(vec![declaration]),
+                        null_node(vec![]),
+                        null_node(vec![]),
                         do_keyword,
                         sequence,
                     ],

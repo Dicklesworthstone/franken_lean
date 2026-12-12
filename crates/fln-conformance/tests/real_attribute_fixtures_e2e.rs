@@ -59,7 +59,7 @@ fn workspace_root() -> PathBuf {
 }
 
 fn pinned_epoch() -> ModuleEpoch {
-    ModuleEpoch::new("v4.32.0", "8c9756b28d64dab099da31a4c09229a9e6a2ef35")
+    ModuleEpoch::new("v4.36.0", "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9")
 }
 
 fn load_census_state() -> AttributeState {
@@ -470,9 +470,9 @@ fn real_imported_tag_entries_drive_native_attribute_queries() {
     let census =
         fs::read_to_string(workspace_root().join("contracts/ATTRIBUTE_STATE_CENSUS.txt")).unwrap();
     for (from, to) in [
-        ("tag=v4.32.0", "tag=v9.0.0"),
+        ("tag=v4.36.0", "tag=v9.0.0"),
         (
-            "commit=8c9756b28d64dab099da31a4c09229a9e6a2ef35",
+            "commit=611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
             "commit=0000000000000000000000000000000000000000",
         ),
     ] {
@@ -489,7 +489,7 @@ fn real_imported_tag_entries_drive_native_attribute_queries() {
         Err(fln_conformance::module_adapter::ModuleAdapterError::UnboundAttributeCensus)
     ));
     let (unprefixed, _) =
-        AttributeState::from_census(&census.replace("tag=v4.32.0", "tag=4.32.0")).unwrap();
+        AttributeState::from_census(&census.replace("tag=v4.36.0", "tag=4.36.0")).unwrap();
     assert_eq!(
         decoded
             .tag_attribute_plan(&unprefixed, WalkBudget::default(), usize::MAX)

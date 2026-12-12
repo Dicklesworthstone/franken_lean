@@ -102,7 +102,7 @@ fn mutate_first_row(lines: &mut [String], mutate: impl Fn(&mut String)) {
 #[test]
 fn control_the_committed_contract_loads_clean() {
     let contract = load_embedded().expect("the committed contract must load");
-    assert_eq!(contract.rows.len(), 954);
+    assert_eq!(contract.rows.len(), 1031);
     assert_eq!(contract.schema, "fln-extern-row-contract/1");
     assert_eq!(contract.name, "ExternRowContractV1");
     let first = contract.row("extern:Array.emptyWithCapacity");
@@ -157,7 +157,7 @@ fn mutant_an_omitted_row_moves_the_population() {
     reseal(&mut lines);
     let error = load(&join(&lines)).expect_err("an omitted row must refuse");
     assert!(
-        error.message().contains("954") || error.message().contains("row-count"),
+        error.message().contains("1031") || error.message().contains("row-count"),
         "expected the population law, got: {}",
         error.message()
     );

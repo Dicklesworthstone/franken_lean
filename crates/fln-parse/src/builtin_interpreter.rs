@@ -162,6 +162,7 @@ enum OrElseAntiquotBehavior {
 enum ContextTransform {
     WithoutPosition,
     WithForbidden(String),
+    WithForbiddens(Vec<String>),
     WithoutForbidden,
     SuppressInsideQuot,
     AddQuotDepth(i32),
@@ -195,6 +196,7 @@ enum ParserOp {
     PushNone,
     Eoi,
     Symbol(String),
+    DocCommentOpen(String),
     NonReservedSymbol {
         sym: String,
         include_ident: bool,
@@ -225,6 +227,8 @@ enum ParserOp {
         plain: Arc<ParserOp>,
     },
     WithoutVersoSyntax(Arc<ParserOp>),
+    WithSetOption(Arc<ParserOp>),
+    WithSetOptionValue(Arc<ParserOp>),
     InterpolatedStr(Arc<ParserOp>),
     Seq(Vec<Arc<ParserOp>>),
     OrElse(Vec<Arc<ParserOp>>),
@@ -1333,6 +1337,42 @@ impl BuiltinInterpreter {
         self.satisfy_symbol(|s| s == sym, std::slice::from_ref(&expected), st);
     }
 
+    fn exec_doc_comment_open(&self, sym: &str, st: &mut RuntimeState<'_>) {
+        let start_pos = st.pos;
+        self.exec_symbol(sym, st);
+        if st.has_error() {
+            return;
+        }
+        if let Some(VmSyntax::Atom {
+            info: SourceInfo::Original { trailing, .. },
+            ..
+        }) = st.back().map(Deref::deref)
+        {
+            let trailing_str = &st.source.as_str()[trailing.start().0..trailing.end().0];
+            if !trailing_str.chars().all(char::is_whitespace) {
+                let stop_pos = start_pos + sym.len();
+                let mut ws_end = stop_pos;
+                for ch in st.source.as_str()[stop_pos..].chars() {
+                    if ch.is_whitespace() {
+                        ws_end += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                st.pos = ws_end;
+                let info = SourceInfo::Original {
+                    leading: ByteSpan::empty_at(BytePos(start_pos)),
+                    pos: BytePos(start_pos),
+                    trailing: ByteSpan::new(BytePos(stop_pos), BytePos(ws_end))
+                        .expect("whitespace scan never moves backwards"),
+                    end_pos: BytePos(stop_pos),
+                };
+                st.pop();
+                st.push(VmNode::atom(info, sym.to_owned()));
+            }
+        }
+    }
+
     #[inline(never)]
     fn exec_non_reserved_symbol(&self, sym: &str, st: &mut RuntimeState<'_>) {
         let expected = format!("'{sym}'");
@@ -1480,7 +1520,7 @@ impl BuiltinInterpreter {
     fn peek_token(&self, st: &mut RuntimeState<'_>) -> Option<VmNode> {
         if let Some((start, _, ref forb, ref tok)) = st.token_cache
             && start == st.pos
-            && *forb == st.ctx.forbidden_tk
+            && *forb == st.ctx.forbidden_tks
         {
             return Some(tok.clone());
         }
@@ -1503,7 +1543,7 @@ impl BuiltinInterpreter {
         }
         if let Some((c_start, c_stop, ref c_forb, ref c_tok)) = st.token_cache
             && c_start == start_pos
-            && *c_forb == st.ctx.forbidden_tk
+            && *c_forb == st.ctx.forbidden_tks
         {
             st.push(c_tok.clone());
             st.pos = c_stop;
@@ -1518,7 +1558,7 @@ impl BuiltinInterpreter {
         match lex_token(st.source, tokens, BytePos(start_pos)) {
             Ok(lexed) => {
                 if let TokenKind::Symbol(ref sym) = lexed.kind
-                    && st.ctx.forbidden_tk.as_deref() == Some(sym.as_str())
+                    && st.ctx.forbidden_tks.iter().any(|f| f == sym)
                 {
                     st.pos = start_pos;
                     st.mk_error("forbidden token");
@@ -1563,7 +1603,7 @@ impl BuiltinInterpreter {
                 st.token_cache = Some((
                     start_pos,
                     ws_stop.0,
-                    st.ctx.forbidden_tk.clone(),
+                    st.ctx.forbidden_tks.clone(),
                     tok.clone(),
                 ));
                 st.push(tok);
@@ -1763,8 +1803,50 @@ impl BuiltinInterpreter {
                 }
             }
         }
-        st.pos = at;
-        self.push_raw_atom(start_pos, true, st);
+        // `Lean/Parser/Term.lean:159-178` (v4.36.0): `commentBody` is a
+        // `Lean.Parser.Command.commentBody` node with two atoms: the body text
+        // (trailing spaces/newlines before `-/` moved into its trailing trivia)
+        // and the closing `"-/"` atom (owning the trailing whitespace after).
+        let closer_pos = at - 2;
+        let mut text_end = closer_pos;
+        while text_end > start_pos && matches!(bytes[text_end - 1], b' ' | b'\n') {
+            text_end -= 1;
+        }
+        let ws_stop = match scan_trivia(st.source, BytePos(at)) {
+            Ok(ws) => {
+                st.pos = ws.0;
+                ws
+            }
+            Err(err) => {
+                st.pos = err.at().0;
+                st.mk_lexical_error(err.message(), Vec::new(), false);
+                return;
+            }
+        };
+        let text_atom = VmNode::atom(
+            SourceInfo::Original {
+                leading: ByteSpan::empty_at(BytePos(start_pos)),
+                pos: BytePos(start_pos),
+                trailing: ByteSpan::new(BytePos(text_end), BytePos(closer_pos))
+                    .expect("text_end <= closer_pos"),
+                end_pos: BytePos(text_end),
+            },
+            st.source.as_str()[start_pos..text_end].to_owned(),
+        );
+        let closer_atom = VmNode::atom(
+            SourceInfo::Original {
+                leading: ByteSpan::empty_at(BytePos(closer_pos)),
+                pos: BytePos(closer_pos),
+                trailing: ByteSpan::new(BytePos(at), ws_stop)
+                    .expect("scan_trivia never moves backwards"),
+                end_pos: BytePos(at),
+            },
+            "-/",
+        );
+        st.push(VmNode::node(
+            Name::from_components(["Lean", "Parser", "Command", "commentBody"]),
+            vec![text_atom, closer_atom],
+        ));
     }
 
     fn verso_comment_body_fn(&self, st: &mut RuntimeState<'_>) {
@@ -1811,7 +1893,7 @@ impl BuiltinInterpreter {
         let document = match verso {
             crate::verso::Body::Blocks(blocks) => VmNode::from_syntax(&blocks),
             crate::verso::Body::Failure => VmNode::node(
-                Name::from_components(["Lean", "Doc", "Syntax", "parseFailure"]),
+                Name::from_components(["Lean", "Doc", "Parser", "parseFailure"]),
                 vec![VmNode::atom(
                     SourceInfo::Original {
                         leading: ByteSpan::empty_at(BytePos(start_pos)),
@@ -1973,7 +2055,7 @@ struct CacheableCtx {
     quot_depth: u32,
     suppress_inside_quot: bool,
     saved_pos: Option<usize>,
-    forbidden_tk: Option<String>,
+    forbidden_tks: Vec<String>,
     verso_docs: bool,
     verso_module_docs: bool,
 }
@@ -2246,7 +2328,7 @@ struct RuntimeState<'a> {
     pos: usize,
     error: Option<InterpError>,
     recovered_errors: Vec<InterpError>,
-    token_cache: Option<(usize, usize, Option<String>, VmNode)>,
+    token_cache: Option<(usize, usize, Vec<String>, VmNode)>,
     parser_cache: HashMap<ParserCacheKey, ParserCacheEntry>,
     active_cache_keys: HashSet<ParserCacheKey>,
     depth: usize,
@@ -2270,7 +2352,7 @@ impl<'a> RuntimeState<'a> {
                 quot_depth: 0,
                 suppress_inside_quot: false,
                 saved_pos: None,
-                forbidden_tk: None,
+                forbidden_tks: Vec::new(),
                 verso_docs: false,
                 verso_module_docs: false,
             },
@@ -2950,6 +3032,20 @@ fn eval_call(
             handler: hp,
         })));
     }
+    if fname == "Lean.Parser.withForbiddens" && (args.len() == 2 || args.len() == 3) {
+        let tks = expect_str_list(
+            owner,
+            eval_ast(table, def_index, owner, &args[0], env, depth)?,
+        )?;
+        let p = expect_parser(
+            owner,
+            eval_ast(table, def_index, owner, &args[1], env, depth)?,
+        )?;
+        return Ok(EvalVal::Parser(Arc::new(ParserOp::AdaptContext(
+            ContextTransform::WithForbiddens(tks),
+            p,
+        ))));
+    }
     if fname == "_private.Lean.Parser.Command.0.Lean.Parser.Command.skipUntil" && args.len() == 1 {
         let pred = extract_skip_until_pred(&args[0]);
         return Ok(EvalVal::Parser(Arc::new(ParserOp::SkipUntil(pred))));
@@ -3029,6 +3125,7 @@ fn eval_primitive_call(
     mut vals: Vec<EvalVal>,
 ) -> Result<EvalVal, CompileError> {
     match fname {
+        "List.toArray" if vals.len() == 1 => Ok(vals.remove(0)),
         "Lean.Parser.withForbidden" if vals.len() == 2 => {
             let tk = expect_str(owner, vals.remove(0))?;
             let p = expect_parser(owner, vals.remove(0))?;
@@ -3125,6 +3222,29 @@ fn eval_primitive_call(
                 body,
                 is_cat: false,
             })))
+        }
+        "Lean.Parser.withAntiquotAcceptLhs" if vals.len() == 2 => {
+            let antiq = expect_parser(owner, vals.remove(0))?;
+            let body = expect_parser(owner, vals.remove(0))?;
+            Ok(EvalVal::Parser(Arc::new(ParserOp::WithAntiquot {
+                antiquot: antiq,
+                body,
+                is_cat: true,
+            })))
+        }
+        "Lean.Parser.Command.docCommentOpen" if vals.len() == 1 => {
+            let sym = expect_str(owner, vals.remove(0))?.trim_ascii().to_owned();
+            Ok(EvalVal::Parser(Arc::new(ParserOp::DocCommentOpen(sym))))
+        }
+        "Lean.Parser.withSetOption" if vals.len() == 1 => {
+            let inner = expect_parser(owner, vals.remove(0))?;
+            Ok(EvalVal::Parser(Arc::new(ParserOp::WithSetOption(inner))))
+        }
+        "Lean.Parser.withSetOptionValue" if vals.len() == 1 => {
+            let inner = expect_parser(owner, vals.remove(0))?;
+            Ok(EvalVal::Parser(Arc::new(ParserOp::WithSetOptionValue(
+                inner,
+            ))))
         }
         "Lean.Parser.withCache" if vals.len() == 2 => {
             let name = expect_name(owner, vals.remove(0))?;
@@ -3473,7 +3593,9 @@ fn compute_op_first_tokens(
 ) -> FirstTokens {
     match op {
         ParserOp::Ref(id) => compute_def_first_tokens(*id, raw_ops, cache, visiting),
-        ParserOp::Symbol(sym) => FirstTokens::Tokens(vec![sym.clone()]),
+        ParserOp::Symbol(sym) | ParserOp::DocCommentOpen(sym) => {
+            FirstTokens::Tokens(vec![sym.clone()])
+        }
         ParserOp::NonReservedSymbol { sym, include_ident } => {
             if *include_ident {
                 FirstTokens::Tokens(vec![sym.clone(), "ident".to_owned()])
@@ -3519,6 +3641,8 @@ fn compute_op_first_tokens(
         | ParserOp::WithOpen(p)
         | ParserOp::WithOpenDecl(p)
         | ParserOp::WithoutVersoSyntax(p)
+        | ParserOp::WithSetOption(p)
+        | ParserOp::WithSetOptionValue(p)
         | ParserOp::SetExpected { body: p, .. }
         | ParserOp::TokenWithAntiquot(p)
         | ParserOp::Recover { parser: p, .. } => {
@@ -4155,7 +4279,7 @@ mod tests {
     #[test]
     fn checked_in_builtin_table_compiles_all_defs_and_categories() {
         let interp = reference_builtin_interpreter();
-        assert_eq!(interp.def_count(), 480);
+        assert_eq!(interp.def_count(), 496);
         assert_eq!(interp.category_count(), 10);
         // Verify FirstTokens indexing worked on core categories (not all dumped to unindexed).
         let (cmd_lead_idx, _cmd_lead_unidx, _, _) = interp
@@ -4270,8 +4394,8 @@ mod tests {
         );
         assert_eq!(
             parsed.commands.len(),
-            775,
-            "expected all 775 pinned Init/Prelude.lean commands, got {}",
+            792,
+            "expected all 792 pinned Init/Prelude.lean commands, got {}",
             parsed.commands.len()
         );
     }

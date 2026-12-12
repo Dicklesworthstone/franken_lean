@@ -354,8 +354,8 @@ impl AttributeReader<'_> {
         ))
     }
 
-    /// `"deprecated" (ident)? (str)? (" (" &"since" " := " str ")")?` (vendored
-    /// `src/Init/Notation.lean`), whose kind is `Lean.deprecated`.
+    /// `"deprecated" (ident)? (str)? (deprecatedTypeChanged)? (" (" &"since" " := " str ")")?`
+    /// (vendored `src/Init/Notation.lean:642`), whose kind is `Lean.deprecated`.
     fn deprecated(&mut self) -> Result<Shape, NatDefinitionParseError> {
         let head = self.atom("deprecated")?;
         let replacement = Shape::Null(if self.ident() {
@@ -368,6 +368,7 @@ impl AttributeReader<'_> {
         } else {
             Vec::new()
         });
+        let type_changed = Shape::Null(Vec::new());
         let since = Shape::Null(if self.symbol("(") {
             vec![
                 Shape::Leaf(self.take()),
@@ -391,7 +392,7 @@ impl AttributeReader<'_> {
         });
         Ok(Shape::Node(
             Name::from_components(["Lean", "deprecated"]),
-            vec![head, replacement, message, since],
+            vec![head, replacement, message, type_changed, since],
         ))
     }
 

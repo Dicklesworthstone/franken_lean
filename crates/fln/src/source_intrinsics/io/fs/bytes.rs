@@ -253,7 +253,7 @@ pub(crate) fn assert_pin_layouts(environment: &Environment) {
             .unwrap()
         })
         .collect();
-    assert_eq!(expected.len(), 289);
+    assert_eq!(expected.len(), 291);
     assert_eq!(
         actual_dependencies(environment, &HELPERS),
         expected,

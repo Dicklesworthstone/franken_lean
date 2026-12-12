@@ -26,10 +26,7 @@ fn existential_proofs_refusals_and_exhaustion_use_both_checkers() {
             let compiler = library.parent().unwrap().parent().unwrap().join("bin/lean");
             let version = Command::new(&compiler).arg("--version").output().unwrap();
             assert!(version.status.success());
-            assert!(
-                String::from_utf8_lossy(&version.stdout)
-                    .contains("8c9756b28d64dab099da31a4c09229a9e6a2ef35")
-            );
+            assert!(String::from_utf8_lossy(&version.stdout).contains(fln::OLEAN_PIN_COMMIT));
             let accepted: Vec<_> = ACCEPT
                 .iter()
                 .copied()

@@ -3026,7 +3026,7 @@ fn protected_declarations_survive_into_the_olean_for_both_readers() {
     ];
     let lib = package.0.join(".lake/build/lib/lean");
     let pinned = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0"))
+        .map(|home| PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.36.0"))
         .filter(|root| root.join("bin/lean").is_file());
     assert!(
         pinned.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
@@ -3117,7 +3117,7 @@ fn scoped_instance_libraries_build_and_keep_scope_activation_after_import() {
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|home| {
-                PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.32.0/bin/lean")
+                PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.36.0/bin/lean")
             })
         })
         .filter(|binary| binary.is_file());

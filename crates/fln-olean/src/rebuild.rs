@@ -729,13 +729,13 @@ mod tests {
             }
         }
         paths.sort();
-        // The pin's population, held exactly: 2,433 module images, of which
-        // 2,431 are module-system chains (`.olean`, `.olean.server`,
-        // `.olean.private`), so 7,295 physical parts and 4,862 companions.
+        // The pin's population, held exactly: 2,591 module images, of which
+        // 2,588 are module-system chains (`.olean`, `.olean.server`,
+        // `.olean.private`), so 7,767 physical parts and 5,176 companions.
         assert_eq!(
             paths.len(),
-            2_433,
-            "the pinned v4.32.0 stdlib ships 2,433 module images"
+            2_591,
+            "the pinned v4.36.0 stdlib ships 2,591 module images"
         );
         // The private parts alone are ~1.3 GiB at the pin, four times the
         // exported parts, so the images are swept on scoped threads. Every
@@ -848,8 +848,8 @@ mod tests {
             physical_parts,
             failures.join("\n")
         );
-        assert_eq!(chains, 2_431, "module-system chains at the pin");
-        assert_eq!(physical_parts, 7_295, "physical parts at the pin");
+        assert_eq!(chains, 2_588, "module-system chains at the pin");
+        assert_eq!(physical_parts, 7_767, "physical parts at the pin");
         assert_eq!(identical, physical_parts);
         assert_eq!(companions_identical, 2 * chains, "every companion part");
         // Anti-vacuity for the companion path: an exported part owns every
