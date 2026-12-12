@@ -110,11 +110,50 @@ fn warm_build_emits_all_byte_identical_artifacts_without_reelaboration_or_replay
         .unwrap()
         .into_complete()
         .unwrap();
+    assert_eq!(rechecked.engine.environment().len(), 4);
+    for declaration in [name("base"), name("left"), name("right"), name("use")] {
+        assert_eq!(
+            fln::Environment::decl_content_digest(
+                rechecked.engine.environment().find(&declaration).unwrap()
+            ),
+            fln::Environment::decl_content_digest(
+                warm.checked
+                    .checked
+                    .engine
+                    .environment()
+                    .find(&declaration)
+                    .unwrap()
+            ),
+        );
+    }
+    // Raw council checking restores declarations only; source import restores
+    // elaboration metadata (including absent-attribute semireducible defaults
+    // on ordinary definitions) so the imported environment reproduces the build's
+    // exact logical root.
+    let imported = Engine::builder()
+        .build_empty()
+        .import_olean_modules_for_source(
+            &imports,
+            &[name("Main")],
+            &KVMap::new(),
+            fln::source_check::modules::imported::SourceOleanImportLimits::new(
+                OleanCheckLimits::new(4 * 1024 * 1024, limits().source.admission.kernel),
+            ),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    for declaration in [name("base"), name("left"), name("right")] {
+        assert_eq!(
+            fln_elab::reducibility::known_status(imported.engine.environment(), &declaration)
+                .unwrap(),
+            Some(fln_elab::reducibility::Reducibility::Semireducible),
+        );
+    }
     assert_eq!(
-        rechecked.engine.logical_root(&KVMap::new()),
+        imported.engine.logical_root(&KVMap::new()),
         warm.checked.checked.result_logical_root
     );
-    assert_eq!(rechecked.engine.environment().len(), 4);
 }
 
 #[test]

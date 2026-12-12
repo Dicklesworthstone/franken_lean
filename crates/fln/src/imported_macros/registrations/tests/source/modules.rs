@@ -2251,8 +2251,39 @@ fn imported_macro_builds_emit_recheckable_artifacts_with_real_implicit_imports()
         .unwrap();
     assert_declared_value(&rechecked.engine, "first", 11);
     assert_declared_value(&rechecked.engine, "second", 17);
+    for declaration in [name("first"), name("second")] {
+        assert_eq!(
+            crate::Environment::decl_content_digest(
+                rechecked.engine.environment().find(&declaration).unwrap()
+            ),
+            crate::Environment::decl_content_digest(
+                product
+                    .checked
+                    .checked
+                    .engine
+                    .environment()
+                    .find(&declaration)
+                    .unwrap()
+            ),
+        );
+    }
+    let reimported = Engine::builder()
+        .build_empty()
+        .import_olean_modules_for_source(
+            &imports,
+            &[name("Main")],
+            &KVMap::new(),
+            crate::source_check::modules::imported::SourceOleanImportLimits::new(
+                crate::OleanCheckLimits::new(4 * 1024 * 1024, admission().kernel),
+            ),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_declared_value(&reimported.engine, "first", 11);
+    assert_declared_value(&reimported.engine, "second", 17);
     assert_eq!(
-        rechecked.engine.logical_root(&KVMap::new()),
+        reimported.engine.logical_root(&KVMap::new()),
         product.checked.checked.result_logical_root
     );
     let repeated = compile_deferred(
