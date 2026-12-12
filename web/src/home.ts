@@ -1,4 +1,5 @@
 import {
+  atPin,
   capital,
   checkers,
   cli,
@@ -47,6 +48,8 @@ export interface Live {
   downloadBytes: number;
   declarations: number;
   modules: number;
+  /** The Lean release the capsule's modules came from, as the engine build recorded it. */
+  capsuleRelease: string;
   kinds: [kind: string, count: number][];
 }
 
@@ -232,7 +235,7 @@ const kinds = (live: Live) => {
 const judgeFig = (live: Live) => `
 <figure class="fig judge reveal" id="fig-judge" data-fig="judge" data-judge="${live.judge}" data-worker="${live.worker}" data-capsule="${live.capsule}" data-index="${live.index}">${cornerFirst}
 <header class="fig-head"><div><p class="micro">The WebAssembly Judge</p><p class="todo">Re-verify the core of Lean's standard library here, then ask any of its declarations what it rests on.</p></div>${chip("live", "fln-wasm, as shipped")}</header>
-<div class="judge-grid"><div class="judge-run"><p class="judge-what"><b class="num">${n(live.declarations)}</b> declarations from <b class="num">${live.modules}</b> modules of Lean ${escape(pin.reference)}: <code>Init.Core</code> and everything it imports, sealed into one ${mb(live.capsuleBytes)} capsule.</p>
+<div class="judge-grid"><div class="judge-run"><p class="judge-what"><b class="num">${n(live.declarations)}</b> declarations from <b class="num">${live.modules}</b> modules of Lean ${escape(live.capsuleRelease)}: <code>Init.Core</code> and everything it imports, sealed into one ${mb(live.capsuleBytes)} capsule.</p>
 <div class="judge-actions"><button type="button" class="btn go" data-verify>${icon("shield")}<span>Re-verify all ${n(live.declarations)}</span></button><button type="button" class="btn ghost" data-tamper disabled>${icon("alert")}<span>Flip one byte</span></button></div>
 <ol class="judge-steps" data-steps><li data-step="fetch"><span>Download the Judge and the capsule</span><span class="num" data-v>${mb(live.downloadBytes)}</span></li><li data-step="check"><span>Check every declaration</span><span class="num" data-v></span></li><li data-step="verdict"><span>Verdict</span><span data-v role="status"></span></li></ol>
 <div class="kinds">${kinds(live)}</div></div>
@@ -388,10 +391,10 @@ ${box("wide", 160, 90)}${box("tall", 80, 100)}
 };
 
 const STAGES: [name: string, crates: string, fact: string][] = [
-  ["Parse", "Vellum", `${parserShare.toFixed(2)}% of ${n(reality.parserTotal)} commands in ${n(reality.parserFiles)} files parse to Lean's exact tree`],
-  ["Elaborate", "Athanor", `${t2.verdictsAgree} of ${t2.files} differential files reach Lean's verdict; in ${t2.primaryIdentical}, every declaration matches Lean's by name and type`],
+  ["Parse", "Vellum", `${parserShare.toFixed(2)}% of ${n(reality.parserTotal)} commands in ${n(reality.parserFiles)} files parse to Lean's exact tree${atPin(reality.pin, "short")}`],
+  ["Elaborate", "Athanor", `${t2.verdictsAgree} of ${t2.files} differential files reach Lean's verdict; in ${t2.primaryIdentical}, every declaration matches Lean's by name and type${atPin(t2.pin, "short")}`],
   ["Kernel check", "Crucible", `${scorecard.targets} landmarks, ${million(scorecard.declarations)} declaration checks, two kernels, one verdict`],
-  ["Write .olean", "Grimoire", `Lean's Prelude decoded and re-encoded byte for byte: all ${n(reality.rebuildBytes)} bytes`],
+  ["Write .olean", "Grimoire", `Lean's Prelude decoded and re-encoded byte for byte: all ${n(reality.rebuildBytes)} bytes${atPin(reality.pin, "short")}`],
   ["Build", "Ledger", "`lake build +My.Module:olean` writes .olean files that Lean itself imports"],
   ["Serve", "Lantern · Envoy", `A language server, and ${cli.mcpTools.length} MCP tools for agents`],
 ];

@@ -1,7 +1,7 @@
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
-import { capital, history, kernel, mapData, matrix, n, scorecard, stdlib } from "./data";
+import { capital, history, kernel, mapData, matrix, n, pin, scorecard, stdlib } from "./data";
 import { home, homeNav, type Live } from "./home";
 import { origin, shell, type Shell } from "./layout";
 import { missing } from "./missing";
@@ -118,6 +118,13 @@ const seal = JSON.parse(readFileSync(join(engineDir, "init-core.seal.json"), "ut
   bytes: number;
 };
 if (seal.outcome !== "complete" || seal.status !== "sealed") throw new Error("The site's capsule was not sealed cleanly.");
+// The page names the release the capsule's modules came from. The seal does not record it, so the engine
+// build does; a capsule from another release than SUITE.lock's pin would make that name false.
+const toolchainRecord = join(engineDir, "init-core.toolchain.json");
+if (!existsSync(toolchainRecord)) throw new Error(`${toolchainRecord} is missing. Run \`bun run wasm\` (engine/build.sh) again.`);
+const capsuleToolchain = JSON.parse(readFileSync(toolchainRecord, "utf8")) as { pin: string; lib: string };
+if (capsuleToolchain.pin !== pin.reference)
+  throw new Error(`The site's capsule was sealed from Lean ${capsuleToolchain.pin}, but SUITE.lock pins ${pin.reference}. Run \`bun run wasm\`.`);
 const engineAsset = engineFile("fln-engine.wasm.gz");
 const judgeAsset = engineFile("fln-wasm-judge.wasm.gz");
 const capsuleAsset = engineFile("init-core.flnpack.gz");
@@ -137,6 +144,7 @@ const live: Live = {
   downloadBytes: judgeAsset.bytes.length + capsuleAsset.bytes.length,
   declarations: seal.declarations_verified,
   modules: seal.modules_verified,
+  capsuleRelease: capsuleToolchain.pin,
   kinds: kindCounts,
 };
 

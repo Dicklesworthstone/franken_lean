@@ -8,6 +8,8 @@
 #   init-core.flnpack.gz    Lean's Init.Core and its five imports from the pinned Reference
 #                           toolchain, sealed by `fln seal-capsule`
 #   init-core.index.json    every declaration in that capsule, as the shipped Judge lists it
+#   init-core.toolchain.json the Reference release and library the capsule's modules came from; the
+#                           site build refuses a capsule from another release than SUITE.lock's pin
 #
 # The site build copies them from here. Set FLN_SITE_CARGO to a cargo that builds locally,
 # FLN_SITE_FLN to a native `fln` binary (default: release/fln under CARGO_TARGET_DIR, else
@@ -75,10 +77,11 @@ if [ "$staged" -ne $((${#modules[@]} * 3)) ]; then
   exit 1
 fi
 "$fln" seal-capsule --json --output "$next/init-core.flnpack" "$stage" >"$next/init-core.seal.json"
+printf '{"pin":"%s","lib":"%s"}\n' "$pin" "$lib" >"$next/init-core.toolchain.json"
 gzip -9 -n -c "$next/init-core.flnpack" >"$next/init-core.flnpack.gz"
 node --no-warnings "$here/index.mjs" "$next/fln-wasm-judge.wasm" "$next/init-core.flnpack" "$next/init-core.index.json"
 
-for file in engine.sources.json fln-engine.wasm.gz fln-wasm-judge.wasm fln-wasm-judge.wasm.gz init-core.flnpack init-core.seal.json init-core.flnpack.gz init-core.index.json; do
+for file in engine.sources.json fln-engine.wasm.gz fln-wasm-judge.wasm fln-wasm-judge.wasm.gz init-core.flnpack init-core.seal.json init-core.toolchain.json init-core.flnpack.gz init-core.index.json; do
   mv "$next/$file" "$out/$file"
 done
 echo "engine: $(wc -c <"$out/fln-engine.wasm.gz") gz bytes; judge: $(wc -c <"$out/fln-wasm-judge.wasm.gz"); capsule: $(wc -c <"$out/init-core.flnpack.gz") (Init.Core closure, $pin)"

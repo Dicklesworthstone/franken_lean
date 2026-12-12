@@ -1,4 +1,4 @@
-import { cli, history, hms, kernel, matrix, n, paths, pin, reality, scorecard, stdlib, t2, unpublished } from "./data";
+import { atPin, cli, history, hms, kernel, matrix, n, paths, pin, reality, scorecard, stdlib, t2, unpublished } from "./data";
 import { chip, copy, escape, icon, repoUrl, source, title } from "./parts";
 
 /** The completion condition, without the leading list of tracker ids. */
@@ -39,21 +39,21 @@ const MILESTONES: [value: string, what: string, detail: string, date: string, pa
   [
     n(reality.rebuildBytes),
     "bytes of Lean's Prelude rebuilt identically",
-    "`fln olean verify-rebuild` decodes Lean's own `Init.Prelude` files and re-encodes all three `.olean` parts byte for byte.",
+    `\`fln olean verify-rebuild\` decodes Lean's own \`Init.Prelude\` files and re-encodes all three \`.olean\` parts byte for byte.${atPin(reality.pin, "sentence")}`,
     reality.date,
     IMPLEMENTATION_STATUS,
   ],
   [
     `${t2.verdictsAgree} / ${t2.files}`,
     "source files reach Lean's verdict",
-    `Elaborated from source by both toolchains and compared declaration by declaration; in ${t2.primaryIdentical}, every declaration matches Lean's by name and type.`,
+    `Elaborated from source by both toolchains and compared declaration by declaration; in ${t2.primaryIdentical}, every declaration matches Lean's by name and type.${atPin(t2.pin, "sentence")}`,
     t2.date,
     paths.t2,
   ],
   [
     `${((100 * reality.parserExact) / reality.parserTotal).toFixed(2)}%`,
     "of commands parse to Lean's exact syntax tree",
-    `${n(reality.parserExact)} of ${n(reality.parserTotal)} commands across ${n(reality.parserFiles)} files.`,
+    `${n(reality.parserExact)} of ${n(reality.parserTotal)} commands across ${n(reality.parserFiles)} files.${atPin(reality.pin, "sentence")}`,
     reality.date,
     IMPLEMENTATION_STATUS,
   ],

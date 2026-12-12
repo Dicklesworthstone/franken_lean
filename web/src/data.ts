@@ -199,7 +199,8 @@ if (!matrix.identical || matrix.diverging !== 0)
   throw new Error("The thread matrix now records a divergence. The determinism section must change.");
 
 /* ---------- Source elaboration against Lean, file by file ---------- */
-const t2Rows = read(paths.t2)
+const t2Text = read(paths.t2);
+const t2Rows = t2Text
   .split("\n")
   .filter((l) => l && !l.startsWith("#"))
   .map((l) => l.split("\t"));
@@ -215,6 +216,8 @@ export const t2 = {
   fullIdentical: bothAccept.filter((r) => r[5] === "identical").length,
   /** When the ledger last changed at `rev`. */
   date: git("log", "-1", "--format=%cs", rev, "--", paths.t2),
+  /** The Lean release the ledger's runs compared against, from its own header. */
+  pin: need(t2Text.match(/^# pin_tag=(v\S+)$/m)?.[1], "the T2 ledger's pin"),
 };
 if (!t2.date) throw new Error("The T2 ledger has no history at this commit.");
 
@@ -417,6 +420,16 @@ if (named.some((t) => !cli.mcpTools.includes(t)) || !controlOnly.every(assertedD
 /* ---------- The latest reality check in IMPLEMENTATION_STATUS.md ---------- */
 const statusText = read(paths.status);
 const latestStart = need(statusText.match(/^## Reality check, (\d{4}-\d{2}-\d{2})$/m), "the latest reality check");
+// The reality check measured the pin of its day. Its heading names only a date, so take the pin from
+// SUITE.lock at the commit that added that heading: the oldest commit that changed its occurrence count.
+const realityCommit = need(
+  git("log", "--reverse", "--format=%H", "-S", latestStart[0], rev, "--", paths.status).split("\n")[0] || undefined,
+  "the commit that added the latest reality check",
+);
+const realityPin = need(
+  git("show", `${realityCommit}:SUITE.lock`).match(/^reference \S+ tag=(\S+)/m)?.[1],
+  "the Reference pin at the latest reality check",
+);
 const latest = statusText.slice(latestStart.index!, statusText.indexOf("\n---", latestStart.index!));
 const num = (s: string | undefined, what: string) => Number(need(s, what).replaceAll(",", ""));
 const grab = (re: RegExp, what: string) => need(latest.match(re), what);
@@ -428,6 +441,8 @@ const words: Record<string, number> = { two: 2, three: 3, four: 4, five: 5 };
 const preludeStop = grab(/exits 1 at command (\d+), byte ([\d,]+)/, "the Prelude source stop");
 export const reality = {
   date: latestStart[1]!,
+  /** The Lean release that check measured: SUITE.lock's pin at the commit that added it. */
+  pin: realityPin,
   headline: need(latest.match(/^\*\*(FrankenLean can [^*]+)\*\*/m)?.[1], "the status headline"),
   parserExact: num(parser[1], "parser exact"),
   parserTotal: num(parser[2], "parser total"),
@@ -456,6 +471,16 @@ if (reality.vision.length < 20 || reality.live.length < 4)
 if (reality.kernelBudget !== kernel.budget)
   throw new Error("The status document and the CI covenant disagree on the kernel budget.");
 export const statusDate = reality.date;
+/**
+ * A figure measured at another Lean release than SUITE.lock's pin names that release; at the pin it
+ * says nothing. `short` fits a one-line fact, `sentence` follows a full sentence.
+ */
+export const atPin = (tag: string, form: "short" | "sentence") =>
+  tag === pin.reference
+    ? ""
+    : form === "short"
+      ? ` (Lean\u00a0${tag})`
+      : ` Measured at Lean\u00a0${tag}; the pin is now ${pin.reference}.`;
 
 /* ---------- Formatting ---------- */
 export const n = (v: number) => v.toLocaleString("en-US");
