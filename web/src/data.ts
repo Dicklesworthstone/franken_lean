@@ -23,8 +23,8 @@ function git(...args: string[]) {
  */
 export const rev = git("rev-parse", "HEAD");
 
-/** Many files from `rev` through one `git cat-file --batch`. A path missing from the commit throws. */
-function readMany(paths: string[]): Map<string, string> {
+/** Many files' exact bytes from `rev` through one `git cat-file --batch`. A path missing from the commit throws. */
+export function blobsAt(paths: string[]): Map<string, Uint8Array> {
   const run = Bun.spawnSync(["git", "-C", repoRoot, "cat-file", "--batch"], {
     stdin: new TextEncoder().encode(paths.map((p) => `${rev}:${p}\n`).join("")),
     stdout: "pipe",
@@ -33,17 +33,21 @@ function readMany(paths: string[]): Map<string, string> {
   if (run.exitCode !== 0) throw new Error(`git cat-file failed: ${run.stderr.toString()}`);
   const bytes = run.stdout;
   const decoder = new TextDecoder();
-  const files = new Map<string, string>();
+  const files = new Map<string, Uint8Array>();
   let at = 0;
   for (const path of paths) {
     const eol = bytes.indexOf(10, at);
     const header = decoder.decode(bytes.subarray(at, eol));
     const size = Number(header.match(/^[0-9a-f]+ blob (\d+)$/)?.[1] ?? Number.NaN);
     if (!Number.isFinite(size)) throw new Error(`The site cannot be built: ${path} is not a file at ${rev} (${header}).`);
-    files.set(path, decoder.decode(bytes.subarray(eol + 1, eol + 1 + size)));
+    files.set(path, bytes.subarray(eol + 1, eol + 1 + size));
     at = eol + 1 + size + 1;
   }
   return files;
+}
+function readMany(paths: string[]): Map<string, string> {
+  const decoder = new TextDecoder();
+  return new Map([...blobsAt(paths)].map(([path, bytes]) => [path, decoder.decode(bytes)]));
 }
 const read = (path: string) => readMany([path]).get(path)!;
 const json = <T>(path: string): T => JSON.parse(read(path)) as T;

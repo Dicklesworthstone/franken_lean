@@ -1,7 +1,7 @@
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
-import { capital, history, kernel, mapData, matrix, n, pin, scorecard, stdlib } from "./data";
+import { blobsAt, capital, history, kernel, mapData, matrix, n, pin, rev, scorecard, stdlib } from "./data";
 import { home, homeNav, type Live } from "./home";
 import { origin, shell, type Shell } from "./layout";
 import { missing } from "./missing";
@@ -97,7 +97,7 @@ function engineFile(name: string, dir = "/engine") {
   return { url: `${dir}/${name}?v=${hash(bytes)}`, bytes };
 }
 // The engine must be built from the engine sources this checkout holds (build.sh records them;
-// the repository crates it depends on are not covered).
+// the repository crates are checked against the commit just below).
 {
   const recorded = join(engineDir, "engine.sources.json");
   if (!existsSync(recorded)) throw new Error(`${recorded} is missing. Run \`bun run wasm\` (engine/build.sh) first.`);
@@ -108,6 +108,22 @@ function engineFile(name: string, dir = "/engine") {
     now[f] = createHash("sha256").update(readFileSync(join(engineSrc, f))).digest("hex");
   const differ = [...new Set([...Object.keys(built), ...Object.keys(now)])].filter((f) => built[f] !== now[f]).sort();
   if (differ.length) throw new Error(`engine/dist was built from other sources than engine/ holds now (${differ.join(", ")}). Run \`bun run wasm\`.`);
+}
+// And from exactly the repository bytes of the commit the page names: build.sh records every file cargo
+// compiled into either binary, from dep-info. Other bytes (an older checkout, or someone's uncommitted edit)
+// would make the demo run code the stated commit does not hold.
+{
+  const recorded = join(engineDir, "engine.compiled.json");
+  if (!existsSync(recorded)) throw new Error(`${recorded} is missing. Run \`bun run wasm\` (engine/build.sh) again.`);
+  const compiled = JSON.parse(readFileSync(recorded, "utf8")) as Record<string, string>;
+  const names = Object.keys(compiled);
+  if (names.length === 0) throw new Error(`${recorded} names no file.`);
+  const atRev = blobsAt(names);
+  const differ = names.filter((f) => createHash("sha256").update(atRev.get(f)!).digest("hex") !== compiled[f]).sort();
+  if (differ.length)
+    throw new Error(
+      `engine/dist was compiled from other bytes than ${rev.slice(0, 9)} holds in ${differ.length} of ${names.length} files (${differ.slice(0, 5).join(", ")}${differ.length > 5 ? ", …" : ""}). Run \`bun run wasm\` at this commit.`,
+    );
 }
 if (!existsSync(join(engineDir, "init-core.seal.json"))) throw new Error(`${engineDir}/init-core.seal.json is missing. Run \`bun run wasm\` (engine/build.sh) first.`);
 const seal = JSON.parse(readFileSync(join(engineDir, "init-core.seal.json"), "utf8")) as {
