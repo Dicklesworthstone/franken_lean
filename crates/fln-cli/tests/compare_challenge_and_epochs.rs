@@ -690,6 +690,21 @@ fn compare_challenge_verifies_valid_proof_and_kills_all_six_adversarial_mutants(
         "{m8_out}"
     );
 
+    // A theorem is not a definition: --definition must never silently verify
+    // a checked theorem simply because the requested name exists.
+    let wrong_kind = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args([
+            "compare-challenge", "--json", "--olean-epoch", "v4.35.0",
+            "--solution-module", "Solution", "--definition", "MainGoal",
+        ])
+        .arg(&valid_dir)
+        .output()
+        .expect("run mismatched definition kind");
+    assert_eq!(wrong_kind.status.code(), Some(1), "{wrong_kind:?}");
+    let wrong_kind_out = String::from_utf8_lossy(&wrong_kind.stdout);
+    assert!(wrong_kind_out.contains("definition-mismatch"), "{wrong_kind_out}");
+    assert!(wrong_kind_out.contains("is not a definition"), "{wrong_kind_out}");
+
     // Mutant 9: Empty dot-separated component in `--theorem` must be rejected as usage error (exit 2).
     let m9 = Command::new(env!("CARGO_BIN_EXE_fln"))
         .args([
