@@ -14900,13 +14900,13 @@ fn render_lean_source_observation(
                     Ok(Some(value)) => value,
                     Ok(None) => {
                         return source_failure(
-                            "execution",
+                            "capability",
                             &format!(
                                 "evaluation command {command_index} did not produce a closed Nat, String, or Bool value"
                             ),
-                            true,
+                            false,
                             SourcePresentation::Lean,
-                            1,
+                            CAPABILITY_NOT_IMPLEMENTED_EXIT,
                         );
                     }
                     Err(error) => return error.failure(command_index, SourcePresentation::Lean),
@@ -15178,13 +15178,18 @@ fn execution_error_disposition(error: &fln::EngineExecutionError) -> (&'static s
         fln::EngineExecutionError::NotImplemented { .. } => {
             ("capability", false, CAPABILITY_NOT_IMPLEMENTED_EXIT)
         }
-        // The frontend classifies its own refusals. Where it reads one as a nonanswer (an option
-        // this engine cannot honor, or one of its own parse or elaboration stops), the run reports
-        // that class; a rejection keeps this route's class.
-        fln::EngineExecutionError::Frontend(_) if fln::source_check::classify(error).2 != 1 => {
-            fln::source_check::classify(error)
+        // `classify` already declares which engine errors are nonanswers
+        // (options, parse/elaboration capability stops, imported-macro
+        // nonanswers, resource limits, inconclusive/internal faults). Adopt
+        // any nonanswer verdict; rejections keep this route's `execution` class.
+        other => {
+            let classified = fln::source_check::classify(other);
+            if !classified.1 && classified.2 != 1 {
+                classified
+            } else {
+                ("execution", true, 1)
+            }
         }
-        _ => ("execution", true, 1),
     }
 }
 
@@ -15602,11 +15607,11 @@ where
     };
     let Some(final_execution) = completed.executions.last() else {
         return source_failure(
-            "execution",
+            "usage",
             "source contains only declarations; use check-source when no execution is requested",
-            true,
+            false,
             presentation,
-            1,
+            2,
         );
     };
     let Some(flbc_bytes) = completed
@@ -15688,13 +15693,13 @@ where
             Ok(Some(value)) => value,
             Ok(None) => {
                 return source_failure(
-                    "execution",
+                    "capability",
                     &format!(
                         "evaluation command {index} did not produce a closed Nat, String, or Bool value"
                     ),
-                    true,
+                    false,
                     presentation,
-                    1,
+                    CAPABILITY_NOT_IMPLEMENTED_EXIT,
                 );
             }
             Err(error) => return error.failure(index, presentation),
@@ -15745,11 +15750,11 @@ where
         Ok(Some(value)) => value,
         Ok(None) => {
             return source_failure(
-                "execution",
+                "capability",
                 "final command did not produce a closed Nat, String, or Bool value",
-                true,
+                false,
                 presentation,
-                1,
+                CAPABILITY_NOT_IMPLEMENTED_EXIT,
             );
         }
         Err(error) => return error.failure(commands - 1, presentation),
@@ -21001,9 +21006,13 @@ mod tests {
 
         let fln_contract =
             execute_source_bytes(vec![b"def add (x : Nat) : Nat := x + 1".to_vec()], true);
-        assert_eq!(fln_contract.exit_code, 1);
+        assert_eq!(
+            fln_contract.exit_code,
+            crate::CAPABILITY_NOT_IMPLEMENTED_EXIT
+        );
         assert!(fln_contract.stdout.is_empty());
-        assert!(fln_contract.stderr.contains("\"class\":\"execution\""));
+        assert!(fln_contract.stderr.contains("\"authority\":false"));
+        assert!(fln_contract.stderr.contains("\"class\":\"capability\""));
         assert!(
             fln_contract
                 .stderr
@@ -21286,10 +21295,11 @@ mod tests {
                 Ok::<(), std::io::Error>(())
             },
         );
-        assert_eq!(refused.exit_code, 1);
+        assert_eq!(refused.exit_code, crate::CAPABILITY_NOT_IMPLEMENTED_EXIT);
         assert_eq!(failed_publications, 0);
         assert!(refused.stdout.is_empty());
-        assert!(refused.stderr.contains("\"class\":\"execution\""));
+        assert!(refused.stderr.contains("\"authority\":false"));
+        assert!(refused.stderr.contains("\"class\":\"capability\""));
         assert!(
             refused
                 .stderr
@@ -21347,7 +21357,12 @@ mod tests {
                 Ok::<(), std::io::Error>(())
             },
         );
-        assert_eq!(failed_batch.exit_code, 1);
+        assert_eq!(
+            failed_batch.exit_code,
+            crate::CAPABILITY_NOT_IMPLEMENTED_EXIT
+        );
+        assert!(failed_batch.stderr.contains("\"authority\":false"));
+        assert!(failed_batch.stderr.contains("\"class\":\"capability\""));
         assert_eq!(failed_batch_publications, 0);
 
         let publication_failure = execute_source_bytes_with_publisher(
@@ -21613,7 +21628,9 @@ mod tests {
                 Ok::<(), std::io::Error>(())
             },
         );
-        assert_eq!(failed.exit_code, 1);
+        assert_eq!(failed.exit_code, crate::CAPABILITY_NOT_IMPLEMENTED_EXIT);
+        assert!(failed.stderr.contains("\"authority\":false"));
+        assert!(failed.stderr.contains("\"class\":\"capability\""));
         assert_eq!(failed_publications, 0);
     }
 
@@ -21936,17 +21953,73 @@ mod tests {
     }
 
     #[test]
-    fn source_run_refuses_a_nonclosed_final_definition_without_panicking() {
+    fn source_run_reports_nonclosed_final_definition_as_capability_stop_without_panicking() {
         let output = execute_source_bytes(vec![b"def first (x y : Nat) : Nat := x".to_vec()], true);
 
-        assert_eq!(output.exit_code, 1);
+        assert_eq!(output.exit_code, crate::CAPABILITY_NOT_IMPLEMENTED_EXIT);
         assert!(output.stdout.is_empty());
-        assert!(output.stderr.contains("\"authority\":true"));
-        assert!(output.stderr.contains("\"class\":\"execution\""));
+        assert!(output.stderr.contains("\"authority\":false"));
+        assert!(output.stderr.contains("\"class\":\"capability\""));
         assert!(
             output
                 .stderr
                 .contains("final command did not produce a closed Nat, String, or Bool value")
+        );
+    }
+
+    #[test]
+    fn source_run_reports_declarations_only_as_usage_and_adopts_nonanswer_dispositions() {
+        let decls_only = execute_source_bytes(
+            vec![b"theorem t (P : Prop) (h : P) : P := h".to_vec()],
+            true,
+        );
+        assert_eq!(decls_only.exit_code, 2, "{}", decls_only.stderr);
+        assert!(decls_only.stdout.is_empty());
+        assert!(decls_only.stderr.contains("\"authority\":false"));
+        assert!(decls_only.stderr.contains("\"class\":\"usage\""));
+        assert!(
+            decls_only
+                .stderr
+                .contains("source contains only declarations")
+        );
+
+        let unprintable_eval = execute_source_bytes(
+            vec![b"structure R where\n  x : Nat\n#eval R.mk 3".to_vec()],
+            true,
+        );
+        assert_eq!(
+            unprintable_eval.exit_code,
+            crate::CAPABILITY_NOT_IMPLEMENTED_EXIT,
+            "{}",
+            unprintable_eval.stderr
+        );
+        assert!(unprintable_eval.stdout.is_empty());
+        assert!(unprintable_eval.stderr.contains("\"authority\":false"));
+        assert!(unprintable_eval.stderr.contains("\"class\":\"capability\""));
+
+        let imported_macro_capability = fln::EngineExecutionError::ImportedMacro {
+            disposition: ("capability", false, crate::CAPABILITY_NOT_IMPLEMENTED_EXIT),
+            message: "imported macro stopped at capability boundary".to_owned(),
+        };
+        assert_eq!(
+            execution_error_disposition(&imported_macro_capability),
+            ("capability", false, crate::CAPABILITY_NOT_IMPLEMENTED_EXIT)
+        );
+        let imported_macro_resource = fln::EngineExecutionError::ImportedMacro {
+            disposition: ("resource", false, 3),
+            message: "imported macro hit budget".to_owned(),
+        };
+        assert_eq!(
+            execution_error_disposition(&imported_macro_resource),
+            ("resource", false, 3)
+        );
+        let imported_macro_rejection = fln::EngineExecutionError::ImportedMacro {
+            disposition: ("macro", false, 1),
+            message: "imported macro threw user error".to_owned(),
+        };
+        assert_eq!(
+            execution_error_disposition(&imported_macro_rejection),
+            ("execution", true, 1)
         );
     }
 
