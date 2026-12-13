@@ -162,7 +162,7 @@ fn simp_abbreviations_drive_checked_proofs_and_match_the_pin() {
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
             String::from_utf8(output.stdout).unwrap().trim(),
-            "8c9756b28d64dab099da31a4c09229a9e6a2ef35",
+            fln::OLEAN_PIN_COMMIT,
         );
     } else {
         eprintln!("SKIP: pinned Reference absent; native abbreviation controls still run");
@@ -1283,7 +1283,7 @@ fn named_simp_sets_drive_checked_proofs_with_pinned_selection_semantics() {
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
             String::from_utf8(output.stdout).unwrap().trim(),
-            "8c9756b28d64dab099da31a4c09229a9e6a2ef35",
+            fln::OLEAN_PIN_COMMIT,
         );
     } else {
         eprintln!("SKIP: pinned Reference absent; native named simp controls still run");
@@ -1376,7 +1376,27 @@ fn named_simp_sets_drive_checked_proofs_with_pinned_selection_semantics() {
         (
             "selection_modifiers",
             format!("{NAMED_SIMP_RULE}theorem use (n : Nat) : mystery (mystery n) = n := by simp only [↓ ← method_specs_simp]\n"),
+            1, false,
+        ),
+        (
+            "selection_phase",
+            format!("{NAMED_SIMP_RULE}theorem use (n : Nat) : mystery (mystery n) = n := by simp only [↓ method_specs_simp]\n"),
             0, true,
+        ),
+        (
+            "reverse_extension_backtracks",
+            format!("{NAMED_SIMP_RULE}theorem use (n : Nat) : mystery n = n := by first | simp only [← method_specs_simp] | exact law n\n"),
+            0, true,
+        ),
+        (
+            "reverse_simproc",
+            "theorem use : 1 + 2 = 3 := by simp only [← Nat.reduceAdd]\n".to_owned(),
+            1, false,
+        ),
+        (
+            "reverse_conditional_simproc",
+            "theorem use : (if True then 1 else 0) = 1 := by simp only [← reduceIte]\n".to_owned(),
+            1, false,
         ),
         (
             "registered_reverse",

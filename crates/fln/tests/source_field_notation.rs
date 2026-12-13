@@ -320,7 +320,7 @@ fn recursor_methods_share_dependent_elaboration_and_match_the_pin() {
         assert!(version.status.success(), "{version:?}");
         assert_eq!(
             String::from_utf8(version.stdout).unwrap().trim(),
-            "8c9756b28d64dab099da31a4c09229a9e6a2ef35",
+            fln::OLEAN_PIN_COMMIT,
         );
     } else {
         eprintln!("SKIP: pinned Reference absent; native recursor-method controls still run");
