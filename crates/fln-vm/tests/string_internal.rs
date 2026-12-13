@@ -979,10 +979,21 @@ fn raw_position_arithmetic_keeps_arbitrary_precision_and_truncated_subtraction()
 #[test]
 fn substring_copy_uses_the_pin_scalar_tag_boundary_for_each_endpoint() {
     let _guard = lock();
-    // 2^63 fits usize on the pin but is already a heap Nat. The native
-    // extractor returns the complete backing string if either endpoint is
-    // heap-valued, including when the other endpoint would select a suffix.
-    for (begin, end) in [(1u64 << 63, (1u64 << 63) + 1), (1, 1u64 << 63)] {
+    // v4.36.0 Substring.Raw.Internal.toString and String.Pos.Raw.extract
+    // agree on these byte ranges. A heap stop clamps to the end without
+    // discarding the start. A heap start is already outside the string.
+    let heap = 1u64 << 63;
+    for (begin, end, expected) in [
+        (heap, heap + 1, ""),
+        (1, heap, "λ😀z"),
+        (0, heap, "aλ😀z"),
+        (2, heap, ""),
+        (1, heap - 1, "λ😀z"),
+        (heap - 1, heap, ""),
+        (heap, 7, ""),
+        (3, 7, "😀"),
+        (1, 0, ""),
+    ] {
         assert_eq!(
             text(&substring(
                 "extern:Substring.Raw.Internal.toString",
@@ -990,7 +1001,8 @@ fn substring_copy_uses_the_pin_scalar_tag_boundary_for_each_endpoint() {
                 end,
                 &[]
             )),
-            "aλ😀z"
+            expected,
+            "substring bytes {begin}..{end}"
         );
     }
 }
