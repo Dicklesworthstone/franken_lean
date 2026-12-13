@@ -572,7 +572,7 @@ fn malformed_import_graphs_are_internal_errors_not_loops_or_panics() {
 
 /// The pinned Std import graph, every module treated as carrying simp
 /// entries: each memoized closure is exactly the walked one, and closing all
-/// 965 costs a small part of the default budget the former walk exceeded.
+/// of them costs a small part of the default budget the former walk exceeded.
 /// That is `DecodeLimits::default()`'s object budget, which source imports used
 /// when this was written; source imports have since raised theirs (62edf14c1, for the
 /// pin's grind rows), and the former walk fits the raised budget.
@@ -599,7 +599,11 @@ fn pinned_std_import_closures_fit_the_default_budget_and_match_a_walk() {
         names.push(name);
         imports.push(direct);
     }
-    assert_eq!(names.len(), 965, "the measured pinned Std closure");
+    assert_eq!(
+        names.len(),
+        native::PINNED_STD_SIMP_MODULES,
+        "the measured pinned Std closure"
+    );
     let at: BTreeMap<&Name, usize> = names
         .iter()
         .enumerate()
@@ -627,7 +631,7 @@ fn pinned_std_import_closures_fit_the_default_budget_and_match_a_walk() {
     );
     // Each module is opened once (one unit and one per import edge), closed
     // once (a word per parent and its own) and copied once to its caller:
-    // linear in modules and edges (102,378 units at the pin, 4,149 edges).
+    // linear in modules and edges at a fixed bitset width.
     let modules = names.len() as u64;
     let words = names.len().div_ceil(64) as u64;
     let edges: u64 = parents.iter().map(|direct| direct.len() as u64).sum();

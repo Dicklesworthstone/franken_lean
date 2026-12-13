@@ -744,7 +744,7 @@ const PROOF_SNAPSHOT_MAGIC: &[u8] = b"FLNSIMP\x06";
 // exactly one legacy addition; erasure remains common to both phase trees.
 const PHASE_MAGIC: &[u8] = b"FLNSIMP\x07";
 // A proof's type traversal and an imported library's journal are independent
-// resources. Init alone carries 10,335 simp events.
+// resources. Init alone carries more than ten thousand simp events.
 const MAX_TYPE_STEPS: usize = 4096;
 const MAX_BYTES: usize = 16384;
 
@@ -755,24 +755,24 @@ pub const ENTRY_ACCOUNTING_BYTES: u128 =
 
 /// Pin-extracted default-simp closure metrics (`cargo run -p fln-olean
 /// --example simp_journal_population -- LIB/lean Init Std Lean`, schema
-/// `fln-simp-journal-population/3`, pin `v4.32.0`
-/// `8c9756b28d64dab099da31a4c09229a9e6a2ef35`).
+/// `fln-simp-journal-population/3`, pin `v4.36.0`
+/// `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`).
 /// Re-checked against the live pinned `.olean` files by
 /// `fln::source_check::modules::imported::simp::tests::pinned_init_std_and_lean_populations_match_derived_journal_bounds_and_oversize_refuses_typed`.
-pub const PINNED_INIT_SIMP_MODULES: usize = 601;
-pub const PINNED_INIT_SIMP_EVENTS: u64 = 10_335;
-pub const PINNED_INIT_SIMP_RETAINED_EVENTS: u64 = 10_335;
-pub const PINNED_INIT_SIMP_MAX_PAYLOAD_BYTES: u128 = 868_506;
+pub const PINNED_INIT_SIMP_MODULES: usize = 668;
+pub const PINNED_INIT_SIMP_EVENTS: u64 = 10_378;
+pub const PINNED_INIT_SIMP_RETAINED_EVENTS: u64 = 10_378;
+pub const PINNED_INIT_SIMP_MAX_PAYLOAD_BYTES: u128 = 873_901;
 
-pub const PINNED_STD_SIMP_MODULES: usize = 965;
-pub const PINNED_STD_SIMP_EVENTS: u64 = 15_095;
-pub const PINNED_STD_SIMP_RETAINED_EVENTS: u64 = 15_095;
-pub const PINNED_STD_SIMP_MAX_PAYLOAD_BYTES: u128 = 1_488_151;
+pub const PINNED_STD_SIMP_MODULES: usize = 994;
+pub const PINNED_STD_SIMP_EVENTS: u64 = 15_285;
+pub const PINNED_STD_SIMP_RETAINED_EVENTS: u64 = 15_285;
+pub const PINNED_STD_SIMP_MAX_PAYLOAD_BYTES: u128 = 1_510_553;
 
-pub const PINNED_LEAN_SIMP_MODULES: usize = 2_270;
-pub const PINNED_LEAN_SIMP_EVENTS: u64 = 20_548;
-pub const PINNED_LEAN_SIMP_RETAINED_EVENTS: u64 = 20_548;
-pub const PINNED_LEAN_SIMP_MAX_PAYLOAD_BYTES: u128 = 2_386_026;
+pub const PINNED_LEAN_SIMP_MODULES: usize = 2_419;
+pub const PINNED_LEAN_SIMP_EVENTS: u64 = 21_220;
+pub const PINNED_LEAN_SIMP_RETAINED_EVENTS: u64 = 21_220;
+pub const PINNED_LEAN_SIMP_MAX_PAYLOAD_BYTES: u128 = 2_496_025;
 
 /// Exact aggregate journal charge (`retained_events * ENTRY_ACCOUNTING_BYTES + payload_bytes`).
 pub const fn accounted_journal_bytes(retained_events: u64, payload_bytes: u128) -> Option<u128> {
@@ -782,8 +782,8 @@ pub const fn accounted_journal_bytes(retained_events: u64, payload_bytes: u128) 
     }
 }
 
-/// Headroom multiple over the pinned `Lean` closure (`2,270` modules, covering
-/// `Init` and `Std`) so user modules and downstream libraries on top of
+/// Headroom multiple over the pinned `Lean` closure (covering `Init` and
+/// `Std`) so user modules and downstream libraries on top of
 /// `import Lean` can register local `@[simp]` rules and snapshots without
 /// overflowing the native journal, while oversize imports fail closed with
 /// [`SimpSetError::Limit`].

@@ -4538,7 +4538,11 @@ pub(super) mod tests {
         };
         on_import_stack(|| {
             let artifacts = closure(&lib, &["Std"]);
-            assert_eq!(artifacts.len(), 965, "the measured pinned Std closure");
+            assert_eq!(
+                artifacts.len(),
+                fln_elab::source::scope::simp::PINNED_STD_SIMP_MODULES,
+                "the measured pinned Std closure"
+            );
             let modules = inputs(&artifacts);
             let roots = [n("Std")];
             let source_limits = limits(1);
