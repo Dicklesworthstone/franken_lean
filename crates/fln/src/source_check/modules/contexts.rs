@@ -26,11 +26,14 @@ struct ExternalModule {
     public: Option<PublicModule>,
 }
 
-/// The private parts of the modules one external module transitively imports, keyed by each
-/// module's `_private.<module>.0` prefix (`ImportContexts::foreign_private_entry`).
+/// The checked entries of the modules one external module transitively imports,
+/// keyed by each module's `_private.<module>.0` prefix (`foreign_private_entry`)
+/// and lazily indexed across the exact transitive closure (`foreign_imported_entry`).
 struct ForeignPrivate<'s> {
+    closure: BTreeSet<&'s Name>,
     prefixes: BTreeMap<Name, &'s Name>,
     entries: BTreeMap<&'s Name, BTreeMap<&'s Name, &'s ConstantInfo>>,
+    imported_entries: Option<BTreeMap<&'s Name, &'s ConstantInfo>>,
 }
 
 /// Private provenance, independent of the public, caller-editable import report.
@@ -1036,17 +1039,43 @@ impl ImportContexts {
                     pending.extend(imported.imports.iter());
                 }
             }
+            let prefixes = closure
+                .iter()
+                .map(|&import| {
+                    let prefix = Name::from_components(["_private"]).append_core(import);
+                    (Name::num(prefix, 0), import)
+                })
+                .collect();
             ForeignPrivate {
-                prefixes: closure
-                    .into_iter()
-                    .map(|import| {
-                        let prefix = Name::from_components(["_private"]).append_core(import);
-                        (Name::num(prefix, 0), import)
-                    })
-                    .collect(),
+                closure,
+                prefixes,
                 entries: BTreeMap::new(),
+                imported_entries: None,
             }
         })
+    }
+
+    /// Resolve a checked declaration belonging to a module `name` transitively
+    /// imports (including private imports not present in the caller's public
+    /// world, such as `Init.Omega` cited by `_private.Init.Data.Nat.Lemmas.0.Nat.anyLTTR.eq_1`).
+    fn foreign_imported_entry<'s>(
+        &'s self,
+        name: &Name,
+        cache: &mut Option<ForeignPrivate<'s>>,
+        dependency: &Name,
+    ) -> Option<&'s ConstantInfo> {
+        let cache = self.foreign_private_cache(name, cache);
+        let imported = cache.imported_entries.get_or_insert_with(|| {
+            let mut map = BTreeMap::new();
+            for &owner in &cache.closure {
+                for entry in &self.modules[owner].entries {
+                    map.entry(entry.declaration().name())
+                        .or_insert_with(|| entry.declaration());
+                }
+            }
+            map
+        });
+        imported.get(dependency).copied()
     }
 
     /// Whether `candidate` carries the `_private.<imported>.0` namespace of a
@@ -1629,6 +1658,13 @@ impl ImportContexts {
                     .get(&dependency)
                     .copied()
                     .or_else(|| self.foreign_private_entry(name, &mut foreign, &dependency))
+                    .or_else(|| {
+                        if is_private_decl {
+                            self.foreign_imported_entry(name, &mut foreign, &dependency)
+                        } else {
+                            None
+                        }
+                    })
                 else {
                     missing.insert(dependency);
                     continue;

@@ -1398,3 +1398,193 @@ fn exported_private_inductive_projects_checked_private_helpers_but_not_axioms() 
         &private("secretAxiom"),
     );
 }
+
+/// `Upper` privately imports `Lower` (`is_exported: false`), mirroring
+/// `Init.Data.Nat.Lemmas` privately importing `Init.Omega`.
+fn upper_over_private_lower(
+    lower_exported: &[ConstantInfo],
+    upper_exported: &[ConstantInfo],
+    upper_complete: &[ConstantInfo],
+) -> SourceOleanImport {
+    let lower_import = [crate::OleanModuleImport {
+        module: name("Lower"),
+        import_all: false,
+        is_exported: false,
+        is_meta: false,
+    }];
+    type ModuleSpec<'a> = (
+        Name,
+        &'a [crate::OleanModuleImport],
+        [&'a [ConstantInfo]; 3],
+    );
+    let specs: [ModuleSpec<'_>; 2] = [
+        (
+            name("Lower"),
+            &[],
+            [lower_exported, lower_exported, lower_exported],
+        ),
+        (
+            name("Upper"),
+            &lower_import,
+            [upper_exported, upper_exported, upper_complete],
+        ),
+    ];
+    let bytes: Vec<Vec<Vec<u8>>> = specs
+        .iter()
+        .enumerate()
+        .map(|(module, (_, imports, parts))| {
+            parts
+                .iter()
+                .enumerate()
+                .map(|(part, constants)| {
+                    encode_module(
+                        ModuleWriteInput {
+                            is_module: true,
+                            imports,
+                            constants,
+                            extra_const_names: &[],
+                        },
+                        OleanWriteHeader {
+                            version: format::OLEAN_ACCEPTED_VERSIONS[0],
+                            flags: 1,
+                            lean_version: format::PIN_TAG.strip_prefix('v').unwrap(),
+                            githash: format::PIN_COMMIT,
+                            base_addr: (1_u64 << 40)
+                                + ((module as u64) << 34)
+                                + ((part as u64) << 30),
+                        },
+                        WriteBudget::default(),
+                    )
+                    .unwrap()
+                    .bytes
+                })
+                .collect()
+        })
+        .collect();
+    let inputs: Vec<_> = specs
+        .iter()
+        .zip(&bytes)
+        .map(|((module, _, _), parts)| OleanModuleInput {
+            name: module,
+            artifact: &parts[0],
+            server_artifact: Some(&parts[1]),
+            private_artifact: Some(&parts[2]),
+        })
+        .collect();
+    Engine::with_source_seed(limits().source.admission)
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .import_olean_modules_for_source(
+            &inputs,
+            &[name("Upper")],
+            &KVMap::new(),
+            SourceOleanImportLimits::new(OleanCheckLimits::new(
+                8 << 20,
+                limits().source.admission.kernel,
+            )),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap()
+}
+
+/// A module-system `.olean` (such as `Init.Data.Nat.Lemmas`) may export a
+/// `_private` equation theorem whose proof cites non-axiom declarations from
+/// its own private imports (such as `Init.Omega`). Project it against the
+/// module's checked transitive import closure without exposing the private
+/// import, without allowing public theorems to cite private imports, and
+/// without admitting axioms from private imports.
+#[test]
+fn exported_private_theorems_project_checked_non_axiom_entries_from_private_imports() {
+    let lower_helper = definition(
+        name("Lower.omegaHelper"),
+        constant(name("True")),
+        constant(name("True.intro")),
+        DefinitionSafety::Safe,
+    );
+    let eq_name = private_of("Upper", "anyLTTR.eq_1");
+    let eq_thm = ConstantInfo::Thm(TheoremVal {
+        base: ConstantVal {
+            name: eq_name.clone(),
+            level_params: Vec::new(),
+            type_: constant(name("True")),
+        },
+        value: constant(name("Lower.omegaHelper")),
+        all: vec![eq_name.clone()],
+    });
+    let receipt = upper_over_private_lower(
+        std::slice::from_ref(&lower_helper),
+        std::slice::from_ref(&eq_thm),
+        std::slice::from_ref(&eq_thm),
+    );
+    let projected = project_upper(&receipt).unwrap().into_complete().unwrap();
+    let env = projected.checked.engine.environment();
+    assert!(env.contains(&eq_name));
+    assert!(!env.contains(&name("Lower.omegaHelper")));
+    assert!(env.contains(&name("answer")));
+
+    // A public theorem citing a private import's declaration stays refused.
+    let public_thm = ConstantInfo::Thm(TheoremVal {
+        base: ConstantVal {
+            name: name("Upper.publicUsesPrivateImport"),
+            level_params: Vec::new(),
+            type_: constant(name("True")),
+        },
+        value: constant(name("Lower.omegaHelper")),
+        all: vec![name("Upper.publicUsesPrivateImport")],
+    });
+    let receipt = upper_over_private_lower(
+        &[lower_helper],
+        std::slice::from_ref(&public_thm),
+        std::slice::from_ref(&public_thm),
+    );
+    let SourceModuleCheckError::ImportDeclarations { module, error } =
+        project_upper(&receipt).unwrap_err()
+    else {
+        panic!("expected exported dependency refusal for public theorem")
+    };
+    assert_eq!(module, name("Upper"));
+    assert!(
+        matches!(error.as_ref(), OleanCheckError::MissingConstants { declaration, names }
+            if *declaration == name("Upper.publicUsesPrivateImport")
+                && names == &[name("Lower.omegaHelper")]),
+        "{error:?}"
+    );
+
+    // An axiom from a private import stays refused even for a `_private` theorem.
+    let lower_axiom = ConstantInfo::Axiom(AxiomVal {
+        base: ConstantVal {
+            name: name("Lower.hiddenAxiom"),
+            level_params: Vec::new(),
+            type_: constant(name("True")),
+        },
+        is_unsafe: false,
+    });
+    let bad_eq_name = private_of("Upper", "bad.eq_1");
+    let bad_eq = ConstantInfo::Thm(TheoremVal {
+        base: ConstantVal {
+            name: bad_eq_name.clone(),
+            level_params: Vec::new(),
+            type_: constant(name("True")),
+        },
+        value: constant(name("Lower.hiddenAxiom")),
+        all: vec![bad_eq_name.clone()],
+    });
+    let receipt = upper_over_private_lower(
+        &[lower_axiom],
+        std::slice::from_ref(&bad_eq),
+        std::slice::from_ref(&bad_eq),
+    );
+    let SourceModuleCheckError::ImportDeclarations { module, error } =
+        project_upper(&receipt).unwrap_err()
+    else {
+        panic!("expected exported dependency refusal for private-import axiom")
+    };
+    assert_eq!(module, name("Upper"));
+    assert!(
+        matches!(error.as_ref(), OleanCheckError::MissingConstants { declaration, names }
+            if *declaration == bad_eq_name && names == &[name("Lower.hiddenAxiom")]),
+        "{error:?}"
+    );
+}
