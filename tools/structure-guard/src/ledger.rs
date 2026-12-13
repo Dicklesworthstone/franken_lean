@@ -1894,6 +1894,10 @@ pub fn scan_allow_sites(
 }
 
 #[cfg(test)]
+#[path = "registered_source.rs"]
+mod registered_source;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

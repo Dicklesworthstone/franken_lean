@@ -26,29 +26,10 @@ theorem absentEffects : (search 3 0).state = 80107020709 := by rfl
     );
 }
 
-#[test]
-fn nested_returns_propagate_but_break_and_continue_keep_their_own_scope() {
-    checked(
-        &state_engine(),
-        r#"
-def nested (stop : Nat) : State Nat := do
-  for x in items do
-    for y in items do
-      mark (x * 10 + y)
-      if y == 1 then continue
-      if x == stop then return (x * 10 + y)
-      break
-    mark 9
-  mark 8
-  return 0
-theorem first : (nested 1 0).value = 12 := by rfl
-theorem firstEffects : (nested 1 0).state = 1112 := by rfl
-theorem second : (nested 2 0).value = 22 := by rfl
-theorem secondEffects : (nested 2 0).state = 1112092122 := by rfl
-theorem absent : (nested 3 0).value = 0 := by rfl
-"#,
-    );
-}
+registered_do!(
+    nested_returns_propagate_but_break_and_continue_keep_their_own_scope,
+    state_engine
+);
 
 #[test]
 fn abstract_result_types_and_monads_keep_expected_type_information() {

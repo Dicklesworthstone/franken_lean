@@ -8,6 +8,12 @@
 # A Reference-rejected file FrankenLean accepts must be fln-defect, missing-prelude, behavior-note or
 # oracle-investigation, with a note naming the Reference's first error and the owning bead.
 # Fixing a divergence changes the observed outcome, so its row must be updated in the same change.
+crates/fln/tests/fixtures/reference_do/braced_arms_and_terminal_values_use_ordinary_constructor_coverage.lean	accept	accept	match	agree	pure and monadic statements in do-match arms
+crates/fln/tests/fixtures/reference_do/constructor_patterns_choose_branches_and_support_guarded_early_returns.lean	accept	accept	match	agree	nested if-let patterns and guarded returns
+crates/fln/tests/fixtures/reference_do/constructor_patterns_destructure_monadic_results.lean	accept	accept	match	agree	annotated and inferred monadic constructor patterns
+crates/fln/tests/fixtures/reference_do/dependent_field_types_survive_pure_destructuring.lean	accept	accept	match	agree	dependent fields in pure destructuring
+crates/fln/tests/fixtures/reference_do/nested_returns_propagate_but_break_and_continue_keep_their_own_scope.lean	accept	accept	match	agree	nested for loops with return, break and continue
+crates/fln/tests/fixtures/reference_do/successful_and_failed_monadic_patterns_have_distinct_continuations.lean	accept	accept	match	agree	refutable do bindings and fallback
 crates/fln-cli/tests/fixtures/source_ladder/eval_and_check_output.lean	accept	accept	match	agree	
 crates/fln-cli/tests/fixtures/source_ladder/example_by_decide.lean	accept	accept	match	agree	anonymous example checks in a discarded council successor
 crates/fln-cli/tests/fixtures/source_ladder/induction_rw.lean	accept	accept	match	agree	both doors accept with the pin's output (observed by the pin-gated differential at 98a3ec92 and d81da668, 2026-10-12; already in runs of 2026-10-11)

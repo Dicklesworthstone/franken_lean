@@ -1,7 +1,7 @@
 //! Source-pipeline Reference differential (bead franken_lean-z8j.1.5).
 //!
-//! Every Lean source fixture this repository presents as Lean is judged by the
-//! pinned Reference `lean` (Tribunal oracle, D8 capacity 1) and by FrankenLean's
+//! Examples, the source ladder and registered do-suite fixtures are judged by
+//! the pinned Reference `lean` (Tribunal oracle, D8 capacity 1) and by FrankenLean's
 //! two source front doors (`lean` and `fln check-source`). The observed
 //! acceptance and `#eval`/`#check` output must match the checked-in ledger row
 //! for that file, and every divergence must carry a class naming why it exists.
@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const LEDGER: &str = "crates/fln-cli/tests/fixtures/reference_differential.tsv";
 const LADDER: &str = "crates/fln-cli/tests/fixtures/source_ladder";
+const REGISTERED_DO: &str = "crates/fln/tests/fixtures/reference_do";
 const WORKERS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +192,17 @@ fn observe(reference: &Path, file: &Path) -> Observed {
         .expect("run fln check-source");
     let frankenlean = native_outcome(&lean_run, &check_run)
         .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+    if file
+        .parent()
+        .is_some_and(|dir| dir.ends_with(REGISTERED_DO))
+    {
+        assert!(
+            check_run.status.success(),
+            "{}: registered seed program failed check-source: {}",
+            file.display(),
+            String::from_utf8_lossy(&check_run.stderr)
+        );
+    }
 
     let output = if reference_accepts && lean_run.status.success() {
         let plain = Command::new(reference)
@@ -228,9 +240,9 @@ fn observe(reference: &Path, file: &Path) -> Observed {
     }
 }
 
-fn corpus(root: &Path) -> Vec<String> {
+fn corpus(root: &Path, dirs: &[&str], minimum: usize) -> Vec<String> {
     let mut files = Vec::new();
-    for dir in ["examples", LADDER] {
+    for dir in dirs {
         let entries = std::fs::read_dir(root.join(dir)).expect("read corpus directory");
         for entry in entries {
             let path = entry.expect("corpus entry").path();
@@ -241,6 +253,11 @@ fn corpus(root: &Path) -> Vec<String> {
         }
     }
     files.sort();
+    assert!(
+        files.len() >= minimum,
+        "incomplete scan of {dirs:?}: only {} files",
+        files.len()
+    );
     files
 }
 
@@ -298,7 +315,19 @@ fn class_is_valid(observed: &Observed, row: &LedgerRow) -> bool {
 #[test]
 fn every_source_fixture_matches_its_reference_differential_ledger_row() {
     let root = fln_core::checked_workspace_root!();
-    let reference = match reference_lean(&root) {
+    check_fixture_group(&root, corpus(&root, &["examples", LADDER], 100), false);
+}
+
+#[test]
+fn registered_do_fixtures_match_the_pinned_reference() {
+    let root = fln_core::checked_workspace_root!();
+    check_fixture_group(&root, corpus(&root, &[REGISTERED_DO], 6), true);
+}
+
+// Partition the ledger by directory, never by the discovered files. That
+// way even a stale row belongs to exactly one of the two pin-required tests.
+fn check_fixture_group(root: &Path, files: Vec<String>, registered_do: bool) {
+    let reference = match reference_lean(root) {
         Ok(reference) => reference,
         Err(reason) => {
             assert!(
@@ -309,12 +338,6 @@ fn every_source_fixture_matches_its_reference_differential_ledger_row() {
             return;
         }
     };
-    let files = corpus(&root);
-    assert!(
-        files.len() >= 100,
-        "corpus scan found only {} files; a broken scan is not a clean corpus",
-        files.len()
-    );
 
     let next = AtomicUsize::new(0);
     let observed = Mutex::new(BTreeMap::new());
@@ -332,7 +355,8 @@ fn every_source_fixture_matches_its_reference_differential_ledger_row() {
     });
     let observed = observed.into_inner().unwrap();
 
-    let ledger = load_ledger(&root);
+    let mut ledger = load_ledger(root);
+    ledger.retain(|file, _| Path::new(file).starts_with(REGISTERED_DO) == registered_do);
     let mut problems = Vec::new();
     for (file, seen) in &observed {
         let proposed = format!(
@@ -472,11 +496,27 @@ fn freeze_problems(
 ) -> Vec<String> {
     let allowed: std::collections::BTreeSet<&str> = allowance.iter().copied().collect();
     let mut problems = Vec::new();
+    for file in ledger.keys() {
+        if Path::new(file).starts_with(REGISTERED_DO) && !files.contains(file) {
+            problems.push(format!("{file}: no registered fixture for ledger row"));
+        }
+    }
     for file in files {
         match ledger.get(file) {
             None => problems.push(format!(
                 "{file}: no ledger row; derive it with the pinned rig, and a new example must agree"
             )),
+            Some(row)
+                if Path::new(file).starts_with(REGISTERED_DO)
+                    && (row.reference != "accept"
+                        || row.frankenlean != "accept"
+                        || row.output != "match"
+                        || row.class != "agree") =>
+            {
+                problems.push(format!(
+                    "{file}: registered source must be accepted with matching output"
+                ));
+            }
             Some(row) if row.class != "agree" && !allowed.contains(file.as_str()) => {
                 problems.push(format!(
                     "{file}: class `{}` is outside the frozen divergence allowance; a new or changed \
@@ -493,7 +533,8 @@ fn freeze_problems(
 #[test]
 fn every_corpus_file_has_a_row_and_no_new_divergence_is_admitted() {
     let root = fln_core::checked_workspace_root!();
-    let files = corpus(&root);
+    let mut files = corpus(&root, &["examples", LADDER], 100);
+    files.extend(corpus(&root, &[REGISTERED_DO], 6));
     let ledger = load_ledger(&root);
     assert!(
         files.len() >= 100 && ledger.len() >= 100,
@@ -508,6 +549,42 @@ fn every_corpus_file_has_a_row_and_no_new_divergence_is_admitted() {
         problems.len(),
         problems.join("\n")
     );
+}
+
+#[test]
+fn registered_sources_cannot_be_frozen_as_divergences_or_mutual_rejections() {
+    let path = format!("{REGISTERED_DO}/plant.lean");
+    let files = vec![path.clone()];
+    let mut ledger = BTreeMap::new();
+    let allowance = [path.as_str()];
+    assert_eq!(freeze_problems(&files, &ledger, &allowance).len(), 1);
+    for (reference, frankenlean, output, class, valid) in [
+        ("reject", "accept", "n/a", "fln-defect", false),
+        ("accept", "check-only", "n/a", "unsupported", false),
+        ("reject", "reject", "n/a", "agree", false),
+        ("accept", "accept", "differ", "agree", false),
+        ("accept", "accept", "match", "fln-defect", false),
+        ("accept", "accept", "match", "agree", true),
+    ] {
+        ledger.insert(
+            path.clone(),
+            LedgerRow {
+                reference: reference.into(),
+                frankenlean: frankenlean.into(),
+                output: output.into(),
+                class: class.into(),
+                note: String::new(),
+            },
+        );
+        let problems = freeze_problems(&files, &ledger, &allowance);
+        if valid {
+            assert!(problems.is_empty());
+            assert_eq!(freeze_problems(&[], &ledger, &allowance).len(), 1);
+        } else {
+            assert_eq!(problems.len(), 1);
+            assert!(problems[0].starts_with(&path));
+        }
+    }
 }
 
 #[test]

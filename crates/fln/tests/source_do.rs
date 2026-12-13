@@ -1,5 +1,8 @@
 //! Native source do -> typeclass elaboration -> both ordinary checkers.
 #![forbid(unsafe_code)]
+#[macro_use]
+#[path = "fixtures/reference_do.rs"]
+mod reference_do;
 #[path = "source_do/for_loops.rs"]
 mod for_loops;
 use fln::{Budget, Engine, EngineAdmissionLimits, KVMap, SourceCheckLimits};

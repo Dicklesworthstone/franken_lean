@@ -1,5 +1,9 @@
 //! Native refutable do binds: parse, elaborate and admit with both checkers.
 #![forbid(unsafe_code)]
+#[macro_use]
+#[path = "fixtures/reference_do.rs"]
+mod reference_do;
+
 use fln::{Budget, Engine, EngineAdmissionLimits, KVMap, SourceCheckLimits};
 
 fn limits() -> SourceCheckLimits {
@@ -36,19 +40,12 @@ inductive Maybe (A : Type) where
 "#,
     )
 }
-#[test]
-fn successful_and_failed_monadic_patterns_have_distinct_continuations() {
-    checked(
-        &engine(),
-        r#"
-def unwrap (action : Id (Maybe Nat)) : Id Nat := do
-  let Maybe.some x ← action | return 0
-  return (x + 1)
-theorem found : unwrap (Maybe.some 41) = 42 := by rfl
-theorem absent : unwrap Maybe.none = 0 := by rfl
-"#,
-    );
-}
+
+registered_do!(
+    successful_and_failed_monadic_patterns_have_distinct_continuations,
+    engine
+);
+
 #[test]
 fn pure_patterns_use_the_same_checked_failure_and_success_scopes() {
     checked(

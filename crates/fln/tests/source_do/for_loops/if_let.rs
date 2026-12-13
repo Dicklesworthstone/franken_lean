@@ -15,26 +15,10 @@ def fetch (flag : Bool) : State (Choice Nat) := fun s =>
     )
 }
 
-#[test]
-fn constructor_patterns_choose_branches_and_support_guarded_early_returns() {
-    checked(
-        &library(),
-        r#"
-def choose (item : Choice Nat) : Id Nat := do
-  if let Choice.found x := item then
-    return x
-  return 9
-theorem found : choose (Choice.found 7) = 7 := by rfl
-theorem missing : choose Choice.missing = 9 := by rfl
-def nested (item : Choice (Choice Nat)) : Id Nat := do
-  if let Choice.found (Choice.found x) := item then return x
-  return 9
-theorem nestedFound : nested (Choice.found (Choice.found 42)) = 42 := by rfl
-theorem nestedMissing : nested (Choice.found Choice.missing) = 9 := by rfl
-theorem outerMissing : nested Choice.missing = 9 := by rfl
-"#,
-    );
-}
+registered_do!(
+    constructor_patterns_choose_branches_and_support_guarded_early_returns,
+    library
+);
 
 const EFFECTS: &str = r#"
 def run (flag : Bool) : State Nat := do

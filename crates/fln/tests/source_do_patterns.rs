@@ -1,6 +1,10 @@
 //! Pattern binds exercise parsing, inference, both checkers and native execution.
 #![forbid(unsafe_code)]
 
+#[macro_use]
+#[path = "fixtures/reference_do.rs"]
+mod reference_do;
+
 use fln::{Budget, Engine, EngineAdmissionLimits, KVMap, SourceCheckLimits};
 
 fn limits() -> SourceCheckLimits {
@@ -42,23 +46,7 @@ structure Wrapped where
     )
 }
 
-#[test]
-fn constructor_patterns_destructure_monadic_results() {
-    checked(
-        &engine(),
-        r#"
-def addPair (action : Id Pair) : Id Nat := do
-  let Pair.mk a b ← action
-  return (a + b)
-def annotated (action : Id Pair) : Id Nat := do {
-  let Pair.mk a b : Pair <- action;
-  return (a * 10 + b)
-}
-theorem added : addPair (Pair.mk 20 22) = 42 := by rfl
-theorem annotatedValue : annotated (Pair.mk 4 2) = 42 := by rfl
-"#,
-    );
-}
+registered_do!(constructor_patterns_destructure_monadic_results, engine);
 
 #[test]
 fn anonymous_do_conditions_keep_their_boolean_evidence_in_each_branch() {
@@ -307,23 +295,7 @@ fn unused_pure_patterns_do_not_erase_invalid_values_or_annotations() {
     checked(&base, "def recovered : Id Nat := do let _ := 7; return 42");
 }
 
-#[test]
-fn dependent_field_types_survive_pure_destructuring() {
-    checked(
-        &engine(),
-        r#"
-structure Package where
-  domain : Type
-  value : domain
-  tag : Nat
-def unpackPackage (p : Package) : Id Nat := do
-  let (Package.mk A value tag) := p
-  let _ : A := value
-  return tag
-theorem packageValue : unpackPackage (Package.mk Nat 7 42) = 42 := by rfl
-"#,
-    );
-}
+registered_do!(dependent_field_types_survive_pure_destructuring, engine);
 
 #[test]
 fn pure_and_monadic_patterns_compose_with_if_let_and_execute_early_returns() {

@@ -1756,7 +1756,7 @@ fn audit_kernel_generated_authority(text: &str, source_rel: &str, findings: &mut
 }
 
 /// Root files whose lint posture is checked: whichever of `src/lib.rs`/`src/main.rs` exist.
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+pub(crate) fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let metadata = match fs::symlink_metadata(dir) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
